@@ -24,21 +24,30 @@ logger.propagate = False
 def parser():
     result = argparse.ArgumentParser(description="Computer Use · openJiuwen DeepAgent")
     result.add_argument("task", nargs="?", help="Execute one task; omit to start a conversation.")
+    result.add_argument(
+        "--conversation-id", help="Reuse a conversation's recorded Compile sources and method selection."
+    )
     result.add_argument("--config", type=Path)
     result.add_argument("--init-config", action="store_true", help="Create a model configuration file.")
     result.add_argument("--model")
     result.add_argument("--provider")
     result.add_argument("--api-base")
     result.add_argument(
-        "--allow-global-input", action=argparse.BooleanOptionalAction, default=None,
+        "--allow-global-input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Allow global mouse and keyboard input for the local MCP session (default: enabled).",
     )
     result.add_argument(
-        "--desktop-check", action=argparse.BooleanOptionalAction, default=None,
+        "--desktop-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Check the desktop backend before the first model request (default: enabled).",
     )
     result.add_argument(
-        "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,
+        "--pause-on-user-input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Pause desktop dispatch while the user is active (default: disabled).",
     )
     result.add_argument("--max-iterations", type=int)
@@ -64,10 +73,11 @@ async def turn(agent, message, conversation_id, terminal, journal):
     terminal.finish()
 
 
-async def converse(agent, *, task, terminal, journal):
+async def converse(agent, *, task, terminal, journal, conversation_id=None):
     from .input import MessageInput
 
-    conversation_id = uuid4().hex
+    conversation_id = conversation_id or uuid4().hex
+    terminal.line(f"对话 ID：{conversation_id}")
     if task is not None:
         await turn(agent, task, conversation_id, terminal, journal)
         return
@@ -90,7 +100,7 @@ async def converse(agent, *, task, terminal, journal):
                 await agent.toolkit.reset()
                 conversation_id = uuid4().hex
                 journal.record("new_session", {})
-                terminal.line("已开始新对话。")
+                terminal.line(f"已开始新对话。对话 ID：{conversation_id}")
                 continue
             if command == "/compact":
                 if agent.react_agent.context_engine.get_context(session_id=conversation_id) is None:
@@ -105,10 +115,28 @@ async def converse(agent, *, task, terminal, journal):
                 )
                 continue
             if command == "/help":
-                terminal.line("/debug · /normal · /compact · /new · /exit\n回车发送；Ctrl+J 或 Alt+回车换行。")
+                terminal.line(
+                    "/compile [任务 ID] · /debug · /normal · /compact · /new · /exit\n"
+                    "回车发送；Ctrl+J 或 Alt+回车换行。"
+                )
                 continue
             try:
-                await turn(agent, message, conversation_id, terminal, journal)
+                parts = command.split()
+                if parts[0] == "/compile":
+                    from ..compile.compiler import describe_result
+
+                    if len(parts) > 2:
+                        raise ValueError("用法 /compile [任务 ID]")
+                    terminal.line("正在编译函数…")
+                    result = await agent.compile_task(
+                        parts[1] if len(parts) == 2 else None, conversation_id=conversation_id
+                    )
+                    terminal.line(
+                        describe_result(result, chinese=True),
+                        style="green" if result["status"] == "published" else "yellow",
+                    )
+                else:
+                    await turn(agent, message, conversation_id, terminal, journal)
             except Exception as error:
                 logger.exception("Conversation turn failed")
                 message = journal.redact(str(error))
@@ -208,7 +236,9 @@ async def main(argv=None):
                 stderr=framework_log,
                 completion_timeout=settings.get("model_timeout", 600),
             ) as agent:
-                await converse(agent, task=args.task, terminal=terminal, journal=journal)
+                await converse(
+                    agent, task=args.task, terminal=terminal, journal=journal, conversation_id=args.conversation_id
+                )
         return 0
     except (asyncio.CancelledError, KeyboardInterrupt):
         if terminal is not None:

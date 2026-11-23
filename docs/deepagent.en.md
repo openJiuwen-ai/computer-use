@@ -128,7 +128,37 @@ local session idle time on [macOS Core Graphics](https://developer.apple.com/doc
 [Windows GetLastInputInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo), and
 the [X11 Screen Saver Extension](https://www.x.org/releases/X11R7.7/doc/scrnsaverproto/saver.pdf).
 
-## 6. Update the source
+## 6. Compile an application method
+
+Run `uv run --extra agent --extra compile computer-use-agent` with a configured model and local desktop backend.
+On macOS, ask “Use Calculator to add 17 and 25 and report the display.” After the task, ask “Compile that operation.”
+Then request a different calculation, such as 83 + 19. A write method can remain a draft until a newly requested
+operation verifies it. Published methods are discoverable in later conversations. Use `--conversation-id <name>`
+to continue a Compile discussion across CLI restarts, or `/compile <task ID>` to select a recorded task.
+
+The library defaults to `~/.computer-use/agent/compile`. Set `compile_dir` to choose another location.
+Add that directory to `PYTHONPATH` to import published methods in a Python process with the SDK installed:
+
+```python
+from computer_use import Computer
+from compiled_apps.calculator import Calculator
+
+with Computer() as computer:
+    value = Calculator(computer).calculate(left=83, operator="+", right=19)
+```
+
+Each method resolves the current target and verifies the observed result for this invocation. Adding another
+method, such as `read_display()`, preserves existing methods. For LibreOffice Calc, ask to change the decimal
+format of a numeric range in an open local `.xlsx` file and save it. Supply the absolute path, exact worksheet
+name, range and precision. Compilation reads back the workbook and checks changed parameters and a missing sheet
+on disposable fixtures. The published `calc.format_number_range` method can also satisfy one part of a longer task.
+
+Run the paired benchmark with `uv run --extra agent --extra compile python -m scripts.evaluation.compile_benchmark
+--pairs 4 --output outputs/compile-benchmark` (one command). It measures compilation separately, alternates the
+baseline and compiled arms, and checks the saved workbook and the requested answer. The summary reports provider
+tokens, native commands, latency and break-even repeats. Disable the feature with `compile_enabled=false`.
+
+## 7. Update the source
 
 Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver. If the host project uses a separate environment, update its installation too. Then restart the application or recreate the Agent/Toolkit session.
 

@@ -7,10 +7,17 @@ import json
 import threading
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("openjiuwen")
+
+
+@pytest.fixture(autouse=True)
+def isolated_agent_home(tmp_path, monkeypatch):
+    """Keep the default Agent workspace, journal and durable Compile library inside this test."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
 
 def tool_call(code):

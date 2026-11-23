@@ -189,6 +189,7 @@ class ExecutionSession:
             startedAt=loop.time(),
             output=OutputBuffer(),
             receipts=deque(maxlen=8),
+            native_commands=0,
             future=future,
             timer=None,
             cancel=None,
@@ -425,6 +426,8 @@ class ExecutionSession:
                         if pending is not None and message.get("executionId") == pending["id"]:
                             kind = event.get("kind")
                             if kind in ("command_start", "command_end"):
+                                if kind == "command_start":
+                                    pending["native_commands"] += 1
                                 pending["progress"]()
                             elif (
                                 kind == "sdk_operation_start" and self._banner is not None
@@ -533,6 +536,7 @@ class ExecutionSession:
                 **({"receipts": worker_meta["receipts"]} if "receipts" in worker_meta else {}),
                 "executionId": pending["id"],
                 "durationMs": duration,
+                "nativeCommandCount": pending["native_commands"],
                 "progress": self._last_progress,
                 **({"title": pending["title"]} if pending["title"] else {}),
             },

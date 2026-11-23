@@ -127,7 +127,52 @@ Agent 在第一次请求模型前调用一次应用目录接口，确认 MCP 和
 [Windows GetLastInputInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo)
 和 [X11 Screen Saver Extension](https://www.x.org/releases/X11R7.7/doc/scrnsaverproto/saver.pdf)。
 
-## 6. 更新源码
+## 6. 把重复操作编译成 Python 应用包
+
+在仓库根目录启动已配置好模型和本机驱动的 Agent。下面的命令也安装 Calc 文件验收所需的 openpyxl。
+
+```bash
+uv run --extra agent --extra compile computer-use-agent
+```
+
+在 macOS 上可以这样体验：
+
+1. 说「用计算器算 17 + 25，告诉我显示的结果」。完成后说「把刚才这个操作编译一下」。
+2. Agent 会给出方法名、草稿位置和验收状态。下一次说「用计算器算 83 + 19」。Agent 可以用新参数运行草稿，核对界面显示和实际返回值，通过后发布 `calculator.calculate`。
+3. 重开 Agent 后照常提出新计算。要扩充范围，可以说「把上次的计算方法改成支持负数」，然后用新的负数运算验证。另一次任务可以教它读取当前显示值，发布为同一包中的 `calculator.read_display`。
+4. 对已打开的 LibreOffice Calc 工作簿，给出本地 `.xlsx` 绝对路径、工作表、A1 区域和小数位数。格式化和保存后说「编译刚才的任务」。Agent 回读源文件，在临时工作簿上用不同参数验证，并检查值和范围外的格式。已发布的 `calc.format_number_range` 可以完成复合请求中的格式化部分，之后由 Agent 继续其余工作。
+
+CLI 的 `/compile` 也可以编译上一项任务。`/debug` 显示任务 ID，`/compile <任务 ID>` 可以选择已记录的任务。要在重启后延续同一段 Compile 讨论，可在启动 CLI 时使用相同的 `--conversation-id <名称>`。新对话可以检索整座已发布的应用库。
+
+### 从 Python 调用
+
+默认库根目录为 `~/.computer-use/agent/compile`。可以在 CLI 配置或 `AgentConfig` 中使用 `compile_dir` 指定根目录。发布后，把库根目录加到 Python 的模块搜索路径即可导入应用包，例如在上述仓库目录运行：
+
+```bash
+PYTHONPATH="$HOME/.computer-use/agent/compile" uv run --extra agent --extra compile python
+```
+
+```python
+from computer_use import Computer
+from compiled_apps.calculator import Calculator
+
+with Computer() as computer:
+    answer = Calculator(computer).calculate(left=83, operator="+", right=19)
+    print(answer)
+```
+
+每个方法有独立版本，源码、说明和验证记录位于 `compiled_apps/<应用>/_methods/<方法>/<修订>/`。公开方法使用当前会话重新定位，并核对本次结果。草稿和失败的修订可在 `drafts/` 下查看。程序宿主也可调用 `await agent.compile_task(...)` 和 `await agent.run_program(program_id, parameters, version=...)` 来取得完整回执。配置 `compile_enabled=false` 可关闭 Compile 记录和方法选择。
+
+### 测量复用收益
+
+```bash
+uv run --extra agent --extra compile python -m scripts.evaluation.compile_benchmark \
+  --pairs 4 --output outputs/compile-benchmark
+```
+
+基准使用 CLI 配置中的模型、本机 macOS MCP 和临时工作簿。每对试验使用相同的文件字节和任务请求，交替执行基线与复用。四对覆盖不同文档、表名、区域和精度，以及额外读取单元格的复合任务。每次独立回读保存的工作簿。每个任务的 `model_calls.jsonl` 保存提供方的 token 用量，`summary.json` 包含模型和原生命令次数、耗时、全样本和成功配对收益，以及单独计量的编译验收成本。回本次数按 token 和时间分别计算。
+
+## 7. 更新源码
 
 按[源码构建指南](build-from-source.md#本地开发)更新 Python、Rust 或驱动。若宿主项目通过独立的环境引用本仓库，也需在该环境更新安装，再重启应用或重新创建 Agent／Toolkit 会话。
 
