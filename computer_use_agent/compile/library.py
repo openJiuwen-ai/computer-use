@@ -276,7 +276,12 @@ class Library:
                 if report["definition"]["version"] != version:
                     continue
                 if not isinstance(report.get("catalog"), dict):
-                    artifact = Artifact.read(path)
+                    try:
+                        artifact = Artifact.read(path)
+                    except ValueError as error:
+                        # An edited legacy draft is ineligible for discovery. Explicit lookup reports the error.
+                        logger.debug("Skipping invalid Compile draft %s: %s", path, error)
+                        continue
                     if artifact.definition != report["definition"]:
                         continue
                     report["catalog"] = self.method_info(artifact)

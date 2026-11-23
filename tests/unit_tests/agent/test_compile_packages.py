@@ -6,6 +6,7 @@ import asyncio
 import importlib
 import inspect
 import json
+import logging
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from computer_use.client.execution import SessionExecutor
 
 from computer_use_agent.compile import workflow
 from computer_use_agent.compile.artifact import fingerprint
+from computer_use_agent.compile.compiler import Compiler
 from computer_use_agent.compile.library import Library
 
 
@@ -54,6 +56,24 @@ def _ready(library, desktop, method, *, comment="", revision=None):
         "source": {"status": "succeeded", "evidence_sha256": fingerprint(evidence)},
         "cases": [{**check, "case": "live_read"}],
     }
+
+
+def test_catalog_skips_modified_legacy_draft_and_explicit_run_reports_digest_error(tmp_path, desktop, caplog):
+    compiler = Compiler(tmp_path, None, lambda *_: None)
+    library = compiler.library
+    good, report = _ready(library, desktop, "list_running")
+    library.save_check(good.path, {**report, "status": "ready_to_validate"})
+    changed, report = _ready(library, desktop, "old_method")
+    library.save_check(changed.path, {**report, "status": "ready_to_validate"})
+    (changed.path / "program.py").write_bytes(changed.source + b"\n# local edit\n")
+
+    with caplog.at_level(logging.WARNING):
+        methods = compiler.catalog(query="list running apps", include_drafts=True)
+    assert [method["program_id"] for method in methods] == [f"draft-{good.path.name}"]
+    assert not caplog.records
+    result = asyncio.run(compiler.run(f"draft-{changed.path.name}", {}))
+    assert (result["status"], result["effect"]) == ("refused", "none")
+    assert "source digest" in result["detail"]
 
 
 def test_package_grows_and_pins_one_validated_revision_per_call(tmp_path, monkeypatch, desktop):
