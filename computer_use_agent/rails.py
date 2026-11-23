@@ -140,15 +140,19 @@ class ComputerUseRail(AgentRail):
                     tool = tool.model_copy(
                         update={
                             "description": (
-                                "Use a matching method for the task or a step within it. Bind the current request's "
-                                "arguments. For bundled requests choose scope=subtask, use the return value, and "
-                                "continue the remaining work. For drafts that change the desktop, run only for a "
+                                "These methods operate the application GUI through the desktop SDK and verify "
+                                "their results. Prefer a matching method for a requested GUI action over scripting "
+                                "the same steps again. Respect requests for a specific procedure. Bind the current "
+                                "arguments. For part of a task, choose scope=subtask and continue the remaining work. "
+                                "For drafts that change the desktop, run only for a "
                                 "new requested action. A request to validate alone does not repeat an earlier write. "
                                 "Invoke methods through this tool to preserve their version and verification.\n"
                                 + json.dumps(source.offered, ensure_ascii=False)
                             )
                         }
                     )
+                    offered.insert(0, tool)
+                    continue
                 offered.append(tool)
             ctx.inputs.tools = offered
         if ctx.context is None:

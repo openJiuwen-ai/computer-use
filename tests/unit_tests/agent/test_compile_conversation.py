@@ -195,3 +195,30 @@ def test_corrupt_history_preserves_task_and_method_results(model_server, tmp_pat
             compiler.run.assert_awaited_once()
 
     asyncio.run(scenario())
+
+
+def test_gui_request_offers_matching_method_first_without_changing_normal_prompt(model_server, tmp_path):
+    server = model_server([answer("First"), answer("Second")])
+    config = AgentConfig(workspace=str(tmp_path), compile_dir=str(tmp_path / "library"), check_desktop=False)
+    program_id = "calc.format_number_range"
+    metadata = {"program_id": program_id, "version": "1", "when_to_use": "Set decimals in a Calc range."}
+
+    async def scenario():
+        async with create_agent(server.model(), config=config) as agent:
+            agent.toolkit.compiler.catalog = Mock(side_effect=[[metadata], None])
+            await agent.invoke(
+                {"query": "请通过 LibreOffice Calc 界面把 B3 显示为两位小数，再报告 A1。", "conversation_id": "calc"}
+            )
+            await agent.invoke({"query": "Open a terminal window.", "conversation_id": "terminal"})
+
+    asyncio.run(scenario())
+    matched, other = [r for r in server.requests if r.get("tools")]
+    normal_tools = [tool["function"] for tool in other["tools"]]
+    matched_tools = [tool["function"] for tool in matched["tools"]]
+    assert [t["name"] for t in normal_tools] == ["computer_use", "computer_use_reset", "route_task"]
+    assert [t for t in matched_tools if t["name"] in {n["name"] for n in normal_tools}] == normal_tools
+    preferred = matched_tools[0]
+    assert preferred["name"] == "run_compiled"
+    description = preferred["description"]
+    assert all(term in description for term in (program_id, "GUI", "SDK", "scope=subtask"))
+    assert matched["messages"][0] == other["messages"][0]
