@@ -158,6 +158,10 @@ Run the paired benchmark with `uv run --extra agent --extra compile python -m sc
 baseline and compiled arms, and checks the saved workbook and the requested answer. The summary reports provider
 tokens, native commands, latency and break-even repeats. Disable the feature with `compile_enabled=false`.
 
+To measure a user who has already selected the cells, use `--pairs 2 --preselected --max-iterations 40` and a fresh
+`--output` directory. The benchmark verifies the selection in the Calc window before timing each arm. One pair
+requests formatting alone. The other also asks the agent to read a batch identifier.
+
 ## 7. Update the source
 
 Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver. If the host project uses a separate environment, update its installation too. Then restart the application or recreate the Agent/Toolkit session.

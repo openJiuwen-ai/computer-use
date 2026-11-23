@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from time import monotonic, sleep
 
-from computer_use_agent.compile.calc import document_matches
+from computer_use_agent.compile.calc import document_matches, selected_cells
 
 
 def _is_fixture(path):
@@ -83,3 +83,32 @@ def close_fixture(computer, path):
         sleep(0.15)
         rows = computer.list_windows(app_name="LibreOffice").windows
     raise RuntimeError(f"Disposable fixture is still open: {path.name}")
+
+
+def prepare_selection(computer, path, cells, address):
+    """Return the actual selected cells after opening the exercise, outside its timed budget."""
+    path = Path(path).resolve()
+    if not _is_fixture(path):
+        raise ValueError(f"Not a generated Calc benchmark fixture: {path}")
+    rows = computer.list_windows(app_name="LibreOffice").windows
+    book = _workbook(computer, rows, path)
+    if book is None:
+        raise RuntimeError(f"Could not find the opened benchmark workbook {path.name}")
+    app = computer.app(book.app_id)
+    window = book.window_ref
+
+    def selected():
+        return sorted(selected_cells(app.read(window=window, full=True).text))
+
+    initial = selected()
+    observed = initial
+    if initial != sorted(cells):
+        # LibreOffice can ignore the OOXML selection on open. Prepare the
+        # same visible selection for both arms and independently verify it.
+        selector = [{"role": "comboBox", "identifier": "pos_window"}]
+        app.element(selector, window=window, fresh=True).type_text(address, replace=True)
+        app.press_key("Return", window=window)
+        observed = selected()
+    if observed != sorted(cells):
+        raise RuntimeError(f"Prepared selection differs: expected {sorted(cells)}, found {observed}")
+    return {"initial": initial, "observed": observed, "window": window, "used_name_box": observed != initial}

@@ -131,6 +131,19 @@ def document_matches(text, path):
     return False
 
 
+def selected_cells(text):
+    pattern = r"(?:^|\|)\s*\d+ text field \(([^\n)]+)\) ([A-Z]+\d+)(?=[:, \n|]|$)"
+    cells = [(address, flags.split(", ")) for flags, address in re.findall(pattern, text, re.MULTILINE)]
+    selected = {address for address, flags in cells if "selected" in flags}
+    if selected:
+        return selected
+    # Calc reports a lone active cell as focused, even after selecting it through the Name Box.
+    # A focused cell can also anchor a range. Require the Name Box to show exactly that same single cell.
+    box = re.search(r"\bcontainer Name Box > \d+ combo box(?: \([^\n)]+\))? ([A-Z]+\d+), Value: \1(?=\s|$)", text)
+    focused = {address for address, flags in cells if "reports focus" in flags}
+    return focused if box and focused == {box[1]} else set()
+
+
 async def format_decimals(ctx, computer, parameters):
     """Resolve every reference from the current workbook or its attached dialog."""
     environment = await ctx.observe_environment()
@@ -168,9 +181,7 @@ async def format_decimals(ctx, computer, parameters):
     await ctx.step("confirm range", lambda: app.press_key("Return", window=window), write=True)
     text = await read(window, "read selected cells")
     ctx.check("selected worksheet", "TRUE" if re.search(table, text, re.MULTILINE) else "UNKNOWN")
-    cell_pattern = r"(?:^|\|)\s*\d+ text field \(([^\n)]+)\) ([A-Z]+\d+)(?=[:, \n|]|$)"
-    reported_cells = re.findall(cell_pattern, text, re.MULTILINE)
-    selected = {address for flags, address in reported_cells if "selected" in flags.split(", ")}
+    selected = selected_cells(text)
     ctx.check("selected range", "TRUE" if cells == selected else "UNKNOWN", selected=sorted(selected))
 
     await ctx.step("open Format Cells", lambda: app.press_key("super+1", window=window), write=True)

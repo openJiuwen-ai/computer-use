@@ -172,6 +172,8 @@ uv run --extra agent --extra compile python -m scripts.evaluation.compile_benchm
 
 基准使用 CLI 配置中的模型、本机 macOS MCP 和临时工作簿。每对试验使用相同的文件字节和任务请求，交替执行基线与复用。四对覆盖不同文档、表名、区域和精度，以及额外读取单元格的复合任务。每次独立回读保存的工作簿。每个任务的 `model_calls.jsonl` 保存提供方的 token 用量，`summary.json` 包含模型和原生命令次数、耗时、全样本和成功配对收益，以及单独计量的编译验收成本。回本次数按 token 和时间分别计算。
 
+要复测用户已选好区域的场景，在新输出目录运行同一命令，将参数换成 `--pairs 2 --preselected --max-iterations 40` 并指定 `--output`。基准在两臂开始计时前都从 Calc 界面核对选区。两对分别覆盖纯格式化，以及格式化后继续读取批号。
+
 ## 7. 更新源码
 
 按[源码构建指南](build-from-source.md#本地开发)更新 Python、Rust 或驱动。若宿主项目通过独立的环境引用本仓库，也需在该环境更新安装，再重启应用或重新创建 Agent／Toolkit 会话。

@@ -247,7 +247,7 @@ async def _check(computer, artifact, parameters):
         root = Path(directory).resolve()
         for name, sheet, cells, decimals in (
             ("positive", "Samples", "B2:B3", parameters["decimals"]),
-            ("different_parameters", "Other Samples", "D3:E3", 2 if parameters["decimals"] == 3 else 3),
+            ("different_parameters", "Other Samples", "D3", 2 if parameters["decimals"] == 3 else 3),
             ("missing_sheet", "Absent", "B2:B3", parameters["decimals"]),
         ):
             try:

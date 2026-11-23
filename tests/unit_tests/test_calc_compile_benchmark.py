@@ -47,3 +47,18 @@ def test_count_followup_after_compiled_subtask_and_unknown_native_commands():
     metrics = _tool_counts(events)
     assert metrics["follow_up_calls"] == 1 and metrics["native_commands"] is None
     assert metrics["attempted_methods"] == [calc.ID] and not metrics["fallback"]
+
+
+def test_preselected_holdouts_use_fresh_targets_and_persist_the_actual_range(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    for index in (0, 1):
+        path, parameters, reference = _case(tmp_path, index, preselected=True)
+        workbook = openpyxl.load_workbook(path)
+        try:
+            selection = workbook.active.sheet_view.selection[0]
+            assert workbook.active.title in ("Stock balances", "Inventory")
+            assert selection.sqref == parameters["range"]
+            assert selection.activeCell == parameters["range"].split(":")[0]
+            assert bool(reference) == bool(index)
+        finally:
+            workbook.close()

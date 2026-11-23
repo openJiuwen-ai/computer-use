@@ -100,7 +100,7 @@ def _tool_counts(events):
     }
 
 
-async def _trial(agent, events, output, parameters, prompt, arm, *, expected_reference=None):
+async def _trial(agent, events, output, parameters, prompt, arm, *, expected_reference=None, preselected=False):
     path, cells = calc.workbook_target(parameters)
     before = calc.snapshot(path)
     conversation_id = uuid4().hex
@@ -108,9 +108,28 @@ async def _trial(agent, events, output, parameters, prompt, arm, *, expected_ref
     row["fixture_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     try:
         await _setup(agent, "open_fixture", path)
+        if preselected:
+            reply = await agent.toolkit.connection.call(
+                "computer_use",
+                {
+                    "title": "Verify fixture's initial Calc selection",
+                    "code": (
+                        "from computer_use_native_tools.evaluation.compile_fixtures import prepare_selection\n"
+                        f"report_result(prepare_selection(computer, {str(path)!r}, "
+                        f"{sorted(cells)!r}, {parameters['range']!r}))"
+                    ),
+                },
+            )
+            if reply.isError:
+                raise RuntimeError(reply.content[-1].text)
+            row["initial_selection"] = reply.structuredContent
     except Exception as error:
         output.mkdir(mode=0o700)
         _write_json(output / "setup_error.json", {**row, "error": str(error)})
+        try:
+            await _setup(agent, "close_fixture", path)
+        except Exception as cleanup:  # noqa: BLE001 - save both MCP errors before propagating the original failure
+            _write_json(output / "cleanup_error.json", {"document": str(path), "error": str(cleanup)})
         raise
     try:
         events.clear()
@@ -220,20 +239,35 @@ def _summarize(pairs, compile_cost):
     }
 
 
-def _case(root, index):
+def _case(root, index, *, preselected=False):
     sheets = ("November totals", "Refunds", "Quarter four", "Expenses")
     ranges = (("D3:E3", ("D3", "E3")), ("C4:C6", ("C4", "C5", "C6")), ("F2", ("F2",)), ("B6:B7", ("B6", "B7")))
+    decimals = (4, 2, 5, 1)
+    if preselected:
+        sheets = ("Stock balances", "Inventory")
+        ranges = (("E4:E5", ("E4", "E5")), ("D7", ("D7",)))
+        decimals = (3, 2)
     slot = index % len(sheets)
     path = root / f"compile-{uuid4().hex[:8]}-pair-{index + 1}.xlsx"
     cell_range, cells = ranges[slot]
-    parameters = {"document": str(path), "sheet": sheets[slot], "range": cell_range, "decimals": (4, 2, 5, 1)[slot]}
+    parameters = {"document": str(path), "sheet": sheets[slot], "range": cell_range, "decimals": decimals[slot]}
     reference = "Batch-" + uuid4().hex[:8]
     make_fixture(path, sheets[slot], cells, reference_value=reference)
+    if preselected:
+        from openpyxl import load_workbook
+
+        book = load_workbook(path)
+        try:
+            selection = book.active.sheet_view.selection[0]
+            selection.activeCell, selection.sqref = cells[0], cell_range
+            book.save(path)
+        finally:
+            book.close()
     # Within four pairs both standalone/compound tasks appear first in either arm.
     return path, parameters, reference if slot in (1, 2) else None
 
 
-async def benchmark(settings, output, pairs):
+async def benchmark(settings, output, pairs, *, preselected=False):
     output.mkdir(parents=True, mode=0o700)
     events = []
 
@@ -251,6 +285,7 @@ async def benchmark(settings, output, pairs):
             "max_iterations": config.max_iterations,
             "allow_global_input": config.allow_global_input,
             "pairs": pairs,
+            "preselected": preselected,
             "runtime": runtime_snapshot(Path(__file__).resolve().parents[2]),
         },
     )
@@ -289,10 +324,10 @@ async def benchmark(settings, output, pairs):
         # A generation/admission failure counts as a miss for every future
         # request. Preserve the one-time cost and still run both arms.
 
-    return await run_pairs(model, config, output, root, range(pairs), cost)
+    return await run_pairs(model, config, output, root, range(pairs), cost, preselected=preselected)
 
 
-async def run_pairs(model, config, output, root, indices, cost):
+async def run_pairs(model, config, output, root, indices, cost, *, preselected=False):
     events = []
 
     def on_event(kind, data):
@@ -300,8 +335,10 @@ async def run_pairs(model, config, output, root, indices, cost):
 
     results = []
     for index in indices:
-        path, parameters, reference = _case(root, index)
+        path, parameters, reference = _case(root, index, preselected=preselected)
         prompt = _prompt(parameters)
+        if preselected:
+            prompt += "目标区域已经在当前工作表中选好。"
         if reference is not None:
             prompt += "另外，请读出同一工作表 A1 的批次编号，并在答复中原样给出。"
         golden = path.read_bytes()
@@ -317,7 +354,14 @@ async def run_pairs(model, config, output, root, indices, cost):
             async with create_agent(model, config=arm_config, on_event=on_event) as agent:
                 await agent.toolkit.check_desktop()
                 pair[arm] = await _trial(
-                    agent, events, output / trial_id, parameters, prompt, arm, expected_reference=reference
+                    agent,
+                    events,
+                    output / trial_id,
+                    parameters,
+                    prompt,
+                    arm,
+                    expected_reference=reference,
+                    preselected=preselected,
                 )
         results.append(pair)
         summary = _summarize(results, cost)
@@ -339,10 +383,15 @@ def main():
     parser.add_argument("--config", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="New directory for metrics and per-call evidence")
     parser.add_argument("--pairs", type=int, default=30)
+    parser.add_argument("--max-iterations", type=int, help="Use the same model iteration budget in both arms")
+    parser.add_argument(
+        "--preselected", action="store_true", help="Use fresh holdouts with the target range already selected"
+    )
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("--pairs must be positive")
-    summary = asyncio.run(benchmark(load(args.config), args.output.resolve(), args.pairs))
+    settings = load(args.config, overrides={"max_iterations": args.max_iterations})
+    summary = asyncio.run(benchmark(settings, args.output.resolve(), args.pairs, preselected=args.preselected))
     report(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

@@ -3,7 +3,9 @@
 from types import SimpleNamespace
 
 import pytest
-from computer_use_native_tools.evaluation.compile_fixtures import close_fixture
+from computer_use_native_tools.evaluation.compile_fixtures import close_fixture, prepare_selection
+
+from computer_use_agent.compile import calc
 
 
 class FixtureDesktop:
@@ -71,3 +73,43 @@ def test_pending_save_confirmation_can_be_discarded_without_another_close(tmp_pa
     desktop.windows[9] = "Save Document"
     close_fixture(desktop, path)
     assert desktop.actions == [(9, "Don’t Save")]
+
+
+@pytest.mark.parametrize(
+    ("box_value", "selected", "expected"),
+    [("D7", "", {"D7"}), ("C7", "", set()), ("D7:D8", "", set()), ("D7:D8", "| 32 text field (selected) D8", {"D8"})],
+)
+def test_calc_active_single_cell_requires_matching_focus_and_name_box(box_value, selected, expected):
+    text = (
+        f"20 container Name Box > 21 combo box (text-input) {box_value}, Value: {box_value}\n"
+        f"31 text field (text-input, reports focus) D7, Value: 1.23 {selected}"
+    )
+    assert calc.selected_cells(text) == expected
+
+
+@pytest.mark.parametrize("already_selected", [False, True])
+def test_verify_gui_selection_when_calc_ignores_the_xlsx_initial_range(tmp_path, already_selected):
+    path = tmp_path / "fixtures" / "compile-900df00d-pair-1.xlsx"
+
+    class Sheet(FixtureDesktop):
+        selected = already_selected
+
+        def read(self, *, window, full):
+            observation = super().read(window=window, full=full)
+            if self.selected and window == 2:
+                observation.text += "\n31 text field (selected) E4: 8.1 | 32 text field (selected) E5: 6.8"
+            return observation
+
+        def element(self, target, *, window, fresh):
+            assert target == [{"role": "comboBox", "identifier": "pos_window"}] and window == 2 and fresh
+            return SimpleNamespace(type_text=lambda value, replace: self.actions.append((window, value, replace)))
+
+        def press_key(self, key, *, window):
+            self.actions.append((window, key))
+            self.selected = True
+
+    desktop = Sheet(path)
+    receipt = prepare_selection(desktop, path, ["E4", "E5"], "E4:E5")
+    assert receipt["observed"] == ["E4", "E5"]
+    assert receipt["used_name_box"] is not already_selected
+    assert desktop.actions == ([] if already_selected else [(2, "E4:E5", True), (2, "Return")])
