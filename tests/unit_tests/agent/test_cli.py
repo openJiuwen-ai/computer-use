@@ -74,6 +74,16 @@ def test_cli_startup_error_uses_stderr(tmp_path, capsys):
     assert str(path) in output.err
 
 
+def test_interactive_cli_starts_with_default_agent_dependencies(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model": "startup-test", "api_base": "http://127.0.0.1/v1", "api_key": "unused"}))
+    result = subprocess.run(
+        _cli_command(config), input="/exit\n", text=True, capture_output=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "对话 ID" in result.stdout
+
+
 def test_journal_saves_images_and_redacts_secrets(tmp_path):
     import base64
 
