@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+WINDOW_CLOSE_CONTROL_REPLACED = "window_close_control_replaced"
+
 
 def confirmed_no_requested_input(impact: Mapping[str, Any] | None) -> bool:
     """Require complete evidence that no attempt invoked the requested input."""
@@ -24,13 +26,13 @@ def confirmed_no_requested_input(impact: Mapping[str, Any] | None) -> bool:
     return True
 
 
-def format_failure(failure: Mapping[str, Any], method: str | None = None) -> str:
-    prefix = f"{method} [{failure['target']}]: " if method else ""
+def failure_effect_lines(failure: Mapping[str, Any]) -> list[str]:
+    """Describe the known effect of the operation, including preparation-only effects."""
     impact = failure.get("impact")
     attempts = (impact or {}).get("attempts", ())
     receipt = failure.get("action_receipt")
     effect = failure["effect"]
-    lines = [prefix + failure["detail"]]
+    lines = []
     if effect == "possible" and receipt is None and failure.get("scope_cleanup") is None:
         if (
             failure.get("window_lifecycle") != "closed"
@@ -44,11 +46,18 @@ def format_failure(failure: Mapping[str, Any], method: str | None = None) -> str
                 lines.append("Requested input was not dispatched.")
                 effect += " (preparation or cleanup)"
     lines.append(f"Effect: {effect}")
+    return lines
+
+
+def format_failure(failure: Mapping[str, Any], method: str | None = None) -> str:
+    prefix = f"{method} [{failure['target']}]: " if method else ""
+    lines = [prefix + failure["detail"], *failure_effect_lines(failure)]
+    receipt = failure.get("action_receipt")
     if receipt is not None:
         lines.append(f"Action [{receipt['status']}]: {receipt['target']}. {receipt['detail']}")
     if failure.get("scope_cleanup") == "unknown":
         lines.append("Scope cleanup: unknown.")
-    for index, attempt in enumerate(attempts, start=1):
+    for index, attempt in enumerate((failure.get("impact") or {}).get("attempts", ()), start=1):
         lines.append(f"Attempt {index}: input={attempt['dispatch']}; cleanup={attempt['cleanup']}.")
         if attempt.get("preparation"):
             lines.append("Preparation: " + "; ".join(attempt["preparation"]))
@@ -78,7 +87,8 @@ class ComputerUseError(Exception):
         super().__init__(format_failure(failure, method))
         self.name = "ComputerUseError"
         self._method = method
-        self.code = failure["code"]
+        self._window_close_control_replaced = failure["code"] == WINDOW_CLOSE_CONTROL_REPLACED
+        self.code = "stale_target" if self._window_close_control_replaced else failure["code"]
         self.effect = failure["effect"]
         self.target = failure["target"]
         self.detail = failure["detail"]
@@ -107,6 +117,10 @@ class ComputerUseError(Exception):
         """Render the failure's recorded effects and details."""
         return format_failure(vars(self), self._method)
 
+    def __repr__(self) -> str:
+        # Effects may be reconciled after construction. Containers also need the final facts.
+        return f"{type(self).__name__}({str(self)!r})"
+
 
 def public_error_code(code: str) -> str:
     if code in {
@@ -127,7 +141,9 @@ def public_error_code(code: str) -> str:
     }:
         return code
     return {
+        WINDOW_CLOSE_CONTROL_REPLACED: "stale_target",
         "session_mismatch": "stale_target",
+        "capture_access_unavailable": "desktop_unavailable",
         "version_mismatch": "invalid_request",
         "request_conflict": "invalid_request",
         "busy": "invalid_request",

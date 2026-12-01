@@ -72,6 +72,7 @@ const SUPPLEMENTS: &[(&str, &str)] = &[
 
 const RELATIONS: &[(&str, &str)] = &[
     ("AXChildren", "children"),
+    ("window_content_branches", "window_content_branches"),
     ("AXParent", "parent"),
     ("AXTitleUIElement", "labelled_by"),
     ("AXServesAsTitleForUIElements", "labels"),
@@ -113,6 +114,17 @@ const ACTION_KINDS: &[(&str, &str)] = &[
 ];
 
 const ROLES: &str = "application window dialog alert sheet popover group split_group scroll_area toolbar separator button toggle_button checkbox radio_button switch menu_button popup_button combo_box text_field text_area slider spinner scrollbar progress_indicator static_text heading image link document web_area list list_item tree tree_item row column cell table grid row_header column_header tab_group tab menu_bar menu_bar_item menu menu_item unknown header_item value_indicator browser ruler handle color_well date_field time_field disclosure_triangle grow_area dock_item increment_arrow decrement_arrow increment_page decrement_page";
+
+/// Some providers encode these two binary attributes as CFNumber. The raw
+/// wire facts retain the number and its native type.
+pub(crate) fn binary_flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(enabled) => Some(*enabled),
+        Value::Int(0) | Value::Float(0.0) => Some(false),
+        Value::Int(1) | Value::Float(1.0) => Some(true),
+        _ => None,
+    }
+}
 
 pub(super) fn lookup<'a>(table: &'a [(&str, &str)], key: &str) -> Option<&'a str> {
     table.iter().find(|(name, _)| *name == key).map(|(_, value)| *value)
@@ -193,6 +205,10 @@ pub(super) fn fields(node: &mut Builder<'_>) {
             node.paths.insert(name.to_owned(), at.clone());
             if let Some(value) = value {
                 match group {
+                    "states" if matches!(name, "AXEnabled" | "AXSelected") => {
+                        let normalized = binary_flag(value).map(Value::Bool).unwrap_or_else(|| value.clone());
+                        node.put(name, &keys, normalized, is_bool);
+                    },
                     "states" => node.put(name, &keys, value.clone(), is_bool),
                     "structure" => node.put(name, &keys, value.clone(), nonnegative),
                     _ if field == "description" => node.put(name, &keys, value.clone(), is_text),
@@ -495,7 +511,7 @@ pub(super) fn relation(node: &mut Builder<'_>, edge: &Value) {
     }
     let targets = edge.get("targets").and_then(Value::as_seq).unwrap_or_default();
     let gaps = edge.get("unavailablePositions").and_then(Value::as_seq).unwrap_or_default();
-    let sampled = kind == "viewport_candidates" || !gaps.is_empty();
+    let sampled = matches!(kind.as_str(), "viewport_candidates" | "window_content_branches") || !gaps.is_empty();
     let mut record = map([("kind", text(&kind)), ("targets", Value::Seq(targets.to_vec()))]);
     if node.backend == "windows" && name.starts_with("RawView") {
         set(&mut record, "view", text("raw"));

@@ -18,6 +18,7 @@ from computer_use.interaction.query.instances.membership import ancestor
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.presentation.content import DisplayText, join, template, text
 from computer_use.interaction.read.presentation.headers import ImageHeader, image_state_notes
+from computer_use.interaction.records import window_anchor
 from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.interface_images import (
     ImagePiece,
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.read.acquisition.images.capture import WindowImage
-    from computer_use.interaction.read.views.pipeline import WindowPart
+    from computer_use.interaction.read.views.window_parts import WindowPart
     from computer_use.interaction.records import UIHandle
     from computer_use.native.contracts import Binding
     from computer_use.session.image_coordinates import ImageCoordinates
@@ -223,10 +224,13 @@ class InterfaceImagePipeline:
                     for key, image in images:
                         checkpoint()
                         x, y, w, h = frames[key]
-                        # Integer image geometry is also the exact inverse used
-                        # for routing: no nominal-size / rounded-size mismatch.
-                        ix, iy = round((x - left) * scale), round((y - top) * scale)
-                        iw, ih = max(1, round(w * scale)), max(1, round(h * scale))
+                        # Round both edges in canvas space. Draw and hit-test
+                        # the same rectangle, including subpixel edge pieces.
+                        ix = min(size[0] - 1, round((x - left) * scale))
+                        iy = min(size[1] - 1, round((y - top) * scale))
+                        right = min(size[0], max(ix + 1, round((x + w - left) * scale)))
+                        bottom = min(size[1], max(iy + 1, round((y + h - top) * scale)))
+                        iw, ih = right - ix, bottom - iy
                         with Image.open(BytesIO(image.image)) as original:
                             with original.convert("RGBA").resize((iw, ih), Image.Resampling.LANCZOS) as fitted:
                                 checkpoint()
@@ -392,7 +396,7 @@ class InterfaceImagePipeline:
 
     def register(
         self, ui: UIHandle, canvas: InterfaceImage, target: Binding, summary: ImageHeader,
-        *, historical: tuple[DisplayText, ...], has_confirmed_pixels: bool,
+        *, historical: tuple[DisplayText, ...], has_confirmed_pixels: bool, retained_ref: int | None = None,
     ) -> None:
         """Retain the composite image's source windows and coordinate mapping.
 
@@ -401,6 +405,7 @@ class InterfaceImagePipeline:
                 operation.
             target: A captured source identity whose native session owns this image.
             summary: Exact displayed window identities and capture-time evidence.
+            retained_ref: Fixed native capture authority independent of current directory membership.
         """
         adapters = self.controller.adapters
         canvas.digest = hashlib.sha256(canvas.png).digest()
@@ -490,7 +495,8 @@ class InterfaceImagePipeline:
                     identities[host] = (original.surface, original.instance)
                     identities.pop(key)
             available = []
-            for ref, window in state.windows.items():
+            references = ((retained_ref, target.root_window),) if retained_ref is not None else state.windows.items()
+            for ref, window in references:
                 if window not in identities:
                     continue
                 surface, instance = identities[window]
@@ -513,7 +519,14 @@ class InterfaceImagePipeline:
 
         # UIHandle keeps the fixed observation scope separate from App state.
         # pylint: disable-next=protected-access
-        fixed_ref = next((ref for ref, key in state.windows.items() if key == ui._anchor), None)
+        fixed_ref = (
+            retained_ref
+            if retained_ref is not None
+            else next(
+                (ref for ref, key in state.windows.items() if key == window_anchor(ui)),
+                None,
+            )
+        )
         application_target = "computer.app(" + repr(str(state.selector)) + ")"
         regions = ()
         if len(canvas.pieces) > 1 and not historical:
@@ -535,7 +548,7 @@ class InterfaceImagePipeline:
                 image, state, native = value(), application(), controller()
                 image.delivered = adapters.image_delivery_epoch()
                 image.delivered_coordinates = coordinates
-                if generation > state.delivered_image_generation:
+                if retained_ref is None and generation > state.delivered_image_generation:
                     state.delivered_image = image
                     state.delivered_image_generation = generation
                 native.interfaces.windows.retain_image(state, image, generation=generation)

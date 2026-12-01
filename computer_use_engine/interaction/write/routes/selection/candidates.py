@@ -17,15 +17,13 @@ if TYPE_CHECKING:
     from computer_use.native.contracts import Facts, HostPolicy, Intent, Primitive
 
 
-def _element_intent(request: SelectionRequest, kind: str, *, platform: str | None = None) -> bool:
+def _element_intent(request: SelectionRequest, kind: str) -> bool:
     """Restrict mechanism requirements to the exact addressed element intent."""
-    if platform is not None and request.facts.platform != platform:
-        return False
     return request.intent.kind == kind and cast("Binding", request.facts.binding).node is not None
 
 
-def _physical_click_required(primitive: Primitive) -> bool:
-    """A physical requirement comes from native mechanism evidence, never host mode."""
+def _legacy_physical_click_required(primitive: Primitive) -> bool:
+    """Older drivers encode the action catalog's restriction on the pointer offer."""
     return (
         primitive.unit == "pointer_sequence"
         and primitive.supported == Knowledge.YES
@@ -36,46 +34,50 @@ def _physical_click_required(primitive: Primitive) -> bool:
     )
 
 
-def _coordinate_menu_press(request: SelectionRequest, primitive: Primitive) -> bool:
-    """Accept only the local native menu plugin's fixed action contract.
-
-    The native matcher owns menu visibility, exact hit and action equivalence.
-    This is contract plumbing, not another AX discovery or capability gate.
-    All other coordinate offers retain the existing pointer-only selection.
-    """
-    facts, intent = request.facts, request.intent
-    binding, parameters, offer = facts.binding, intent.parameters, primitive.click
-    return (
-        facts.platform == "macos"
-        and not intent.global_input
-        and intent.kind == "click"
-        and isinstance(binding, Binding)
-        and binding.capture is not None
-        and binding.surface is not None
-        and binding.node is None
-        and {"x", "y"}.issubset(parameters)
-        and set(parameters).issubset({"x", "y", "button", "count", "pointerOnly"})
-        and parameters.get("button", "left") == "left"
-        and parameters.get("count", 1) == 1
-        and not parameters.get("pointerOnly", False)
-        and primitive.unit == "native_action"
-        and primitive.channel == Channel.OBJECT
-        and primitive.action == "AXPress"
-        and offer is not None
-        and offer.route_family == "macos.coordinateMenuPress.v1"
-        and offer.delivery == "object_action"
-        and offer.interaction == "semantic"
+def _certified_click(request: SelectionRequest, primitive: Primitive, equivalence: str) -> bool:
+    """Accept the native proof only for its original binding and plain left click."""
+    binding, intent, offer = request.facts.binding, request.intent, primitive.click
+    parameters = intent.parameters
+    object_selection = (
+        equivalence in ("elementClick", "capturedPointClick") and primitive.unit == "native_selection"
+        and offer is not None and offer.delivery == "object_selection"
     )
+    if intent.kind != "click" or intent.global_input or (not isinstance(binding, Binding)):
+        return False
+    if (
+        parameters.get("button", "left") != "left"
+        or parameters.get("count", 1) != 1
+        or parameters.get("pointerOnly", False)
+    ):
+        return False
+    if primitive.unit != "native_action" and (not object_selection) or primitive.channel != Channel.OBJECT:
+        return False
+    if offer is None or offer.interaction != "semantic":
+        return False
+    if offer.delivery != "object_action" and (not object_selection) or offer.equivalence != equivalence:
+        return False
+    if equivalence == "capturedPointClick":
+        return (
+            binding.surface is not None and binding.capture is not None and binding.node is None
+            and {"x", "y"} <= parameters.keys() <= {"x", "y", "button", "count", "pointerOnly"}
+        )
+    return binding.node is not None and parameters.keys() <= {
+        "button", "count", "pointerOnly", "windowCloseControl", "windowCloseControlRecovery",
+    }
 
 
 def enumerate_intent_units(request: SelectionRequest) -> CandidateSet:
     """Collect native units whose declared intent set includes the requested operation."""
     facts, intent = request.facts, request.intent
-    candidates = [
-        p
-        for p in facts.primitives
-        if intent.kind in unit_contracts[p.unit][1] and (p.unit != "native_action" or intent.kind == "action")
-    ]
+    candidates = []
+    for primitive in facts.primitives:
+        if intent.kind not in unit_contracts[primitive.unit][1]:
+            continue
+        if primitive.unit == "native_action" and intent.kind != "action":
+            continue
+        if facts.action_intent_offers and primitive.unit == "native_selection":
+            continue
+        candidates.append(primitive)
     return CandidateSet(request, tuple(candidates))
 
 
@@ -113,7 +115,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
     # element action never qualifies just because it advertises AXPress.
     matches_key = (
         True
-        if any(key in intent.parameters for key in ("x", "fromX"))
+        if intent.parameters.get("pointerOnly") or any(key in intent.parameters for key in ("x", "fromX"))
         or (
             intent.kind == "click"
             and (intent.parameters.get("button", "left") != "left" or intent.parameters.get("count", 1) != 1)
@@ -122,23 +124,34 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
     )
     if matches_key:
         candidates = [p for p in candidates if p.channel == Channel.POINTER]
-        candidates.extend(p for p in facts.primitives if _coordinate_menu_press(request, p))
+        candidates.extend(p for p in facts.primitives if _certified_click(request, p, "capturedPointClick"))
     elif intent.kind in ("click", "openMenu"):
         actions = [p for p in facts.primitives if p.unit == "native_action" and p.action is not None]
-        name = action_for_intent(
-            facts.platform,
-            facts.native_role,
-            [p.action for p in actions],
-            facts.actions_complete,
-            intent.kind,
-            has_submenu=facts.has_submenu,
-        )
-        matches = [p for p in actions if p.action == name]
-        if len(matches) > 1:
+        if facts.action_intent_offers:
+            if intent.kind == "openMenu":
+                matches = [p for p in actions if p.satisfies_intent == "openMenu"]
+            else:
+                matches = [p for p in facts.primitives if _certified_click(request, p, "elementClick")]
+                fallbacks = [p for p in actions if _certified_click(request, p, "fallbackOnly")]
+                if len(fallbacks) == 1:
+                    candidates.extend(fallbacks)
+        else:
+            matches = [p for p in actions if _certified_click(request, p, "elementClick")]
+            if not matches:
+                name = action_for_intent(
+                    facts.platform, facts.native_role, [p.action for p in actions], facts.actions_complete,
+                    intent.kind, has_submenu=facts.has_submenu,
+                )
+                matches = [p for p in actions if p.action == name]
+        if facts.action_intent_offers and intent.kind == "click":
+            # Each candidate independently proved this exact gesture on the bound object.
+            candidates.extend(matches)
+            return CandidateSet(request, tuple(candidates))
+        if len(matches) > 1 and not candidates:
             refuse("ambiguous_target", facts, "More than one native primitive declares the selected action.")
-        # Keep the declared primitive unchanged. Python resolves semantics;
-        # the driver receives its opaque contract ID and the original intent.
-        candidates.extend(p for p in matches if p not in candidates)
+        # Duplicate action contracts do not invalidate an independent delivery for the same intent.
+        if len(matches) == 1:
+            candidates.extend(matches)
     return CandidateSet(request, tuple(candidates))
 
 
@@ -155,14 +168,11 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
             candidates = [p for p in candidates if p.channel == Channel.POINTER]
         elif intent.kind in ("insert", "replace", "paste", "key"):
             candidates = [p for p in candidates if p.unit in ("key_sequence", "clipboard_paste", "prepare_receiver")]
-    if _element_intent(request, "click"):
-        pointers = [
-            p
-            for p in candidates
-            if p.unit == "pointer_sequence" and p.supported == Knowledge.YES and "geometry" not in p.pending
-        ]
-        if any(_physical_click_required(p) for p in pointers):
-            candidates = [p for p in candidates if p.channel == Channel.POINTER]
+    if (
+        not request.facts.action_intent_offers and _element_intent(request, "click")
+        and any(_legacy_physical_click_required(p) for p in candidates)
+    ):
+        candidates = [p for p in candidates if p.channel == Channel.POINTER]
     if intent.kind == "paste":
         candidates = [p for p in candidates if p.unit in ("clipboard_paste", "prepare_receiver")]
     if intent.kind == "key":
@@ -188,6 +198,13 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
             raise KeyError(primitive.channel)
         if primitive.click is not None:
             offer = primitive.click
+            preferred_window_pointer = (
+                offer.preference_profile == "windowDirectedPreferred" and offer.delivery == "surface_pointer"
+            )
+            if preferred_window_pointer and offer.admission == "ready" and _element_intent(request, "click"):
+                # The receiver qualifies its window-local mouse route. Retain
+                # AXPress for a later selection if the mouse never dispatched.
+                channel_order = -1
             return (
                 channel_order,
                 1 if primitive.unit == "native_selection" else 0,

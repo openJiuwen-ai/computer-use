@@ -18,10 +18,11 @@ from computer_use.session.state import AppState
 class RequestScope:
     """Internal, immutable window selection plus request-local collection state."""
 
-    def __init__(self, controller, app, entry):
+    def __init__(self, controller, app, entry, ref):
         self._app = app
         self._instance = app._instance
         self._strict_window = getattr(app, "_window_title", None) is not None
+        self._window_ref = ref
         self._anchor = entry.identity.window
         self._context, self._image = None, None
         self._lookup_scopes, self._menu_only = (), False
@@ -72,7 +73,7 @@ def window_scope(controller, app, ref):
     if instance.directory is None:
         adopt(controller, app, entry.directory)
     require_identity(app, entry.identity)
-    scope = RequestScope(controller, app, entry)
+    scope = RequestScope(controller, app, entry, ref)
     controller.interfaces.windows.remember_application_selector(controller.state(app).selector, instance)
     return scope
 
@@ -103,9 +104,11 @@ async def bind_window_title(controller, app):
     # pylint: disable-next=protected-access
     if app._title_window_ref is not None:
         return
-    controller.state(app).running = RunningApplication(
-        application["id"], application["displayName"], directory["session"]
-    )
+    state = controller.state(app)
+    # A caption identifies a window, not an alias for its owner. Only the
+    # resolved application identity may be shared with other App handles.
+    state.selector = application["id"]
+    state.running = RunningApplication(application["id"], application["displayName"], directory["session"])
     adopt(controller, app, directory)
     ref = controller.interfaces.windows.reference(directory["session"], application["id"], WindowIdentity.of(item))
     if ref is None:

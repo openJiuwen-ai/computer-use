@@ -11,8 +11,8 @@ import asyncio
 from dataclasses import replace
 
 from computer_use.errors import ComputerUseError
-from computer_use.native.query.graph import UNKNOWN, NativeGraph
-from computer_use.native.semantics import RELATIONS, followed_relations, role_name
+from computer_use.native.query.graph import UNKNOWN, NativeGraph, UnavailableRelationSlots
+from computer_use.native.semantics import RELATIONS, field_value, followed_relations, role_name
 from computer_use.protocol.element_path import element_path
 
 
@@ -32,6 +32,12 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
         query = TargetQuery(port, operation, root, remaining, strict_window=strict_window)
         try:
             return await query.resolve(path), query.within
+        except UnavailableRelationSlots as error:
+            # Hints use only facts already collected by this live lookup. No
+            # missing subtree is expanded or counted as evidence of uniqueness.
+            if len(path) == 1 and isinstance(path[0], dict) and "name" in path[0]:
+                error.named_nodes = query.known_named_nodes(path[0])
+            raise
         except ComputerUseError as error:
             delay = min(0.1, deadline - asyncio.get_running_loop().time())
             if error.code != "element_not_found" or error.effect != "none" or delay <= 0:
@@ -62,6 +68,26 @@ class TargetQuery(NativeGraph):
         if strict_window:
             self.query_options["strict_window"] = True
         self.within = ()
+
+    def known_named_nodes(self, condition):
+        """Direct names only; linked labels and missing fields need an independent lookup."""
+        matches = []
+        for token, node in self.nodes.items():
+            if token in self.outside_window_nodes:
+                continue
+            name = field_value(self.platform, node, "name")
+            if self.platform != "windows" and name in (None, ""):
+                name = field_value(self.platform, node, "description")
+            if name != condition["name"]:
+                continue
+            if "role" in condition:
+                role = field_value(self.platform, node, "role")
+                if role is UNKNOWN or role_name(self.platform, role) != condition["role"]:
+                    continue
+            if "identifier" in condition and field_value(self.platform, node, "identifier") != condition["identifier"]:
+                continue
+            matches.append(token)
+        return tuple(matches)
 
     async def _name(self, token):
         if self.platform == "windows":
@@ -131,6 +157,10 @@ class TargetQuery(NativeGraph):
 
     async def _contents(self, token):
         children = list(await self._relation(token, "children"))
+        if self.platform == "macos" and token == self.root.node:
+            branches = self.edges.get((token, "window_content_branches"))
+            if branches and branches["state"] == "complete" and branches["certainty"] == "confirmed":
+                children.extend(branches["targets"])
         for kind in self.content_kinds:
             children.extend(await self._relation(token, kind, read_missing=True, optional=True))
         # Rows/cells can be shared by several content relations or span several

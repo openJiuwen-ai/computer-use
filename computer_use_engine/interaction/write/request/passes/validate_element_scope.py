@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from computer_use.interaction.query.instances.scope import refresh
+from computer_use.interaction.query.instances.scope import refresh_element_scope
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.pipeline import Contract, Effect, Pass
 
@@ -23,12 +23,10 @@ def create(*, controller: SessionController):
         deadline boundary. A closed Window is never rebound to a new one.
         """
         if request.snapshot is not None:
-            owner, snapshot = request.owner, request.snapshot
-            controller.interfaces.validate_snapshot(owner, snapshot, allow_unknown=True)
-            # UIHandle exposes the separate instance catalogue to internal pipelines.
-            # pylint: disable-next=protected-access
-            directory = await refresh(controller, owner) if owner._instance.session is not None else None
-            controller.interfaces.validate_snapshot(owner, snapshot)
+            directory = await refresh_element_scope(
+                controller, request.owner, (request.snapshot,), request.target,
+                need_accessibility=request.on_pre_input_directory is not None,
+            )
             if directory is not None and request.on_pre_input_directory is not None:
                 request.on_pre_input_directory(directory)
         return request

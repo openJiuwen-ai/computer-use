@@ -8,6 +8,7 @@ import asyncio
 import logging
 import signal
 import sys
+from uuid import UUID
 
 from computer_use.diagnostics import SDK_VERSION
 from computer_use.native.preview import latest_preview_sink
@@ -35,6 +36,7 @@ def capabilities():
         tools=types.ToolsCapability(),
         experimental={
             "computer-use-host": dict(version=1, platform=platform),
+            **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
             "computer-use-preview": dict(version=2),
             "computer-use-demo-foreground": dict(version=1),
         },
@@ -54,6 +56,7 @@ class ComputerUseServer:
         self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
+        self._closing = None
 
         @self.server.list_tools()
         async def list_tools():
@@ -113,6 +116,19 @@ class ComputerUseServer:
                 return types.CallToolResult.model_validate(result)
             if name != "computer_use":
                 raise ValueError("Unknown tool: " + name)
+            context = self.server.request_context
+            metadata = context.meta.model_dump() if context.meta is not None else {}
+            activity = metadata.get("computer-use-activity-scope")
+            scope = None
+            if activity is not None:
+                if not isinstance(activity, dict) or activity.keys() not in ({"id"}, {"id", "end"}):
+                    raise ValueError("Invalid host activity scope")
+                scope = str(UUID(activity["id"]))
+                if "end" in activity:
+                    if activity["end"] is not True or arguments:
+                        raise ValueError("Ending host activity accepts no code")
+                    result = await self._execution_session(context).end_activity_scope(scope)
+                    return types.CallToolResult.model_validate(result)
             # Validate UTF-16 lengths consistently with the existing protocol;
             # the SDK's JSON Schema validation uses Python character counts.
             arguments = dict(arguments)
@@ -121,26 +137,7 @@ class ComputerUseServer:
             args = _input.parse(arguments)
             if not trim(args["code"]):
                 raise ValueError("code must not be blank")
-            context = self.server.request_context
-            client = context.session.client_params
-            experimental = client.capabilities.experimental or {} if client is not None else {}
-            if self.session is None:
-
-                async def preview(event):
-                    notice = types.ServerNotification.model_construct(
-                        root=types.Notification(method="notifications/computer-use/preview", params=event)
-                    )
-                    await context.session.send_notification(notice)
-
-                self.session = ExecutionSession(
-                    45000,
-                    latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
-                    _supports(experimental, "computer-use-demo-foreground", 1)
-                    and experimental["computer-use-demo-foreground"].get("enabled") is True,
-                    allow_global_input=self.allow_global_input,
-                    banner=self._banner,
-                )
-            metadata = context.meta.model_dump() if context.meta is not None else {}
+            session = self._execution_session(context)
             progress_token = metadata.get("progressToken")
             progress = 0
 
@@ -154,17 +151,46 @@ class ComputerUseServer:
                 except Exception:
                     _LOG.debug("Progress notification could not be delivered.", exc_info=True)
 
-            result = await self.session.execute(
+            result = await session.execute(
                 args["code"],
                 title=args.get("title"),
+                **({"activity_scope": scope} if scope is not None else {}),
                 on_progress=report_progress if progress_token is not None else None,
             )
             return types.CallToolResult.model_validate(result)
 
+    def _execution_session(self, context):
+        if self.session is None:
+            if self._closing is not None:
+                raise ValueError("Execution session is closed.")
+            client = context.session.client_params
+            experimental = client.capabilities.experimental or {} if client is not None else {}
+
+            async def preview(event):
+                notice = types.ServerNotification.model_construct(
+                    root=types.Notification(method="notifications/computer-use/preview", params=event)
+                )
+                await context.session.send_notification(notice)
+
+            self.session = ExecutionSession(
+                45000,
+                latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
+                _supports(experimental, "computer-use-demo-foreground", 1)
+                and experimental["computer-use-demo-foreground"].get("enabled") is True,
+                allow_global_input=self.allow_global_input,
+                banner=self._banner,
+            )
+        return self.session
+
     async def close(self):
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        await asyncio.shield(self._closing)
+
+    async def _close(self):
         try:
             if self.session is not None:
-                await asyncio.shield(self.session.close())
+                await self.session.close()
         finally:
             if self._banner is not None:
                 await self._banner.close()

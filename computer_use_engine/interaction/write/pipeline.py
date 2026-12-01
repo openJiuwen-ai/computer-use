@@ -9,10 +9,10 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, cast
 
-from computer_use.errors import ComputerUseError
+from computer_use.errors import WINDOW_CLOSE_CONTROL_REPLACED, ComputerUseError
 from computer_use.identity import FrozenRecord, freeze_result
 from computer_use.interaction.control import scope_control
-from computer_use.interaction.write.impact import action_impact, invoked_ax_menu_target
+from computer_use.interaction.write.impact import action_impact, invoked_menu_target
 from computer_use.interaction.write.model import OpenedWrite
 from computer_use.interaction.write.passes.complete_empty_input import stage as complete_empty_input
 from computer_use.interaction.write.passes.format_write_result import stage as format_write_result
@@ -167,8 +167,11 @@ class WritePipeline:
             if isinstance(caught, asyncio.CancelledError):
                 error = caught
             elif isinstance(caught, ComputerUseError):
+                # Preserve native replacement evidence through the public error projection.
+                # pylint: disable-next=protected-access
+                code = WINDOW_CLOSE_CONTROL_REPLACED if caught._window_close_control_replaced else caught.code
                 error = failure(
-                    caught.code,
+                    code,
                     caught.target,
                     caught.detail,
                     self.state.dispatched,
@@ -194,11 +197,9 @@ class WritePipeline:
             if isinstance(error, ComputerUseError) and intent.kind == "openMenu":
                 # Internal dispatch evidence preserves the invoked menu target for failure observation.
                 # pylint: disable-next=protected-access
-                error._invoked_menu_target = invoked_ax_menu_target(self.state)
+                error._invoked_menu_target = invoked_menu_target(self.state)
             if self.app_change_baseline is not None:
                 error.app_change_baseline = self.app_change_baseline
-            if error is caught:
-                raise
             if self.completed_receipt is not None and self.native.calls.retired:
                 # The Gate accepted the original input before finish failed.
                 # Keep resource finalization separate from the input cleanup.
@@ -213,6 +214,8 @@ class WritePipeline:
                     }
                 )
                 error.scope_cleanup = "unknown"
+            if error is caught:
+                raise
             for note in getattr(caught, "__notes__", ()):
                 error.add_note(note)
             raise error from caught
