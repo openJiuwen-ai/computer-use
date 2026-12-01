@@ -50,16 +50,16 @@ import Foundation
     private func releasePending() {
         let pending = held.reversed()
         held.removeAll()
-        guard !pending.isEmpty else { return }
-        // Ordinary focus/window validation may now fail; release only requires
-        // the original delivery process. Never release into a recycled PID.
-        guard canRelease() else {
-            releaseUnconfirmed = true
-            skipped()
-            return
+        for event in pending {
+            // The process can exit between two releases in the same chord.
+            guard canRelease() else {
+                releaseUnconfirmed = true
+                skipped()
+                return
+            }
+            postRelease(event)
+            released = true
         }
-        for event in pending { postRelease(event) }
-        released = true
     }
 
     func run<Value>(_ operation: @MainActor () async throws -> Value) async throws -> Value {

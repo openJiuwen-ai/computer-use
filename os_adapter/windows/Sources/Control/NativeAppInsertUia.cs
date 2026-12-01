@@ -15,7 +15,7 @@ namespace ComputerUse.Windows
                     return this;
                 }
             }
-            NativeKeyboardState ReadPinnedInsertProperties(Request request)
+            NativeKeyboardState ReadPinnedInsertProperties(Request request, bool nativeTextEditor)
             {
                 if (element == null)
                     return null; // Retain native-only evidence; never upgrade by rediscovery.
@@ -23,7 +23,8 @@ namespace ComputerUse.Windows
                 var sample =
                     new NativeKeyboardState { Role = properties.Role == null ? null : properties.Role.ProgrammaticName,
                                               Enabled = properties.Enabled };
-                if (role == ControlType.Edit)
+                // App may have a focused action control whose read-only value describes its label.
+                if (nativeTextEditor || properties.Role == ControlType.Edit)
                     ReadTextCapability(element, sample, request, false);
                 return sample;
             }
@@ -34,15 +35,14 @@ namespace ComputerUse.Windows
                     () =>
                     {
                         Validate(request);
-                        var actual = ReadPinnedInsertProperties(request);
+                        var actual = ReadPinnedInsertProperties(request, selectionMechanism != null || directedCharacters);
                         if (actual != null &&
-                            (actual.Role != (role == null ? null : role.ProgrammaticName) || actual.Enabled == false ||
-                             role == ControlType.Edit && (actual.TextWritable == false ||
-                                                          (selectionMechanism != null || directedCharacters) &&
-                                                              (actual.Enabled != true || actual.TextWritable != true))))
+                            (actual.Enabled == false || actual.TextWritable == false ||
+                             (selectionMechanism != null || directedCharacters) &&
+                                 (actual.Enabled != true || actual.TextWritable != true)))
                             throw new Failure(
                                 "input_unavailable",
-                                "the retained App recipient changed role, enabled or writable permission");
+                                "the retained App recipient lost its enabled or writable permission");
                         // Dynamic provider reads precede fresh focus and the final
                         // native queue. The returned role still describes the App.
                         ValidateDispatchReceiver(request);

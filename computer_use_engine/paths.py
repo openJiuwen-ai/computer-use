@@ -19,6 +19,7 @@ _LOG = logging.getLogger(__name__)
 
 LINUX_RUNTIME = Path("os_adapter/linux/.build/runtime")
 _MACOS_DRIVER = Path("os_adapter/macos/.build/Jiuwen CUA.app/Contents/MacOS/computer-use-driver")
+MACOS_PARENT_DRIVER = Path("os_adapter/macos/.build/parent/computer-use-driver")
 _WINDOWS_BUILD = Path("os_adapter/windows/.build")
 _WINDOWS_DRIVER = "computer-use-driver.exe"
 _WINDOWS_CAPTURE = "computer-use-capture.exe"
@@ -245,6 +246,16 @@ def repository_root():
                 primary_error.add_note(f"Could not remove staged runtime {temporary}: {cleanup_error}")
 
 
+def macos_parent_driver_enabled(root: Path) -> bool:
+    """Opt in to the direct executable from a macOS source checkout."""
+    return (
+        os.environ.get("COMPUTER_USE_MACOS_DRIVER") == "parent"
+        and (root / "pyproject.toml").is_file()
+        and (root / "os_adapter/macos/Package.swift").is_file()
+        and not (root / "backend.json").is_file()
+    )
+
+
 def native_driver(platform=None, root=None):
     platform = platform or sys.platform
     check_frozen_windows_bundle = root is None and platform == sys.platform == "win32" and getattr(sys, "frozen", False)
@@ -264,7 +275,8 @@ def native_driver(platform=None, root=None):
                 return {"command": str(bundled), "args": []}
     root = Path(root) if root is not None else repository_root()
     if platform == "darwin":
-        return dict(command=str(root / _MACOS_DRIVER), args=[])
+        driver = MACOS_PARENT_DRIVER if macos_parent_driver_enabled(root) else _MACOS_DRIVER
+        return {"command": str(root / driver), "args": []}
     if platform == "linux":
         if (root / LINUX_RUNTIME / "__main__.py").is_file():
             # CPython adds the entry directory itself to the import path, including with -I.

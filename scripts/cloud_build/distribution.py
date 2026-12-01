@@ -70,7 +70,7 @@ def fingerprint(root, target):
     for name in source_names:
         path = native / name
         if path.is_dir():
-            inputs.extend(p for p in path.rglob("*") if p.suffix in (".swift", ".cs", ".py") and p.is_file())
+            inputs.extend(p for p in path.rglob("*") if p.suffix in (".swift", ".m", ".h", ".cs", ".py") and p.is_file())
         else:
             inputs.append(path)
     if system != "linux":
@@ -183,6 +183,7 @@ def _assemble_platform(source, archive, staging, target, *, python_tag="cp311"):
     if tag is None:
         raise ValueError(f"Unknown wheel platform: {target}")
     environment = {**os.environ, "COMPUTER_USE_BACKEND_DIR": str(payload)}
+    environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
     environment.pop("COMPUTER_USE_BACKEND_ARCHIVE", None)
     environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
     sdk = runpy.run_path(str(source / "scripts/sdk_native.py"))

@@ -38,9 +38,10 @@ namespace ComputerUse.Windows
                     new Failure("input_unavailable", "the operation already retained a different text recipient"));
             appInsertRecipient = recipient;
         }
+        internal NativeInputContract UnavailableScrollPattern;
         bool legacyDispatched;
         internal bool SelectionPreparationStarted;
-        internal readonly bool ClickV1;
+        internal readonly bool ClickV1, ClickEquivalence, IntentEvidence, ActionIntentOffers;
         internal readonly NativeClickProgress Click;
         // Legacy units retain their original terminal flag. Negotiated clicks
         // distinguish an unresolved call from the system's acceptance evidence.
@@ -89,12 +90,16 @@ namespace ComputerUse.Windows
         internal readonly Dictionary<string, NativeInputContract> Contracts =
             new Dictionary<string, NativeInputContract>();
         internal NativeWriteOperation(Dictionary<string, object> original, Dictionary<string, object> intent,
-                                      bool clickV1 = false)
+                                      bool clickV1 = false, bool clickEquivalence = false, bool intentEvidence = false,
+                                      bool actionIntentOffers = false)
         {
             Original = new Dictionary<string, object>(original);
             Intent = Wire.Obj("kind", intent["kind"], "parameters",
                               new Dictionary<string, object>(Wire.Object(intent["parameters"])));
+            IntentEvidence = intentEvidence;
+            ActionIntentOffers = actionIntentOffers;
             ClickV1 = clickV1;
+            ClickEquivalence = clickV1 && clickEquivalence;
             if (clickV1)
                 Click = new NativeClickProgress();
         }

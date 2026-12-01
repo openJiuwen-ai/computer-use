@@ -12,7 +12,15 @@ struct NativeObservationJSON {
     private var doubleTokens = [UInt64: Data]()
     private var readFragments = [ObjectIdentifier: Data]()
     private var batchIssueFragments = [ObjectIdentifier: Data]()
-    init(prefix: [UInt8], capacity: Int = 4096) {
+    private let sharedRelations: [NativeObservationEncoding.RelationReadTemplate]
+    private let sharedRelationIndices: [ObjectIdentifier: Int]
+
+    init(prefix: [UInt8], capacity: Int = 4096,
+         sharedRelations: [NativeObservationEncoding.RelationReadTemplate] = []) {
+        self.sharedRelations = sharedRelations
+        sharedRelationIndices = Dictionary(uniqueKeysWithValues: sharedRelations.enumerated().map {
+            (ObjectIdentifier($0.element), $0.offset)
+        })
         bytes = prefix
         bytes.reserveCapacity(capacity)
     }
@@ -40,6 +48,10 @@ struct NativeObservationJSON {
         }
         literal("],\"platform\":\"macos\",\"read\":")
         try append(observation.read)
+        if !sharedRelations.isEmpty {
+            literal(",\"readMetadata\":")
+            try append(sharedRelations.map(\.record))
+        }
         literal(",\"roots\":")
         try append(observation.roots)
         literal(",\"session\":")
@@ -108,7 +120,14 @@ struct NativeObservationJSON {
         case .record(let value):
             try append(value)
         case .relationTemplate(let template):
-            try appendReadFragment(template.record, identity: ObjectIdentifier(template))
+            let identity = ObjectIdentifier(template)
+            if let index = sharedRelationIndices[identity] {
+                literal("{\"metadataRead\":")
+                unsigned(UInt64(index))
+                bytes.append(125)
+            } else {
+                try appendReadFragment(template.record, identity: identity)
+            }
         case .issueTemplate(let template):
             try appendReadFragment(template.read, identity: ObjectIdentifier(template))
         case .acquiredBatch:

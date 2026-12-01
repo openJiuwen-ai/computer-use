@@ -10,8 +10,8 @@ from ..model import SelectedClickPlan
 
 def resolve_click_plan(operation, command, action, pointer, element_pointer):
     require(
-        operation.click_contract == "v1" and operation.intent["kind"] == "click",
-        "Native click v1 requires an explicitly enabled click operation.",
+        operation.click_contract is not None and operation.intent["kind"] == "click",
+        "Native click requires an explicitly enabled click operation.",
     )
     require(
         command["kind"] in ("native_action", "pointer_sequence"),
@@ -27,6 +27,12 @@ def resolve_click_plan(operation, command, action, pointer, element_pointer):
         "stale_target",
     )
     offer = contract["click"]
+    if command["kind"] == "native_action" and operation.action_intent_offers:
+        require(
+            offer.get("equivalence") == "elementClick" and offer["admission"] == "ready",
+            "The selected AT-SPI action does not implement this click.",
+            "input_unavailable",
+        )
     unit = (
         action
         if command["kind"] == "native_action"

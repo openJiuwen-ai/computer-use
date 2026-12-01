@@ -6,6 +6,8 @@ import Foundation
 /// inclusive and may overlap; summing phases does not give total request time.
 @MainActor final class NativeMetrics {
     static let spansEnabled = ProcessInfo.processInfo.environment["COMPUTER_USE_DIAGNOSE_NATIVE_WORK"] == "1"
+    // Leave room for the aggregate fields in the host's 64 KiB diagnostic line.
+    private static let maximumSpansPerLine = 384
 
     enum Phase: String {
         case windowPreparation, keyboardPreparation, focusPreparation, editorResolution
@@ -16,11 +18,11 @@ import Foundation
         case sharingStreamStart, sharingStreamStop
         case appObserverRegistration, appObserverWait
         case clickPlan, clickPreparation, clickTargetValidation, clickViewportSampling, clickDispatch, clickRelease
-        case readPublication
+        case readPublication, observationLineEncoding, observationFallbackReply
         case captureJoin
         case capturePermissionPreflight, captureStartupScope, captureTargetResolution, captureDocumentIdentity
         case captureWindowHint, captureRetryScope
-        case readCatalogue, readAttributes, readIdentityFallback, readSubtreePrefetch
+        case readCatalogue, readAttributes, readIdentityFallback, readSubtreePrefetch, readRelations, readActions
         case inputQueryResolution, inputRouteSampling, inputContractRegistration, inputContextEncoding
     }
     enum Counter: String {
@@ -29,6 +31,7 @@ import Foundation
         case sharingStreamReuse
         case editorForwardOnlyLink, editorHandoff, collectionEditorHandoff, capabilityQuery
         case readPrefetchedRow, readBatchedSingleRelations
+        case hostedPointerSearch, hostedPointerRead
     }
     struct Interval {
         let owner: NativeMetrics
@@ -48,12 +51,12 @@ import Foundation
 
     init(
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        retainSpans: Bool = spansEnabled, spanLimit: Int = 2048
+        retainSpans: Bool = spansEnabled, spanLimit: Int = maximumSpansPerLine
     ) {
         self.clock = clock
         self.started = clock()
         self.retainsSpans = retainSpans
-        self.spanLimit = max(0, spanLimit)
+        self.spanLimit = min(max(0, spanLimit), Self.maximumSpansPerLine)
     }
     func start(_ phase: Phase) -> Interval? { closed ? nil : Interval(owner: self, phase: phase, started: clock()) }
 
@@ -65,6 +68,15 @@ import Foundation
         let interval = metrics.start(phase)
         defer { interval?.end() }
         return try body()
+    }
+
+    static func measureDiagnosticAsync<Value>(
+        _ phase: Phase, body: @MainActor () async throws -> Value
+    ) async rethrows -> Value {
+        guard let metrics = RequestDiagnostics.metrics, metrics.retainsSpans else { return try await body() }
+        let interval = metrics.start(phase)
+        defer { interval?.end() }
+        return try await body()
     }
 
     func count(_ counter: Counter) { if !closed { counters[counter, default: 0] += 1 } }

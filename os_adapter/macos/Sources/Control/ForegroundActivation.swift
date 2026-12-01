@@ -108,7 +108,8 @@ enum ForegroundActivation {
     /// request; stopping it cannot undo that request or authorize a replay.
     @MainActor static func request(
         _ target: BackgroundTarget, check: @escaping @MainActor () throws -> Void,
-        onCleanupUnknown: @escaping @MainActor () -> Void = {}, executable: URL? = Bundle.main.executableURL
+        onCleanupUnknown: @escaping @MainActor () -> Void = {}, executable: URL? = Bundle.main.executableURL,
+        stage: NativeInputActivity.Stage = .cleanup
     ) async throws -> Receipt {
         try check()
         guard let identity = target.capturedProcessIdentity, let executable else {
@@ -119,12 +120,12 @@ enum ForegroundActivation {
         let text = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
         return try await run(
             request: request, executable: executable, arguments: [argument, text], check: check,
-            onCleanupUnknown: onCleanupUnknown)
+            onCleanupUnknown: onCleanupUnknown, stage: stage)
     }
 
     @MainActor static func run(
         request: Request, executable: URL, arguments: [String], check: @escaping @MainActor () throws -> Void,
-        onCleanupUnknown: @escaping @MainActor () -> Void = {}
+        onCleanupUnknown: @escaping @MainActor () -> Void = {}, stage: NativeInputActivity.Stage = .cleanup
     ) async throws -> Receipt {
         let child = Process(), output = Pipe()
         child.executableURL = executable
@@ -133,10 +134,10 @@ enum ForegroundActivation {
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
         try check()
-        NativeForegroundRestorationScope.current?.willActivate()
+        if stage == .cleanup { NativeForegroundRestorationScope.current?.willActivate() }
         let activity = NativeInputActivity.begin(
             device: .focus, transport: .activation, mechanism: "NSRunningApplication.activate", pid: request.pid,
-            stage: .preparation)
+            stage: stage)
         var invoked: Bool?
         var accepted: Bool?
         defer { activity?.returned(nativeInvoked: invoked, accepted: accepted) }

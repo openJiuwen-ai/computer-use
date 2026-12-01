@@ -31,13 +31,15 @@ import ApplicationServices
     /// Point queries have one implementation; their caller owns whether the
     /// result describes a window hit or supplies optional content routing.
     static func pointHit(at point: CGPoint, application pid: pid_t? = nil) -> PointHit {
+        pointHit(at: point, in: pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide())
+    }
+
+    static func pointHit(at point: CGPoint, in root: AXUIElement) -> PointHit {
         guard point.x.isFinite, point.y.isFinite, abs(point.x) <= Double(Float.greatestFiniteMagnitude),
             abs(point.y) <= Double(Float.greatestFiniteMagnitude)
         else { return .init(status: .illegalArgument, element: nil) }
         var hit: AXUIElement?
-        let status = AXUIElementCopyElementAtPosition(
-            pid.map(AXUIElementCreateApplication) ?? AXUIElementCreateSystemWide(),
-            Float(point.x), Float(point.y), &hit)
+        let status = AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit)
         return .init(status: status, element: status == .success ? hit : nil)
     }
 
@@ -110,14 +112,28 @@ import ApplicationServices
         return .init(result: result, window: nil)
     }
 
-    static func row(_ raw: [String: Any]) -> NativeInputWindowHit.PublicWindow? {
+    struct CatalogueWindow {
+        let id: CGWindowID
+        let pid: pid_t
+        let frame: CGRect?
+
+        var mapping: NativeInputWindowHit.PublicWindow? {
+            frame.map { .init(id: id, pid: pid, frame: $0) }
+        }
+    }
+
+    /// Ownership survives a missing or unusable bounds field in the same record.
+    static func catalogueWindow(_ raw: [String: Any]) -> CatalogueWindow? {
         guard let id = (raw[kCGWindowNumber as String] as? NSNumber)?.uint32Value, id != 0,
-            let pid = (raw[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 0,
-            let bounds = raw[kCGWindowBounds as String] as? [String: Any],
+            let pid = (raw[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+        guard let bounds = raw[kCGWindowBounds as String] as? [String: Any],
             let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
             [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite), frame.width > 0,
-            frame.height > 0
-        else { return nil }
+            frame.height > 0 else { return .init(id: id, pid: pid, frame: nil) }
         return .init(id: id, pid: pid, frame: frame)
+    }
+
+    static func row(_ raw: [String: Any]) -> NativeInputWindowHit.PublicWindow? {
+        catalogueWindow(raw)?.mapping
     }
 }

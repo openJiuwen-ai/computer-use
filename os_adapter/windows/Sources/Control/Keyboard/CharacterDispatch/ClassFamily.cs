@@ -1,26 +1,40 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
-using System.Text.RegularExpressions;
 
 namespace ComputerUse.Windows
 {
-    // Control-family evidence, not a claim that managed/native WndProc cannot
-    // override character handling. Unknown framework/class versions stay old-route.
     internal sealed class NativeCharacterClassEvidence
     {
-        internal string NativeClass, RealClass, Framework;
+        internal string NativeClass, RealClass;
+        internal uint StandardClassIndex;
         internal bool Unicode;
+        internal bool SystemEdit
+        {
+            get { return String.Equals(RealClass, "Edit", StringComparison.OrdinalIgnoreCase); }
+        }
+        internal bool Edit
+        {
+            get { return StandardClassIndex == 65536 + 4 || StandardClassIndex == 0 && SystemEdit; }
+        }
+        internal bool RichEdit20
+        {
+            get {
+                // OLEACC class index 30 identifies the Unicode RichEdit 2.0 family.
+                // The native message IDs for paragraph queries apply to this family.
+                return StandardClassIndex == 65536 + 30 || StandardClassIndex == 0 &&
+                       (String.Equals(RealClass, "RichEdit20W", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(RealClass, "RICHEDIT50W", StringComparison.OrdinalIgnoreCase));
+            }
+        }
     }
     internal sealed class NativeCharacterClassFamily
     {
-        internal readonly string Kind, NativeClass, RealClass, Framework;
-        internal NativeCharacterClassFamily(string kind, NativeCharacterClassEvidence evidence)
+        internal readonly string NativeClass, RealClass;
+        internal NativeCharacterClassFamily(NativeCharacterClassEvidence evidence)
         {
-            Kind = kind;
             NativeClass = evidence.NativeClass;
             RealClass = evidence.RealClass;
-            Framework = evidence.Framework;
         }
     }
     internal sealed class NativeCharacterClassResolution
@@ -31,34 +45,14 @@ namespace ComputerUse.Windows
     }
     internal static class NativeCharacterClasses
     {
-        // NativeWindow.WindowClass.GetFullClassName: supported WinForms 10
-        // EDIT family only, not an arbitrary prefix or RichEdit/Combo family.
-        static readonly Regex WinFormsEdit =
-            new Regex(@"\AWindowsForms10\.EDIT\.app\.[0-9]+\.[0-9a-f]+_r[0-9]+_ad[0-9]+\z",
-                      RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         internal static NativeCharacterClassResolution Resolve(NativeCharacterClassEvidence evidence)
         {
-            string reason;
-            if (evidence == null)
-                reason = "native class evidence unavailable";
-            else if (!evidence.Unicode)
-                reason = "native recipient is not a Unicode window";
-            else if (String.IsNullOrEmpty(evidence.NativeClass) || String.IsNullOrEmpty(evidence.RealClass) ||
-                     evidence.NativeClass != evidence.RealClass)
-                reason = "native class and real class do not agree";
-            else if (String.Equals(evidence.NativeClass, "Edit", StringComparison.OrdinalIgnoreCase) &&
-                     evidence.Framework == "Win32")
-                return new NativeCharacterClassResolution { Family =
-                                                                new NativeCharacterClassFamily("win32Edit", evidence),
-                                                            Reason = "confirmed Unicode Win32 Edit family" };
-            else if (WinFormsEdit.IsMatch(evidence.NativeClass) && evidence.Framework == "WinForm")
+            if (evidence != null && evidence.Unicode && evidence.Edit &&
+                !String.IsNullOrEmpty(evidence.NativeClass) && !String.IsNullOrEmpty(evidence.RealClass))
                 return new NativeCharacterClassResolution {
-                    Family = new NativeCharacterClassFamily("winFormsEdit", evidence),
-                    Reason = "confirmed Unicode WinForms EDIT family; application character handling retained"
+                    Family = new NativeCharacterClassFamily(evidence), Reason = "confirmed Unicode Edit message class"
                 };
-            else
-                reason = "unsupported or unknown native class/framework family";
-            return new NativeCharacterClassResolution { Reason = reason };
+            return new NativeCharacterClassResolution { Reason = "the HWND does not declare the Unicode Edit message class" };
         }
         // One optional initial query, no retry. The adapter preserves explicit
         // object-unavailable errors; caller cancellation/deadline propagate here.
@@ -75,17 +69,15 @@ namespace ComputerUse.Windows
             {
                 request.Check();
                 return new NativeCharacterClassResolution { Error = error,
-                                                            Reason = "initial class/framework query failed: " +
+                                                            Reason = "initial Edit class query failed: " +
                                                                      error.GetType().Name + ": " + error.Message };
             }
         }
         internal static void RequireCurrent(NativeCharacterClassFamily original, NativeCharacterClassEvidence current)
         {
-            if (original == null || current == null || !current.Unicode ||
-                original.NativeClass != current.NativeClass || original.RealClass != current.RealClass ||
-                original.Framework != current.Framework)
-                throw new Failure("input_unavailable",
-                                  "the original character recipient class/framework changed; no alternate route used");
+            RequireNative(original, current);
+            if (!current.Edit)
+                throw new Failure("input_unavailable", "the original HWND no longer declares the Edit message class");
         }
         internal static void RequireNative(NativeCharacterClassFamily original, NativeCharacterClassEvidence current)
         {

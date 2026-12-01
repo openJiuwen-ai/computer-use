@@ -35,6 +35,7 @@ namespace ComputerUse.Windows
         // Read-only geometry for a candidate capture projection. Only the
         // selected execution freezes it; these facts grant no later authority.
         internal NativeCapturedWindowFrame CurrentWindowBounds;
+        internal bool MinimizedCapture;
         internal NativePointerPoint? ProjectedPoint;
     }
     internal sealed class NativePointerClickTiming
@@ -53,6 +54,8 @@ namespace ComputerUse.Windows
                                 NativePointerGestureIntent gesture, bool dragging, Request r);
         void RequireIdle(Request r);
         void Activate(NativePointerState state, Request r);
+        bool CursorAt(NativePointerPoint point);
+        Action<Request> WheelMovePacing(NativePointerPoint point);
         int Send(NativePointerEvent[] events);
     }
 
@@ -72,13 +75,14 @@ namespace ComputerUse.Windows
         internal NativeCaptureGeometry Bounds, WindowBounds, Canvas;
         internal string Layout;
         internal NativeElementHit Hit = new NativeElementHit(NativeElementHitKind.NotSampled);
+        internal bool RequiresConfirmedHit;
         internal bool GeometryDeferred;
         internal bool VisibilityDeferred;
     }
 
     internal interface INativeElementPointerProvider
     {
-        NativeElementPointerTarget Element(Dictionary<string, object> target, string[] within, Request r);
+        NativeElementPointerTarget Element(Dictionary<string, object> target, string[] within, Request r, bool exactHit = false);
         NativePointerState ReadElement(Dictionary<string, object> target, string[] within,
                                        NativeElementPointerTarget point, NativePointerGestureIntent gesture, Request r);
     }
@@ -91,6 +95,7 @@ namespace ComputerUse.Windows
     internal sealed class NativePointerPlan
     {
         internal NativePointerCapture Capture;
+        internal NativeCaptureGeometry Screen;
         internal NativeCapturedPointerFrame CapturedFrame;
         internal NativeElementPointerTarget Element;
         internal NativePointerPoint[] Points;
@@ -99,6 +104,7 @@ namespace ComputerUse.Windows
         internal int Count, Amount;
         internal object DispatchRecipient;
         internal bool NaturalActivation;
+        internal Action<Request> CheckScrollViewport;
         internal NativeClickOcclusion Occlusion;
         internal int PointCount { get { return CapturedFrame == null ? Points.Length : CapturedFrame.Count; } }
         internal NativePointerPoint Point(int index)
@@ -113,19 +119,25 @@ namespace ComputerUse.Windows
         }
         internal NativePointerEvent Move(int index)
         {
-            var p = Element == null ? Capture.Normalize(Point(index))
-                                    : NativePointerCapture.Normalize(Point(index), Element.Canvas);
+            var p = Capture != null ? Capture.Normalize(Point(index))
+                                    : NativePointerCapture.Normalize(Point(index), Element != null ? Element.Canvas : Screen);
             return new NativePointerEvent(0xc001, p.X, p.Y);
         }
     }
 
     // One requested physical sequence. Common route selection and retry policy
     // remain in Python; this unit owns dispatch accounting and paired release.
-    internal sealed class NativePointer
+    internal sealed partial class NativePointer
     {
         readonly INativePointerProvider provider;
         readonly NativePointerClickHistory clicks = new NativePointerClickHistory();
         internal bool SupportsDesktop { get; private set; }
+        internal bool SupportsGlobal { get { return provider is INativeGlobalPointer; } }
+
+        internal static bool PaceWheelAcrossWindows(uint? routing, IntPtr before, IntPtr destination)
+        {
+            return routing == 2 && before != IntPtr.Zero && destination != IntPtr.Zero && before != destination;
+        }
 
         internal bool SupportsElements
         {
@@ -151,13 +163,18 @@ namespace ComputerUse.Windows
             // Lazy Element queries begin with the fixed window and resolve
             // their node inside that same operation before inspection.
             return SupportsElements && target["surface"] != null && target["capture"] == null &&
-                   (string)intent["kind"] == "click";
+                   ((string)intent["kind"] == "click" || (string)intent["kind"] == "scroll");
         }
 
         internal void Validate(Dictionary<string, object> intent, Dictionary<string, object> target)
         {
             if (ElementIntent(intent, target))
             {
+                if ((string)intent["kind"] == "scroll")
+                {
+                    NativeScroll.Validate(intent);
+                    return;
+                }
                 var options = Wire.Object(intent["parameters"]);
                 Wire.Keys(options, "", "button,count");
                 if (options.ContainsKey("button") &&
@@ -170,11 +187,17 @@ namespace ComputerUse.Windows
 
             if (target["node"] != null)
                 throw new Failure("invalid_request", "image input cannot select an accessibility element");
+            ValidateParameters(intent, false);
+        }
+
+        internal static void ValidateParameters(Dictionary<string, object> intent, bool global)
+        {
             string kind = (string)intent["kind"];
             var p = Wire.Object(intent["parameters"]);
             if (kind == "click")
             {
-                Wire.Keys(p, "x,y", "button,count");
+                Wire.Keys(p, "x,y", global ? "button,count" : "button,count,pointerOnly");
+                if (p.ContainsKey("pointerOnly")) Wire.Bool(p, "pointerOnly");
                 if (p.ContainsKey("button") && !new[] { "left", "middle", "right" }.Contains(Wire.Str(p, "button")))
                     throw new Failure("invalid_request", "invalid pointer button");
                 if (p.ContainsKey("count"))
@@ -196,7 +219,7 @@ namespace ComputerUse.Windows
                                                : new[] { "x", "y" }
 
             )
-                Wire.Num(p, key, 0, 4096);
+                Wire.Num(p, key, global ? Int32.MinValue : 0, global ? Int32.MaxValue : 4096);
         }
 
         NativePointerPlan Plan(NativeWriteOperation operation, Dictionary<string, object> target, Request r)
@@ -207,20 +230,24 @@ namespace ComputerUse.Windows
             string kind = (string)operation.Intent["kind"];
             var start = image.Point(Convert.ToDouble(p[kind == "drag" ? "fromX" : "x"]),
                                     Convert.ToDouble(p[kind == "drag" ? "fromY" : "y"]));
+            var end = kind == "drag" ? image.Point(Convert.ToDouble(p["toX"]), Convert.ToDouble(p["toY"])) : start;
+            var plan = GesturePlan(kind, p, start, end);
+            foreach (var point in plan.Points)
+                image.RequireCapturedPoint(point);
+            plan.Capture = image;
+            return plan;
+        }
+
+        internal static NativePointerPlan GesturePlan(string kind, Dictionary<string, object> p,
+                                                      NativePointerPoint start, NativePointerPoint end)
+        {
             var points = new List<NativePointerPoint> { start };
             if (kind == "drag")
-            {
-                var end = image.Point(Convert.ToDouble(p["toX"]), Convert.ToDouble(p["toY"]));
                 for (int i = 1; i <= 24; i++)
-                    points.Add(new NativePointerPoint(start.X + (int)Math.Round((end.X - start.X) * i / 24.0),
-                                                      start.Y + (int)Math.Round((end.Y - start.Y) * i / 24.0)));
-            }
-
-            foreach (var point in points)
-                image.RequireCapturedPoint(point); // Local image bounds; current projection is checked below.
+                    points.Add(new NativePointerPoint((int)(start.X + Math.Round(((double)end.X - start.X) * i / 24)),
+                                                      (int)(start.Y + Math.Round(((double)end.Y - start.Y) * i / 24))));
             string button = p.ContainsKey("button") ? (string)p["button"] : "left";
-            var plan = new NativePointerPlan { Capture = image,
-                                               Points = points.ToArray(),
+            var plan = new NativePointerPlan { Points = points.ToArray(),
                                                Kind = kind,
                                                Down = button == "left"    ? 2u
                                                       : button == "right" ? 8u
@@ -249,20 +276,11 @@ namespace ComputerUse.Windows
             if (ElementIntent(operation.Intent, target))
             {
                 Validate(operation.Intent, target);
-                var element = ((INativeElementPointerProvider)provider).Element(target, within, r);
+                string kind = (string)operation.Intent["kind"];
+                var element = ((INativeElementPointerProvider)provider).Element(target, within, r, exactHit: kind == "scroll");
                 var options = Wire.Object(operation.Intent["parameters"]);
-                string button = options.ContainsKey("button") ? (string)options["button"] : "left";
-                plan = new NativePointerPlan { Element = element,
-                                               Points = new[] { element.Point },
-                                               Kind = "click",
-                                               Down = button == "left"    ? 2u
-                                                      : button == "right" ? 8u
-                                                                          : 32u,
-                                               Up = button == "left"    ? 4u
-                                                    : button == "right" ? 16u
-                                                                        : 64u,
-                                               Count = options.ContainsKey("count") ? Convert.ToInt32(options["count"])
-                                                                                    : 1 };
+                plan = GesturePlan(kind, options, element.Point, element.Point);
+                plan.Element = element;
                 state = ((INativeElementPointerProvider)provider).ReadElement(target, within, element, plan.Gesture, r);
             }
             else
@@ -274,7 +292,8 @@ namespace ComputerUse.Windows
             }
 
             r.Check();
-            if (plan.Element == null || !plan.Element.GeometryDeferred)
+            bool geometryDeferred = state.MinimizedCapture || plan.Element != null && plan.Element.GeometryDeferred;
+            if (!geometryDeferred)
                 operation.Indicate(state.ProjectedPoint ?? plan.Point(0));
             var contract = new NativeInputContract {
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "pointer_sequence",         Supported = true,
@@ -307,6 +326,8 @@ namespace ComputerUse.Windows
                          "backgroundPreparation", "no");
             if (contract.Click != null)
                 primitive["click"] = contract.Click.WireValue();
+            else
+                primitive["preparationOptions"] = !state.Ready && canPrepare ? new[] { "foreground" } : new string[0];
             var result = Wire.Obj(
                 "kind", "inputContext", "binding", new Dictionary<string, object>(target), "observed",
                 "observation:" + Guid.NewGuid().ToString("N"), "targetLabel",
@@ -318,7 +339,7 @@ namespace ComputerUse.Windows
                 Wire.Obj("foregroundSurface", state.Foreground ? target["surface"] : null, "keyboardSurface", null,
                          "focusedNode", null, "focusAncestors", new string[0], "editor", null, "editorOwner", null,
                          "selectionKnown", "unknown", "geometryCurrent",
-                         plan.Element != null && plan.Element.GeometryDeferred ? "no" : "yes", "windowRoute", "unknown",
+                         geometryDeferred ? "no" : "yes", "windowRoute", "unknown",
                          "pointerRoute", state.Ready ? "yes" : "no"));
             if (!state.Ready && state.ForegroundReady)
                 result["unavailableReason"] =
@@ -347,7 +368,7 @@ namespace ComputerUse.Windows
                 ? provider.Read(target, plan.Point(point), plan.Gesture, dragging, request)
                 : captured.ReadCaptured(target, plan.Point(point), plan.Gesture, dragging,
                                         plan.CapturedFrame == null ? null : plan.CapturedFrame.WindowBounds, request);
-            if (plan.CapturedFrame == null)
+            if (plan.CapturedFrame == null && !state.MinimizedCapture)
             {
                 var window = captured == null ? NativeCapturedWindowFrame.From(plan.Capture.WindowBounds)
                                                : state.CurrentWindowBounds;
@@ -430,7 +451,7 @@ namespace ComputerUse.Windows
                 if (!state.Ready && !state.ForegroundReady)
                 {
                     NativePreparationEffect effect = null;
-                    if (!state.Foreground)
+                    if (!state.Foreground || state.MinimizedCapture)
                     {
                         effect = operation.Click.Preparing("foreground");
                         r.Check();
@@ -594,6 +615,7 @@ namespace ComputerUse.Windows
         void Send(NativeWriteOperation operation, NativePointerPlan plan, NativePointerEvent[] events, Request r,
                   Dictionary<string, object> result, ref bool down)
         {
+            bool priorInput = operation.Dispatched, priorRequestInput = r.Dispatched, priorEffect = r.Effect;
             r.Sending();
             operation.Dispatched = true;
             result["dispatch"] = "unknown";
@@ -625,9 +647,54 @@ namespace ComputerUse.Windows
                 }
             }
 
+            if (plan.Kind == "scroll" && sent == 0)
+            {
+                operation.Dispatched = priorInput;
+                r.Dispatched = priorRequestInput;
+                r.Effect = priorEffect;
+                result["dispatch"] = priorInput ? "partial" : "notDispatched";
+                throw new Failure("input_unavailable", "SendInput did not accept the wheel event");
+            }
             if (sent != events.Length)
                 throw new Failure("execution_unknown", "SendInput accepted " + sent + "/" + events.Length +
                                                            " pointer events; input was not replayed");
+        }
+
+        void PrepareWheelPoint(NativePointerPlan plan, List<string> preparation, Request r,
+                               NativeInputContract contract = null, List<object> effects = null)
+        {
+            var point = plan.Point(0);
+            if (!provider.CursorAt(point))
+            {
+                // Some UI frameworks update hover on the mouse-move message. Submitting the wheel in
+                // the same batch can deliver a WM_MOUSEWHEEL to the HWND without reaching its widget.
+                var move = new[] { plan.Move(0) };
+                var pace = provider.WheelMovePacing(point);
+                r.Check();
+                bool priorEffect = r.Effect;
+                preparation.Add("pointerPosition");
+                var effect = Wire.Obj("stage", "preparation", "device", "mouse", "transport", "globalHID",
+                                      "mechanism", "SendInput", "state", "possible");
+                if (effects != null) effects.Add(effect);
+                r.Effect = true;
+                int accepted = provider.Send(move);
+                if (accepted == 0)
+                {
+                    r.Effect = priorEffect;
+                    effect["state"] = "notInvoked";
+                }
+                if (accepted != 1)
+                    throw new Failure("input_unavailable", "the pointer move was not accepted; no wheel was sent");
+                effect["state"] = "invoked";
+                double until = Math.Min(r.Deadline, Wire.Now + 250);
+                while (!provider.CursorAt(point) && Wire.Now < until) r.Wait(5);
+                if (pace != null && provider.CursorAt(point)) pace(r);
+            }
+            if (plan.CheckScrollViewport != null) plan.CheckScrollViewport(r);
+            if (contract != null && !Guard(contract, 0, false, r).Ready)
+                throw new Failure("input_unavailable", "the original scroll target is no longer reachable");
+            if (!provider.CursorAt(point))
+                throw new Failure("input_unavailable", "the cursor did not reach the wheel coordinates");
         }
 
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r)
@@ -728,9 +795,8 @@ namespace ComputerUse.Windows
                     else if (plan.Kind == "scroll")
                     {
                         operation.Indicate(plan.Point(0));
-                        Send(operation, plan,
-                             new[] { plan.Move(0), new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result,
-                             ref down);
+                        PrepareWheelPoint(plan, preparation, r, contract);
+                        Send(operation, plan, new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result, ref down);
                     }
                     else
                     {
@@ -764,7 +830,7 @@ namespace ComputerUse.Windows
                     }
 
                     result["dispatch"] = "dispatched";
-                    result["detail"] = plan.Element != null ? ClickDetail(contract)
+                    result["detail"] = plan.Element != null && plan.Kind == "click" ? ClickDetail(contract)
                                                             : "Pointer sequence sent; read to verify its effect.";
                     r.Check(); // The final click/drop can legitimately destroy its target.
                 }

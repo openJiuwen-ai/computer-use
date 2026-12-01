@@ -84,6 +84,8 @@ import ApplicationServices
         // A fresh AX path reached this process's application, not merely an
         // absent parent/native parent zero. Used by visual directory rows.
         var applicationParent: Bool = false
+        // Retain whether this exact object came from AXWindows for capture.
+        var applicationDeclared: Bool = false
         var nativeID: CGWindowID? = nil
         var modal: Bool? = nil
         var document: String? = nil
@@ -91,6 +93,25 @@ import ApplicationServices
         var contentHost: String? = nil
         var contentEvidence: String = "unclassified"
         var contentElement: AXUIElement? = nil
+    }
+
+    static func sharedWindowHost(_ peers: [Window], declaredWindows: Set<AXUIElement>) -> Window? {
+        let declared = peers.filter { declaredWindows.contains($0.element) }
+        let byRef = Dictionary(peers.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
+        guard byRef.count == peers.count else { return nil }
+        let roots = declared.filter { $0.parent.flatMap { byRef[$0] } == nil }
+        guard roots.count == 1, let root = roots.first else { return nil }
+        if declared.count > 1 {
+            for peer in peers {
+                var current = peer, seen = Set<String>()
+                while current.ref != root.ref {
+                    guard !current.parentUnknown, seen.insert(current.ref).inserted,
+                        let next = current.parent.flatMap({ byRef[$0] }) else { return nil }
+                    current = next
+                }
+            }
+        }
+        return root
     }
 
     /// Coverage belongs to the failing discovery step, not to diagnostic text.
@@ -380,6 +401,15 @@ import ApplicationServices
                     if surfaceRoles.contains(role) {
                         found.append(child)
                     } else if recursive {
+                        if role == kAXCellRole, try AXPassiveRowCells.isOffscreen(
+                            child, role: role, withinBudget: {
+                                try RequestDiagnostics.checkCancellation()
+                                return ProcessInfo.processInfo.systemUptime < surfaceDeadline
+                            })
+                        {
+                            stop("offscreen_cell")
+                            continue
+                        }
                         pending.append(child)
                     }
                 }
@@ -901,6 +931,10 @@ import ApplicationServices
                             visible: $0.onScreen), hint: hint)
             }
         }
+        lazy var declaredWindows = Set(declaredRoots.filter { element in
+            let role = contentRoles.last(where: { CFEqual($0.node, element) })?.role
+            return role == kAXWindowRole || role == kAXSheetRole
+        })
         for (index, item) in result.enumerated() {
             let matches = matchesByWindow[index]
             if matches.count == 1, let native = matches.first,
@@ -912,15 +946,12 @@ import ApplicationServices
                 }
             } else if matches.count == 1, let native = matches.first, hints[index]?.id == native.mapping.id {
                 // Distinct AX roots can expose different contents of the same
-                // exact physical window. Keep each AX identity. A unique
-                // standard root may own the visual row; otherwise the native
-                // row is the host and no AX source is promoted by position.
-                let peers = result.indices.filter { hints[$0]?.id == native.mapping.id }
-                let standards = peers.filter { result[$0].contentKind == "window" }
-                let host = standards.count == 1
-                    ? registry.windowReference(native, element: result[standards[0]].element)
-                    : registry.windowReference(native)
-                if standards.count == 1 && standards[0] == index { remapped[item.ref] = host }
+                // exact physical window. A declaration or observed containment
+                // can identify its window root. Otherwise only the image is shared.
+                let peers = result.indices.filter { hints[$0]?.id == native.mapping.id }.map { result[$0] }
+                let source = Self.sharedWindowHost(peers, declaredWindows: declaredWindows)
+                let host = registry.windowReference(native, element: source?.element)
+                if let source, CFEqual(source.element, item.element) { remapped[item.ref] = host }
                 else { sharedNativeHosts[item.ref] = host }
                 exactNativeIDs[remapped[item.ref] ?? item.ref] = native.mapping.id
             } else if matches.isEmpty, let id = hints[index]?.id, let process,
@@ -943,6 +974,7 @@ import ApplicationServices
                 ref: remapped[item.ref] ?? item.ref, title: item.title, element: item.element, kind: item.kind,
                 parent: item.parent.map { remapped[$0] ?? $0 },
                 parentUnknown: item.parentUnknown, applicationParent: item.applicationParent,
+                applicationDeclared: declaredRoots.contains { CFEqual($0, item.element) },
                 nativeID: exactNativeIDs[remapped[item.ref] ?? item.ref], modal: item.modal,
                 contentKind: sharedNativeHosts[item.ref] == nil ? item.contentKind : "unknown",
                 contentHost: sharedNativeHosts[item.ref],
@@ -976,13 +1008,8 @@ import ApplicationServices
                     if item.contentHost == nil { mapped[index].contentEvidence = "AXModal" }
                     continue
                 }
-                let content: AXUIElement?
-                if [kAXMenuRole, "AXList"].contains(sampledRole(item.element) ?? "") {
-                    content = item.element
-                } else if item.kind == "dialog", let children = sampledChildren(item.element), children.count == 1,
-                    [kAXMenuRole, "AXList"].contains(sampledRole(children[0]) ?? "") {
-                    content = children[0]
-                } else { content = nil }
+                let content = NativeContentRelations.menuContent(
+                    in: item.element, role: sampledRole, children: sampledChildren)
                 if let content, let host = NativeContentRelations.host(
                     content: content, excluding: item.element, roots: mapped.map(\.element),
                     same: { CFEqual($0, $1) }, role: sampledRole, children: sampledChildren

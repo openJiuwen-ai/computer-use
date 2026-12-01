@@ -9,6 +9,10 @@ import ApplicationServices
     func receiverRelation(
         _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
     ) throws -> NativeReceiverRelation?
+    func checkInputContextReceiver(
+        _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver,
+        optionalFocusRow: AXUIElement?
+    ) throws
     func actionContextUnit(_ binding: [String: Any], action: String) throws -> (any NativeApplicationContextInput)?
     func keyboardUnit(
         _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver?
@@ -26,6 +30,13 @@ import ApplicationServices
 }
 
 extension NativeInputUnitAccess {
+    func checkInputContextReceiver(
+        _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver,
+        optionalFocusRow: AXUIElement?
+    ) throws {
+        _ = try receiverRelation(binding, actuator: actuator, receiver: receiver)
+    }
+
     func actionContextUnit(_ binding: [String: Any], action: String) throws -> (any NativeApplicationContextInput)? { nil }
     func applicationKeyboardUnit(_ binding: [String: Any]) throws -> NativeApplicationKeyboardUnit? { nil }
     func popupPointerUnit(_ binding: [String: Any], qualification: NativePopupPointerQualification) throws

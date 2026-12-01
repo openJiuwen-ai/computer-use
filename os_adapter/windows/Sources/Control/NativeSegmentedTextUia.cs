@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
-using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows.Automation;
@@ -18,60 +18,70 @@ namespace ComputerUse.Windows
         {
             readonly NativeUiaKeyboard owner;
             readonly NativeKeyboardState state;
-            readonly string requested, separators;
-            readonly string[] parts;
-            readonly bool date;
-            static readonly Regex Date = new Regex(@"^[0-9]{4}([/.-])[0-9]{1,2}\1[0-9]{1,2}$", RegexOptions.CultureInvariant);
-            static readonly Regex Time = new Regex(@"^[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?$", RegexOptions.CultureInvariant);
-            static readonly Regex DateTimeLiteral = new Regex(@"^(?:[0-9]{1,4}([/.-])[0-9]{1,2}\1[0-9]{1,4}(?: [0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?|[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)$", RegexOptions.CultureInvariant);
-            internal static bool LooksLikeDateTime(string text)
-            {
-                return DateTimeLiteral.IsMatch(text);
-            }
+            readonly string requested;
+            readonly string[] parts, layout;
+            static readonly Regex Numbers = new Regex("[0-9]+", RegexOptions.CultureInvariant);
+            static readonly Regex Runs = new Regex("[0-9]+|[^0-9]+", RegexOptions.CultureInvariant);
 
-            internal static string Kind(string text)
-            {
-                var pair = text.Split(' ');
-                return Date.IsMatch(text) || pair.Length == 2 && Date.IsMatch(pair[0]) && Time.IsMatch(pair[1]) ? "date" : Time.IsMatch(text) ? "time" : null;
-            }
-
-            internal static bool Valid(string value, bool date)
-            {
-                if (date)
-                {
-                    var pair = value.Split(' ');
-                    if (pair.Length == 2)
-                        return Valid(pair[0], true) && Valid(pair[1], false);
-                    if (!Date.IsMatch(value))
-                        return false;
-                    DateTime parsed;
-                    return DateTime.TryParseExact(value.Replace('-', '/').Replace('.', '/'), new[] { "yyyy/MM/dd", "yyyy/M/dd", "yyyy/MM/d", "yyyy/M/d" }, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed);
-                }
-
-                if (!Time.IsMatch(value))
-                    return false;
-                var numbers = value.Split(':').Select(Int32.Parse).ToArray();
-                return numbers[0] < 24 && numbers[1] < 60 && (numbers.Length == 2 || numbers[2] < 60);
-            }
-
-            internal SegmentedReplacement(NativeUiaKeyboard owner, NativeKeyboardState state, string current, string requested, bool date)
+            SegmentedReplacement(NativeUiaKeyboard owner, NativeKeyboardState state, string current, string requested)
             {
                 this.owner = owner;
                 this.state = state;
                 this.requested = requested;
-                this.date = date;
-                separators = Regex.Replace(current, @"\d+", "#");
-                if (!Valid(requested, date) || Regex.Replace(requested, @"\d+", "#") != separators)
-                    throw new Failure("invalid_request", "replacement must be a valid date/time in the observed editor format; no input sent");
-                parts = Regex.Matches(requested, @"\d+").Cast<Match>().Select(m => m.Value).ToArray();
+                layout = Layout(current);
+                parts = Numbers.Matches(requested).Cast<Match>().Select(match => match.Value).ToArray();
+            }
+
+            static string[] Layout(string text)
+            {
+                return Runs.Matches(text).Cast<Match>().Select(run => Numbers.IsMatch(run.Value) ? null : run.Value).ToArray();
+            }
+            internal static bool HasMultipleFields(string text)
+            {
+                return text.Length <= 128 && Numbers.Matches(text).Count >= 2 && Runs.Matches(text).Count <= 15;
+            }
+
+            static UiaTextRange Field(UiaTextRange document, Match match)
+            {
+                var range = document.Clone();
+                range.MoveEndpointByRange(TextPatternRangeEndpoint.End, document, TextPatternRangeEndpoint.Start);
+                if (range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, match.Index + match.Length) != match.Index + match.Length ||
+                    range.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, match.Index) != match.Index ||
+                    range.GetText(128) != match.Value)
+                    return null;
+                return range;
+            }
+
+            internal static NativeTextReplacement Offer(NativeUiaKeyboard owner, NativeKeyboardState state,
+                                                         UiaTextRange document, string requested, Request request)
+            {
+                string current = document.GetText(129);
+                if (current.Length == 0 || current.Length > 128 || requested.Length > 128)
+                    return null;
+                var before = Runs.Matches(current).Cast<Match>().ToArray();
+                var after = Runs.Matches(requested).Cast<Match>().ToArray();
+                if (before.Length != after.Length || before.Length < 3 || before.Length > 15 ||
+                    Numbers.Matches(current).Count < 2)
+                    return null;
+                for (int i = 0; i < before.Length; i++)
+                {
+                    bool number = Numbers.IsMatch(before[i].Value);
+                    if (number != Numbers.IsMatch(after[i].Value) || !number && before[i].Value != after[i].Value)
+                        return null;
+                    var field = Field(document, before[i]);
+                    request.Check();
+                    if (field == null || (field.GetAttributeValue(TextPattern.IsReadOnlyAttribute) as bool?) != !number)
+                        return null;
+                    request.Check();
+                }
+                return new SegmentedReplacement(owner, state, current, requested);
             }
 
             string Current(Request r)
             {
-                var text = owner.TextPatternFor(state, r).DocumentRange.GetText(128);
+                var text = owner.TextPatternFor(state, r).DocumentRange.GetText(129);
                 r.Check();
-                text = text.TrimEnd('\r', '\n');
-                if (!Valid(text, date) || Regex.Replace(text, @"\d+", "#") != separators)
+                if (text.Length > 128 || !Layout(text).SequenceEqual(layout))
                     throw new Failure("input_unavailable", "the addressed segmented editor changed its format or became unreadable");
                 return text;
             }
@@ -87,17 +97,16 @@ namespace ComputerUse.Windows
             internal override NativeTextSegment Segment(int index, Request r)
             {
                 string text = Current(r);
-                var match = Regex.Matches(text, @"\d+")[index];
+                var match = Numbers.Matches(text)[index];
                 if (match.Value == parts[index])
                     return null;
                 var pattern = owner.TextPatternFor(state, r);
                 var document = pattern.DocumentRange;
-                if (document.GetText(128).TrimEnd('\r', '\n') != text)
+                if (document.GetText(129) != text)
                     throw new Failure("input_unavailable", "segmented editor text changed while selecting its range");
-                var range = document.Clone();
-                range.MoveEndpointByRange(TextPatternRangeEndpoint.End, document, TextPatternRangeEndpoint.Start);
-                if (range.MoveEndpointByUnit(TextPatternRangeEndpoint.End, TextUnit.Character, match.Index + match.Length) != match.Index + match.Length || range.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, match.Index) != match.Index || range.GetText(128) != match.Value)
-                    throw new Failure("input_unavailable", "the editor's character ranges do not match its observed segment");
+                var range = Field(document, match);
+                if (range == null || (range.GetAttributeValue(TextPattern.IsReadOnlyAttribute) as bool?) != false)
+                    throw new Failure("input_unavailable", "the addressed segment is no longer a writable range");
                 return new NativeTextSegment
                 {
                     Text = parts[index],
@@ -109,12 +118,12 @@ namespace ComputerUse.Windows
                     },
                     Progress = position =>
                     {
-                        string current = owner.TextPatternFor(state, r).DocumentRange.GetText(128).TrimEnd('\r', '\n');
+                        string current = owner.TextPatternFor(state, r).DocumentRange.GetText(129);
                         r.Check();
-                        if (Regex.Replace(current, @"\d+", "#") != separators)
+                        if (current.Length > 128 || !Layout(current).SequenceEqual(layout))
                             return false;
-                        var numbers = Regex.Matches(current, @"\d+");
-                        return numbers.Count == parts.Length && Int32.Parse(numbers[index].Value, CultureInfo.InvariantCulture) == Int32.Parse(parts[index].Substring(0, position), CultureInfo.InvariantCulture);
+                        var numbers = Numbers.Matches(current);
+                        return numbers.Count == parts.Length && numbers[index].Value.TrimStart('0') == parts[index].Substring(0, position).TrimStart('0');
                     },
                     Selected = () =>
                     {
@@ -123,7 +132,7 @@ namespace ComputerUse.Windows
                         r.Check();
                         return selected.Length == 1 && selected[0].CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.Start) == 0 && selected[0].CompareEndpoints(TextPatternRangeEndpoint.End, range, TextPatternRangeEndpoint.End) == 0;
                     },
-                    Applied = () => Regex.Matches(Current(r), @"\d+")[index].Value == parts[index]
+                    Applied = () => Numbers.Matches(Current(r))[index].Value == parts[index]
                 };
             }
 
@@ -135,15 +144,17 @@ namespace ComputerUse.Windows
 
         public NativeTextReplacement Replacement(NativeKeyboardState state, string text, Request r)
         {
-            if ((state.EditorRole ?? state.Role) != "ControlType.Spinner")
+            if (!state.TextSelection || !SegmentedReplacement.HasMultipleFields(text))
                 return null;
-            var document = TextPatternFor(state, r).DocumentRange;
-            string current = document.GetText(128).TrimEnd('\r', '\n');
-            r.Check();
-            string kind = SegmentedReplacement.Kind(current);
-            if (kind == null && SegmentedReplacement.LooksLikeDateTime(text))
-                throw new Failure("input_unavailable", "the addressed spinner does not expose a supported year-first date or 24-hour time format; no input sent");
-            return kind == null ? null : new SegmentedReplacement(this, state, current, text, kind == "date");
+            try
+            {
+                return SegmentedReplacement.Offer(this, state, TextPatternFor(state, r).DocumentRange, text, r);
+            }
+            catch (COMException)
+            {
+                r.Check();
+                return null;
+            }
         }
     }
 }

@@ -23,14 +23,13 @@ struct NativeUnitCommand {
         else { throw DriverError("unknown native unit", code: .invalidRequest) }
         primitiveID = try string(value["primitiveId"], label: "primitiveId")
         let launch = kind == "launch_application"
-        target = try nativeOperationTarget(value["target"], installation: launch)
+        target = try nativeOperationTarget(value["target"], application: launch)
         foreground = try boolean(value["foreground"], label: "foreground")
         guard (kind == "global_input") == NativeGlobalTarget.isGlobal(target),
             kind != "global_input" || primitiveID == "global" && !foreground
         else { throw DriverError("global input uses its direct primitive only", code: .invalidRequest) }
-        guard !launch || !foreground else {
-            throw DriverError(
-                "application launch requires only its observed installation contract", code: .invalidRequest)
+        guard !foreground else {
+            throw DriverError("object input cannot acquire the user's foreground", code: .invalidRequest)
         }
     }
 }

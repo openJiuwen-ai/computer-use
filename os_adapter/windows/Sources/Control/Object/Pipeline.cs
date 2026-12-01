@@ -32,6 +32,14 @@ namespace ComputerUse.Windows
                     return result;
                 }
                 var state = ReadInitialTargetPass.Run(plan, r, provider);
+                if (plan.Evidence == NativeObjectEvidenceRequirement.ValueReplacement &&
+                    state.TextValueKnown && String.Equals(state.TextValue, plan.Text, StringComparison.Ordinal))
+                {
+                    r.Check();
+                    result["confirmation"] = "confirmed";
+                    result["detail"] = "The original control already holds the requested value.";
+                    return result;
+                }
                 var mutate = PrepareNativeUnitPass.Run(plan, state, r, provider);
                 CheckDispatchConditionsPass.Run(plan, r, provider);
                 MarkDispatchInFlightPass.Run(operation, r, result);

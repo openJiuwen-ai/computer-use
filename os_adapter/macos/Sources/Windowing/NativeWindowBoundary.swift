@@ -61,6 +61,25 @@ enum NativeWindowBoundary {
         return true
     }
 
+    /// Only separately addressed on-screen modal sheets of one document can
+    /// establish presentation order. CG's on-screen catalogue is front to back.
+    @MainActor static func inputWindows(
+        _ windows: [NativeApplicationReader.Window], native: [NativeWindows.Window]
+    ) -> [AppSelection.Window] {
+        var graph = windows.map { AppSelection.Window(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) }
+        let sheets = windows.indices.filter {
+            windows[$0].kind == "sheet" && windows[$0].modal == true && !windows[$0].parentUnknown
+                && windows[$0].parent != nil
+        }
+        guard sheets.count > 1 else { return graph }
+        for index in sheets {
+            guard let id = windows[index].nativeID, windows.filter({ $0.nativeID == id }).count == 1,
+                let rank = native.firstIndex(where: { $0.onScreen && $0.mapping.id == id }) else { continue }
+            graph[index].presentedSheetOrder = rank
+        }
+        return graph
+    }
+
     static func blocked(
         root: String, target: String, windows: [AppSelection.Window], focused: @autoclosure () -> String? = nil
     ) throws -> [String] {
@@ -89,6 +108,15 @@ enum NativeWindowBoundary {
             && (focused().map { targetPath.contains($0) && graph[$0]?.modal == true } ?? false)
         return windows.filter { window in
             guard window.modal, !targetPath.contains(window.ref) else { return false }
+            // A critical sheet and the sheet it disables can both report the
+            // document as AXParent. This relation still applies when a caller
+            // originally bound the covered sheet itself as its working root.
+            if let rank = window.presentedSheetOrder, let parent = window.parent,
+                let selected = targetPath.compactMap({ graph[$0] }).first(where: {
+                    $0.parent == parent && $0.presentedSheetOrder != nil
+                }), let targetRank = selected.presentedSheetOrder {
+                return rank < targetRank
+            }
             // A known sheet in this document, or a reported app-modal window
             // without an owner, blocks input. Confirmed child/sibling modals
             // still block even when a stale focus report favors the target.

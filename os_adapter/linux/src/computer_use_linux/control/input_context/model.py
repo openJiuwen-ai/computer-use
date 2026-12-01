@@ -19,3 +19,4 @@ class ContextUnits:
 @dataclass(frozen=True)
 class InputUnits(ContextUnits):
     launch: object
+    global_input: object

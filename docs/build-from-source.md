@@ -36,10 +36,10 @@ sudo apt install build-essential python3-gi python3-venv at-spi2-core \
 Linux 源码 wheel 会按系统 Python 的 ABI 打包驱动依赖。默认使用 `/usr/bin/python3`。请选择能加载 `gi.repository.Atspi` 的系统 CPython 3.11–3.14，以匹配当前锁定的 [Pillow 11.3.0 wheel](https://pypi.org/project/Pillow/11.3.0/#files)。SDK 的 Python 版本可以与驱动不同。若指定 `COMPUTER_USE_PYTHON`，构建和运行时都使用同一驱动解释器。
 
 ```sh
-/usr/bin/python3 -c "import sys, gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print(sys.version.split()[0], hasattr(Atspi.Accessible, 'clear_cache_single'))"
+/usr/bin/python3 -c "import sys, gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print(sys.version.split()[0], Atspi.Accessible.__name__)"
 ```
 
-检查结果的最后一项应为 `True`。Debian 13 自带的 AT-SPI 2.56.2 已验证。Debian 12 自带的 AT-SPI 2.46.0 可完成构建和安装，但已复现应用枚举超时。若检查返回 `False`，建议使用提供新版 AT-SPI 的发行版。[Debian 13 的 AT-SPI 包](https://packages.debian.org/trixie/at-spi2-core) · [Debian 12 的 AT-SPI 包](https://packages.debian.org/bookworm/at-spi2-core)
+命令应输出 Python 版本和 `Accessible`。Debian 13 的 AT-SPI 2.56.2 已验证。使用 Debian 12 的 AT-SPI 2.46.0 也已在隔离的 GTK/X11 桌面验证应用枚举、控件状态变化、文本输入及粘贴。[Debian 13 的 AT-SPI 包](https://packages.debian.org/trixie/at-spi2-core) · [Debian 12 的 AT-SPI 包](https://packages.debian.org/bookworm/at-spi2-core)
 
 完成平台准备后，安装项目固定的 Rust 1.85.1 和示例使用的 Python 3.12。确保 `rustup`、`cargo` 和 `rustc` 在当前终端的 `PATH` 中。
 
@@ -88,7 +88,7 @@ uv venv --python 3.12
 
 在已登录、解锁的目标桌面中打开终端，进入第 3 步的运行目录，检查权限。Windows 需要交互桌面会话，Linux 需要继承同一图形会话的显示和 D-Bus 环境。
 
-macOS 首次用到缺失的权限时会打开对应的系统设置页，并在窗口底部显示 **Jiuwen CUA** 授权引导。也可以运行第二条命令打开引导。如果列表里已有 **Jiuwen CUA**，直接打开开关。如果列表里找不到它，将引导里的 App 拖入列表再打开开关。若无法拖入，点「复制应用路径」并关闭引导，然后在系统设置里点「＋」，按 ⇧⌘G 粘贴路径并打开。如果 macOS 提示退出并重新打开 App，请按系统提示操作，然后重新检查权限。
+macOS 普通 SDK 调用会在结果中报告缺失的权限。需要配置时，运行第二条命令打开对应的系统设置页和 **Jiuwen CUA** 授权引导。如果列表里已有 **Jiuwen CUA**，直接打开开关。如果列表里找不到它，将引导里的 App 拖入列表再打开开关。若无法拖入，点「复制应用路径」并关闭引导，然后在系统设置里点「＋」，按 ⇧⌘G 粘贴路径并打开。如果 macOS 提示退出并重新打开 App，请按系统提示操作，然后重新检查权限。
 
 ```sh
 uv run --no-project --python .venv computer-use-permissions
@@ -98,7 +98,14 @@ uv run --no-project --python .venv computer-use-permissions
 uv run --no-project --python .venv computer-use-permissions --request
 ```
 
-源码构建使用临时签名。若重建后权限检查仍提示未授权，请在系统设置中为当前构建的 **Jiuwen CUA** 重新授权。
+经常修改 macOS 驱动时，在 Xcode 的「设置 → Apple 账户 → 管理证书」创建 **Apple Development** 身份。
+运行 `security find-identity -v -p codesigning`，将所选身份的 40 位指纹单独一行保存到
+`~/.computer-use/macos-signing-identity`（先创建父目录）。以后从任意工作树运行
+`computer-use-build` 都会使用它。首次从临时签名切换时，给新构建授予辅助功能和屏幕录制权限。
+同一签名身份下的更新通常可沿用这两项授权。
+
+可以用环境变量 `CUA_MACOS_SIGN_IDENTITY` 覆盖本机设置。未配置时沿用临时签名，也可显式设为 `-`。
+证书私钥保留在钥匙串。更换或续期证书后，更新保存的指纹。
 
 打开一个有窗口的应用，例如计算器。第一条命令列出正在运行的应用，第二条把 `APP_NAME` 换成列表中的应用名。输出应包含这个窗口的实际控件或文字。
 
@@ -114,6 +121,23 @@ uv run --no-project --python .venv python -c "from computer_use.paths import ins
 ```
 
 ## 5. 运行或接入 Agent
+
+### 由宿主预选 macOS 取像窗口
+
+在 macOS 15.2 或更新版本上，Python 宿主可以在任务开始前准备一组确定的窗口。宿主从同一桌面会话取得每个窗口的 WindowServer WID 和拥有进程 PID，把这些值交给系统选择器，并等待用户逐个确认。准备和后续任务共用同一个 `Computer`。
+
+```python
+from computer_use import Computer
+from computer_use.native.macos_app import prepare_window_sharing
+
+
+def run_with_selected_windows(windows, run_task):
+    with Computer(allow_global_input=False) as computer:
+        prepare_window_sharing(computer, windows, timeout=120)
+        return run_task(computer)
+```
+
+`windows` 是按准备顺序排列的 `(WID, PID)` 对。宿主在首次 SDK 请求前调用一次，成功返回后再启动 Agent。选错窗口、取消或超时会结束这次准备。驱动会话失效后，原授权随会话结束，宿主可为下一次任务创建新的 `Computer` 并显式准备。Agent 和 MCP 继续通过原有接口读取及操作窗口。
 
 ### 运行项目自带的 DeepAgent
 
@@ -172,5 +196,17 @@ uv run --python 3.12 --no-sync computer-use-permissions
 - 修改 Python 源码后，重启 SDK 宿主、MCP 或 Agent 会话。修改依赖或入口后，重新执行原 `uv sync` 命令。
 - 修改 Rust 源码或更换 Python 版本后，给原 `uv sync` 命令加上 `--reinstall-package openjiuwen-computeruse`，重新编译扩展，再重启会话。
 - 修改平台驱动后，重新执行 `uv run --python 3.12 --no-sync computer-use-build`，然后重启会话。
+
+### macOS 使用开发宿主的权限
+
+在已获辅助功能和屏幕录制权限的终端中，从源码目录执行以下命令。SDK 会直接启动 Debug 驱动，沿用开发宿主的授权。每次修改 Swift 后，重新构建并从同一宿主启动 SDK 或 MCP 即可。
+
+```sh
+export COMPUTER_USE_MACOS_DRIVER=parent
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
+```
+
+让启动 SDK 或 MCP 的进程也接收该环境变量。开发产物位于 `os_adapter/macos/.build/parent/computer-use-driver`。需要验证系统窗口共享选择器时，用 `unset COMPUTER_USE_MACOS_DRIVER` 切回源码默认的 `Jiuwen CUA.app` 路线。发行构建和已安装的 wheel 始终使用独立签名的 `Jiuwen CUA.app`。
 
 更多用法见 [MCP 接入](mcp.md)、[DeepAgent 接入](deepagent.md)和[发布组包](../PACKAGING.md)。
