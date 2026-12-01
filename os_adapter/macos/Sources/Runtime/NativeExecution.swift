@@ -9,6 +9,7 @@ import ApplicationServices
     let session: String
     let state: NativeDesktopState
     let cancelActive: () -> Void
+    let preview = WindowPreviewStream()
     var current: NativeOperation?
     var pointerActivity: AgentPointer.Activity?
     var retained = [String: NativeOperation]()
@@ -40,8 +41,10 @@ import ApplicationServices
         self.state = state
         self.session = session
         self.cancelActive = cancelActive
+        state.sharing.onPreviewStreamEnded = { [weak self] stream in self?.preview.sourceEnded(stream) }
         state.sharing.onUserStop = { [weak self] in
             guard let self else { return }
+            self.preview.stop(clearing: true)
             self.state.pointer.stop()
             self.state.appObserver.stop()
             SyntheticFocusCoordinator.shared.invalidatePreparation()
@@ -60,6 +63,7 @@ import ApplicationServices
         stopObservingClicks("cancelled")
     }
     func shutdown() async {
+        preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
         discardForegroundContinuation()

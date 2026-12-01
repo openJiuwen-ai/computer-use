@@ -53,6 +53,7 @@ class ExecutionSession:
         self.demo_foreground = demo_foreground
         self._banner = banner
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
+        self.preview_stream = None
         self._child = self._pending = self._retiring = self._resetting = self._exited = None
         self._writer = self._reader = None
         self._closed = self._starting = False
@@ -346,6 +347,20 @@ class ExecutionSession:
         except (OSError, RuntimeError):
             self.reset("Lost worker connection while stopping execution.")
 
+    def configure_preview(self, output):
+        if self._writer is not None and not self._writer.is_closing():
+            try:
+                write_message(self._writer, {"previewOutput": output})
+            except (RuntimeError, OSError):
+                _LOG.debug("Preview producer disconnected.", exc_info=True)
+
+    def _select_preview(self, target, application=False):
+        if self.preview_stream is not None:
+            try:
+                self.preview_stream.select(target, application)
+            except Exception:  # noqa: BLE001 - viewer callbacks do not own execution receipts
+                _LOG.debug("Window preview selection failed.", exc_info=True)
+
     async def _start(self):
         if self._child is not None:
             if self._worker is not None and self._worker.failed:
@@ -357,6 +372,7 @@ class ExecutionSession:
         self._worker = worker
         env = dict(
             os.environ,
+            COMPUTER_USE_WINDOW_PREVIEW="1" if self.preview_stream is not None else "",
             COMPUTER_USE_REMOTE_PREVIEW="1" if self.on_preview is not None else "",
             COMPUTER_USE_DEMO_FOREGROUND="1" if self.demo_foreground else "0",
             COMPUTER_USE_LIFETIME_FD="4",
@@ -483,6 +499,10 @@ class ExecutionSession:
                     raise ValueError("Execution process returned invalid output.")
                 if message.get("ready") is True:
                     worker.mark_ready()
+                elif "previewTarget" in message:
+                    target = message["previewTarget"]
+                    if target is None or isinstance(target, str):
+                        self._select_preview(target, message.get("applicationPreview") is True)
                 elif "preview" in message:
                     if is_preview_event(message["preview"]):
                         try:
@@ -650,6 +670,7 @@ class ExecutionSession:
             if pending is not None
             else None
         )
+        self._select_preview(None)
         self._generation += 1
         worker, self._worker = self._worker, None
         if worker is not None:

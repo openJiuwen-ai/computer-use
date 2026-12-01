@@ -91,6 +91,7 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private let uptime: @Sendable () -> TimeInterval
     private let reportStop: @Sendable (SCStream, Error) -> Void
     private var latest: Frame?
+    private weak var preview: WindowPreviewDelivery?
     private var reads = [ObjectIdentifier: FrameRead]()
     private var lastDisplayTime: UInt64 = 0
     private var stopped = false
@@ -104,8 +105,22 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         self.reportStop = reportStop
     }
 
+    func attachPreview(_ output: WindowPreviewDelivery) {
+        lock.withLock {
+            preview = output
+            if let latest { output.offer(.complete, pixels: latest.pixels) }
+        }
+    }
+
+    func detachPreview(_ output: WindowPreviewDelivery) {
+        lock.withLock { if preview === output { preview = nil } }
+    }
+
     /// Called under the same lock as reading or changing the collection state.
-    private func accept(_ frame: Frame?) {
+    private func accept(_ frame: Frame?, imageChanged: Bool = true) {
+        if let preview, imageChanged, latest != nil || frame != nil {
+            preview.offer(frame == nil ? .blank : .complete, pixels: frame?.pixels)
+        }
         latest = frame
         for read in reads.values { read.consider(frame) }
     }
@@ -183,7 +198,7 @@ final class WindowStreamFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 }
                 unchanged?.validThrough = displayedAt
                 unchanged?.observedAt = observedAt
-                accept(unchanged)
+                accept(unchanged, imageChanged: unchanged == nil)
             default: accept(nil)
             }
         }

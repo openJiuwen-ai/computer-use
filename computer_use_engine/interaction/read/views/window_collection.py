@@ -14,6 +14,7 @@ from computer_use.interaction.query.instances.scope import (
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
+from computer_use.native.preview import follow_window_preview
 from computer_use.session.interfaces import WindowIdentity
 
 from .close_transition import wait_for_close_transition
@@ -37,6 +38,9 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     plan = CollectionPlan(anchor, view, related, strict_window=getattr(ui, "_strict_window", False))
     plan.update(directory, permitted)
     principal, principal_error = plan.principal, plan.selection_error
+    if request.explicit_read:
+        item = permitted.get(principal) if principal_error is None else None
+        follow_window_preview(controller.transport, item["surface"] if item is not None else None)
     parts, collection_gaps = [], []
     ui._lookup_scopes, ui._menu_only = (), False
     initial = True

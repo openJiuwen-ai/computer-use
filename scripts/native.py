@@ -404,6 +404,7 @@ def build_windows(root=None):
         "System.Web.Extensions.dll",
         "System.Drawing.dll",
         "System.Runtime.WindowsRuntime.dll",
+        "System.Runtime.InteropServices.WindowsRuntime.dll",
         "System.Runtime.dll",
     )
     winmd = (

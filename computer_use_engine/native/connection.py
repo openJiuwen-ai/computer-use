@@ -172,6 +172,16 @@ class Connection:
         task.add_done_callback(self._readers.discard)
         return task
 
+    preview_targets = None
+
+    def configure_preview(self, output):
+        """One-way display control, independent of the pending input request."""
+        if self._child is not None and "nativeWindowPreviewV1" in self.capabilities:
+            try:
+                self._write({"version": self.protocol_version, "session": self.session, "preview": output})
+            except (OSError, RuntimeError):
+                _LOG.debug("Preview producer is unavailable.", exc_info=True)
+
     async def _connect(self, deadline=None):
         self._check_retained_session()
         if self._child is not None:
@@ -1054,6 +1064,8 @@ class Connection:
             _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
 
     def close(self, error=None):
+        if self.preview_targets is not None:
+            self.preview_targets.retired(self)
         error = error if error is not None else RuntimeError("connection closed")
         if self._picker_setup is not None and not self._picker_setup.done():
             self._picker_setup.set_result({"status": "failed", "reason": str(error)})

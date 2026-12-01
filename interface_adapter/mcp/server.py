@@ -21,6 +21,9 @@ from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
 from .instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .preview import PreviewStream
+from .preview.resources import UI_MIME, UI_URI
+from .preview.resources import register as register_preview
 from .session import ExecutionSession
 from .windows_banner import DEFAULT_AGENT_DISPLAY_NAME, WindowsExecutionBanner
 
@@ -34,6 +37,7 @@ def capabilities():
     platform = "macos" if sys.platform == "darwin" else "windows" if sys.platform == "win32" else sys.platform
     return types.ServerCapabilities(
         tools=types.ToolsCapability(),
+        resources=types.ResourcesCapability(),
         experimental={
             "computer-use-host": dict(version=1, platform=platform),
             **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
@@ -57,12 +61,22 @@ class ComputerUseServer:
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
         self._closing = None
+        self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
+        register_preview(self.server, self.preview)
 
         @self.server.list_tools()
         async def list_tools():
+            try:
+                client = self.server.request_context.session.client_params
+            except LookupError:
+                client = None
+            extensions = getattr(client.capabilities, "extensions", {}) if client else {}
+            ui = extensions.get("io.modelcontextprotocol/ui", {}) if isinstance(extensions, dict) else {}
+            supports_ui = isinstance(ui, dict) and UI_MIME in (ui.get("mimeTypes") or ())
             return [
                 types.Tool(
                     name="computer_use",
+                    _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
                     description=DESCRIPTION,
                     inputSchema=dict(
                         type="object",
@@ -180,6 +194,7 @@ class ComputerUseServer:
                 allow_global_input=self.allow_global_input,
                 banner=self._banner,
             )
+            self.session.preview_stream = self.preview
         return self.session
 
     async def close(self):
@@ -192,8 +207,11 @@ class ComputerUseServer:
             if self.session is not None:
                 await self.session.close()
         finally:
-            if self._banner is not None:
-                await self._banner.close()
+            try:
+                await self.preview.close()
+            finally:
+                if self._banner is not None:
+                    await self._banner.close()
 
     async def run(self):
         try:
