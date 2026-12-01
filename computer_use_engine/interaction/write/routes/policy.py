@@ -5,9 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import (
@@ -71,7 +70,8 @@ class Attempts:
     precondition_changes: int = 0
     actuators: set[ReceiverPair] = field(default_factory=set)
     preparation_pairs: set[ReceiverPair] = field(default_factory=set)
-    click_refresh: RouteKey | None = None
+    refreshed_click_routes: set[RouteKey] = field(default_factory=set)
+    click_refresh: ClickRefresh | None = None
     failed_steps: dict[RouteKey, int] = field(default_factory=dict)
 
     def observe(self, facts: Facts) -> None:
@@ -104,6 +104,14 @@ class RouteKey:
     activation: bool | None = None
 
 
+@dataclass(frozen=True)
+class ClickRefresh:
+    """A click route whose preconditions are being sampled again."""
+
+    route: RouteKey
+    same_candidate: bool
+
+
 def route_key(command: UnitCommand) -> RouteKey:
     """Identify a semantic route across changing native contract IDs.
 
@@ -129,7 +137,7 @@ def _candidates(facts: Facts, intent: Intent, policy: HostPolicy | None = None) 
     return list(enumerate_candidates(facts, intent, policy))
 
 
-def validate_target(facts: Facts, policy: HostPolicy) -> None:
+def validate_target(facts: Facts) -> None:
     """Validate target identity, working-window scope, and modal state."""
     installation = isinstance(facts.binding, ApplicationBinding)
     if (
@@ -140,8 +148,6 @@ def validate_target(facts: Facts, policy: HostPolicy) -> None:
         refuse("invalid_request", facts, "Session discovery has no input target.")
     if facts.identity == Knowledge.NO or facts.within_scope == Knowledge.NO:
         refuse("stale_target", facts, "The original target identity or working-window boundary changed.")
-    if facts.identity != Knowledge.YES or facts.within_scope != Knowledge.YES:
-        refuse("input_unavailable", facts, "Current target identity or input scope cannot be confirmed.")
     if facts.blocked_by:
         # Native surface identities are diagnostic facts, not public window or
         # element references. A fresh read supplies the actionable references.
@@ -150,14 +156,18 @@ def validate_target(facts: Facts, policy: HostPolicy) -> None:
             facts,
             "A modal dialog blocks the requested target.",
         )
+    if facts.identity != Knowledge.YES or facts.within_scope != Knowledge.YES:
+        refuse("input_unavailable", facts, "Current target identity or input scope cannot be confirmed.")
 
 
 def has_independent_text_route(facts: Facts, intent: Intent, attempts: RouteHistory | None = None) -> bool:
     """Check for an object-editing route ready independently of the input receiver."""
+    from computer_use.interaction.write.routes.selection.admission import stage_admission
+
     for primitive in _candidates(facts, intent):
         if primitive.unit != "native_text_edit" or primitive.channel != Channel.OBJECT:
             continue
-        if any(condition in primitive.pending for condition in ("receiver", "selection", "geometry")):
+        if not stage_admission(primitive).ready:
             continue
         if attempts is not None:
             command = UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver)
@@ -167,16 +177,43 @@ def has_independent_text_route(facts: Facts, intent: Intent, attempts: RouteHist
     return False
 
 
-def has_ready_route(facts: Facts, intent: Intent) -> bool:
-    """Check for a ready native route other than property replacement."""
+def has_ready_route(
+    facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory, *, needs_editing_evidence: bool = False
+) -> bool:
+    """Check for an eligible ready native route other than property replacement."""
     from computer_use.interaction.write.routes.selection.admission import stage_admission
+    from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
+    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
 
-    return any(stage_admission(p).ready and p.unit != "native_value_replace" for p in _candidates(facts, intent))
+    request = SelectionRequest(facts, intent, policy, attempts, needs_editing_evidence)
+    eligible = eligible_unit_routes(CandidateSet(request, tuple(_candidates(facts, intent, policy))))
+    return any(
+        stage_admission(c.primitive).ready and c.primitive.unit != "native_value_replace" for c in eligible.commands
+    )
+
+
+def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory) -> bool:
+    """An exact key/focus contract is ready or explicitly offers an unused background preparation."""
+    if intent.kind not in ("key", "focus") or facts.actuator is not None or facts.receiver is not None:
+        return False
+    from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
+    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
+
+    unit = "key_sequence" if intent.kind == "key" else "prepare_receiver"
+    request = SelectionRequest(facts, intent, policy, attempts)
+    primitives = tuple(p for p in _candidates(facts, intent, policy) if p.unit == unit)
+    return any(
+        not command.foreground and (
+            not command.prepare or command.primitive.readiness == Knowledge.YES and not command.primitive.pending
+            or "background" in (command.primitive.preparation_options or ())
+        )
+        for command in eligible_unit_routes(CandidateSet(request, primitives)).commands
+    )
 
 
 def has_exact_keyboard_edit_route(facts: Facts, intent: Intent, attempts: RouteHistory) -> bool:
     """Use a native exact-owner keyboard recipe without interpreting AX setters."""
-    if facts.platform != "macos" or intent.kind not in ("insert", "replace"):
+    if intent.kind not in ("insert", "replace"):
         return False
     binding = facts.binding
     if not isinstance(binding, Binding) or binding.node is None or binding.capture is not None:
@@ -184,78 +221,58 @@ def has_exact_keyboard_edit_route(facts: Facts, intent: Intent, attempts: RouteH
     if facts.actuator is not None or facts.receiver is not None:
         return False
     from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
-    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes, select_unit_route
+    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
 
     request = SelectionRequest(facts, intent, history=attempts)
-    exact = tuple(primitive for primitive in _candidates(facts, intent) if primitive.keyboard_editing == intent.kind)
-    return select_unit_route(eligible_unit_routes(CandidateSet(request, exact))).selected is not None
+    exact = tuple(primitive for primitive in facts.primitives if primitive.keyboard_editing == intent.kind)
+    return bool(eligible_unit_routes(CandidateSet(request, exact)).commands)
 
 
-def selects_ready_value_replacement(
-    facts: Facts,
-    intent: Intent,
-    policy: HostPolicy,
-    attempts: RouteHistory,
-    *,
-    needs_editing_evidence: bool = False,
-) -> bool:
-    """Use the real pure strategy before making editor discovery a prerequisite.
-
-    A whole-value contract addresses the original object. Skipping its editor
-    query must not accidentally authorize a preferred contextual keyboard route.
-    """
+def has_ready_value_replacement(facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory) -> bool:
+    """An independent entire-value contract can execute without resolving an internal keyboard receiver."""
     if intent.kind != "replace" or facts.actuator is not None or facts.receiver is not None:
         return False
-    from computer_use.interaction.write.routes.selection.admission import stage_admission
     from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
-    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes, select_unit_route
+    from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
 
-    request = SelectionRequest(facts, intent, policy, attempts, needs_editing_evidence)
-    candidates = CandidateSet(request, tuple(_candidates(facts, intent, policy)))
-    command = select_unit_route(eligible_unit_routes(candidates)).selected
-    return bool(
-        command is not None
-        and command.primitive.unit == "native_value_replace"
-        and command.primitive.channel == Channel.OBJECT
-        and stage_admission(command.primitive).ready
-        and not command.prepare
-        and not command.foreground
-    )
+    values = tuple(p for p in facts.primitives if p.unit == "native_value_replace" and p.channel == Channel.OBJECT)
+    request = SelectionRequest(facts, intent, policy, attempts)
+    return any(not cmd.prepare for cmd in eligible_unit_routes(CandidateSet(request, values)).commands)
 
 
-def needs_pointer_member(facts: Facts, intent: Intent, attempts: RouteHistory) -> bool:
-    """Check whether remaining click routes need read-only member qualification.
+def needs_pointer_member(
+    facts: Facts, intent: Intent, attempts: RouteHistory, policy: HostPolicy | None = None
+) -> bool:
+    """Determine whether proving the hit's membership could enable this click."""
+    from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
+    from computer_use.interaction.write.routes.selection.passes.select_click_offer import click_options
 
-    Integrated click offers express missing evidence in their admission, rather
-    than the legacy pending-geometry condition. Neither form authorizes input;
-    the resolver must still prove the hit's control-part relationship.
-    """
-
-    def _iter_p(_source_items: Iterator[Any]) -> Iterator[Any]:
-        for p in _source_items:
-            if (
-                route_key(UnitCommand(p, facts.binding, intent, facts.actuator)) not in attempts.unavailable
-                and "enabled" not in p.pending
-            ):
-                yield p
-
-    candidates = list(_iter_p(iter(_candidates(facts, intent))))
+    candidates = _candidates(facts, intent, policy)
     if any(p.click is not None for p in candidates):
-        # Enumeration retains unavailable offers for refusal diagnostics.
-        candidates = [p for p in candidates if p.click is None or p.click.admission != "unavailable"]
-        return (
-            bool(candidates)
-            and intent.kind == "click"
-            and facts.identity == facts.within_scope == Knowledge.YES
-            and facts.enabled != Knowledge.NO
-            and not facts.blocked_by
-            and all(
-                p.unit == "pointer_sequence" and p.click is not None and p.click.admission == "insufficientEvidence"
+        if intent.kind != "click" or facts.identity != Knowledge.YES or facts.within_scope != Knowledge.YES:
+            return False
+        if facts.enabled == Knowledge.NO or facts.blocked_by:
+            return False
+        if not any(
+            (
+                p.unit == "pointer_sequence" and p.click and (p.click.admission == "insufficientEvidence")
                 for p in candidates
             )
-        )
-    return any(p.unit == "pointer_sequence" and "geometry" in p.pending for p in candidates) and not any(
-        "geometry" not in p.pending for p in candidates
+        ):
+            return False
+        request = SelectionRequest(facts, intent, policy, attempts)
+        options = click_options(CandidateSet(request, tuple(candidates)))
+        return options.refinable_pointer and not options.choices
+
+    remaining = []
+    for primitive in candidates:
+        if "enabled" in primitive.pending:
+            continue
+        command = UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver)
+        if route_key(command) not in attempts.unavailable:
+            remaining.append(primitive)
+    return any(p.unit == "pointer_sequence" and "geometry" in p.pending for p in remaining) and not any(
+        "geometry" not in p.pending for p in remaining
     )
 
 

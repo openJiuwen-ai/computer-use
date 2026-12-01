@@ -19,6 +19,7 @@ from computer_use.interaction.agent.requests import (
     ObserveElement,
     ObserveText,
     ObserveUI,
+    ReopenApplication,
     ResolveElement,
     UIKeyboard,
     UIPointer,
@@ -37,7 +38,7 @@ from . import parameters
 from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
-from .targets import Target, as_target, image_target, target_request
+from .targets import Target, as_target, image_target, retained_window_ref, target_request
 from .visual import VisualElement
 
 
@@ -65,8 +66,8 @@ def _text(text, paste=False):
 def _key(key, controller):
     platform = getattr(controller.transport, "platform", None)
     try:
-        allow_macos_glyphs = platform == "macos" or (platform is None and sys.platform == "darwin")
-        return normalize_key(key, allow_macos_glyphs=allow_macos_glyphs)
+        macos = platform == "macos" or (platform is None and sys.platform == "darwin")
+        return normalize_key(key, macos=macos)
     except Exception as error:
         raise local_failure(str(error)) from error
 
@@ -137,15 +138,16 @@ class Computer:
                 "app expects an integer reference or application selector string",
             )
         app = self._apps.get(key)
-        # An explicit textual lookup may create a new handle after the prior
-        # process ended. Previously returned handles keep their own lifetime.
+        # A new lookup may outlive the prior driver or process. Previously
+        # returned handles keep their original identity.
         if app is not None and isinstance(selector, str):
             running = self._controller.state(app).running
-            if (
-                running is not None and selector != running.application
-                and self._controller.interfaces.windows.application_ended(running.session, running.application)
-            ):
-                app = None
+            if running is not None:
+                if running.session != self._controller.transport.session or (
+                    selector != running.application
+                    and self._controller.interfaces.windows.application_ended(running.session, running.application)
+                ):
+                    app = None
         if app is None:
             app = App(self._controller, scope, _internal=True)
             self._apps[key] = app
@@ -172,7 +174,7 @@ class Computer:
 
     @synchronous
     def click(self, options=None, *, at=None, target=None):
-        """On macOS, click a native screen point or a geometrically located Target."""
+        """Click a screen point, or on macOS expose the target window and click its point or element."""
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
@@ -245,6 +247,13 @@ class App:
         self._visual_frame = None
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
+
+    @synchronous
+    def reopen(self):
+        """Ask this running macOS app to open a window in the background."""
+        if self._window_title is not None:
+            raise local_failure("reopen requires an application scope")
+        return operation(lambda: self._controller.run(ReopenApplication(self)))
 
     @synchronous
     def close_window(self, window):
@@ -333,6 +342,7 @@ class App:
                    visual="never"):
         """Observe the app or window, with optional visual references.
 
+        Foreground preparation is available on Windows.
         Visual references come from captured OCR lines that no accessibility row
         already names. The default ``visual="never"`` keeps the existing
         observation contract unchanged. ``visual="auto"`` is the normal route:
@@ -449,7 +459,7 @@ class App:
 
     @synchronous
     def click(self, options=None, *, at, window=None, force_pointer=False):
-        """Click an image location; force_pointer keeps this call on mouse delivery."""
+        """Click an image location or retained element; force_pointer requires an image location."""
         _window(window)
         if force_pointer is not True and force_pointer is not False:
             raise local_failure("force_pointer must be a boolean")
@@ -517,8 +527,21 @@ class App:
         from computer_use.interaction.agent.scope import request_scope
 
         async def execute():
-            owner = await request_scope(self._controller, self, window)
-            request = target_request(self._controller, target, intent, args, owner=owner, end=end)
+            ref = window
+            if ref is None and getattr(self, "_window_title", None) is None:
+                ref = retained_window_ref(target, end, intent, self._controller, self)
+            owner = await request_scope(self._controller, self, ref)
+            first, last = target, end
+            if intent == "drag":
+                # Raw pixels belong to this scope's latest delivered image. Keep
+                # retained endpoints on their own images for the same-capture check.
+                def drag_point(value):
+                    if isinstance(value, Target):
+                        return value
+                    return image_target(self._controller, owner, parameters.point(value))
+
+                first, last = drag_point(first), drag_point(last)
+            request = target_request(self._controller, first, intent, args, owner=owner, end=last)
             return await self._controller.run(request)
 
         return operation(execute)

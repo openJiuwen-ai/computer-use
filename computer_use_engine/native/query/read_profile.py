@@ -1,0 +1,99 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Provider field names and capability negotiation for native observation."""
+
+from computer_use.native.semantics import (
+    FIELDS,
+    RAW_NODE_METADATA_FIELDS,
+    TABLE_FIELDS,
+    WINDOWS_OBSERVATION_SCOPE_FIELDS,
+    WINDOWS_ON_DEMAND_FIELDS,
+    WINDOWS_READ_V2_FIELDS,
+    WINDOWS_TEXT_CONTEXT_FIELDS,
+    WINDOWS_TEXT_LINE_FIELDS,
+    followed_relations,
+)
+
+MACOS_MENU_SHORTCUT_FIELDS = (
+    "AXMenuItemCmdChar",
+    "AXMenuItemCmdModifiers",
+    "AXMenuItemCmdVirtualKey",
+    "AXMenuItemCmdGlyph",
+)
+
+
+def _uia_fields(fields, features, options):
+    omitted = set(WINDOWS_ON_DEMAND_FIELDS)
+    for capability, keys in (
+        ("nativeUiaReadV2", WINDOWS_READ_V2_FIELDS),
+        ("nativeObservationScopes", WINDOWS_OBSERVATION_SCOPE_FIELDS),
+        ("nativeUiaTextLines", WINDOWS_TEXT_LINE_FIELDS),
+        ("nativeUiaTextContext", WINDOWS_TEXT_CONTEXT_FIELDS),
+        ("nativeWindowReadiness", ("Win32.ClientRectangle",)),
+        ("nativeWindowContent", ("Win32.WindowContentScope",)),
+    ):
+        if capability not in features:
+            omitted.update(keys)
+    if "nativeUiaTextLines" in features:
+        options["primary_fields"] = ["Text.LineRanges"]
+    if "nativeUiaTextContext" in features:
+        options["focused_fields"] = ["Text.CaretRange"]
+    return [name for name in fields if name not in omitted]
+
+
+def _ax_fields(fields, request, features, options):
+    supports_focused_window = request.scope_kind == "window" and "nativeFocusedReadV1" in features
+    if supports_focused_window and request.children_page is None and (request.relation_page is None):
+        options["focused_element"] = True
+    if "nativeActuators" not in features:
+        actuators = {"editable", "readOnly", "focusWritable", "valueWritable", "textWritable"}
+        fields = [name for name in fields if FIELDS["macos"].get(name) not in actuators]
+    return [*fields, "AXDocument"]
+
+
+def read_fields(request, platform, features, options):
+    """Select native fields without spending the common observation budget."""
+    strict_native_window = (
+        platform == "windows" and "nativeStrictWindowRead" in features and request.scope_kind == "window"
+    )
+    if request.strict_window or strict_native_window:
+        options["strict_window"] = True
+    if request.fields is not None:
+        return request.fields
+
+    relations = () if request.scope_kind == "applicationContent" else followed_relations(platform, features)
+    if relations:
+        options["follow_relations"] = list(relations)
+    semantics = FIELDS[platform]
+    fields = [key for key, meaning in semantics.items() if meaning != "hasPopup"]
+    if platform == "windows":
+        fields = _uia_fields(fields, features, options)
+    elif platform == "macos":
+        fields = _ax_fields(fields, request, features, options)
+    elif platform == "linux" and "nativeTableFacts" not in features:
+        fields = [name for name in fields if name != "visible"]
+
+    advertised = set(features)
+    if {"nativeBusyFacts", "nativeAdvertisedFields"} <= advertised:
+        options["advertised_fields"] = [key for key in fields if semantics.get(key) == "busy"]
+    else:
+        fields = [key for key in fields if semantics.get(key) != "busy"]
+    if "nativeScroll" not in features:
+        fields = [key for key in fields if semantics.get(key) != "orientation"]
+    if {"nativeTableFacts", "nativeAdvertisedFields"} <= advertised:
+        table = [key for key in fields if semantics.get(key) in TABLE_FIELDS]
+        if table:
+            options.setdefault("advertised_fields", []).extend(table)
+    else:
+        fields = [key for key in fields if semantics.get(key) not in TABLE_FIELDS]
+
+    if platform == "macos":
+        if "nativeAdvertisedFields" in features:
+            extra = [*MACOS_MENU_SHORTCUT_FIELDS, "AXHasPopup"] if "nativeMenuShortcuts" in features else ["AXHasPopup"]
+            fields.extend(extra)
+            options.setdefault("advertised_fields", []).extend(extra)
+        if "nativeParameterizedText" in features:
+            options["text_content"] = True
+    if "nativeRawNodeMetadata" in features:
+        fields.extend(RAW_NODE_METADATA_FIELDS[platform])
+    return fields

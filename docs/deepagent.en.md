@@ -118,8 +118,8 @@ The model's history retains screenshots by observation scope. An identical scree
 that scope, preserving its pixels and coordinates. Text history folds identical full trees and retains distinct
 baselines, diffs, and action receipts.
 
-Before its first model request, the Agent lists applications once to check the MCP and native backend. For routing-only
-or headless use, pass `--no-desktop-check` or set `AgentConfig(check_desktop=False)`.
+The Agent discovers applications on demand. Pass `--desktop-check` or set `AgentConfig(check_desktop=True)` for an
+additional catalogue diagnostic before the first model request. Failures are reported and the Agent can continue.
 
 Pass `--pause-on-user-input` or set `AgentConfig(pause_on_user_input=True)` to hold desktop dispatch when recent mouse
 or keyboard activity is detected. After the desktop becomes idle, the Agent is prompted to observe again. The held

@@ -10,7 +10,6 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.delivery.image_caption import (
-    IMAGE_POINT_GUIDANCE,
     png_summary,
     render_image_caption,
     window_state_notes,
@@ -122,7 +121,7 @@ class ImageCaption:
         )
         if regions:
             regions += ("Bounds can overlap and include transparent pixels.",)
-        return "\n".join((caption, IMAGE_POINT_GUIDANCE, *regions, *points, *self.hints.actions))
+        return "\n".join((caption, *regions, *points, *self.hints.actions))
 
 
 def _delivered_regions(source, coordinates, size):
@@ -145,9 +144,8 @@ def _delivered_regions(source, coordinates, size):
 def _point_hints(source, stale=False) -> ImagePointHints:
     if source is None or stale or not source.get("mappingAvailable", True):
         return ImagePointHints()
-    allow_global_click = global_input_allowed()
     if source["kind"] == "desktop":
-        actions = ("Global click: computer.click(target=p)",) if allow_global_click else ()
+        actions = ("Global click: computer.click(target=p)",) if global_input_allowed() else ()
         return ImagePointHints(("Image point: p = computer.point((x, y))",), actions)
     if source["kind"] != "window":
         return ImagePointHints()
@@ -163,12 +161,10 @@ def _point_hints(source, stale=False) -> ImagePointHints:
     )
     target = source.get("coordinateTarget")
     owner = source.get("coordinateOwner")
-    actions = (f"App click: {application}.click(at=p)",)
-    if allow_global_click:
-        actions += ("Global click (explicit): computer.click(target=p)",)
     return ImagePointHints(
         points,
-        actions,
+        (f"App click: {application}.click(at=p)",)
+        + (("Global click: computer.click(target=p)",) if global_input_allowed() else ()),
         target() if callable(target) else target,
         windows=refs,
         owner=owner() if owner is not None else None,
@@ -208,8 +204,6 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
             if windows
             else "Window reference: unknown"
         )
-        if source.get("observed"):
-            identity += "; observation=" + json_string(source["observed"]["id"])
         facts = dict(
             kind="window",
             mappingAvailable=source.get("mappingAvailable", True),
@@ -220,7 +214,6 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
         )
     if source is not None and known["metadata"] is not None:
         facts["stopReasons"] = known["metadata"].get("stopReasons", ())
-        facts["capture"] = known["metadata"].get("id")
         # The observation body already carries these sampled window facts.
         if not context_already_shown:
             if "windowStateNotes" in source:

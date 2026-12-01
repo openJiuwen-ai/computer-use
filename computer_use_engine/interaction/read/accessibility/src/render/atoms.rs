@@ -890,6 +890,7 @@ fn plan_atom(
         )?;
     }
     builder.nonempty("placeholder", "Placeholder")?;
+    builder.nonempty("windowRelativeBounds", "Window bounds (x, y, w, h in points)")?;
     if let (Some(expanded), Some(disclosing)) = (node.field("expanded"), node.field("disclosing")) {
         if expanded != disclosing {
             let value = if disclosing.as_bool() == Some(true) {

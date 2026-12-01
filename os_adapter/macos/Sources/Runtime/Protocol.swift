@@ -56,6 +56,7 @@ func writeJSON(_ value: [String: Any]) throws {
 
 enum RequestDiagnostics {
     @TaskLocal static var id: Int64?
+    @TaskLocal static var lifetime: RequestLifetime?
     @TaskLocal static var metrics: NativeMetrics?
     @TaskLocal static var deadline: TimeInterval?
     @TaskLocal static var observationBudget: ObservationBudget?

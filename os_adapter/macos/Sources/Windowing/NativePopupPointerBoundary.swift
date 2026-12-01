@@ -26,3 +26,29 @@ import ApplicationServices
         return []
     }
 }
+
+extension NativeClickContract {
+    /// Check the retained offer's immutable shape once. Each packet then samples
+    /// the original live popup, its owner and the point through that same route.
+    @MainActor func popupScope(
+        _ command: NativeUnitCommand, resolved: ResolvedNativeTarget, intent: NativeIntent, scopes: any NativeScopeAccess
+    ) throws -> (@MainActor () throws -> [String])? {
+        guard popupPointer != nil || qtComboChoice != nil else { return nil }
+        let contract = resolved.contract, binding = resolved.binding
+        guard case .pointer(.click) = contract.unit, contract.actuator == nil, contract.receiver == nil,
+            delivery == .windowDirected, !command.foreground
+        else { throw DriverError("popup point qualification used by another route", code: .invalidRequest) }
+
+        let captured = binding.wire["capture"] is String
+        if let proof = popupPointer {
+            guard binding.node != nil, !captured, NativePopupClickPolicy.permitsIntent(intent)
+            else { throw DriverError("popup point qualification requires the original choice", code: .invalidRequest) }
+            return { try scopes.popupPointerBoundary(command.target, qualification: proof) }
+        }
+        guard let proof = qtComboChoice,
+            (binding.node != nil && proof.capturedPoint == nil && !captured)
+                || (binding.node == nil && proof.capturedPoint != nil && captured)
+        else { throw DriverError("Qt choice proof used by another route", code: .invalidRequest) }
+        return { try scopes.qtComboChoiceBoundary(command.target, qualification: proof) }
+    }
+}

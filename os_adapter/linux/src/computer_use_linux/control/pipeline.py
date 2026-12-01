@@ -17,7 +17,7 @@ class NativeInputPipeline:
         step = resolve_native_step(params, self.session, self.current(), self.finished, self.decode_binding)
         ctx.deadline = min(ctx.deadline, step.operation.deadline)
         try:
-            if step.operation.click_contract == "v1":
+            if step.operation.click_contract is not None:
                 return step.operation.step(
                     step.step, step.command, lambda: self.click.run(step.operation, step.command, ctx)
                 )

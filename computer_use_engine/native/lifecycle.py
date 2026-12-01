@@ -9,6 +9,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Generic, Self, TypeVar
 from uuid import uuid4
@@ -21,6 +22,10 @@ from computer_use.session.operations import current_operation_budget
 LeaseTarget = TypeVar("LeaseTarget", bound=OperationTarget)
 
 
+class NativeClaimDeadline(TimeoutError):
+    """The current native claim exhausted its own clock while the enclosing operation still had time."""
+
+
 @dataclass(frozen=True)
 class OperationLease(Generic[LeaseTarget]):
     """Retain an admitted native operation, its target, and its call budget.
@@ -29,12 +34,14 @@ class OperationLease(Generic[LeaseTarget]):
         token: Opaque operation identity allocated by the driver.
         target: Exact canonical target admitted for this operation.
         remaining: Milliseconds left on the original call; raises on expiry.
+        window_visibility_prepared: Whether requested window visibility became ready.
     """
 
     token: str
     target: LeaseTarget
     remaining: Callable[[], int]
     app_change_baseline: Mapping[str, str] | None = None
+    window_visibility_prepared: bool | None = None
 
     def bounded(self, timeout_ms: int) -> Self:
         """Limit a component to the shorter of its timeout and the call budget.
@@ -80,6 +87,29 @@ class CallLifecycle:
         self._admission = None
         self._call_id = None
         self._limit = None
+        self._public = ContextVar("native_public_call", default=False)
+
+    @contextmanager
+    def public_call(self) -> Iterator[None]:
+        """Quarantine a failed generation after publishing its original call's effects."""
+        if self._public.get() or self.busy:
+            yield
+            return
+        token = self._public.set(True)
+        try:
+            if self.retired:
+                self._close_retired_generation()
+                # Connection waits for the prior process to exit before it negotiates again.
+                self.retired = False
+            yield
+        finally:
+            self._public.reset(token)
+            if self.retired:
+                self._close_retired_generation()
+
+    def _close_retired_generation(self) -> None:
+        if self.port.connection.session_identity is not None:
+            self.port.connection.close()
 
     @contextmanager
     def limit(self, timeout_ms: int) -> Iterator[None]:
@@ -146,7 +176,7 @@ class CallLifecycle:
                 budget.remaining()
             value = int((deadline - time.monotonic()) * 1000)
             if value < 1:
-                raise TimeoutError("Native call budget exhausted")
+                raise NativeClaimDeadline("Native call budget exhausted")
             return value
 
         self._remaining = remaining
@@ -195,9 +225,11 @@ class CallLifecycle:
         self._admission = None
 
     @asynccontextmanager
-    async def open(self, target: OperationTarget | None, timeout_ms: int) -> AsyncIterator[OperationLease[Any]]:
+    async def open(
+        self, target: OperationTarget | None, timeout_ms: int, *, window_visibility: bool = False,
+    ) -> AsyncIterator[OperationLease[Any]]:
         with self.claim(timeout_ms) as remaining:
-            async with self.operation(target, remaining) as read:
+            async with self.operation(target, remaining, window_visibility=window_visibility) as read:
                 yield read
 
     @asynccontextmanager
@@ -207,6 +239,7 @@ class CallLifecycle:
         remaining: Callable[[], int],
         *,
         intent: Intent | None = None,
+        window_visibility: bool = False,
     ) -> AsyncIterator[OperationLease[Any]]:
         """Open and finish a native stage within the active call claim.
 
@@ -214,6 +247,7 @@ class CallLifecycle:
             target: Observed scope, or None to connect before opening a read.
             remaining: Budget callback yielded by this task's active claim.
             intent: Requested write intent; None opens a read operation.
+            window_visibility: Internal preparation for an explicitly requested window image.
 
         Yields:
             The admitted target, native operation token, and shared budget.
@@ -221,6 +255,8 @@ class CallLifecycle:
         self.validate_claim(remaining)
         if intent is not None and target is None:
             raise ValueError("A write operation needs an observed target")
+        if window_visibility and (intent is not None or target is None):
+            raise ValueError("Window visibility preparation requires an exact read target")
         self._active = True
         operation = None
         primary_error = None
@@ -239,7 +275,9 @@ class CallLifecycle:
                 opened = (
                     await self.port.begin(intent, target, budget)
                     if intent is not None
-                    else await self.port.begin_read(target, budget)
+                    else await self.port.begin_read(
+                        target, budget, **({"window_visibility": True} if window_visibility else {}),
+                    )
                 )
                 operation = opened.token
                 target = target.canonical(opened.target)
@@ -254,7 +292,10 @@ class CallLifecycle:
                 raise
             finally:
                 self._admission = None
-            yield OperationLease(operation, target, remaining, opened.app_change_baseline)
+            yield OperationLease(
+                operation, target, remaining, opened.app_change_baseline,
+                opened.window_visibility_prepared if window_visibility else None,
+            )
             # The query already consumed the original deadline. Exiting a
             # successful read must preserve returned evidence, including a
             # provider's partial batch at its deadline. Any later query checks
@@ -285,6 +326,8 @@ class CallLifecycle:
                 self.retired = True
                 if primary_error is None:
                     raise
+                if isinstance(primary_error, ComputerUseError):
+                    primary_error.scope_cleanup = "unknown"
                 primary_error.add_note("Native operation cleanup unconfirmed: " + str(error))
             finally:
                 self._active = False

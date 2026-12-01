@@ -15,6 +15,8 @@ use super::value::Value;
 use super::wire::WireError;
 use super::wire_value::WireProperty;
 
+pub(super) use macos::binary_flag as macos_enabled_flag;
+
 #[derive(Debug)]
 pub(crate) enum FactsError {
     Invalid(&'static str),

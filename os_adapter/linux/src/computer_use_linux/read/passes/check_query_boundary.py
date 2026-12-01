@@ -16,6 +16,7 @@ def check_query_boundary(scope, binding_keys):
     require(
         operation is not None and operation.token == scope.operation_token, "Native operation expired.", "stale_target"
     )
+    require(not operation.target.get("global"), "Global input cannot inspect an object scope.")
     require(
         launch == ("application" in operation.target)
         and (

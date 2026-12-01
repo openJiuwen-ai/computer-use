@@ -16,11 +16,13 @@ from computer_use.interaction.read.acquisition.images.refresh import (
     settle_capture_geometry,
 )
 from computer_use.native.contracts import Binding
+from computer_use.native.scopes import window_binding
 from computer_use.pipeline import Continue, Contract, Done, Effect, Pass, Repeat, Sequence
 from computer_use.pipeline.core import Control, Node
 
 if TYPE_CHECKING:
     from computer_use.interaction.read.acquisition.images.capture import NativeImages, WindowImage
+    from computer_use.native.lifecycle import OperationLease
     from computer_use.native.port import NativePort
 
 
@@ -87,8 +89,12 @@ def _image_refresh_gate(value: FixedImageAttempt, control: Control):
 class _CaptureFixedImage(Node[FixedImageAttempt, FixedImageAttempt]):
     """Admit and collect one exact window, keeping cleanup outside the Gate."""
 
-    def __init__(self, port: NativePort, images: NativeImages):
-        self.port, self.images = port, images
+    def __init__(
+        self, port: NativePort, images: NativeImages, *, confirm_retained_window: bool,
+        read: OperationLease[Binding] | None,
+    ):
+        self.port, self.images, self.read = port, images, read
+        self.confirm_retained_window = confirm_retained_window
         super().__init__(
             "CaptureFixedWindowImage", Contract(FixedImageAttempt, FixedImageAttempt, {Effect.QUERY, Effect.RESOURCE})
         )
@@ -112,10 +118,17 @@ class _CaptureFixedImage(Node[FixedImageAttempt, FixedImageAttempt]):
         admitted = False
 
         async def collect():
-            nonlocal admitted
-            async with self.port.calls.operation(value.target, control.remaining) as read:
+            async def collect_read(read):
+                nonlocal admitted
                 admitted = True
+                if self.confirm_retained_window:
+                    return await self.images.collect(read, confirm_retained_window=True)
                 return await self.images.collect(read)
+
+            if self.read is not None:
+                return await collect_read(self.read)
+            async with self.port.calls.operation(value.target, control.remaining) as read:
+                return await collect_read(read)
 
         try:
             image, gap = await collect_component(self.port, "image", collect)
@@ -138,8 +151,11 @@ class FixedWindowImagePipeline(Node[Binding, FixedImageAttempt]):
     focus operation, input dispatch, or modification of an older PNG occurs.
     """
 
-    def __init__(self, port: NativePort, images: NativeImages):
-        self.port = port
+    def __init__(
+        self, port: NativePort, images: NativeImages, *, confirm_retained_window: bool = False,
+        read: OperationLease[Binding] | None = None,
+    ):
+        self.port, self.read = port, read
         self.loop = Repeat(
             name="FixedWindowImageRefreshLoop",
             body=Sequence(
@@ -150,7 +166,7 @@ class FixedWindowImagePipeline(Node[Binding, FixedImageAttempt]):
                         _wait_selected_refresh,
                         Contract(FixedImageAttempt, FixedImageAttempt, {Effect.QUERY}),
                     ),
-                    _CaptureFixedImage(port, images),
+                    _CaptureFixedImage(port, images, confirm_retained_window=confirm_retained_window, read=read),
                 ],
             ),
             gate=Pass(
@@ -168,6 +184,10 @@ class FixedWindowImagePipeline(Node[Binding, FixedImageAttempt]):
         _check_cancelled(control)
         target = replace(target, node=None, capture=None)
         value = FixedImageAttempt(target, self.port.connection.session_identity)
+        if self.read is not None:
+            if window_binding(self.read.target) != window_binding(target):
+                raise ValueError("fixed image target must match the existing read scope")
+            return await self.loop.arun(value, control.with_remaining(self.read.remaining))
         if control.remaining is not None and self.port.calls.busy:
             self.port.calls.validate_claim(control.remaining)
             return await self.loop.arun(value, control)

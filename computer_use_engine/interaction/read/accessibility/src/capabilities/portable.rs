@@ -20,7 +20,7 @@ fn role(platform: &str, raw: Field<'_>) -> Option<String> {
             "combo box" => "comboBox",
             "push button" | "button" => "button",
             "push button menu" => "menuButton",
-            "check box" => "checkBox",
+            "check box" | "toggle button" => "checkBox",
             "radio button" => "radioButton",
             "menu item" | "check menu item" | "radio menu item" => "menuItem",
             "page tab" => "tab",
@@ -28,7 +28,7 @@ fn role(platform: &str, raw: Field<'_>) -> Option<String> {
             "frame" | "window" => "window",
             "table cell" => "cell",
             "panel" | "section" | "filler" | "viewport" | "embedded" | "grouping" => "group",
-            "toggle button" | "scroll bar" | "slider" | "menu" | "menu bar" | "popup menu" | "label" | "static"
+            "scroll bar" | "slider" | "menu" | "menu bar" | "popup menu" | "label" | "static"
             | "heading" | "application" | "dialog" | "alert" | "file chooser" | "font chooser" | "color chooser"
             | "table" | "table row" | "row header" | "column header" | "table row header" | "table column header"
             | "list" | "list box" | "list item" | "tree" | "tree table" | "tree item" | "scroll pane"
@@ -85,7 +85,7 @@ fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
             ["click", "press", "toggle", "activate"].into_iter().map(count).find(|count| *count > 0) == Some(1)
         }
         Some("comboBox") => ["click", "press"].into_iter().map(count).find(|count| *count > 0) == Some(1),
-        _ => false,
+        _ => count("click") == 1,
     }
 }
 
@@ -177,7 +177,7 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
                 result.replace_text = Available;
             }
         }
-        if keyboard { result.focus = Available; }
+        if component && (has("nativeFocusIntentV1") || has("nativeKeyboardIntents")) { result.focus = Available; }
         if read_only == Some(true) {
             result.type_text = Unavailable;
             result.replace_text = Unavailable;

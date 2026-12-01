@@ -122,50 +122,39 @@ namespace ComputerUse.Windows
             window = boundary.Validate(target, within, r);
             ((Target)state.Native).Window = window;
             state.InteractionWindow = window;
-            UiaElement focused = null;
-            try
-            {
-                r.Check();
-                focused = UiaElement.FocusedElement;
-                r.Check();
-            }
-            catch
-            {
-                r.Check();
-            }
-
             var receiver = node;
-            if (node != null)
+            // Only editor discovery needs an early focus observation. It cannot authorize
+            // input after the provider has been called to verify the original object.
+            if (node != null && state.Role == "ControlType.ComboBox" && state.TextWritable == true && !state.TextSelection)
             {
-                // Only a declared writable composite can own an implicit editor.
-                // Its focused leaf must have live ancestry to this exact owner.
-                if (state.Role == "ControlType.ComboBox" && state.TextWritable == true && !state.TextSelection)
+                state.SelectionPreparable = true;
+                UiaElement focused = null;
+                try
                 {
-                    state.SelectionPreparable = true;
-                    var editor = ResolveEditor(node, focused, r);
-                    if (editor != null)
-                    {
-                        ((Target)state.Native).Editor = receiver = editor;
-                        state.EditorNode = editor.Id;
-                        state.EditorOwner = node.Id;
-                        var role = NativeUiaBoundary.Property(editor.Element, AutomationElement.ControlTypeProperty, r)
-                                       as ControlType;
-                        state.EditorRole = role == null ? null : role.ProgrammaticName;
-                        ReadTextCapability(editor.Element, state, r);
-                        state.Enabled = state.Enabled == true
-                            ? NativeUiaBoundary.Property(editor.Element, AutomationElement.IsEnabledProperty, r) as bool
-                                  ?: state.Enabled;
-                        state.Focusable =
-                            NativeUiaBoundary.Property(editor.Element, AutomationElement.IsKeyboardFocusableProperty, r)
-                                as bool
-                            ? ;
-                    }
+                    r.Check();
+                    focused = UiaElement.FocusedElement;
                 }
-
-                state.Focused = focused != null && NativeReadStore.Runtime(focused) == receiver.Runtime &&
-                                !(state.SelectionPreparable && receiver == node);
-                if (state.Focused)
-                    state.FocusedNode = receiver.Id;
+                catch (Exception error)
+                {
+                    NativeObservationOwnership.PropagateBoundary(error, r);
+                }
+                r.Check();
+                var editor = ResolveEditor(node, focused, r);
+                if (editor != null)
+                {
+                    ((Target)state.Native).Editor = receiver = editor;
+                    state.EditorNode = editor.Id;
+                    state.EditorOwner = node.Id;
+                    var role = NativeUiaBoundary.Property(editor.Element, AutomationElement.ControlTypeProperty, r)
+                                   as ControlType;
+                    state.EditorRole = role == null ? null : role.ProgrammaticName;
+                    ReadTextCapability(editor.Element, state, r);
+                    if (state.Enabled == true)
+                        state.Enabled = NativeUiaBoundary.Property(editor.Element, AutomationElement.IsEnabledProperty, r)
+                                            as bool?;
+                    state.Focusable = NativeUiaBoundary.Property(editor.Element,
+                        AutomationElement.IsKeyboardFocusableProperty, r) as bool?;
+                }
             }
 
             var handle = window.Native.Handle;
@@ -176,22 +165,20 @@ namespace ComputerUse.Windows
             if (receiver != null && receiver != node)
                 ValidateEditor((Target)state.Native, r);
             var original = (Target)state.Native;
-            if (original.Within.Length != 0)
+            RequireExplicitWithin(original, r);
+            if (receiver != null && !(state.SelectionPreparable && receiver == node))
             {
-                RequireExplicitWithin(original, r);
                 UIA.IUIAutomationCacheRequest specification = null;
                 try
                 {
-                    state.Focused = receiver != null &&
-                                    SampleFocusedRuntime(ref specification, r) == receiver.Runtime &&
-                                    !(state.SelectionPreparable && receiver == node);
+                    state.Focused = SampleFocusedRuntime(ref specification, r) == receiver.Runtime;
                 }
                 catch (Exception error)
                 {
                     NativeObservationOwnership.PropagateBoundary(error, r);
                     state.Focused = false;
                 }
-                state.FocusedNode = state.Focused && receiver != null ? receiver.Id : null;
+                state.FocusedNode = state.Focused ? receiver.Id : null;
                 original.Window.Native.Validate();
             }
             state.Foreground = Native.GetForegroundWindow() == handle;

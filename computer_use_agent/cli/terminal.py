@@ -57,6 +57,8 @@ class Terminal:
             self.line(data.get("error", "操作已取消；之前的输入可能已发送。"), style="yellow")
         elif kind == "desktop_check":
             self.line("正在检查桌面后端…", style="dim")
+        elif kind == "desktop_check_failed":
+            self.line(f"应用目录诊断失败，Agent 继续运行。{data['error']}", style="yellow")
         elif kind == "desktop_paused":
             self.line("检测到桌面正在使用，暂停派发。", style="yellow")
         elif kind == "desktop_resumed":

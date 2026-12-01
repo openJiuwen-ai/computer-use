@@ -115,12 +115,15 @@ class NativeImages:
         async with self.port.calls.open(target, timeout_ms) as read:
             return await self.collect(read, max_dimension=max_dimension)
 
-    async def collect(self, read: OperationLease[Binding], *, max_dimension: int = 2048) -> WindowImage:
+    async def collect(
+        self, read: OperationLease[Binding], *, max_dimension: int = 2048, confirm_retained_window: bool = False,
+    ) -> WindowImage:
         """Capture the exact window of an existing window read operation.
 
         Args:
             read: Open native operation lease; owns the token and original millisecond deadline.
             max_dimension: Maximum image edge length in pixels, preserving aspect ratio.
+            confirm_retained_window: Require live membership for an omitted explicit window.
         """
         target = read.target
         invalid_target = (
@@ -136,7 +139,8 @@ class NativeImages:
         # pylint: disable-next=unidiomatic-typecheck
         if type(max_dimension) is not int or not 1 <= max_dimension <= 4096:
             raise ValueError("Image dimension budget must be an integer in 1..4096")
-        result = await self.port.capture(read.token, target, max_dimension, read.remaining())
+        options = {"confirm_retained_window": True} if confirm_retained_window else {}
+        result = await self.port.capture(read.token, target, max_dimension, read.remaining(), **options)
         image = result["image"]
         value = WindowImage(
             replace(target, capture=capture_metadata(image)["id"]),

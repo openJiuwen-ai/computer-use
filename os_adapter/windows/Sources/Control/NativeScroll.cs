@@ -9,8 +9,8 @@ namespace ComputerUse.Windows
     internal sealed class NativeScrollState
     {
         internal object Native;
-        internal string Role, Label;
-        internal bool? Enabled, Scrollable;
+        internal string Role, Label, ContainingViewport;
+        internal bool? Enabled, LocatorEnabled, Scrollable;
         internal double? Percent, ViewSize;
     }
 
@@ -21,8 +21,7 @@ namespace ComputerUse.Windows
         Action Prepare(NativeScrollState state, string direction, double pages, Request request);
     }
 
-    // One addressed ScrollPattern recipe. It never chooses an ancestor,
-    // activates a window, changes focus or substitutes wheel input after sending.
+    // One UIA scroll recipe retains the original locator and its exact viewport for every page.
     internal sealed class NativeScroll
     {
         readonly INativeScrollProvider provider;
@@ -64,6 +63,9 @@ namespace ComputerUse.Windows
             var p = Wire.Object(operation.Intent["parameters"]);
             bool needsPosition = Convert.ToDouble(p["pages"]) % 1 != 0;
             var state = provider.Read(target, within, (string)p["direction"], needsPosition, r);
+            if (operation.UnavailableScrollPattern != null &&
+                operation.UnavailableScrollPattern.ContainingViewport != state.ContainingViewport)
+                throw new Failure("stale_target", "the original scroll viewport changed before fallback");
             bool available = state.Scrollable == true;
             if (available && needsPosition)
             {
@@ -82,14 +84,16 @@ namespace ComputerUse.Windows
                                                      Target = new Dictionary<string, object>(target),
                                                      Within = (string[])within.Clone(),
                                                      Role = state.Role,
+                                                     ContainingViewport = state.ContainingViewport,
                                                      Supported = available };
             operation.Contracts.Add(contract.Id, contract);
+            bool? locatorEnabled = state.ContainingViewport == null ? state.Enabled : state.LocatorEnabled;
             return Wire.Obj("kind", "inputContext", "binding", new Dictionary<string, object>(target), "observed",
                             "observation:" + Guid.NewGuid().ToString("N"), "targetLabel",
                             String.IsNullOrWhiteSpace(state.Label) ? "Scrolling control" : state.Label, "identity",
                             "yes", "withinScope", "yes", "enabled",
-                            state.Enabled == true    ? "yes"
-                            : state.Enabled == false ? "no"
+                            locatorEnabled == true    ? "yes"
+                            : locatorEnabled == false ? "no"
                                                      : "unknown",
                             "blockedBy", new string[0], "within", within, "nativeRole", state.Role, "actionsComplete",
                             true, "primitives",
@@ -99,7 +103,7 @@ namespace ComputerUse.Windows
                                                                         : "no",
                                              "readiness", available && state.Enabled == true ? "yes" : "no", "pending",
                                              state.Enabled == true ? new string[0] : new[] { "enabled" },
-                                             "backgroundPreparation", "no") },
+                                             "backgroundPreparation", "no", "preparationOptions", new string[0]) },
                             "input",
                             Wire.Obj("foregroundSurface", null, "keyboardSurface", null, "focusedNode", null,
                                      "focusAncestors", new string[0], "editor", null, "editorOwner", null,
@@ -107,9 +111,18 @@ namespace ComputerUse.Windows
                                      "unknown"));
         }
 
+        internal void RequireWheelViewport(NativeInputContract original, string direction, Request request)
+        {
+            var current = provider.Read(original.Target, original.Within, direction, false, request);
+            if (current.ContainingViewport != original.ContainingViewport)
+                throw new Failure("stale_target", "the addressed item changed scroll viewports before wheel delivery");
+        }
+
         static void Check(NativeScrollState state, NativeInputContract contract)
         {
-            if (state.Role != contract.Role || state.Enabled != true || state.Scrollable != true)
+            if (contract.ContainingViewport != state.ContainingViewport)
+                throw new Failure("stale_target", "the original scroll item no longer belongs to the selected viewport");
+            if (state.Enabled != true || state.Scrollable != true)
                 throw new Failure("input_unavailable",
                                   "the addressed control no longer supports enabled scrolling in this direction");
         }
@@ -117,14 +130,15 @@ namespace ComputerUse.Windows
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r)
         {
             var target = Wire.Object(command["target"]);
-            double remaining = 0;
+            double remaining = 0, completed = 0;
+            bool inFlight = false;
+            NativeInputContract contract = null;
             var result =
                 Wire.Obj("target", new Dictionary<string, object>(target), "dispatch", "notDispatched", "detail",
                          "No native scrolling dispatched.", "preparation", new string[0], "confirmation", "unavailable",
                          "cleanup", "complete", "errorCode", null, "retryReason", null, "context", null);
             try
             {
-                NativeInputContract contract;
                 if (!operation.Contracts.TryGetValue((string)command["primitiveId"], out contract) ||
                     contract.Unit != "native_scroll" || !contract.Supported ||
                     !NativeWriteOperation.Same(contract.Target, target))
@@ -150,7 +164,10 @@ namespace ComputerUse.Windows
                     r.Sending();
                     operation.Dispatched = true;
                     result["dispatch"] = "unknown";
+                    inFlight = true;
                     mutate();
+                    inFlight = false;
+                    completed += amount;
                     result["dispatch"] = "dispatched";
                     remaining -= amount;
                     r.Check();
@@ -160,7 +177,7 @@ namespace ComputerUse.Windows
             }
             catch (Exception error)
             {
-                if ((string)result["dispatch"] == "dispatched" && remaining > 0)
+                if (completed > 0 && remaining > 0)
                     result["dispatch"] = "partial";
                 var desktopCleanup = error as NativeDesktopCleanupFailure;
                 if (desktopCleanup != null)
@@ -171,8 +188,15 @@ namespace ComputerUse.Windows
                                                              : "input_unavailable";
                 result["detail"] =
                     String.IsNullOrWhiteSpace(error.Message) ? "Native scrolling failed." : error.Message;
+                if (completed > 0)
+                    result["detail"] += " Provider calls returned for " + completed + " page(s).";
+                if (inFlight)
+                    result["detail"] += " The effect of the last scroll call is unconfirmed.";
                 if (!operation.Dispatched && (string)result["errorCode"] == "input_unavailable")
+                {
+                    operation.UnavailableScrollPattern = contract;
                     result["retryReason"] = "routeUnavailable";
+                }
             }
 
             return result;

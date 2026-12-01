@@ -300,6 +300,7 @@ import ApplicationServices
         return elements.observe(key, evidence: evidence, value: value)
     }
     func observed(_ key: Identity) -> (id: String, value: Target)? { elements.observed(key) }
+    func retire(_ lifetime: String) { elements.retire(lifetime) }
     func retain(_ ref: String) -> (() -> Void)? { elements.retain(ref) }
     static func childContext(_ target: Target) -> [Context] {
         boundaryContext(target.context + [

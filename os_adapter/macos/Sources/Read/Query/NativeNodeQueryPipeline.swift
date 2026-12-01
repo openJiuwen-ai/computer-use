@@ -11,17 +11,44 @@ import ApplicationServices
         let collection = try NativeQueryPipeline.collect(
             resolveQueryScope: { try access.scopes.observationTarget(raw) },
             collectRequestedFacts: { try collect($0.node) },
-            checkQueryBoundary: { _ in
-                _ = try access.scopes.observationTarget(raw)
-                try op.check()
-            },
+            checkQueryBoundary: { _ in try checkBoundary(raw, op: op, access: access) },
             registerObservedObjects: { binding, result in
-                if op.writable {
-                    try access.contracts.selectionBasis(op.token).retain(result)
-                } else {
-                    access.scopes.observePointer(binding.wire)
-                }
+                try register(result, wire: binding.wire, op: op, access: access)
             })
+        return publish(collection, shareAttributeCatalogues: shareAttributeCatalogues)
+    }
+
+    static func collectNodes(
+        _ raw: Any?, op: NativeOperation, access: NativeQueryAccess, shareAttributeCatalogues: Bool,
+        collect: @MainActor (String) async throws -> NativeCollectedObservation
+    ) async throws -> NativeObservationEncoding.Publication {
+        let binding = try ResolveQueryScopePass.run { try access.scopes.observationTarget(raw) }
+        let collection = try await collect(binding.node)
+        try CheckQueryBoundaryPass.run(binding) { _ in try checkBoundary(raw, op: op, access: access) }
+        try RegisterObservedObjectsPass.run(binding, facts: collection) { binding, result in
+            try register(result, wire: binding.wire, op: op, access: access)
+        }
+        return publish(collection, shareAttributeCatalogues: shareAttributeCatalogues)
+    }
+
+    private static func checkBoundary(_ raw: Any?, op: NativeOperation, access: NativeQueryAccess) throws {
+        _ = try access.scopes.observationTarget(raw)
+        try op.check()
+    }
+
+    private static func register(
+        _ collection: NativeCollectedObservation, wire: [String: Any], op: NativeOperation, access: NativeQueryAccess
+    ) throws {
+        if op.writable {
+            try access.contracts.selectionBasis(op.token).retain(collection)
+        } else {
+            access.scopes.observePointer(wire)
+        }
+    }
+
+    private static func publish(
+        _ collection: NativeCollectedObservation, shareAttributeCatalogues: Bool
+    ) -> NativeObservationEncoding.Publication {
         let publication = RequestDiagnostics.metrics?.start(.readPublication)
         defer { publication?.end() }
         return NativeObservationEncoding.publish(collection, shareAttributeCatalogues: shareAttributeCatalogues)

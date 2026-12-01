@@ -47,4 +47,9 @@ class NativeActionPipeline:
                 if dispatch == "notDispatched"
                 else "execution_unknown"
             )
-        return build_dispatch_receipt(target, dispatch, detail, error_code)
+        receipt = build_dispatch_receipt(target, dispatch, detail, error_code)
+        if click_ledger is not None and dispatch == "notDispatched" and error_code in (
+            "input_unavailable", "unsupported_operation", "observation_incomplete",
+        ):
+            receipt["retryReason"] = "routeUnavailable"
+        return receipt

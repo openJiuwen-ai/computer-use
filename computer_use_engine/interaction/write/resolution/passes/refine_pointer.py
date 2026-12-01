@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Refine pointer."""
@@ -9,13 +8,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from computer_use.interaction.write.model import ResolutionFrame
-from computer_use.interaction.write.resolution.checks import parts
+from computer_use.interaction.write.resolution.checks import inspect_target, parts
 from computer_use.interaction.write.resolution.control_part import ControlPartQuery
-from computer_use.interaction.write.routes.policy import needs_pointer_member, validate_target
+from computer_use.interaction.write.routes.policy import needs_pointer_member
 from computer_use.pipeline import Contract, Effect, Pass
 
 if TYPE_CHECKING:
-    from typing import Awaitable, Callable
+    from collections.abc import Awaitable, Callable
 
     from computer_use.native.port import NativePort
     from computer_use.pipeline.core import Control
@@ -39,7 +38,7 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
                 and (cast("Binding", target).node is not None)
                 and (cast("Binding", target).capture is None)
                 and (facts.input.pointer_hit not in (None, cast("Binding", target).node))
-                and needs_pointer_member(facts, intent, frame.request.history)
+                and needs_pointer_member(facts, intent, frame.request.history, native.policy)
             )
             else False
         )
@@ -50,12 +49,10 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
             )
             if selected is not None:
                 memory = replace(frame.request.memory, pointer_member=selected.node)
-                facts = await native.inspect(
-                    operation, target, remaining(), within=memory.within, actuator=selected, basis=query.basis
+                facts = await inspect_target(
+                    native, frame, within=memory.within, actuator=selected, basis=query.basis
                 )
-                if not facts.binding.same_target(target):
-                    raise ValueError("Native control-part inspection changed the requested owner")
-                validate_target(facts, native.policy)
+
                 return replace(
                     frame,
                     facts=facts,

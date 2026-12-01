@@ -40,9 +40,11 @@ class ApplicationDiscoveryPipeline:
             entry = ApplicationEntry(
                 directory["session"], application["id"], application["displayName"], application["isRunning"]
             )
+            ref = self.references.publish(entry)
             result.append(
                 FrozenRecord(
-                    dict(id=self.references.publish(entry), display_name=entry.display_name, is_running=entry.running)
+                    {"id": ref, "display_name": entry.display_name, "is_running": entry.running},
+                    display=f"app={ref} {entry.display_name!r}" + (" (running)" if entry.running else ""),
                 )
             )
         if not result and directory["stopReasons"]:

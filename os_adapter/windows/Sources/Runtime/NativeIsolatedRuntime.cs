@@ -156,6 +156,12 @@ namespace ComputerUse.Windows
             }
         }
 
+        void CancelChild(long id)
+        {
+            try { child.Send(Wire.Obj("version", 6, "session", session, "cancel", id)); }
+            catch { }
+        }
+
         void Checkpoint(object raw, Dictionary<IntPtr, long> before)
         {
             foreach (object value in Wire.Array(raw))
@@ -338,26 +344,54 @@ namespace ComputerUse.Windows
             child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
+            int cleanupGraceMs = 750;
             try
             {
                 // Input retains its own deadline/cleanup contract. This limit
                 // applies only to observations and never replays a command.
-                response =
-                    Receive(request, writeRequest ? request.Deadline
-                                                  : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs));
+                try
+                {
+                    response = Receive(request, writeRequest ? request.Deadline
+                                                             : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs));
+                }
+                catch (Failure interrupted)
+                {
+                    if (!writeRequest || method != "execute" ||
+                        (interrupted.Code != "cancelled" && interrupted.Code != "deadline_exceeded")) throw;
+                    // The worker owns dispatch and paired cleanup. Collect its terminal receipt
+                    // using the existing cleanup allowance; never grant it another action budget.
+                    CancelChild(id);
+                    var cleanup = new Request(CancellationToken.None, cleanupGraceMs);
+                    cleanupGraceMs = 0;
+                    response = Receive(cleanup, cleanup.Deadline);
+                    if (Convert.ToInt64(response["id"]) != id || !Equals(response["session"], session))
+                        throw new Failure("execution_unknown", "the interrupted write returned a different request");
+                    // The child may see our cancellation frame before its own local timer.
+                    // Preserve the original public reason and all of its observed input progress.
+                    if (interrupted.Code == "deadline_exceeded")
+                    {
+                        object rawReply;
+                        bool stepResult = response.TryGetValue("result", out rawReply);
+                        if (stepResult || response.TryGetValue("error", out rawReply))
+                        {
+                            var reply = Wire.Object(rawReply);
+                            string key = stepResult ? "errorCode" : "code";
+                            object reason;
+                            if (reply.TryGetValue(key, out reason) && Equals(reason, "cancelled"))
+                            {
+                                reply[key] = interrupted.Code;
+                                reply["detail"] = "Request deadline expired. " + reply["detail"];
+                            }
+                        }
+                    }
+                }
             }
             catch (Exception error)
             {
                 if (writeRequest)
                 {
                     request.Effect = method == "execute";
-                    try
-                    {
-                        child.Send(Wire.Obj("version", 6, "session", session, "cancel", id));
-                    }
-                    catch
-                    {
-                    }
+                    CancelChild(id);
 
                     // Let native units release paired keys before terminating.
                     retired = true;
@@ -365,7 +399,7 @@ namespace ComputerUse.Windows
                         WorkerRetirementReason = "native write worker did not return";
                     retiredOperation = operation;
                     retiredCleanup = "unknown";
-                    bool stopped = StopOwnedWorker(750);
+                    bool stopped = StopOwnedWorker(cleanupGraceMs);
                     throw new Failure(
                         "execution_unknown",
                         "native write worker stopped responding; no command was replayed; reconnect and observe" +

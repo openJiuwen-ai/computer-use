@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from computer_use.protocol.records import Record, RelationPage, TextPage
 
     from .connection import Connection
+    from .foreground_return import ForegroundReturnReceipt
     from .lifecycle import CallLifecycle
     from .observation_frame import NativeReadCapture
 
@@ -61,7 +62,9 @@ class NativePort(Protocol):
     async def directory(self, operation: str, target: Binding, query: "Record", timeout_ms: int) -> "Record":
         pass
 
-    async def begin_read(self, target: OperationTarget, timeout_ms: int) -> OpenedOperation:
+    async def begin_read(
+        self, target: OperationTarget, timeout_ms: int, *, window_visibility: bool = False,
+    ) -> OpenedOperation:
         pass
 
     async def begin(self, intent: Intent, target: OperationTarget, timeout_ms: int) -> OpenedOperation:
@@ -102,6 +105,7 @@ class NativePort(Protocol):
         text_content: bool | None = None,
         focused_element: bool | None = None,
         strict_window: bool = False,
+        settle_result_rows_ms: int | None = None,
     ) -> "NativeReadCapture":
         pass
 
@@ -140,12 +144,16 @@ class NativePort(Protocol):
         pass
 
     async def capture(
-        self, operation: str, target: Binding, max_dimension: int, timeout_ms: int, *, kind: str = "window"
+        self, operation: str, target: Binding, max_dimension: int, timeout_ms: int, *,
+        kind: str = "window", confirm_retained_window: bool = False,
     ) -> dict:
         pass
 
-    async def prepare_observation(self, operation: str, target: Binding | ApplicationBinding, timeout_ms: int) -> dict:
-        """Explicit window or application preparation separate from inspect and capture queries."""
+    async def reopen_application(self, operation: str, target: ApplicationBinding, timeout_ms: int) -> dict:
+        """Request a window from the original running application without activating it."""
+
+    async def prepare_observation(self, operation: str, target: Binding, timeout_ms: int) -> dict:
+        """Explicit native window preparation where supported."""
         pass
 
     async def execute(self, operation: str, step: int, command: UnitCommand, timeout_ms: int) -> StepResult:
@@ -163,3 +171,6 @@ class NativePort(Protocol):
 
     async def finish(self, operation: str) -> Cleanup:
         pass
+
+    async def finish_foreground_return(self, operation: str, timeout_ms: int) -> ForegroundReturnReceipt:
+        """Settle a foreground return handed off by this same native operation."""

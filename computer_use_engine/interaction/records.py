@@ -67,6 +67,19 @@ class UIHandle(Protocol):
     _image: InterfaceImage | None
 
 
+def instance_state(ui: UIHandle) -> InstanceState:
+    """Return the catalogue shared by this App and its derived request scopes."""
+    # The private field is declared by UIHandle and kept off the public App API.
+    # pylint: disable-next=protected-access
+    return ui._instance
+
+
+def window_anchor(ui: UIHandle) -> str | None:
+    """Return this handle's fixed window, independently of the current selection."""
+    # pylint: disable-next=protected-access
+    return ui._anchor
+
+
 class ObservedWindow(Protocol):
     """Window identity and image evidence shared by observation and input.
 
