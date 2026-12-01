@@ -12,6 +12,7 @@ import ApplicationServices
     let desktop: () -> DesktopCapture
     let objects: any NativeQueryObjectAccess
     let directory: NativeDirectory
+    let accessibilityActivation: AccessibilityActivation
     let sharing: WindowSharing
     let contracts: any NativeContractAccess
 }

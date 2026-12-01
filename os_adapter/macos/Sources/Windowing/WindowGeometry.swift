@@ -16,6 +16,18 @@ import ApplicationServices
     private static let getNativeWindowID: NativeWindowID? = accessibilityLibrary.flatMap {
         dlsym($0, "_AXUIElementGetWindow")
     }.map { unsafeBitCast($0, to: NativeWindowID.self) }
+    /// Disjoint, positive-area portions of a rectangle outside one occluder.
+    nonisolated static func uncoveredParts(of region: CGRect, excluding cover: CGRect) -> [CGRect] {
+        let overlap = region.intersection(cover)
+        guard !overlap.isNull, !overlap.isEmpty else { return [region] }
+        return [
+            CGRect(x: region.minX, y: region.minY, width: overlap.minX - region.minX, height: region.height),
+            CGRect(x: overlap.maxX, y: region.minY, width: region.maxX - overlap.maxX, height: region.height),
+            CGRect(x: overlap.minX, y: region.minY, width: overlap.width, height: overlap.minY - region.minY),
+            CGRect(x: overlap.minX, y: overlap.maxY, width: overlap.width, height: region.maxY - overlap.maxY),
+        ].filter { !$0.isEmpty }
+    }
+
     struct WindowMapping {
         let id: CGWindowID
         let pid: pid_t
@@ -26,21 +38,18 @@ import ApplicationServices
     }
     /// This window's own raw AXDocument. Unknown metadata stays unknown; no
     /// parent lookup, URI normalization or filesystem access is performed.
-    static func documentIdentity(_ window: AXUIElement?, queryTiming: NativeWindowQueryTiming? = nil) -> String? {
-        guard let window else { return nil }
+    static func documentIdentity(_ window: AXUIElement, queryTiming: NativeWindowQueryTiming? = nil) -> AXRead<String> {
         var raw: CFTypeRef?
         let status = NativeWindowQueryTiming.measure(queryTiming, "getter.documentIdentity", property: kAXDocumentAttribute, root: window) {
             AXUIElementCopyAttributeValue(window, kAXDocumentAttribute as CFString, &raw)
         }
         queryTiming?.status(status, phase: "getter.documentIdentity", property: kAXDocumentAttribute, root: window)
-        guard status == .success else {
-            return nil
-        }
-        if let value = raw as? String, !value.isEmpty { return value }
+        guard status == .success else { return .result(status, nil) }
+        if let value = raw as? String, !value.isEmpty { return .value(value) }
         // CFGetTypeID establishes the bridged native type before this conversion.
         // swiftlint:disable:next force_cast
-        if let raw, CFGetTypeID(raw) == CFURLGetTypeID() { return (raw as! URL).absoluteString }
-        return nil
+        if let raw, CFGetTypeID(raw) == CFURLGetTypeID() { return .value((raw as! URL).absoluteString) }
+        return .unavailable(.noValue)
     }
 
     static func hint(_ element: AXUIElement) -> WindowSelection.Hint? { hint(element, onWindowsRead: nil) }

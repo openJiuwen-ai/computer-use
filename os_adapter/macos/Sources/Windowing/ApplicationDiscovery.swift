@@ -145,23 +145,22 @@ import AppKit
         return .installed(url)
     }
 
-    /// LaunchServices completion, AppKit registration and application startup
-    /// finish independently. Wait on readiness without relaunching or adopting
-    /// a different process. Pending registration never authorizes AX or input.
-    static func waitUntilReady(
-        _ target: BackgroundTarget, isFinishedLaunching: () -> Bool,
+    /// Give a newly registered process time to publish its UI for the enclosing
+    /// read. A launch receipt only confirms the original process; a windowless
+    /// app need not post NSApplicationDidFinishLaunching to earn that receipt.
+    static func waitForLaunchObservation(
+        _ target: BackgroundTarget, presentationReady: () -> Bool,
         applicationForPID: (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
         attempts: Int = 50, pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(100)) }
     ) async throws {
         for attempt in 0..<attempts {
             try RequestDiagnostics.checkCancellation()
-            if try target.launchRegistrationReady(applicationForPID: applicationForPID), isFinishedLaunching() {
-                return
-            }
+            let registered = try target.launchRegistrationReady(applicationForPID: applicationForPID)
+            if registered && (attempt + 1 == attempts || presentationReady()) { return }
             if attempt + 1 < attempts { try await pause() }
         }
         throw DriverError(
-            "application startup is not ready; no UI input sent", code: .executionFailed,
-            next: "allow the application to finish starting, then read the same application again")
+            "the launched application instance has not registered; no UI input sent", code: .executionFailed,
+            next: "allow the selected application to register, then read the same application again")
     }
 }

@@ -1,16 +1,28 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import ApplicationServices
 import Foundation
 
 /// A lease spans the complete public operation, not just one RPC. Input units
 /// own their local cleanup; the lease cannot be released while a unit is live.
 @MainActor final class NativeOperation {
-    enum State: String { case active, stopping, closed }
+    lazy var coldWindowCommand = NativeChromiumColdCommand()
+    var preparedPasteEditor: AXUIElement?
+    var wheelPointHandoff: NativeElementPointerUnit.WheelPointHandoff?
+    /// Only this operation can retain the popup witnessed before document selection.
+    var conflictingKeyMenu: NativePresentedMenu.Proof?
+    enum State: String { case active, observingClick, returningForeground, stopping, closed }
+    private static let sharingStop = "sharing_stopped"
     let token = UUID().uuidString
     let deadline: TimeInterval
     let writable: Bool
     let request: NativeIntent
+    private(set) var activityUse: NativeApplicationUse?
+    private var inputWorkspace: SyntheticFocusCoordinator?
+    var activityRow: NativeRowActivityCleanup.Selection?
     let clickContract: String?
+    let intentEvidence: Bool
+    let actionIntentOffers: Bool
     /// Advisory wire metadata is emitted only for an explicitly opted-in client.
     var intent: String { request.kind }
     let target: [String: Any]
@@ -32,32 +44,34 @@ import Foundation
     private var inputWithin = [String]()
     private var releaseInputTarget: (() -> Void)?
     private var inputReferences = [String: () -> Void]()
-    private var unavailableBackgroundPreparation = Set<String>()
     private var confirmedPreparation = Set<String>()
     private(set) var keyboardInsertionSelection: NativeTextSelection?
     private(set) var geckoTextProvider: NativeGeckoTextProvider.Proof?
+    private var chromiumTextRecovery: NativeProviderTextValueEvidence.Proof?
+    private(set) var addressedRangeEditRefused = false
     /// The operation owns original document evidence independently of the
     /// currently declared AX capability list.
     let actionDocuments = NativeActionDocumentContexts()
     /// This optional coordinate optimization is retired only for this public
     /// operation after a proven no-effect failure. It never becomes app state.
     let coordinateMenuPressAttempt = NativeCoordinateMenuPress.Attempt()
-    private struct ClickAuthority {
-        let target: [String: Any]
-        let within: [String]
-        let family: String
-        let step: Int64
-    }
-    private var clickAuthorities = [ClickAuthority]()
+    /// Permits deferred image-point discovery for the same original button after
+    /// its ordinary press failed before dispatch. Never retained across calls.
+    var undispatchedButtonPress: String?
+    let presentedPopupPress: NativePresentedPopupPress?
     private var clickPreparationRequiresObservation = false
     private(set) var didRevealClippedClickLeaf = false
+    private(set) var didRevealTextPress = false
+    var clickForegroundScope: NativeForegroundRestorationScope?
     private var foregroundResponsibility: NativeForegroundResponsibility?
     var onForegroundClose: ((NativeForegroundResponsibility, Bool) -> Bool)?
     private let cancelActive: () -> Void
     private let now: () -> TimeInterval
 
     init(
-        timeoutMs: Int, writable: Bool, intent: NativeIntent, target: [String: Any], clickContract: String? = nil,
+        timeoutMs: Int, writable: Bool, intent: NativeIntent, target: [String: Any], clickContract: String? = nil, intentEvidence: Bool = false,
+        actionIntentOffers: Bool = false,
+        presentedPopupPress: NativePresentedPopupPress? = nil,
         appChangeBaseline: NativeAppObserver.Stamp? = nil,
         sampleAppChange: @escaping @MainActor () -> NativeAppObserver.Stamp? = { nil },
         foregroundResponsibility: NativeForegroundResponsibility? = nil,
@@ -70,6 +84,9 @@ import Foundation
         self.request = intent
         self.target = target
         self.clickContract = clickContract
+        self.intentEvidence = intentEvidence
+        self.actionIntentOffers = actionIntentOffers
+        self.presentedPopupPress = presentedPopupPress
         self.appChangeBaseline = appChangeBaseline
         self.sampleAppChange = sampleAppChange
         self.foregroundResponsibility = foregroundResponsibility
@@ -81,9 +98,20 @@ import Foundation
         }
     }
 
+    func beginActivity(_ scope: String, since epoch: UInt64?, using coordinator: SyntheticFocusCoordinator = .shared) throws {
+        let use = NativeApplicationUse(scope: scope, operation: token)
+        let current = try coordinator.begin(use, since: epoch, for: request)
+        activityUse = use
+        if current != nil { inputWorkspace = coordinator }
+    }
+
     func check(write: Bool = false) throws {
         if now() >= deadline { stop("deadline_exceeded") }
-        guard state == .active else {
+        guard state == .active || state == .returningForeground && busy else {
+            if stopReason == Self.sharingStop {
+                try RequestDiagnostics.checkCancellation()
+                throw WindowSharing.userStopFailure
+            }
             throw DriverError(
                 "native operation has ended (\(stopReason ?? state.rawValue)); no new input sent",
                 code: .executionFailed, next: "read the target before starting a new operation")
@@ -92,6 +120,9 @@ import Foundation
             throw DriverError("a read operation cannot dispatch input", code: .invalidRequest)
         }
         try Task.checkCancellation()
+        if write, let inputWorkspace, let activityUse {
+            try inputWorkspace.checkWrite(activityUse, inputStarted: inputStarted)
+        }
     }
 
     func inheritForeground(_ owner: NativeForegroundResponsibility) -> Bool {
@@ -137,6 +168,25 @@ import Foundation
         if geckoTextProvider == nil { geckoTextProvider = proof }
     }
 
+    /// Reinspection can recover a missing proof only for the selected input target.
+    func retainChromiumTextRecovery(_ original: NativeProviderTextValueEvidence.Proof, for target: [String: Any]) -> Bool {
+        guard let inputTarget, NSDictionary(dictionary: inputTarget).isEqual(to: target) else { return false }
+        if let chromiumTextRecovery { return chromiumTextRecovery == original }
+        chromiumTextRecovery = original
+        return true
+    }
+
+    func chromiumTextRecoveryProof(for target: [String: Any]) -> NativeProviderTextValueEvidence.Proof? {
+        guard let chromiumTextRecovery, let inputTarget, NSDictionary(dictionary: inputTarget).isEqual(to: target)
+        else { return nil }
+        return chromiumTextRecovery
+    }
+
+    func recordAddressedRangeEditRefusal() {
+        guard !inputStarted, cleanup == "complete" else { return }
+        addressedRangeEditRefused = true
+    }
+
     func confirmPreparation(_ primitive: String) throws {
         try check(write: true)
         guard !inputStarted else {
@@ -145,64 +195,8 @@ import Foundation
         confirmedPreparation.insert(primitive)
     }
 
-    func backgroundPreparationUnavailable(_ primitive: String) throws {
-        try check(write: true)
-        guard !inputStarted else {
-            throw DriverError("input already dispatched", code: .executionUnknown, effect: .possible)
-        }
-        unavailableBackgroundPreparation.insert(primitive)
-    }
-
-    /// QUERY evidence from the selected native strategy can establish that no
-    /// background mechanism exists, without emitting a synthetic failed input.
-    func recordBackgroundMechanismUnavailable(_ primitive: String) throws {
-        try backgroundPreparationUnavailable(primitive)
-    }
-
-    func requireForegroundPreparation(_ primitive: String) throws {
-        try check(write: true)
-        guard !inputStarted, unavailableBackgroundPreparation.contains(primitive) else {
-            throw DriverError(
-                """
-                foreground preparation requires original-scope background unavailability evidence for this \
-                primitive before any input
-                """, code: .invalidRequest)
-        }
-    }
-
-    /// Authority is evidence from this operation, not a refreshed opaque
-    /// primitive id. This owner verifies facts but never selects a retry.
-    func recordClickBackgroundUnavailable(family: String, target: [String: Any], within: [String], step: Int64) throws {
-        try check(write: true)
-        guard clickContract != nil, !inputStarted, !clickPreparationRequiresObservation else {
-            throw DriverError(
-                "click preparation cannot authorize another input", code: .executionUnknown, effect: .possible)
-        }
-        clickAuthorities.append(.init(target: target, within: within, family: family, step: step))
-    }
-
-    func requireClickForeground(
-        target: [String: Any], within: [String], backgroundFamily: String?, backgroundUnavailable: Bool
-    ) throws {
-        try check(write: true)
-        guard clickContract != nil, !inputStarted, !clickPreparationRequiresObservation else {
-            throw DriverError(
-                "click already produced input or incompatible preparation", code: .executionUnknown, effect: .possible)
-        }
-        let recorded =
-            backgroundFamily.map { family in
-                clickAuthorities.contains {
-                    $0.family == family && $0.within == within
-                        && NSDictionary(dictionary: $0.target).isEqual(to: target)
-                }
-            } ?? false
-        guard backgroundUnavailable || recorded else {
-            throw DriverError(
-                "foreground click requires original-scope background unavailability evidence", code: .invalidRequest)
-        }
-    }
-
     func recordClippedClickLeafReveal() { didRevealClippedClickLeaf = true }
+    func recordTextPressReveal() { didRevealTextPress = true }
 
     /// The exact-hit obligation belongs to the input target fixed before the
     /// AX side effect. A read of another node does not inherit that obligation.
@@ -277,23 +271,39 @@ import Foundation
     /// Async collection also retains the operation until the native await has
     /// stopped. Expiry cannot release its references underneath a live capture.
     func observe<T>(_ body: @MainActor () async throws -> T) async throws -> T {
-        try check()
+        try await observeBeforePublication { check in
+            let value = try await body()
+            try check()
+            return value
+        }
+    }
+
+    /// A resource-producing observation checks delivery while its resources
+    /// are still provisional. The operation stays busy through the whole read.
+    func observeBeforePublication<T>(
+        _ body: @MainActor (_ check: @MainActor () throws -> Void) async throws -> T
+    ) async throws -> T {
+        try await withActiveUnit(write: false) { try await body { try self.check() } }
+    }
+
+    /// Keep native resources alive during a single read or lifecycle command.
+    func withActiveUnit<T>(write: Bool, _ body: @MainActor () async throws -> T) async throws -> T {
+        try check(write: write)
         guard !busy else { throw DriverError("another native unit is running", code: .invalidRequest) }
         busy = true
         defer {
             busy = false
             if state == .stopping { close() }
         }
-        let value = try await body()
-        try check()
-        return value
+        return try await body()
     }
 
     /// The result contains the unit's effect journal even on native failure.
     /// Protocol validation happens before admission; unit failures are values.
     func execute(
-        step: Int64, payload: Data, candidateID: String? = nil, body: @MainActor () async -> [String: Any]
+        step: Int64, payload: Data, body: @MainActor () async -> [String: Any]
     ) async throws -> [String: Any] {
+        if request.globalInput { RequestDiagnostics.lifetime?.preserveGlobalInputOnSharingStop() }
         // A duplicate completed step can be retrieved after finish/expiry. It
         // must never re-enter a native API, including after result eviction.
         switch steps.begin(id: step, request: payload) {
@@ -352,7 +362,6 @@ import Foundation
                 try RequestDiagnostics.checkCancellation()
             })
         }
-        foregroundResponsibility?.beginCandidate(candidateID)
         let result = await NativeForegroundResponsibility.$current.withValue(foregroundResponsibility) {
             await body()
         }
@@ -396,6 +405,74 @@ import Foundation
         if busy { cancelActive() } else { close() }
     }
 
+    func stopForSharingRevocation() {
+        if !request.globalInput { stop(Self.sharingStop) }
+    }
+
+    /// A caller may finish after a successful preparation without selecting a
+    /// dispatch unit. Settle its order under this same live lease and budget.
+    func finishPreparedCommandWindow(onEffect: @escaping () -> Void) async {
+        guard !busy, state == .active, let owner = foregroundResponsibility, owner.commandOrder != nil else { return }
+        busy = true
+        defer {
+            busy = false
+            if state == .stopping { close() }
+        }
+        let receipt = NativeExecutionReceipt(target: target, onEffect: onEffect)
+        await owner.finishCommandWindowOrder(keepForKey: false, deadline: deadline, receipt: receipt)
+        if receipt.cleanup != "complete" { recordUnconfirmedCleanup() }
+    }
+
+    /// During a public click's optional postwrite observation this writer
+    /// keeps its existing desktop lease. Independent reads need no such lease.
+    func observeCompletedClick() -> Bool {
+        guard state == .active, !busy, writable, !request.globalInput, intent == "click",
+              inputStarted, cleanup == "complete", clickForegroundScope?.canFinishAfterObservation == true
+        else { return false }
+        state = .observingClick
+        return true
+    }
+
+    func finishForegroundReturn(onEffect: @escaping () -> Void) async throws -> [String: Any] {
+        guard state == .observingClick, !busy, let scope = clickForegroundScope else {
+            throw DriverError("no pending foreground return for this click", code: .staleTarget)
+        }
+        state = .returningForeground
+        busy = true
+        defer {
+            busy = false
+            stop("finished")
+        }
+        let receipt = NativeExecutionReceipt(target: target, onEffect: onEffect)
+        let activity = NativeInputActivity(operation: token, step: 0, command: "finishForegroundReturn", intent: intent,
+                                          target: target, globalInputAllowed: NativeInputAuthorization.globalInputAllowed)
+        return await NativeInputActivity.$current.withValue(activity) {
+            await NativeInputActivity.$stage.withValue(.cleanup) {
+                do {
+                    try await scope.finishAfterObservation(receipt: receipt)
+                } catch {
+                    receipt.recordCleanupUnknown()
+                }
+                if receipt.cleanup != "complete" { recordUnconfirmedCleanup() }
+                return ["impact": activity.finish(dispatch: "notDispatched", cleanup: receipt.cleanup),
+                        "preparation": receipt.preparation, "cleanup": receipt.cleanup]
+            }
+        }
+    }
+
+    var observationVisibility: PasteVisibilityLease?
+
+    func finishObservationVisibility() async -> Bool {
+        guard !busy, state == .active, let visibility = observationVisibility else { return true }
+        observationVisibility = nil
+        busy = true
+        defer {
+            busy = false
+            if state == .stopping { close() }
+        }
+        return await visibility.stop()
+    }
+
     func finish() -> String {
         stop("finished")
         return busy ? "unknown" : cleanup
@@ -404,6 +481,17 @@ import Foundation
     private func close() {
         guard !busy, state != .closed else { return }
         state = .closed
+        clickForegroundScope = nil
+        observationVisibility?.release()
+        observationVisibility = nil
+        if let order = foregroundResponsibility?.commandOrder {
+            foregroundResponsibility?.commandOrder = nil
+            if order.hasOutstandingCrossing {
+                recordUnconfirmedCleanup()
+                diagnose(["kind": "command_window_order", "phase": "operationClosed", "window": order.window,
+                          "reason": stopReason ?? "closed", "outcome": "unknown"])
+            }
+        }
         if let owner = foregroundResponsibility,
             onForegroundClose?(owner, stopReason == "finished" && cleanup == "complete") != true { owner.stop() }
         onForegroundClose = nil

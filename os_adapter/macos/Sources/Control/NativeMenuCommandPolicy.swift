@@ -9,20 +9,34 @@ import ApplicationServices
 enum NativeMenuCommandPolicy {
     static let pointerFamily = "macos.menuCommand.windowDirected.v1"
 
-    static func requiresPointer(
-        electronFramework: Bool, action: String, role: String?, hasSubmenu: Bool?, commandCharacter: String?
-    ) -> Bool {
-        electronFramework && action == kAXPressAction && role == kAXMenuItemRole && hasSubmenu == false
-            && commandCharacter?.isEmpty == false
+    enum ClickEvidence { case ordinary, eventSensitiveProvider, unknown }
+
+    static func clickEvidence(provider: Bool?, accelerator: Bool?, submenu: Bool?) -> ClickEvidence {
+        if provider == false || accelerator == false || submenu == true { return .ordinary }
+        if provider == true, accelerator == true, submenu == false { return .eventSensitiveProvider }
+        return .unknown
     }
 
-    @MainActor static func requiresPointer(_ unit: NativeMenuUnit, action: String, role: String?) -> Bool {
-        guard action == kAXPressAction, role == kAXMenuItemRole,
-            let framework = unit.application.bundleURL?
-                .appendingPathComponent("Contents/Frameworks/Electron Framework.framework"),
-            Bundle(url: framework)?.bundleIdentifier == "com.github.Electron.framework"
-        else { return false }
-        let children = AXAccess.read(unit.element, kAXChildrenAttribute)
+    @MainActor static func requiresPointer(
+        application: NSRunningApplication, element: AXUIElement, role: String?
+    ) -> Bool {
+        guard role == nil || role == kAXMenuItemRole else { return false }
+        let accelerator: Bool?
+        switch AXAccess.read(element, kAXMenuItemCmdCharAttribute) {
+        case .value(let value): accelerator = (value as? String).map { !$0.isEmpty }
+        case .unavailable(.noValue): accelerator = false
+        default: accelerator = nil
+        }
+        guard accelerator != false else { return false }
+        let provider = NativeProcessIdentity.read(application.processIdentifier).flatMap {
+            NativeMappedInputProvider.electron.presence(in: $0)
+        }
+        guard provider != false else { return false }
+        return clickEvidence(provider: provider, accelerator: accelerator, submenu: hasSubmenu(element)) != .ordinary
+    }
+
+    @MainActor static func hasSubmenu(_ element: AXUIElement) -> Bool? {
+        let children = AXAccess.read(element, kAXChildrenAttribute)
         let hasSubmenu: Bool?
         switch children {
         case .unsupported, .unavailable(.noValue): hasSubmenu = false
@@ -36,18 +50,14 @@ enum NativeMenuCommandPolicy {
             }
         default: hasSubmenu = nil
         }
-        return requiresPointer(
-            electronFramework: true, action: action, role: role, hasSubmenu: hasSubmenu,
-            commandCharacter: AXAccess.read(unit.element, kAXMenuItemCmdCharAttribute).value as? String)
+        return hasSubmenu
     }
 
-    static func offer(ready: Bool, available: Bool, canPrepare: Bool) -> NativeClickContract {
-        let supported = available && (ready || canPrepare)
-        return NativeClickContract(
+    static func offer(presented: Bool, available: Bool) -> NativeClickContract {
+        NativeClickContract(
             routeFamily: pointerFamily, delivery: .windowDirected,
-            admission: !supported ? .unavailable : ready ? .ready : .preparationRequired,
-            reason: supported ? nil : "The menu command requires a frontmost window-directed mouse receiver.",
-            preparationOptions: supported && !ready ? ["foreground"] : [],
-            backgroundUnavailable: true)
+            admission: !available ? .unavailable : presented ? .ready : .preparationRequired,
+            reason: available ? nil : "Window-directed mouse delivery is unavailable for the menu.",
+            preparationOptions: available && !presented ? ["background"] : [])
     }
 }

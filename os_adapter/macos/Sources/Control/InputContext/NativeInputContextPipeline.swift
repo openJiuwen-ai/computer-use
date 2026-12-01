@@ -8,7 +8,7 @@ import ApplicationServices
         p: [String: Any], op: NativeOperation, within: [String], actuator: NativeInspectQuery.Actuator?,
         receiver: NativeInspectQuery.Receiver?, basis: [NativeInspectQuery.Dependency], currentReceiver: Bool = false,
         access: NativeQueryAccess
-    ) throws -> [String: Any] {
+    ) async throws -> [String: Any] {
         let query = try NativeMetrics.measureDiagnostic(.inputQueryResolution) {
             try ResolveNativeInputQueryScopePass.run(
                 p: p, op: op, within: within, actuator: actuator, receiver: receiver, basis: basis, access: access)
@@ -19,11 +19,11 @@ import ApplicationServices
         let declarations = NativePrimitiveDeclarations(
             previous: access.contracts.primitiveContracts(op.token), op: op, query: query, within: within,
             actuator: actuator, receiver: receiver, basis: basis)
-        let sampled = try NativeMetrics.measureDiagnostic(.inputRouteSampling) {
+        let sampled = try await NativeMetrics.measureDiagnosticAsync(.inputRouteSampling) {
             if op.clickContract != nil {
-                return try SampleNativeClickOffersPass.run(plan, declarations: declarations, access: access)
+                return try await SampleNativeClickOffersPass.run(plan, declarations: declarations, access: access)
             } else {
-                return try SampleNativeInputRoutesPass.run(plan, declarations: declarations, access: access)
+                return try await SampleNativeInputRoutesPass.run(plan, declarations: declarations, access: access)
             }
         }
         try NativeMetrics.measureDiagnostic(.inputContractRegistration) {

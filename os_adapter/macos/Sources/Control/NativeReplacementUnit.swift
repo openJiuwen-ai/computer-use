@@ -243,8 +243,9 @@ import ApplicationServices
         text: String, selection: Selection, delivery: NativeKeyboardDelivery, applicationPID: pid_t,
         check: @escaping @MainActor () throws -> Void,
         validateReceiver: @escaping @MainActor () async throws -> Void,
-        onDispatch: @escaping @MainActor () throws -> Void, onPosted: @escaping @MainActor () -> Void,
-        onCleanupUnknown: @escaping () -> Void, windowReceiver: NativeReplacementWindowReceiver? = nil
+        onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
+        onCleanupUnknown: @escaping () -> Void, windowReceiver: NativeReplacementWindowReceiver? = nil,
+        webKitBodyWindow: AXUIElement? = nil
     ) async throws -> Bool {
         func validateImmediate() throws {
             try check()
@@ -260,6 +261,7 @@ import ApplicationServices
             try validateImmediate()
         }
         let beforeSelectionMutation: @MainActor () throws -> Void = { try validateImmediate() }
+        let markSelection: @MainActor () throws -> Void = { try onDispatch {} }
         try await validate()
         guard let before = snapshot(selection) else {
             throw DriverError("target text extent is unavailable; no replacement sent", code: .inputUnavailable)
@@ -294,7 +296,8 @@ import ApplicationServices
         // subclasses/objectNames need not expose a framework class in their
         // identifier, so the recipe uses this editor's text contract instead.
         var atomicText: Input.AtomicTextEvents?
-        if !text.isEmpty, scalarRecipe {
+        let usesLayoutKeys = delivery.processRecipient?.layoutText != nil
+        if !text.isEmpty, scalarRecipe && !usesLayoutKeys {
             guard let events = try Input.prepareAtomicText(text, foreground: delivery.isGlobal) else {
                 throw DriverError(
                     "the complete scalar replacement cannot be encoded; no replacement input sent",
@@ -303,21 +306,28 @@ import ApplicationServices
             atomicText = events
         }
         let textFragments =
-            atomicText == nil && !text.isEmpty
+            atomicText == nil && !text.isEmpty && !usesLayoutKeys
             ? try Input.prepareTextFragments(text, foreground: delivery.isGlobal) : nil
-        // An existing full AX range can have been set without the editor's
-        // Select All command. Establish keyboard editing even in that case.
-        if selection.usesWindowCommand || !before.full {
+        let webKitSelection: NativeWebKitRangeInsertion.Selection? = if selection == .selectAll, let webKitBodyWindow {
+            try NativeWebKitRangeInsertion.sampleKeyboardSelection(
+                element: element, window: webKitBodyWindow, presenter: applicationPID)
+        } else { nil }
+        if let webKitSelection {
+            try selectRange(count: webKitSelection.range.length, check: beforeSelectionMutation,
+                            onDispatch: markSelection, onPosted: onPosted)
+        } else if selection.usesWindowCommand || !before.full {
+            // An existing full AX range can have been set without the editor's
+            // Select All command. Establish keyboard editing even in that case.
             switch (selection.axContract, before) {
             case (.range, .numeric(let numeric)):
                 try await validate()
                 try selectRange(
-                    count: numeric.count, check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
+                    count: numeric.count, check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
             case (.markers, .markers(let markers)):
                 try await validate()
                 try select(
                     markers.range, attribute: NativeTextMarkerSelection.selectedAttribute,
-                    check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
+                    check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
             case (.shortcut, .numeric), (.selectAll, .numeric), (.keyboardSelectAll, .numeric):
                 try await Input.preparedKey(
                     "super+a", delivery: delivery, validate: validate, onDispatch: onDispatch, onPosted: onPosted,
@@ -331,10 +341,13 @@ import ApplicationServices
             }
             try await validate()
             try selectRange(
-                count: numeric.count, check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
+                count: numeric.count, check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
         }
         var fullOriginalRangeObserved = false
         func selected() -> Bool {
+            if let webKitSelection {
+                return webKitSelection.isCurrent { AXAccess.read(element, $0) }
+            }
             // Keep the original exact numeric/full-marker proof. Some providers
             // map markers to the surrounding document even for an independently
             // editable text area. Only a shortened rich-editor selection needs
@@ -408,7 +421,7 @@ import ApplicationServices
                     restore: { count in
                         try selectRange(
                             count: count, check: beforeSelectionMutation,
-                            onDispatch: onDispatch, onPosted: onPosted)
+                            onDispatch: markSelection, onPosted: onPosted)
                     }), try await observeFullSelection()
                 {
                     return

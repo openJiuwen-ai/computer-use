@@ -3,6 +3,13 @@
 import AppKit
 import ApplicationServices
 
+/// The original Chromium object remains valid, but its atomic editing proof is temporarily unavailable.
+struct NativeTextValuePreconditionChanged: ClassifiedFailure, CustomStringConvertible {
+    let original: NativeProviderTextValueEvidence.Proof
+    let description = "the original Chromium text replacement cannot be confirmed before dispatch"
+    let code = FailureCode.inputUnavailable
+}
+
 /// Addressed text-value replacement. This unit does not find an editor, take
 /// focus, synthesize keys, or retry through another input mechanism.
 extension NativeElementControl {
@@ -38,7 +45,12 @@ extension NativeElementControl {
             }
         }
 
-        var unit: String { independent ? "native_text_edit" : "native_value_replace" }
+        var unit: String {
+            // Blink replaces an HTML form control's value and fires input/change.
+            // It does not run a cancelable beforeinput even when independently ready.
+            if case .providerAtomicFullReplacement = semantics { return "native_value_replace" }
+            return independent ? "native_text_edit" : "native_value_replace"
+        }
     }
 
     struct TextValueFacts {
@@ -46,6 +58,7 @@ extension NativeElementControl {
         let enabled: Bool?
         let foreground: Bool
         let geckoProvider: NativeGeckoTextProvider.Proof?
+        let pendingProvider: NativeProviderTextValueEvidence.Proof?
     }
 
     func nativeTextValueFacts(
@@ -96,9 +109,11 @@ extension NativeElementControl {
                 || focus.value == true && AXAccess.read(target.element, "AXEditable").value as? Bool != false)
             && explicitlyUnavailable(AXAccess.writable(target.element, kAXSelectedTextAttribute))
         var contract = replacement ? TextValueContract(role: role!, subrole: subrole, independent: independent) : nil
-        let enabled = (inspection.attribute(target.element, kAXEnabledAttribute) as? NSNumber)?.boolValue
+        var pendingProvider: NativeProviderTextValueEvidence.Proof?
+        let enabled = AXAccess.enabled(target.element)
         let geckoProvider =
-            try !replacementText.isEmpty && role == kAXTextFieldRole && subrole == kAXSearchFieldSubrole
+            try !replacementText.isEmpty && subroleKnown && subrole != kAXSecureTextFieldSubrole
+                && [kAXTextFieldRole, kAXTextAreaRole].contains(role ?? "")
             ? NativeGeckoTextProvider.prove(
                 element: target.element, presenterPID: target.application.processIdentifier,
                 originalWindow: { try target.observedInteractionSurface ?? originalWindow() })
@@ -122,39 +137,46 @@ extension NativeElementControl {
                 // establish a selection and focus, so only an already
                 // confirmed receiver gets this independent offer.
                 contract = TextValueContract(role: role, subrole: subrole, gecko: proof)
-            } else if let provider = try NativeProviderTextValueQuery.proof(
+            } else if let evidence = try NativeProviderTextValueQuery.sample(
                 element: target.element,
                 originalWindow: { try target.observedInteractionSurface ?? originalWindow() },
                 presenterPID: target.application.processIdentifier, role: role, subrole: providerSubrole,
                 valueWritable: settable == .success ? writable.boolValue : nil)
             {
-                contract = TextValueContract(role: role!, subrole: subrole, provider: provider)
+                if let provider = NativeProviderTextValueEvidence.prove(evidence) {
+                    contract = TextValueContract(role: role!, subrole: subrole, provider: provider)
+                } else {
+                    pendingProvider = NativeProviderTextValueEvidence.waitingProof(evidence)
+                }
             }
         }
         return TextValueFacts(
-            contract: contract, enabled: enabled, foreground: background.isForeground, geckoProvider: geckoProvider)
+            contract: contract, enabled: enabled, foreground: background.isForeground, geckoProvider: geckoProvider,
+            pendingProvider: pendingProvider)
     }
 
     func executeNativeTextValue(
-        _ ref: String, contract: TextValueContract, text: String, onDispatch: @MainActor () throws -> Void,
+        _ ref: String, contract: TextValueContract, text: String, onDispatch: NativeUnitBoundary.Dispatch,
         originalWindow: () throws -> AXUIElement?
     ) throws -> ActionResult {
         try validateText(text)
         let target = try inputTarget(ref)
-        let refreshed = try nativeTextValueFacts(ref, replacementText: text, originalWindow: originalWindow).contract
-        guard refreshed == contract else {
-            if case .geckoAtomicFullReplacement = contract.semantics {
-                throw NativeRouteUnavailable(description: "the original atomic text replacement is unavailable")
-            }
-            throw DriverError(
-                "the selected text-value replacement contract is no longer available", code: .inputUnavailable)
-        }
         try inspection.requireEnabled(target.element)
         try inspection.validateTargetIdentity(target)
         try BackgroundTarget(target.application).validate(input: true)
         try RequestDiagnostics.checkCancellation()
-        try onDispatch()
-        let status = AXMessaging.setAttributeValue(target.element, kAXValueAttribute as CFString, text as CFString)
+        let status = try Self.dispatchTextValue(element: target.element, onDispatch: onDispatch, validate: {
+            try Self.requireCurrentTextValueContract(contract) {
+                try nativeTextValueFacts(ref, replacementText: text, originalWindow: originalWindow)
+            }
+            if case .geckoAtomicFullReplacement(let proof) = contract.semantics,
+                !NativeGeckoTextProvider.focused(proof) {
+                throw NativeRouteUnavailable(description: "the original replacement receiver lost focus before dispatch")
+            }
+            guard AXMessaging.configure(target.element) == .success else {
+                throw NativeRouteUnavailable(description: "the addressed text field could not configure its AX request")
+            }
+        }, invoke: { AXUIElementSetAttributeValue(target.element, kAXValueAttribute as CFString, text as CFString) })
         guard status == .success else {
             throw DriverError(
                 "native text replacement returned AX error \(status.rawValue); effect unknown, not retried",
@@ -172,5 +194,42 @@ extension NativeElementControl {
         } catch { /* Preserve dispatch; the application may have changed its UI. */  }
         return ActionResult(
             verified: false, detail: "Target text-value replacement dispatched.")
+    }
+
+    static func dispatchTextValue(
+        element: AXUIElement, onDispatch: NativeUnitBoundary.Dispatch, validate: @MainActor () throws -> Void,
+        invoke: () -> AXError
+    ) throws -> AXError {
+        // Scope, selection dependencies and impact sampling can call back into the
+        // application before the value setter. Read the current editing contract last.
+        let effect = NativeInputActivity.beginAccessibility(element, mechanism: kAXValueAttribute, focus: false)
+        do {
+            try withoutActuallyEscaping(validate) { check in try onDispatch(check) }
+        } catch {
+            effect?.returned(nativeInvoked: false)
+            throw error
+        }
+        let status = invoke()
+        effect?.returned(status: Int(status.rawValue))
+        return status
+    }
+
+    static func requireCurrentTextValueContract(
+        _ selected: TextValueContract, observe: () throws -> TextValueFacts
+    ) throws {
+        let refreshed = try observe()
+        try RequestDiagnostics.checkCancellation()
+        guard refreshed.contract != selected else { return }
+        if case .providerAtomicFullReplacement(let original) = selected.semantics, refreshed.enabled != false,
+            refreshed.pendingProvider == nil || refreshed.pendingProvider == original
+        {
+            switch refreshed.contract?.semantics {
+            case nil, .propertyReplacement:
+                throw NativeTextValuePreconditionChanged(original: original)
+            case .providerAtomicFullReplacement, .geckoAtomicFullReplacement:
+                break
+            }
+        }
+        throw NativeRouteUnavailable(description: "the selected text-value replacement is no longer qualified")
     }
 }

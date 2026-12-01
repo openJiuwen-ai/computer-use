@@ -11,12 +11,16 @@ import Foundation
     var confirmation: String
     var retryReason: String?
     var context: [String: Any]?
+    var satisfiedIntent: String?
+    var observationIntent: String?
+    var observeWindowLayout = false
     var application: [String: Any]?
     var impact: [String: Any]?
     var appChangeInputBaseline: NativeAppObserver.Stamp?
     private(set) var errorCode: FailureCode?
     private(set) var acceptedCount = 0
     private(set) var preparation = [String]()
+    private var returnedOptionalActivityPosts = 0
     private(set) var nonRepeatablePreparation = false
     private(set) var cleanup = "complete"
     private var clipboard: String?
@@ -37,6 +41,13 @@ import Foundation
         preparation.append(change)
         onEffect()
     }
+    func recordOptionalActivity(_ event: NativePreparationEffect) {
+        click?.record(event)
+        if event.kind == .focusNotification, event.phase == .returned { returnedOptionalActivityPosts += 1 }
+    }
+    var hasOnlyReturnedOptionalActivityPreparation: Bool {
+        !nonRepeatablePreparation && preparation.count == returnedOptionalActivityPosts
+    }
     func recordNonRepeatablePreparation(_ change: String) {
         nonRepeatablePreparation = true
         recordPreparation(change)
@@ -47,6 +58,7 @@ import Foundation
     func recordClipboardRestore(_ outcome: PasteboardTransaction.RestoreResult) {
         NativeInputActivity.current?.recordClipboardRestoration(outcome)
         switch outcome {
+        case .notUsed: break
         case .restored: clipboard = "Original clipboard contents restored."
         case .ownershipLost: clipboard = "A later or unconfirmed clipboard owner was preserved."
         case .failed:
@@ -56,13 +68,14 @@ import Foundation
     }
 
     func recordFailure(_ error: Error) {
+        let reported = RequestDiagnostics.lifetime?.cancellation?.reportedFailure(error) ?? error
         // The request/operation timer cancels the Swift task. Preserve that
         // known deadline cause instead of exposing an opaque CancellationError.
         // An earlier caller cancellation has no expired deadline and stays one.
         let expired =
-            error is CancellationError
+            reported is CancellationError
             && RequestDiagnostics.deadline.map { ProcessInfo.processInfo.systemUptime >= $0 } == true
-        let cause: Error = expired ? RequestDeadlineExceeded() : error
+        let cause: Error = expired ? RequestDeadlineExceeded() : reported
         errorCode = (cause as? ClassifiedFailure)?.code ?? .executionFailed
         detail = String(describing: cause)
         confirmation = "notRequested"
@@ -82,6 +95,9 @@ import Foundation
         ]
         if let application { value["application"] = application }
         if let impact { value["impact"] = impact }
+        if let observationIntent { value["observationIntent"] = observationIntent }
+        if let satisfiedIntent { value["satisfiedIntent"] = satisfiedIntent }
+        if observeWindowLayout { value["observeWindowLayout"] = true }
         if let appChangeInputBaseline { value["appChangeInputBaseline"] = appChangeInputBaseline.wire }
         if let click { value["click"] = click.wire }
         return value

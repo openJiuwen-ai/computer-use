@@ -7,7 +7,7 @@ import Foundation
 enum NativeInputUnit: Equatable {
     case action(String, String?)
     case menuAction(String, String?)
-    case selection(NativeRowSelection.Contract)
+    case selection(NativeSelectionContract)
     case textValue(NativeElementControl.TextValueContract)
     case selectedText(NativeSelectedTextUnit.Contract)
     case receiverContext(NativeReceiverPreparation.Contract)
@@ -16,17 +16,21 @@ enum NativeInputUnit: Equatable {
     case keyboard(
         NativeKeyboardIntent.Kind, NativeReplacementUnit.Selection? = nil,
         NativeKeyboardInterpreterEvidence.Policy = .existing)
+    case presentedMenuKey(NativePresentedMenu.Proof)
     case applicationCommand(NativeApplicationKeyboardUnit.Command)
     case pointer(NativePointerIntent.Kind)
     case scroll
     case launch(NativeInstallation)
 
     func declaration(id: String, supported: Bool, readiness: NativeReadiness) -> [String: Any] {
+        let options = supported ? readiness.preparationOptions : []
         var wire: [String: Any] = [
             "id": id, "channel": "object",
-            "supported": supported && (readiness.ready || readiness.preparationAllowed) ? "yes" : "no",
+            "supported": supported ? "yes" : "no",
             "readiness": readiness.state,
-            "pending": readiness.pending, "backgroundPreparation": "no", "globalInput": "no",
+            "pending": readiness.pending,
+            "backgroundPreparation": options.contains(.background) ? "yes" : "no",
+            "preparationOptions": options.map(\.rawValue), "globalInput": "no",
             "preparationImpact": preparationImpact
         ]
         switch self {
@@ -37,40 +41,29 @@ enum NativeInputUnit: Equatable {
             var action = ["name": name]
             if let description { action["description"] = description }
             wire["action"] = action
-            // Object AXPress may need the original window's responder context,
-            // not a text editor or a keyboard receiver.
-            wire["backgroundPreparation"] = readiness.pending.contains("receiver") ? "yes" : "no"
         case .textValue(let contract): wire["unit"] = contract.unit
-        case .selectedText, .receiverContext, .cellSelection:
-            if case .selectedText = self {
-                wire["unit"] = "native_text_edit"
-            } else {
-                wire["unit"] = "prepare_receiver"
-            }
+        case .selectedText(let contract):
+            wire["unit"] = "native_text_edit"
+            wire["channel"] = contract.webKitRange == nil ? "editor" : "object"
+        case .receiverContext, .cellSelection:
+            wire["unit"] = "prepare_receiver"
             wire["channel"] = "editor"
-            wire["backgroundPreparation"] = "yes"
         case .scroll: wire["unit"] = "native_scroll"
         case .pointerFocus:
             wire["unit"] = "prepare_receiver"
             wire["channel"] = "pointer"
-            wire["backgroundPreparation"] = "yes"
         case .keyboard(let kind, let replacement, _):
             wire["unit"] = kind.unit
             wire["channel"] = "keyboard"
-            wire["backgroundPreparation"] = readiness.pending.contains("foreground") ? "no" : "yes"
             if kind == .replace, replacement == .structuredScalarShortcut, supported, readiness.ready {
                 wire["keyboardEditing"] = kind.rawValue
             }
-        case .applicationCommand:
+        case .applicationCommand, .presentedMenuKey:
             wire["unit"] = "key_sequence"
             wire["channel"] = "keyboard"
         case .pointer:
             wire["unit"] = "pointer_sequence"
             wire["channel"] = "pointer"
-            wire["backgroundPreparation"] = "yes"
-        }
-        if !readiness.preparationAllowed || readiness.pending.contains("foreground") {
-            wire["backgroundPreparation"] = "no"
         }
         return wire
     }
@@ -81,8 +74,10 @@ enum NativeInputUnit: Equatable {
     private var preparationImpact: [String: String] {
         var value = ["mouse": "no", "keyboard": "no", "activation": "no", "clipboard": "no"]
         switch self {
-        case .textValue, .selection, .cellSelection, .scroll, .launch, .applicationCommand: break
-        case .selectedText, .receiverContext:
+        case .textValue, .selection, .cellSelection, .scroll, .launch, .applicationCommand, .presentedMenuKey: break
+        case .selectedText(let contract):
+            if contract.webKitRange == nil, contract.chromiumRange == nil { value["activation"] = "yes" }
+        case .receiverContext:
             value["activation"] = "yes"
         case .action, .menuAction:
             value["activation"] = "unknown"
