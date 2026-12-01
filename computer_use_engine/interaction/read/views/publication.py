@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 from computer_use.diagnostics import diagnostic
 from computer_use.interaction.query.instances.membership import interaction_contains
 from computer_use.interaction.query.instances.scope import allowed
+from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.view_facts import (
     captured_identity,
@@ -25,7 +26,6 @@ from computer_use.interaction.read.presentation.details import captured_details_
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 from computer_use.interaction.read.presentation.element_details import CapturedElementDetails
 from computer_use.interaction.read.presentation.headers import InterfaceHeader, MemberHeading
-from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.protocol.primitives import frozen
 from computer_use.session.events import observation_completed, register_observation_delivery
 from computer_use.session.interfaces import ApplicationEntry, LookupContext, WindowIdentity, WindowLifetime
@@ -39,10 +39,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from computer_use.interaction.controller import SessionController
-    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
     from computer_use.interaction.read.accessibility.preparation import PreparedSnapshot
-    from computer_use.interaction.read.views.pipeline import WindowPart
+    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
     from computer_use.interaction.read.views.related import RelatedRead
+    from computer_use.interaction.read.views.window_parts import WindowPart
     from computer_use.interaction.records import UIHandle
     from computer_use.native.contracts import Binding
     from computer_use.protocol.png import PNG
@@ -206,6 +206,7 @@ def publish(
     presentations=(),
     member_trees: Mapping[WindowIdentity, ReadSnapshot] | None = None,
     transient_window: tuple[WindowIdentity, int] | None = None,
+    live_name_windows: set[WindowIdentity] | frozenset[WindowIdentity] = frozenset(),
 ) -> Observation:
     """Publish the combined interface observation and retain its source data.
 
@@ -222,6 +223,7 @@ def publish(
         lookup_context: Exact source context for explicit subtree publication; ordinary reads capture their staged view.
         on_observation: Internal sink for deferring delivery while one optional refresh is attempted.
         transient_window: Exact newly observed window when it supplies the whole automatic body.
+        live_name_windows: Windows whose delivered trees cannot support cached name lookup together.
     """
     document = text if isinstance(text, DisplayDocument) else DisplayDocument.join((text,))
     # Only sources actually included as tree components contribute to this
@@ -345,7 +347,6 @@ def publish(
             + preparation["raiseStatus"]
             + "; foreground="
             + str(preparation["foreground"]).lower()
-            + ("; application reopen=requested" if "reopenStatus" in preparation else "")
             + ". Focus/stacking may have changed; no global input was sent. Redraw freshness remains unknown."
         )
         from dataclasses import replace
@@ -406,6 +407,11 @@ def publish(
 
         captured_name_sources = captured_lookup_scopes(
             instance_state, trees, shown, generation, controller.transport.capabilities, window_coverage,
+            live_name_windows=live_name_windows,
+            displayed_refs={
+                id(captured_identity(part.prepared.snapshot)): part.prepared.refs
+                for part in document.parts if isinstance(part, DisplayTree)
+            },
         )
         retained_state, retained_controller = weakref.ref(instance_state), weakref.ref(controller)
         fixed_owner = context_owner() if context_owner is not None else owner

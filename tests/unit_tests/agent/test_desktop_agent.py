@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from mcp.types import CallToolResult, TextContent
-from openjiuwen.core.runner.callback import AbortError
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit, activity, create_agent
 
@@ -168,31 +167,31 @@ raise ComputerUseError(dict(code='input_unavailable', target='Test window', effe
     assert sum(kind == "tool_result" and data["name"] == "computer_use" for kind, data in events) == len(scripts)
 
 
-@pytest.mark.parametrize(("available", "streaming"), [(True, False), (False, False), (False, True)])
-def test_agent_checks_desktop_before_first_model_request(model_server, tmp_path, available, streaming):
-    server = model_server([answer("Ready"), answer("Still ready")] if available else [])
+@pytest.mark.parametrize("diagnose", [False, True])
+def test_unavailable_catalogue_does_not_block_agent_turns(model_server, tmp_path, diagnose):
+    server = model_server([answer("Ready"), answer("Still ready")])
+    events = []
 
     async def run():
-        async def check(name, arguments):
-            assert name == "computer_use" and arguments["code"] == "len(computer.list_apps())"
-            assert not server.requests
-            return _mcp_text("3") if available else _mcp_text("Desktop session is unavailable.", is_error=True)
-
-        async with create_agent(server.model(), config=AgentConfig(workspace=str(tmp_path))) as agent:
-            probe = agent.toolkit.connection.call = AsyncMock(side_effect=check)
-            if available:
-                await agent.invoke({"query": "First turn", "conversation_id": "check-desktop"})
-                await agent.invoke({"query": "Second turn", "conversation_id": "check-desktop"})
+        settings = {"check_desktop": True} if diagnose else {}
+        config = AgentConfig(workspace=str(tmp_path), **settings)
+        async with create_agent(
+            server.model(), config=config, on_event=lambda kind, data: events.append((kind, data))
+        ) as agent:
+            probe = agent.toolkit.connection.call = AsyncMock(
+                return_value=_mcp_text("Catalogue unavailable", is_error=True)
+            )
+            await agent.invoke({"query": "First turn", "conversation_id": "check-desktop"})
+            await agent.invoke({"query": "Second turn", "conversation_id": "check-desktop"})
+            if diagnose:
+                probe.assert_awaited_once()
             else:
-                with pytest.raises(AbortError, match="Desktop startup check failed.*Desktop session is unavailable"):
-                    if streaming:
-                        await anext(agent.stream({"query": "First turn"}))
-                    else:
-                        await agent.invoke({"query": "First turn"})
-            probe.assert_awaited_once()
+                probe.assert_not_awaited()
 
     asyncio.run(run())
-    assert len(server.requests) == (2 if available else 0)
+    assert len(server.requests) == 2
+    failed = [data for kind, data in events if kind == "desktop_check_failed"]
+    assert failed == ([{"error": "Catalogue unavailable"}] if diagnose else [])
 
 
 def test_pause_refreshes_after_user_activity_without_dispatching_stale_code(monkeypatch):

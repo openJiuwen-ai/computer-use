@@ -323,6 +323,12 @@ where
 
     fn contents(&mut self, token: &'a str) -> std::result::Result<Vec<&'a str>, Error<E>> {
         let mut children = self.relation(token, "children", "AXChildren", false)?;
+        if token == self.root && self.edges.get(&(token, "window_content_branches")).is_some_and(|edge|
+            edge.get("state").and_then(Value::as_str) == Some("complete")
+                && edge.get("certainty").and_then(Value::as_str) == Some("confirmed"))
+        {
+            children.extend(self.relation(token, "window content", "window_content_branches", false)?);
+        }
         if self.follow_content {
             for (kind, property) in [
                 ("visibleRows", "AXVisibleRows"),

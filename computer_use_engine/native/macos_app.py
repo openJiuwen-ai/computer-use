@@ -3,6 +3,7 @@
 """Launch the macOS bundle as the app responsible for desktop permissions."""
 
 import asyncio
+import math
 import os
 import signal
 import socket
@@ -17,6 +18,27 @@ _SOL_LOCAL, _LOCAL_PEERPID = 0, 2
 
 def _launch(bundle):
     return ["/usr/bin/open", "-n", "-g", "-a", str(Path(bundle).resolve())]
+
+
+def prepare_window_sharing(computer, windows, *, timeout=120):
+    """Prepare exact host-chosen (WID, PID) pairs using the system picker on a fresh Computer."""
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Picker timeout must be a positive finite number of seconds.")
+    targets = {}
+    for window, pid in windows:
+        valid_window = type(window) is int and 0 < window <= 0xFFFFFFFF
+        valid_pid = type(pid) is int and 1 < pid <= 0x7FFFFFFF
+        if not valid_window or not valid_pid:
+            raise ValueError("Picker targets must be valid WindowServer window IDs and application process IDs.")
+        if window in targets and targets[window] != pid:
+            raise ValueError("One picker window ID cannot have two requested owners.")
+        targets[window] = pid
+    if not targets:
+        raise ValueError("Select at least one exact window to prepare with the picker.")
+    # The host prepares the same long-lived connection that will serve the SDK.
+    # pylint: disable=protected-access
+    connection = computer._controller.transport
+    computer._executor.run(lambda: connection._prepare_picker(tuple(targets.items()), timeout))
 
 
 def read_permissions(bundle, *, timeout):
@@ -89,7 +111,7 @@ class MacAppProcess:
             os.kill(self.pid, signal.SIGKILL)
 
 
-async def start_app(bundle, *, lifetime_fd):
+async def start_app(bundle, *, lifetime_fd, picker_windows=None):
     """Hand the existing protocol pipes to a fresh Launch Services app instance."""
     loop = asyncio.get_running_loop()
     # Darwin Unix socket paths are limited to 103 bytes. Use a private directory
@@ -112,9 +134,14 @@ async def start_app(bundle, *, lifetime_fd):
         host.callback(stdin.close)
         stdout = await _reader(loop, output_read, host)
         stderr = await _reader(loop, error_read, host)
+        arguments = ["--connect-stdio", endpoint]
+        if picker_windows is not None:
+            arguments.append("--capture-picker-only")
+            for window, pid in picker_windows:
+                arguments.extend(("--capture-picker-window", f"{window}:{pid}"))
         launcher = await asyncio.create_subprocess_exec(
             *_launch(bundle),
-            "-W", "--args", "--connect-stdio", endpoint,
+            "-W", "--args", *arguments,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=launch_log,

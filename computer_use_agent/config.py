@@ -49,7 +49,7 @@ class AgentConfig:
     context_window: int = 1_000_000
     workspace: str | None = None
     routing: RoutingConfig = field(default_factory=RoutingConfig)
-    check_desktop: bool = True
+    check_desktop: bool = False
     pause_on_user_input: bool = False
 
     def __post_init__(self):

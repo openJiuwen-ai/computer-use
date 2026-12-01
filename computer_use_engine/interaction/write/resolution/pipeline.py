@@ -65,7 +65,7 @@ class TargetResolutionPipeline(Pipeline["ResolutionInput", "ResolvedWrite"]):
                 initial,
                 ensure_facts(native=self.native),
                 enrich_focus(native=self.native),
-                validate_current_receiver(),
+                validate_current_receiver(native=self.native),
                 refine_pointer(native=self.native),
                 refine_scroll(native=self.native),
                 resolve_menu(native=self.native),

@@ -78,14 +78,25 @@ fn role_name(raw: &str) -> String {
 fn observed_capabilities(node: &Value, features: &[String], scope_kind: Option<&str>) -> Option<Capabilities> {
     use Support::{Available, Unavailable, Unknown};
 
-    if scope_kind == Some("applicationContent") {
-        return Some(Capabilities::all(Unavailable));
-    }
     let values = node.get("values")?;
     let statuses = node.get("fieldStatus")?;
-    let enabled = field(values, statuses, "AXEnabled").flag();
+    let enabled = match field(values, statuses, "AXEnabled") {
+        Field::Value(value) => super::facts::macos_enabled_flag(value),
+        _ => None,
+    };
     if enabled == Some(false) {
-        return Some(Capabilities::all(Unavailable));
+        let mut result = Capabilities::all(Unavailable);
+        // This observation does not establish an editing surface. A
+        // declared press on a display field can still open one, subject to
+        // the native action's live owning-row checks.
+        if scope_kind != Some("applicationContent")
+            && matches!(field(values, statuses, "AXRole"), Field::Value(Value::Text(role)) if role == "AXTextField")
+            && node.get("actions").and_then(|actions| actions.get("items")).and_then(Value::as_seq)
+                .is_some_and(|items| items.iter().any(|item| item.get("name").and_then(Value::as_str) == Some("AXPress")))
+        {
+            result.click = Unknown;
+        }
+        return Some(result);
     }
 
     let editable = field(values, statuses, "AXEditable").flag();
@@ -117,6 +128,12 @@ fn observed_capabilities(node: &Value, features: &[String], scope_kind: Option<&
             || complete && raw_role == Some("AXMenuItem") && action_count("AXPick") == 1
             || complete && matches!(raw_role, Some("AXPopUpButton" | "AXMenuButton" | "AXComboBox"))
                 && action_count("AXShowMenu") != 0);
+
+    if scope_kind == Some("applicationContent") {
+        let mut caps = Capabilities::all(Unavailable);
+        caps.click = if can_click { Available } else if complete { Unavailable } else { Unknown };
+        return Some(caps);
+    }
 
     let text_field = matches!(role, Some("textField" | "textArea"));
     let document = matches!(role, Some("textArea" | "webArea" | "document"));

@@ -11,9 +11,6 @@ from computer_use.interaction.write.routes.selection.model import SelectionReque
 from computer_use.interaction.write.routes.selection.passes.apply_platform_preferences import (
     stage as apply_platform_preferences,
 )
-from computer_use.interaction.write.routes.selection.passes.check_selection_target import (
-    stage as check_selection_target,
-)
 from computer_use.interaction.write.routes.selection.passes.enumerate_intent_units import (
     stage as enumerate_intent_units,
 )
@@ -95,7 +92,6 @@ class RouteChoicePipeline(Pipeline["SelectionRequest", "UnitCommand"]):
         return Sequence(
             name="RouteChoicePipeline",
             steps=[
-                check_selection_target(),
                 CandidateGenerationPipeline(),
                 Select(
                     name="ClickOrUnitRoute",
@@ -114,4 +110,7 @@ def choose_route(
     *,
     needs_editing_evidence: bool = False,
 ) -> UnitCommand:
+    from computer_use.interaction.write.routes.policy import validate_target
+
+    validate_target(facts)
     return RouteChoicePipeline().run(SelectionRequest(facts, intent, policy, attempts, needs_editing_evidence))

@@ -9,9 +9,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from computer_use.interaction.write.model import ResolutionFrame
-from computer_use.interaction.write.resolution.checks import parts
+from computer_use.interaction.write.resolution.checks import inspect_target, parts
 from computer_use.interaction.write.resolution.scroll import ScrollPointerQuery
-from computer_use.interaction.write.routes.policy import validate_target
+from computer_use.native.contracts import Knowledge, ScrollActuator, ScrollPointerActuator
 from computer_use.pipeline import Contract, Effect, Pass
 
 if TYPE_CHECKING:
@@ -31,33 +31,44 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         """
         intent, target, operation, remaining = parts(frame)
         facts = cast("Facts", frame.facts)
-        matches_needs_pointer_member = (
-            True
-            if (
-                intent.kind == "scroll"
-                and facts.actuator is not None
-                and (facts.actuator.relation == "scrollPointer")
-                and (facts.input.pointer_hit not in (None, facts.actuator.node))
-            )
-            else False
-        )
-        if matches_needs_pointer_member:
+        if intent.kind != "scroll":
+            return frame
+
+        async def inspect_wheel(hit: str | None, expected_region: str | None) -> ResolutionFrame:
             query = ScrollPointerQuery(native, operation, target, remaining)
-            selected = await query.resolve(facts.input.pointer_hit)
-            if selected is not None:
-                memory = replace(frame.request.memory, scroll_member=selected.node)
-                facts = await native.inspect(
-                    operation, target, remaining(), within=memory.within, actuator=selected, basis=query.basis
-                )
-                if not facts.binding.same_target(target):
-                    raise ValueError("Native scroll inspection changed the requested element")
-                validate_target(facts, native.policy)
-                return replace(
-                    frame,
-                    facts=facts,
-                    scope={"within": memory.within, "actuator": selected, "basis": query.basis},
-                    request=replace(frame.request, memory=memory),
-                )
+            selected = await query.resolve(hit, expected_region=expected_region)
+            if selected is None:
+                return frame
+            memory = replace(frame.request.memory, scroll_member=selected.node)
+            current = await inspect_target(
+                native, frame, within=memory.within, actuator=selected, basis=query.basis
+            )
+            return replace(
+                frame,
+                facts=current,
+                scope={"within": memory.within, "actuator": selected, "basis": query.basis},
+                request=replace(frame.request, memory=memory),
+            )
+
+        actuator = facts.actuator
+        expected_region = None
+        if (
+            isinstance(actuator, ScrollActuator)
+            and "nativeElementScroll" in getattr(native, "capabilities", ())
+            and any(p.unit == "native_scroll" and p.supported == Knowledge.NO for p in facts.primitives)
+        ):
+            expected_region = actuator.region
+            frame = await inspect_wheel(frame.request.memory.scroll_member, expected_region)
+            facts = cast("Facts", frame.facts)
+            actuator = facts.actuator
+
+        if isinstance(actuator, ScrollPointerActuator) and facts.input.pointer_hit not in (None, actuator.node):
+            if expected_region is None and any(
+                route.unit == "native_scroll" and route.target == target and isinstance(route.actuator, ScrollActuator)
+                for route in frame.request.history.unavailable
+            ):
+                expected_region = actuator.region
+            return await inspect_wheel(facts.input.pointer_hit, expected_region)
         return frame
 
     return refine_scroll

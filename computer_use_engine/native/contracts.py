@@ -56,7 +56,7 @@ class Cleanup(str, Enum):
 INTENTS = frozenset(
     (
         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag", "launch",
-        "closeWindow",
+        "closeWindow", "reopen",
     )
 )
 
@@ -165,6 +165,7 @@ class OpenedOperation:
     target: OperationTarget
     click_contract: str | None = None
     app_change_baseline: Mapping[str, str] | None = None
+    window_visibility_prepared: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -225,11 +226,12 @@ class ScrollActuator:
 
 @dataclass(frozen=True)
 class ScrollPointerActuator:
-    """The nearest scroll area and its current, separately confirmed hit object."""
+    """The native scroll area, optional requested bounds, and current hit object."""
 
     node: str
     region: str
     content_path: tuple[str, ...] = ()
+    anchor: str | None = None
     relation: str = field(default="scrollPointer", init=False)
 
     def __post_init__(self):
@@ -247,6 +249,8 @@ class ScrollPointerActuator:
         result = dict(node=self.node, region=self.region, relation=self.relation)
         if self.content_path:
             result["contentPath"] = list(self.content_path)
+        if self.anchor is not None:
+            result["anchor"] = self.anchor
         return result
 
 
@@ -374,6 +378,7 @@ class ClickOffer:
     reason: str | None = None
     preparation_options: tuple[str, ...] = ()
     preference_profile: str = "default"
+    equivalence: Literal["elementClick", "capturedPointClick", "fallbackOnly"] | None = None
 
     def wire(self):
         value = dict(
@@ -385,6 +390,8 @@ class ClickOffer:
             preparationOptions=list(self.preparation_options),
             preferenceProfile=self.preference_profile,
         )
+        if self.equivalence is not None:
+            value["equivalence"] = self.equivalence
         return value
 
 
@@ -521,13 +528,35 @@ class Primitive:
     global_input: Knowledge = Knowledge.UNKNOWN
     preparation_impact: PreparationImpact | None = None
     keyboard_editing: Literal["insert", "replace"] | None = None
+    # Absent on older drivers. An empty declaration grants no preparation.
+    preparation_options: tuple[Literal["background", "foreground"], ...] | None = None
+
+    text_route: (
+        Literal[
+            "legacyTextRange",
+            "focusedWritableRange",
+            "prepareOriginalEditor",
+            "contextualReplacement",
+            "legacyContextualReplacement",
+        ]
+        | None
+    ) = None
+    satisfies_intent: Literal["openMenu"] | None = None
 
     def __post_init__(self):
-        from computer_use.protocol.execution import unit_contracts
+        from computer_use.protocol.execution import unit_contracts, validate_preparation_options, validate_text_route
 
         if self.unit not in unit_contracts or not self.id:
             raise ValueError("Invalid native primitive contract")
         validate_primitive_contract(self.unit, self.channel, self.supported, self.readiness, self.pending, self.action)
+        if self.preparation_options is not None:
+            validate_preparation_options(self.preparation_options)
+            if self.click is not None:
+                raise ValueError("Click preparation must be declared by its offer")
+        if self.satisfies_intent is not None and (self.satisfies_intent != "openMenu" or self.unit != "native_action"):
+            raise ValueError("Menu intent evidence requires an addressed native action")
+        if self.text_route is not None:
+            validate_text_route(self.text_route, self.unit, self.channel)
         if self.keyboard_editing is not None:
             keyboard_primitive = (
                 self.keyboard_editing in ("insert", "replace")
@@ -568,6 +597,7 @@ class Facts:
     receiver: SelectedReceiver | None = None
 
     unavailable_reason: str | None = None
+    action_intent_offers: bool = False
 
     def __post_init__(self):
         if len({p.id for p in self.primitives}) != len(self.primitives):
@@ -618,6 +648,10 @@ class StepResult:
     click: ClickReceipt | None = None
     impact: NativeImpact | None = None
     app_change_input_baseline: Mapping[str, str] | None = None
+    satisfied_intent: str | None = None
+    observe_window_layout: bool = False
+    observation_intent: Literal["openMenu", "closeWindow"] | None = None
+    local_activity_only: bool = False
 
     def __post_init__(self):
         if self.retry_reason not in (None, "routeUnavailable", "preparationUnavailable", "preconditionChanged"):

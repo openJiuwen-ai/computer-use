@@ -117,8 +117,8 @@ uv run --python 3.12 --no-sync computer-use-agent "打开预定会议表单，�
 模型历史按观察范围保留截图。新截图与同一范围的现有截图完全相同时，引用已有图片；截图像素和坐标保持原样。
 文字历史只折叠完全相同的完整树，保留不同的完整树、diff 和操作回执。
 
-Agent 在第一次请求模型前调用一次应用目录接口，确认 MCP 和原生后端可用。纯路由或无桌面场景可用
-`--no-desktop-check`，也可以设置 `AgentConfig(check_desktop=False)`。
+Agent 在需要时获取应用目录。用 `--desktop-check` 或 `AgentConfig(check_desktop=True)` 可在首次模型请求前
+额外检查一次应用目录。诊断失败会记录原因，其他操作仍按各自需要的能力执行。
 
 用 `--pause-on-user-input` 或 `AgentConfig(pause_on_user_input=True)` 可在检测到近期键鼠活动时暂停派发。
 桌面空闲后，Agent 会收到重新观察的提示，原调用不会派发。最多等待 60 秒。暂停检查作用于两次桌面调用之间，

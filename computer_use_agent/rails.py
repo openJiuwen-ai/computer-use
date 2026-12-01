@@ -4,7 +4,6 @@
 
 import json
 
-from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
 from .history import compact_observations, compact_screenshots, remember_observations
@@ -23,13 +22,7 @@ class ComputerUseRail(AgentRail):
 
     async def before_invoke(self, ctx):
         self._failed_scripts.clear()
-        try:
-            await self._toolkit.check_desktop()
-        except Exception as error:
-            detail = str(error) or type(error).__name__
-            raise AbortError(
-                f"Desktop startup check failed. Check the native backend and desktop session. {detail}"
-            ) from error
+        await self._toolkit.check_desktop()
 
     async def after_tool_call(self, ctx):
         inputs = ctx.inputs

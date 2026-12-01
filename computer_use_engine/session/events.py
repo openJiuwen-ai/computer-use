@@ -48,6 +48,18 @@ def action_completed(receipt):
         ) from error
 
 
+def publish_cancelled_action(error, receipt):
+    """Deliver the accepted step when cancellation interrupted native scope cleanup."""
+    error.action_receipt = receipt
+    error.scope_cleanup = "unknown"
+    error.add_note(f"Action already {receipt['status']}: {receipt['detail']}")
+    error.add_note("Scope cleanup: unknown.")
+    try:
+        action_completed({**receipt, "scope_cleanup": "unknown"})
+    except BaseException:  # noqa: BLE001 - a host callback must preserve the original cancellation
+        error.add_note("Action receipt could not be published.")
+
+
 # pylint: disable-next=invalid-name
 _observation_handler = None
 

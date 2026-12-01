@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from computer_use.native.foreground_return import current_return
 from computer_use.pipeline import Contract, Effect, Pass
 from computer_use.session.events import action_completed
 
@@ -17,7 +18,11 @@ if TYPE_CHECKING:
 
 def publish(receipt: Record, control: Control) -> Record:
     """Publish the completed action receipt to session observers."""
-    action_completed(receipt)
+    owner = current_return.get()
+    if owner is not None and owner.operation is not None:
+        owner.receipt = receipt
+    else:
+        action_completed(receipt)
     return receipt
 
 

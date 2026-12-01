@@ -6,10 +6,13 @@
 import asyncio
 import logging
 import os
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
+from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import get_default_environment, stdio_client
+from mcp.types import CallToolResult, TextContent
 
 from .config import McpConfig
 
@@ -23,7 +26,36 @@ _DESKTOP_ENV = (
     "XDG_SESSION_TYPE",
     "WAYLAND_DISPLAY",
     "COMPUTER_USE_PACKAGES_DIR",
+    "COMPUTER_USE_MACOS_DRIVER",
+    "COMPUTER_USE_MACOS_BACKGROUND_COMPATIBILITY",
 )
+
+
+class HostActivityTurn:
+    def __init__(self, binding):
+        self.binding = binding
+        self.id = str(uuid4())
+        self.session = None
+        self.cleanup = None
+        self.ended = False
+
+    @staticmethod
+    def rejected_call():
+        return CallToolResult(
+            isError=True,
+            content=[
+                TextContent(
+                    type="text", text="Application activity scope has ended. Requested tool call was not dispatched."
+                )
+            ],
+        )
+
+    async def run(self, awaitable):
+        token = self.binding.set(self)
+        try:
+            return await awaitable
+        finally:
+            self.binding.reset(token)
 
 
 class McpConnection:
@@ -36,8 +68,51 @@ class McpConnection:
         self._stop = asyncio.Event()
         self._lock = asyncio.Lock()
         self._active = None
+        self._ending_turns = set()
         self._closed = False
         self._needs_reset = False
+        self._turn = ContextVar("computer_use_host_turn", default=None)
+
+    @asynccontextmanager
+    async def activity_turn(self):
+        existing = self._turn.get()
+        if existing is not None:
+            yield existing
+            return
+        turn = HostActivityTurn(self._turn)
+        try:
+            yield turn
+        finally:
+            # Child tasks can still hold this turn in their copied ContextVar.
+            turn.ended = True
+            if turn.session is not None:
+                # The connection still owes the original session its end request if the caller stops waiting.
+                cleanup = asyncio.create_task(self._end_turn(turn))
+                self._ending_turns.add(cleanup)
+                cleanup.add_done_callback(self._ending_turns.discard)
+                await asyncio.shield(cleanup)
+
+    async def _end_turn(self, turn):
+        reason, detail = "cleanupRequestInterrupted", "The cleanup acknowledgement was interrupted."
+        try:
+            async with self._lock:
+                if self.session is turn.session and not self._closed:
+                    turn.cleanup = await self._invoke("computer_use", {}, scope={"id": turn.id, "end": True})
+                else:
+                    reason, detail = "hostSessionEnded", "The original MCP session ended."
+        except Exception as error:  # noqa: BLE001 - preserve the turn's business result and report cleanup separately
+            reason, detail = "cleanupRequestFailed", str(error)
+        finally:
+            if turn.cleanup is None:
+                turn.cleanup = CallToolResult.model_validate(
+                    {
+                        "isError": True,
+                        "content": [{"type": "text", "text": f"Application activity cleanup is unconfirmed. {detail}"}],
+                        "_meta": {"computer-use": {"activityCleanup": [{"cleanup": "unconfirmed", "reason": reason}]}},
+                    }
+                )
+            if turn.cleanup.isError:
+                logger.warning("Application activity cleanup was unconfirmed: %s", turn.cleanup.content)
 
     async def start(self):
         if self._closed:
@@ -86,16 +161,28 @@ class McpConnection:
             self.session = None
 
     async def call(self, name, arguments):
+        turn = self._turn.get()
         async with self._lock:
+            if turn is not None and turn.ended:
+                return turn.rejected_call()
             await self.start()
             if self._needs_reset and name != "computer_use_reset":
-                reset = await self._invoke("computer_use_reset", {})
+                reset = await self._invoke("computer_use_reset", {}, turn=turn)
                 if reset.isError:
                     return reset
-            return await self._invoke(name, arguments)
+            return await self._invoke(name, arguments, turn=turn)
 
-    async def _invoke(self, name, arguments):
-        self._active = asyncio.create_task(self.session.call_tool(name, arguments=arguments))
+    async def _invoke(self, name, arguments, *, turn=None, scope=None):
+        if turn is not None:
+            # Startup or the recovery reset may have outlived the host turn.
+            if turn.ended:
+                return turn.rejected_call()
+            capabilities = getattr(getattr(self.info, "capabilities", None), "experimental", None) or {}
+            if name == "computer_use" and capabilities.get("computer-use-activity-scope") == {"version": 1}:
+                turn.session = self.session
+                scope = {"id": turn.id}
+        metadata = {"meta": {"computer-use-activity-scope": scope}} if scope is not None else {}
+        self._active = asyncio.create_task(self.session.call_tool(name, arguments=arguments, **metadata))
         try:
             result = await self._active
             if name == "computer_use_reset" and not result.isError:

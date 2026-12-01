@@ -145,6 +145,7 @@ class NativeReader:
         relation_page: RelationPage | None = None,
         scope_kind: str | None = None,
         strict_window: bool = False,
+        settle_result_rows: bool = False,
         _control: Control | None = None,
     ) -> ReadSnapshot:
         self.validate(target, max_nodes, max_depth)
@@ -158,6 +159,7 @@ class NativeReader:
                 relation_page=relation_page,
                 scope_kind=scope_kind,
                 strict_window=strict_window,
+                settle_result_rows=settle_result_rows,
                 _control=_control,
             )
 
@@ -178,6 +180,7 @@ class NativeReader:
         scope_kind: str | None = None,
         query_remaining: Remaining | None = None,
         strict_window: bool = False,
+        settle_result_rows: bool = False,
         _control: Control | None = None,
     ) -> ReadSnapshot:
         """Collect inside an existing node or window read operation.
@@ -188,7 +191,7 @@ class NativeReader:
         """
         request = FactReadRequest(
             read, node, fields, max_nodes, max_depth, children_page, relation_page, scope_kind, query_remaining,
-            strict_window,
+            strict_window, settle_result_rows,
         )
         control = scope_control(self.port, read.remaining, _control or Control())
         return await AccessibilityReadPipeline(self).arun(request, control)

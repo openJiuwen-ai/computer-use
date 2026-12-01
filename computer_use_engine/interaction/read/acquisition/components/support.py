@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
+from computer_use.protocol.session import NativeCaptureAccessUnavailable
 
 if TYPE_CHECKING:
     from typing import Awaitable, Callable
@@ -30,10 +31,11 @@ class ObservationGap:
     component: str
     code: str
     detail: str
+    capture_access_unavailable: bool = False
 
 
 def observation_gap(component: str, error: ComputerUseError) -> ObservationGap:
-    return ObservationGap(component, error.code, error.detail)
+    return ObservationGap(component, error.code, error.detail, isinstance(error, NativeCaptureAccessUnavailable))
 
 
 async def collect_component(
@@ -60,23 +62,11 @@ async def collect_component(
             f"Observation budget exhausted: {error}",
         )
     except ComputerUseError as error:
-        invalid_generation = (
-            True
-            if (
-                port.connection.session_identity != generation
-                or port.calls.retired
-                or error.effect != "none"
-                or error.code
-                not in (
-                    "observation_incomplete",
-                    "execution_failed",
-                    "stale_target",
-                    "snapshot_expired",
-                    "unsupported_operation",
-                )
-            )
-            else False
+        local_failure = (name == "image" and isinstance(error, NativeCaptureAccessUnavailable)) or error.code in (
+            "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired", "unsupported_operation",
         )
-        if invalid_generation:
+        if port.connection.session_identity != generation or port.calls.retired:
+            raise
+        if error.effect != "none" or not local_failure:
             raise
         return None, observation_gap(name, error)
