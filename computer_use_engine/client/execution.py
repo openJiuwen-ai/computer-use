@@ -69,6 +69,7 @@ class SessionExecutor:
         self._closing = False
         self._tasks = set()
         self._resources = {}
+        self.preview_targets = None
         self._resource_cleanup = asyncio.Lock()
         self._early_activity_reports = {}
         _executors.add(self)
@@ -163,6 +164,9 @@ class SessionExecutor:
     def register(self, controller):
         if self._closed or self._closing:
             raise RuntimeError("Computer session is closed")
+        transport = getattr(controller, "transport", None)
+        if self.preview_targets is not None and hasattr(transport, "configure_preview"):
+            transport.preview_targets = self.preview_targets
         self._resources[id(controller)] = controller
 
     @staticmethod

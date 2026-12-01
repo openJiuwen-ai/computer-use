@@ -74,6 +74,7 @@ extension SCStream: WindowSharingStream {}
     private var closing = false
     private var stopTask: Task<Void, Never>?
     private let ownerTerminated: (NSRunningApplication) -> Bool
+    var onPreviewStreamEnded: ((SCStream) -> Void)?
     let pickerOnly: Bool
     private let pickerAuthorizations = PickerWindowAuthorizations()
     var onUserStop: (() -> Void)?
@@ -158,6 +159,7 @@ extension SCStream: WindowSharingStream {}
         else { return }
         pickerAuthorizations.revoke(selected.grant)
         selected.frames.stop()
+        onPreviewStreamEnded?(stream)
         guard entry.started, !entry.stopping else { return }
         do { try await retire(id, entry: entry) }
         catch { reportStopFailure(error, in: id) }
@@ -168,6 +170,13 @@ extension SCStream: WindowSharingStream {}
         for stream in windows.values.compactMap({ $0.picker?.stream }) {
             await revokePickerStream(stream)
         }
+    }
+
+    func previewPickerStream(window id: CGWindowID, owner: NativeProcessIdentity) throws -> (stream: SCStream, frames: WindowStreamFrames)? {
+        guard pickerOnly else { return nil }
+        try requirePreparedPickerStream(window: id, owner: owner)
+        guard let selected = windows[id]?.picker else { throw PickerWindowAuthorizationFailure.authorizationEnded }
+        return (selected.stream, selected.frames)
     }
 
     func requirePreparedPickerStream(window id: CGWindowID, owner: NativeProcessIdentity) throws {
@@ -541,6 +550,7 @@ extension SCStream: WindowSharingStream {}
     }
 
     private func endStream(_ stream: any WindowSharingStream, in id: CGWindowID) async throws {
+        if let stream = stream as? SCStream { onPreviewStreamEnded?(stream) }
         let metric = RequestDiagnostics.metrics?.start(.sharingStreamStop)
         defer { metric?.end() }
         try await stream.stopCapture()
@@ -558,8 +568,12 @@ extension SCStream: WindowSharingStream {}
         diagnose(["kind": "window_sharing_stop_failed", "window": id, "error": String(describing: error)])
     }
 
-    private static func isUserStop(_ error: NSError) -> Bool {
+    static func isUserStop(_ error: NSError) -> Bool {
         error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userStopped.rawValue
+    }
+
+    func previewInterrupted(_ error: NSError) async {
+        if Self.isUserStop(error) { await suspendForUserStop() }
     }
 
     private func suspendForUserStop() async {
@@ -581,12 +595,14 @@ extension SCStream: WindowSharingStream {}
     func streamStopped(_ stream: any WindowSharingStream, with error: Error) async {
         guard let (id, entry) = windows.first(where: { $0.value.stream === stream }) else { return }
         windows.removeValue(forKey: id)
+        let nsError = error as NSError
+        let userStopped = Self.isUserStop(nsError)
         if let selected = entry.picker {
             pickerAuthorizations.revoke(selected.grant)
             selected.frames.stop()
+            // The session's user-stop callback closes the viewer after blocking new captures.
+            if !userStopped || closing { onPreviewStreamEnded?(selected.stream) }
         }
-        let nsError = error as NSError
-        let userStopped = Self.isUserStop(nsError)
         // The closing session owns cleanup. Retain an exact user-stop receipt
         // even when stopCapture reports it before the delegate returns.
         let closingStream = closing && entry.stopping

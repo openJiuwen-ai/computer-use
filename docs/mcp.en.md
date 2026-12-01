@@ -168,3 +168,32 @@ Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_in
 
 See the [SDK API](../computer_use_engine/__init__.pyi) for complete signatures. To install the SDK alone, use
 `uv sync --no-dev`. See the [packaging guide](../PACKAGING.md) for development packages.
+
+### Embed the live window preview in an MCP Apps host
+
+An MCP Apps host advertising `io.modelcontextprotocol/ui` with MIME type
+`text/html;profile=mcp-app` can render the view attached to `computer_use`. The
+host must allow resource reads from the view (`serverResources`). Mount the view
+when a tool call starts to show its first action. The viewer stays on the last selected app or window across calls and idle periods. With macOS screen recording access,
+it shows that running app’s visible windows together in desktop order. The window picker shares only its authorized window.
+The expand button requests picture-in-picture or fullscreen if the host supports it.
+Resetting or ending the session clears the preview. Closing the view releases capture resources. The default resource bridge works across
+machines. Set `COMPUTER_USE_PREVIEW_LOCAL_MEDIA=1` on the server only when the
+view runs on the same machine to enable a dedicated loopback media connection.
+
+For a custom web or Electron sidebar, install the local package with
+`npm install /absolute/path/to/interface_adapter/mcp/preview`. Use the connected
+MCP client to mount the viewer once.
+
+```js
+import { ComputerUsePreview, mcpPreview } from "@openjiuwen/computer-use-preview";
+
+const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
+// Call view.dispose() when the host unmounts the sidebar.
+```
+
+Direct Python SDK hosts can import `window_preview` from `computer_use_mcp.preview`.
+Enter `async with window_preview(computer) as preview` before the first action.
+Pass `await preview.local_url()` to `mediaPreview(url)` in a co-located frontend,
+or forward the async iterator `preview.frames()` over the host's authenticated
+connection. The read-only URL expires when the context closes.

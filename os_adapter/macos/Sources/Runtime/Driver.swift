@@ -44,6 +44,7 @@ import CoreGraphics
         let operation = requests.cancel()
         // Decoration has no input cleanup responsibilities. Remove it as soon
         // as the connection ends, even while native input is still unwinding.
+        native.preview.stop()
         state.pointer.shutdown()
         Task { @MainActor in
             await operation?.value
@@ -100,6 +101,12 @@ import CoreGraphics
             guard !data.starts(with: [0xef, 0xbb, 0xbf]), String(data: data, encoding: .utf8) != nil,
                 let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { throw DriverError("invalid UTF-8 or JSON object") }
+            if raw.keys.contains("preview") {
+                if handshaken, raw["session"] as? String == session, raw["version"] as? Int == wireVersion {
+                    native.preview.configure(raw["preview"], directory: native.directory, sharing: state.sharing)
+                }
+                return
+            }
             // Cancellation is a one-way control frame. The original request
             // receives its terminal reply only after input cleanup has unwound.
             if raw["cancel"] != nil {
@@ -148,6 +155,7 @@ import CoreGraphics
                         "result": [
                             "platform": "macos", "globalInputAllowed": globalInputAllowed, "maxTimeoutMs": 120_000,
                             "capabilities": [
+                                "nativeWindowPreviewV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
                                 "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
                                 "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
@@ -178,7 +186,7 @@ import CoreGraphics
                                 "nativeControlParts", "nativeTableFacts", "nativeBusyFacts", "nativeVirtualFocus",
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
-                            ]
+                            ] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
                         ]
                     ])
                 return

@@ -10,4 +10,5 @@ let package = Package(
         .target(name: "AppKitFocusEvent", path: "Sources/AppKitFocusEvent"),
         .executableTarget(name: "ComputerUseDriver", dependencies: ["AppKitFocusEvent"], path: "Sources",
                           exclude: ["AppKitFocusEvent"]),
+        .testTarget(name: "ComputerUseDriverTests", dependencies: ["ComputerUseDriver"], path: "Tests"),
     ])

@@ -1,0 +1,7 @@
+{
+  "name": "@openjiuwen/computer-use-preview",
+  "version": "0.0.1",
+  "type": "module",
+  "exports": "./player.js",
+  "files": ["player.js"]
+}

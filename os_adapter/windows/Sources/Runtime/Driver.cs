@@ -153,6 +153,16 @@ namespace ComputerUse.Windows
                 if (line.StartsWith("\uFEFF", StringComparison.Ordinal))
                     throw new FormatException("UTF-8 BOM is not allowed");
                 var p = Wire.Object(Wire.Serializer().DeserializeObject(line));
+                if (p.ContainsKey("preview"))
+                {
+                    var runtime = native as NativeIsolatedRuntime;
+                    object previewSession, previewVersion;
+                    if (hello && runtime != null && p.TryGetValue("session", out previewSession) &&
+                        Equals(previewSession, session) && p.TryGetValue("version", out previewVersion) &&
+                        Equals(previewVersion, version))
+                        runtime.ConfigurePreview(p["preview"]);
+                    return;
+                }
                 if (p.ContainsKey("cancel"))
                 {
                     Wire.Keys(p, "version,session,cancel");

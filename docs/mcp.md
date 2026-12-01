@@ -156,3 +156,32 @@ macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` �
 
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。
 开发出包见[打包说明](../PACKAGING.md)。
+
+### 在 MCP Apps 宿主中显示窗口预览
+
+支持 MCP Apps 的客户端在初始化时声明 `io.modelcontextprotocol/ui` 和 MIME 类型
+`text/html;profile=mcp-app`，即可使用 `computer_use` 工具关联的内嵌视图。
+宿主需支持视图通过 `serverResources` 读取服务端资源。要看到第一次操作，请在工具调用开始时挂载视图。
+画面跟随 Agent 最近操作的应用或窗口，空闲和读取桌面目录时继续显示。macOS 有屏幕录制权限时，
+预览按桌面层序合成该应用实例的可见窗口。点击预览中的放大按钮可请求宿主切换到画中画或全屏模式。
+重置或结束会话会清空预览，关闭视图可释放采集资源。普通 stdio 连接通过宿主资源桥观看，
+适用于客户端与桌面位于不同电脑的情况。浏览器和桌面明确
+在同一台电脑时，可以给 MCP 服务设置环境变量 `COMPUTER_USE_PREVIEW_LOCAL_MEDIA=1`，
+通过只读回环地址连续播放，连接不可用时组件自动使用资源桥。
+
+有自定义 Web 或 Electron 界面的宿主可以直接挂载播放器。组件源码随项目放在
+`interface_adapter/mcp/preview/`，在前端项目中用 `npm install /绝对路径/interface_adapter/mcp/preview`
+安装。以下的 `client` 是已连接的 MCP 客户端。
+
+```js
+import { ComputerUsePreview, mcpPreview } from "@openjiuwen/computer-use-preview";
+
+const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
+// 宿主销毁侧栏时调用 view.dispose()。
+```
+
+嵌入 Python SDK 的宿主可用 `async with window_preview(computer) as preview`
+（从 `computer_use_mcp.preview` 导入）。在首次读写前进入该上下文，将
+`await preview.local_url()` 交给同机前端的 `mediaPreview(url)`，或从 `preview.frames()`
+异步读取最新帧，通过宿主自己的已授权连接交付给远端用户。观看地址在该上下文存续期间有效。
+macOS 使用系统窗口选择器授权时，预览只显示获准共享的窗口。Windows 使用 WGC 采集所选窗口。
