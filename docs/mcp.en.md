@@ -166,6 +166,40 @@ On macOS, `computer.click(target=p)` accepts an app image point or element and b
 Global keystrokes go to the current system keyboard focus. On Linux, global input depends on the desktop's capabilities.
 Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_input=False)` to restrict the session's global input.
 
+#### Dragging with visual feedback on macOS
+
+`computer.begin_drag(start, timeout=30)` returns a synchronous `DragGesture` that holds the left button across
+`move_to(target)` calls and explicit reads. This is global input; it does not bring a window forward.
+Make the control visible and unobstructed first. `start` and `endpoint` below are image points created with
+`app.point(..., window=ref)` from the actual delivered screenshot, including the pointer's offset within the control.
+
+```python
+gesture = computer.begin_drag(start, timeout=60)
+gesture.move_to(endpoint)
+app.read(window=ref, view="image")
+```
+
+After this image is delivered, compare the control's actual position with the target. If correction is needed,
+derive `corrected_endpoint` from that observation and call `gesture.move_to(corrected_endpoint)` in the next MCP call.
+Measure the control's response; do not assume that it follows every pointer pixel or reuse a fixed compensation.
+Finish with:
+
+```python
+gesture.release()
+app.read(window=ref, view="image")
+```
+
+The timeout is an absolute lifetime of 1–60 seconds from press, including reads and model latency; moves do not
+extend it. An expired gesture cannot continue. A local SDK feedback loop can use
+`with computer.begin_drag(start) as gesture:` to release on exit. A `dispatched` receipt does not establish alignment
+or a saved result; verify the UI after release. If you enlarge a crop for inspection, map its coordinates back to
+the delivered full image, including any crop offset and scaling. A custom PNG does not supply that mapping.
+
+`app.drag(start, end, window=ref)` remains window-directed. On macOS, a control that polls the session-wide mouse
+button state can see the button released despite receiving drag events, even when its window is in front.
+Check its actual position or value. The caller may explicitly choose global dragging when the task permits it;
+App dragging does not switch to global input automatically.
+
 See the [SDK API](../computer_use_engine/__init__.pyi) for complete signatures. To install the SDK alone, use
 `uv sync --no-dev`. See the [packaging guide](../PACKAGING.md) for development packages.
 

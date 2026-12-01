@@ -35,6 +35,16 @@ def point_locator(target):
 def uses_global_primitive(port, request):
     """Choose the native transport while the caller's destination is still intact."""
     kind = request.intent.kind
+    held_intents = ("drag_begin", "drag_move", "drag_end")
+    required = held_intents if kind == "drag_begin" else (kind,)
+    if kind in held_intents and (
+        "nativeGlobalInputIntentsV1" not in port.capabilities
+        or any(f"nativeGlobalInput:{intent}" not in port.capabilities for intent in required)
+    ):
+        raise local_failure(
+            "The current desktop driver does not support held drags. Update the macOS driver.",
+            "unsupported_operation", "Computer",
+        )
     if port.platform == "windows" and kind == "click":
         point, = request.points
         # The Windows window-bound SendInput route can expose and recheck the original receiver.
@@ -148,13 +158,17 @@ class GlobalInput(Node):
             async with port.calls.operation(scope, remaining, intent=intent) as operation:
                 entered = True
                 step = await port.execute_global(operation.token, scope, intent, remaining())
-                empty_text = (
+                confirmed_noop = (
                     intent.kind in ("insert", "paste")
                     and intent.parameters["text"] == ""
                     and step.dispatch == Dispatch.NOT_DISPATCHED
                     and step.confirmation == Confirmation.CONFIRMED
+                ) or (
+                    intent.kind == "drag_end"
+                    and step.dispatch == Dispatch.NOT_DISPATCHED
+                    and step.confirmation == Confirmation.CONFIRMED
                 )
-                input_missing = step.dispatch != Dispatch.DISPATCHED and not empty_text
+                input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
                 if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
                     raise failure(
                         step.error_code or "execution_unknown",

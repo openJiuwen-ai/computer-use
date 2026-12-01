@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import weakref
+from uuid import uuid4
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
@@ -196,6 +198,20 @@ class Computer:
         return self._global_input("drag", {}, points)
 
     @synchronous
+    async def begin_drag(self, start, *, timeout=30):
+        """Hold the left button for feedback between moves. macOS; timeout is 1..60 seconds."""
+        if (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 1 <= timeout <= 60
+        ):
+            raise local_failure("begin_drag timeout must be a finite number from 1 to 60 seconds")
+        point = self._input_point(start)
+        gesture_id = str(uuid4())
+        await self._global_input("drag_begin", {"gestureId": gesture_id, "timeoutMs": int(timeout * 1000)}, (point,))
+        self._executor.register_held_drag(self._controller, gesture_id)
+        return DragGesture(self, gesture_id, _internal=True)
+
+    @synchronous
     def type_text(self, text):
         """Type into the OS's current receiver, without selecting or focusing one."""
         _text(text)
@@ -220,6 +236,48 @@ class Computer:
 
     def _global_input(self, intent, args, points=()):
         return operation(lambda: self._controller.run(ComputerInput(Intent(intent, args, global_input=True), points)))
+
+
+class DragGesture:
+    """One bounded, desktop-wide left-button hold; observation remains available."""
+
+    def __init__(self, computer=None, gesture_id=None, *, _internal=False):
+        if not _internal:
+            raise TypeError("DragGesture requires Computer.begin_drag()")
+        self._computer = computer
+        self._controller = computer._controller
+        self._executor = computer._executor
+        self._gesture_id = gesture_id
+        self._released = False
+        self._release_result = None
+
+    @synchronous
+    async def move_to(self, target):
+        """Move with the left button held; target is the pointer endpoint, not object position."""
+        if self._released:
+            raise local_failure("this drag gesture has already been released")
+        point = self._computer._input_point(target)
+        return await self._computer._global_input("drag_move", {"gestureId": self._gesture_id}, (point,))
+
+    @synchronous
+    async def release(self):
+        """Release this hold. A confirmed release is not dispatched twice."""
+        if not self._released:
+            self._release_result = await self._computer._global_input("drag_end", {"gestureId": self._gesture_id})
+            self._released = True
+            self._executor.forget_held_drag(self._controller, self._gesture_id)
+        return self._release_result
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            self.release()
+        except BaseException as cleanup_error:
+            if exc_value is None:
+                raise
+            exc_value.add_note(f"Drag release also failed: {type(cleanup_error).__name__}: {cleanup_error}")
 
 
 class App:

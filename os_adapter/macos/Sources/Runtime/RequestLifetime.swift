@@ -30,6 +30,7 @@ import Foundation
 
     func start(
         timeoutMs: Int? = nil,
+        onTimeout: @escaping @MainActor () -> Void = {},
         _ operation: @escaping @MainActor () async -> Void
     ) -> Bool {
         guard !stopping, active == nil else { return false }
@@ -49,6 +50,7 @@ import Foundation
             deadline = Task { @MainActor in
                 do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
                 self.cancelActive(.deadline)
+                onTimeout()
             }
         }
         return true

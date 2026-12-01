@@ -56,7 +56,7 @@ class Cleanup(str, Enum):
 INTENTS = frozenset(
     (
         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag", "launch",
-        "closeWindow", "reopen",
+        "closeWindow", "reopen", "drag_begin", "drag_move", "drag_end",
     )
 )
 
@@ -75,6 +75,8 @@ class Intent:
         global_input = self.global_input
         if global_input is not True and global_input is not False:
             raise TypeError("global_input must be a boolean")
+        if self.kind in ("drag_begin", "drag_move", "drag_end") and not global_input:
+            raise ValueError("Held drags require explicit global input")
         object.__setattr__(self, "parameters", MappingProxyType(dict(self.parameters)))
 
 
