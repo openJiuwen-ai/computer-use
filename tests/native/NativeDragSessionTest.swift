@@ -65,6 +65,7 @@ enum WindowSharing {
         try await requestLifetimeAndSharingStop()
         try await absoluteTimer()
         try await malformedRequests()
+        try addressedEndpointContracts()
         print("NativeDragSession: held observation, adjustment, release, stale handles, TTL, cancellation and validation passed")
     }
 
@@ -163,7 +164,8 @@ enum WindowSharing {
         try await scene.begin()
         scene.session.operationClosed(success: true, reason: "finished")
         scene.session.operationClosed(success: false, reason: "sharing_stopped")
-        precondition(scene.downs == 1 && scene.ups == 0 && scene.leasesReleased == 0)
+        precondition(scene.downs == 1 && scene.ups == 0 && scene.leasesReleased == 0,
+                     "capture revocation must not close independently authorized global input")
         try await scene.move(x: 21)
 
         let lifetime = RequestLifetime()
@@ -177,8 +179,9 @@ enum WindowSharing {
             }
         })
         try await Task.sleep(for: .milliseconds(100))
+        precondition(deadlineReported && scene.ups == 1 && scene.leasesReleased == 1,
+                     "request deadline must release the held pair before explicit cleanup")
         await scene.session.finish()
-        precondition(deadlineReported && scene.ups == 1 && scene.leasesReleased == 1)
 
         let failedRead = Scene()
         try await failedRead.begin()
@@ -208,5 +211,34 @@ enum WindowSharing {
             _ = try scene.session.admit(kind: "drag_begin", parameters: request, globalInput: false, writable: true)
         }
         precondition(scene.events.isEmpty && scene.leasesTaken == 0)
+    }
+
+    static func addressedEndpointContracts() throws {
+        let target: [String: Any] = [
+            "session": "test", "instance": "app", "rootWindow": "window",
+            "surface": "surface", "node": "node", "capture": NSNull()
+        ]
+        let element: [String: Any] = ["element": target]
+        var destination = target
+        destination["node"] = "destination-node"
+        let otherElement: [String: Any] = ["element": destination]
+        let pixel: [String: Any] = ["x": 1036, "y": 679]
+        // The rebased backend has its own addressed execution route. Do not
+        // restore the old backend's blanket unsupported-operation workaround.
+        for endpoints in [["from": element, "to": pixel], ["from": pixel, "to": element],
+                          ["from": element, "to": otherElement]] {
+            let request = try NativePointerIntent(
+                unit: "pointer_sequence", kind: "drag", parameters: endpoints, foreground: false)
+            precondition(request.kind == .drag && request.addressedDrag != nil && request.start == nil)
+            do {
+                _ = try NativePointerIntent(
+                    unit: "pointer_sequence", kind: "drag", parameters: endpoints, foreground: false, screen: true)
+                preconditionFailure("addressed drag silently became global input")
+            } catch let error as DriverError { precondition(error.code == .invalidRequest) }
+        }
+        let pointDrag = try NativePointerIntent(
+            unit: "pointer_sequence", kind: "drag",
+            parameters: ["fromX": 10, "fromY": 20, "toX": 30, "toY": 20], foreground: false)
+        precondition(pointDrag.addressedDrag == nil && pointDrag.start == CGPoint(x: 10, y: 20))
     }
 }

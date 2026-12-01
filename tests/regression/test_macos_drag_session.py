@@ -24,6 +24,8 @@ def test_native_drag_session_keeps_pair_across_observation_and_cleans_up(tmp_pat
         native / "Runtime/RequestLifetime.swift",
         native / "Runtime/NativeMetrics.swift",
         native / "Runtime/ObservationBudget.swift",
+        native / "Contracts/NativeTarget.swift",
+        native / "Contracts/NativePointerIntent.swift",
         native / "Control/PairedInput.swift",
         native / "Control/NativeDragSession.swift",
         root / "tests/native/NativeDragSessionTest.swift",
