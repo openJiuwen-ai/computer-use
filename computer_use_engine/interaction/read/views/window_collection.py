@@ -217,7 +217,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                             "node": part.target.node})
                 recheck_pending = True
                 continue
-        if part is None and key not in (ui._anchor, plan.principal) and identity != plan.menu_origin:
+        if part is None and key not in (window_anchor(ui), plan.principal) and identity != plan.menu_origin:
             parent = captured_parent(item, directory, parts) if "image" in components(member_view) else None
             if parent is not None and view == "image" and item.get("node") is None:
                 # Visual catalogues can omit AX. Enrich only this secondary
@@ -240,9 +240,12 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     fields=None if request.full else list(SHARING_CONTROL_FIELDS),
                     component_budget_ms=2000 if related is not None else None,
                 )
-                if (
+                matches_window = (
                     probe.tree is not None and probe.snapshots_numbered and probe.identity == identity
-                    and probe.target.session == directory["session"] and probe.target.node == item["node"]
+                )
+                if (
+                    matches_window and probe.target.session == directory["session"]
+                    and probe.target.node == item["node"]
                 ):
                     signature = probe.tree.capture.sharing_control_signature(probe.target.node)
                     if signature is not None:

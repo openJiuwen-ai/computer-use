@@ -418,7 +418,7 @@ def synchronous(function):
 
     @wraps(function)
     def invoke(self, *args, **kwargs):
-        async def operation():
+        async def invoke_method():
             # This decorator implements the handle method on its owning controller.
             # pylint: disable-next=protected-access
             if getattr(self._controller, "_sdk_closed", False):
@@ -427,7 +427,7 @@ def synchronous(function):
 
         # Dispatch the decorated handle through its bound executor.
         # pylint: disable-next=protected-access
-        return self._executor.run(operation)
+        return self._executor.run(invoke_method)
 
     return invoke
 

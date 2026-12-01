@@ -42,8 +42,10 @@ def captured_parent(item: SurfaceInfo, directory: NativeDirectory, parts: Sequen
     if parent is None:
         return None
     identity = WindowIdentity.of(parent)
-    return next((
-        part for part in parts
-        if part.image is not None and part.image.target.session == directory["session"]
-        and WindowIdentity(part.image.target.root_window, part.image.target.surface, part.image.target.instance) == identity
-    ), None)
+    for part in parts:
+        if part.image is None or part.image.target.session != directory["session"]:
+            continue
+        target = part.image.target
+        if WindowIdentity(target.root_window, target.surface, target.instance) == identity:
+            return part
+    return None

@@ -265,9 +265,8 @@ class CollectionPlan:
         self.attempted[identity] = self.attempted.get(identity, frozenset()) | captured
         self.captured_components[identity] = self.captured_components.get(identity, frozenset()) | captured
         can_add_image = self.view != "tree" and self.related is not None and "tree" in self.attempted[identity]
-        if can_add_image and identity not in self.capture_status and (
-            part.tree is None or window_content_unexposed(part.tree)
-        ):
+        can_check_content = can_add_image and identity not in self.capture_status
+        if can_check_content and (part.tree is None or window_content_unexposed(part.tree)):
             # A fresh automatic tree can lose its body after a key or click.
             # Add the missing visual component within this same collection;
             # a prior rich tree must not suppress observation of a new canvas.

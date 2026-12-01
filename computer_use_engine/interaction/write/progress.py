@@ -481,18 +481,17 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     )
     # A target can receive NSLeftMouseDragged while AppKit reports the
     # system's button as released. Only annotate an actual directed post.
-    if (
-        facts.platform == "macos" and intent.kind == "drag" and receipt["status"] == "dispatched" and step.impact
-        and any(
-            effect.stage == "input" and effect.device == "mouse" and effect.transport == "process"
-            and effect.mechanism == "CGEvent.postToPid" and effect.state == "invoked"
-            for effect in step.impact.effects
-        )
-    ):
-        receipt["detail"] += (
-            " A control that reads the session-wide button state may see the left button up during "
-            "this window-directed drag. Check whether the control moved."
-        )
+    dispatched_macos_drag = facts.platform == "macos" and intent.kind == "drag" and receipt["status"] == "dispatched"
+    if dispatched_macos_drag and step.impact:
+        for effect in step.impact.effects:
+            mouse_input = effect.stage == "input" and effect.device == "mouse"
+            process_post = effect.transport == "process" and effect.mechanism == "CGEvent.postToPid"
+            if mouse_input and process_post and effect.state == "invoked":
+                receipt["detail"] += (
+                    " A control that reads the session-wide button state may see the left button up during "
+                    "this window-directed drag. Check whether the control moved."
+                )
+                break
     if step.context is not None:
         receipt["context"] = dict(step.context)
     reports_input_intent = step.observation_intent is not None and (not command.prepare)
