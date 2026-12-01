@@ -83,12 +83,21 @@ class Computer:
     ) -> ActionResult: ...
     # macOS endpoints may be independent retained image points, including different windows.
     def drag(self, start: Point | Element | Target, end: Point | Element | Target) -> ActionResult: ...
+    # macOS: start a bounded desktop-wide left-button hold, with observation between moves.
+    # Does not bring a window forward. timeout is an absolute 1..60 second lifetime, not renewed by moves.
+    def begin_drag(self, start: Point | Element | Target, *, timeout: float = 30) -> DragGesture: ...
 
     # macOS/Windows: type or press keys at current OS focus; no implicit focus or replace option.
     def type_text(self, text: str) -> ActionResult: ...
     def press_key(self, key: str) -> ActionResult: ...
     # macOS/Windows; Linux uses App/Element.paste. Windows leaves the payload on the clipboard.
     def paste(self, text: str) -> ActionResult: ...
+
+class DragGesture:
+    # Returned by Computer.begin_drag; persists across tool calls in this session.
+    # target is the pointer endpoint, not the object's desired final position.
+    def move_to(self, target: Point | Element | Target) -> ActionResult: ...
+    def release(self) -> ActionResult: ...
 
 class App:
     # Application scope; window=ref limits this call to one window. No Window object is needed.
@@ -128,6 +137,7 @@ class App:
         self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None
     ) -> ActionResult: ...
     # Scoped drag endpoints must lie in the same captured member window.
+    # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
 
     # Input goes to the receiver in the selected window; the SDK prepares that target.
@@ -324,6 +334,29 @@ this also applies to composite images on other platforms. Retain points across
 later reads and window translation; they preserve mappings, not frozen UI content. Follow superseded-image
 captions when creating new points. Native detail geometry keeps its declared screen/AX
 space. Never pass screenshot pixel tuples directly to Computer input.
+
+## Dragging with visual feedback
+
+For precise visual alignment or controls that reset on release, use a held drag when supported.
+First observe the actual handle and target in a fresh image and ensure the intended window is visible
+and receiving input. Retain points with that image's caption constructor. Start with
+`gesture = computer.begin_drag(start, timeout=60)`, then `gesture.move_to(endpoint)` and
+`app.read(view="image")` in the same tool call. The button remains held while the image is delivered.
+In the next call, compare the moved object with the target in that same scene; if needed move again
+and read another image before `gesture.release()`. Finally read and verify the saved/result state.
+The session allows observations during the hold; other input and a second drag conflict with it.
+
+Pointer travel and object travel need not be equal. Use observed object movement to judge the
+remaining error; do not repeat the same failed endpoint or invent a fixed compensation. Keep the
+grab offset and image coordinate mapping consistent. A post-release reset or replacement image
+cannot measure the previous gesture's residual. If the object never moves or the scene changes,
+release and diagnose the receiver/state before another attempt. A drag receipt alone is not alignment.
+Custom crops are observation aids only: map their pixels all the way back to the original delivered
+image before constructing a point, including any raw-PNG versus delivered-image resize.
+
+Use `release()` when finished. The driver also releases on the absolute timeout, cancellation and
+session disconnect; a handle that expired cannot be resumed. Unsupported drivers reject held drags
+before pressing the button. Ordinary `drag(start, end)` remains a complete press/move/release.
 
 The tool result "Execution stopped by the user (Esc)." means that the user
 explicitly asked you to stop operating the computer. End the current desktop

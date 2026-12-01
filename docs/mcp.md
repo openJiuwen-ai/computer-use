@@ -154,5 +154,35 @@ macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 
 macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
 全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
+#### macOS 拖动与视觉反馈
+
+`computer.begin_drag(start, timeout=30)` 同步返回 `DragGesture`，在多次 `move_to(target)` 和显式读取之间保持左键按下。
+这是全局输入，不会自动将窗口置前。先让控件可见且不被遮挡。下面的 `start`、`endpoint` 来自实际交付的截图，
+通过 `app.point(..., window=ref)` 创建，并考虑按下位置在控件内部的偏移。
+
+```python
+gesture = computer.begin_drag(start, timeout=60)
+gesture.move_to(endpoint)
+app.read(window=ref, view="image")
+```
+
+收到这张图后，比较控件实际位置与目标。需要修正时，根据这次观察确定 `corrected_endpoint`，
+在下一次 MCP 调用中执行 `gesture.move_to(corrected_endpoint)`。应测量控件实际响应，不假设控件与鼠标逐像素同步，
+也不复用固定补偿量。完成调整后：
+
+```python
+gesture.release()
+app.read(window=ref, view="image")
+```
+
+`timeout` 是从按下起算的 1–60 秒绝对期限，包含读取和模型响应耗时，移动不会续期，过期手势不能继续。
+本地 SDK 反馈循环可用 `with computer.begin_drag(start) as gesture:` 在退出时释放。
+`dispatched` 不代表已经对齐或保存，应在松开后核对界面结果。局部裁剪放大仅用于观察时，
+必须把局部坐标按裁剪偏移和缩放映回实际交付的整图；自定义 PNG 不会自动提供这个映射。
+
+`app.drag(start, end, window=ref)` 仍是窗口定向输入。在 macOS 上，轮询系统鼠标按键状态的控件可能已经收到拖动事件，
+却读到左键已松开；窗口在前台也可能如此。应核对控件实际位置或数值。任务允许时，调用方可显式选择全局拖动；
+App 拖动不会自动切换为全局输入。
+
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。
 开发出包见[打包说明](../PACKAGING.md)。

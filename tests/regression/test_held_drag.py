@@ -1,0 +1,138 @@
+"""Held drags retain their identity across observations without replaying a press."""
+
+from types import SimpleNamespace
+
+import pytest
+from computer_use.client.computer import computer_for_controller
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.requests import ObserveDesktop
+from computer_use.interaction.global_input import GlobalInput
+from computer_use.interaction.requests import ComputerInput
+from computer_use.native.contracts import HostPolicy, Intent
+from computer_use.native.transport import ConnectionPort
+from computer_use.session.results import action_result
+
+from regression.compatibility.global_input_fixtures import PrimitiveConnection
+from regression.compatibility.test_public_sync_sdk import Controller
+
+
+class Recording(Controller):
+    async def run(self, request):
+        self.actions.append(request)
+        if isinstance(request, ObserveDesktop):
+            return SimpleNamespace(text="held preview", screenshot=b"preview")
+        assert isinstance(request, ComputerInput)
+        return {"status": "dispatched", "intent": request.intent.kind}
+
+
+def test_public_hold_observe_adjust_release_is_synchronous_and_keeps_one_identity():
+    controller = Recording()
+    with computer_for_controller(controller) as computer:
+        gesture = computer.begin_drag((-200, 80), timeout=45)
+        gesture.move_to((100, 80))
+        assert computer.read(view="image").screenshot == b"preview"
+        gesture.move_to((120, 80))
+        receipt = gesture.release()
+        assert gesture.release() is receipt
+        with pytest.raises(ComputerUseError, match="released"):
+            gesture.move_to((130, 80))
+    inputs = [request for request in controller.actions if isinstance(request, ComputerInput)]
+    assert [request.intent.kind for request in inputs] == ["drag_begin", "drag_move", "drag_move", "drag_end"]
+    assert all(request.intent.global_input for request in inputs)
+    assert len({request.intent.parameters["gestureId"] for request in inputs}) == 1
+    assert inputs[0].intent.parameters["timeoutMs"] == 45000
+    assert [request.points for request in inputs] == [((-200, 80),), ((100, 80),), ((120, 80),), ()]
+    assert isinstance(controller.actions[2], ObserveDesktop)
+
+
+@pytest.mark.parametrize("timeout", [True, False, 0, 0.5, 61, float("nan"), float("inf"), "30", None])
+def test_bad_timeout_never_presses(timeout):
+    controller = Recording()
+    with computer_for_controller(controller) as computer, pytest.raises(ComputerUseError, match="timeout"):
+        computer.begin_drag((20, 30), timeout=timeout)
+    assert controller.actions == []
+
+
+def test_context_releases_on_body_error_and_separate_gestures_get_separate_ids():
+    controller = Recording()
+    with computer_for_controller(controller) as computer:
+        with pytest.raises(ValueError, match="body failed"), computer.begin_drag((20, 30)) as gesture:
+            gesture.move_to((40, 30))
+            raise ValueError("body failed")
+        with computer.begin_drag((20, 30)):
+            pass
+    assert [r.intent.kind for r in controller.actions] == ["drag_begin", "drag_move", "drag_end", "drag_begin", "drag_end"]
+    assert controller.actions[0].intent.parameters["gestureId"] != controller.actions[3].intent.parameters["gestureId"]
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+@pytest.mark.parametrize("kind", ["drag_begin", "drag_move", "drag_end"])
+def test_old_driver_refuses_held_drag_before_any_dispatch(tmp_path, platform, kind):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", platform=platform)
+    controller = SimpleNamespace(port=ConnectionPort(connection, HostPolicy()), _action_result=action_result)
+    request = ComputerInput(Intent(kind, {"gestureId": "one", "timeoutMs": 30000}, True), ((20, 30),))
+    with pytest.raises(ComputerUseError) as caught:
+        connection.run(GlobalInput(controller).arun(request))
+    assert caught.value.code == "unsupported_operation" and caught.value.effect == "none"
+    assert connection.requests == []
+
+
+@pytest.mark.parametrize(("kind", "points"), [
+    ("drag_begin", ((20, 30),)), ("drag_move", ((40, 30),)), ("drag_end", ()),
+])
+def test_held_drag_uses_normal_native_operation_and_coordinates(tmp_path, kind, points):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+    controller = SimpleNamespace(port=ConnectionPort(connection, HostPolicy()), _action_result=action_result)
+    parameters = {"gestureId": "one"}
+    if kind == "drag_begin":
+        parameters["timeoutMs"] = 30000
+    request = ComputerInput(Intent(kind, parameters, True), points)
+    result = connection.run(GlobalInput(controller).arun(request))
+    assert result["status"] == "dispatched"
+    assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+    wire = connection.requests[0][1]
+    assert wire["target"] == {"session": "session", "global": True}
+    expected = {**parameters, **({"x": points[0][0], "y": points[0][1]} if points else {})}
+    assert wire["intent"] == {"kind": kind, "parameters": expected, "globalInput": True}
+
+
+def test_native_confirmed_duplicate_release_is_successful_without_dispatch(tmp_path):
+    connection = PrimitiveConnection(
+        tmp_path / "wire.jsonl", held_drag=True, dispatch="notDispatched", confirmation="confirmed",
+    )
+    controller = SimpleNamespace(port=ConnectionPort(connection, HostPolicy()), _action_result=action_result)
+    result = connection.run(GlobalInput(controller).arun(ComputerInput(Intent("drag_end", {"gestureId": "one"}, True))))
+    assert result["status"] == "verified"
+    assert result["impact"]["attempts"][0]["dispatch"] == "notDispatched"
+
+
+def test_release_failure_does_not_hide_original_error(monkeypatch):
+    controller = Recording()
+    with computer_for_controller(controller) as computer:
+        gesture = computer.begin_drag((20, 30))
+
+        def fail_release():
+            raise RuntimeError("release failed")
+
+        monkeypatch.setattr(gesture, "release", fail_release)
+        original = ValueError("original effect")
+        with pytest.raises(ValueError) as caught, gesture:
+            raise original
+        assert caught.value is original
+        assert "release failed" in original.__notes__[0]
+
+
+def test_held_drag_cannot_become_application_directed():
+    with pytest.raises(ValueError, match="explicit global"):
+        Intent("drag_begin", {"gestureId": "one"})
+
+
+@pytest.mark.parametrize("kinds", [("drag_begin",), ("drag_begin", "drag_move"), ("drag_begin", "drag_end")])
+def test_begin_requires_a_complete_gesture_capability_before_press(tmp_path, kinds):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=kinds)
+    controller = SimpleNamespace(port=ConnectionPort(connection, HostPolicy()), _action_result=action_result)
+    request = ComputerInput(Intent("drag_begin", {"gestureId": "one", "timeoutMs": 30000}, True), ((20, 30),))
+    with pytest.raises(ComputerUseError) as caught:
+        connection.run(GlobalInput(controller).arun(request))
+    assert caught.value.code == "unsupported_operation" and caught.value.effect == "none"
+    assert connection.requests == []

@@ -23,7 +23,9 @@ import ApplicationServices
         let releaseNode = resolved.releaseNode
         var admitted = false
         defer { if !admitted { releaseNode() } }
-        let lease = mode == "write" ? try await DesktopLease.acquire() : nil
+        let borrowed = try access.drags.admit(
+            kind: intent, parameters: request.parameters, globalInput: request.globalInput, writable: mode == "write")
+        var lease = mode == "write" && !borrowed ? try await DesktopLease.acquire() : nil
         do {
             let binding = try CheckNativeResourceBoundaryPass.run(resolved, mode: mode, access: access)
             // Arm before any preparation/input. The returned read suffix can
@@ -46,7 +48,12 @@ import ApplicationServices
                     selection.clear()
                     releaseNode()
                     lease?.release()
-                }, cancelActive: access.cancelActive)
+                }, cancelActive: access.cancelActive,
+                transferDesktop: {
+                    let value = lease
+                    lease = nil
+                    return value
+                })
             if directedWrite { try op.beginActivity(scope, since: epoch) }
             access.register(op, selection, mode, intent)
             admitted = true

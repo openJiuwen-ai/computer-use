@@ -42,6 +42,9 @@ import CoreGraphics
     func shutdown(code: Int32) {
         guard !requests.stopping else { return }
         let operation = requests.cancel()
+        // Release a session-owned pair immediately, even while a read/capture
+        // is still unwinding. shutdown below awaits its delivery settling.
+        native.cancel()
         // Decoration has no input cleanup responsibilities. Remove it as soon
         // as the connection ends, even while native input is still unwinding.
         state.pointer.shutdown()
@@ -161,6 +164,7 @@ import CoreGraphics
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
                                 "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
                                 "nativeGlobalInput:key", "nativeGlobalInput:insert", "nativeGlobalInput:paste",
+                                "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
                                 "nativeWindowReadVisibility", "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
@@ -241,7 +245,9 @@ import CoreGraphics
             }
             activeID = id
             let deadline = ProcessInfo.processInfo.systemUptime + timeout / 1000
-            _ = requests.start(timeoutMs: Int(timeout)) {
+            _ = requests.start(timeoutMs: Int(timeout), onTimeout: {
+                self.native.cancel()
+            }) {
                 await self.perform(raw, id: id, deadline: deadline)
             }
         } catch {

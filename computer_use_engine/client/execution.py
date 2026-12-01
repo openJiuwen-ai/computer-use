@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
-from computer_use.session.operations import cancellation_scope
+from computer_use.session.operations import cancellation_scope, operation
 
 _executor = ContextVar("computer_use_executor", default=None)
 _cancellation = ContextVar("computer_use_cancellation", default=None)
@@ -24,6 +24,21 @@ class ExecutionCancellation:
     def __init__(self):
         self.cancelled = threading.Event()
         self._tasks = set()
+        self._executors = set()
+        self._cleanup = []
+
+    def track_executor(self, executor):
+        if executor in self._executors:
+            return
+        self._executors.add(executor)
+        if self.cancelled.is_set():
+            self._retire_held_drags(executor)
+
+    def _retire_held_drags(self, executor):
+        # Retire only an owned input resource. This never admits input after
+        # cancellation, reconnects a driver, or bypasses an execution guard.
+        if executor.loop is not None and not executor.loop.is_closed():
+            self._cleanup.append(asyncio.run_coroutine_threadsafe(executor.retire_held_drags(), executor.loop))
 
     def track_task(self, task):
         self._tasks.add(task)
@@ -32,8 +47,19 @@ class ExecutionCancellation:
         self._tasks.discard(task)
 
     async def drain(self):
-        while self._tasks:
-            await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
+        while self._tasks or self._cleanup:
+            cleanup, self._cleanup = self._cleanup, []
+            settled = asyncio.gather(
+                *tuple(self._tasks), *(asyncio.wrap_future(item) for item in cleanup), return_exceptions=True,
+            )
+            # A repeated stop request must not cancel the retirement that is
+            # delivering the owned mouse-up through native shutdown.
+            while not settled.done():
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    continue
+            await settled
 
     def cancel(self):
         if self.cancelled.is_set():
@@ -41,10 +67,14 @@ class ExecutionCancellation:
         self.cancelled.set()
         for task in tuple(self._tasks):
             task.get_loop().call_soon_threadsafe(task.cancel)
+        for executor in tuple(self._executors):
+            self._retire_held_drags(executor)
 
 
 @contextmanager
 def execution_scope(executor, cancellation=None):
+    if cancellation is not None:
+        cancellation.track_executor(executor)
     owner = _executor.set(executor)
     cancel = _cancellation.set(cancellation)
     try:
@@ -69,6 +99,7 @@ class SessionExecutor:
         self._closing = False
         self._tasks = set()
         self._resources = {}
+        self._held_drags = {}
         self._resource_cleanup = asyncio.Lock()
         self._early_activity_reports = {}
         _executors.add(self)
@@ -165,6 +196,51 @@ class SessionExecutor:
             raise RuntimeError("Computer session is closed")
         self._resources[id(controller)] = controller
 
+    def register_held_drag(self, controller, gesture_id):
+        transport = controller.transport
+        self._held_drags[id(controller)] = (
+            controller, gesture_id, transport, getattr(transport, "session_identity", None),
+        )
+
+    def forget_held_drag(self, controller, gesture_id):
+        held = self._held_drags.get(id(controller))
+        if held is not None and held[1] == gesture_id:
+            self._held_drags.pop(id(controller))
+
+    async def retire_held_drags(self):
+        """Release cancelled holds via the original bounded driver shutdown."""
+        async with self._resource_cleanup:
+            for key, held in tuple(self._held_drags.items()):
+                controller, _, transport, identity = held
+                self._held_drags.pop(key, None)
+                if (controller.transport is not transport
+                        or getattr(transport, "session_identity", None) != identity):
+                    continue
+                transport.close()
+                if hasattr(transport, "wait_closed"):
+                    await transport.wait_closed()
+
+    async def _release_held_drag(self, controller):
+        held = self._held_drags.get(id(controller))
+        if held is None:
+            return
+        _, gesture_id, transport, identity = held
+        if (controller.transport is not transport
+                or getattr(transport, "session_identity", None) != identity):
+            self.forget_held_drag(controller, gesture_id)
+            return
+        from computer_use.interaction.requests import ComputerInput
+        from computer_use.native.contracts import Intent
+
+        # A normal public close may retain host activity on this connection.
+        # End only its owned mouse pair through the ordinary execution spine,
+        # under the existing cancellation checks and original generation.
+        with transport.retain_session(identity):
+            await operation(lambda: controller.run(ComputerInput(
+                Intent("drag_end", {"gestureId": gesture_id}, global_input=True), (),
+            )))
+        self.forget_held_drag(controller, gesture_id)
+
     @staticmethod
     def _mark_client_closed(controller):
         # SDK handles share this shutdown marker with their session executor.
@@ -184,6 +260,7 @@ class SessionExecutor:
             transport.close()
         if hasattr(transport, "wait_closed"):
             await transport.wait_closed()
+        self._held_drags.pop(id(controller), None)
         self._resources.pop(id(controller), None)
 
     async def _handoff_closed_activity(self, controller):
@@ -302,6 +379,8 @@ class SessionExecutor:
 
         async def release():
             async with self._resource_cleanup:
+                if self._external:
+                    await self._release_held_drag(controller)
                 if self._external and not getattr(controller, "_sdk_closed", False):
                     self._mark_client_closed(controller)
                     if await self._handoff_closed_activity(controller):

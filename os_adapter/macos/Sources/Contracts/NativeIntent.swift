@@ -6,6 +6,7 @@ import Foundation
 /// step selects a native contract; it cannot replace the payload or the intent.
 /// Unit-specific parameter validation still runs before any preparation/input.
 struct NativeIntent {
+    static let globalInputKinds = ["click", "scroll", "drag", "insert", "paste", "key", "drag_begin", "drag_move", "drag_end"]
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
@@ -25,14 +26,15 @@ struct NativeIntent {
         let value = try object(raw, keys: Set(["kind", "parameters"] + (hasGlobalInput ? ["globalInput"] : [])))
         kind = try string(value["kind"], label: "intent.kind")
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
-        guard !globalInput || mode == "write" && ["click", "scroll", "drag", "insert", "paste", "key"].contains(kind)
+        guard !globalInput || mode == "write" && Self.globalInputKinds.contains(kind),
+            !["drag_begin", "drag_move", "drag_end"].contains(kind) || globalInput
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }
         guard var parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
             (mode == "read" && kind == "read")
                 || (mode == "write"
                     && [
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
-                        "launch", "reopen"
+                        "launch", "reopen", "drag_begin", "drag_move", "drag_end"
                     ].contains(kind)),
             !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
@@ -119,7 +121,7 @@ struct NativeBeginRequest {
         }
         guard !intent.globalInput || globalScope,
             !globalScope || mode == "write" && intent.globalInput && clickContract == nil
-                && ["click", "scroll", "drag", "insert", "key", "paste"].contains(intent.kind)
+                && NativeIntent.globalInputKinds.contains(intent.kind)
         else { throw DriverError("global input requires an explicit global scope and primitive intent", code: .invalidRequest) }
     }
 }
