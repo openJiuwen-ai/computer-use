@@ -32,6 +32,25 @@ def point_locator(target):
     return binding, point
 
 
+def uses_global_primitive(port, request):
+    """Choose the native transport while the caller's destination is still intact."""
+    kind = request.intent.kind
+    if port.platform == "windows" and kind == "click":
+        point, = request.points
+        # The Windows window-bound SendInput route can expose and recheck the original receiver.
+        # pylint: disable-next=protected-access
+        if not isinstance(point, tuple) and not point._binding.is_desktop:
+            return False
+    if "nativeGlobalInputIntentsV1" in port.capabilities:
+        if f"nativeGlobalInput:{kind}" not in port.capabilities:
+            raise local_failure(
+                f"The current desktop does not support global {kind}.", "unsupported_operation", "Computer"
+            )
+        return True
+    # These are the raw operations supported by drivers predating per-intent negotiation.
+    return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
+
+
 async def global_parameters(port, request, remaining):
     points = []
     for target in request.points:
@@ -101,7 +120,7 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
 
 
 class GlobalInput(Node):
-    """Dispatch raw primitives where supported, otherwise use captured coordinates."""
+    """Dispatch a screen primitive or use the original window, element, or capture binding."""
 
     def __init__(self, controller):
         self.controller, self.children = controller, ()
@@ -114,18 +133,7 @@ class GlobalInput(Node):
         observations_before_write(controller)
         with port.calls.claim(30000) as remaining:
             session = await port.connect(remaining())
-            if "nativeGlobalInputIntentsV1" in port.capabilities:
-                if f"nativeGlobalInput:{request.intent.kind}" not in port.capabilities:
-                    raise local_failure(
-                        f"The current desktop does not support global {request.intent.kind}.",
-                        "unsupported_operation", "Computer",
-                    )
-                return await self._primitive(request, GlobalTarget(session.session), remaining)
-            # Pre-negotiation v6 drivers advertised the raw envelope without
-            # saying which actions it could carry. Keep their released routes.
-            if port.platform == "macos" or (
-                port.platform == "windows" and request.intent.kind in ("key", "insert", "paste")
-            ):
+            if uses_global_primitive(port, request):
                 return await self._primitive(request, GlobalTarget(session.session), remaining)
         return await self._captured_input(request)
 
@@ -204,7 +212,7 @@ class GlobalInput(Node):
         )
 
     async def _captured_input(self, request):
-        # Pre-negotiation Windows pointer and Linux drivers require the original capture adapter.
+        """Execute with the original binding, or with captured coordinates on older drivers."""
         from computer_use.client.targets import Target, target_request
 
         points, intent = request.points, request.intent

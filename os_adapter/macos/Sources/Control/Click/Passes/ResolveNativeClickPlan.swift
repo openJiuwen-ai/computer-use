@@ -17,6 +17,12 @@ import ApplicationServices
         else {
             throw DriverError("click execution requires a negotiated selected click contract", code: .invalidRequest)
         }
+        if op.actionIntentOffers, offer.delivery != .windowDirected {
+            let equivalence = command.target["capture"] is String ? "capturedPointClick" : "elementClick"
+            guard contract.clickEquivalence == equivalence else {
+                throw DriverError("the selected native action does not implement the requested click", code: .invalidRequest)
+            }
+        }
         if op.requiresRevealedLeafHit(command.target, within: contract.within) {
             guard case .pointer(.click) = contract.unit, resolved.binding.node != nil,
                 contract.actuator == nil, contract.receiver == nil, !command.foreground,
@@ -28,7 +34,15 @@ import ApplicationServices
         let target: NativeClickTarget, pointer: NativePointerIntent?
         switch contract.unit {
         case .selection(let selection):
-            guard op.clickContract == "v2", command.kind == "native_selection", offer.delivery == .objectSelection,
+            if case .aquaCell(let cell) = selection, cell.pixels != nil {
+                guard op.clickContract == "v3", command.kind == "native_selection", offer.delivery == .objectSelection,
+                    contract.actuator == nil, command.target["capture"] is String, NativeCoordinateMenuPress.permits(op.request)
+                else { throw DriverError("captured cell selection contract mismatch", code: .invalidRequest) }
+                target = .capturedCell(cell)
+                pointer = nil
+                break
+            }
+            guard (op.clickContract == "v2" || op.clickContract == "v3"), command.kind == "native_selection", offer.delivery == .objectSelection,
                 contract.actuator == nil, let node = resolved.binding.node
             else { throw DriverError("click selection contract mismatch", code: .invalidRequest) }
             _ = try NativeObjectIntent(unit: command.kind, kind: "click", parameters: op.request.parameters)
@@ -85,18 +99,24 @@ import ApplicationServices
                 guard offer.pointerRequirement == .contentReceiver || offer.delivery == .windowDirected else {
                     throw DriverError("captured point requirement needs window-directed delivery", code: .invalidRequest)
                 }
-                let unit = NativePointerUnit(
+                var unit = NativePointerUnit(
                     capture: try access.captures.input(command.target), pointerRequirement: offer.pointerRequirement)
+                unit.readsSystemCursor = offer.readsSystemCursor
                 try unit.validateParameters(request)
                 target = .captured(unit)
             } else {
                 guard offer.permitsElementPointer(hasActuator: contract.actuator != nil) else {
                     throw DriverError("original element point requirement needs its window-directed route", code: .invalidRequest)
                 }
-                let unit = try access.units.elementPointerUnit(command.target, actuator: contract.actuator)
+                var unit = try access.units.elementPointerUnit(command.target, actuator: contract.actuator)
                     .requiring(
                         offer.pointerRequirement, foregroundGeometry: offer.requiresForegroundGeometry,
                         exactElementHit: offer.requiresExactElementHit)
+                unit.readsSystemCursor = offer.readsSystemCursor
+                unit.singleLeftClick = op.request.isPlainAddressedClick
+                unit.textGroupPoint = offer.textGroupPoint
+                unit.interiorCandidate = offer.interiorCandidate
+                unit.exposedButtonCandidate = offer.exposedButtonCandidate
                 if let original = offer.qtComboChoice {
                     guard let current = unit.qtComboChoice, original.matches(current) else {
                         throw DriverError("the selected Qt popup choice changed before dispatch", code: .staleTarget)
@@ -106,15 +126,13 @@ import ApplicationServices
             }
         default: throw DriverError("selected primitive does not implement click", code: .invalidRequest)
         }
-        guard !command.foreground || offer.preparationOptions.contains("foreground") else {
-            throw DriverError("selected click offer does not permit foreground preparation", code: .invalidRequest)
-        }
         guard offer.admission != .unavailable && offer.admission != .insufficientEvidence else {
             throw DriverError(offer.reason ?? "selected click route is unavailable", code: .inputUnavailable)
         }
         var plan = NativeClickPlan(
             target: target, offer: offer, pointer: pointer, command: command, operation: op, within: contract.within,
             step: step)
+        if offer.actionRequirement == .windowCloseButton || offer == .presentedPopupPress { return plan }
         if case .action(let node, let name, _) = target, name == kAXPressAction || name == kAXShowMenuAction {
             let facts = try access.objects.nativeActionFacts(node).resolvingDocument {
                 try access.scopes.fixedInputWindow(command.target)

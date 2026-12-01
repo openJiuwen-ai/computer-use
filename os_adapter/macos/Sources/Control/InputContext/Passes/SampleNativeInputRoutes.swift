@@ -6,6 +6,53 @@ import ApplicationServices
 /// QUERY/RESOURCE: sample existing route facts and register observed native parts
 /// in the original registry; no preparation.
 @MainActor enum SampleNativeInputRoutesPass {
+    private static func textValueFacts(
+        _ plan: NativeInputContextPlan, originalAddressedElement: Bool, requestedText: String, access: NativeQueryAccess
+    ) async throws -> NativeElementControl.TextValueFacts? {
+        let binding = plan.query.binding
+        guard plan.operation.intent == "replace", plan.actuator == nil, let ref = binding.node else { return nil }
+        func currentFacts() throws -> NativeElementControl.TextValueFacts {
+            try access.objects.nativeTextValueFacts(
+                ref, replacementText: originalAddressedElement ? requestedText : "",
+                originalWindow: { try access.scopes.fixedInputWindow(binding.wire)?.window })
+        }
+        let initial = try currentFacts()
+        let recovery = plan.operation.chromiumTextRecoveryProof(for: binding.wire)
+        guard originalAddressedElement, initial.contract?.independent != true, !initial.foreground,
+            let pending = initial.pendingProvider, recovery == nil || recovery == pending,
+            try await NativeProviderTextValueQuery.waitForGeometry(pending, activation: access.accessibilityActivation)
+        else { return initial }
+        // Reuse the original reference and prove the same addressed window and
+        // provider node. A changed renderer never creates a new target here.
+        return try refreshTextValueFacts(matching: pending, check: {
+            try RequestDiagnostics.checkCancellation()
+            try plan.operation.check()
+        }, observe: currentFacts)
+    }
+
+    static func refreshTextValueFacts(
+        matching pending: NativeProviderTextValueEvidence.Proof, check: () throws -> Void,
+        observe: () throws -> NativeElementControl.TextValueFacts
+    ) throws -> NativeElementControl.TextValueFacts? {
+        try check()
+        let refreshed: NativeElementControl.TextValueFacts
+        do {
+            refreshed = try observe()
+        } catch let error as DriverError where error.code == .observationIncomplete {
+            try check()
+            // This resample belongs only to the optional setter. Leave it
+            // unoffered and let the keyboard branch check its own receiver.
+            diagnose("text-value provider observation incomplete after readiness wait")
+            return nil
+        }
+        try check()
+        guard case .providerAtomicFullReplacement(let proof) = refreshed.contract?.semantics, proof != pending
+        else { return refreshed }
+        return NativeElementControl.TextValueFacts(
+            contract: nil, enabled: refreshed.enabled, foreground: refreshed.foreground,
+            geckoProvider: refreshed.geckoProvider, pendingProvider: nil)
+    }
+
     static func keyboardUnit(_ plan: NativeInputContextPlan, units: any NativeInputUnitAccess) throws
         -> NativeKeyboardUnit
     {
@@ -19,9 +66,83 @@ import ApplicationServices
         return try units.keyboardUnit(plan.query.binding.wire, actuator: plan.actuator, receiver: plan.receiver)
     }
 
+    static func selectableTextValueContract(
+        _ facts: NativeElementControl.TextValueFacts?, target: [String: Any], operation: NativeOperation
+    ) -> NativeElementControl.TextValueContract? {
+        guard let facts, let contract = facts.contract else { return nil }
+        let recovery = operation.chromiumTextRecoveryProof(for: target)
+        switch contract.semantics {
+        case .providerAtomicFullReplacement(let proof):
+            if let recovery, recovery != proof { return nil }
+        case .geckoAtomicFullReplacement(let proof):
+            if proof != operation.geckoTextProvider { return nil }
+        case .propertyReplacement(let independent):
+            if !independent, let recovery, let pending = facts.pendingProvider, recovery != pending { return nil }
+        }
+        return contract
+    }
+
+    // The addressed value setter needs no receiver. Only look for a higher-fidelity
+    // edit if this same field already has keyboard focus. Never prepare it here.
+    private static func readyEditForValue(
+        _ plan: NativeInputContextPlan, text: String, foreground: Bool, declarations: NativePrimitiveDeclarations,
+        access: NativeQueryAccess
+    ) throws -> NativeInputUnit? {
+        let binding = plan.query.binding.wire
+        guard let source = access.scopes.retainedForegroundSource(binding), let element = source.element,
+            let focus = AXAccess.element(AXUIElementCreateApplication(source.application.processIdentifier),
+                                         kAXFocusedUIElementAttribute), CFEqual(focus, element)
+        else { return nil }
+        do {
+            var unit = try keyboardUnit(plan, units: access.units)
+            guard unit.element.map({ CFEqual($0, element) }) == true else { return nil }
+            unit.originalAddressedElement = true
+            if foreground, !plan.operation.addressedRangeEditRefused {
+                let edit = NativeSelectedTextUnit(application: unit.application, window: unit.window, element: element)
+                if let range = try edit.chromiumRangeContract(), try edit.readiness(range).ready {
+                    return .selectedText(range)
+                }
+            }
+            let state = try unit.sample()
+            guard state.receiver(element) == "yes", let selection = NativeReplacementUnit(element: element).contract(),
+                let proposal = try unit.textProposal(kind: .replace, text: text, state: state)
+            else { return nil }
+            let policy = declarations.keyboardPolicy(kind: .replace, selection: selection, observed: proposal.interpreter.kind)
+            guard try unit.textTransportSupport(kind: .replace, text: text, state: state, textPolicy: policy).supported,
+                try unit.readiness(kind: .replace, text: text, replacement: selection, state: state, textPolicy: policy).ready
+            else { return nil }
+            return .keyboard(.replace, selection, policy)
+        } catch is NativeRouteUnavailable {
+            try RequestDiagnostics.checkCancellation()
+            return nil
+        } catch let error as DriverError where [.staleTarget, .observationIncomplete, .inputUnavailable].contains(error.code) {
+            try RequestDiagnostics.checkCancellation()
+            return nil
+        }
+    }
+
+    private static func webKitRangeOffer(
+        _ plan: NativeInputContextPlan, originalAddressedElement: Bool, text: String, access: NativeQueryAccess
+    ) throws -> (contract: NativeSelectedTextUnit.Contract, foreground: Bool)? {
+        let replace = plan.operation.intent == "replace"
+        guard originalAddressedElement, replace || plan.operation.intent == "insert", !text.isEmpty,
+            !plan.operation.addressedRangeEditRefused
+        else { return nil }
+        do {
+            let unit = try access.units.selectedTextUnit(plan.query.binding.wire, actuator: nil, receiver: nil)
+            guard let contract = try unit.webKitRangeContract(replace: replace) else { return nil }
+            return (contract, BackgroundTarget(unit.application).isForeground)
+        } catch let error as DriverError where [.inputUnavailable, .observationIncomplete].contains(error.code) {
+            // The optional route cannot establish its own window or provider.
+            // Other mechanisms sample their own readiness below.
+            try RequestDiagnostics.checkCancellation()
+            return nil
+        }
+    }
+
     static func run(
         _ plan: NativeInputContextPlan, declarations: NativePrimitiveDeclarations, access: NativeQueryAccess
-    ) throws -> NativeSampledInput {
+    ) async throws -> NativeSampledInput {
         let queryScope = plan.query, op = plan.operation
         let binding = queryScope.binding
         let actuator = plan.actuator, receiver = plan.receiver
@@ -38,28 +159,32 @@ import ApplicationServices
             "editorOwner": NSNull(), "selectionKnown": "unknown", "geometryCurrent": "unknown",
             "windowRoute": "unknown", "pointerRoute": "unknown"
         ]
+        let originalNode = binding.node
         let recordPointer: @MainActor (NativeElementPointerUnit, String?) throws -> NativeReadiness = { unit, geometryNode in
             let pointer = try unit.conditions()
             input["geometryCurrent"] = pointer.geometry ? "yes" : "unknown"
             input["pointerRoute"] = pointer.geometry ? (pointer.route ? "yes" : "no") : "unknown"
             if let hit = pointer.hit {
+                let reference: String
                 if CFEqual(hit, unit.element) {
-                    if let geometryNode {
-                        input["pointerHit"] = geometryNode
-                    } else {
-                        input["pointerHit"] = binding.node!
-                    }
+                    reference = geometryNode ?? originalNode!
                 } else if let member = unit.member, CFEqual(hit, member) {
-                    input["pointerHit"] = actuator!.node
+                    reference = actuator!.node
                 } else {
                     do {
-                        input["pointerHit"] = try access.objects.registerNativeRoot(
+                        reference = try access.objects.registerNativeRoot(
                             hit, app: unit.application, scope: string(binding.wire["surface"], label: "surface"))
                     } catch let error as DriverError where error.code == .staleTarget {
                         // This optional hit disappeared while reading. It
                         // cannot invalidate a usable action on the owner.
                         input.removeValue(forKey: "pointerHit")
+                        return pointer.readiness
                     }
+                }
+                input["pointerHit"] = reference
+                if let point = pointer.recoveredWheelPoint, let anchor = actuator?.anchor, let host = actuator?.region {
+                    op.wheelPointHandoff = .init(binding: binding.wire, anchor: anchor, host: host,
+                                                member: reference, window: unit.window, hit: hit, geometry: point)
                 }
             }
             return pointer.readiness
@@ -71,26 +196,22 @@ import ApplicationServices
         // Optional keyboard receiver evidence must not erase a setter
         // addressed to this same object. A selected internal editor is
         // different: its owner must not receive the child's replacement.
-        let textFacts =
-            try op.intent == "replace" && actuator == nil
-            ? binding.node.map {
-                try access.objects.nativeTextValueFacts(
-                    $0, replacementText: originalAddressedElement ? requestedText : "",
-                    originalWindow: { try access.scopes.fixedInputWindow(binding.wire)?.window })
-            } : nil
+        let textFacts = try await textValueFacts(
+            plan, originalAddressedElement: originalAddressedElement, requestedText: requestedText, access: access)
         if let proof = textFacts?.geckoProvider { op.retainGeckoTextProvider(proof) }
-        let valueContract = textFacts?.contract.flatMap { contract -> NativeElementControl.TextValueContract? in
-            if case .geckoAtomicFullReplacement(let proof) = contract.semantics, proof != op.geckoTextProvider {
-                return nil
-            }
-            return contract
-        }
-        if let actuator, actuator.relation == "scrollPage" {
+        let valueContract = selectableTextValueContract(textFacts, target: binding.wire, operation: op)
+        if queryScope.optionalFocusRowUnavailable {
+            let original = access.scopes.retainedForegroundSource(binding.wire)
+            enabled = original?.element.flatMap(AXAccess.enabled)
+            foreground = original.map { BackgroundTarget($0.application).isForeground } ?? false
+            nativeRole = original?.element.flatMap { AXAccess.read($0, kAXRoleAttribute).value as? String }
+            declare(.keyboard(.key), supported: false) { _ in NativeReadiness([("receiver", "no")]) }
+        } else if let actuator, actuator.relation == "scrollPage" {
             let facts = try access.objects.nativeActionFacts(binding.node!)
             enabled = facts.enabled
             foreground = facts.foreground
             nativeRole = facts.role
-            try declare(.scroll, supported: true)
+            try declare(.scroll, supported: !plan.query.pageRouteUnavailable)
         } else if let actuator, actuator.relation == "scrollPointer" {
             _ = try NativePointerIntent(
                 unit: "pointer_sequence", kind: op.intent, parameters: op.request.parameters, foreground: false,
@@ -99,8 +220,9 @@ import ApplicationServices
             enabled = facts.enabled
             foreground = facts.foreground
             nativeRole = facts.role
-            let readiness = try recordPointer(
-                access.units.elementPointerUnit(binding.wire, actuator: actuator), actuator.region)
+            let unit = try access.units.elementPointerUnit(binding.wire, actuator: actuator)
+            let retained = try op.wheelPointHandoff?.apply(to: unit, binding: binding.wire, actuator: actuator) ?? unit
+            let readiness = try recordPointer(retained, actuator.anchor ?? actuator.region)
             declare(.pointer(.scroll), supported: true, readiness: { _ in readiness })
         } else if let actuator, actuator.relation == "controlPart" {
             let facts = try access.objects.nativeActionFacts(binding.node!)
@@ -109,6 +231,20 @@ import ApplicationServices
             nativeRole = facts.role
             let readiness = try recordPointer(access.units.elementPointerUnit(binding.wire, actuator: actuator), nil)
             declare(.pointer(.click), supported: true, readiness: { _ in readiness })
+        } else if op.intent == "drag", op.request.parameters["from"] != nil || op.request.parameters["to"] != nil {
+            let pointer = try NativePointerIntent(
+                unit: "pointer_sequence", kind: op.intent, parameters: op.request.parameters, foreground: false)
+            guard let drag = pointer.addressedDrag else {
+                throw DriverError("element drag endpoint contract is missing", code: .invalidRequest)
+            }
+            try NativeAddressedDrag.validateBinding(drag, primary: binding.wire)
+            enabled = nil
+            foreground = access.scopes.retainedForegroundSource(binding.wire).map {
+                BackgroundTarget($0.application).isForeground
+            } ?? false
+            let supported = BackgroundEvents.capabilities.windowDirectedTransport
+            input["pointerRoute"] = supported ? "yes" : "no"
+            try declare(.pointer(.drag), supported: supported)
         } else if binding.wire["capture"] is String, let kind = NativePointerIntent.Kind(rawValue: op.intent) {
             let unit = NativePointerUnit(capture: try access.captures.input(binding.wire))
             let request = try NativePointerIntent(
@@ -120,11 +256,31 @@ import ApplicationServices
             let ready = unit.ready(at: point, kind: kind)
             input["pointerRoute"] = ready ? "yes" : "no"
             let pending = [("receiver", ready ? "yes" : "no")]
-            declare(.pointer(kind), supported: true, readiness: { _ in NativeReadiness(pending) })
+            // A physical foreground switch cannot create a missing window-addressed transport.
+            declare(.pointer(kind), supported: BackgroundEvents.capabilities.windowDirectedTransport,
+                    readiness: { _ in NativeReadiness(pending) })
         } else if let facts = textFacts, let contract = valueContract, contract.independent {
             enabled = facts.enabled
             foreground = facts.foreground
             try declare(.textValue(contract), supported: true)
+            if originalAddressedElement, case .providerAtomicFullReplacement = contract.semantics,
+                let edit = try readyEditForValue(plan, text: requestedText, foreground: foreground,
+                                                 declarations: declarations, access: access) {
+                nativeRole = contract.role
+                input["windowRoute"] = "yes"
+                input["keyboardSurface"] = binding.wire["surface"]
+                input["focusedNode"] = binding.node
+                input["selectionKnown"] = "yes"
+                try declare(edit, supported: true)
+            }
+        } else if let range = try webKitRangeOffer(
+            plan, originalAddressedElement: originalAddressedElement, text: requestedText, access: access)
+        {
+            enabled = true
+            foreground = range.foreground
+            nativeRole = range.contract.role
+            input["selectionKnown"] = "yes"
+            try declare(.selectedText(range.contract), supported: true)
         } else if op.intent == "key", binding.node == nil, binding.wire["rootWindow"] is NSNull,
             binding.wire["capture"] is NSNull, plan.within.isEmpty, actuator == nil, receiver == nil,
             let unit = try access.units.applicationKeyboardUnit(binding.wire)
@@ -137,6 +293,29 @@ import ApplicationServices
             }
         } else if let kind = NativeKeyboardIntent.Kind(rawValue: op.intent) {
             var unit = try keyboardUnit(plan, units: access.units)
+            let documentKey = unit.windowCommandScope && unit.element == nil && binding.node == nil
+            if documentKey || originalAddressedElement, plan.within.isEmpty, actuator == nil, receiver == nil,
+                !(binding.wire["capture"] is String) {
+                switch NativePresentedMenuKey.destination(
+                    for: kind, key: op.request.parameters["key"] as? String,
+                    in: NativePresentedMenu.current(pid: unit.application.processIdentifier), window: unit.window,
+                    element: unit.element, documentCommand: documentKey) {
+                case .popup(let menu):
+                    declarations.declare(.presentedMenuKey(menu), supported: true, enabled: nil) { _ in NativeReadiness() }
+                    input["windowRoute"] = "yes"
+                    input["keyboardSurface"] = binding.wire["surface"]
+                    return NativeSampledInput(
+                        plan: plan, declarations: declarations, enabled: nil,
+                        foreground: BackgroundTarget(unit.application).isForeground, input: input, nativeRole: nil,
+                        actionsComplete: false, applicationMenu: false)
+                case .conflictingTarget(let menu):
+                    let first = op.conflictingKeyMenu == nil
+                    op.conflictingKeyMenu = menu
+                    // Dismissal can change focus. Sample the requested receiver afterwards.
+                    if first { try await NativePresentedMenuKey.allowTrackingToEnd(menu, for: unit.window) }
+                case .ordinary: break
+                }
+            }
             unit.originalAddressedElement = originalAddressedElement
             let facts = try unit.sample(includeAncestors: true)
             let cellActivation = try kind == .replace && unit.requiresCellEditorActivation()
@@ -172,7 +351,19 @@ import ApplicationServices
                 input["editor"] = actuator.node
                 input["editorOwner"] = binding.node!
             }
-            if !cellActivation, let element = unit.element,
+            let textProposal = try unit.textProposal(kind: kind, text: op.request.parameters["text"] as? String, state: facts)
+            let edit = unit.element.map {
+                NativeSelectedTextUnit(application: unit.application, window: unit.window, element: $0,
+                                       receiverRelation: unit.receiverRelation, cellEditor: unit.cellEditor)
+            }
+            let chromiumRange: NativeSelectedTextUnit.Contract?
+            if kind == .replace, !cellActivation, originalAddressedElement {
+                chromiumRange = try edit?.chromiumRangeContract()
+            } else { chromiumRange = nil }
+            // A focus click cannot supply a missing keyboard layout. The Chromium
+            // range edit can only use the original editor when it is already ready.
+            let pointerCannotEnableTyping = chromiumRange != nil && textProposal?.layoutRefusal != nil
+            if !cellActivation, !pointerCannotEnableTyping, let element = unit.element,
                 NativePointerFocusUnit.supportsEditorPreparation(role: nativeRole, intent: kind)
             {
                 let pointer = NativePointerFocusUnit(
@@ -203,7 +394,7 @@ import ApplicationServices
                     application: unit.application, window: unit.window, element: element).offer()
             {
                 declare(.cellSelection(selection), supported: true) { _ in
-                    NativeReadiness([("receiver", "unknown")])
+                    NativeReadiness([("receiver", "unknown")], preparationOptions: [.background])
                 }
             }
             let geckoTextProvider: NativeGeckoTextProvider.Proof?
@@ -217,19 +408,16 @@ import ApplicationServices
             } else {
                 geckoTextProvider = textFacts?.geckoProvider == op.geckoTextProvider ? textFacts?.geckoProvider : nil
             }
-            if !cellActivation, [.insert, .replace, .paste].contains(kind), let element = unit.element {
-                let edit = NativeSelectedTextUnit(
-                    application: unit.application, window: unit.window, element: element,
-                    receiverRelation: unit.receiverRelation, cellEditor: unit.cellEditor)
+            if !cellActivation, [.insert, .replace, .paste].contains(kind), let edit {
                 let providerAvailable = !originalAddressedElement || op.geckoTextProvider == nil || geckoTextProvider != nil
-                if kind != .paste, providerAvailable, let contract = try edit.contract(
+                if kind != .paste, providerAvailable, let contract = try chromiumRange ?? edit.contract(
                     replace: kind == .replace, text: requestedText, geckoProvider: geckoTextProvider,
                     pinnedInsertionSelection: op.keyboardInsertionSelection)
                 {
                     try declare(.selectedText(contract), supported: true) { _ in try edit.readiness(contract) }
                 } else {
                     let receiver = NativeReceiverPreparation(
-                        application: unit.application, window: unit.window, element: element,
+                        application: unit.application, window: unit.window, element: edit.element,
                         receiverRelation: unit.receiverRelation, cellEditor: unit.cellEditor)
                     if let contract = receiver.contract(), try !receiver.readiness().ready {
                         // This declares only AX preparation. The public
@@ -239,9 +427,7 @@ import ApplicationServices
                     }
                 }
             }
-            let observedInterpreter =
-                try unit.textProposal(kind: kind, text: op.request.parameters["text"] as? String, state: facts)?
-                .interpreter.kind ?? .noObservedWeb
+            let observedInterpreter = textProposal?.interpreter.kind ?? .noObservedWeb
             func keyboardEntry() -> NativeKeyboardTextEntry? {
                 guard unit.originalAddressedElement, !cellActivation, let element = unit.element, let enabledRead else {
                     return nil
@@ -259,9 +445,21 @@ import ApplicationServices
                 {
                     let textPolicy = declarations.keyboardPolicy(
                         kind: kind, selection: selection, observed: observedInterpreter)
-                    let keyboardSupported = try unit.textTransportSupport(
+                    let support = try unit.textTransportSupport(
                         kind: kind, text: op.request.parameters["text"] as? String, state: facts, textPolicy: textPolicy
-                    ).supported
+                    )
+                    if originalAddressedElement, facts.focus.map({ CFEqual($0, element) }) == true {
+                        webTypingRefusal = support.webRefusal
+                    }
+                    // A single confirmed range edit preserves the original content and
+                    // selection until its one write. The Unicode keyboard alternative
+                    // would select and type separately into the same foreground client.
+                    let verifiedRangeReady: Bool
+                    if textProposal?.requiresForegroundTextClient == true, !op.addressedRangeEditRefused,
+                        let chromiumRange, let edit {
+                        verifiedRangeReady = try edit.readiness(chromiumRange).ready
+                    } else { verifiedRangeReady = false }
+                    let keyboardSupported = support.supported && !verifiedRangeReady
                     let readiness = try unit.readiness(
                         kind: kind, text: op.request.parameters["text"] as? String, replacement: selection,
                         state: facts, textPolicy: textPolicy)
@@ -305,7 +503,8 @@ import ApplicationServices
                 }
                 let textPolicy = declarations.keyboardPolicy(kind: kind, selection: nil, observed: observedInterpreter)
                 let keyboardSupport = try unit.textTransportSupport(
-                    kind: kind, text: op.request.parameters["text"] as? String, state: facts, textPolicy: textPolicy)
+                    kind: kind, key: op.request.parameters["key"] as? String,
+                    text: op.request.parameters["text"] as? String, state: facts, textPolicy: textPolicy)
                 if kind == .insert, let focus = facts.focus,
                     binding.node == nil || (originalAddressedElement && unit.element.map { CFEqual($0, focus) } == true)
                 {
@@ -315,7 +514,8 @@ import ApplicationServices
                     .keyboard(kind, nil, textPolicy),
                     supported: keyboardSupport.supported
                         && (op.keyboardInsertionSelection == nil || unit.keyboardInsertion != nil),
-                    enabled: enabled, keyboardInsertion: unit.keyboardInsertion, geckoKeyboardInsertion: unit.geckoInsertion
+                    enabled: enabled, keyboardInsertion: unit.keyboardInsertion, geckoKeyboardInsertion: unit.geckoInsertion,
+                    pasteFocus: try NativeChromiumPasteFocus.discover(for: kind, unit: unit, state: facts)
                 ) { prepared in
                     try unit.readiness(
                         kind: kind, key: op.request.parameters["key"] as? String,
@@ -339,18 +539,23 @@ import ApplicationServices
             nativeRole = facts.role.flatMap { $0.isEmpty ? nil : $0 }
             actionsComplete = op.intent != "action" && facts.actions != nil
             for action in facts.actions ?? [] {
-                if access.directory.applicationRoot(binding.wire["surface"] as? String ?? "") != nil {
+                if access.directory.applicationRoot(binding.wire["surface"] as? String ?? "")?.kind == .menuBar {
                     let readiness = try access.units.menuUnit(binding.wire).readiness(enabled: facts.enabled)
-                    declare(
-                        .menuAction(action.name, action.description), supported: true, readiness: { _ in readiness })
+                    declarations.declare(
+                        .menuAction(action.name, action.description), supported: true, enabled: facts.enabled,
+                        opensMenu: op.intent == "openMenu" && facts.openMenuAction == action.name,
+                        readiness: { _ in readiness })
                 } else {
                     let unit = NativeInputUnit.action(action.name, action.description)
                     let document = try declarations.actionDocument(for: unit, facts: facts)
                     try declarations.declare(
-                        unit, supported: !facts.applicationMenuContext, enabled: enabled, actionDocument: document
+                        unit, supported: !facts.applicationMenuContext, enabled: facts.enabledForAction(action.name),
+                        actionDocument: document, opensMenu: op.intent == "openMenu" && facts.openMenuAction == action.name
                     ) { _ in
                         guard let document, document.selectionRequired else { return NativeReadiness() }
-                        return try NativeReadiness([("receiver", document.observe() == .target ? "yes" : "unknown")])
+                        return try NativeReadiness(
+                            [("receiver", document.observe() == .target ? "yes" : "unknown")],
+                            preparationOptions: [.background])
                     }
                 }
             }

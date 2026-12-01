@@ -7,14 +7,96 @@ import Carbon
 /// A call-local proposal. It is not an input permission or a text-client proof.
 @MainActor struct NativeKeyboardDeliveryProposal {
     let interpreter: NativeKeyboardInterpreterEvidence.Observation<AXUIElement>
-    var permitsQualifiedLocalInsertion = false
+    var qualifiedLocalEditor: AXUIElement?
+    var layoutText: Input.LayoutText?
+    var requiresForegroundTextClient = false
+    var layoutRefusal: String?
+    var permitsQualifiedLocalInsertion: Bool { qualifiedLocalEditor != nil }
     var processTextUnavailable: Bool { interpreter.kind == .localWeb && !permitsQualifiedLocalInsertion }
     var unavailable: Bool { interpreter.kind == .observedWebOwnershipUnknown }
 
     var refusalReason: String? {
+        if let layoutRefusal { return layoutRefusal }
         if processTextUnavailable { return "Scoped Unicode typing is unavailable for the selected local Web receiver." }
         if unavailable { return "Scoped Unicode typing could not verify the selected Web receiver's text interpreter." }
         return nil
+    }
+
+    static func localScopeFacts(
+        editor: AXUIElement, area: AXUIElement, window: AXUIElement, canRevalidateMembership: Bool = false
+    ) throws -> NativeKeyboardInterpreterEvidence.LocalScopeFacts? {
+        func identity(_ node: AXUIElement, permitsMissingWindow: Bool = false) throws
+            -> NativeKeyboardInterpreterEvidence.DirectWindowFacts?
+        {
+            try RequestDiagnostics.checkCancellation()
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(node, &owner) == .success,
+                let actual = BackgroundEvents.accessibilityProcessID(node)
+            else { return nil }
+            let (id, status) = BackgroundEvents.readNativeWindowID(node)
+            if status == 0, id != 0 { return .init(id: id, publicPID: owner, actualPID: actual) }
+            // In Chromium the direct lookup shares the missing WebArea parent edge.
+            guard permitsMissingWindow, status == AXError.illegalArgument.rawValue, id == 0 else { return nil }
+            return .init(id: nil, publicPID: owner, actualPID: actual)
+        }
+        func linksAgree(_ node: AXUIElement, requireBoth: Bool) throws -> Bool {
+            for name in [kAXWindowAttribute, kAXTopLevelUIElementAttribute] {
+                try RequestDiagnostics.checkCancellation()
+                switch AXAccess.read(node, name) {
+                case .unsupported, .unavailable(.noValue):
+                    if requireBoth { return false }
+                case .value(let raw):
+                    guard CFGetTypeID(raw) == AXUIElementGetTypeID(),
+                        CFEqual(unsafeDowncast(raw, to: AXUIElement.self), window)
+                    else { return false }
+                default: return false
+                }
+            }
+            return true
+        }
+        guard let role = AXAccess.read(window, kAXRoleAttribute).value as? String,
+            [kAXWindowRole, kAXSheetRole].contains(role),
+            let original = try identity(window), let originalID = original.id,
+            let editorIdentity = try identity(editor, permitsMissingWindow: canRevalidateMembership),
+            let areaIdentity = try identity(area, permitsMissingWindow: canRevalidateMembership)
+        else { return nil }
+        let needsForwardMembership = editorIdentity.id == nil || areaIdentity.id == nil
+        let linksMatch = try linksAgree(editor, requireBoth: needsForwardMembership)
+            && linksAgree(area, requireBoth: needsForwardMembership)
+        var provedForwardMembership = false
+        if needsForwardMembership, linksMatch,
+            [editorIdentity, areaIdentity].allSatisfy({ identity in
+                (identity.id == nil || identity.id == originalID) && identity.publicPID == original.publicPID
+                    && identity.actualPID == original.actualPID
+            })
+        {
+            provedForwardMembership = try revalidateEditorMembership(editor, area: area, window: window)
+        }
+        return .init(original: original, editor: editorIdentity, area: areaIdentity,
+                     linksAgree: linksMatch, provedForwardMembership: provedForwardMembership)
+    }
+
+    private static func revalidateEditorMembership(
+        _ editor: AXUIElement, area: AXUIElement, window: AXUIElement
+    ) throws -> Bool {
+        // Focusing a window can replace an intermediate Chromium container.
+        // Recheck the same window, WebArea, and field using current child edges.
+        return try NativeContainment.check(
+            leaf: editor, within: [window, area], same: { CFEqual($0, $1) }, parent: { _ in nil },
+            children: { parent in
+                guard RequestDiagnostics.deadline.map({ ProcessInfo.processInfo.systemUptime < $0 }) ?? true else {
+                    return nil
+                }
+                if !CFEqual(parent, window), !CFEqual(parent, area) {
+                    guard let role = AXAccess.read(parent, kAXRoleAttribute).value as? String else { return nil }
+                    if [kAXApplicationRole, kAXWindowRole, kAXSheetRole, "AXPopover", "AXWebArea"].contains(role) {
+                        return []
+                    }
+                }
+                let children = AXAccess.read(parent, kAXChildrenAttribute).value as? [AXUIElement]
+                try RequestDiagnostics.checkCancellation()
+                return children
+            }, check: RequestDiagnostics.checkCancellation) == .confirmed
     }
 
     static func read(
@@ -76,6 +158,13 @@ import Carbon
     var isGlobal: Bool {
         if case .desktop = self { return true }
         return false
+    }
+
+    func followingLocalReceiver(_ current: NativeKeyboardRecipient.DispatchFocus) -> Self {
+        guard case .process(var recipient) = self, recipient.localKeyboardWindow != nil,
+            recipient.expectedLocalFocus == nil else { return self }
+        recipient.dispatchFocus = current
+        return .process(recipient)
     }
 
     func requireAdmission() throws {

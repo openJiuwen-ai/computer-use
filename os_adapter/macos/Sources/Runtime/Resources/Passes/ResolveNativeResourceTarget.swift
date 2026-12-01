@@ -7,6 +7,18 @@ import ApplicationServices
 @MainActor enum ResolveNativeResourceTargetPass {
     static func run(_ begin: NativeBeginRequest, access: NativeResourceAccess) throws -> NativeResourceTarget {
         let p = begin.value, mode = begin.mode, intent = begin.intent.kind
+        if intent == "reopen" {
+            let target = try nativeOperationTarget(p["target"], application: true)
+            let session = try string(target["session"], label: "session")
+            try access.scopes.requireSession(session)
+            guard let id = target["application"] as? String, ApplicationInstances<NSRunningApplication>.isInstanceSelector(id) else {
+                throw DriverError("application reopen requires an observed running instance", code: .invalidRequest)
+            }
+            // The reopen unit resolves this exact process under the desktop write lease.
+            return NativeResourceTarget(
+                initial: target, releaseNode: {}, installation: false, discovery: false,
+                visual: false, windowScope: false, runningApplication: true)
+        }
         if NativeGlobalTarget.isGlobal(p["target"]) {
             let scope = try NativeGlobalTarget(p["target"])
             try access.scopes.requireSession(scope.session)
@@ -51,6 +63,16 @@ import ApplicationServices
             releaseNode = {}
         } else {
             try access.sharing.checkAvailable()
+            if begin.clickContract != nil, begin.intent.isPlainAddressedClick, !begin.intent.windowCloseControl,
+                let popup = try access.scopes.presentedPopupPress(p["target"])
+            {
+                guard let node = popup.binding["node"] as? String, let retained = access.objects.retainNode(node) else {
+                    throw DriverError("operation target expired before retention", code: .staleTarget)
+                }
+                return NativeResourceTarget(
+                    initial: popup.binding, releaseNode: retained, installation: false, discovery: false,
+                    visual: false, windowScope: false, presentedPopupPress: popup)
+            }
             let resolved: (wire: [String: Any], node: String)
             if mode == "read" {
                 resolved = try access.scopes.observationTarget(p["target"])

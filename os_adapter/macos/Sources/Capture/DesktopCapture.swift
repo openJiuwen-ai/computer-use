@@ -156,6 +156,27 @@ import CoreGraphics
         return (result.windows, reasons)
     }
 
+    static func captureDisplays(
+        _ displays: [DesktopGeometry.Display], paint: (DesktopGeometry.Display) async throws -> Void
+    ) async throws -> (captured: Set<CGDirectDisplayID>, failures: [CGDirectDisplayID: String]) {
+        var captured = Set<CGDirectDisplayID>()
+        var failures = [CGDirectDisplayID: String]()
+        for display in displays {
+            try RequestDiagnostics.checkObservationBudget()
+            do {
+                try await paint(display)
+                captured.insert(display.id)
+            } catch {
+                try RequestDiagnostics.rethrowCancellation(error)
+                if let refusal = WindowCaptureRefused.systemResponse(error) { throw refusal }
+                if error is ObservationBudgetExceeded { throw error }
+                try RequestDiagnostics.checkObservationBudget()
+                failures[display.id] = String(describing: error)
+            }
+        }
+        return (captured, failures)
+    }
+
     func read(maxDimension: Int = 4096, retainedCaptures: Set<String> = [], retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]) async throws -> [String: Any] {
         AgentPointer.beginDesktopCapture()
         defer { AgentPointer.endDesktopCapture() }
@@ -182,66 +203,56 @@ import CoreGraphics
                 else { throw DriverError("cannot allocate desktop canvas") }
                 canvas.setFillColor(Self.background)
                 canvas.fill(CGRect(x: 0, y: 0, width: geometry.width, height: geometry.height))
-                for display in geometry.displays {
-                    try RequestDiagnostics.checkObservationBudget()
-                    do {
-                        guard let native = content.displays.first(where: { $0.displayID == display.id }),
-                            native.frame == display.frame
-                        else { throw DriverError("display is absent or changed in capture service") }
-                        let rect = geometry.rect(display.frame)
-                        let configuration = SCStreamConfiguration()
-                        configuration.width = max(1, Int(ceil(rect.width)))
-                        configuration.height = max(1, Int(ceil(rect.height)))
-                        configuration.showsCursor = false
-                        configuration.scalesToFit = true
-                        // Only our click-through decoration is absent from both
-                        // pixels and hit-test catalogues. Real occlusion, popups
-                        // and interactive preview retain their existing policy.
-                        let decorations = content.windows.filter { window in
-                            AgentPointer.isDecoration(
-                                id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
-                        }
-                        let filter = SCContentFilter(display: native, excludingWindows: decorations)
-                        if #available(macOS 14.2, *) { filter.includeMenuBar = true }
-                        try RequestDiagnostics.checkObservationBudget()
-                        let image = try await SCScreenshotManager.captureImage(
-                            contentFilter: filter, configuration: configuration)
-                        try RequestDiagnostics.checkObservationBudget()
-                        guard image.width == configuration.width, image.height == configuration.height else {
-                            throw DriverError("unexpected display image dimensions")
-                        }
-                        canvas.draw(
-                            image,
-                            in: CGRect(
-                                x: rect.minX, y: Double(geometry.height) - rect.maxY, width: rect.width,
-                                height: rect.height))
-                        captured.insert(display.id)
-                    } catch {
-                        try RequestDiagnostics.rethrowCancellation(error)
-                        if error is ObservationBudgetExceeded { throw error }
-                        try RequestDiagnostics.checkObservationBudget()
-                        failures[display.id] = String(describing: error)
+                (captured, failures) = try await Self.captureDisplays(geometry.displays) { display in
+                    guard let native = content.displays.first(where: { $0.displayID == display.id }),
+                        native.frame == display.frame
+                    else { throw DriverError("display is absent or changed in capture service") }
+                    let rect = geometry.rect(display.frame)
+                    let configuration = SCStreamConfiguration()
+                    configuration.width = max(1, Int(ceil(rect.width)))
+                    configuration.height = max(1, Int(ceil(rect.height)))
+                    configuration.showsCursor = false
+                    configuration.scalesToFit = true
+                    // Only our click-through decoration is absent from both
+                    // pixels and hit-test catalogues. Real occlusion, popups
+                    // and interactive preview retain their existing policy.
+                    let decorations = content.windows.filter { window in
+                        AgentPointer.isDecoration(
+                            id: window.windowID, pid: window.owningApplication?.processID ?? 0, title: window.title)
                     }
+                    let filter = SCContentFilter(display: native, excludingWindows: decorations)
+                    if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+                    try RequestDiagnostics.checkObservationBudget()
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter, configuration: configuration)
+                    try RequestDiagnostics.checkObservationBudget()
+                    guard image.width == configuration.width, image.height == configuration.height else {
+                        throw DriverError("unexpected display image dimensions")
+                    }
+                    canvas.draw(
+                        image,
+                        in: CGRect(
+                            x: rect.minX, y: Double(geometry.height) - rect.maxY, width: rect.width,
+                            height: rect.height))
                 }
                 if !captured.isEmpty {
                     try RequestDiagnostics.checkObservationBudget()
                     guard let image = canvas.makeImage() else { throw DriverError("cannot render desktop canvas") }
                     let png = try CapturedImage.encodePNG(
                         image, creationFailure: "cannot encode desktop PNG",
-                        finalizationFailure: "cannot encode desktop PNG")
+                        finalizationFailure: "cannot encode desktop PNG",
+                        checkBeforeFinalize: RequestDiagnostics.checkObservationBudget)
                     screenshot = CapturedImage(png: png, width: image.width, height: image.height, interval: interval)
                 }
             } catch {
                 try RequestDiagnostics.rethrowCancellation(error)
-                // Optional capture may exhaust Dc while the request still has
-                // time to validate and return its desktop catalogue under D.
-                // Never start another display capture or publish partial pixels.
+                // Refusal or exhaustion of the image budget ends the image
+                // attempt. The request can still return its desktop catalogue.
                 for display in geometry.displays { failures[display.id] = String(describing: error) }
                 captured.removeAll()
                 screenshot = nil
             }
         } else {
-            DesktopPermission.screenCapture.guideOnce()
             for display in geometry.displays { failures[display.id] = "screen recording permission denied" }
         }
         try RequestDiagnostics.checkCancellation()

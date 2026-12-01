@@ -3,6 +3,22 @@
 import AppKit
 import ApplicationServices
 
+enum NativeSelectionContract: Equatable {
+    case row(NativeRowSelection.Contract)
+    case aquaChoice(NativeVCLAquaChoice.Contract)
+    case tab(NativeTabSelection.Contract)
+    case aquaCell(NativeVCLGridCell)
+
+    var family: String {
+        switch self {
+        case .row(let contract): contract.family
+        case .aquaChoice(let contract): contract.family
+        case .aquaCell: NativeVCLGridCell.family
+        case .tab: "macos.axSelection.selectTab.v1"
+        }
+    }
+}
+
 /// Query and single-write mechanics for the ORIGINAL row. No ancestor search,
 /// focus preparation, mouse fallback, or post-write repair occurs here.
 @MainActor enum NativeRowSelection {
@@ -140,21 +156,71 @@ enum NativeOpaqueRowClick {
 }
 
 extension NativeElementControl {
-    func nativeSelectionContract(_ ref: String) throws -> NativeRowSelection.Contract? {
+    func nativeSelectionContract(
+        _ ref: String, originalWindow: () throws -> NativeFixedInputWindow?
+    ) throws -> NativeSelectionContract? {
         guard let target = registry.target(ref) else {
             throw DriverError("element reference expired", code: .staleTarget)
         }
         let facts = try nativeActionFacts(ref)
         guard facts.enabled != false, !facts.applicationMenuContext else { return nil }
-        return NativeRowSelection.sample(target.element, role: facts.role, actions: facts.actions?.map(\.name))
+        if facts.role == kAXRowRole {
+            return NativeRowSelection.sample(target.element, role: facts.role, actions: facts.actions?.map(\.name))
+                .map(NativeSelectionContract.row)
+        }
+        if facts.role == kAXTextFieldRole,
+            let fixed = try NativeFixedInputWindow.available(originalWindow),
+            let cell = NativeVCLGridCell.sample(target.element, role: facts.role, in: target.application),
+            CFEqual(cell.window, fixed.window), cell.canSelect { return .aquaCell(cell) }
+        if facts.role == kAXRadioButtonRole, facts.actions?.isEmpty == true, facts.enabled == true,
+            let fixed = try NativeFixedInputWindow.available(originalWindow),
+            fixed.application.isEqual(target.application)
+        {
+            return NativeTabSelection.sample(
+                target.element, role: facts.role, actions: facts.actions?.map(\.name), enabled: facts.enabled, in: fixed
+            ).map(NativeSelectionContract.tab)
+        }
+        guard facts.role == kAXMenuItemRole, facts.actions?.isEmpty == true,
+            let fixed = try NativeFixedInputWindow.available(originalWindow),
+            fixed.application.processIdentifier == target.application.processIdentifier
+        else { return nil }
+        return try NativeVCLAquaChoice.sample(
+            element: target.element, application: target.application, window: fixed.window).map(NativeSelectionContract.aquaChoice)
     }
 
     func executeNativeSelection(
-        _ ref: String, contract: NativeRowSelection.Contract, onDispatch: @MainActor () throws -> Void,
+        _ ref: String, contract: NativeSelectionContract, originalWindow: () throws -> NativeFixedInputWindow?,
+        onDispatch: @MainActor () throws -> Void,
         onReturned: @MainActor () -> Void
     ) throws -> ActionResult {
         let target = try inputTarget(ref)
-        guard try nativeSelectionContract(ref) == contract else {
+        if case .aquaCell(let cell) = contract {
+            guard CFEqual(target.element, cell.cell) else { throw DriverError("The cell changed.", code: .staleTarget) }
+            return try cell.select(check: { try inspection.validateTargetIdentity(target) },
+                                   dispatch: onDispatch, returned: onReturned)
+        }
+        if case .tab(let tab) = contract {
+            guard try nativeSelectionContract(ref, originalWindow: originalWindow) == contract else {
+                throw NativeRouteUnavailable(description: "the original tab selection contract changed before dispatch")
+            }
+            return try NativeTabSelection.execute(
+                target.element, contract: tab,
+                check: { try inspection.validateTargetIdentity(target) },
+                onDispatch: onDispatch, onReturned: onReturned)
+        }
+        if case .aquaChoice(let choice) = contract {
+            guard let fixed = try NativeFixedInputWindow.available(originalWindow),
+                fixed.application.processIdentifier == target.application.processIdentifier
+            else { throw NativeRouteUnavailable(description: "the original popup's input window is unavailable") }
+            return try NativeVCLAquaChoice.execute(
+                element: target.element, application: target.application, window: fixed.window, contract: choice,
+                check: {
+                    try RequestDiagnostics.checkCancellation()
+                    try inspection.validateTargetIdentity(target)
+                },
+                onDispatch: onDispatch, onReturned: onReturned)
+        }
+        guard case .row(let row) = contract, try nativeSelectionContract(ref, originalWindow: { nil }) == contract else {
             throw DriverError("the original row's selection contract changed before dispatch", code: .inputUnavailable)
         }
         try inspection.requireEnabled(target.element)
@@ -162,7 +228,7 @@ extension NativeElementControl {
         try BackgroundTarget(target.application).validate(input: true)
         try RequestDiagnostics.checkCancellation()
         try onDispatch()
-        let status = NativeRowSelection.write(target.element, contract: contract)
+        let status = NativeRowSelection.write(target.element, contract: row)
         onReturned()
         guard status == .success else {
             throw DriverError(
@@ -174,7 +240,7 @@ extension NativeElementControl {
         do {
             try RequestDiagnostics.checkCancellation()
             try inspection.validateTargetIdentity(target)
-            if NativeRowSelection.confirmed(target.element, contract: contract) {
+            if NativeRowSelection.confirmed(target.element, contract: row) {
                 return ActionResult(
                     verified: true,
                     detail: "Original row is the sole selected row; application navigation remains unconfirmed.")

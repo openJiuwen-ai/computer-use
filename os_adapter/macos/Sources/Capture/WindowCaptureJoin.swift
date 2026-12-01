@@ -15,32 +15,50 @@ import Foundation
         include: @MainActor @Sendable @escaping () async throws -> Void,
         pixels: @MainActor @Sendable @escaping () async throws -> Value
     ) async throws -> Value {
-        try Task.checkCancellation()
+        try RequestDiagnostics.checkObservationBudget()
         try check()
         let image = try await withThrowingTaskGroup(of: Result<Value>.self) { group in
             group.addTask {
-                try Task.checkCancellation()
+                try RequestDiagnostics.checkObservationBudget()
                 try await check()
                 try await include()
-                try Task.checkCancellation()
+                try RequestDiagnostics.checkCancellation()
                 try await check()
                 return .sharingReady
             }
             group.addTask {
-                try Task.checkCancellation()
+                try RequestDiagnostics.checkObservationBudget()
                 try await check()
                 let image = try await pixels()
-                try Task.checkCancellation()
+                try RequestDiagnostics.checkCancellation()
                 try await check()
                 return .pixels(image)
             }
             var image: Value?
-            while let result = try await group.next() {
-                if case .pixels(let value) = result { image = value }
+            var failure: Error?
+            while let result = await group.nextResult() {
+                switch result {
+                case .success(.pixels(let value)): image = value
+                case .success(.sharingReady): break
+                case .failure(let error):
+                    if let earlier = failure {
+                        // An unfinished native request can still report a real
+                        // refusal after cancellation. Keep it over a transient
+                        // error or the image-only cutoff.
+                        if WindowCaptureRetry.refusalOutranks(earlier),
+                           WindowCaptureRefused.systemResponse(error) != nil {
+                            failure = error
+                        }
+                    } else {
+                        failure = error
+                        group.cancelAll()
+                    }
+                }
             }
+            if let failure { throw failure }
             return image!
         }
-        try Task.checkCancellation()
+        try RequestDiagnostics.checkCancellation()
         try check()
         return image
     }

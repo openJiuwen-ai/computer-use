@@ -30,13 +30,13 @@ import ApplicationServices
     private var target: NativeProcessIdentity?
     private var touched = false
     private var foregroundObligation = false
+    private var sawTargetFront = false
+    private(set) var localFocusPost: (process: NativeProcessIdentity, uptime: TimeInterval)?
     private var inputStarted = false
+    var commandOrder: NativeCommandWindowOrder?
     private var ownershipLost = false
     private var restored = false
     private var lastRestoration: NativeForegroundRestorationScope.Outcome?
-    private var candidateIdentity: String?
-    private(set) var retainsForegroundForInput = false
-    private(set) var requiredKeyWindow: AXUIElement?
     private(set) var retainedPresentation: (@MainActor () throws -> NativeForegroundResult.Presentation)?
     private var expectedWindow: NativeForegroundWindow?
 
@@ -57,6 +57,8 @@ import ApplicationServices
     private func claim() {
         stop()
         targets.removeAll()
+        ownershipLost = false
+        sawTargetFront = false
         let initial = snapshot()
         original = initial.foregroundPID.flatMap(process)
         originalWindow = initial.foregroundPID.flatMap(window)
@@ -104,7 +106,7 @@ import ApplicationServices
         if let index = Self.activityTypes.firstIndex(of: type), ownInput.indices.contains(index) { ownInput[index] &+= 1 }
     }
 
-    func recordPreparation(target: NativeProcessIdentity?, foreground: Bool = false) {
+    func recordPotentialForegroundEffect(target: NativeProcessIdentity?, foreground: Bool = false) {
         // The user may keep working between admission and our first effect.
         // Only the live context at this first claim can become our original.
         if !touched || foreground && !foregroundObligation { claim() }
@@ -117,49 +119,41 @@ import ApplicationServices
         }
     }
 
-    /// A candidate's dependency ends with that candidate; its outstanding
-    /// foreground responsibility remains owned by the whole operation.
-    func beginCandidate(_ identity: String? = nil) {
-        // Receiver preparation and requested dispatch are separate RPCs for
-        // the same primitive. Its declared dependency survives that boundary.
-        // An unaddressed step or a different candidate starts a new dependency.
-        if identity == nil || identity != candidateIdentity {
-            retainsForegroundForInput = false
-            requiredKeyWindow = nil
-            candidateIdentity = identity
-        }
-    }
-    func requireForegroundForCandidate(keyWindow: AXUIElement? = nil) {
-        retainsForegroundForInput = true
-        if let keyWindow { requiredKeyWindow = keyWindow }
-    }
-    /// Only addressed input with a fixed recipient may discharge
-    /// its preparation-only foreground dependency before requested input.
-    func releaseForegroundForAddressedInput() {
-        retainsForegroundForInput = false
-        requiredKeyWindow = nil
+    func recordActivation(_ identity: NativeProcessIdentity) {
+        commandOrder?.observeActivation(identity.pid)
+        guard touched, let original, identity != original else { return }
+        if targets.contains(identity) {
+            observeForeground(identity.pid)
+        } else { ownershipLost = true }
     }
 
-    func recordActivation(_ identity: NativeProcessIdentity) {
-        guard foregroundObligation, identity != original, !targets.contains(identity) else { return }
-        ownershipLost = true
+    func recordLocalFocusPost(to process: NativeProcessIdentity?) {
+        guard let process, let original, original != process else { return }
+        localFocusPost = (process, ProcessInfo.processInfo.systemUptime)
     }
 
     /// Borrow an already acquired native-call observation. This only records
     /// an actual excursion; it performs no query, restoration or input gate.
     func observeForeground(_ pid: pid_t?) {
-        if touched, let pid, let original, pid != original.pid, targets.contains(where: { $0.pid == pid }) {
+        guard touched, let pid, let original, pid != original.pid else { return }
+        if targets.contains(where: { $0.pid == pid }) {
+            sawTargetFront = true
             foregroundObligation = true
             restored = false
+        } else {
+            // The user may switch away before the business down activates
+            // our presenter. That later excursion cannot reclaim their desktop.
+            ownershipLost = true
         }
     }
 
-    /// Shared ownership checks constrain restoration/repeated foreground
-    /// acquisition only. They never become a common input or AX admission gate.
-    func permitsForegroundPreparation() -> Bool {
-        guard foregroundObligation else { return true }
-        _ = state(target: target)
-        return !ownershipLost
+    /// Poll only the desktop facts while a cold post is settling. Window and
+    /// process identity are checked again by the actual restoration owner.
+    func foregroundAfterLocalPost() -> pid_t? {
+        let current = snapshot()
+        observeForeground(current.foregroundPID)
+        guard !ownershipLost, activityState(current.activity) == .settled else { return nil }
+        return current.foregroundPID
     }
 
     func state(target: NativeProcessIdentity?) -> NativeForegroundRestorationScope.State {
@@ -181,13 +175,41 @@ import ApplicationServices
             foregroundPID: current.foregroundPID,
             originalCurrent: original.map { process($0.pid) == $0 } ?? false,
             targetCurrent: target.map { process($0.pid) == $0 } ?? false,
-            activity: current.activity, externalActivation: ownershipLost,
+            activity: current.activity, externalActivation: foregroundObligation && ownershipLost,
             originalWindowCurrent: originalWindowCurrent)
     }
 
     /// The requested-input barrier remains purely local, with no desktop or
     /// provider query and no change to dispatch/confirmation authority.
-    func recordRequestedInput() { inputStarted = true }
+    func recordRequestedInput() {
+        if !inputStarted { commandOrder?.observeBeforeInput() }
+        inputStarted = true
+    }
+
+    func finishCommandWindowOrder(keepForKey: Bool, deadline: TimeInterval, receipt: NativeExecutionReceipt) async {
+        guard let commandOrder else { return }
+        let outcome: NativeForegroundRestorationScope.Outcome
+        if keepForKey {
+            guard commandOrder.observeBeforeInput() else { return }
+            outcome = .retained
+        } else {
+            self.commandOrder = nil
+            if !inputStarted { commandOrder.observeBeforeInput() }
+            if receipt.cleanup == "complete" {
+                let outstanding = commandOrder.hasOutstandingCrossing
+                var invoked = false
+                outcome = await commandOrder.finish(deadline: deadline, check: checkRestoration) {
+                    invoked = true
+                    receipt.recordPreparation("return focused user window above the background command document")
+                }
+                if (invoked || outstanding) && outcome == .unknown { receipt.recordCleanupUnknown() }
+            } else { outcome = .unknown }
+        }
+        diagnose(["kind": "command_window_order", "phase": keepForKey ? "preparation" : "cleanup",
+                  "window": commandOrder.window, "userPID": commandOrder.user, "outcome": outcome.rawValue])
+        NativeInputActivity.current?.recordForegroundRestoration(outcome.rawValue,
+            originalPID: commandOrder.user, targetPID: commandOrder.owner, windowOrderOnly: true)
+    }
 
     func recordRestoration(_ outcome: NativeForegroundRestorationScope.Outcome) {
         lastRestoration = outcome
@@ -207,6 +229,13 @@ import ApplicationServices
         retainedPresentation = probe
     }
 
+    func sampleRetainedPresentation() throws -> NativeForegroundResult.Presentation? {
+        guard let probe = retainedPresentation else { return nil }
+        let result = try probe()
+        if result == .absent { retainedPresentation = nil }
+        return result
+    }
+
     /// Suspend only a proven presented interaction. No work is scheduled
     /// between public calls; the passive observer only relinquishes ownership.
     func suspend() -> Bool {
@@ -220,14 +249,16 @@ import ApplicationServices
         let current = state(target: target)
         if let expectedWindow, !expectedWindow.matches(current.foregroundPID.flatMap(window)) { ownershipLost = true }
         guard !ownershipLost else { return false }
+        _ = try? sampleRetainedPresentation()
         inputStarted = false
-        beginCandidate()
+        localFocusPost = nil
         return true
     }
 
     func report(to activity: NativeInputActivity) {
         guard touched else { return }
         let current = state(target: target)
+        if sawTargetFront { activity.recordOwnedForegroundExcursion() }
         let outcome: String
         if current.externalActivation { outcome = "ownershipLost" }
         else if !current.originalCurrent { outcome = "unknown" }

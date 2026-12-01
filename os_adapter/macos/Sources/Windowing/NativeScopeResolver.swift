@@ -13,11 +13,14 @@ import ApplicationServices
     let desktop: () -> DesktopCapture
     private let directory: NativeDirectory
     private let pointer: AgentPointer
+    private let observeReadTracking: (NativeWindows.Window) -> Void
     let captures: NativeCapture
     init(
         session: String, applications: NativeApplicationAccess, appSelections: AppSelections, sharing: WindowSharing,
         desktop: @escaping () -> DesktopCapture, directory: NativeDirectory, captures: NativeCapture,
-        pointer: AgentPointer
+        pointer: AgentPointer, observeReadTracking: @escaping @MainActor (NativeWindows.Window) -> Void = { native in
+            NativeWindowTrackingRegion.shared.observeDocument(native.application, window: native.mapping)
+        }
     ) {
         self.session = session
         self.applications = applications
@@ -27,6 +30,7 @@ import ApplicationServices
         self.directory = directory
         self.captures = captures
         self.pointer = pointer
+        self.observeReadTracking = observeReadTracking
     }
 
     func requireSession(_ value: String) throws {
@@ -54,40 +58,79 @@ import ApplicationServices
                 let mapping = try desktop().observed(capture)
                 result = try mapping.geometry.point(x: point.x, y: point.y, captured: mapping.captured)
             } else {
-                let entry = try captures.retained(capture)
-                guard NSDictionary(dictionary: entry.binding).isEqual(to: target.wire),
-                    !entry.surface.owner.isTerminated
-                else {
-                    throw DriverError("image point belongs to another binding", code: .staleTarget)
-                }
-                let original = entry.mapping
-                guard let row = WindowServerInfo.window(original.id),
-                    let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                    let bounds = row[kCGWindowBounds as String] as? [String: Any],
-                    let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
-                else { throw ObservationChanged("point target window is unavailable") }
-                let current = WindowGeometry.WindowMapping(
-                    id: original.id, pid: pid, frame: frame, title: original.title,
-                    width: original.width, height: original.height)
-                result = try NativeCapturedPointerPlan.resolve(original: original, current: current).point(point)
+                result = try Self.capturedPoint(retainedCapture(target, id: capture), pixel: point)
             }
         } else {
             guard request["point"] is NSNull, let node = target.node else {
                 throw DriverError("element point locator requires an element and no image point", code: .invalidRequest)
             }
             let element = try applications.pointElement(node, scope: target.surface)
-            var position = CGPoint.zero, size = CGSize.zero
-            guard let origin = AXAccess.read(element, kAXPositionAttribute).value,
-                let dimensions = AXAccess.read(element, kAXSizeAttribute).value,
-                CFGetTypeID(origin) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
-                AXValueGetValue(unsafeDowncast(origin, to: AXValue.self), .cgPoint, &position),
-                AXValueGetValue(unsafeDowncast(dimensions, to: AXValue.self), .cgSize, &size),
-                [position.x, position.y, size.width, size.height].allSatisfy(\.isFinite), size.width > 0, size.height > 0
-            else { throw DriverError("original element has no usable frame", code: .observationIncomplete) }
-            result = CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+            result = try Self.elementCenter(element)
         }
         try RequestDiagnostics.checkCancellation()
         return ["point": ["x": result.x, "y": result.y]]
+    }
+
+    private func retainedCapture(_ target: NativeTarget, id: String) throws -> NativeCapture.Entry {
+        let entry = try captures.retained(id)
+        guard NSDictionary(dictionary: entry.binding).isEqual(to: target.wire), !entry.surface.owner.isTerminated else {
+            throw DriverError("image point belongs to another binding or its owner ended", code: .staleTarget)
+        }
+        return entry
+    }
+
+    private static func capturedPoint(_ entry: NativeCapture.Entry, pixel: CGPoint) throws -> CGPoint {
+        let original = entry.mapping
+        guard let row = WindowServerInfo.window(original.id),
+            let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+            let bounds = row[kCGWindowBounds as String] as? [String: Any],
+            let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+        else { throw ObservationChanged("point target window is unavailable") }
+        let current = WindowGeometry.WindowMapping(
+            id: original.id, pid: pid, frame: frame, title: original.title,
+            width: original.width, height: original.height)
+        return try NativeCapturedPointerPlan.resolve(original: original, current: current).point(pixel)
+    }
+
+    private static func elementCenter(_ element: AXUIElement) throws -> CGPoint {
+        var position = CGPoint.zero, size = CGSize.zero
+        guard let origin = AXAccess.read(element, kAXPositionAttribute).value,
+            let dimensions = AXAccess.read(element, kAXSizeAttribute).value,
+            CFGetTypeID(origin) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
+            AXValueGetValue(unsafeDowncast(origin, to: AXValue.self), .cgPoint, &position),
+            AXValueGetValue(unsafeDowncast(dimensions, to: AXValue.self), .cgSize, &size),
+            [position.x, position.y, size.width, size.height].allSatisfy(\.isFinite), size.width > 0, size.height > 0
+        else { throw DriverError("original element has no usable frame", code: .observationIncomplete) }
+        return CGPoint(x: position.x + size.width / 2, y: position.y + size.height / 2)
+    }
+
+    func globalClickTarget(_ raw: Any) throws -> NativeGlobalClickTarget {
+        let locator = try object(raw, keys: ["target", "point"])
+        let target = try NativeTarget(locator["target"])
+        try target.requireSession(session)
+        guard let scope = target.surface, target.instance != nil else {
+            throw DriverError("window click requires an application target", code: .invalidRequest)
+        }
+        if let capture = target.capture, target.node == nil {
+            let entry = try retainedCapture(target, id: capture)
+            let pixel = try object(locator["point"], keys: ["x", "y"])
+            let position = CGPoint(x: try number(pixel["x"], label: "x"), y: try number(pixel["y"], label: "y"))
+            return .init(application: entry.surface.owner, window: entry.mapping.id,
+                         windowElement: entry.surface.element, element: nil,
+                         point: { try Self.capturedPoint(entry, pixel: position) })
+        }
+        guard locator["point"] is NSNull, target.capture == nil, let node = target.node else {
+            throw DriverError("window click requires an original image point or element", code: .invalidRequest)
+        }
+        let element = try applications.pointElement(node, scope: target.surface)
+        let surface = directory.surface(scope)
+        guard let app = surface?.owner ?? directory.applicationRoot(scope)?.owner else {
+            throw DriverError("the element's application ended", code: .staleTarget)
+        }
+        let window = AXAccess.element(element, kAXWindowAttribute) ?? surface?.element
+        let id = window.flatMap(BackgroundEvents.nativeWindowID) ?? surface?.native?.mapping.id
+        return .init(application: app, window: id, windowElement: window, element: element,
+                     point: { try Self.elementCenter(element) })
     }
 
     func observationSurface(_ binding: [String: Any]) throws -> NativeDirectory.Surface {
@@ -103,10 +146,13 @@ import ApplicationServices
     }
 
     func observePointer(_ binding: [String: Any]) {
-        guard let scope = binding["surface"] as? String, let mapping = directory.surface(scope)?.native?.mapping else {
+        guard let scope = binding["surface"] as? String, let native = directory.surface(scope)?.native else {
             return
         }
-        pointer.observe(mapping)
+        // A node read can be the first observation of this document. The
+        // screenshot path already registers its exact WID when binding pixels.
+        if binding["node"] is String { observeReadTracking(native) }
+        pointer.observe(native.mapping)
     }
 
     func aimPointer(_ binding: [String: Any], intent: NativeIntent, receiver: String?) {
@@ -131,6 +177,27 @@ import ApplicationServices
         guard let application = directory.surface(scope)?.owner ?? directory.applicationRoot(scope)?.owner else { return nil }
         return (application, (binding["node"] as? String).flatMap { applications.visualElement($0) }
                 ?? directory.surface(scope)?.element)
+    }
+
+    /// Reuse the registered window solely to restore a witnessed order change.
+    /// An application-only binding still supports process-local activity.
+    func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)? {
+        guard let scope = binding["surface"] as? String else { return nil }
+        let surface = directory.surface(scope)
+        guard let app = surface?.owner ?? directory.applicationRoot(scope)?.owner else { return nil }
+        let window = surface?.native.flatMap { native in
+            native.process.pid == app.processIdentifier && native.mapping.pid == native.process.pid ? native.mapping.id : nil
+        }
+        return NativeApplicationContextUnit(application: app, commandWindow: window)
+    }
+
+    /// Borrow the registered physical identity without querying or rebinding the action target.
+    func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input? {
+        guard let surface = directory.surface(scope), let native = surface.native,
+            native.process.pid == surface.owner.processIdentifier,
+            native.mapping.pid == native.process.pid
+        else { return nil }
+        return .init(process: native.process, window: native.mapping.id)
     }
 
     func fixedInputWindow(_ binding: [String: Any]) throws -> NativeFixedInputWindow? {
@@ -176,6 +243,62 @@ import ApplicationServices
         return NativeFixedInputWindow(application: entry.owner, window: window.element)
     }
 
+    func checkWindowCloseControl(original: [String: Any], target: [String: Any], recoverable: Bool) throws {
+        guard NSDictionary(dictionary: original).isEqual(to: target) else {
+            throw DriverError("the requested window close binding changed", code: .staleTarget)
+        }
+        var bound = try NativeTarget(original)
+        guard let node = bound.node else {
+            throw DriverError("window close requires its original control", code: .invalidRequest)
+        }
+        let control = try applications.readRoot(node)
+        bound.node = nil
+        guard let owner = try NativeFixedInputWindow.available({ try fixedInputWindow(bound.wire) }) else {
+            throw DriverError("the original window close relation cannot be rechecked", code: .observationIncomplete)
+        }
+        guard control.scope == bound.surface, control.application.isEqual(owner.application) else {
+            throw DriverError("the original window close control changed owners", code: .staleTarget)
+        }
+        try Self.checkWindowCloseRelation(control.element, recoverable: recoverable) {
+            AXAccess.read(owner.window, kAXCloseButtonAttribute)
+        }
+    }
+
+    static func checkWindowCloseRelation(
+        _ control: AXUIElement, recoverable: Bool = false, read: () -> AXRead<CFTypeRef>
+    ) throws {
+        for _ in 0..<2 {
+            try RequestDiagnostics.checkCancellation()
+            switch read() {
+            case .value(let element) where CFGetTypeID(element) == AXUIElementGetTypeID():
+                guard CFEqual(control, element) else {
+                    throw DriverError("the original window close control was replaced",
+                                      code: recoverable ? .windowCloseControlReplaced : .staleTarget)
+                }
+                return
+            case .invalid:
+                throw DriverError("the original window lost its close control", code: .staleTarget)
+            default:
+                continue
+            }
+        }
+        throw DriverError("the original window close relation cannot be rechecked", code: .observationIncomplete)
+    }
+
+    static func confirmsMenuWindow(
+        popup: NativeApplicationReader.Window, owner: NativeApplicationReader.Window,
+        leaf: AXUIElement, ancestors: [AXUIElement], role: (AXUIElement) -> String?,
+        children: (AXUIElement) throws -> [AXUIElement]
+    ) rethrows -> Bool {
+        guard !popup.parentUnknown, popup.parent == nil || popup.parent == owner.ref,
+            popup.contentHost == nil || popup.contentHost == owner.ref, popup.modal != true
+        else { return false }
+        let needsSharedContent = popup.parent == nil
+        return try LocalMenuAttachment.confirms(leaf: leaf, ancestors: ancestors, window: owner.element,
+            requireKnownRoles: needsSharedContent, publishedBy: needsSharedContent ? popup.element : nil,
+            same: { CFEqual($0, $1) }, role: role, children: children)
+    }
+
     private func inputScope(
         _ target: NativeTarget, canonicalize: Bool, observed: NativeApplicationReader.ReadRoot?,
         popupOwner: AXUIElement? = nil
@@ -195,10 +318,16 @@ import ApplicationServices
                 throw DriverError("node belongs to a different surface", code: .staleTarget)
             }
         }
-        if let menu = try directory.applicationRootScope(instance: instance, root: value.rootWindow, surface: surface) {
-            guard menu.kind == .menuBar else {
-                throw DriverError(
-                    "the application content scope does not have an addressed input receiver", code: .inputUnavailable)
+        if let menu = try directory.applicationRootScope(
+            instance: instance, root: value.rootWindow, surface: surface, containing: observed?.element, forInput: true)
+        {
+            if menu.kind == .applicationContent {
+                guard observed != nil else {
+                    throw DriverError("application content input requires an observed element", code: .inputUnavailable)
+                }
+                return NativeInputScope(
+                    wire: value.wire, application: entry.owner, window: nil, menuRoot: nil, blocked: [],
+                    applicationContent: true)
             }
             if let root = entry.root {
                 let native = NativeWindows.listIfAvailable(entry.owner)
@@ -210,7 +339,7 @@ import ApplicationServices
                 }
                 let blocked = try NativeWindowBoundary.blocked(
                     root: root, target: root,
-                    windows: windows.map { .init(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) },
+                    windows: NativeWindowBoundary.inputWindows(windows, native: native ?? []),
                     focused: applications.focusedWindow(entry.owner, windows: windows))
                 return NativeInputScope(
                     wire: value.wire, application: entry.owner, window: window, menuRoot: menu.element, blocked: blocked,
@@ -255,7 +384,11 @@ import ApplicationServices
                 })
         }
         var coverageComplete = true
-        let noteIssue: (NativeApplicationReader.WindowIssue) -> Void = { _ in coverageComplete = false }
+        var descendantDiscoveryIncomplete = false
+        let noteIssue: (NativeApplicationReader.WindowIssue) -> Void = { issue in
+            coverageComplete = false
+            if issue.scope == .descendants { descendantDiscoveryIncomplete = true }
+        }
         var windows = try applications.windows(
             entry.owner, nativeWindows: native, contentRoot: contentRoot, purpose: .inputValidation,
             reportIssue: noteIssue)
@@ -265,12 +398,25 @@ import ApplicationServices
             !windows.contains(where: { $0.ref == root })
         {
             coverageComplete = true
+            descendantDiscoveryIncomplete = false
             windows = try applications.windows(
                 entry.owner, nativeWindows: native, purpose: .inputValidation, reportIssue: noteIssue)
         }
-        guard windows.contains(where: { $0.ref == root }), windows.contains(where: { $0.ref == discovered.window })
-        else { throw DriverError("the original working window or surface closed", code: .staleTarget) }
-        let graph = windows.map { AppSelection.Window(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) }
+        guard windows.contains(where: { $0.ref == root }) else {
+            throw DriverError("the original working window or surface closed", code: .staleTarget)
+        }
+        guard windows.contains(where: { $0.ref == discovered.window }) else {
+            // A partial attached-surface scan cannot establish that an already
+            // observed child of this live working window has closed.
+            if descendantDiscoveryIncomplete, discovered.parent == root || discovered.contentHost == root,
+                directory.nativeWindowPresence(discovered) != .ended
+            {
+                throw DriverError("the original attached surface is not confirmed in the current directory",
+                                  code: .observationIncomplete)
+            }
+            throw DriverError("the original working window or surface closed", code: .staleTarget)
+        }
+        let graph = NativeWindowBoundary.inputWindows(windows, native: native)
         let candidate = interactionSurface.flatMap { surface in windows.first { CFEqual($0.element, surface) }?.ref }
         let window = NativeWindowBoundary.interactionWindow(
             observed: discovered.window, candidate: candidate, windows: graph)
@@ -284,9 +430,10 @@ import ApplicationServices
         guard ancestor == root || appModal else {
             throw DriverError("surface is outside the selected working window", code: .staleTarget)
         }
-        guard let nativeWindow = windows.first(where: { $0.ref == window })?.element else {
+        guard let ownerWindow = windows.first(where: { $0.ref == window }) else {
             throw DriverError("the original interaction surface closed", code: .staleTarget)
         }
+        let nativeWindow = ownerWindow.element
         value.rootWindow = root
         // Observation may choose an app-modal surface with unknown ownership;
         // it does not decide whether a fixed input target is blocked. A modal
@@ -303,18 +450,14 @@ import ApplicationServices
         if let observed,
             let popup = WindowGeometry.owningWindow(
                 observed.element, pid: entry.owner.processIdentifier, in: nativeWindow),
-            !CFEqual(popup, nativeWindow), windows.contains(where: { CFEqual($0.element, popup) }),
-            AXAccess.read(popup, kAXSubroleAttribute).value as? String != kAXStandardWindowSubrole,
+            !CFEqual(popup, nativeWindow), let candidate = windows.first(where: { CFEqual($0.element, popup) }),
             AXAccess.read(popup, kAXModalAttribute).value as? Bool != true,
-            try LocalMenuAttachment.confirms(
-                leaf: observed.element, ancestors: observed.ancestors, window: nativeWindow,
-                same: { CFEqual($0, $1) }, role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+            try Self.confirmsMenuWindow(
+                popup: candidate, owner: ownerWindow, leaf: observed.element, ancestors: observed.ancestors,
+                role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
                 children: {
                     try RequestDiagnostics.checkCancellation()
-                    guard let children = AXAccess.elements($0, kAXChildrenAttribute, limit: 2048) else {
-                        throw DriverError("popup attachment cannot be confirmed", code: .inputUnavailable)
-                    }
-                    return children
+                    return AXAccess.elements($0, kAXChildrenAttribute, limit: 2048) ?? []
                 })
         {
             return NativeInputScope(
@@ -465,12 +608,13 @@ import ApplicationServices
             // Python selected the region and classified the exact hit path.
             // Check those fixed objects and containment, never choose another
             // ancestor or treat every descendant as a wheel receiver.
-            guard let owner = binding["node"] as? String, let region = actuator.region else {
+            guard let owner = binding["node"] as? String, let region = actuator.region
+            else {
                 throw DriverError(
                     "element scrolling requires an original target and selected region", code: .invalidRequest)
             }
             var objects = [String: AXUIElement]()
-            for ref in Set([owner, region, actuator.node]) {
+            for ref in Set([owner, region, actuator.node] + [actuator.anchor].compactMap { $0 }) {
                 var selected = binding
                 selected["node"] = ref
                 let current = try target(selected, input: true)
@@ -481,7 +625,7 @@ import ApplicationServices
                 // The content owner only locates this viewport. Permission
                 // belongs to the selected wheel region and hit; owner aliases
                 // of either receiver are therefore still checked here.
-                if (ref == region || ref == actuator.node),
+                if (ref == region || ref == actuator.node || ref == actuator.anchor),
                     AXAccess.read(element, kAXEnabledAttribute).value as? Bool == false
                 {
                     throw DriverError("selected scrolling object is disabled", code: .inputUnavailable)
@@ -490,6 +634,28 @@ import ApplicationServices
             }
             guard AXAccess.read(objects[region]!, kAXRoleAttribute).value as? String == kAXScrollAreaRole else {
                 throw DriverError("selected wheel region is no longer a scroll area", code: .inputUnavailable)
+            }
+            if let anchor = actuator.anchor, anchor != owner {
+                let originalLeaf = objects[owner]!, boundary = objects[anchor]!, member = objects[actuator.node]!
+                func activeRequest() throws -> Bool {
+                    try op.check()
+                    try RequestDiagnostics.checkCancellation()
+                    return true
+                }
+                guard AXAccess.read(originalLeaf, kAXRoleAttribute).value as? String == kAXStaticTextRole,
+                    AXAccess.read(boundary, kAXRoleAttribute).value as? String == kAXGroupRole,
+                    AXAccess.read(boundary, kAXSubroleAttribute).value as? String == "AXLandmarkRegion",
+                    let provider = BackgroundEvents.accessibilityProcessID(boundary),
+                    try NativeAnchoredWheelHit.contains(
+                        originalLeaf, anchor: boundary, provider: provider, canContinue: activeRequest),
+                    try NativeAnchoredWheelHit.contains(
+                        member, anchor: boundary, provider: provider, canContinue: activeRequest)
+                else {
+                    throw DriverError("the original text and wheel receiver do not confirm the selected region",
+                                      code: .inputUnavailable)
+                }
+                try checkNativeContainment(boundary, anchors: [objects[region]!], op: op)
+                return
             }
             for ref in Set([owner, actuator.node]) where ref != region {
                 try checkNativeContainment(objects[ref]!, anchors: [objects[region]!], op: op)
@@ -519,7 +685,7 @@ import ApplicationServices
         try checkNativeContainment(editor, anchors: anchors, op: op)
     }
 
-    func target(_ raw: Any?, canonicalize: Bool = false, input: Bool = false, attachedMenuAction: Bool = false) throws
+    func target(_ raw: Any?, canonicalize: Bool = false, input: Bool = false, addressedAction: Bool = false) throws
         -> (wire: [String: Any], blocked: [String], node: String)
     {
         let requested = try NativeTarget(raw)
@@ -554,7 +720,7 @@ import ApplicationServices
                         code: evidence == .changed ? .staleTarget : .inputUnavailable)
                 }
             }
-        } else if input {
+        } else if input && !(scope.applicationContent && addressedAction) {
             // A retained object may move to another window without changing
             // its role, identifier or value. The old registry scope is not
             // evidence of its current input boundary.
@@ -567,7 +733,7 @@ import ApplicationServices
             // never authorizes input, and physical routes cannot use this proof.
             try NativeInputMembershipBoundary.validate(
                 leaf: read.element, ancestors: read.ancestors, window: expected, currentWindow: actual,
-                attachedMenuAction: attachedMenuAction, same: { CFEqual($0, $1) },
+                attachedMenuAction: addressedAction, same: { CFEqual($0, $1) },
                 role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
                 children: { element in
                     try RequestDiagnostics.checkCancellation()
@@ -584,7 +750,7 @@ import ApplicationServices
         try inputScope(raw)
     }
 
-    func inputBinding(_ raw: Any?, input: Bool = false, attachedMenuAction: Bool = false) throws -> (
+    func inputBinding(_ raw: Any?, input: Bool = false, addressedAction: Bool = false) throws -> (
         wire: [String: Any], blocked: [String], node: String?
     ) {
         if let value = raw as? [String: Any], value["capture"] is String {
@@ -603,7 +769,7 @@ import ApplicationServices
             let scope = try inputScope(raw)
             return (scope.wire, scope.blocked, nil)
         }
-        let value = try target(raw, input: input, attachedMenuAction: attachedMenuAction)
+        let value = try target(raw, input: input, addressedAction: addressedAction)
         return (value.wire, value.blocked, value.node)
     }
 
@@ -622,7 +788,7 @@ import ApplicationServices
             NativeProcessIdentity.read(proof.service.pid) == proof.service
         else { throw DriverError("the Go To sheet's original SavePanel scope changed", code: .staleTarget) }
         return try proof.blocked(
-            in: graph.windows, root: string(requested.rootWindow, label: "rootWindow"),
+            in: graph.windows, native: graph.nativeWindows ?? [], root: string(requested.rootWindow, label: "rootWindow"),
             focused: applications.focusedWindow(scope.application, windows: graph.windows))
     }
 
@@ -726,6 +892,162 @@ import ApplicationServices
             })
     }
 
+    func presentedPopupPress(_ raw: Any?) throws -> NativePresentedPopupPress? {
+        let target = try NativeTarget(raw)
+        try target.requireSession(session)
+        guard let instance = target.instance, let surface = target.surface, let node = target.node,
+            target.capture == nil, let popup = directory.surface(surface),
+            let native = popup.native, native.level == Int(CGWindowLevelForKey(.popUpMenuWindow)),
+            let menu = popup.element
+        else {
+            NativePointerTiming.record("presentedPopupPressSource", metadata: {
+                ["surface": target.surface as Any? ?? NSNull(), "registered": target.surface.flatMap(directory.surface) != nil,
+                 "nativeWindow": target.surface.flatMap(directory.surface)?.native?.mapping.id as Any? ?? NSNull()]
+            })
+            return nil
+        }
+        let entry = try appSelections.entry(instance)
+        let pid = entry.owner.processIdentifier
+        guard entry.root == target.rootWindow, entry.root == popup.window, popup.owner.isEqual(entry.owner),
+            native.process.pid == pid else { return nil }
+        if native.menuHost == nil, let document = popup.menuDocumentAtObservation, let application = try presentedApplicationMenuPress(
+            target, source: popup, registered: menu, native: native, document: document)
+        {
+            return application
+        }
+        NativePointerTiming.record("presentedPopupPressApplication", metadata: {
+            ["surface": surface, "nativeSource": native.mapping.id,
+             "hasOriginalDocument": popup.menuDocumentAtObservation != nil]
+        })
+        guard let hostRef = popup.contentHost, let host = directory.windowElement(hostRef, owner: entry.owner),
+            !CFEqual(menu, host) else { return nil }
+
+        @MainActor func sample() throws -> NativePresentedPopupPress.Evidence? {
+            try RequestDiagnostics.checkCancellation()
+            let currentEntry = try appSelections.entry(instance)
+            guard currentEntry.owner.isEqual(entry.owner), currentEntry.root == target.rootWindow,
+                let current = directory.surface(surface), current.owner.isEqual(entry.owner),
+                current.window == popup.window, current.contentHost == hostRef,
+                current.native?.process == native.process, current.native?.mapping.id == native.mapping.id,
+                current.element.map({ CFEqual($0, menu) }) == true,
+                NativeProcessIdentity.read(pid) == native.process
+            else { return nil }
+            let read = try applications.readRoot(node)
+            guard read.scope == surface, read.application.isEqual(entry.owner),
+                read.ancestors.last.map({ CFEqual($0, menu) }) == true,
+                try NativePresentedPopupPress.confirmsMembership(
+                leaf: read.element, menu: menu, host: host, same: CFEqual,
+                parent: {
+                    try RequestDiagnostics.checkCancellation()
+                    return AXAccess.element($0, kAXParentAttribute)
+                }, role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+                children: {
+                    try RequestDiagnostics.checkCancellation()
+                    return AXAccess.elements($0, kAXChildrenAttribute, limit: 2048)
+                }, visible: { AXAccess.elements($0, kAXVisibleChildrenAttribute, limit: 256) }),
+                AXAccess.enabled(read.element) == true,
+                !NativeMenuCommandPolicy.requiresPointer(
+                    application: entry.owner, element: read.element, role: kAXMenuItemRole)
+            else { return nil }
+            var actions: CFArray?
+            guard AXUIElementCopyActionNames(read.element, &actions) == .success,
+                (actions as? [String])?.contains(kAXPressAction) == true,
+                let nativeWindows = NativeWindows.listIfAvailable(entry.owner)
+            else { return nil }
+            let windows = try applications.windows(
+                entry.owner, nativeWindows: nativeWindows, contentRoot: host, purpose: .inputValidation)
+            guard windows.contains(where: { $0.ref == hostRef && CFEqual($0.element, host) && $0.modal != true }),
+                try NativeWindowBoundary.blocked(
+                    root: hostRef, target: hostRef,
+                    windows: windows.map { .init(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) }).isEmpty,
+                NativeMenuSurfaces.mapping(menu, pid: pid)?.id == native.mapping.id,
+                NativeProcessIdentity.read(pid) == native.process
+            else { return nil }
+            try RequestDiagnostics.checkCancellation()
+            return .init(process: native.process, window: native.mapping.id, host: host, menu: menu, leaf: read.element)
+        }
+
+        guard let evidence = try NativeFixedInputWindow.available({ try sample() }) else { return nil }
+        return NativePresentedPopupPress(binding: target.wire, application: entry.owner, evidence: evidence, sample: sample)
+    }
+
+    private func presentedApplicationMenuPress(
+        _ target: NativeTarget, source: NativeDirectory.Surface, registered: AXUIElement,
+        native: NativeWindows.Window, document: NativeDirectory.Surface.MenuDocument
+    ) throws -> NativePresentedPopupPress? {
+        let app = source.owner, pid = app.processIdentifier
+        guard let node = target.node, document.process == native.process else { return nil }
+        let root = AXUIElementCreateApplication(pid)
+        AXMessaging.configure(root, timeout: 0.05)
+
+        @MainActor func sample() throws -> NativePresentedPopupPress.Evidence? {
+            try RequestDiagnostics.checkCancellation()
+            func unavailable(_ stage: String) -> NativePresentedPopupPress.Evidence? {
+                NativePointerTiming.record("presentedApplicationMenuPress", metadata: {
+                    ["stage": stage, "surface": source.scope, "nativeSource": native.mapping.id,
+                     "document": document.window]
+                })
+                return nil
+            }
+            guard let current = directory.surface(source.scope), current.retainsPhysicalPopup(source),
+                current.element.map({ CFEqual($0, registered) }) == true,
+                current.menuDocumentAtObservation?.window == document.window,
+                NSWorkspace.shared.frontmostApplication?.isEqual(app) == true,
+                NativeProcessIdentity.read(pid) == native.process,
+                let focus = NativeForegroundWindow.focused(pid), focus.id == document.window,
+                CFEqual(focus.element, document.element),
+                let row = WindowServerInfo.window(document.window),
+                (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                (row[kCGWindowLayer as String] as? NSNumber)?.intValue == Int(CGWindowLevelForKey(.normalWindow))
+            else { return unavailable("document") }
+            if let main = AXAccess.element(root, kAXMainWindowAttribute), !CFEqual(main, document.element) {
+                return unavailable("mainDocument")
+            }
+            guard AXAccess.read(focus.element, kAXModalAttribute).value as? Bool != true else {
+                return unavailable("modalDocument")
+            }
+            if let sheets = AXAccess.read(focus.element, "AXSheets").value as? [AXUIElement], !sheets.isEmpty {
+                return unavailable("attachedSheet")
+            }
+
+            let read = try applications.readRoot(node)
+            let reader = AXRelationReader()
+            guard read.scope == source.scope, read.application.isEqual(app),
+                read.ancestors.contains(where: { CFEqual($0, registered) }),
+                let bar = AXAccess.element(root, kAXMenuBarAttribute),
+                let path = try NativePresentedPopupPress.applicationMenuPath(
+                    leaf: read.element, source: registered, bar: bar, same: CFEqual,
+                    parent: {
+                        try RequestDiagnostics.checkCancellation()
+                        return AXAccess.element($0, kAXParentAttribute)
+                    }, role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+                    children: { try NativeMenuUnit.menuChildren($0, limit: 512, reader: reader) },
+                    visible: { AXAccess.elements($0, kAXVisibleChildrenAttribute, limit: 256) })
+            else { return unavailable("retainedMenuPath") }
+            let menu = path[1]
+            var actions: CFArray?
+            guard AXAccess.enabled(read.element) == true,
+                AXUIElementCopyActionNames(read.element, &actions) == .success,
+                (actions as? [String])?.contains(kAXPressAction) == true,
+                !NativeMenuCommandPolicy.requiresPointer(
+                    application: app, element: read.element, role: kAXMenuItemRole)
+            else { return unavailable("press") }
+            guard let originalMapping = NativeMenuSurfaces.mapping(registered, pid: pid),
+                originalMapping.id == native.mapping.id,
+                let leafMapping = CFEqual(registered, menu) ? originalMapping : NativeMenuSurfaces.mapping(menu, pid: pid),
+                NativeProcessIdentity.read(pid) == native.process,
+                NSWorkspace.shared.frontmostApplication?.isEqual(app) == true,
+                let finalFocus = NativeForegroundWindow.focused(pid), finalFocus.id == document.window,
+                CFEqual(finalFocus.element, document.element)
+            else { return unavailable("physicalPopup") }
+            try RequestDiagnostics.checkCancellation()
+            return .init(process: native.process, window: leafMapping.id, host: document.element, menu: menu,
+                         leaf: read.element, applicationPath: path)
+        }
+        guard let evidence = try NativeFixedInputWindow.available({ try sample() }) else { return nil }
+        return NativePresentedPopupPress(binding: target.wire, application: app, evidence: evidence, sample: sample)
+    }
+
     func popupPointerUnit(_ binding: [String: Any], qualification proof: NativePopupPointerQualification) throws
         -> any NativePopupPointerInput
     {
@@ -758,6 +1080,51 @@ import ApplicationServices
         return NativeReceiverRelation(
             editor: try applications.readRoot(editor).element,
             related: try applications.readRoot(receiver.reference).element, selection: receiver)
+    }
+
+    func checkInputContextReceiver(
+        _ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, receiver: NativeInspectQuery.Receiver,
+        optionalFocusRow: AXUIElement?
+    ) throws {
+        guard actuator == nil, case .containedFocus(let row) = receiver,
+            let original = binding["node"] as? String, original != row, let optionalFocusRow
+        else {
+            _ = try receiverRelation(binding, actuator: actuator, receiver: receiver)
+            return
+        }
+        let originalElement = try applications.readRoot(original).element
+        guard !CFEqual(originalElement, optionalFocusRow) else {
+            _ = try receiverRelation(binding, actuator: actuator, receiver: receiver)
+            return
+        }
+        var related = binding
+        related["node"] = row
+        try Self.checkOptionalFocusRow(
+            resolveRow: { _ = try inputBinding(related) },
+            rowRole: { AXAccess.read(optionalFocusRow, kAXRoleAttribute) },
+            revalidateOriginal: {
+                let current = try target(binding, input: true)
+                guard CFEqual(try applications.readRoot(original).element, originalElement) else {
+                    throw DriverError("original keyboard target changed", code: .staleTarget)
+                }
+                guard current.blocked.isEmpty else {
+                    throw DriverError("original keyboard target is blocked by a modal", code: .blockedByModal)
+                }
+            })
+    }
+
+    static func checkOptionalFocusRow(
+        resolveRow: () throws -> Void, rowRole: () -> AXRead<CFTypeRef>, revalidateOriginal: () throws -> Void
+    ) throws {
+        do {
+            try resolveRow()
+        } catch let error as ClassifiedFailure where error.code == .staleTarget {
+            try RequestDiagnostics.checkCancellation()
+            guard case .invalid = rowRole() else { throw error }
+            try revalidateOriginal()
+            try RequestDiagnostics.checkCancellation()
+            throw NativeRouteUnavailable(description: "optional focused row expired")
+        }
     }
 
     func actionContextUnit(_ binding: [String: Any], action: String) throws -> (any NativeApplicationContextInput)? {
@@ -800,7 +1167,8 @@ import ApplicationServices
             receiverRelation: try receiverRelation(binding, actuator: actuator, receiver: receiver),
             cellEditorState: read?.cellEditorState, cellEditor: owned?.proof,
             windowCommandScope: binding["node"] is NSNull,
-            boundaryCoverageComplete: scope.windowEvidence?.coverageComplete == true)
+            boundaryCoverageComplete: scope.windowEvidence?.coverageComplete == true,
+            windowRead: (binding["surface"] as? String).map { ($0, applications.chromiumWindowReads) })
     }
 
     func selectedTextUnit(
@@ -825,8 +1193,19 @@ import ApplicationServices
         let scope = try inputScope(binding)
         let node = try string(binding["node"], label: "node")
         let scrolling = actuator?.relation == "scrollPointer"
-        let geometry = scrolling ? actuator!.region! : node
+        let wheelHost = scrolling ? actuator?.region : nil
+        let geometry = actuator?.anchor ?? wheelHost ?? node
         let read = try applications.readRoot(geometry)
+        let scrollOrigin: AXUIElement?
+        if scrolling, let anchor = actuator?.anchor, anchor != node {
+            scrollOrigin = try applications.readRoot(node).element
+        } else { scrollOrigin = nil }
+        let scrollPageHost: AXUIElement?
+        if actuator?.anchor != nil, let wheelHost {
+            scrollPageHost = try applications.readRoot(wheelHost).element
+        } else {
+            scrollPageHost = nil
+        }
         // Use the same original-observation anchor as Qt offer sampling and
         // final validation; generic nested-surface absence cannot erase it.
         let combo = try actuator == nil ? NativeQtComboChoice.query(
@@ -837,7 +1216,8 @@ import ApplicationServices
             application: scope.application, window: try combo?.popup ?? scope.requireWindow(),
             element: read.element,
             member: try actuator.map { try applications.readRoot($0.node).element }, kind: scrolling ? .scroll : .click,
-            logicalWindow: read.observedInteractionSurface, qtComboChoice: combo)
+            logicalWindow: read.observedInteractionSurface, qtComboChoice: combo,
+            scrollAnchorRequired: actuator?.anchor != nil, scrollPageHost: scrollPageHost, scrollOrigin: scrollOrigin)
     }
 
     func menuUnit(_ binding: [String: Any], within: [String] = []) throws -> NativeMenuUnit {
@@ -867,9 +1247,30 @@ import ApplicationServices
             }
             return try applications.readRoot(ref).element
         }
+        let originalRequested = try object(requested)
+        let originalRegion = try object(region)
+        func proxy(_ ref: String) throws -> AXUIElement {
+            // The live identity check can retire its registry entry. Keep
+            // the auxiliary AX proxy long enough to classify that failure.
+            guard ref != requested, ref != region, let scope = binding["surface"] as? String,
+                let retained = try? applications.pointElement(ref, scope: scope),
+                !CFEqual(retained, originalRequested), !CFEqual(retained, originalRegion)
+            else { return try object(ref) }
+            do { return try object(ref) }
+            catch let error as ClassifiedFailure where error.code == .staleTarget {
+                guard case .invalid = AXAccess.read(retained, kAXRoleAttribute) else { throw error }
+                let currentRequested = try object(requested)
+                let currentRegion = try object(region)
+                guard CFEqual(currentRequested, originalRequested), CFEqual(currentRegion, originalRegion) else {
+                    throw error
+                }
+                try NativeScrollUnit.validateOriginalRegion(requested: currentRequested, region: currentRegion)
+                throw NativeRouteUnavailable(description: "native scrolling object expired")
+            }
+        }
         return NativeScrollUnit(
-            requested: try object(requested), region: try object(region), bar: try object(bar),
-            button: try object(actuator.node))
+            requested: originalRequested, region: originalRegion, bar: try proxy(bar),
+            button: try proxy(actuator.node))
     }
 
     func same(_ a: [String: Any], _ b: [String: Any]) -> Bool { NSDictionary(dictionary: a).isEqual(to: b) }

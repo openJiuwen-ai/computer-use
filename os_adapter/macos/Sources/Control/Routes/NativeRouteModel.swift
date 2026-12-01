@@ -4,6 +4,7 @@ import AppKit
 import ApplicationServices
 
 enum SelectedNativeRoute {
+    case confirm(@MainActor () throws -> Void)
     case prepare(@MainActor () async throws -> Void)
     case dispatch(@MainActor () async throws -> Bool)
 }

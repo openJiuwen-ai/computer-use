@@ -15,10 +15,8 @@ struct PermissionGuideOrder {
 }
 
 @MainActor final class PermissionGuide: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let shownKey = "didShowDesktopPermissionGuide"
     nonisolated private static let settingsBundle = "com.apple.systempreferences"
     private let startingAt: DesktopPermission
-    private let automatic: Bool
     private let bundle = Bundle.main.bundleURL
     private var panel: NSPanel?
     private var tracking: Timer?
@@ -27,47 +25,26 @@ struct PermissionGuideOrder {
     private var ordering = PermissionGuideOrder()
     private var navigation: UUID?
     private var waitForSettingsUntil: TimeInterval = 0
-    private var shown = false
     private var dragging = false
     private lazy var sections = NSSegmentedControl(
         labels: [guideText("Accessibility", "辅助功能"), guideText("Screen Recording", "屏幕录制")],
         trackingMode: .selectOne, target: self, action: #selector(openSettings))
 
-    private init(startingAt: DesktopPermission, automatic: Bool) {
+    private init(startingAt: DesktopPermission) {
         self.startingAt = startingAt
-        self.automatic = automatic
-    }
-
-    static func open(startingAt permission: DesktopPermission) {
-        let bundle = Bundle.main.bundleURL
-        guard bundle.pathExtension == "app", !UserDefaults.standard.bool(forKey: shownKey) else { return }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
-        configuration.activates = false
-        configuration.addsToRecentItems = false
-        configuration.arguments = ["--permission-guide", permission.rawValue, "--automatic"]
-        // A Swift driver can outlive the SDK request but exit with the session.
-        // Launch the guide separately so the pane stays available after EOF.
-        NSWorkspace.shared.openApplication(at: bundle, configuration: configuration) { _, error in
-            if let error { diagnose("permission guide: \(error)") }
-        }
     }
 
     static func run(arguments: [String]) {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let startingAt = arguments.dropFirst().first.flatMap(DesktopPermission.init(rawValue:))
         guard let permission = startingAt ?? DesktopPermission.allCases.first(where: { !$0.granted }) else { return }
-        let guide = PermissionGuide(startingAt: permission, automatic: arguments.contains("--automatic"))
+        let guide = PermissionGuide(startingAt: permission)
         let application = NSApplication.shared
         application.delegate = guide
         withExtendedLifetime(guide) { application.run() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if automatic && UserDefaults.standard.bool(forKey: Self.shownKey) {
-            NSApp.terminate(nil)
-            return
-        }
         NSApp.setActivationPolicy(.accessory)
         panel = makePanel()
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -255,10 +232,6 @@ struct PermissionGuideOrder {
             position(panel, at: CGPoint(x: primary.visibleFrame.midX, y: primary.visibleFrame.minY + 24),
                      within: primary.visibleFrame)
             panel.orderFrontRegardless()
-        }
-        if panel.isVisible, !shown {
-            shown = true
-            if automatic { UserDefaults.standard.set(true, forKey: Self.shownKey) }
         }
     }
 

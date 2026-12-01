@@ -2,23 +2,22 @@
 
 import ApplicationServices
 
-/// Declared content interaction may admit background preparation. Point-only
-/// qualifications retain their exact foreground-window requirement; an AX
-/// provider omitting children cannot by itself require global mouse injection.
+/// A retained image point has its own event-window address. Elements additionally
+/// qualify the hit on the retained control before using the same transport.
 struct NativeAddressedPointerReceiver {
     enum Qualification: String {
         case unconfirmed, declaredInteraction, sameWindowPoint, originalWindowPoint
-        case originalElementExactHit, originalElementNeedsExposure
+        case originalElementPoint, originalElementNeedsExposure, rendererButtonPoint, exposedButtonPoint, exactLocalElementPoint
         case originalElementForegroundGeometry
 
         var requiresForegroundGeometry: Bool { self == .originalElementForegroundGeometry }
 
         func requirement(captured: Bool) -> NativePointerReadiness.Requirement? {
             switch self {
-            case .declaredInteraction: return .contentReceiver
-            case .sameWindowPoint, .originalWindowPoint: return captured ? .foregroundWindowPoint : nil
-            case .originalElementExactHit, .originalElementNeedsExposure:
-                return captured ? nil : .foregroundWindowPoint
+            case .declaredInteraction: return captured ? .addressedWindow : .contentReceiver
+            case .sameWindowPoint, .originalWindowPoint: return captured ? .addressedWindow : nil
+            case .originalElementPoint, .originalElementNeedsExposure, .rendererButtonPoint, .exposedButtonPoint, .exactLocalElementPoint:
+                return captured ? nil : .addressedWindow
             case .originalElementForegroundGeometry: return captured ? nil : .contentReceiver
             case .unconfirmed: return nil
             }
@@ -58,19 +57,20 @@ struct NativeAddressedPointerReceiver {
 
     /// A scroll preparation point is not the requested click receiver. For a
     /// retained original element, allow exposure before its final hit can be
-    /// sampled. Undeclared controls keep the foreground/exact-original-hit
-    /// requirement; this is not evidence that the hidden target is already hit.
+    /// sampled. A newly exposed element must still prove the same control or its
+    /// owned part at the final point before a mouse down.
     var exposureQualification: Qualification {
         supported ? .declaredInteraction : .originalElementNeedsExposure
     }
 
-    /// Compound text declares interaction on the owner. Its qualified passive
-    /// caption supplies the right-click point; dispatch remains a mouse pair.
-    static func compoundTextContextQualification(
+    /// The owner declares interaction and its qualified passive caption supplies
+    /// the right-click point. Dispatch remains a mouse pair.
+    static func passiveCaptionContextQualification(
         intent: NativeIntent, ownerRole: String?, ownerActions: [String]?, memberRole: String?, exactMemberHit: Bool
     ) -> Qualification? {
+        let singleCheckboxClick = ownerRole == kAXCheckBoxRole && (intent.parameters["count"] as? Int ?? 1) == 1
         guard intent.kind == "click", intent.parameters["button"] as? String == "right",
-            ownerRole == kAXStaticTextRole, ownerActions?.contains(kAXPressAction) == true,
+            ownerRole == kAXStaticTextRole || singleCheckboxClick, ownerActions?.contains(kAXPressAction) == true,
             [kAXStaticTextRole, "AXHeading"].contains(memberRole ?? ""), exactMemberHit
         else { return nil }
         return .declaredInteraction
@@ -82,14 +82,37 @@ struct NativeAddressedPointerReceiver {
     /// element geometry retains the same parent/frame proof as physical input.
     func retainedElementQualification(
         basis: NativeElementHitSelection.Basis, preparation: NativeElementHitSelection.Preparation,
-        exactOriginalHit: Bool, popup: Bool
-    ) -> Qualification? {
+        exactOriginalHit: Bool, popup: Bool, mouseButton: String, coveredUIKitActivation: Bool = false, singleLocalClick: Bool = false,
+        rendererButton: () throws -> Bool = { false }
+    ) rethrows -> Qualification? {
+        if !popup, preparation == .geometryReady, role == kAXButtonRole, actions?.contains(kAXPressAction) == true,
+            mouseButton == "left", coveredUIKitActivation, basis == .exactHit, exactOriginalHit
+        {
+            return .exposedButtonPoint
+        }
+        if !popup, preparation == .geometryReady, role == kAXButtonRole, actions?.contains(kAXPressAction) == true,
+            ["left", "right", "middle"].contains(mouseButton),
+            basis == .ownedControlPart || (basis == .exactHit && exactOriginalHit), try rendererButton()
+        {
+            // A renderer button receives mouse input at the addressed widget,
+            // including a passive child already proved to belong to this button.
+            return .rendererButtonPoint
+        }
         if basis == .exactHit, exactOriginalHit {
-            return supported ? .declaredInteraction : popup ? .unconfirmed : .originalElementExactHit
+            // A single mouse pair already has the original local element and
+            // window at its point. Advertising an unrelated AX action/setter
+            // cannot turn that address into a keyboard-focus dependency.
+            if singleLocalClick, mouseButton == "left", !popup, preparation == .geometryReady {
+                return .exactLocalElementPoint
+            }
+            return supported ? .declaredInteraction : popup ? .unconfirmed : .originalElementPoint
         }
         guard !popup else { return nil }
+        if basis == .nativeTabGroupCenter, role == kAXTabGroupRole, mouseButton == "left", preparation == .geometryReady {
+            return .originalElementPoint
+        }
         if basis == .ownedControlPart {
-            return supported ? .declaredInteraction : .originalElementForegroundGeometry
+            return supported ? .declaredInteraction : .originalElementPoint
         }
         if basis == .coarseAncestorGeometry || basis == .serviceAncestorGeometry || preparation == .foreground {
             return .originalElementForegroundGeometry

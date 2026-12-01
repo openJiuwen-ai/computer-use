@@ -7,7 +7,7 @@ import AppKit
     static func run(_ request: NativeFocusRequest) throws {
         try request.check()
         try request.target.validate(input: true)
-        try BackgroundEvents.requireSyntheticFocusRoute(window: request.window)
+        try BackgroundEvents.requireWindowOwner(request.window)
         try SyntheticFocusCoordinator.shared.remember(
             request.target, window: request.window, needsKeyWindow: request.needsKeyWindow)
     }

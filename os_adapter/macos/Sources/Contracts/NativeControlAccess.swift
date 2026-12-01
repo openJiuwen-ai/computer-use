@@ -10,7 +10,18 @@ import ApplicationServices
     let captures: NativeCapture
     let desktop: () -> DesktopCapture
     let objects: any NativeControlObjectAccess
+    let accessibilityActivation: AccessibilityActivation
     let sharing: WindowSharing
     let contracts: any NativeContractLookup
     let recordEffect: () -> Void
+    var windowReads: NativeChromiumWindowRead? = nil
+
+    func settlePendingWebPress(
+        _ target: [String: Any], action: String, check: @MainActor () throws -> Void
+    ) async throws {
+        guard action == kAXPressAction, let source = scopes.retainedForegroundSource(target), let element = source.element
+        else { return }
+        try await accessibilityActivation.settlePendingWebPress(
+            application: source.application, element: element, check: check)
+    }
 }

@@ -7,7 +7,7 @@ import ApplicationServices
 /// facts. A messaging failure is neither an empty point nor window occlusion.
 struct NativeElementHitEvidence {
     enum Relation: String {
-        case target, ownedControlPart, providerStackedTarget, windowRoot, coarseAncestorWindow, otherWindow
+        case target, ownedControlPart, tabDragContextOverHeader, windowRoot, coarseAncestorWindow, otherWindow
         case serviceAncestor, otherControl, unknownOwner
         case noElement, unsupported, queryFailed
     }
@@ -45,18 +45,21 @@ struct NativeElementHitEvidence {
 /// Bounded read-only candidates. The provider's activation point is a hint,
 /// never evidence of a safe click by itself; only an exact AX hit admits it.
 enum NativeElementHitSelection {
+    static let maximumSiblingCovers = 3
+
     struct Candidate: Equatable {
-        enum Source: String { case activationPoint, memberCenter, center, edge }
+        enum Source: String { case activationPoint, memberCenter, center, edge, exposedStrip, interior, imageInterior }
         let point: CGPoint
         let source: Source
+        var isInterior: Bool { source == .interior || source == .imageInterior }
         var permitsGeometryFallback: Bool { source == .center }
         // The existing center route keeps the process's AX timeout, including
         // later frozen-point checks. Only additional candidate queries are short.
         var queryTimeout: Float? { source == .center ? nil : 0.05 }
     }
     enum Basis: String {
-        case exactHit, ownedControlPart, providerStackingGeometry, coarseAncestorGeometry, backgroundGeometry
-        case serviceAncestorGeometry, unsupportedForegroundGeometry, rejected
+        case exactHit, ownedControlPart, nativeTabGroupCenter, coarseAncestorGeometry, backgroundGeometry
+        case serviceAncestorGeometry, unsupportedForegroundGeometry, directDragChildGeometry, rejected
     }
     enum Preparation { case geometryReady, foreground, unavailable }
     struct Observation<Hit> {
@@ -67,6 +70,9 @@ enum NativeElementHitSelection {
         // provider explicitly lacking hit testing can use this qualification;
         // a timeout, empty result or conflicting child never acquires it.
         var originalWindowGeometry = false
+        var uniqueDirectDragChild = false
+        // A proved covering sibling supplies search hints, never dispatch proof.
+        var confirmedSiblingFrame: CGRect? = nil
     }
     struct Selection<Hit> {
         let candidate: Candidate
@@ -74,10 +80,92 @@ enum NativeElementHitSelection {
         let basis: Basis
     }
 
+    static func uniqueDirectDragChild(
+        at point: CGPoint, selected: CGRect, siblings: [CGRect]
+    ) -> Bool {
+        selected.contains(point) && siblings.allSatisfy { frame in
+            // Treat a shared edge as ambiguous too.
+            return point.x < frame.minX || point.x > frame.maxX || point.y < frame.minY || point.y > frame.maxY
+        }
+    }
+
+    static func exposedDirectDragChild(
+        avoiding siblings: [CGRect], in bounds: CGRect, coveredCenter: CGPoint, toward destination: CGPoint
+    ) -> Candidate? {
+        guard bounds.contains(coveredCenter),
+            !uniqueDirectDragChild(at: coveredCenter, selected: bounds, siblings: siblings)
+        else { return nil }
+        return exposedCandidates(in: bounds, avoiding: siblings, toward: destination).first {
+            uniqueDirectDragChild(at: $0.point, selected: bounds, siblings: siblings)
+        }
+    }
+
+    static func refinedDragDestination(
+        center: CGPoint, in bounds: CGRect, avoiding siblings: [CGRect], confirms: (CGPoint) throws -> Bool
+    ) rethrows -> CGPoint? {
+        guard bounds.contains(center), !uniqueDirectDragChild(at: center, selected: bounds, siblings: siblings)
+        else { return nil }
+        for candidate in exposedCandidates(in: bounds, avoiding: siblings, toward: center)
+            where uniqueDirectDragChild(at: candidate.point, selected: bounds, siblings: siblings)
+        {
+            if try confirms(candidate.point) { return candidate.point }
+        }
+        return nil
+    }
+
+    enum DragDestinationHit { case target, window, competing(CGRect), unknown }
+
+    /// A drop usually needs only geometry. Only a live hit in another branch of this
+    /// window contradicts it. A fixed endpoint must retain the position sent to the drag.
+    static func dragDestination(
+        in bounds: CGRect, retaining fixed: CGPoint?, requiresConfirmation: Bool,
+        hit: (CGPoint, _ identifyConflict: Bool) throws -> DragDestinationHit,
+        windowLayout: (CGPoint) throws -> (frame: CGRect, siblings: [CGRect])?
+    ) rethrows -> CGPoint? {
+        let point = fixed ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        guard bounds.contains(point) else { return nil }
+        switch try hit(point, true) {
+        case .target: return point
+        case .unknown: return requiresConfirmation ? nil : point
+        case .window:
+            if fixed != nil && !requiresConfirmation { return point }
+            guard let layout = try windowLayout(point) else { return requiresConfirmation ? nil : point }
+            if fixed != nil {
+                return uniqueDirectDragChild(at: point, selected: layout.frame, siblings: layout.siblings) ? point : nil
+            }
+            return try refinedDragDestination(
+                center: point, in: bounds.intersection(layout.frame), avoiding: layout.siblings
+            ) { candidate in
+                switch try hit(candidate, false) {
+                case .target, .window: return true
+                default: return false
+                }
+            } ?? point
+        case .competing(let frame):
+            guard fixed == nil else { return nil }
+            if let safer = try refinedDragDestination(center: point, in: bounds, avoiding: [frame], confirms: { candidate in
+                switch try hit(candidate, false) {
+                case .target: return true
+                case .window:
+                    guard let layout = try windowLayout(candidate) else { return false }
+                    return uniqueDirectDragChild(at: candidate, selected: layout.frame, siblings: layout.siblings)
+                default: return false
+                }
+            }) { return safer }
+            // AX bounding boxes can include transparent parts. A live original
+            // hit can still qualify an edge inside the competing rectangle.
+            for candidate in candidates(bounds: bounds, activationPoint: nil) where candidate.point != point {
+                if case .target = try hit(candidate.point, false) { return candidate.point }
+            }
+            return nil
+        }
+    }
+
     /// A retained window root is incomplete hit evidence, not a sibling hit.
     /// It can admit window preparation without permitting a mouse event.
     static func preparation<Hit>(_ selection: Selection<Hit>) -> Preparation {
         if selection.basis != .rejected { return .geometryReady }
+        if selection.candidate.isInterior { return .unavailable }
         switch selection.observation.evidence.relation {
         case .windowRoot, .otherWindow: return .foreground
         default: return .unavailable
@@ -104,6 +192,26 @@ enum NativeElementHitSelection {
         return false
     }
 
+    /// Trace a distinct branch to the caller's required root. A point inside
+    /// the target's own subtree or on its ancestor is not a competing branch.
+    static func sharesIndependentContentBranch<Object>(
+        _ hit: Object, targetPath: [Object], same: (Object, Object) -> Bool, parent: (Object) throws -> Object?,
+        isContentRoot: (Object) throws -> Bool
+    ) rethrows -> Bool {
+        guard let target = targetPath.first, !targetPath.contains(where: { same($0, hit) }) else { return false }
+        var current = hit, seen = [hit]
+        for _ in 0..<12 {
+            guard let next = try parent(current), !same(next, target),
+                !seen.contains(where: { same($0, next) }) else { return false }
+            if let join = targetPath.firstIndex(where: { same($0, next) }) {
+                return try targetPath[join...].contains(where: isContentRoot)
+            }
+            seen.append(next)
+            current = next
+        }
+        return false
+    }
+
     static func candidates(
         bounds: CGRect, activationPoint: CGPoint?, memberBounds: CGRect? = nil, expand: Bool = true
     ) -> [Candidate] {
@@ -120,8 +228,8 @@ enum NativeElementHitSelection {
         // Keep the center even when the provider returns that same point: its
         // geometry fallback is an existing, independent window-directed route.
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        // Wheel input keeps the previously observed region center. Its public
-        // resolver qualifies that exact hit; it does not request a control click.
+        // Wheel input samples one center in the region's usable bounds. Its
+        // public resolver qualifies that exact hit.
         guard expand else { return [Candidate(point: center, source: .center)] }
         if let memberBounds {
             let visibleMember = memberBounds.intersection(bounds)
@@ -144,9 +252,20 @@ enum NativeElementHitSelection {
 
     static func select<Hit>(
         _ candidates: [Candidate], canContinue: (Candidate) throws -> Bool,
+        siblingSearchBounds: CGRect? = nil, interiorSearchBounds: CGRect? = nil,
+        searchPastOwnedPart: (() throws -> Bool)? = nil,
         query: (Candidate) throws -> Observation<Hit>
     ) rethrows -> Selection<Hit>? {
         var fallback: Selection<Hit>?, coarse: Selection<Hit>?, preparable: Selection<Hit>?, representative: Selection<Hit>?
+        var ownedPart: Selection<Hit>?
+        var covers = [CGRect]()
+        func rememberSibling(_ observation: Observation<Hit>) {
+            guard siblingSearchBounds != nil, covers.count < maximumSiblingCovers,
+                observation.evidence.relation == .otherWindow,
+                let frame = observation.confirmedSiblingFrame, !covers.contains(frame)
+            else { return }
+            covers.append(frame)
+        }
         for candidate in candidates {
             guard try canContinue(candidate) else { continue }
             let observation = try query(candidate)
@@ -154,8 +273,11 @@ enum NativeElementHitSelection {
             let basis: Basis
             switch observation.evidence.relation {
             case .target: basis = .exactHit
+            case .windowRoot where observation.uniqueDirectDragChild
+                && (candidate.source == .center || candidate.source == .exposedStrip):
+                basis = .directDragChildGeometry
             case .ownedControlPart: basis = .ownedControlPart
-            case .providerStackedTarget: basis = .providerStackingGeometry
+            case .tabDragContextOverHeader: basis = .nativeTabGroupCenter
             case .serviceAncestor where foregroundGeometry: basis = .serviceAncestorGeometry
             case .coarseAncestorWindow where foregroundGeometry: basis = .coarseAncestorGeometry
             case .unsupported where foregroundGeometry && observation.originalWindowGeometry:
@@ -165,8 +287,26 @@ enum NativeElementHitSelection {
                     && observation.evidence.permitsBackgroundGeometry ? .backgroundGeometry : .rejected
             }
             let result = Selection(candidate: candidate, observation: observation, basis: basis)
-            if basis == .exactHit || basis == .ownedControlPart { return result }
-            if basis == .providerStackingGeometry { return result }
+            if basis == .exactHit || basis == .directDragChildGeometry { return result }
+            if ownedPart != nil {
+                if [.unsupported, .queryFailed].contains(observation.evidence.relation) { break }
+                continue
+            }
+            if basis == .ownedControlPart {
+                guard try searchPastOwnedPart?() == true else { return result }
+                ownedPart = result
+                continue
+            }
+            if candidate.isInterior {
+                // An interior hint must independently hit the retained control. It
+                // cannot offer geometric dispatch or foreground preparation.
+                if candidates.count == 1 {
+                    return Selection(candidate: candidate, observation: observation, basis: .rejected)
+                }
+                continue
+            }
+            if basis == .nativeTabGroupCenter { return result }
+            rememberSibling(observation)
             if basis == .coarseAncestorGeometry || basis == .serviceAncestorGeometry { coarse = result }
             if basis == .unsupportedForegroundGeometry { coarse = result }
             if basis == .backgroundGeometry { fallback = result }
@@ -180,7 +320,80 @@ enum NativeElementHitSelection {
                 break
             }
         }
+        if let ownedPart { return ownedPart }
+        if let bounds = siblingSearchBounds, !covers.isEmpty {
+            var attempted = candidates.map(\.point)
+            for _ in 0..<4 {
+                guard let candidate = exposedCandidates(in: bounds, avoiding: covers).first(where: {
+                    !attempted.contains($0.point)
+                }), try canContinue(candidate) else { break }
+                attempted.append(candidate.point)
+                let observation = try query(candidate)
+                switch observation.evidence.relation {
+                case .target: return Selection(candidate: candidate, observation: observation, basis: .exactHit)
+                case .ownedControlPart:
+                    return Selection(candidate: candidate, observation: observation, basis: .ownedControlPart)
+                case .unsupported, .queryFailed: return coarse ?? fallback ?? preparable ?? representative
+                default: rememberSibling(observation)
+                }
+            }
+        }
+        // Clipping or coarse provider hits can leave only a narrow part that
+        // identifies the original element. A window hit alone does not certify
+        // which view receives a click at that point.
+        if let bounds = interiorSearchBounds, coarse == nil, fallback == nil,
+            let relation = representative?.observation.evidence.relation,
+            relation == .otherControl || relation == .windowRoot,
+            preparable == nil || preparable?.observation.evidence.relation == .windowRoot
+        {
+            for point in interiorPoints(in: bounds) where !candidates.contains(where: { $0.point == point }) {
+                let candidate = Candidate(point: point, source: .interior)
+                guard try canContinue(candidate) else { break }
+                let observation = try query(candidate)
+                switch observation.evidence.relation {
+                case .target: return Selection(candidate: candidate, observation: observation, basis: .exactHit)
+                case .ownedControlPart:
+                    return Selection(candidate: candidate, observation: observation, basis: .ownedControlPart)
+                case .unsupported, .queryFailed: return representative
+                default: continue
+                }
+            }
+        }
         return coarse ?? fallback ?? preparable ?? representative
+    }
+
+    private static func interiorPoints(in bounds: CGRect) -> [CGPoint] {
+        var points = [CGPoint]()
+        // Bisect gaps on both centerlines, coarse divisions first. This adds
+        // at most twelve read-only probes within the caller's existing budget.
+        for divisions in [4, 8] {
+            for index in stride(from: 1, to: divisions, by: 2) {
+                let fraction = CGFloat(index) / CGFloat(divisions)
+                points.append(CGPoint(x: bounds.minX + bounds.width * fraction, y: bounds.midY))
+                points.append(CGPoint(x: bounds.midX, y: bounds.minY + bounds.height * fraction))
+            }
+        }
+        return points
+    }
+
+    private static func exposedCandidates(
+        in bounds: CGRect, avoiding covers: [CGRect], toward destination: CGPoint? = nil
+    ) -> [Candidate] {
+        let available = covers.reduce([bounds]) { regions, cover in
+            regions.flatMap { WindowGeometry.uncoveredParts(of: $0, excluding: cover) }
+        }
+        return available.sorted { first, second in
+            let firstArea = first.width * first.height
+            let secondArea = second.width * second.height
+            if firstArea != secondArea { return firstArea > secondArea }
+            // Equally exposed drag points can preserve the shorter gesture
+            // toward the requested release. Clicks have no second endpoint.
+            guard let destination else { return false }
+            return hypot(first.midX - destination.x, first.midY - destination.y)
+                < hypot(second.midX - destination.x, second.midY - destination.y)
+        }.map {
+            Candidate(point: CGPoint(x: $0.midX, y: $0.midY), source: .exposedStrip)
+        }
     }
 }
 
@@ -189,21 +402,36 @@ enum NativeOwnedElementHit {
     static func matches<Object>(
         _ target: Object, hit: Object, frame: CGRect, same: (Object, Object) -> Bool,
         role: (Object) throws -> String?, parent: (Object) throws -> Object?,
-        inWindow: (Object) throws -> Bool, passive: (Object) throws -> Bool,
+        inWindow: (Object) throws -> Bool, passive: (Object, String) throws -> Bool,
         hitFrame: (Object) throws -> CGRect?
     ) rethrows -> Bool {
         guard let targetRole = try role(target), [kAXButtonRole, kAXRowRole].contains(targetRole),
-            let hitRole = try role(hit), let owner = try parent(hit), same(owner, target),
-            try inWindow(target), try inWindow(hit)
+            let hitRole = try role(hit), try inWindow(target), try inWindow(hit)
         else { return false }
-        if targetRole == kAXButtonRole { return try hitRole == kAXStaticTextRole && passive(hit) }
+        if targetRole == kAXButtonRole {
+            guard [kAXStaticTextRole, kAXImageRole, kAXGroupRole].contains(hitRole) else { return false }
+            var part = hit
+            var visited = [Object]()
+            while true {
+                guard try passive(part, visited.isEmpty ? hitRole : kAXGroupRole), let owner = try parent(part) else { return false }
+                // Direct static text already identifies the button's caption without separate bounds.
+                if visited.isEmpty && hitRole == kAXStaticTextRole && same(owner, target) { return true }
+                guard let bounds = try hitFrame(part), !bounds.isEmpty, frame.contains(bounds) else { return false }
+                if same(owner, target) { return true }
+                visited.append(part)
+                guard !visited.contains(where: { same($0, owner) }), try role(owner) == kAXGroupRole,
+                    try inWindow(owner) else { return false }
+                part = owner
+            }
+        }
+        guard let owner = try parent(hit), same(owner, target) else { return false }
         switch hitRole {
         case kAXCellRole:
             guard let table = try parent(target), try role(table) == kAXTableRole, try inWindow(table)
             else { return false }
-            return true
+            return try passive(hit, hitRole)
         case kAXGroupRole:
-            return try hitFrame(hit) == frame && passive(hit)
+            return try hitFrame(hit) == frame && passive(hit, hitRole)
         default: return false
         }
     }

@@ -5,9 +5,15 @@ import AppKit
 /// A single explicit paste temporarily owns the clipboard. Materialize every
 /// existing representation before changing it; preserve detected later copies.
 @MainActor final class PasteboardTransaction {
-    enum RestoreResult { case restored, ownershipLost, failed }
+    enum RestoreResult { case notUsed, restored, ownershipLost, failed }
+    enum Handoff { case unposted, chordStarted, scopedChordCompleted }
 
-    private typealias Contents = [[NSPasteboard.PasteboardType: Data]]
+    // AppKit uses the order of conforming types when choosing a representation.
+    private struct Representation: Equatable {
+        let type: NSPasteboard.PasteboardType
+        let data: Data
+    }
+    private typealias Contents = [[Representation]]
     private let pasteboard: NSPasteboard
     private let original: Contents
     private let initialChange: Int
@@ -35,15 +41,14 @@ import AppKit
     private static func contents(of pasteboard: NSPasteboard) throws -> Contents {
         var items = Contents()
         for item in pasteboard.pasteboardItems ?? [] {
-            var data = [NSPasteboard.PasteboardType: Data]()
-            for type in item.types {
+            let representations = try item.types.map { type in
                 guard let bytes = item.data(forType: type) else {
                     throw DriverError(
                         "current clipboard cannot be fully preserved; no paste sent", code: .inputUnavailable)
                 }
-                data[type] = bytes
+                return Representation(type: type, data: bytes)
             }
-            items.append(data)
+            items.append(representations)
         }
         guard !items.isEmpty || (pasteboard.types ?? []).isEmpty else {
             throw DriverError(
@@ -67,7 +72,7 @@ import AppKit
         guard item.setString(text, forType: .string), let data = item.data(forType: .string) else {
             throw DriverError("could not prepare clipboard text; no paste sent", code: .inputUnavailable)
         }
-        let temporary: Contents = [[.string: data]]
+        let temporary = [[Representation(type: .string, data: data)]]
         guard matches(original, generation: initialChange) else {
             throw DriverError("clipboard changed before paste; no paste sent", code: .inputUnavailable)
         }
@@ -93,14 +98,25 @@ import AppKit
         }
     }
 
-    /// Once any paste-chord input was posted, cancellation must not remove the
-    /// payload before the application has had the ordinary asynchronous handoff
-    /// interval. The timer ignores task cancellation but is always bounded.
-    /// It does not prove that the application actually consumed the clipboard.
-    func finish(afterInput: Bool) async -> RestoreResult {
-        if afterInput {
+    /// Keep the ordinary 500 ms handoff after any posted chord input, including
+    /// partial or cancelled input. A completed scoped chord gives a deferred
+    /// consumer up to 1.5 s, within the existing request deadline. Neither
+    /// interval proves that the recipient read the clipboard.
+    func finish(_ handoff: Handoff) async -> RestoreResult {
+        guard let ownedChange else { return .notUsed }
+        if handoff != .unposted {
+            let started = ProcessInfo.processInfo.systemUptime
             await withCheckedContinuation { continuation in
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { continuation.resume() }
+            }
+            if handoff == .scopedChordCompleted {
+                let deadline = min(started + 1.5, RequestDiagnostics.deadline ?? .infinity)
+                while !Task.isCancelled, pasteboard.changeCount == ownedChange {
+                    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                    guard remaining > 0 else { break }
+                    do { try await Task.sleep(for: .seconds(min(remaining, 0.1))) }
+                    catch { break }
+                }
             }
         }
         return restore()
@@ -115,7 +131,9 @@ import AppKit
         var items = [NSPasteboardItem]()
         for representations in original {
             let item = NSPasteboardItem()
-            for (type, data) in representations { guard item.setData(data, forType: type) else { return .failed } }
+            for representation in representations {
+                guard item.setData(representation.data, forType: representation.type) else { return .failed }
+            }
             items.append(item)
         }
         // Preparing every representation first avoids clearing the temporary

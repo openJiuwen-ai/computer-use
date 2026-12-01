@@ -3,6 +3,198 @@
 import AppKit
 import ApplicationServices
 
+enum NativeClickPointUnavailable: NativeClickMechanismFailure, CustomStringConvertible {
+    case frozenPointChanged, competingControl
+
+    var code: FailureCode { .inputUnavailable }
+    var description: String {
+        switch self {
+        case .frozenPointChanged: return "element pointer geometry changed during the sequence"
+        case .competingControl: return "no sampled pointer point belongs to this native target or its available window route"
+        }
+    }
+
+    func recovery(in context: NativeClickRecoveryContext) -> NativeClickRecovery {
+        // Only a plain click on the same logical element can seek an independent equivalent.
+        guard context.originalElement, context.request.isPlainAddressedClick, !context.request.windowCloseControl,
+            !context.prepared, context.offer?.delivery == .windowDirected,
+            context.offer?.routeFamily == "macos.windowDirected.v1"
+        else { return .refreshCandidate }
+        return .refreshWithinScope
+    }
+}
+
+/// Candidate points within an original scrolling viewport or a content region
+/// bounded by a broader scroll host.
+enum NativeAnchoredWheelHit {
+    typealias Candidate = NativeElementHitSelection.Candidate
+    typealias Selection<Hit> = NativeElementHitSelection.Selection<Hit>
+
+    enum RefreshAllowance<Node> {
+        case initial, firstAttempt, repeatedHit(Node), finished
+
+        func permits(_ hit: Node, same: (Node, Node) -> Bool) -> Bool {
+            switch self {
+            case .initial: return true
+            case .repeatedHit(let previous): return same(previous, hit)
+            case .firstAttempt, .finished: return false
+            }
+        }
+
+        mutating func begin() {
+            if case .initial = self { self = .firstAttempt } else { self = .finished }
+        }
+
+        mutating func recordReplacement(of hit: Node, provisionalRole: String?) {
+            // The coarse same-document object proved refreshable, but its
+            // corrected slider cannot serve as a provisional wheel receiver.
+            if case .firstAttempt = self, provisionalRole == kAXSliderRole { self = .repeatedHit(hit) }
+        }
+    }
+
+    static func candidates(in bounds: CGRect, preferredLeafFrame: CGRect? = nil) -> [Candidate] {
+        guard !bounds.isEmpty, !bounds.isInfinite,
+            [bounds.minX, bounds.minY, bounds.width, bounds.height].allSatisfy(\.isFinite)
+        else { return [] }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // A parent's overlaid scrollbar can get wheel input at a child edge
+        // even when the accessibility hit still names that child. Sample the
+        // middle of each outer quarter, inside the explicit region.
+        let horizontal = bounds.width * 3 / 8
+        let vertical = bounds.height * 3 / 8
+        let ordinary = [Candidate(point: center, source: .center)] + [
+            CGPoint(x: center.x - horizontal, y: center.y), CGPoint(x: center.x + horizontal, y: center.y),
+            CGPoint(x: center.x, y: center.y - vertical), CGPoint(x: center.x, y: center.y + vertical),
+        ].map { Candidate(point: $0, source: .edge) }
+        guard let visibleLeaf = preferredLeafFrame?.intersection(bounds), !visibleLeaf.isEmpty else { return ordinary }
+        let point = CGPoint(x: visibleLeaf.midX, y: visibleLeaf.midY)
+        guard bounds.contains(point) else { return ordinary }
+        return [Candidate(point: point, source: .memberCenter)] + ordinary.filter { $0.point != point }
+    }
+
+    /// Locate a candidate beside a known obstruction at a containing viewport's
+    /// actual horizontal clip. Geometry proposes a point for a fresh AX query.
+    static func clippedOpening(in bounds: CGRect, content: CGRect, blocker: CGRect) -> Candidate? {
+        let clipped = bounds.intersection(content)
+        let y = bounds.midY
+        guard !clipped.isEmpty, y >= clipped.minY, y < clipped.maxY,
+            y >= blocker.minY, y < blocker.maxY, clipped.intersects(blocker),
+            clipped.minX > bounds.minX || clipped.maxX < bounds.maxX
+        else { return nil }
+        let openings = WindowGeometry.uncoveredParts(of: clipped, excluding: blocker)
+            .filter { y >= $0.minY && y < $0.maxY }
+        guard openings.count == 1, let opening = openings.first,
+            (opening.minX == clipped.minX && clipped.minX > bounds.minX)
+                || (opening.maxX == clipped.maxX && clipped.maxX < bounds.maxX)
+        else { return nil }
+        return Candidate(point: CGPoint(x: opening.midX, y: y), source: .exposedStrip)
+    }
+
+    static func select<Node>(
+        _ candidates: [Candidate], expected: Node, allowProvisional: Bool,
+        same: (Node, Node) -> Bool, canContinue: (Candidate) throws -> Bool,
+        query: (Candidate) throws -> (AXError, Node?), belongs: (Node) throws -> Bool,
+        provisionalRole: (Node) -> String? = { _ in nil }
+    ) rethrows -> Selection<Node>? {
+        var rejected: Selection<Node>?
+        for candidate in candidates {
+            guard try canContinue(candidate) else { break }
+            let (status, hit) = try query(candidate)
+            if status == .success, let hit, try belongs(hit) {
+                let exact = same(hit, expected)
+                // A slider can belong to the region while consuming wheel as
+                // value input. Leave it to its own route and keep sampling.
+                if exact || (allowProvisional && provisionalRole(hit) != kAXSliderRole) {
+                    if !exact, try !canContinue(candidate) { break }
+                    // The public resolver may qualify this exact descendant.
+                    // Until it does, a provisional observation cannot dispatch.
+                    return Selection(candidate: candidate, observation: .init(
+                        evidence: .result(status, relation: exact ? .target : .otherControl), hit: hit, foreground: true),
+                        basis: exact ? .exactHit : .rejected)
+                }
+            }
+            let evidence = NativeElementHitEvidence.result(status, relation: hit == nil ? nil : .otherControl)
+            if rejected == nil {
+                rejected = Selection(candidate: candidate, observation: .init(
+                    evidence: evidence, hit: nil, foreground: true), basis: .rejected)
+            }
+        }
+        return rejected
+    }
+
+    static func refineViewport<Node>(
+        _ initial: Selection<Node>, in bounds: CGRect, member: Node, viewport: Node,
+        same: (Node, Node) -> Bool, coversViewport: (Node) throws -> Bool,
+        canContinue: (Candidate) throws -> Bool, query: (Candidate) throws -> (AXError, Node?),
+        belongs: (Node) throws -> Bool, role: (Node) -> String?
+    ) rethrows -> Selection<Node> {
+        guard initial.basis == .rejected, initial.candidate.source == .center,
+              let coarse = initial.observation.hit, try coversViewport(coarse) else { return initial }
+        let alternatives = candidates(in: bounds).filter { $0.point != initial.candidate.point }
+        guard let refined = try select(
+            alternatives, expected: member, allowProvisional: same(member, viewport), same: same,
+            canContinue: canContinue, query: query, belongs: belongs, provisionalRole: role),
+            refined.observation.hit != nil else { return initial }
+        return refined
+    }
+
+    static func changedHit<Node>(
+        from previous: Node, same: (Node, Node) -> Bool, canContinue: () throws -> Bool,
+        read: () throws -> Node?, pause: () throws -> Void
+    ) rethrows -> Node? {
+        while try canContinue() {
+            try pause()
+            guard try canContinue() else { break }
+            if let reply = try read(), !same(reply, previous), try canContinue() { return reply }
+        }
+        return nil
+    }
+
+    static func preferredLeafHit<Node>(
+        _ hit: Node, leaf: Node?, same: (Node, Node) -> Bool, isAncestor: (Node, Node) throws -> Bool,
+        refresh: (Node) throws -> Node?
+    ) rethrows -> Node {
+        guard let leaf, !same(hit, leaf), try isAncestor(hit, leaf) else { return hit }
+        return try refresh(hit) ?? hit
+    }
+
+    static func belongs<Node>(
+        _ hit: Node, to anchor: Node, same: (Node, Node) -> Bool, parent: (Node) throws -> Node?,
+        crossesBoundary: (Node) throws -> Bool, canContinue: () throws -> Bool
+    ) rethrows -> Bool {
+        guard try canContinue() else { return false }
+        if same(hit, anchor) { return true }
+        guard try !crossesBoundary(hit) else { return false }
+        return try NativeElementHitSelection.reachesWindow(
+            hit, window: anchor, same: same, parent: parent, isSurface: crossesBoundary, canContinue: canContinue)
+    }
+
+    @MainActor static func contains(
+        _ node: AXUIElement, anchor: AXUIElement, provider: pid_t, timeout: Float? = nil,
+        canContinue: () throws -> Bool
+    ) throws -> Bool {
+        guard BackgroundEvents.accessibilityProcessID(node) == provider else { return false }
+        return try belongs(
+            node, to: anchor, same: { CFEqual($0, $1) }, parent: { object in
+                try canContinue() ? AXAccess.element(object, kAXParentAttribute) : nil
+            }, crossesBoundary: { object in
+                guard try canContinue() else { return true }
+                if let timeout { AXUIElementSetMessagingTimeout(object, timeout) }
+                guard let role = AXAccess.read(object, kAXRoleAttribute).value as? String,
+                    ![kAXWindowRole, kAXSheetRole, kAXScrollAreaRole, kAXScrollBarRole,
+                      "AXPopover", "AXWebArea"].contains(role), try canContinue()
+                else { return true }
+                switch AXAccess.read(object, kAXSubroleAttribute) {
+                case .value(let value):
+                    guard let subrole = value as? String else { return true }
+                    return subrole == "AXLandmarkRegion"
+                case .unsupported, .unavailable(.noValue): return false
+                default: return true
+                }
+            }, canContinue: canContinue)
+    }
+}
+
 /// Addressed pointer input on one retained native geometry object. A click
 /// uses its control; a scroll uses Python's selected scroll area and hit member.
 /// This unit never chooses another target/member or invokes a semantic AX action.
@@ -12,14 +204,28 @@ import ApplicationServices
     let element: AXUIElement
     var member: AXUIElement? = nil
     var kind: NativePointerIntent.Kind = .click
+    var singleLeftClick = false
+    var directChildDragDestination: CGPoint?
     var logicalWindow: AXUIElement? = nil
     var qtComboChoice: NativeQtComboChoice? = nil
     /// Only the selected qualified-popup adapter sets this. Ordinary pointers
     /// retain their existing fresh gesture geometry and exposure preparation.
     var frozenGeometry: Geometry? = nil
+    var retainedWheelPoint: Geometry? = nil
+    // Supplied only by the retained native offer. A fresh point query is still
+    // required at preparation and before dispatch.
+    var textGroupPoint: NativeTextGroupPoint? = nil
+    var interiorCandidate: NativeElementHitSelection.Candidate? = nil
+    // This point has already qualified under the selected UIKit offer.
+    // It still needs an exact live hit before any button goes down.
+    var exposedButtonCandidate: NativeElementHitSelection.Candidate? = nil
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
+    var readsSystemCursor = false
     var requiresForegroundGeometry = false
     var requiresExactElementHit = false
+    var scrollAnchorRequired = false
+    var scrollPageHost: AXUIElement? = nil
+    var scrollOrigin: AXUIElement? = nil
 
     func requiring(
         _ requirement: NativePointerReadiness.Requirement, foregroundGeometry: Bool = false, exactElementHit: Bool = false
@@ -37,7 +243,8 @@ import ApplicationServices
         NativePointerUnit(
             application: application, window: mapping, nativeWindow: window,
             pointerRequirement: requiresForegroundGeometry ? .foregroundWindowPoint : pointerRequirement,
-            recipientElement: member ?? element)
+            recipientElement: member ?? element, qualifiedElementScroll: kind == .scroll && member != nil,
+            readsSystemCursor: readsSystemCursor)
     }
 
     func exposurePointerUnit(_ exposure: NativeElementViewport.Exposure) -> NativePointerUnit {
@@ -57,8 +264,9 @@ import ApplicationServices
     ) -> Bool {
         if requiresExactElementHit { return basis == .exactHit && exactOriginalHit && !hasMember }
         if kind == .click, hasMember { return requirement == .contentReceiver && basis == .exactHit }
-        guard requirement == .foregroundWindowPoint else { return basis != .rejected }
-        return !hasMember && (basis == .exactHit && exactOriginalHit || basis == .ownedControlPart)
+        guard requirement != .contentReceiver else { return basis != .rejected }
+        return !hasMember && (basis == .exactHit && exactOriginalHit || basis == .ownedControlPart
+            || kind == .click && requirement == .addressedWindow && basis == .nativeTabGroupCenter)
     }
 
     struct Geometry {
@@ -69,6 +277,9 @@ import ApplicationServices
         let visible: CGRect
         let candidate: NativeElementHitSelection.Candidate
         var serviceRecipient: NativePointerRecipient? = nil
+        var wheelPageSize: CGSize? = nil
+        var refreshedWheelHit = false
+        var usedDirectChildDragGeometry = false
         var point: CGPoint { candidate.point }
 
         func same(as other: Geometry) -> Bool {
@@ -80,12 +291,50 @@ import ApplicationServices
         /// original point through a layout change. Geometry-only fallbacks and
         /// qualified popup proofs remain stricter.
         func permitsFrozenDispatch(
-            from original: Geometry, basis: NativeElementHitSelection.Basis, requiresExactGeometry: Bool
+            from original: Geometry, basis: NativeElementHitSelection.Basis, preservesFrame: Bool,
+            kind: NativePointerIntent.Kind, exactOriginalHit: Bool, allowWindowTranslation: Bool = false,
+            allowLocalWheelWindowResize: Bool = false
         ) -> Bool {
             guard basis != .rejected, mapping.id == original.mapping.id, mapping.pid == original.mapping.pid,
-                mapping.frame == original.mapping.frame, point == original.point, visible.contains(point)
+                point == original.point, visible.contains(point)
             else { return false }
+            if original.usedDirectChildDragGeometry,
+                basis != .directDragChildGeometry && !(basis == .exactHit && exactOriginalHit)
+            { return false }
+            let exactLiveWheel = kind == .scroll && basis == .exactHit && exactOriginalHit
+            if mapping.frame != original.mapping.frame {
+                if allowLocalWheelWindowResize, exactLiveWheel, !preservesFrame,
+                    mapping.frame.origin == original.mapping.frame.origin
+                { return true }
+                return allowWindowTranslation && !preservesFrame && kind == .click && basis == .exactHit
+                    && exactOriginalHit && mapping.frame.size == original.mapping.frame.size
+            }
+            let requiresExactGeometry = preservesFrame || (kind != .click && !exactLiveWheel)
             return frame == original.frame || !requiresExactGeometry && (basis == .exactHit || basis == .ownedControlPart)
+        }
+    }
+
+    @MainActor struct WheelPointHandoff {
+        let binding: [String: Any]
+        let anchor: String
+        let host: String
+        let member: String
+        let window: AXUIElement
+        let hit: AXUIElement
+        let geometry: Geometry
+
+        func apply(to unit: NativeElementPointerUnit, binding: [String: Any], actuator: NativeInspectQuery.Actuator?)
+            throws -> NativeElementPointerUnit
+        {
+            guard actuator?.relation == "scrollPointer", actuator?.anchor == anchor, actuator?.region == host,
+                actuator?.node == member, NSDictionary(dictionary: self.binding).isEqual(to: binding)
+            else { return unit }
+            guard CFEqual(unit.window, window), unit.member.map({ CFEqual($0, hit) }) == true else {
+                throw DriverError("the retained scrolling receiver changed", code: .staleTarget)
+            }
+            var result = unit
+            result.retainedWheelPoint = geometry
+            return result
         }
     }
 
@@ -94,40 +343,96 @@ import ApplicationServices
         let hit: AXUIElement?
         let basis: NativeElementHitSelection.Basis
         let preparation: NativeElementHitSelection.Preparation
+        var coveredUIKitActivation = false
         var dispatchGeometryReady: Bool { basis != .rejected }
     }
 
     private struct Sample {
         let geometry: Geometry
         let selection: NativeElementHitSelection.Selection<AXUIElement>
+        let requiresExactElementHit: Bool
+        var coveredUIKitActivation = false
+        var recoveredWheelAlternative = false
+        var hasOriginalParentPath = false
+
+        func unavailablePointError() -> Error {
+            if selection.basis == .rejected, selection.observation.evidence.relation == .otherControl {
+                return NativeClickPointUnavailable.competingControl
+            }
+            return DriverError("no sampled pointer point belongs to this native target or its available window route",
+                               code: .inputUnavailable)
+        }
         var hit: AXUIElement? { selection.observation.hit }
-        var accepted: Bool { selection.basis != .rejected }
-        var preparation: NativeElementHitSelection.Preparation { NativeElementHitSelection.preparation(selection) }
+        var basis: NativeElementHitSelection.Basis {
+            requiresExactElementHit && selection.basis != .exactHit ? .rejected : selection.basis
+        }
+        var accepted: Bool { basis != .rejected }
+        var preparation: NativeElementHitSelection.Preparation {
+            if requiresExactElementHit && !accepted { return .unavailable }
+            return NativeElementHitSelection.preparation(selection)
+        }
     }
 
     private func allowsDispatch(_ sampled: Sample) -> Bool {
-        Self.allowsDispatchBasis(
-            sampled.selection.basis, requirement: pointerRequirement,
+        if scrollAnchorRequired { return sampled.basis == .exactHit }
+        return Self.allowsDispatchBasis(
+            sampled.basis, requirement: pointerRequirement,
             exactOriginalHit: sampled.hit.map { CFEqual($0, element) } == true, hasMember: member != nil, kind: kind,
-            requiresExactElementHit: requiresExactElementHit)
-    }
-
-    private func activationPoint() -> CGPoint? {
-        guard let raw = AXAccess.read(member ?? element, "AXActivationPoint").value,
-            CFGetTypeID(raw) == AXValueGetTypeID()
-        else { return nil }
-        var point = CGPoint.zero
-        // Treat the client-provided AXValue as a point hint, without guessing
-        // an AppKit coordinate transform. An exact AX hit must verify the hint.
-        return AXValueGetValue(unsafeDowncast(raw, to: AXValue.self), .cgPoint, &point) ? point : nil
+            requiresExactElementHit: requiresExactElementHit || sampled.requiresExactElementHit)
     }
 
     func viewport() throws -> NativeElementViewport {
         try NativeMetrics.measureDiagnostic(.clickViewportSampling) {
             try validatePhysicalWindow()
+            let requiresExactHit = kind == .click && AXAccess.enabled(element) == false
+            if requiresExactHit {
+                let role = AXAccess.read(element, kAXRoleAttribute).value as? String
+                guard member == nil, try NativeDisplayField.sample(element, role: role, enabled: false) else {
+                    throw DriverError("the selected pointer element is disabled", code: .inputUnavailable)
+                }
+            }
             let mapping = try NativeWindowUnit(application: application, window: window).mapping()
-            return try NativeElementViewport.sample(element: element, window: window, mapping: mapping)
+            return try NativeElementViewport.sample(
+                element: element, window: window, mapping: mapping, requiresExactElementHit: requiresExactHit)
         }
+    }
+
+    func usableWheelPoint(in bounds: CGRect, frozen: Geometry?, containingContentFrame: () -> CGRect?) throws -> Geometry? {
+        guard let point = frozen ?? retainedWheelPoint else { return nil }
+        guard point.candidate.source == .exposedStrip else { return point }
+        if let content = containingContentFrame(), content.minX > bounds.minX || content.maxX < bounds.maxX,
+            bounds.intersection(content).contains(point.point)
+        {
+            return point
+        }
+        // Losing the opening before a point is frozen leaves the original receiver available for a fresh hit.
+        guard frozen == nil else {
+            throw DriverError("the frozen wheel point lost its containing viewport", code: .inputUnavailable)
+        }
+        return nil
+    }
+
+    func wheelCandidates(in bounds: CGRect, frozen: Geometry?, retained: Geometry?, preferredLeafFrame: CGRect?)
+        throws -> [NativeElementHitSelection.Candidate]
+    {
+        if let frozen {
+            guard bounds.contains(frozen.point) else {
+                throw DriverError("the wheel point is outside its original scrolling region", code: .inputUnavailable)
+            }
+            return [frozen.candidate]
+        }
+        if let retained {
+            let alternatives = NativeAnchoredWheelHit.candidates(in: bounds).filter { candidate in
+                candidate.source == .edge && candidate.point != retained.point
+                    && preferredLeafFrame?.contains(candidate.point) == true
+            }.sorted { lhs, rhs in
+                hypot(lhs.point.x - retained.point.x, lhs.point.y - retained.point.y)
+                    < hypot(rhs.point.x - retained.point.x, rhs.point.y - retained.point.y)
+            }
+            if bounds.contains(retained.point) { return [retained.candidate] + alternatives }
+            return alternatives
+        }
+        return NativeAnchoredWheelHit.candidates(in: bounds, preferredLeafFrame: preferredLeafFrame)
     }
 
     func exposure() throws -> NativeElementViewport.Exposure? { try viewport().exposure }
@@ -171,17 +476,51 @@ import ApplicationServices
 
     /// Member points use the member's own reported bounds. Window title and
     /// catalogue queries cannot improve that geometry.
-    private func controlFrame(_ object: AXUIElement) -> CGRect? {
-        guard let position = AXAccess.read(object, kAXPositionAttribute).value,
-            let dimensions = AXAccess.read(object, kAXSizeAttribute).value,
-            CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID()
+    func controlFrame(_ object: AXUIElement) -> CGRect? {
+        AXAccess.frame(object)
+    }
+
+    private func directChildDragLayout(
+        _ point: CGPoint, mapping: WindowGeometry.WindowMapping, until deadline: TimeInterval
+    ) throws -> (frame: CGRect, siblings: [CGRect])? {
+        func canRead() throws -> Bool {
+            try RequestDiagnostics.checkCancellation()
+            return ProcessInfo.processInfo.systemUptime < deadline
+        }
+        guard kind == .drag, member == nil, logicalWindow == nil,
+            qtComboChoice == nil, frozenGeometry == nil,
+            mapping.pid == application.processIdentifier, mapping.frame.contains(point),
+            try canRead(), inOriginalWindow(element, pid: mapping.pid),
+            AXAccess.read(window, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole,
+            let children = AXAccess.elements(window, kAXChildrenAttribute, limit: 16),
+            children.filter({ CFEqual($0, element) }).count == 1
         else { return nil }
-        var origin = CGPoint.zero, size = CGSize.zero
-        guard AXValueGetValue(unsafeDowncast(position, to: AXValue.self), .cgPoint, &origin),
-            AXValueGetValue(unsafeDowncast(dimensions, to: AXValue.self), .cgSize, &size),
-            [origin.x, origin.y, size.width, size.height].allSatisfy(\.isFinite), size.width > 0, size.height > 0
+        var selectedFrame: CGRect?
+        var siblings = [CGRect]()
+        for child in children {
+            var childPID: pid_t = 0
+            guard try canRead(), AXUIElementGetPid(child, &childPID) == .success, childPID == mapping.pid,
+                BackgroundEvents.accessibilityProcessID(child).map({ $0 == mapping.pid }) != false,
+                AXAccess.element(child, kAXParentAttribute).map({ CFEqual($0, window) }) == true,
+                let role = AXAccess.read(child, kAXRoleAttribute).value as? String,
+                role == kAXStaticTextRole || role == kAXButtonRole,
+                let frame = controlFrame(child)
+            else { return nil }
+            if CFEqual(child, element) {
+                guard role == kAXStaticTextRole else { return nil }
+                selectedFrame = frame
+            } else {
+                siblings.append(frame)
+            }
+        }
+        // Check the inventory again before relying on the geometry. A changing
+        // child list is ordinary, but cannot prove this point unique.
+        guard let selectedFrame, try canRead(),
+            let current = AXAccess.elements(window, kAXChildrenAttribute, limit: 16),
+            current.count == children.count, zip(current, children).allSatisfy({ CFEqual($0.0, $0.1) }),
+            try canRead()
         else { return nil }
-        return CGRect(origin: origin, size: size)
+        return (selectedFrame, siblings)
     }
 
     private func relatedControlHit(
@@ -197,12 +536,13 @@ import ApplicationServices
             role: { try check() ? AXAccess.read($0, kAXRoleAttribute).value as? String : nil },
             parent: { try check() ? AXAccess.element($0, kAXParentAttribute) : nil },
             inWindow: { try check() && inOriginalWindow($0, pid: mapping.pid) },
-            passive: { object in
+            passive: { object, role in
                 var names: CFArray?
                 guard try check(), AXUIElementCopyActionNames(object, &names) == .success,
-                    let actions = names as? [String],
-                    actions.allSatisfy({ [kAXShowMenuAction, "AXScrollToVisible"].contains($0) })
-                else { return false }
+                    let actions = names as? [String] else { return false }
+                // A cell may expose row focus or a writable value without owning the press.
+                if role == kAXCellRole { return !NativeRowClickReceiver.ownsPress(actions) }
+                guard actions.allSatisfy({ [kAXShowMenuAction, "AXScrollToVisible"].contains($0) }) else { return false }
                 return try [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute].allSatisfy { key in
                     guard try check() else { return false }
                     switch AXAccess.writable(object, key) {
@@ -213,44 +553,359 @@ import ApplicationServices
             }, hitFrame: { try check() ? controlFrame($0) : nil })
     }
 
-    private func sample(frozen: Geometry? = nil, in sampledViewport: NativeElementViewport? = nil) throws -> Sample {
+    private func hasUIKitActivationBlocker(
+        _ hit: AXUIElement, viewport: NativeElementViewport, until deadline: TimeInterval
+    ) throws -> Bool {
+        guard let targetPath = viewport.parentPath else { return false }
+        func probe<Value>(_ object: AXUIElement, _ query: () -> Value?) throws -> Value? {
+            try RequestDiagnostics.checkCancellation()
+            let remaining = min(deadline, RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0, AXUIElementSetMessagingTimeout(object, Float(min(0.025, remaining))) == .success
+            else { return nil }
+            defer { AXMessaging.configure(object) }
+            return query()
+        }
+        let contentRoot = try viewport.contentGroups.reversed().first { group in
+            try probe(group) { AXAccess.read(group, kAXSubroleAttribute).value as? String } == "iOSContentGroup"
+        }
+        guard let contentRoot else { return false }
+        let pid = viewport.mapping.pid
+        var hitPID: pid_t = 0
+        guard AXUIElementGetPid(hit, &hitPID) == .success, hitPID == pid,
+            BackgroundEvents.accessibilityProcessID(hit).map({ $0 == pid }) != false,
+            try probe(hit, { AXAccess.enabled(hit) }) == true
+        else { return false }
+        var names: CFArray?
+        guard try probe(hit, { AXUIElementCopyActionNames(hit, &names) }) == .success,
+            (names as? [String])?.contains(kAXPressAction) == true
+        else { return false }
+        return try NativeElementHitSelection.sharesIndependentContentBranch(
+            hit, targetPath: targetPath, same: CFEqual, parent: { node in
+                guard let role = try probe(node, { AXAccess.read(node, kAXRoleAttribute).value as? String }),
+                    ![kAXWindowRole, kAXSheetRole, "AXPopover"].contains(role)
+                else { return nil }
+                return try probe(node) { AXAccess.element(node, kAXParentAttribute) }
+            }, isContentRoot: { CFEqual($0, contentRoot) })
+    }
+
+    private func exactSiblingWindow(
+        _ owner: AXUIElement, mapping: WindowGeometry.WindowMapping
+    ) -> NativeInputWindowHit.PublicWindow? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(owner, &pid) == .success, pid == mapping.pid,
+            AXAccess.read(owner, kAXRoleAttribute).value as? String == kAXWindowRole,
+            let id = BackgroundEvents.nativeWindowID(owner), id != mapping.id,
+            let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+            let sibling = rows.lazy.compactMap(NativeInputWindowQuery.row).first(where: { $0.id == id }),
+            sibling.pid == pid
+        else { return nil }
+        return sibling
+    }
+
+    private func sampleAnchoredWheel(_ viewport: NativeElementViewport, frozen: Geometry?) throws -> Sample {
+        let mapping = viewport.mapping
+        let wheel = viewport.wheel
+        guard kind == .scroll, AXAccess.read(element, kAXRoleAttribute).value as? String == kAXGroupRole,
+            AXAccess.read(element, kAXSubroleAttribute).value as? String == "AXLandmarkRegion",
+            let provider = BackgroundEvents.accessibilityProcessID(element),
+            let owner = WindowGeometry.owningWindow(element, pid: mapping.pid, in: window),
+            CFEqual(owner, window) || BackgroundEvents.nativeWindowID(owner) == mapping.id
+        else { throw DriverError("the original scrolling region is not confirmed", code: .inputUnavailable) }
+        let bounds = wheel.hitBounds
+        func containingContentFrame() -> CGRect? {
+            guard let content = AXAccess.element(element, kAXParentAttribute),
+                AXAccess.read(content, kAXRoleAttribute).value as? String == kAXGroupRole,
+                let outer = AXAccess.element(content, kAXParentAttribute),
+                AXAccess.read(outer, kAXSubroleAttribute).value as? String == "AXLandmarkRegion"
+            else { return nil }
+            return WindowGeometry.hint(content)?.frame
+        }
+        let retained = try usableWheelPoint(in: bounds, frozen: frozen, containingContentFrame: containingContentFrame)
+        let samplingElement = retained == nil ? scrollOrigin : member
+        let candidates = try wheelCandidates(
+            in: bounds, frozen: frozen, retained: retained,
+            preferredLeafFrame: frozen == nil ? samplingElement.flatMap { WindowGeometry.hint($0)?.frame } : nil)
+        let root = AXUIElementCreateApplication(mapping.pid)
+        let timeout: Float = 0.025
+        AXUIElementSetMessagingTimeout(root, timeout)
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.15
+        var checked = [(element: AXUIElement, inside: Bool)]()
+        var observations = [[String: Any]]()
+        func canContinue() throws -> Bool {
+            try RequestDiagnostics.checkCancellation()
+            return ProcessInfo.processInfo.systemUptime < deadline
+        }
+        let expected = member ?? element
+        let provisional = retained == nil && CFEqual(expected, element)
+        var refreshedPoint: CGPoint?
+        var recoveredAlternative: CGPoint?
+        var refresh = NativeAnchoredWheelHit.RefreshAllowance<AXUIElement>.initial
+        var obstructedCenter: AXUIElement?
+        func read(_ point: CGPoint) throws -> (AXError, AXUIElement?) {
+            var hit: AXUIElement?
+            let status = AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit)
+            try RequestDiagnostics.checkCancellation()
+            return (status, status == .success ? hit : nil)
+        }
+        func inside(_ hit: AXUIElement) throws -> Bool {
+            if let previous = checked.first(where: { CFEqual($0.element, hit) }) { return previous.inside }
+            let result = try NativeAnchoredWheelHit.contains(
+                hit, anchor: element, provider: provider, timeout: timeout, canContinue: canContinue)
+            checked.append((hit, result))
+            return result
+        }
+        func documentPath(_ node: AXUIElement) throws -> [AXUIElement]? {
+            guard BackgroundEvents.accessibilityProcessID(node) == provider else { return nil }
+            var current = node
+            var path: [AXUIElement] = []
+            for _ in 0..<24 {
+                guard try canContinue() else { return nil }
+                AXUIElementSetMessagingTimeout(current, timeout)
+                guard let role = AXAccess.read(current, kAXRoleAttribute).value as? String else { return nil }
+                path.append(current)
+                if role == "AXWebArea" { return path }
+                guard ![kAXWindowRole, kAXSheetRole, kAXApplicationRole].contains(role),
+                    let parent = AXAccess.element(current, kAXParentAttribute), !CFEqual(current, parent)
+                else { return nil }
+                current = parent
+            }
+            return nil
+        }
+        func document(_ node: AXUIElement) throws -> AXUIElement? { try documentPath(node)?.last }
+        func waitForChange(from previous: AXUIElement, at point: CGPoint) throws -> AXUIElement? {
+            let limit = min(deadline, ProcessInfo.processInfo.systemUptime + 0.045)
+            return try NativeAnchoredWheelHit.changedHit(from: previous, same: { CFEqual($0, $1) }, canContinue: {
+                try canContinue() && ProcessInfo.processInfo.systemUptime < limit
+            }, read: { try read(point).1 }, pause: {
+                Thread.sleep(forTimeInterval: 0.004)
+            })
+        }
+        func refreshedFrozenHit(at point: CGPoint, document expectedDocument: AXUIElement) throws -> AXUIElement? {
+            // Mark a different point with a same-document hit whose bounds span
+            // the frozen point. Require that marker to appear at the frozen point
+            // before accepting the next distinct renderer reply there.
+            let dx = bounds.width / 20, dy = bounds.height / 20
+            let markers = [
+                CGPoint(x: point.x, y: bounds.minY - dy), CGPoint(x: bounds.minX - dx, y: point.y),
+                CGPoint(x: point.x, y: bounds.maxY + dy), CGPoint(x: bounds.maxX + dx, y: point.y),
+            ]
+            for markerPoint in markers where mapping.frame.contains(markerPoint) {
+                guard try canContinue() else { break }
+                guard var marker = try read(markerPoint).1 else { continue }
+                let frame = WindowGeometry.hint(marker)?.frame
+                if CFEqual(marker, expected) || frame?.contains(point) != true || frame?.contains(markerPoint) != true {
+                    if let updated = try waitForChange(from: marker, at: markerPoint) { marker = updated }
+                }
+                guard !CFEqual(marker, expected), let markerFrame = WindowGeometry.hint(marker)?.frame,
+                    markerFrame.contains(markerPoint), markerFrame.contains(point),
+                    try document(marker).map({ CFEqual($0, expectedDocument) }) == true,
+                    let first = try read(point).1, CFEqual(first, marker)
+                else { continue }
+                return try waitForChange(from: marker, at: point)
+            }
+            return nil
+        }
+        var selected = try NativeAnchoredWheelHit.select(
+            candidates, expected: expected, allowProvisional: provisional,
+            same: { CFEqual($0, $1) }, canContinue: { _ in try canContinue() }, query: { candidate in
+                let (status, initialHit) = try read(candidate.point)
+                if provisional, candidate.source == .center, let initialHit, try !inside(initialHit) {
+                    obstructedCenter = initialHit
+                }
+                if WindowGeometry.inputDiagnosticsEnabled {
+                    observations.append(["source": candidate.source.rawValue,
+                                         "point": [candidate.point.x, candidate.point.y], "axStatus": status.rawValue])
+                }
+                // Chromium may initially return a cached wrapper at the requested text leaf's center.
+                // Let the renderer resolve this point before binding a provisional wheel member.
+                let preferredLeaf = provisional && candidate.source == .memberCenter ? scrollOrigin : nil
+                let hit = try initialHit.map { result in
+                    try NativeAnchoredWheelHit.preferredLeafHit(
+                        result, leaf: preferredLeaf, same: CFEqual, isAncestor: { ancestor, leaf in
+                            guard try inside(ancestor), !CFEqual(ancestor, element),
+                                AXAccess.read(ancestor, kAXRoleAttribute).value as? String == kAXGroupRole,
+                                NativeProviderTextValueEvidence.nodeID(
+                                    AXAccess.read(ancestor, "ChromeAXNodeId").value as? String) != nil
+                            else { return false }
+                            return try NativeAnchoredWheelHit.contains(
+                                leaf, anchor: ancestor, provider: provider, timeout: timeout, canContinue: canContinue)
+                        }, refresh: { try waitForChange(from: $0, at: candidate.point) })
+                }
+                let needsConfirmation = retained?.refreshedWheelHit == true
+                guard let hit, needsConfirmation || refresh.permits(hit, same: { CFEqual($0, $1) }),
+                    try (needsConfirmation || !inside(hit)),
+                    NativeProviderTextValueEvidence.nodeID(
+                        AXAccess.read(element, "ChromeAXNodeId").value as? String) != nil,
+                    let anchorDocument = try document(element),
+                    try document(hit).map({ CFEqual($0, anchorDocument) }) == true
+                else { return (status, needsConfirmation ? nil : hit) }
+                let retry: Bool
+                if case .repeatedHit = refresh { retry = true } else { retry = false }
+                refresh.begin()
+                let corrected: AXUIElement?
+                if retained != nil {
+                    corrected = try refreshedFrozenHit(at: candidate.point, document: anchorDocument)
+                } else {
+                    corrected = try waitForChange(from: hit, at: candidate.point)
+                }
+                guard let corrected, try inside(corrected), try canContinue() else { return (status, nil) }
+                if provisional, !CFEqual(corrected, expected) {
+                    refresh.recordReplacement(
+                        of: hit, provisionalRole: AXAccess.read(corrected, kAXRoleAttribute).value as? String)
+                }
+                refreshedPoint = candidate.point
+                if retry { recoveredAlternative = candidate.point }
+                return (status, corrected)
+            }, belongs: inside, provisionalRole: { AXAccess.read($0, kAXRoleAttribute).value as? String })
+        if provisional, selected?.observation.hit == nil, let obstructedCenter,
+            let anchorPath = try documentPath(element),
+            let anchorDocument = anchorPath.last,
+            let blockPath = try documentPath(obstructedCenter),
+            let blockDocument = blockPath.last, CFEqual(anchorDocument, blockDocument),
+            let shared = blockPath.firstIndex(where: { node in anchorPath.contains { CFEqual(node, $0) } }), shared > 0,
+            try canContinue(),
+            let contentFrame = containingContentFrame(),
+            let blockerFrame = WindowGeometry.hint(blockPath[shared - 1])?.frame,
+            blockerFrame.contains(CGPoint(x: bounds.midX, y: bounds.midY)),
+            let candidate = NativeAnchoredWheelHit.clippedOpening(in: bounds, content: contentFrame, blocker: blockerFrame),
+            let currentHit = try refreshedFrozenHit(at: candidate.point, document: anchorDocument),
+            CFEqual(currentHit, expected), try inside(currentHit), try canContinue()
+        {
+            selected = .init(candidate: candidate, observation: .init(
+                evidence: .result(.success, relation: .target), hit: currentHit, foreground: true), basis: .exactHit)
+            refreshedPoint = candidate.point
+        }
+        guard let selected else {
+            throw DriverError("the original scrolling region has no usable wheel point", code: .inputUnavailable)
+        }
+        let hostBounds = scrollPageHost.flatMap { WindowGeometry.hint($0)?.frame?.intersection(mapping.frame) }
+        let pageSize = hostBounds.flatMap { $0.isEmpty ? nil : $0.size } ?? wheel.pageSize
+        if WindowGeometry.inputDiagnosticsEnabled {
+            diagnose([
+                "kind": "element_pointer_hit", "window": mapping.id, "frozen": frozen != nil, "scrollAnchor": true,
+                "basis": selected.basis.rawValue, "exportedHit": selected.observation.hit != nil,
+                "refreshedWheelHit": refreshedPoint == selected.candidate.point,
+                "selectedPoint": [selected.candidate.point.x, selected.candidate.point.y], "candidates": observations,
+                "wheelPageSize": [pageSize.width, pageSize.height],
+                "wheelPageBasis": hostBounds?.isEmpty == false ? "containingViewport" : "measuredAnchor",
+            ])
+        }
+        return Sample(
+            geometry: Geometry(mapping: mapping, frame: viewport.frame, visible: bounds, candidate: selected.candidate,
+                               wheelPageSize: pageSize, refreshedWheelHit: refreshedPoint == selected.candidate.point),
+            selection: selected, requiresExactElementHit: false,
+            recoveredWheelAlternative: recoveredAlternative == selected.candidate.point)
+    }
+
+    private func sample(
+        frozen: Geometry? = nil, in sampledViewport: NativeElementViewport? = nil, releasedCenterHit: AXUIElement? = nil,
+        confirmCoveredActivation: Bool = false
+    ) throws -> Sample {
         try RequestDiagnostics.checkCancellation()
         let viewport = try sampledViewport ?? self.viewport()
+        if let proof = textGroupPoint {
+            guard frozen.map({ $0.point == proof.point }) != false, try proof.confirms(self, viewport) else {
+                throw DriverError("the original text group no longer owns the click at its retained caption point", code: .inputUnavailable)
+            }
+            let candidate = NativeElementHitSelection.Candidate(point: proof.point, source: .memberCenter)
+            let selected = NativeElementHitSelection.Selection(candidate: candidate, observation: .init(
+                evidence: .result(.success, relation: .ownedControlPart), hit: proof.leaf,
+                foreground: pointerUnit(mapping: viewport.mapping).foregroundWindow(at: proof.point)),
+                basis: .ownedControlPart)
+            return Sample(geometry: Geometry(mapping: viewport.mapping, frame: viewport.frame, visible: viewport.clipped,
+                                              candidate: candidate), selection: selected, requiresExactElementHit: false)
+        }
+        if scrollAnchorRequired {
+            let retained = frozen ?? retainedWheelPoint
+            if let retained, retained.mapping.id != viewport.mapping.id || retained.mapping.pid != viewport.mapping.pid {
+                throw DriverError("the original scrolling region changed windows", code: .staleTarget)
+            }
+            return try sampleAnchoredWheel(viewport, frozen: frozen)
+        }
         let mapping = viewport.mapping
         let frame = viewport.frame
         let deadline = ProcessInfo.processInfo.systemUptime + 0.15
-        // Scroll's element is the selected wheel region, not the requested
-        // click control. Preserve its center and viewport for the public hit
-        // refinement contract; click-specific search must not alter pages.
+        // Wheel hit selection and the page distance use separate geometry.
         let expand = kind == .click
-        let visible = expand ? viewport.clipped : frame.intersection(mapping.frame)
+        let wheel = kind == .scroll ? viewport.wheel : nil
+        let visible = wheel?.hitBounds ?? viewport.clipped
         guard !visible.isNull, visible.width > 0, visible.height > 0 else {
             throw DriverError(
                 "the selected element is outside its window or known scrolling bounds", code: .inputUnavailable)
         }
+        let lockedPoint = frozen?.candidate ?? exposedButtonCandidate
+        let activation = lockedPoint == nil && expand ? AXAccess.activationPoint(member ?? element) : nil
         let candidates: [NativeElementHitSelection.Candidate]
-        if let frozen {
-            guard visible.contains(frozen.point) else {
+        if let lockedPoint {
+            guard visible.contains(lockedPoint.point) else {
+                if let frozen, !visible.isInfinite, confirmsOriginalClickPointScope(
+                    frozen, mapping: mapping, hasParentPath: viewport.parentPath != nil)
+                {
+                    throw NativeClickPointUnavailable.frozenPointChanged
+                }
                 throw DriverError("element pointer geometry changed during the sequence", code: .inputUnavailable)
             }
-            candidates = [frozen.candidate]
+            candidates = [lockedPoint]
         } else {
-            candidates = NativeElementHitSelection.candidates(
-                bounds: visible, activationPoint: expand ? activationPoint() : nil,
+            let ordinary = NativeElementHitSelection.candidates(
+                bounds: visible, activationPoint: activation,
                 memberBounds: expand ? member.flatMap(controlFrame) : nil, expand: expand)
+            if let interiorCandidate, expand, visible.contains(interiorCandidate.point) {
+                candidates = [interiorCandidate] + ordinary
+            } else { candidates = ordinary }
         }
         let pointer = pointerUnit(mapping: mapping)
         let root = AXUIElementCreateApplication(application.processIdentifier)
+        let chromiumButtonRoot: AXUIElement?
+        if expand, exposedButtonCandidate == nil, releasedCenterHit == nil, member == nil, logicalWindow == nil, frozenGeometry == nil,
+            qtComboChoice == nil,
+            AXAccess.read(element, kAXRoleAttribute).value as? String == kAXButtonRole,
+            NativeProviderTextValueEvidence.nodeID(AXAccess.read(element, "ChromeAXNodeId").value as? String) != nil,
+            inOriginalWindow(element, pid: mapping.pid)
+        {
+            let bounded = AXUIElementCreateApplication(mapping.pid)
+            AXUIElementSetMessagingTimeout(bounded, 0.012)
+            chromiumButtonRoot = bounded
+        } else { chromiumButtonRoot = nil }
         var boundedRoot: AXUIElement?
         var observations = [[String: Any]]()
-        var serviceRecipient: NativePointerRecipient?
-        let selected = try NativeElementHitSelection.select(
-            candidates,
-            canContinue: { candidate in
-                try RequestDiagnostics.checkCancellation()
-                return frozen != nil || candidate.source == .center || ProcessInfo.processInfo.systemUptime < deadline
-            },
-            query: { candidate in
+        // Repeated misses on the same competing control are common with
+        // clipping. Only reuse a negative result within this geometry sample.
+        var lastCompetingControl: AXUIElement?
+        var serviceHit: (point: CGPoint, basis: NativeElementHitSelection.Basis, recipient: NativePointerRecipient)?
+        var directDragLayout: (frame: CGRect, siblings: [CGRect])?
+        var activationHit: AXUIElement?
+        var activationConfirmed: Bool?
+        func confirmActivationBlocker() throws -> Bool {
+            if let activationConfirmed { return activationConfirmed }
+            guard let activationHit else { return false }
+            let confirmed = try hasUIKitActivationBlocker(activationHit, viewport: viewport, until: deadline)
+            activationConfirmed = confirmed
+            return confirmed
+        }
+        let searchSiblingExposure = expand && lockedPoint == nil && frozenGeometry == nil
+            && member == nil && logicalWindow == nil && qtComboChoice == nil
+        // Only look up native IDs actually returned by AX point queries. Cache
+        // misses too, so repeated hits do not add WindowServer work.
+        var siblingWindows = [(owner: AXUIElement, result: NativeInputWindowHit.PublicWindow?)]()
+        func siblingCover(_ owner: AXUIElement, at point: CGPoint) throws -> NativeInputWindowHit.PublicWindow? {
+            try RequestDiagnostics.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            if let cached = siblingWindows.first(where: { CFEqual($0.owner, owner) }) {
+                return cached.result.flatMap { $0.frame.contains(point) ? $0 : nil }
+            }
+            guard siblingWindows.count < NativeElementHitSelection.maximumSiblingCovers else { return nil }
+            let result = exactSiblingWindow(owner, mapping: mapping)
+            siblingWindows.append((owner, result))
+            try RequestDiagnostics.checkCancellation()
+            return result.flatMap { $0.frame.contains(point) ? $0 : nil }
+        }
+        func canQueryPoint(_ candidate: NativeElementHitSelection.Candidate) throws -> Bool {
+            try RequestDiagnostics.checkCancellation()
+            return frozen != nil || candidate.source == .center || ProcessInfo.processInfo.systemUptime < deadline
+        }
+        let pointObservation: (NativeElementHitSelection.Candidate) throws -> NativeElementHitSelection.Observation<AXUIElement> =
+            { candidate in
                 let queryRoot: AXUIElement
                 if let timeout = candidate.queryTimeout {
                     if let boundedRoot {
@@ -268,47 +923,82 @@ import ApplicationServices
                 // equal objects. A separate root preserves the original center
                 // route without relying on successful timeout restoration.
                 var hit: AXUIElement?
-                let status = AXUIElementCopyElementAtPosition(
-                    queryRoot, Float(candidate.point.x), Float(candidate.point.y), &hit)
+                let status: AXError
+                var disputed = false
+                if let releasedCenterHit, let frozen, frozen.mapping.id == mapping.id, frozen.mapping.pid == mapping.pid,
+                    frozen.mapping.frame == mapping.frame, frozen.point == candidate.point
+                {
+                    // Use the hit witnessed at this exact point for this second down.
+                    // Its owner, current viewport and original window are still validated below.
+                    hit = releasedCenterHit
+                    status = .success
+                } else {
+                    status = AXUIElementCopyElementAtPosition(
+                        queryRoot, Float(candidate.point.x), Float(candidate.point.y), &hit)
+                    if status == .success, let initial = hit, let chromiumButtonRoot {
+                        hit = try NativeChromiumHitRefresh<AXUIElement>.firstPressHit(
+                            initial: initial, retryDisputed: frozen != nil, until: deadline,
+                            same: CFEqual, now: { ProcessInfo.processInfo.systemUptime },
+                            read: {
+                                try RequestDiagnostics.checkCancellation()
+                                var current: AXUIElement?
+                                let status = AXUIElementCopyElementAtPosition(
+                                    chromiumButtonRoot, Float(candidate.point.x), Float(candidate.point.y), &current)
+                                return status == .success ? current : nil
+                            })
+                        disputed = hit == nil
+                        if disputed, frozen != nil { throw NativeChromiumPointDisputed() }
+                    }
+                }
                 try RequestDiagnostics.checkCancellation()
                 var relation: NativeElementHitEvidence.Relation?
+                var coveringSibling: NativeInputWindowHit.PublicWindow?
+                let repeatsCompetitor = status == .success && candidate.source != .center && searchSiblingExposure
+                    && hit.map { current in lastCompetingControl.map { CFEqual(current, $0) } == true } == true
                 if status == .success, let hit {
                     if CFEqual(hit, member ?? element) {
                         relation = .target
                     } else if CFEqual(hit, window) {
                         relation = .windowRoot
+                    } else if repeatsCompetitor {
+                        relation = .otherControl
                     } else if let owner = WindowGeometry.owningWindow(
                         hit, pid: application.processIdentifier, in: window)
                     {
                         relation = CFEqual(owner, window) ? .otherControl : .otherWindow
+                        if relation == .otherWindow, searchSiblingExposure {
+                            coveringSibling = try siblingCover(owner, at: candidate.point)
+                        }
                     } else {
                         relation = .unknownOwner
                     }
                 } else {
-                    relation = nil
+                    relation = disputed ? .unknownOwner : nil
                 }
-                if expand, relation == .otherControl, let hit,
+                if expand, !repeatsCompetitor, relation == .otherControl, let hit,
                     try relatedControlHit(hit, mapping: mapping, frame: frame, until: deadline)
                 {
                     relation = .ownedControlPart
                 }
-                if expand, candidate.source == .center, relation == .otherControl, let current = hit,
-                    try NativeQtInlineListHitEvidence.sample(
-                        target: member ?? element, hit: current, window: window, pid: application.processIdentifier,
-                        windowID: mapping.id, at: candidate.point)
+                if expand, singleLeftClick, member == nil, candidate.source == .center,
+                    relation == .otherControl, let hit,
+                    try NativeChromiumTabGroupHit.sample(target: element, hit: hit, path: viewport.parentPath,
+                                                         originalFrame: frame, at: candidate.point, until: deadline)
                 {
-                    // Keep the actual mismatching AX hit in the observation.
-                    // This distinct basis records fresh provider stacking proof;
-                    // it is not an exact AX hit or ordinary geometry fallback.
-                    relation = .providerStackedTarget
+                    relation = .tabDragContextOverHeader
                 }
                 var systemStatus: AXError?, systemWindow = false, coarseForeground = false, differentSystemHit = false
                 var systemRelation: String?, systemHitPID: pid_t?
                 // A provider can stop at the original window or a direct
                 // layout parent. A sibling never qualifies for this query.
+                let coarseLocalClick = singleLeftClick && member == nil && logicalWindow == nil && qtComboChoice == nil
+                    && candidate.source == .center && (relation == .windowRoot || relation == .otherControl)
+                    && hit.map { current in viewport.parentPath?.dropFirst().contains { CFEqual($0, current) } == true } == true
+                    && BackgroundEvents.accessibilityProcessID(element).map { $0 == mapping.pid } != false
                 if expand, status == .success, let current = hit,
                     try canQuerySystemHit(
-                        current, relation: relation, candidate: candidate, pointer: pointer, until: deadline)
+                        current, relation: relation, candidate: candidate, pointer: pointer,
+                        coarseLocalClick: coarseLocalClick, until: deadline)
                 {
                     let system = AXUIElementCreateSystemWide()
                     // Setting timeout on a system-wide object changes this
@@ -326,13 +1016,23 @@ import ApplicationServices
                             systemRelation = "target"
                             hit = systemHit
                             relation = .target
+                        } else if coarseLocalClick, !CFEqual(systemHit, current),
+                            inOriginalWindow(systemHit, pid: mapping.pid),
+                            try relatedControlHit(systemHit, mapping: mapping, frame: frame, until: deadline)
+                        {
+                            systemRelation = "ownedControlPart"
+                            hit = systemHit
+                            relation = .ownedControlPart
                         } else if member == nil, CFEqual(systemHit, current) {
                             systemWindow = CFEqual(systemHit, window)
                             systemRelation = systemWindow ? "originalWindow" : "originalButtonParent"
-                            // The geometry attempt still needs the physical
-                            // original foreground window after the AX query.
-                            coarseForeground = pointer.foregroundWindow(at: candidate.point)
-                            relation = .coarseAncestorWindow
+                            // Even two matching ancestor hits cannot distinguish an
+                            // unpublished mouse receiver in the same local window.
+                            // Keep probing for the leaf or its owned part.
+                            if !coarseLocalClick {
+                                coarseForeground = pointer.foregroundWindow(at: candidate.point)
+                                relation = .coarseAncestorWindow
+                            }
                         } else {
                             differentSystemHit = true
                             systemRelation = "differentElement"
@@ -349,7 +1049,7 @@ import ApplicationServices
                     // A distinct returned element remains a conflict for the
                     // retained service route below.
                 }
-                if expand, candidate.permitsGeometryFallback, let hit,
+                if expand, candidate.permitsGeometryFallback, let ancestor = hit,
                     NativeElementHitEvidence.permitsServiceAncestorProbe(
                         relation, systemStatus: systemStatus, differentSystemHit: differentSystemHit),
                     let process = BackgroundEvents.accessibilityProcessID(member ?? element), process != mapping.pid,
@@ -357,15 +1057,40 @@ import ApplicationServices
                     // this strict parent path. A slow optional read must not
                     // exhaust a second path check. The endpoint proof below
                     // still rechecks live ownership and the exact host.
-                    try (systemStatus != nil && CFEqual(hit, window) || hasCurrentParentPath(to: hit, until: deadline)),
-                    coarseForeground || pointer.foregroundWindow(at: candidate.point),
-                    let recipient = try NativePointerRecipient.coarseServiceHit(
-                        hit, target: member ?? element, nativeWindow: window, host: mapping, point: candidate.point)
+                    try (systemStatus != nil && CFEqual(ancestor, window) || hasCurrentParentPath(to: ancestor, until: deadline)),
+                    let service = try NativePointerRecipient.coarseServiceHit(
+                        ancestor, target: member ?? element, nativeWindow: window, host: mapping, point: candidate.point,
+                        foreground: coarseForeground || pointer.foregroundWindow(at: candidate.point),
+                        singleLeftClick: singleLeftClick, until: deadline)
                 {
-                    relation = .serviceAncestor
-                    serviceRecipient = recipient
+                    switch service {
+                    case .foregroundGeometry(let recipient):
+                        relation = .serviceAncestor
+                        serviceHit = (candidate.point, .serviceAncestorGeometry, recipient)
+                    case .exact(let recipient):
+                        hit = member ?? element
+                        relation = .target
+                        serviceHit = (candidate.point, .exactHit, recipient)
+                    case .passiveCell(let recipient, let cell):
+                        hit = cell
+                        relation = .ownedControlPart
+                        serviceHit = (candidate.point, .ownedControlPart, recipient)
+                    case .otherControl(let control):
+                        hit = control
+                        relation = .otherControl
+                    }
                 }
                 let evidence = NativeElementHitEvidence.result(status, relation: relation)
+                var directDragChild = false
+                if directChildDragDestination != nil, evidence.relation == .windowRoot,
+                    candidate.source == .center || candidate.source == .exposedStrip
+                {
+                    directDragLayout = try directChildDragLayout(candidate.point, mapping: mapping, until: deadline)
+                    if let layout = directDragLayout {
+                        directDragChild = NativeElementHitSelection.uniqueDirectDragChild(
+                            at: candidate.point, selected: layout.frame, siblings: layout.siblings)
+                    }
+                }
                 let originalWindowGeometry = try expand && candidate.permitsGeometryFallback
                     && evidence.relation == .unsupported
                     && pointer.foregroundWindow(at: candidate.point)
@@ -384,6 +1109,7 @@ import ApplicationServices
                         observation["systemWideRelation"] = systemRelation
                         if let systemHitPID { observation["systemWideHitPID"] = systemHitPID }
                     }
+                    if let coveringSibling { observation["coveringSiblingWindow"] = coveringSibling.id }
                     observations.append(observation)
                 }
                 // The coarse ancestor case above and existing background
@@ -395,32 +1121,82 @@ import ApplicationServices
                     ? coarseForeground
                     : candidate.permitsGeometryFallback && evidence.permitsBackgroundGeometry
                         ? pointer.foregroundWindow(at: candidate.point) : true
+                if confirmCoveredActivation, candidate.point == activation, evidence.relation == .otherControl {
+                    activationHit = hit
+                }
+                if searchSiblingExposure, evidence.relation == .otherControl { lastCompetingControl = hit }
                 return .init(
                     evidence: evidence, hit: status == .success ? hit : nil, foreground: foreground,
-                    originalWindowGeometry: originalWindowGeometry)
-            })
+                    originalWindowGeometry: originalWindowGeometry, uniqueDirectDragChild: directDragChild,
+                    confirmedSiblingFrame: coveringSibling?.frame)
+            }
+        var selected = try NativeElementHitSelection.select(
+            candidates, canContinue: canQueryPoint,
+            siblingSearchBounds: searchSiblingExposure ? visible : nil,
+            interiorSearchBounds: searchSiblingExposure ? visible : nil,
+            searchPastOwnedPart: confirmActivationBlocker, query: pointObservation)
+        if kind == .scroll, lockedPoint == nil, let member, let initial = selected, initial.basis == .rejected,
+           let path = viewport.parentPath,
+           AXAccess.read(element, kAXRoleAttribute).value as? String == kAXScrollAreaRole,
+           let provider = BackgroundEvents.accessibilityProcessID(element) {
+            // A host view covering the viewport does not identify the wheel receiver.
+            // A new point must hit that viewport or an independently qualified member.
+            selected = try NativeAnchoredWheelHit.refineViewport(
+                initial, in: visible, member: member, viewport: element, same: CFEqual,
+                coversViewport: { hit in path.contains { CFEqual($0, hit) } },
+                canContinue: canQueryPoint, query: { candidate in
+                    let observation = try pointObservation(candidate)
+                    let originalWindowHit = [.target, .otherControl].contains(observation.evidence.relation)
+                    return (observation.evidence.status, originalWindowHit ? observation.hit : nil)
+                }, belongs: { hit in
+                    try NativeAnchoredWheelHit.contains(hit, anchor: element, provider: provider, timeout: 0.025) {
+                        try RequestDiagnostics.checkCancellation()
+                        return ProcessInfo.processInfo.systemUptime < deadline
+                    }
+                }, role: { AXAccess.read($0, kAXRoleAttribute).value as? String })
+        }
+        if frozen == nil, lockedPoint == nil, let destination = directChildDragDestination,
+            let rejected = selected, rejected.basis == .rejected,
+            rejected.candidate.source == .center, let layout = directDragLayout,
+            let candidate = NativeElementHitSelection.exposedDirectDragChild(
+                avoiding: layout.siblings, in: visible.intersection(layout.frame),
+                coveredCenter: rejected.candidate.point, toward: destination),
+            let alternate = try NativeElementHitSelection.select(
+                [candidate], canContinue: canQueryPoint, query: pointObservation),
+            alternate.basis == .directDragChildGeometry || alternate.basis == .exactHit
+        {
+            selected = alternate
+        }
         guard let selected else {
             throw DriverError("the selected element has no usable pointer point", code: .inputUnavailable)
         }
+        let coveredUIKitActivation = try selected.basis == .exactHit && selected.candidate.point != activation
+            && confirmActivationBlocker()
         if WindowGeometry.inputDiagnosticsEnabled {
             diagnose([
                 "kind": "element_pointer_hit", "window": mapping.id, "frozen": frozen != nil,
                 "basis": selected.basis.rawValue,
-                "selectedPoint": [selected.candidate.point.x, selected.candidate.point.y], "candidates": observations
+                "selectedPoint": [selected.candidate.point.x, selected.candidate.point.y], "candidates": observations,
+                "coveredUIKitActivation": coveredUIKitActivation
             ])
         }
         try RequestDiagnostics.checkCancellation()
         return Sample(
             geometry: Geometry(
                 mapping: mapping, frame: frame, visible: visible, candidate: selected.candidate,
-                serviceRecipient: selected.basis == .serviceAncestorGeometry ? serviceRecipient : nil),
-            selection: selected)
+                serviceRecipient: serviceHit.flatMap {
+                    $0.point == selected.candidate.point && $0.basis == selected.basis ? $0.recipient : nil
+                },
+                wheelPageSize: wheel?.pageSize, usedDirectChildDragGeometry: selected.basis == .directDragChildGeometry),
+            selection: selected, requiresExactElementHit: viewport.requiresExactElementHit,
+            coveredUIKitActivation: coveredUIKitActivation, hasOriginalParentPath: viewport.parentPath != nil)
     }
 
     private func canQuerySystemHit(
         _ hit: AXUIElement, relation: NativeElementHitEvidence.Relation?, candidate: NativeElementHitSelection.Candidate,
-        pointer: NativePointerUnit, until deadline: TimeInterval
+        pointer: NativePointerUnit, coarseLocalClick: Bool, until deadline: TimeInterval
     ) throws -> Bool {
+        if coarseLocalClick { return true } // A system query may independently identify the retained leaf.
         if let member {
             guard candidate.source == .memberCenter,
                 relation == .windowRoot || relation == .otherControl,
@@ -447,12 +1223,10 @@ import ApplicationServices
         if let prepared { return prepared }
         let sampled = try sample(frozen: frozenGeometry)
         // A distinct member is selected by the Python semantic resolver and
-        // guarded by its native fact dependencies. This unit never searches
-        // children or accepts a hit merely because it lies in the rectangle.
+        // guarded by its native fact dependencies. Extra points inside a
+        // viewport still need to hit the selected receiver.
         guard allowsDispatch(sampled) else {
-            throw DriverError(
-                "no sampled pointer point belongs to this native target or its available window route",
-                code: .inputUnavailable)
+            throw sampled.unavailablePointError()
         }
         return sampled.geometry
     }
@@ -473,22 +1247,23 @@ import ApplicationServices
     /// resolver can prove an existing control-part relationship. It grants no
     /// permission to dispatch to that hit or to the owner's rectangle.
     /// Reuse a viewport only within the same synchronous query on this unit.
-    func observedGeometry(in viewport: NativeElementViewport? = nil) throws -> Observation {
-        let value = try sample(in: viewport)
+    func observedGeometry(in viewport: NativeElementViewport? = nil, confirmCoveredActivation: Bool = false)
+        throws -> Observation
+    {
+        let value = try sample(in: viewport, confirmCoveredActivation: confirmCoveredActivation)
         return Observation(
-            geometry: value.geometry, hit: value.hit, basis: value.selection.basis, preparation: value.preparation)
+            geometry: value.geometry, hit: value.hit, basis: value.basis, preparation: value.preparation,
+            coveredUIKitActivation: value.coveredUIKitActivation)
     }
 
     /// The original window may first need to be uncovered. This query never
     /// accepts another control in that window, and dispatch still uses geometry().
     func preparationGeometry(in viewport: NativeElementViewport) throws -> Geometry {
-        let observed = try observedGeometry(in: viewport)
-        guard observed.preparation != .unavailable, !requiresExactElementHit || observed.basis == .exactHit else {
-            throw DriverError(
-                "no sampled pointer point belongs to this native target or its available window route",
-                code: .inputUnavailable)
+        let sampled = try sample(in: viewport)
+        guard sampled.preparation != .unavailable, !requiresExactElementHit || sampled.basis == .exactHit else {
+            throw sampled.unavailablePointError()
         }
-        return observed.geometry
+        return sampled.geometry
     }
 
     func backgroundPreparationAvailable() throws -> Bool {
@@ -499,35 +1274,86 @@ import ApplicationServices
     }
 
     func conditions() throws -> (
-        readiness: NativeReadiness, foreground: Bool, geometry: Bool, route: Bool, hit: AXUIElement?
+        readiness: NativeReadiness, foreground: Bool, geometry: Bool, route: Bool, hit: AXUIElement?,
+        recoveredWheelPoint: Geometry?
     ) {
         let sampled: Sample
         do { sampled = try sample() } catch let error as DriverError
             where error.code == .inputUnavailable || error.code == .unsupportedOperation
-        { return (NativeReadiness([("geometry", "unknown")]), false, false, false, nil) }
+        { return (NativeReadiness([("geometry", "unknown")]), false, false, false, nil, nil) }
         let pointer = pointerUnit(mapping: sampled.geometry.mapping)
         if !allowsDispatch(sampled) {
             let preparable = sampled.preparation == .foreground
             let readiness = NativeReadiness(
-                [(preparable ? "foreground" : "receiver", "no")], preparationAllowed: preparable)
-            return (readiness, pointer.foregroundWindow(at: sampled.geometry.point), true, false, sampled.hit)
+                [(preparable ? "foreground" : "receiver", "no")])
+            return (readiness, pointer.foregroundWindow(at: sampled.geometry.point), true, false, sampled.hit,
+                    sampled.recoveredWheelAlternative ? sampled.geometry : nil)
         }
         let delivery = pointer.resolvedDelivery(nil)
         let foreground = pointer.foregroundWindow(at: sampled.geometry.point),
             route = pointer.ready(at: sampled.geometry.point, kind: kind, delivery: delivery)
         let required = [("receiver", route ? "yes" : "no")]
-        return (NativeReadiness(required), foreground, true, route, sampled.hit)
+        var preparation = [NativePreparationMode]()
+        if !route && BackgroundEvents.capabilities.windowDirectedTransport {
+            if pointer.backgroundPreparationAvailable(kind: kind) { preparation.append(.background) }
+        }
+        let retainedPoint = scrollAnchorRequired && sampled.geometry.candidate.source == .exposedStrip
+            ? sampled.geometry : nil
+        return (NativeReadiness(required, preparationOptions: preparation), foreground, true, route, sampled.hit,
+                retainedPoint)
     }
 
-    private func validate(_ selected: Geometry, check: () throws -> Void) throws {
+    func permitsFrozenDispatch(
+        _ current: Geometry, from selected: Geometry, basis: NativeElementHitSelection.Basis,
+        hit: AXUIElement?, allowWindowTranslation: Bool = false
+    ) -> Bool {
+        // A scroll anchor identifies the receiver. Only an explicitly frozen
+        // geometry locks the frame after a fresh exact hit at the original point.
+        let exactOriginalHit = (kind == .scroll || selected.usedDirectChildDragGeometry || allowWindowTranslation)
+            && hit.map { CFEqual($0, member ?? element) } == true
+        // A size-only change preserves the local encoding for this screen point.
+        // Confirm the same process that owns the directed window route.
+        let allowLocalWheelWindowResize = kind == .scroll && current.mapping.frame != selected.mapping.frame
+            && current.mapping.frame.origin == selected.mapping.frame.origin
+            && basis == .exactHit && exactOriginalHit && frozenGeometry == nil
+            && selected.serviceRecipient == nil && current.serviceRecipient == nil
+            && hit.flatMap(BackgroundEvents.accessibilityProcessID) == selected.mapping.pid
+        return current.permitsFrozenDispatch(
+            from: selected, basis: basis, preservesFrame: frozenGeometry != nil, kind: kind,
+            exactOriginalHit: exactOriginalHit, allowWindowTranslation: allowWindowTranslation,
+            allowLocalWheelWindowResize: allowLocalWheelWindowResize)
+    }
+
+    private func confirmsOriginalClickPointScope(
+        _ frozen: Geometry, mapping: WindowGeometry.WindowMapping, hasParentPath: Bool
+    ) -> Bool {
+        kind == .click && member == nil && logicalWindow == nil && qtComboChoice == nil && frozenGeometry == nil
+            && frozen.serviceRecipient == nil && hasParentPath
+            && mapping.id == frozen.mapping.id && mapping.pid == frozen.mapping.pid
+            && !mapping.frame.isEmpty && !mapping.frame.isInfinite
+    }
+
+    private func validate(
+        _ selected: Geometry, allowWindowTranslation: Bool = false, releasedCenterHit: AXUIElement? = nil,
+        check: () throws -> Void
+    ) throws -> Geometry {
         try check()
         // Once a gesture has selected a point, validate that same point. Never
         // move a second down to a newly discovered candidate after input began.
-        let sampled = try sample(frozen: selected)
-        guard allowsDispatch(sampled), sampled.geometry.permitsFrozenDispatch(
-            from: selected, basis: sampled.selection.basis,
-            requiresExactGeometry: frozenGeometry != nil || kind != .click)
+        let sampled = try sample(frozen: selected, releasedCenterHit: releasedCenterHit)
+        guard allowsDispatch(sampled), permitsFrozenDispatch(
+            sampled.geometry, from: selected, basis: sampled.selection.basis, hit: sampled.hit,
+            allowWindowTranslation: allowWindowTranslation)
         else {
+            let current = sampled.geometry
+            let hit = sampled.selection.observation.evidence
+            if current.serviceRecipient == nil,
+                confirmsOriginalClickPointScope(selected, mapping: current.mapping,
+                    hasParentPath: sampled.hasOriginalParentPath),
+                !current.same(as: selected) || (hit.status == .success && hit.relation == .otherControl)
+            {
+                throw NativeClickPointUnavailable.frozenPointChanged
+            }
             throw DriverError("element pointer geometry changed during the sequence", code: .inputUnavailable)
         }
         if let service = selected.serviceRecipient, sampled.selection.basis != .exactHit,
@@ -535,10 +1361,66 @@ import ApplicationServices
         {
             throw DriverError("the original service no longer confirms the frozen pointer point", code: .inputUnavailable)
         }
+        return sampled.geometry
+    }
+
+    func dragDestinationViewport() throws -> NativeElementViewport {
+        try validatePhysicalWindow()
+        let mapping = try NativeWindowUnit(application: application, window: window).mapping()
+        return try NativeElementViewport.sample(element: element, window: window, mapping: mapping)
+    }
+
+    func dragDestinationPoint(
+        in viewport: NativeElementViewport, retaining point: CGPoint? = nil, requiresConfirmation: Bool = false
+    ) throws -> CGPoint? {
+        let deadline = min(ProcessInfo.processInfo.systemUptime + 0.15, RequestDiagnostics.deadline ?? .infinity)
+        let root = AXUIElementCreateApplication(viewport.mapping.pid)
+        func probe<Value>(_ node: AXUIElement, _ read: () -> Value?) throws -> Value? {
+            try AXMessaging.read(node, until: min(deadline, ProcessInfo.processInfo.systemUptime + 0.05), read)
+        }
+        return try NativeElementHitSelection.dragDestination(
+            in: viewport.clipped, retaining: point, requiresConfirmation: requiresConfirmation,
+            hit: { point, identifyConflict in
+                if !requiresConfirmation && (member != nil || logicalWindow != nil || viewport.parentPath == nil) {
+                    return .unknown
+                }
+                let object = try probe(root) { () -> AXUIElement? in
+                    var result: AXUIElement?
+                    let status = AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &result)
+                    return status == .success ? result : nil
+                }
+                guard let object else { return .unknown }
+                if CFEqual(object, element) { return .target }
+                if CFEqual(object, window) { return .window }
+                guard identifyConflict, member == nil, logicalWindow == nil, let path = viewport.parentPath,
+                    !path.contains(where: { CFEqual($0, object) }) else { return .unknown }
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(object, &pid) == .success, pid == viewport.mapping.pid,
+                    let frame = try probe(object, { controlFrame(object) }), frame.contains(point),
+                    try NativeElementHitSelection.sharesIndependentContentBranch(
+                        object, targetPath: path, same: CFEqual, parent: { node in
+                            guard let role = try probe(node, { AXAccess.read(node, kAXRoleAttribute).value as? String }),
+                                ![kAXWindowRole, kAXSheetRole, "AXPopover"].contains(role)
+                            else { return nil }
+                            return try probe(node) { AXAccess.element(node, kAXParentAttribute) }
+                        }, isContentRoot: { CFEqual($0, window) })
+                else { return .unknown }
+                return .competing(frame)
+            }, windowLayout: { point in
+                // Only the coarse window-hit refinement needs a complete direct-child inventory.
+                guard viewport.parentPath?.count == 2, member == nil, logicalWindow == nil,
+                    try probe(element, { AXAccess.read(element, kAXRoleAttribute).value as? String }) == kAXStaticTextRole
+                else { return nil }
+                return try directChildDragLayout(point, mapping: viewport.mapping, until: deadline)
+            })
+    }
+
+    func checkDragPoint(_ selected: Geometry) throws {
+        _ = try validate(selected, check: RequestDiagnostics.checkCancellation)
     }
 
     func prepare(
-        foreground: Bool, check: @escaping @MainActor () throws -> Void,
+        check: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void
     ) async throws {
         try check()
@@ -558,17 +1440,9 @@ import ApplicationServices
         }
         if !sampled.accepted {
             guard sampled.preparation != .unavailable else {
-                throw DriverError(
-                    "no sampled pointer point belongs to this native target or its available window route",
-                    code: .inputUnavailable)
+                throw sampled.unavailablePointError()
             }
-            guard foreground else {
-                // No background primitive in this unit changes window order.
-                // Record unavailability before Python may choose authorized
-                // foreground preparation; no requested input has been sent.
-                throw NativePreparationUnavailable(
-                    description: "the element hit needs foreground window preparation; no pointer event sent")
-            }
+            throw NativePreparationUnavailable(description: "the original element has no background pointer hit")
         }
         // Occlusion and ordinary preparation use the same exact-window
         // contract, including explicit key preparation for standard documents.
@@ -576,7 +1450,7 @@ import ApplicationServices
         let delivery = pointer.resolvedDelivery(nil)
         do {
             let outcome = try await pointer.prepareWindowContext(
-                foreground: foreground, atNative: selected.point, kind: kind, delivery: delivery, check: check,
+                atNative: selected.point, kind: kind, delivery: delivery, check: check,
                 onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown)
             // Preparation may move the same original window or element. No
             // requested mouse event has been sent, so refresh before admitting
@@ -623,19 +1497,186 @@ import ApplicationServices
         }
     }
 
+    private func chromiumHitQuery(
+        _ selected: Geometry, guardOperation: @escaping @MainActor () throws -> Void
+    ) -> NativeChromiumHitRefresh<AXUIElement> {
+        let app = AXUIElementCreateApplication(selected.mapping.pid)
+        AXUIElementSetMessagingTimeout(app, Float(NativeChromiumHitRefresh<AXUIElement>.pointQueryTimeout))
+        return NativeChromiumHitRefresh<AXUIElement>(
+            point: selected.point, frame: selected.frame, window: selected.mapping.frame, same: CFEqual,
+            hit: { point in
+                try guardOperation()
+                var node: AXUIElement?
+                return AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &node) == .success ? node : nil
+            }, bounds: controlFrame)
+    }
+
+    private func rejectedChromiumHit(_ observation: Observation) -> Bool {
+        guard observation.basis == .rejected, observation.preparation == .unavailable, member == nil,
+            qtComboChoice == nil, observation.geometry.serviceRecipient == nil, let other = observation.hit
+        else { return false }
+        return [element, other].allSatisfy { object in
+            inOriginalWindow(object, pid: observation.geometry.mapping.pid)
+                && NativeProviderTextValueEvidence.nodeID(AXAccess.read(object, "ChromeAXNodeId").value as? String) != nil
+        }
+    }
+
+    func refreshRejectedClick(_ initial: Observation, guardOperation: @escaping @MainActor () throws -> Void)
+        async throws -> Observation {
+        guard rejectedChromiumHit(initial) else { return initial }
+        let selected = initial.geometry
+        let query = chromiumHitQuery(selected, guardOperation: guardOperation)
+        let live = try await query.confirmInitialHit()
+        try guardOperation()
+        guard let live, try CFEqual(live, element) || relatedControlHit(
+            live, mapping: selected.mapping, frame: selected.frame, until: ProcessInfo.processInfo.systemUptime + 0.025)
+        else { return initial }
+        // Re-read geometry after suspension. A hit only permits a new sample;
+        // all normal target, viewport and execution checks still apply.
+        return try observedGeometry()
+    }
+
+    func discoverClippedButtonPoint(
+        _ initial: Observation, sharing: WindowSharing, check: @escaping @MainActor () throws -> Void
+    ) async throws -> Observation {
+        let geometry = initial.geometry
+        guard logicalWindow == nil, rejectedChromiumHit(initial),
+            AXAccess.read(element, kAXRoleAttribute).value as? String == kAXButtonRole
+        else { return initial }
+        let points = try await NativeButtonImagePoints.read(unit: self, geometry: geometry, sharing: sharing, check: check)
+        let until = ProcessInfo.processInfo.systemUptime + 0.45
+        for (index, point) in points.enumerated() {
+            try check()
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now < until else { break }
+            let pointDeadline = now + (until - now) / Double(points.count - index)
+            let hint = Geometry(mapping: geometry.mapping, frame: geometry.frame, visible: geometry.visible,
+                                candidate: .init(point: point, source: .imageInterior))
+            let query = chromiumHitQuery(hint, guardOperation: check)
+            guard let hit = try await query.confirmInitialHit(until: pointDeadline),
+                try CFEqual(hit, element) || relatedControlHit(hit, mapping: geometry.mapping, frame: geometry.frame,
+                    until: until) else { continue }
+            let current = try viewport()
+            guard current.mapping.id == geometry.mapping.id, current.mapping.pid == geometry.mapping.pid,
+                current.mapping.frame == geometry.mapping.frame, current.frame == geometry.frame,
+                current.clipped.contains(point) else { return try observedGeometry(in: current) }
+            let value: Sample
+            do { value = try sample(frozen: hint, in: current) }
+            catch is NativeChromiumPointDisputed { continue }
+            if value.basis == .exactHit || value.basis == .ownedControlPart {
+                return Observation(geometry: value.geometry, hit: value.hit, basis: value.basis, preparation: value.preparation)
+            }
+        }
+        return initial
+    }
+
+    private func chromiumDoubleClickRefresh(
+        _ selected: Geometry, guardOperation: @escaping @MainActor () throws -> Void,
+        resolvedHit: @escaping (AXUIElement) -> Void
+    ) async throws -> (NativePointerEvents.ReleasedHitCheck, NativeChromiumBufferedPress?) {
+        let query = chromiumHitQuery(selected, guardOperation: guardOperation)
+        let preferred = try await query.calibrate()
+        let target = member ?? element
+        // A cached original reply cannot distinguish two independent buttons
+        // at the same point. Sample their retained geometry before first-down
+        // so this optional discovery cannot consume the second-press interval.
+        var requiresRendererReply = false
+        if AXAccess.read(target, kAXRoleAttribute).value as? String == kAXButtonRole {
+            if preferred != nil {
+                requiresRendererReply = true
+            } else if let parent = AXAccess.element(target, kAXParentAttribute),
+                let siblings = AXAccess.elements(parent, kAXChildrenAttribute, limit: 32)
+            {
+                let cutoff = ProcessInfo.processInfo.systemUptime + 0.04
+                for sibling in siblings where !CFEqual(sibling, target) {
+                    try guardOperation()
+                    guard ProcessInfo.processInfo.systemUptime < cutoff else { break }
+                    if AXAccess.read(sibling, kAXRoleAttribute).value as? String == kAXButtonRole,
+                        controlFrame(sibling)?.contains(selected.point) == true
+                    {
+                        requiresRendererReply = true
+                        break
+                    }
+                }
+            }
+        }
+        let needsFreshButtonHit = requiresRendererReply
+        let buffered: NativeChromiumBufferedPress?
+        if needsFreshButtonHit, let preferred {
+            buffered = NativeChromiumBufferedPress { deadline in
+                let hit = try await query.bufferedCenterHit(preferred: preferred, deadline: deadline)
+                let original = try hit.map {
+                    try CFEqual($0, target) || relatedControlHit($0, mapping: selected.mapping, frame: selected.frame,
+                                                                until: deadline)
+                } ?? false
+                if WindowGeometry.inputDiagnosticsEnabled {
+                    diagnose(["kind": "chromium_buffered_second_press", "window": selected.mapping.id,
+                              "witnessedCenter": hit != nil, "confirmedOriginal": original])
+                }
+                guard original, let hit else { return false }
+                resolvedHit(hit)
+                return true
+            }
+        } else { buffered = nil }
+        return ({ deadline, firstPressCheckDuration in
+            let began = ProcessInfo.processInfo.systemUptime
+            var retainedCenterHitSource: NativeChromiumHitRefresh<AXUIElement>.CenterReplySource?
+            let outcome = try await query.refresh(isCompetingButton: { hit, limit in
+                guard !CFEqual(hit, target) else { return false }
+                try guardOperation()
+                var pid: pid_t = 0
+                let remaining = limit - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0, AXUIElementGetPid(hit, &pid) == .success, pid == selected.mapping.pid,
+                    AXUIElementSetMessagingTimeout(hit, Float(min(0.006, remaining / 6))) == .success
+                else { return false }
+                defer { AXMessaging.configure(hit) }
+                guard AXAccess.read(hit, kAXRoleAttribute).value as? String == kAXButtonRole,
+                    ProcessInfo.processInfo.systemUptime < limit,
+                    let owner = AXAccess.element(hit, kAXWindowAttribute), CFEqual(owner, window),
+                    ProcessInfo.processInfo.systemUptime < limit,
+                    controlFrame(hit) == selected.frame
+                else { return false }
+                let ownerBudget = limit - ProcessInfo.processInfo.systemUptime
+                guard ownerBudget > 0,
+                    AXUIElementSetMessagingTimeout(owner, Float(min(0.006, ownerBudget))) == .success
+                else { return false }
+                defer { AXMessaging.configure(owner) }
+                return BackgroundEvents.nativeWindowID(owner) == selected.mapping.id
+            }, preferred: preferred, deadline: deadline,
+                firstPressCheckDuration: firstPressCheckDuration) { hit, source in
+                retainedCenterHitSource = source
+                resolvedHit(hit)
+            }
+            if WindowGeometry.inputDiagnosticsEnabled {
+                diagnose(["kind": "chromium_released_hit", "window": selected.mapping.id, "phase": outcome.rawValue,
+                          "durationMs": (ProcessInfo.processInfo.systemUptime - began) * 1000,
+                          "firstPressCheckMs": firstPressCheckDuration.map { $0 * 1000 } as Any? ?? NSNull(),
+                          "calibratedHit": preferred != nil,
+                          "canBufferSecondPress": buffered != nil,
+                          "retainedCenterHit": retainedCenterHitSource != nil,
+                          "retainedCenterHitSource": retainedCenterHitSource?.rawValue as Any? ?? NSNull()])
+            }
+            if buffered != nil && outcome != .rendererHitChanged { throw NativeChromiumBufferedPress.MissingReply() }
+            try outcome.checkSecondPress(requiresRendererReply: needsFreshButtonHit)
+        }, buffered)
+    }
+
     func deliver(
         _ request: NativePointerIntent, check: @escaping @MainActor () throws -> Void,
         guardOperation: @escaping @MainActor () throws -> Void, onDispatch: () throws -> Void,
         onPosted: () -> Void, onCleanupUnknown: @escaping @MainActor () -> Void, delivery: NativeClickDelivery? = nil,
         onPreparation: @escaping @MainActor (String) -> Void = { _ in },
         onNativePreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
-        preparedGeometry: Geometry? = nil
+        clickPreparation: NativeClickWindowPreparation? = nil,
+        willPostPointerPreparation: ((String) throws -> Void)? = nil,
+        clickRead: NativeChromiumWindowRead.ClickScope? = nil,
+        onPairedGestureDelivered: (() -> Void)? = nil
     ) async throws {
         guard request.kind == kind, request.start == nil, request.end == nil else {
             throw DriverError("element pointer contract requires its original addressed intent", code: .invalidRequest)
         }
         try check()
-        let selected = try geometry(prepared: preparedGeometry)
+        let selected = try geometry(prepared: clickPreparation?.elementGeometry)
         let pointer = pointerUnit(mapping: selected.mapping)
         let cellContinuation: NativeCellPointerContinuation?
         if request.kind == .click, request.button == "left", request.count == 2, member == nil,
@@ -649,12 +1690,45 @@ import ApplicationServices
                 return try cell.resolve(at: point)
             }
         }
+        var releasedCenterHit: AXUIElement?
+        let refreshReleasedHit: NativePointerEvents.ReleasedHitCheck?
+        let bufferedSecondPress: NativeChromiumBufferedPress?
+        if request.kind == .click, request.count == 2, cellContinuation == nil, selected.serviceRecipient == nil,
+            BackgroundEvents.accessibilityProcessID(member ?? element) == selected.mapping.pid,
+            NativeProviderTextValueEvidence.nodeID(AXAccess.read(member ?? element, "ChromeAXNodeId").value as? String) != nil
+        {
+            (refreshReleasedHit, bufferedSecondPress) = try await chromiumDoubleClickRefresh(selected, guardOperation: guardOperation) {
+                releasedCenterHit = $0
+            }
+        } else { (refreshReleasedHit, bufferedSecondPress) = (nil, nil) }
+        let initialViewport = selected.wheelPageSize ?? selected.visible.size
+        var wheelViewport = initialViewport
+        let checkPositionedClick: (() throws -> WindowGeometry.WindowMapping)?
+        if kind == .click, request.count == 1, pointer.pointerRequirement == .contentReceiver,
+            member == nil, frozenGeometry == nil, qtComboChoice == nil,
+            !requiresExactElementHit, logicalWindow.map({ CFEqual($0, window) }) != false
+        {
+            checkPositionedClick = { try validate(selected, allowWindowTranslation: true, check: check).mapping }
+        } else { checkPositionedClick = nil }
+        let refreshWheel: (() -> NativePointerEvents.WheelGeometry)?
+        if let direction = request.direction, let pages = request.pages {
+            refreshWheel = { (direction, pages, wheelViewport) }
+        } else { refreshWheel = nil }
         try await pointer.deliver(
-            request, from: selected.point, to: nil, viewport: selected.visible.size,
-            check: { try validate(selected, check: check) }, guardOperation: guardOperation,
+            request, from: selected.point, to: nil, viewport: initialViewport,
+            check: {
+                let hit = releasedCenterHit
+                releasedCenterHit = nil
+                let current = try validate(selected, releasedCenterHit: hit, check: check)
+                if request.kind == .scroll { wheelViewport = current.wheelPageSize ?? current.visible.size }
+            }, guardOperation: guardOperation,
             onDispatch: onDispatch, onPosted: onPosted,
             onCleanupUnknown: onCleanupUnknown, delivery: delivery,
             onPreparation: onPreparation, onNativePreparation: onNativePreparation,
-            confirmedService: selected.serviceRecipient, continueSecondClick: continueSecondClick)
+            confirmedService: selected.serviceRecipient, continueSecondClick: continueSecondClick,
+            refreshReleasedHit: refreshReleasedHit, bufferedSecondPress: bufferedSecondPress,
+            clickPreparation: clickPreparation, willPostPointerPreparation: willPostPointerPreparation,
+            liveWheelGeometry: refreshWheel, checkPositionedElementClick: checkPositionedClick,
+            clickRead: clickRead, onPairedGestureDelivered: onPairedGestureDelivered)
     }
 }

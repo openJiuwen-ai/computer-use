@@ -70,7 +70,7 @@ class Computer:
     def point(self, at: Point) -> Target: ...
 
     # For click/scroll, pass either at or target. An Element supplies its center.
-    # On macOS, clicking an App image point or Element brings its window forward as needed and clicks in the same call.
+    # On macOS and Windows, clicking an App image point or Element brings its window forward as needed in the same call.
     # A desktop image point clicks what is on screen there. Use point() for screenshot pixels.
     # Current macOS, Windows and X11/XTEST drivers take bare tuples in native screen coordinates.
     def click(

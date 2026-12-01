@@ -7,12 +7,9 @@ import ApplicationServices
 @MainActor enum BuildNativePointerFocusRoutePass {
     static func run(_ context: NativeRouteContext, target: NativePointerFocusUnit.TargetKind) throws -> SelectedNativeRoute {
         let contract = context.resolved.contract
-        let op = context.operation
         let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
-        let foreground = context.command.foreground
-        let id = context.command.primitiveID
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
 
@@ -30,12 +27,8 @@ import ApplicationServices
             application: selected.application, window: selected.window, element: selected.element,
             receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor, targetKind: target)
         return .prepare {
-            if foreground {
-                if try !unit.backgroundPreparationAvailable() { try op.recordBackgroundMechanismUnavailable(id) }
-                try op.requireForegroundPreparation(id)
-            }
             try await unit.prepare(
-                intent: intent, foreground: foreground, check: checkBoundary, onPreparation: receipt.recordPreparation,
+                intent: intent, check: checkBoundary, onPreparation: receipt.recordPreparation,
                 onCleanupUnknown: receipt.recordCleanupUnknown)
             receipt.detail = "Editor pointer focus prepared; no requested text or key was sent."
             receipt.confirmation = "confirmed"
