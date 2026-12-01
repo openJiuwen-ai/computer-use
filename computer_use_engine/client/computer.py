@@ -174,7 +174,7 @@ class Computer:
 
     @synchronous
     def click(self, options=None, *, at=None, target=None):
-        """Click a screen point, or on macOS expose the target window and click its point or element."""
+        """Click a screen point, or on macOS and Windows expose the target window and click its point or element."""
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)

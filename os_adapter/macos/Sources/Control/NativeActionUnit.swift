@@ -8,15 +8,47 @@ import ApplicationServices
 /// An observed local popup retains its own context and uses the addressed action.
 extension NativeElementControl {
     struct ActionFacts {
-        enum DocumentEvidence { case standard(any NativeActionDocumentInput), other, unknown }
+        enum DocumentEvidence { case standard(any NativeActionDocumentInput), windowClose(AXUIElement), other, unknown }
         let role: String?
         let actions: [NativeAction.Item]?
         let enabled: Bool?
         let applicationMenuContext: Bool
         let foreground: Bool
+        var submenu: @MainActor () -> Bool? = { nil }
+        // Only an explicit, resolved window AXRaise needs a desktop-order proof.
+        var windowRaiseObservation: (@MainActor () -> NativeWindowOrder.RaiseObservation)?
+        var displayFieldPress = false
+
+        @MainActor var ordinaryClickAction: String? {
+            guard let actions else { return nil }
+            let names = actions.filter(\.permitsInferredClick).map(\.name)
+            if names.contains(kAXPressAction) {
+                if role == kAXCellRole || role == kAXTextFieldRole && !displayFieldPress { return nil }
+                return kAXPressAction
+            }
+            if role == kAXMenuItemRole, names.filter({ $0 == "AXPick" }).count == 1, submenu() == false { return "AXPick" }
+            if [kAXPopUpButtonRole, kAXMenuButtonRole, kAXComboBoxRole].contains(role ?? ""), names.contains(kAXShowMenuAction) {
+                return kAXShowMenuAction
+            }
+            return nil
+        }
+
+        @MainActor var openMenuAction: String? {
+            if actions?.contains(where: { $0.name == kAXShowMenuAction }) == true { return kAXShowMenuAction }
+            if actions?.contains(where: { $0.name == kAXPressAction }) == true, submenu() == true { return kAXPressAction }
+            return nil
+        }
+
+        var clippedTextPress: NativeClippedTextPress?
+        var tabGroup: AXUIElement?
         var focusWritable: Bool = false
+        var windowCloseCandidate: AXUIElement?
         var documentEvidence = DocumentEvidence.unknown
         var hasObservedDocumentSurface = false
+        var windowCloseOwner: AXUIElement? {
+            if case .windowClose(let value) = documentEvidence { return value }
+            return nil
+        }
         var document: (any NativeActionDocumentInput)? {
             if case .standard(let value) = documentEvidence { return value }
             return nil
@@ -28,13 +60,26 @@ extension NativeElementControl {
         var qtComboChoice: NativeQtComboChoice? = nil
         var qtPopupOpener: NativeQtPopupOpener? = nil
 
+        func permitsAction(_ name: String) -> Bool {
+            enabled != false || name == kAXPressAction && displayFieldPress
+        }
+
+        func permitsDisplayFieldClick(_ name: String) -> Bool {
+            name == kAXPressAction && displayFieldPress
+        }
+
+        func enabledForAction(_ name: String) -> Bool? {
+            permitsAction(name) ? enabled.map { _ in true } : false
+        }
+
         /// Ordinary physical windows are now resolved from the stable scope,
         /// rather than retained AXWindow ancestors. Only a document-dependent
         /// action asks for this evidence; explicit logical surfaces retain their
         /// original classification and never fall through to a parent document.
         @MainActor func resolvingDocument(
             _ resolve: () throws -> NativeFixedInputWindow?,
-            subrole: (AXUIElement) -> String? = { AXAccess.read($0, kAXSubroleAttribute).value as? String }
+            subrole: (AXUIElement) -> String? = { AXAccess.read($0, kAXSubroleAttribute).value as? String },
+            closeButton: (AXUIElement) -> AXUIElement? = { AXAccess.element($0, kAXCloseButtonAttribute) }
         ) throws -> Self {
             guard case .unknown = documentEvidence, !hasObservedDocumentSurface, !applicationMenuContext,
                 actions?.contains(where: { $0.name == kAXPressAction }) == true,
@@ -42,8 +87,18 @@ extension NativeElementControl {
                 let value = subrole(fixed.window), !value.isEmpty
             else { return self }
             var result = self
-            result.documentEvidence = value == kAXStandardWindowSubrole
-                ? .standard(NativeDocumentContext(application: fixed.application, window: fixed.window)) : .other
+            if value != kAXStandardWindowSubrole {
+                result.documentEvidence = .other
+            } else if let candidate = windowCloseCandidate,
+                closeButton(fixed.window).map({ CFEqual($0, candidate) }) == true
+            {
+                // The standard close control addresses its owning window.
+                // A document responder-chain press can be prepared separately.
+                result.documentEvidence = .windowClose(fixed.window)
+            } else {
+                result.documentEvidence = .standard(
+                    NativeDocumentContext(application: fixed.application, window: fixed.window))
+            }
             return result
         }
 
@@ -51,6 +106,16 @@ extension NativeElementControl {
             NativeActionDocumentPolicy.preparation(
                 action: action, exactStandardWindow: document != nil,
                 otherDocument: try action == kAXPressAction && document?.focus() == .other)
+        }
+
+        func requireWindowClosePress(relationChecked: Bool = false) throws {
+            let closeControl = relationChecked ? windowCloseCandidate : windowCloseOwner
+            guard closeControl != nil, NativeAction.matches(actions, name: kAXPressAction, description: nil) else {
+                throw DriverError("the original window close control changed", code: .staleTarget)
+            }
+            guard permitsAction(kAXPressAction) else {
+                throw DriverError("the original window close control is disabled", code: .inputUnavailable)
+            }
         }
     }
 
@@ -67,20 +132,59 @@ extension NativeElementControl {
         } else {
             actions = try declaredActions(target.element)
         }
+        let explicitRaise = explicitRequest != nil && actions?.first?.name == kAXRaiseAction
+        let actionRole = explicitRaise ? role ?? target.role : role
         var facts = ActionFacts(
-            role: role, actions: actions,
-            enabled: (inspection.attribute(target.element, kAXEnabledAttribute) as? NSNumber)?.boolValue,
+            role: actionRole, actions: actions,
+            enabled: AXAccess.enabled(target.element),
             applicationMenuContext: registry.isApplicationMenuScope(target.scope, owner: target.application),
             foreground: BackgroundTarget(target.application).isForeground)
-        if [kAXMenuButtonRole, kAXPopUpButtonRole, kAXComboBoxRole].contains(role ?? "") {
-            let identifier = inspection.attribute(target.element, kAXIdentifierAttribute) as? String
+        if explicitRaise, actionRole == kAXWindowRole {
+            facts.windowRaiseObservation = {
+                let owner = target.application.processIdentifier
+                let mapped = BackgroundEvents.readNativeWindowID(target.element)
+                let original = mapped.status == 0 && mapped.id != kCGNullWindowID ? mapped.id : nil
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                let focused = front == owner ? NativeForegroundWindow.focused(owner) : nil
+                let order = NativeWindowOrder.snapshot()
+                let evidence = NativeWindowOrder.RaiseObservation(
+                    owner: owner, original: original, frontOwner: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    focused: focused?.id, sameFocusedObject: focused.map { CFEqual(target.element, $0.element) } ?? false,
+                    windows: order)
+                diagnose(["kind": "native_window_raise_observation", "pid": owner,
+                          "targetWindowID": original as Any? ?? NSNull(), "mappingStatus": mapped.status as Any? ?? NSNull(),
+                          "frontPID": evidence.frontOwner as Any? ?? NSNull(), "focusedWindowID": focused?.id as Any? ?? NSNull(),
+                          "sameFocusedObject": evidence.sameFocusedObject, "rank": evidence.rank as Any? ?? NSNull(),
+                          "firstWindowID": order?.first?.id as Any? ?? NSNull(), "firstPID": order?.first?.pid as Any? ?? NSNull(),
+                          "result": evidence.refusal ?? "confirmed"])
+                return evidence
+            }
+        } else if explicitRaise, actionRole?.isEmpty != false || actionRole == kAXUnknownRole {
+            throw DriverError("cannot establish whether the declared AXRaise raises a window", code: .inputUnavailable)
+        }
+        if explicitRequest == nil, role == kAXMenuItemRole || role == kAXMenuBarItemRole,
+           actions?.contains(where: { $0.name == "AXPick" || $0.name == kAXPressAction }) == true {
+            facts.submenu = { NativeMenuCommandPolicy.hasSubmenu(target.element) }
+        }
+        if NativeQtPopupOpener.roles.contains(role ?? "") {
             let openerActions = try explicitRequest == nil ? actions : declaredActions(target.element)
-            facts.qtPopupOpener = NativeQtPopupOpener.query(role: role, identifier: identifier, actions: openerActions)
+            facts.qtPopupOpener = NativeQtPopupOpener.query(
+                opener: target.element, role: role, actions: openerActions, process: target.application.processIdentifier)
         }
         // AXPress can resolve a nil-target AppKit action through the key/main
         // document, even though the AX object itself is addressed exactly.
         // Other explicit actions retain their independent object semantics.
         if explicitRequest != nil && actions?.first?.name != kAXPressAction { return facts }
+        if !facts.applicationMenuContext, actions?.contains(where: { $0.name == kAXPressAction }) == true {
+            facts.displayFieldPress = try NativeDisplayField.sample(
+                target.element, role: role, enabled: facts.enabled, declaredPress: true)
+            facts.tabGroup = NativeToggleClickPolicy.tabGroup(of: target.element, role: role)
+            if explicitRequest == nil, role == kAXButtonRole,
+                inspection.attribute(target.element, kAXSubroleAttribute) as? String == kAXCloseButtonSubrole
+            {
+                facts.windowCloseCandidate = target.element
+            }
+        }
         let observedWindow = target.observedInteractionSurface
         facts.hasObservedDocumentSurface = observedWindow != nil
         if let window = observedWindow,
@@ -94,6 +198,7 @@ extension NativeElementControl {
             }
         }
         if explicitRequest != nil { return facts }
+        facts.clippedTextPress = NativeClippedTextPress.sample(target.element, role: role, actions: actions)
         facts.focusWritable = AXAccess.writable(target.element, kAXFocusedAttribute).value == true
         // Qt owns its two-path popup proof. A nil generic nested surface is
         // not absence of the original window in the retained observation path.
@@ -114,10 +219,10 @@ extension NativeElementControl {
         return facts
     }
 
-    func executeNativeAction(
-        _ ref: String, action: String, description: String?, explicitRequest: String? = nil,
-        onDispatch: @MainActor () throws -> Void, onReturned: @MainActor () -> Void = {}
-    ) throws {
+    private func validateNativeAction(
+        _ ref: String, action: String, description: String?, explicitRequest: String?,
+        requirement: NativeClickContract.ActionRequirement?
+    ) throws -> (target: Target, facts: ActionFacts, background: BackgroundTarget) {
         let target = try inputTarget(ref)
         let facts = try nativeActionFacts(ref, explicitRequest: explicitRequest)
         guard !facts.applicationMenuContext else {
@@ -131,20 +236,61 @@ extension NativeElementControl {
         guard matches else {
             throw DriverError("the selected native action is no longer declared", code: .inputUnavailable)
         }
+        // A provider role can change after route selection. A real window is
+        // handled by observation before preparation; never send it AXRaise here.
+        guard facts.windowRaiseObservation == nil else {
+            throw DriverError("an addressed action cannot raise a window over the user's window", code: .inputUnavailable)
+        }
         let background = BackgroundTarget(target.application)
-        try inspection.requireEnabled(target.element)
+        guard facts.permitsAction(action) else { throw DriverError("element is disabled", code: .inputUnavailable) }
+        switch requirement {
+        case .ordinaryElementClick:
+            guard facts.ordinaryClickAction == action else {
+                throw NativeRouteUnavailable(description: "the control no longer declares the selected primary click")
+            }
+        case .exposedTextRow(let row):
+            guard action == kAXPressAction, CFEqual(target.element, row.element), row.exposure() == true else {
+                throw DriverError("the original selectable row is no longer exposed for AXPress", code: .inputUnavailable)
+            }
+        case .displayField:
+            guard facts.permitsDisplayFieldClick(action) else {
+                throw DriverError(
+                    "the original display field no longer offers an editor-opening press", code: .inputUnavailable)
+            }
+        case .tabGroup(let original):
+            guard action == kAXPressAction, let current = facts.tabGroup, CFEqual(current, original) else {
+                throw DriverError(
+                    "the original tab no longer belongs to its enabled tab group", code: .inputUnavailable)
+            }
+        case .windowCloseButton:
+            guard action == kAXPressAction, facts.windowCloseCandidate != nil else {
+                throw DriverError("the original window close control changed", code: .staleTarget)
+            }
+        case nil: break
+        }
         try inspection.validateTargetIdentity(target)
         try background.validate(input: true)
         try RequestDiagnostics.checkCancellation()
+        return (target, facts, background)
+    }
+
+    func executeNativeAction(
+        _ ref: String, action: String, description: String?, explicitRequest: String? = nil,
+        requirement: NativeClickContract.ActionRequirement? = nil, diagnosticWindow: CGWindowID? = nil,
+        onDispatch: @MainActor () throws -> Void, onReturned: @MainActor () -> Void = {}
+    ) throws {
+        let (target, facts, background) = try validateNativeAction(
+            ref, action: action, description: description, explicitRequest: explicitRequest, requirement: requirement)
         let before =
             [kAXCheckBoxRole, kAXRadioButtonRole].contains(facts.role ?? "") && action == kAXPressAction
             ? NativeTogglePress.value(inspection.attribute(target.element, kAXValueAttribute)) : nil
         try onDispatch()  // Final window guard and barrier BEFORE the native call.
         var called = false
-        let status = AXMessaging.performAction(target.element, action as CFString, onCall: { called = true })
-        onReturned()
+        let status = AXMessaging.performAction(
+            target.element, action as CFString, window: diagnosticWindow, onCall: { called = true })
+        if called { onReturned() }
         guard status == .success else {
-            if called, NativeTogglePress.mayConfirm(status),
+            if called, requirement == nil || requirement == .ordinaryElementClick, NativeTogglePress.mayConfirm(status),
                 NativeTogglePress.canObserve(action: action, role: facts.role, before: before), let role = facts.role,
                 let before
             {
@@ -157,9 +303,33 @@ extension NativeElementControl {
                     return NativeTogglePress.value(inspection.attribute(target.element, kAXValueAttribute))
                 }
             }
-            throw DriverError(
-                "native action returned AX error \(status.rawValue); effect unknown, not retried",
-                code: .executionUnknown, effect: .possible)
+            throw Self.unknownActionResult(
+                status, invokedMenuOpen: called && action == kAXShowMenuAction && explicitRequest == nil)
         }
+    }
+
+    func executePendingMenuOpen(
+        _ ref: String, onDispatch: NativeUnitBoundary.Dispatch, onReturned: @MainActor () -> Void,
+        whilePending: @MainActor (_ isPending: @escaping @MainActor () -> Bool) async -> Void
+    ) async throws {
+        let target = try inputTarget(ref)
+        let (status, called) = try await AXMessaging.performPendingMenuAction(
+            target.element, validate: {
+                let (current, _, _) = try validateNativeAction(
+                    ref, action: kAXShowMenuAction, description: nil, explicitRequest: nil, requirement: nil)
+                guard CFEqual(target.element, current.element) else {
+                    throw DriverError("the original menu opener changed before dispatch", code: .staleTarget)
+                }
+            }, beforeCall: onDispatch, whilePending: whilePending)
+        guard called else { throw NativeRouteUnavailable(description: "The native menu action was not started.") }
+        onReturned()
+        guard status == .success else { throw Self.unknownActionResult(status, invokedMenuOpen: true) }
+    }
+
+    private static func unknownActionResult(_ status: AXError, invokedMenuOpen: Bool) -> DriverError {
+        DriverError(
+            "native action returned AX error \(status.rawValue); effect unknown, not retried",
+            code: .executionUnknown, effect: .possible,
+            nativeMenuOpenStatus: invokedMenuOpen && status == .cannotComplete ? status : nil)
     }
 }

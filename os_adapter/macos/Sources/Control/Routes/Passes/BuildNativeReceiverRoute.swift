@@ -13,8 +13,6 @@ import ApplicationServices
         let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
-        let foreground = context.command.foreground
-        let id = context.command.primitiveID
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
 
@@ -33,13 +31,9 @@ import ApplicationServices
             application: selected.application, window: selected.window, element: selected.element,
             receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor)
         return .prepare {
-            if foreground {
-                try op.requireForegroundPreparation(id)
-            }
             try await unit.prepare(
-                foreground: foreground, check: { try unit.validate(receiverContract, check: checkBoundary) },
-                ready: { try unit.readiness().ready }, onPreparation: receipt.recordPreparation,
-                onCleanupUnknown: receipt.recordCleanupUnknown)
+                check: { try unit.validate(receiverContract, check: checkBoundary) },
+                ready: { try unit.readiness().ready }, onPreparation: receipt.recordPreparation)
             receipt.detail = "Native receiver context confirmed; inspect editing capability before sending text."
             receipt.confirmation = "confirmed"
         }

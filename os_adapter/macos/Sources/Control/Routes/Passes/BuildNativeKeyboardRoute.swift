@@ -18,7 +18,7 @@ import ApplicationServices
         let id = context.command.primitiveID
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
-        let markDispatch = context.boundary.markDispatchInFlight
+        let markDispatch = context.boundary.markDispatchCheckingReceiver
 
         let keyboard = try NativeKeyboardIntent(
             unit: kind, kind: intentKind, parameters: op.request.parameters, foreground: foreground)
@@ -27,6 +27,9 @@ import ApplicationServices
         }
         var unit = try context.access.units.keyboardUnit(
             bound, actuator: contract.actuator, receiver: contract.receiver)
+        if keyboard.kind == .key, unit.windowCommandScope, keyboard.usesWindowCommand() {
+            unit.coldCommand = op.coldWindowCommand
+        }
         unit.originalAddressedElement = contract.node != nil
             && contract.node == op.target["node"] as? String && contract.actuator == nil
             && contract.receiver == nil && !(bound["capture"] is String)
@@ -83,13 +86,7 @@ import ApplicationServices
         }
         if kind == "prepare_receiver" {
             return .prepare {
-                if foreground {
-                    // Fresh same-scope mechanism evidence, not a fabricated failed attempt.
-                    if try unit.backgroundTextTransportUnavailable(keyboard, textPolicy: textPolicy) {
-                        try op.recordBackgroundMechanismUnavailable(id)
-                    }
-                    try op.requireForegroundPreparation(id)
-                }
+                unit.coldCommand?.discard()
                 let anchor: NativeKeyboardBoundaryAnchor?
                 if unconstrained, try unit.ordinaryKeyBoundaryEvidence(keyboard, textPolicy: textPolicy) {
                     anchor = try context.access.scopes.keyboardBoundaryAnchor(
@@ -98,9 +95,15 @@ import ApplicationServices
                 let boundary = scopedBoundary(anchor, phase: "preparation")
                 defer { boundary.report() }
                 try await unit.prepare(
-                    keyboard, replacement: replacement, foreground: foreground, textPolicy: textPolicy,
+                    keyboard, replacement: replacement, textPolicy: textPolicy,
                     check: boundary.check, onPreparation: receipt.recordPreparation,
-                    onCleanupUnknown: receipt.recordCleanupUnknown)
+                    onCleanupUnknown: receipt.recordCleanupUnknown,
+                    onNonRepeatablePreparation: receipt.recordNonRepeatablePreparation)
+                if !foreground, keyboard.kind == .paste, let proof = contract.pasteFocus,
+                    try await NativeChromiumPasteFocus.prepare(proof, unit: unit, check: boundary.check,
+                        onPreparation: receipt.recordNonRepeatablePreparation, onCleanupUnknown: receipt.recordCleanupUnknown) {
+                    op.preparedPasteEditor = proof.editor
+                }
                 receipt.detail = "Keyboard receiver confirmed; no requested input was sent."
                 receipt.confirmation = "confirmed"
             }
@@ -123,6 +126,22 @@ import ApplicationServices
                 localBoundaryEvidence: routeFacts?.localBoundaryEvidence == true,
                 sameKeyboardSurface: routeFacts?.sameKeyboardSurface == true)
             var dispatchUnit = unit
+            if keyboard.kind == .paste {
+                dispatchUnit.preparedPasteEditor = op.preparedPasteEditor
+                if !foreground, let recipient = delivery.processRecipient, let mapping = recipient.localKeyboardWindow,
+                    recipient.window == mapping.id, recipient.pid == unit.application.processIdentifier,
+                    let focus = op.preparedPasteEditor ?? AXAccess.element(
+                        AXUIElementCreateApplication(mapping.pid), kAXFocusedUIElementAttribute),
+                    BackgroundEvents.hostedWebArea(focus, in: mapping, actual: mapping.pid) != nil
+                {
+                    let owner = unit.application
+                    let sharing = context.access.sharing
+                    dispatchUnit.preparePasteVisibility = { onUnconfirmedStop in
+                        try await sharing.preparePasteVisibility(
+                            mapping, owner: owner, onUnconfirmedStop: onUnconfirmedStop)
+                    }
+                }
+            }
             let boundary = scopedBoundary(eligible ? anchor : nil, phase: "dispatch")
             defer { boundary.report() }
             if eligible, let anchor {
@@ -141,14 +160,31 @@ import ApplicationServices
                     }()
                 }
             } else { checkSavePanelPath = nil }
-            let alreadySatisfied = try await dispatchUnit.deliver(
-                keyboard, delivery: delivery, replacement: replacement, prepared: op.preparationConfirmed(id),
-                check: boundary.check,
-                onDispatch: markDispatch, onPosted: receipt.recordAccepted, onPreparation: receipt.recordPreparation,
-                onClipboardRestore: receipt.recordClipboardRestore, onCleanupUnknown: receipt.recordCleanupUnknown,
-                allowsAttachedEditorHandoff: keyboard.kind == .insert && unconstrained && unit.windowCommandScope
-                    && !(bound["capture"] is String),
-                checkSavePanelPath: checkSavePanelPath)
+            let order = keyboard.kind == .insert && !foreground
+                ? NativeMenuWindowOrder.captureText(app: unit.application, window: unit.window, delivery: delivery) : nil
+            var restoredAtCount = 0
+            let outcome: Result<Bool, Error>
+            do {
+                outcome = .success(try await dispatchUnit.deliver(
+                    keyboard, delivery: delivery, replacement: replacement, prepared: op.preparationConfirmed(id),
+                    check: boundary.check,
+                    onDispatch: markDispatch, onPosted: receipt.recordAccepted, onPreparation: receipt.recordPreparation,
+                    onClipboardRestore: receipt.recordClipboardRestore, onCleanupUnknown: receipt.recordCleanupUnknown,
+                    earlierMenu: op.conflictingKeyMenu, allowsAttachedEditorHandoff: keyboard.kind == .insert && unconstrained && unit.windowCommandScope
+                        && !(bound["capture"] is String),
+                    onMenuDuringInsertion: { menu in
+                        if let order, receipt.acceptedCount > restoredAtCount,
+                            await order.afterCompletedInput(receipt, operation: op, observed: menu) {
+                            restoredAtCount = receipt.acceptedCount
+                        }
+                    }, checkSavePanelPath: checkSavePanelPath, pasteObserverBaseline: { op.appChangeInputBaseline }))
+            } catch {
+                outcome = .failure(error)
+            }
+            // A later scalar can fail after the receiver has already opened a
+            // menu. Return the user's window order before propagating the result.
+            if receipt.acceptedCount > restoredAtCount { await order?.afterCompletedInput(receipt, operation: op) }
+            let alreadySatisfied = try outcome.get()
             receipt.detail =
                 alreadySatisfied
                 ? "The complete target text is already empty; no replacement input was sent."

@@ -24,10 +24,10 @@ struct NativeCoordinateMenuPress {
         var visible: (AXUIElement) -> [AXUIElement]? = { AXAccess.elements($0, kAXVisibleChildrenAttribute, limit: 256) }
         var frame: (AXUIElement) -> CGRect? = { WindowGeometry.hint($0)?.frame }
         var enabled: (AXUIElement) -> Bool? = { AXAccess.read($0, kAXEnabledAttribute).value as? Bool }
-        var press: (AXUIElement) -> Bool = {
+        var press: (AXUIElement) -> Bool? = {
             var actions: CFArray?
-            return AXUIElementCopyActionNames($0, &actions) == .success
-                && (actions as? [String])?.contains(kAXPressAction) == true
+            guard AXUIElementCopyActionNames($0, &actions) == .success, let names = actions as? [String] else { return nil }
+            return names.contains(kAXPressAction)
         }
         var pid: (AXUIElement) -> pid_t? = {
             var value: pid_t = 0
@@ -49,14 +49,16 @@ struct NativeCoordinateMenuPress {
     /// Same-process point hit and exact visible forward membership; no fuzzy
     /// nearest-element search, global hit, activation or menu opening.
     @MainActor static func candidate(
-        at point: CGPoint, window: WindowGeometry.WindowMapping, queries q: Queries = Queries()
+        at point: CGPoint, window: WindowGeometry.WindowMapping, forMenuItemAction: Bool = false,
+        queries q: Queries = Queries()
     ) throws -> (element: AXUIElement, menu: AXUIElement)? {
         try RequestDiagnostics.checkCancellation()
         guard var item = q.hit(point, window.pid) else { return nil }
         for _ in 0..<4 {
             let role = q.role(item)
             if role == kAXMenuItemRole { break }
-            guard role == kAXStaticTextRole || role == kAXImageRole, let parent = q.parent(item) else { return nil }
+            guard role == kAXStaticTextRole || role == kAXImageRole,
+                  !forMenuItemAction || q.press(item) == false, let parent = q.parent(item) else { return nil }
             item = parent
         }
         guard q.role(item) == kAXMenuItemRole, q.pid(item) == window.pid,
@@ -64,12 +66,49 @@ struct NativeCoordinateMenuPress {
             let children = q.children(item), children.allSatisfy({
                 let role = q.role($0)
                 return role == kAXStaticTextRole || role == kAXImageRole
-            }), q.press(item), let menu = q.parent(item), q.role(menu) == kAXMenuRole,
+            }), q.press(item) == true, let menu = q.parent(item), q.role(menu) == kAXMenuRole,
             q.pid(menu) == window.pid, q.visible(menu)?.contains(where: { CFEqual($0, item) }) == true,
             q.presented(menu, window)
         else { return nil }
         try RequestDiagnostics.checkCancellation()
         return (item, menu)
+    }
+
+    @MainActor static func actionCandidate(
+        at point: CGPoint, window: WindowGeometry.WindowMapping,
+        requiresTrackingPointer: (AXUIElement) -> Bool, queries: Queries = Queries()
+    ) throws -> (element: AXUIElement, menu: AXUIElement)? {
+        // A caption can own its own AXPress. Only a passive hit can be promoted
+        // to the enclosing item's action. Pointer tracking still uses the enclosing item.
+        guard let found = try candidate(at: point, window: window, forMenuItemAction: true, queries: queries),
+            !requiresTrackingPointer(found.element)
+        else { return nil }
+        return found
+    }
+
+    @MainActor static func needsTrackingPointer(_ element: AXUIElement, in application: NSRunningApplication) -> Bool {
+        NativeMenuCommandPolicy.requiresPointer(
+            application: application, element: element, role: kAXMenuItemRole)
+    }
+
+    /// An accelerator leaf whose command expects a mouse event still uses live
+    /// AppKit tracking. A retained popup image does not make that tracking virtual.
+    @MainActor static func requirePointerTracking(
+        at point: CGPoint, window: WindowGeometry.WindowMapping, requiresTrackingPointer: (AXUIElement) -> Bool,
+        physicalPopup: (CGPoint) -> Bool, physicalPointer: () -> CGPoint?, queries: Queries = Queries()
+    ) throws {
+        guard let found = try candidate(at: point, window: window, queries: queries),
+            requiresTrackingPointer(found.element)
+        else { return }
+        guard physicalPopup(point), let frame = queries.frame(found.element), frame.contains(point) else {
+            throw DriverError(
+                "the selected popup item has no confirmed physical tracking receiver", code: .inputUnavailable)
+        }
+        let cursor = physicalPointer()
+        try NativeMenuUnit.requireTrackingPointer(cursor, in: frame)
+        guard let cursor, physicalPopup(cursor) else {
+            throw DriverError("the physical pointer is outside the original menu popup", code: .inputUnavailable)
+        }
     }
 
     @MainActor static func match(
@@ -78,10 +117,12 @@ struct NativeCoordinateMenuPress {
     ) throws -> Self? {
         guard !attempt.rejectedBeforeDispatch, permits(intent),
             captured.entry.surface.native?.level == Int(CGWindowLevelForKey(.popUpMenuWindow)),
-            let capture = captured.entry.binding["capture"] as? String,
-            let found = try candidate(at: point, window: captured.mapping)
+            let capture = captured.entry.binding["capture"] as? String
         else { return nil }
         let app = captured.entry.surface.native?.application ?? captured.entry.surface.owner
+        guard let found = try actionCandidate(
+            at: point, window: captured.mapping, requiresTrackingPointer: { needsTrackingPointer($0, in: app) })
+        else { return nil }
         return Self(element: found.element, menu: found.menu, application: app, capture: capture,
                     pixels: CGPoint(x: try number(intent.parameters["x"], label: "x"),
                                     y: try number(intent.parameters["y"], label: "y")), windowID: captured.mapping.id,
@@ -99,7 +140,9 @@ struct NativeCoordinateMenuPress {
             throw DriverError("coordinate menu source changed before Press", code: .inputUnavailable)
         }
         let point = try NativePointerUnit(capture: captured).point(pixels)
-        guard let current = try Self.candidate(at: point, window: captured.mapping, queries: queries),
+        guard let current = try Self.actionCandidate(
+            at: point, window: captured.mapping,
+            requiresTrackingPointer: { Self.needsTrackingPointer($0, in: application) }, queries: queries),
             CFEqual(current.element, element), CFEqual(current.menu, menu)
         else { throw DriverError("coordinate menu item changed before Press; no action sent", code: .inputUnavailable) }
     }

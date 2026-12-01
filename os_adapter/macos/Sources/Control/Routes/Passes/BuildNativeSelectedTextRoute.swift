@@ -13,8 +13,6 @@ import ApplicationServices
         let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
-        let foreground = context.command.foreground
-        let id = context.command.primitiveID
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
         let checkSelection = context.boundary.checkSelection
@@ -27,14 +25,54 @@ import ApplicationServices
         else { throw DriverError("native selected-text contract mismatch", code: .invalidRequest) }
         let unit = try context.access.units.selectedTextUnit(
             bound, actuator: contract.actuator, receiver: contract.receiver)
+        if let range = editContract.chromiumRange {
+            guard kind == "native_text_edit", intentKind == "replace",
+                contract.actuator == nil, contract.receiver == nil,
+                !(bound["capture"] is String), let node = context.resolved.binding.node,
+                node == op.target["node"] as? String
+            else { throw DriverError("addressed Chromium range edit contract mismatch", code: .invalidRequest) }
+            return .dispatch {
+                try validateText(text)
+                try checkBoundary()
+                do {
+                    return try await dispatchChromiumRange(receipt) { accepted in
+                        try await NativeChromiumRangeReplacement.deliver(
+                            range, element: unit.element, window: unit.window, application: unit.application,
+                            text: text, onDispatch: context.boundary.markDispatchCheckingReceiver, onPosted: accepted)
+                    }
+                } catch let unavailable as NativeRouteUnavailable {
+                    if receipt.dispatch == "notDispatched", receipt.cleanup == "complete" {
+                        op.recordAddressedRangeEditRefusal()
+                    }
+                    throw unavailable
+                }
+            }
+        }
+        if let range = editContract.webKitRange {
+            guard kind == "native_text_edit", intentKind == (range.replace ? "replace" : "insert"), !text.isEmpty,
+                contract.actuator == nil, contract.receiver == nil,
+                let node = context.resolved.binding.node, node == op.target["node"] as? String
+            else { throw DriverError("addressed WebKit range edit contract mismatch", code: .invalidRequest) }
+            return .dispatch {
+                do {
+                    let edited = try unit.deliverWebKitRange(
+                        range, text: text, check: checkBoundary, onDispatch: markDispatch, onPosted: receipt.recordAccepted)
+                    receipt.detail = edited.detail
+                    receipt.confirmation = edited.verified ? "confirmed" : "unavailable"
+                    return false
+                } catch let unavailable as NativeRouteUnavailable {
+                    if receipt.dispatch == "notDispatched", receipt.cleanup == "complete" {
+                        op.recordAddressedRangeEditRefusal()
+                    }
+                    throw unavailable
+                }
+            }
+        }
         if kind == "prepare_receiver" {
             return .prepare {
-                if foreground {
-                    try op.requireForegroundPreparation(id)
-                }
                 try await unit.prepare(
-                    editContract, text: text, foreground: foreground, check: checkBoundary,
-                    onPreparation: receipt.recordPreparation, onCleanupUnknown: receipt.recordCleanupUnknown)
+                    editContract, text: text, check: checkBoundary,
+                    onPreparation: receipt.recordPreparation)
                 receipt.detail = "Native editor context confirmed; no text was sent."
                 receipt.confirmation = "confirmed"
             }
@@ -60,5 +98,20 @@ import ApplicationServices
             return alreadySatisfied
         }
 
+    }
+
+    static func dispatchChromiumRange(
+        _ receipt: NativeExecutionReceipt,
+        edit: @MainActor (_ accepted: () -> Void) async throws -> NativeElementControl.ActionResult
+    ) async throws -> Bool {
+        let result = try await edit {
+            // The provider has acknowledged the entire, single request even
+            // when the page vetoes the edit or observation is cancelled.
+            receipt.recordAccepted()
+            receipt.dispatch = "dispatched"
+        }
+        receipt.detail = result.detail
+        receipt.confirmation = result.verified ? "confirmed" : "unavailable"
+        return false
     }
 }

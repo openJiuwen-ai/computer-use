@@ -7,8 +7,8 @@ import sys
 
 
 def run(journal, configuration):
-    platform, dispatch, cleanup, confirmation, global_input = json.loads(configuration)
-    capabilities = ["cancel", "requestDedup", "nativeOperations"]
+    platform, dispatch, cleanup, confirmation, global_input, extra_capabilities = json.loads(configuration)
+    capabilities = ["cancel", "requestDedup", "nativeOperations", *extra_capabilities]
     if global_input:
         capabilities.extend(("nativeGlobalInput", "nativePointLocation"))
     for line in sys.stdin:

@@ -49,7 +49,13 @@ if let metadata = try? JSONSerialization.data(
     diagnose(line)
 }
 
-let driver = Driver()
+let pickerStartup: PickerCaptureStartup
+do { pickerStartup = try PickerCaptureStartup(arguments) }
+catch {
+    diagnose(["kind": "picker_setup", "status": "failed", "reason": String(describing: error)])
+    exit(1)
+}
+let driver = Driver(pickerOnly: pickerStartup.enabled)
 
 // Terminal/session hangup must drain input cleanup just like cancellation or
 // EOF. Its default disposition would exit before releasing held input and cleaning up the pointer.
@@ -98,6 +104,7 @@ let terminationSignals = [SIGTERM, SIGINT, SIGHUP].map { number in
         DispatchQueue.main.async {
             NSApplication.shared.setActivationPolicy(.accessory)
             startReading()
+            driver.preparePickerCapture(pickerStartup)
         }
     }
 }

@@ -32,7 +32,7 @@ enum NativeSelectedTextProviderQualification {
         let system: SystemImplementation?
     }
 
-    struct Proof {
+    struct Proof: Equatable {
         let process: NativeProcessIdentity
         let system: SystemImplementation
 
@@ -82,7 +82,7 @@ enum NativeSelectedTextProviderQualification {
         guard let elementID = nodeID(element), let pid = actualPID(element), pid > 0 else { return nil }
         // Match the 40-parent-hop input context observation budget, with fresh
         // provider ancestry for this exact editor at the point of qualification.
-        let maximumParentHops = 40
+        let maximumParentHops = NativeReceiverEvidence.maximumFocusParentHops
         var current = element, seen = [Node]()
         for depth in 0...maximumParentHops {
             try check()
@@ -150,7 +150,7 @@ enum NativeSelectedTextProviderQualification {
             executable: canonical(executable), version: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
     }
 
-    @MainActor static func sample(element: AXUIElement, presenterPID: pid_t) -> Proof? {
+    @MainActor static func sampleSystemWebContent(element: AXUIElement, presenterPID: pid_t) -> Proof? {
         // Ordinary native/same-process objects keep their previous contract and
         // do not acquire a process metadata or ancestry prerequisite.
         guard let actual = BackgroundEvents.accessibilityProcessID(element), actual != presenterPID,

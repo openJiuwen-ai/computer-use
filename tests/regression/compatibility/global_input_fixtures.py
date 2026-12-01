@@ -20,9 +20,10 @@ class PrimitiveConnection(Connection):
         cleanup="complete",
         confirmation="notRequested",
         global_input=True,
+        extra_capabilities=(),
     ):
         script = Path(__file__).resolve().parents[2] / "fixtures/global_input_driver.py"
-        configuration = (platform, dispatch, cleanup, confirmation, global_input)
+        configuration = (platform, dispatch, cleanup, confirmation, global_input, extra_capabilities)
         super().__init__(
             lambda: None,
             {"command": sys.executable, "args": [str(script), str(journal), json.dumps(configuration)]},

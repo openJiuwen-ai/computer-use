@@ -8,13 +8,22 @@ import ApplicationServices
         async throws -> [String: Any]
     {
         let plan = try ResolveNativeCapturePass.run(raw, operation: operation)
-        return try await plan.operation.observe {
-            try scopes.sharing.checkAvailable()
-            switch plan.request.kind {
-            case .window:
-                let captured = try await CollectNativeWindowPixelsPass.run(plan.request, scopes: scopes)
-                return RegisterNativeCapturePointerPass.run(captured, observe: scopes.observePointer)
-            case .desktop: return try await CollectNativeDesktopPixelsPass.run(plan.request, scopes: scopes)
+        switch plan.request.kind {
+        case .window:
+            let captured = try await plan.operation.observeBeforePublication { checkDelivery in
+                try scopes.sharing.checkAvailable()
+                return try await CollectNativeWindowPixelsPass.run(
+                    plan.request, scopes: scopes, checkDelivery: checkDelivery)
+            }
+            if plan.request.confirmRetainedWindow { return captured.result }
+            return RegisterNativeCapturePointerPass.run(captured, observe: scopes.observePointer)
+        case .desktop:
+            return try await plan.operation.observe {
+                try scopes.sharing.checkAvailable()
+                guard !scopes.sharing.pickerOnly else {
+                    throw DriverError("window sharing does not authorize desktop capture", code: .unsupportedOperation)
+                }
+                return try await CollectNativeDesktopPixelsPass.run(plan.request, scopes: scopes)
             }
         }
     }

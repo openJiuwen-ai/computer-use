@@ -29,9 +29,9 @@ import ApplicationServices
                 element.map { CFEqual($0, proof.editor) } == true
             }) != true
         {
-            return NativeReadiness([("receiver", "unknown")])
+            return NativeReadiness([("receiver", "unknown")], preparationOptions: [.background])
         }
-        return NativeReadiness([("receiver", receiver)])
+        return NativeReadiness([("receiver", receiver)], preparationOptions: [.background])
     }
 
     func validate(_ expected: Contract, check: @MainActor () throws -> Void) throws {
@@ -55,8 +55,8 @@ import ApplicationServices
     /// The caller supplies its route-specific readiness and boundary guard.
     /// Selection editing and keyboard delivery must not share a readiness flag.
     func prepare(
-        foreground: Bool, check: @escaping @MainActor () throws -> Void, ready: @escaping @MainActor () throws -> Bool,
-        onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void = {}
+        check: @escaping @MainActor () throws -> Void, ready: @escaping @MainActor () throws -> Bool,
+        onPreparation: @escaping @MainActor (String) -> Void
     ) async throws {
         try check()
         let keyboardWindow = try WindowGeometry.keyboardWindow(window, pid: application.processIdentifier)
@@ -76,12 +76,6 @@ import ApplicationServices
         }
         try validate()
         if try ready() { return }
-        if foreground {
-            let mapping = try NativeWindowUnit(application: application, window: keyboardWindow).mapping()
-            try await ForegroundAssist().prepare(
-                BackgroundTarget(application), window: mapping.id,
-                onAction: { onPreparation("foreground window activation") }, onCleanupUnknown: onCleanupUnknown)
-        }
         let root = AXUIElementCreateApplication(application.processIdentifier)
         if AXAccess.element(root, kAXFocusedWindowAttribute).map({ CFEqual($0, keyboardWindow) }) != true,
             AXAccess.writable(keyboardWindow, kAXFocusedAttribute).value == true

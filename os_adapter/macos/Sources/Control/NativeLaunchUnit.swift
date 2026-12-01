@@ -8,9 +8,9 @@ import AppKit
     let installation: NativeInstallation
     let discovery: ApplicationDiscovery
 
-    static func openConfiguration(activates: Bool) -> NSWorkspace.OpenConfiguration {
+    static func backgroundConfiguration() -> NSWorkspace.OpenConfiguration {
         let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = activates
+        configuration.activates = false
         configuration.createsNewApplicationInstance = false
         configuration.allowsRunningApplicationSubstitution = false
         return configuration
@@ -36,7 +36,7 @@ import AppKit
             app = running
             launched = false
         } else {
-            let configuration = Self.openConfiguration(activates: false)
+            let configuration = Self.backgroundConfiguration()
             try check()
             try installation.validate()
             try onDispatch()
@@ -49,8 +49,9 @@ import AppKit
         guard app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path else {
             throw DriverError("LaunchServices returned a different application installation", code: .staleTarget)
         }
-        try await ApplicationDiscovery.waitUntilReady(
-            BackgroundTarget(app), isFinishedLaunching: { app.isFinishedLaunching })
+        try await ApplicationDiscovery.waitForLaunchObservation(BackgroundTarget(app)) {
+            !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty
+        }
         try check()
         guard let entry = discovery.nativeEntry(for: app) else {
             throw DriverError(

@@ -4,6 +4,7 @@ import AppKit
 import ApplicationServices
 
 struct NativeUnitBoundary {
+    typealias Dispatch = @MainActor (_ finalReceiverCheck: @MainActor () throws -> Void) throws -> Void
     let checkConditions: @MainActor () throws -> Void
     /// Parent route supplies only this dispatch's explicit scope query.
     var keyboardDispatchCheck:
@@ -11,13 +12,15 @@ struct NativeUnitBoundary {
             { throw DriverError("keyboard dispatch boundary adapter unavailable", code: .invalidRequest) }
         }
     let checkSelection: @MainActor () throws -> Void
-    let markDispatchInFlight: @MainActor () throws -> Void
+    let markDispatchCheckingReceiver: Dispatch
+    var markDispatchInFlight: @MainActor () throws -> Void { { try markDispatchCheckingReceiver {} } }
     let beforeDispatch: @MainActor () throws -> Void
+    let checkHeldCapturedDrag: @MainActor () throws -> Void
     /// Same-actor guard/mark callbacks are consumed immediately by the chosen unit.
     @MainActor static func make(
         _ command: NativeUnitCommand, op: NativeOperation, resolved: ResolvedNativeTarget,
         receipt: NativeExecutionReceipt, access: NativeControlAccess
-    ) -> NativeUnitBoundary {
+    ) throws -> NativeUnitBoundary {
         let bound = command.target, contract = resolved.contract, binding = resolved.binding
         @MainActor func checkBoundaryScope(_ sample: () throws -> [String]) throws {
             try op.check(write: true)
@@ -28,50 +31,40 @@ struct NativeUnitBoundary {
             }
             try access.scopes.checkContainment(bound, within: contract.within, op: op)
             try access.scopes.checkActuator(bound, actuator: contract.actuator, op: op)
-            if contract.actuator?.relation == "scrollPointer" {
-                // A preceding mouseMoved/entered event may change a
-                // passive hit into another scrolling/input region.
-                // Check the selected facts before EVERY wheel event,
-                // not merely at the sequence's first dispatch barrier.
-                try access.contracts.selectionBasis(op.token).check(
-                    contract.basis, scope: string(binding.wire["surface"], label: "surface"))
+            if op.request.windowCloseControl, !op.inputStarted {
+                try access.scopes.checkWindowCloseControl(
+                    original: op.target, target: bound, recoverable: op.request.windowCloseControlRecovery)
             }
             try op.check(write: true)
             try RequestDiagnostics.checkCancellation()
         }
-        let checkBoundary: @MainActor () throws -> Void = {
-            try checkBoundaryScope {
-                if let proof = contract.click?.popupPointer {
-                    guard case .pointer(.click) = contract.unit, contract.actuator == nil, contract.receiver == nil,
-                        binding.node != nil, !(binding.wire["capture"] is String), !command.foreground,
-                        contract.click?.delivery == .windowDirected,
-                        NativePopupClickPolicy.permitsIntent(op.request)
-                    else { throw DriverError("popup point qualification used by another route", code: .invalidRequest) }
-                    return try access.scopes.popupPointerBoundary(command.value["target"], qualification: proof)
-                }
-                if let proof = contract.click?.qtComboChoice {
-                    guard case .pointer(.click) = contract.unit, contract.actuator == nil, contract.receiver == nil,
-                        (binding.node != nil && proof.capturedPoint == nil && !(binding.wire["capture"] is String))
-                            || (binding.node == nil && proof.capturedPoint != nil && binding.wire["capture"] is String),
-                        contract.click!.delivery == .windowDirected
-                    else { throw DriverError("Qt choice proof used by another route", code: .invalidRequest) }
-                    return try access.scopes.qtComboChoiceBoundary(command.value["target"], qualification: proof)
-                }
-                let attachedMenuAction: Bool
-                if case .action = contract.unit { attachedMenuAction = true } else { attachedMenuAction = false }
-                return try access.scopes.inputBinding(
-                    command.value["target"], input: true, attachedMenuAction: attachedMenuAction
-                ).blocked
+        let sampleScope: @MainActor () throws -> [String]
+        if let popup = op.presentedPopupPress {
+            sampleScope = {
+                try popup.requireCurrent(bound)
+                return []
             }
+        } else if let pointerScope = try contract.click?.popupScope(
+            command, resolved: resolved, intent: op.request, scopes: access.scopes
+        ) {
+            sampleScope = pointerScope
+        } else {
+            let addressedAction: Bool
+            if case .action = contract.unit { addressedAction = true } else { addressedAction = false }
+            sampleScope = { try access.scopes.inputBinding(bound, input: true, addressedAction: addressedAction).blocked }
         }
+        let checkBoundary: @MainActor () throws -> Void = { try checkBoundaryScope(sampleScope) }
         let checkSelection: @MainActor () throws -> Void = {
             try access.contracts.selectionBasis(op.token).check(
                 contract.basis,
                 scope: string(binding.wire["surface"], label: "surface"))
         }
-        @MainActor func markDispatch() throws {
+        @MainActor func markDispatch(_ finalReceiverCheck: @MainActor () throws -> Void) throws {
             try op.check(write: true)
             if receipt.dispatch == "notDispatched" { try checkSelection() }
+            // Selection dependencies may call into the target. A keyboard route
+            // checks its live endpoint after those reads and before recording a down.
+            try finalReceiverCheck()
             try RequestDiagnostics.checkCancellation()
             receipt.dispatch = "unknown"
             op.recordInputDispatch()
@@ -80,12 +73,14 @@ struct NativeUnitBoundary {
         }
         let beforeDispatch: @MainActor () throws -> Void = {
             try checkBoundary()
-            try markDispatch()
+            try markDispatch {}
         }
         return NativeUnitBoundary(
             checkConditions: checkBoundary, keyboardDispatchCheck: { sample in { try checkBoundaryScope(sample) } },
-            checkSelection: checkSelection, markDispatchInFlight: { try markDispatch() },
-            beforeDispatch: beforeDispatch)
+            checkSelection: checkSelection, markDispatchCheckingReceiver: markDispatch,
+            beforeDispatch: beforeDispatch, checkHeldCapturedDrag: {
+                try checkBoundaryScope { try access.captures.inputScope(bound, continuingDrag: true).blocked }
+            })
 
     }
 }

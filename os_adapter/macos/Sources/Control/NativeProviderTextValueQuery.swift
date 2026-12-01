@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import AppKit
+import Foundation
 import ApplicationServices
 
 /// QUERY-only provider adapter. No tree discovery, preparation or setter. Each
@@ -28,11 +28,33 @@ import ApplicationServices
         var pid: pid_t = 0
         return AXUIElementGetPid(element, &pid) == .success && pid > 0 ? pid : nil
     }
-    static func proof(
+
+    private static func nativeTextNode(_ element: AXUIElement, id: String, value: String) -> Int32? {
+        func parameter(_ key: String, _ argument: CFTypeRef) -> CFTypeRef? {
+            var result: CFTypeRef?
+            let status = AXUIElementCopyParameterizedAttributeValue(element, key as CFString, argument, &result)
+            return status == .success ? result : nil
+        }
+        guard let rawRange = parameter("AXTextMarkerRangeForUIElement", element),
+            CFGetTypeID(rawRange) == AXTextMarkerRangeGetTypeID() else { return nil }
+        let start = AXTextMarkerRangeCopyStartMarker(unsafeDowncast(rawRange, to: AXTextMarkerRange.self))
+        guard let rawOwner = parameter("AXUIElementForTextMarker", start),
+            CFGetTypeID(rawOwner) == AXUIElementGetTypeID(), CFEqual(rawOwner, element),
+            string(unsafeDowncast(rawOwner, to: AXUIElement.self), "ChromeAXNodeId") == id,
+            let raw = parameter("AXTextMarkerNodeDebugDescription", start), CFGetTypeID(raw) == CFStringGetTypeID(),
+            let description = raw as? String
+        else { return nil }
+        let domID = string(element, "AXDOMIdentifier")
+        let classes = AXAccess.read(element, "AXDOMClassList").value as? [String]
+        let names = [string(element, kAXTitleAttribute), string(element, kAXDescriptionAttribute)].compactMap { $0 }
+        return Evidence.nativeTextNode(description: description, providerNodeID: id, domID: domID, classes: classes, names: names, value: value)
+    }
+
+    static func sample(
         element: AXUIElement, originalWindow: () throws -> AXUIElement?, presenterPID: pid_t, role: String?,
         subrole: Evidence.OptionalAttribute<String>, valueWritable: Bool?
-    ) throws -> Evidence.Proof? {
-        guard role == kAXTextFieldRole, valueWritable == true else { return nil }
+    ) throws -> Evidence.Facts? {
+        guard let role, Evidence.FieldKind(rawValue: role) != nil, valueWritable == true else { return nil }
         switch subrole {
         case .absent, .value(""): break
         default: return nil
@@ -43,9 +65,7 @@ import ApplicationServices
         guard let providerNode = string(element, "ChromeAXNodeId"), Evidence.nodeID(providerNode) != nil else {
             return nil
         }
-        // Establish this mechanism's existing nonempty text evidence before
-        // querying its fixed window; ordinary properties need no such query.
-        guard let value = string(element, kAXValueAttribute), let scalar = value.unicodeScalars.first,
+        guard let value = string(element, kAXValueAttribute),
             let originalWindow = try NativeFixedInputWindow.available(originalWindow),
             string(originalWindow, kAXRoleAttribute) == kAXWindowRole,
             let windowID = BackgroundEvents.nativeWindowID(originalWindow), windowID != 0,
@@ -53,9 +73,8 @@ import ApplicationServices
             BackgroundEvents.accessibilityProcessID(element) == presenterPID,
             BackgroundEvents.nativeWindowID(element) == windowID
         else { return nil }
-        // A non-BMP first scalar needs both UTF16 code units. Do not manufacture
-        // a character to classify an empty field and do not cache prior proof.
-        let rangeLength = String(scalar).utf16.count
+        // The probe must span a real scalar, including both UTF-16 units for a non-BMP character.
+        let rangeLength = value.unicodeScalars.first.map { String($0).utf16.count } ?? 0
         var cursor = element, seen = [AXUIElement](), area: AXUIElement?
         var reachedWindow = false, ambiguousWebArea = false
         for _ in 0..<24 {
@@ -108,7 +127,7 @@ import ApplicationServices
         }
         let enabled: Bool?
         if case .value(let value) = boolean(element, kAXEnabledAttribute) { enabled = value } else { enabled = nil }
-        let facts = Evidence.Facts(
+        var facts = Evidence.Facts(
             role: role, subrole: subrole, valueWritable: valueWritable, enabled: enabled,
             editable: boolean(element, "AXEditable"), valueUTF16Length: value.utf16.count, rangeLocation: 0,
             rangeLength: rangeLength, bounds: bounds,
@@ -121,7 +140,36 @@ import ApplicationServices
                 webAreaWindowID: BackgroundEvents.nativeWindowID(area), reachedOriginalWindow: reachedWindow,
                 exactlyOneWebArea: !ambiguousWebArea, elementProviderNodeID: providerNode,
                 webAreaProviderNodeID: areaNode))
+        if Evidence.prove(facts) == nil, enabled == true {
+            try RequestDiagnostics.checkCancellation()
+            facts.nativeTextNode = nativeTextNode(element, id: providerNode, value: value)
+        }
         try RequestDiagnostics.checkCancellation()
-        return Evidence.prove(facts)
+        return facts
+    }
+
+    static func waitForGeometry(
+        _ pending: Evidence.Proof, activation: AccessibilityActivation
+    ) async throws -> Bool {
+        guard let process = NativeProcessIdentity.read(pending.presenterPID),
+            let readyAt = activation.manualActivationReadyAt(process),
+            let remaining = geometryWait(
+                now: ProcessInfo.processInfo.systemUptime, readyAt: readyAt, deadline: RequestDiagnostics.deadline)
+        else { return false }
+        try RequestDiagnostics.checkCancellation()
+        diagnose([
+            "kind": "text_value_provider_settle", "pid": process.pid, "window": pending.windowID,
+            "remainingMs": remaining * 1000,
+        ])
+        try await Task.sleep(for: .seconds(remaining))
+        try RequestDiagnostics.checkCancellation()
+        return NativeProcessIdentity.read(process.pid) == process
+    }
+
+    // Preserve the original operation's remaining preparation, input and
+    // post-write observation budget even when refreshed geometry is absent.
+    static func geometryWait(now: TimeInterval, readyAt: TimeInterval, deadline: TimeInterval?) -> TimeInterval? {
+        guard let deadline, readyAt > now, deadline - readyAt >= 1.5 else { return nil }
+        return readyAt - now
     }
 }

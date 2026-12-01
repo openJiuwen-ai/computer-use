@@ -21,7 +21,10 @@ import ApplicationServices
             preparingDocument = false
         }
         let opener = plan.qtPopupOpener
-        guard preparingDocument || opener != nil else { return }
+        guard preparingDocument || opener != nil else {
+            try await NativeApplicationContextUnit.prepareObjectWrite(unit, op: plan.operation, receipt: receipt)
+            return
+        }
         let validateAction: @MainActor () throws -> Void = {
             try boundary.checkConditions()
             let facts = try objects.nativeActionFacts(node)
