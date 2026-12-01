@@ -26,6 +26,20 @@ class ClickOptions(NamedTuple):
     refinable_pointer: bool
 
 
+def preferred_clicks(platform, groups):
+    """Rank only admitted routes, after permissions and prior attempts have been applied."""
+    if platform == "windows":
+        # UIA Invoke can raise Click without delivering either mouse button event.
+        for group in groups:
+            mouse = [command for command in group if command.primitive.click.delivery == "desktop_pointer"]
+            if mouse:
+                return mouse
+    primary = [
+        [command for command in group if command.primitive.click.equivalence != "fallbackOnly"] for group in groups
+    ]
+    return least_disruptive_group(*primary) or least_disruptive_group(*groups)
+
+
 def click_options(value: CandidateSet) -> ClickOptions:
     """Evaluate current offers once, including whether an owned hit could qualify a remaining pointer."""
     request = value.request
@@ -101,11 +115,7 @@ def click_options(value: CandidateSet) -> ClickOptions:
         exclusions.append(
             ClickSelectionExclusion(offer.route_family, reason, facts.observed, history.failed_steps.get(key))
         )
-    groups = (ready, background, foreground)
-    primary = [
-        [command for command in group if command.primitive.click.equivalence != "fallbackOnly"] for group in groups
-    ]
-    choices = least_disruptive_group(*primary) or least_disruptive_group(*groups)
+    choices = preferred_clicks(facts.platform, (ready, background, foreground))
     if click_refresh is not None and not click_refresh.same_candidate:
         # Within this impact tier give each qualified route a first attempt
         # before spending another one's pre-dispatch refresh.

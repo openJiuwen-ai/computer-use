@@ -96,7 +96,7 @@ class Computer:
     def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
 
     # 所有截图取点均使用显示图片像素，左上角为原点，无需换算：
-    # p = computer.point((x, y)); computer.click(target=p)。macOS 用 app.point() 指定窗口时会按需置前并点击。
+    # p = computer.point((x, y)); computer.click(target=p)。macOS 和 Windows 点击应用截图点或元素时会按需置前目标窗口。
     # 当前 macOS、Windows 和 X11/XTEST 驱动可以直接接收系统屏幕坐标。macOS 单位为 point。
     def point(self, at: Point) -> Target: ...
     def click(
