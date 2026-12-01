@@ -51,12 +51,12 @@ import ApplicationServices
 
     /// An independently addressed write can proceed when optional local activity
     /// is unavailable. The selected mechanism still checks its original receiver.
-    static func prepareObjectWrite(
+    @discardableResult static func prepareObjectWrite(
         _ unit: (any NativeApplicationContextInput)?, op: NativeOperation, receipt: NativeExecutionReceipt
-    ) async throws {
+    ) async throws -> Outcome? {
         let remaining = min(op.deadline, RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
         guard let unit, remaining > minimumWriteBudget,
-              NativeForegroundResponsibility.current?.retainedPresentation == nil else { return }
+              NativeForegroundResponsibility.current?.retainedPresentation == nil else { return nil }
         let check: @MainActor () throws -> Void = {
             try RequestDiagnostics.checkCancellation()
             try op.check(write: true)
@@ -66,6 +66,7 @@ import ApplicationServices
                 requirement: .objectWrite, check: check, onPreparation: receipt.recordPreparation,
                 onCleanupUnknown: receipt.recordCleanupUnknown, onNativePreparation: receipt.recordOptionalActivity)
             receipt.click?.observeActionContext(outcome)
+            return outcome
         } catch let error as ClassifiedFailure
             where [.inputUnavailable, .observationIncomplete, .staleTarget, .permissionRequired, .unsupportedOperation]
                 .contains(error.code) {
@@ -73,6 +74,7 @@ import ApplicationServices
             // a real interruption and unconfirmed handback retain their semantics.
             if let effect = (error as? DriverError)?.effect, effect != .none { throw error }
             try check()
+            return .unavailable
         }
     }
 

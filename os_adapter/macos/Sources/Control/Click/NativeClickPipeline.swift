@@ -66,30 +66,40 @@ import ApplicationServices
                     presentationElement = source.element
                     presentationService = source.process
                 }
-                if let scope = NativeForegroundRestorationScope.current {
-                    scope.willDispatchInput(preparedServicePID: presentationService?.pid,
-                                            observeDirectedClick: plan.offer.delivery == .windowDirected)
-                    if plan.offer.delivery == .windowDirected { operation.clickForegroundScope = scope }
-                }
-                if presentationService == nil, NativeForegroundRestorationScope.current?.shouldInspectBackgroundResult == true {
-                    switch plan.target {
-                    case .action, .selection, .popupPointer:
-                        presentationElement = access.scopes.retainedForegroundSource(command.target)?.element
-                    case .capturedCell(let cell): presentationElement = cell.cell
-                    case .coordinateMenuPress(let press): presentationElement = press.element
-                    case .menu(let unit, _, _, _), .menuPointer(let unit): presentationElement = unit.element
-                    case .element(let unit): presentationElement = unit.member ?? unit.element
-                    case .captured(let unit):
-                        if let start = plan.pointer?.start, let point = try? unit.point(start) {
-                            // The optional opener probe must leave the business click its budget.
-                            let root = AXUIElementCreateApplication(unit.application.processIdentifier)
-                            let remaining = (RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
-                            if remaining > 0.05, AXUIElementSetMessagingTimeout(root, 0.05) == .success {
-                                presentationElement = NativeInputWindowQuery.pointHit(at: point, in: root).element
+                @MainActor func observeBeforeInput() {
+                    if let scope = NativeForegroundRestorationScope.current {
+                        scope.willDispatchInput(preparedServicePID: presentationService?.pid,
+                                                observeDirectedClick: plan.offer.delivery == .windowDirected)
+                        if plan.offer.delivery == .windowDirected { operation.clickForegroundScope = scope }
+                    }
+                    if presentationService == nil, NativeForegroundRestorationScope.current?.shouldInspectBackgroundResult == true {
+                        switch plan.target {
+                        case .action, .selection, .popupPointer:
+                            presentationElement = access.scopes.retainedForegroundSource(command.target)?.element
+                        case .capturedCell(let cell): presentationElement = cell.cell
+                        case .coordinateMenuPress(let press): presentationElement = press.element
+                        case .menu(let unit, _, _, _), .menuPointer(let unit): presentationElement = unit.element
+                        case .element(let unit): presentationElement = unit.member ?? unit.element
+                        case .captured(let unit):
+                            if let start = plan.pointer?.start, let point = try? unit.point(start) {
+                                // The optional opener probe must leave the business click its budget.
+                                let root = AXUIElementCreateApplication(unit.application.processIdentifier)
+                                let remaining = (RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
+                                if remaining > 0.05, AXUIElementSetMessagingTimeout(root, 0.05) == .success {
+                                    presentationElement = NativeInputWindowQuery.pointHit(at: point, in: root).element
+                                }
                             }
                         }
                     }
                 }
+                if let prepare = preparation?.prepareFirstPress {
+                    // This route has no earlier business input. Claim the user's current desktop
+                    // at the press boundary, including a switch made during target resolution.
+                    preparation?.prepareFirstPress = {
+                        observeBeforeInput()
+                        try await prepare()
+                    }
+                } else { observeBeforeInput() }
                 let contextTarget = addressedContextClickTarget(plan, contract: resolved.contract)
                 let menuOrder: NativeMenuWindowOrder?
                 switch contextTarget {

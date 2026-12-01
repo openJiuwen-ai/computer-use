@@ -166,10 +166,10 @@ import ApplicationServices
                 onDispatch: pointerBoundary, onPosted: posted,
                 onCleanupUnknown: receipt.recordCleanupUnknown, delivery: plan.offer.delivery,
                 onPreparation: receipt.recordPreparation, onNativePreparation: evidence.record,
-                preparedClick: preparation?.preparedClick, willPostPointerPreparation: pointerPreparation,
+                clickPreparation: preparation, willPostPointerPreparation: pointerPreparation,
                 clickRead: clickRead, onPairedGestureDelivered: pointerDelivered)
         case .element(let unit):
-            guard let elementGeometry = preparation?.elementGeometry else {
+            guard let preparation, preparation.elementGeometry != nil else {
                 throw DriverError("the selected element click has no prepared point", code: .invalidRequest)
             }
             // Verify this same point before each event. Searching again here
@@ -179,7 +179,7 @@ import ApplicationServices
                 onDispatch: pointerBoundary, onPosted: posted,
                 onCleanupUnknown: receipt.recordCleanupUnknown, delivery: plan.offer.delivery,
                 onPreparation: receipt.recordPreparation, onNativePreparation: evidence.record,
-                preparedGeometry: elementGeometry, preparedClick: preparation?.preparedClick,
+                clickPreparation: preparation,
                 willPostPointerPreparation: pointerPreparation,
                 clickRead: clickRead, onPairedGestureDelivered: pointerDelivered)
         case .popupPointer(let unit):

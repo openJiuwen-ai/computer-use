@@ -1667,7 +1667,7 @@ enum NativeAnchoredWheelHit {
         onPosted: () -> Void, onCleanupUnknown: @escaping @MainActor () -> Void, delivery: NativeClickDelivery? = nil,
         onPreparation: @escaping @MainActor (String) -> Void = { _ in },
         onNativePreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
-        preparedGeometry: Geometry? = nil, preparedClick: NativePointerRecipient.PreparedClick? = nil,
+        clickPreparation: NativeClickWindowPreparation? = nil,
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         clickRead: NativeChromiumWindowRead.ClickScope? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil
@@ -1676,7 +1676,7 @@ enum NativeAnchoredWheelHit {
             throw DriverError("element pointer contract requires its original addressed intent", code: .invalidRequest)
         }
         try check()
-        let selected = try geometry(prepared: preparedGeometry)
+        let selected = try geometry(prepared: clickPreparation?.elementGeometry)
         let pointer = pointerUnit(mapping: selected.mapping)
         let cellContinuation: NativeCellPointerContinuation?
         if request.kind == .click, request.button == "left", request.count == 2, member == nil,
@@ -1727,7 +1727,7 @@ enum NativeAnchoredWheelHit {
             onPreparation: onPreparation, onNativePreparation: onNativePreparation,
             confirmedService: selected.serviceRecipient, continueSecondClick: continueSecondClick,
             refreshReleasedHit: refreshReleasedHit, bufferedSecondPress: bufferedSecondPress,
-            preparedClick: preparedClick, willPostPointerPreparation: willPostPointerPreparation,
+            clickPreparation: clickPreparation, willPostPointerPreparation: willPostPointerPreparation,
             liveWheelGeometry: refreshWheel, checkPositionedElementClick: checkPositionedClick,
             clickRead: clickRead, onPairedGestureDelivered: onPairedGestureDelivered)
     }

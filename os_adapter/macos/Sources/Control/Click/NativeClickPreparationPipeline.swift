@@ -84,8 +84,10 @@ import ApplicationServices
         default: return nil
         }
         var preparedClick: NativePointerRecipient.PreparedClick?
+        var prepareFirstPress: (@MainActor () async throws -> Void)?
         var preparedBusinessPoint = false
         func prepareReceiver(_ preparation: NativeClickWindowPreparation) async throws {
+            prepareFirstPress = nil
             if preparation.kind == .click { preparedBusinessPoint = true }
             if !preparation.needed {
                 // A ready window address says nothing about first-click handling.
@@ -94,8 +96,19 @@ import ApplicationServices
                     let handled = try await prepareContentWindow(
                         preparation, plan: plan, boundary: boundary, receipt: receipt, evidence: evidence, preparedClick: &preparedClick)
                     if !handled {
-                        try await NativeApplicationContextUnit.prepareObjectWrite(
-                            preparation.pointer.clickApplicationContext, op: plan.operation, receipt: receipt)
+                        let context = preparation.pointer.clickApplicationContext
+                        if preparation.pointer.pointerRequirement == .addressedWindow {
+                            // The window can accept the pair even when its content consumes a cold first press.
+                            // Sample optional activity after positioning, when the first down is ready.
+                            prepareFirstPress = {
+                                if try await NativeApplicationContextUnit.prepareObjectWrite(
+                                    context, op: plan.operation, receipt: receipt) == .posted {
+                                    _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
+                                }
+                            }
+                        } else {
+                            try await NativeApplicationContextUnit.prepareObjectWrite(context, op: plan.operation, receipt: receipt)
+                        }
                     }
                 }
                 return
@@ -149,6 +162,7 @@ import ApplicationServices
                 description: "selected click delivery remains unprepared; requested input was not sent")
         }
         current?.preparedClick = preparedClick
+        current?.prepareFirstPress = prepareFirstPress
         return current
     }
 

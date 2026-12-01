@@ -649,7 +649,7 @@ enum NativePointerDeliveryPolicy {
         onPosted: () -> Void, onCleanupUnknown: @escaping @MainActor () -> Void, delivery: NativeClickDelivery? = nil,
         onPreparation: @escaping @MainActor (String) -> Void = { _ in },
         onNativePreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
-        preparedClick: NativePointerRecipient.PreparedClick? = nil,
+        clickPreparation: NativeClickWindowPreparation? = nil,
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         clickRead: NativeChromiumWindowRead.ClickScope? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil
@@ -668,7 +668,7 @@ enum NativePointerDeliveryPolicy {
             captureGeometry: sampleGeometry, checkHeldCapturedDrag: checkHeldCapturedDrag,
             onDispatch: onDispatch, onPosted: onPosted, onCleanupUnknown: onCleanupUnknown, delivery: delivery,
             onPreparation: onPreparation, onNativePreparation: onNativePreparation,
-            preparedClick: preparedClick, willPostPointerPreparation: willPostPointerPreparation,
+            clickPreparation: clickPreparation, willPostPointerPreparation: willPostPointerPreparation,
             clickRead: clickRead, onPairedGestureDelivered: onPairedGestureDelivered)
     }
 
@@ -688,7 +688,7 @@ enum NativePointerDeliveryPolicy {
         continueSecondClick: ((CGPoint) throws -> WindowGeometry.WindowMapping?)? = nil,
         refreshReleasedHit: NativePointerEvents.ReleasedHitCheck? = nil,
         bufferedSecondPress: NativeChromiumBufferedPress? = nil,
-        preparedClick: NativePointerRecipient.PreparedClick? = nil,
+        clickPreparation: NativeClickWindowPreparation? = nil,
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         liveWheelGeometry: (() throws -> NativePointerEvents.WheelGeometry)? = nil,
         checkPositionedElementClick: (() throws -> WindowGeometry.WindowMapping)? = nil,
@@ -702,6 +702,7 @@ enum NativePointerDeliveryPolicy {
         let selected = resolvedDelivery(delivery)
         try requireDirected(selected)
         let requirement = pointerRequirement
+        let preparedClick = clickPreparation?.preparedClick
         let initial = sampleReadiness(at: initialStart, kind: request.kind, delivery: selected, requirement: requirement)
         try check()
         guard initial.ready else { throw DriverError("pointer route changed before dispatch", code: .inputUnavailable) }
@@ -1135,7 +1136,8 @@ enum NativePointerDeliveryPolicy {
                 bufferedSecondPress: recipient.isRemote ? nil : bufferedSecondPress, validateSecondDown: secondDown,
                 willPostPointerPreparation: willPostPointerPreparation,
                 onNativePreparation: onNativePreparation, liveWheelGeometry: liveWheelGeometry,
-                beforeFirstInput: recheckBeforeInput, onPairedGestureDelivered: pairedDelivery,
+                prepareFirstPress: clickPreparation?.prepareFirstPress, beforeFirstInput: recheckBeforeInput,
+                onPairedGestureDelivered: pairedDelivery,
                 beginTracking: beginTracking, onUnconfirmedTrackingExit: {
                     trackingExitUnconfirmed = true
                     onCleanupUnknown()
@@ -1385,6 +1387,7 @@ enum NativePointerDeliveryPolicy {
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         onNativePreparation: (NativePreparationEffect) -> Void = { _ in },
         liveWheelGeometry: (() throws -> WheelGeometry)? = nil,
+        prepareFirstPress: (() async throws -> Void)? = nil,
         beforeFirstInput: ((CGPoint, Bool) throws -> Void)? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil,
         beginTracking: ((TimeInterval) throws -> TrackingPreparation?)? = nil,
@@ -1549,6 +1552,13 @@ enum NativePointerDeliveryPolicy {
                         try await recover(missing, at: item.point, held: held)
                         try validate(item.point, held)
                     }
+                }
+                if isClick, trackingWindow != nil, !requestedMouseDownAttempted, item.release != nil, let prepareFirstPress {
+                    try await NativeInputActivity.$stage.withValue(.preparation) { try await prepareFirstPress() }
+                    // Even a warm press can query the user's focused window. Re-arm the original
+                    // point check after desktop observation, optional activity and any handback.
+                    try beforeFirstInput?(item.point, positioned)
+                    try validate(item.point, held)
                 }
                 if item.positionsPointer || clickTrackingWindow != nil && event.type == .mouseMoved {
                     try postPreparation(event, at: item.point, step: "window-directed hover")
