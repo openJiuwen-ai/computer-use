@@ -33,6 +33,7 @@ from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction, FindElement
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
 from computer_use.native.contracts import Binding, Intent, Knowledge
+from computer_use.native.preview import follow_window_preview
 from computer_use.native.scopes import (
     FixedWindowInvalidated,
     FixedWindowUnconfirmed,
@@ -849,6 +850,7 @@ class AgentInterfacePipeline:
         from computer_use.interaction.read.element.agent import AgentElementReadPipeline
 
         self.validate_snapshot(ui, snapshot, allow_unknown=True)
+        follow_window_preview(self.controller.transport, snapshot["binding"].surface)
         if self._snapshot_needs_refresh(ui, snapshot):
             await refresh(self.controller, ui)
         return await AgentElementReadPipeline(self.controller).run(ui, snapshot, cursor)
@@ -857,6 +859,7 @@ class AgentInterfacePipeline:
         from computer_use.interaction.read.text.agent import AgentTextReadPipeline
 
         self.validate_snapshot(ui, snapshot, allow_unknown=True)
+        follow_window_preview(self.controller.transport, snapshot["binding"].surface)
         if self._snapshot_needs_refresh(ui, snapshot):
             await refresh(self.controller, ui)
         return await AgentTextReadPipeline(self.controller, self.text_cursors).run(ui, snapshot, cursor, length)
@@ -939,6 +942,7 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
                             raise
                         await refresh(api.controller, owner)
                         api.validate_snapshot(owner, snapshot)
+            follow_window_preview(api.controller.transport, snapshot["binding"].surface)
             return snapshot
         if isinstance(request, ActOnElement):
             return await api.act_element(

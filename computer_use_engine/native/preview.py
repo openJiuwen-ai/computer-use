@@ -6,6 +6,7 @@ import codecs
 import logging
 
 from computer_use.json import loads as jsonLoads
+from computer_use.native.contracts import ApplicationBinding, Binding, GlobalTarget
 from computer_use.protocol.primitives import utf16_length
 
 # Private variables hold mutable session state.
@@ -13,6 +14,32 @@ from computer_use.protocol.primitives import utf16_length
 _handler = None
 
 _LOG = logging.getLogger(__name__)
+
+
+def follow_window_preview(connection, surface, application=None):
+    """Publish the bound window of a public observation, independently of its internal probes."""
+    viewer = getattr(connection, "preview_targets", None)
+    if viewer is not None:
+        viewer.select(connection, surface, application)
+
+
+def follow_input_preview(connection, requested, admitted, intent):
+    viewer = getattr(connection, "preview_targets", None)
+    if viewer is None:
+        return
+    try:
+        requested.canonical(admitted)
+    except ValueError:
+        # The operation lease still owns cleanup of a rejected admission.
+        return
+    if isinstance(admitted, Binding) and admitted.surface:
+        viewer.select(connection, admitted.surface)
+    elif isinstance(admitted, ApplicationBinding) and intent["kind"] == "reopen":
+        viewer.select(connection, None, admitted.application)
+    elif isinstance(admitted, GlobalTarget):
+        location = intent["parameters"].get("windowPoint")
+        if location:
+            viewer.select(connection, location["target"]["surface"])
 
 
 def set_preview_handler(handler):

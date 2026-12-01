@@ -9,6 +9,7 @@ import base64
 import builtins
 import hashlib
 import io
+import logging
 import os
 import pprint
 import signal
@@ -67,6 +68,7 @@ from computer_use.session.operations import (
 from .image_delivery import prepare_image, project_document
 from .image_presentation import PresentationImages
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer
+from .preview.targets import PreviewTargets
 from .receipts import failure_evidence, failure_text, receipt_evidence
 from .receipts import receipt_summary as _receipt_summary
 from .window_images import independent_window_images
@@ -74,6 +76,7 @@ from .worker_lifecycle import READY_ENV
 from .worker_transport import PIPELINE_TAG_ENV, WorkerMessageWriter, consume_protocol, read_message
 
 _runs = ContextVar("computer_use_execution", default=None)
+_LOG = logging.getLogger(__name__)
 
 
 class Runtime:
@@ -82,6 +85,10 @@ class Runtime:
         self.send_observation = send_observation
         self.send_pipeline = send_pipeline
         self.executor = SessionExecutor(loop=asyncio.get_running_loop())
+        if os.environ.get("COMPUTER_USE_WINDOW_PREVIEW") == "1":
+            self.executor.preview_targets = PreviewTargets(
+                lambda target, application: self.send({"previewTarget": target, "applicationPreview": application})
+            )
         self.presenter = ObservationPresenter()
         self.presentation_images = PresentationImages()
         self.command_runs = {}
@@ -1040,6 +1047,13 @@ async def main(argv=None):
             message = await read_message(reader, protocol=protocol)
             if message is None:
                 break
+            if "previewOutput" in message:
+                if runtime.executor.preview_targets is not None:
+                    try:
+                        runtime.executor.preview_targets.configure(message["previewOutput"])
+                    except Exception:  # noqa: BLE001 - the preview producer cannot cancel the active script
+                        _LOG.debug("Window preview producer configuration failed.", exc_info=True)
+                continue
             if "cancelExecutionId" in message:
                 if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
                     cancellation.cancel()

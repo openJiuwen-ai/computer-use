@@ -13,6 +13,33 @@ namespace ComputerUse.Windows
     internal sealed class NativeIsolatedRuntime : INativeRuntime, INativeWorkerHealthStatus
     {
         readonly string session;
+        readonly WindowPreview preview = new WindowPreview();
+        readonly object windowGate = new object();
+        internal void ConfigurePreview(object raw)
+        {
+            var command = raw as Dictionary<string, object>;
+            Dictionary<string, object> entry = null;
+            long generation = 0;
+            object scope;
+            if (command != null && command.TryGetValue("surface", out scope) && scope is string)
+            {
+                // A read or input may run concurrently. Use the exact retained
+                // checkpoint, even if an auxiliary query just visited another HWND.
+                lock (windowGate)
+                    if (windows.TryGetValue((string)scope, out entry))
+                        generation = generations[(string)scope];
+            }
+            preview.Configure(raw, entry, generation);
+        }
+        void ForgetWindow(string id)
+        {
+            lock (windowGate)
+            {
+                windows.Remove(id);
+                generations.Remove(id);
+            }
+        }
+
         readonly bool globalInputAllowed;
         readonly AgentPointer pointer = new AgentPointer();
         INativeWorkerProcess child;
@@ -36,7 +63,7 @@ namespace ComputerUse.Windows
         public string[] Capabilities
         {
             get {
-                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness" }).ToArray();
+                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1" }).ToArray();
             }
         }
         internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
@@ -79,8 +106,7 @@ namespace ComputerUse.Windows
             foreach (string id in windows.Keys.ToArray())
                 if (!Valid(windows[id], generations[id]))
                 {
-                    windows.Remove(id);
-                    generations.Remove(id);
+                    ForgetWindow(id);
                 }
             child = createChild();
             sequence = 0;
@@ -176,13 +202,15 @@ namespace ComputerUse.Windows
                 // has since been reused. Never import it into a fresh worker.
                 if (!Valid(item, generation))
                 {
-                    windows.Remove(id);
-                    generations.Remove(id);
+                    ForgetWindow(id);
                     continue;
                 }
 
-                windows[id] = item;
-                generations[id] = generation;
+                lock (windowGate)
+                {
+                    windows[id] = item;
+                    generations[id] = generation;
+                }
             }
         }
         bool StopOwnedWorker(int grace = 0)
@@ -528,11 +556,13 @@ namespace ComputerUse.Windows
 
         internal void StopDisplay()
         {
+            preview.Configure(null);
             pointer.Dispose();
         }
 
         public void Close()
         {
+            preview.Configure(null);
             pointer.Dispose();
             if (child != null)
             {

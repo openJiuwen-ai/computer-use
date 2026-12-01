@@ -12,6 +12,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import resolve
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
 from computer_use.interaction.read.model import MenuAppObservation
+from computer_use.native.preview import follow_window_preview
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.pipeline.core import Control
 from computer_use.session.operations import current_operation_budget
@@ -134,6 +135,8 @@ class InterfaceReadPipeline:
                 instance.anchor = controller.reader.select_working_window(
                     directory["application"], instance.name, directory, preferred
                 )
+        if explicit_read:
+            follow_window_preview(controller.transport, None, directory["application"])
         if menu_path is not None:
             return await InterfaceMenuPipeline(controller).run(
                 ui,

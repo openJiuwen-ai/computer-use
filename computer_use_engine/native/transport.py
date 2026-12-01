@@ -45,6 +45,7 @@ from computer_use.native.contracts import (
 from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
 from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
+from computer_use.native.preview import follow_input_preview
 from computer_use.native.queries import NativeNodeQuery, preserve_window_refresh
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
@@ -303,6 +304,9 @@ class ConnectionPort:
             and [entry["application"] for entry in result["entries"]] != query["applications"]
         ):
             raise ValueError("Native discovery changed the requested application order or coverage")
+        viewer = getattr(self.connection, "preview_targets", None)
+        if viewer is not None:
+            viewer.remember(self.connection, result)
         return result
 
     async def begin(self, intent, target, timeout_ms):
@@ -376,6 +380,8 @@ class ConnectionPort:
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested click contract")
         bound = decode_binding(value["target"])
+        if mode == "write":
+            follow_input_preview(self.connection, target, bound, intent)
         self._operations[value["operation"]] = (self.connection.session_identity, original, version, action_offers)
         while len(self._operations) > 8:
             self._operations.pop(next(iter(self._operations)))

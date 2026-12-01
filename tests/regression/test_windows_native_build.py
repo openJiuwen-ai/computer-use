@@ -31,6 +31,7 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
         "System.Web.Extensions.dll",
         "System.Drawing.dll",
         "System.Runtime.WindowsRuntime.dll",
+        "System.Runtime.InteropServices.WindowsRuntime.dll",
         "System.Runtime.dll",
     ):
         (framework / name).touch()
@@ -89,7 +90,7 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
     assert direct_commands[0][0] == compiler and f"/out:{output.with_name('import-uia.exe')}" in direct_commands[0][1]
     assert direct_commands[1] == (output.with_name("import-uia.exe"), [output.parent])
     if not compiler_fails:
-        assert (
-            direct_commands[2][0] == compiler
-            and f"/out:{output.with_name('computer-use-capture.exe')}" in direct_commands[2][1]
-        )
+        capture_compiler, capture_args = direct_commands[2]
+        assert capture_compiler == compiler
+        assert f"/out:{output.with_name('computer-use-capture.exe')}" in capture_args
+        assert f"/reference:{framework / 'System.Runtime.InteropServices.WindowsRuntime.dll'}" in capture_args
