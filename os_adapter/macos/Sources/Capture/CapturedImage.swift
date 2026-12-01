@@ -57,13 +57,14 @@ struct CapturedImage {
 
     static func encodePNG(
         _ image: CGImage, creationFailure: String = "cannot create PNG encoder",
-        finalizationFailure: String = "PNG encoding failed"
+        finalizationFailure: String = "PNG encoding failed",
+        checkBeforeFinalize: () throws -> Void = RequestDiagnostics.checkCancellation
     ) throws -> String {
         let bytes = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
         else { throw DriverError(creationFailure) }
         CGImageDestinationAddImage(destination, image, nil)
-        try RequestDiagnostics.checkObservationBudget()
+        try checkBeforeFinalize()
         guard CGImageDestinationFinalize(destination) else { throw DriverError(finalizationFailure) }
         try RequestDiagnostics.checkCancellation()
         let result = (bytes as Data).base64EncodedString()

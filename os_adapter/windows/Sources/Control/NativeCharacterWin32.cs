@@ -20,7 +20,7 @@ namespace ComputerUse.Windows
         [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", ExactSpelling = true, SetLastError = true)]
         static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags,
                                                 uint timeout, out UIntPtr result);
-        internal static NativeCharacterClassEvidence ClassEvidence(IntPtr window)
+        internal static NativeCharacterClassEvidence ClassIdentity(IntPtr window)
         {
             var real = new StringBuilder(256);
             return new NativeCharacterClassEvidence {
@@ -29,13 +29,28 @@ namespace ComputerUse.Windows
                 Unicode = IsWindowUnicode(window)
             };
         }
+        internal static NativeCharacterClassEvidence ClassEvidence(IntPtr window, Request request)
+        {
+            var evidence = ClassIdentity(window);
+            if (!evidence.Unicode || evidence.SystemEdit || evidence.RichEdit20)
+                return evidence;
+            // WM_GETOBJECT / OBJID_QUERYCLASSNAMEIDX asks the target for its native control
+            // protocol. A custom registered name, UIA class or framework cannot establish it.
+            request.Check();
+            UIntPtr reply;
+            uint timeout = (uint)Math.Max(1, Math.Min(80, request.Deadline - Wire.Now));
+            if (SendMessageTimeout(window, 0x003D, IntPtr.Zero, new IntPtr(-12), 2 | 32, timeout, out reply) != IntPtr.Zero)
+                evidence.StandardClassIndex = unchecked((uint)reply.ToUInt64());
+            request.Check();
+            return evidence;
+        }
         internal static void RequireWritable(IntPtr window, IntPtr root, NativeCharacterClassFamily family)
         {
             if (!Native.IsWindow(window) || !Native.IsWindowEnabled(window) || !Native.IsWindowEnabled(root))
                 throw new Failure(
                     "input_unavailable",
                     "the directed character recipient is no longer an enabled Unicode Edit-family window");
-            NativeCharacterClasses.RequireNative(family, ClassEvidence(window));
+            NativeCharacterClasses.RequireNative(family, ClassIdentity(window));
             SetLastError(0);
             long style = WindowStyle(window, -16).ToInt64();
             int error = Marshal.GetLastWin32Error();

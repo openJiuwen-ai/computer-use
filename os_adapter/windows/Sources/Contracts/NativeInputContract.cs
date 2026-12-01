@@ -8,7 +8,7 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeInputContract
     {
-        internal string Id, Unit, Action, Role;
+        internal string Id, Unit, Action, Role, ActionIntent;
         internal bool Supported, Text, Replacement;
         internal bool ExplicitAction;
         internal bool FixedClickChoice;
@@ -17,6 +17,7 @@ namespace ComputerUse.Windows
         internal Dictionary<string, object> Target;
         internal string[] Within;
         internal NativePointerPlan Pointer;
+        internal string ContainingViewport;
         internal NativeSelectionInsertOffer SelectionInsert;
         internal INativeAppInsertPinOwner AppInsertPin;
         internal NativeClickOffer Click;

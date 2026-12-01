@@ -24,6 +24,12 @@ import ApplicationServices
         let status: AXError
         let batchIndex: Int?
         let timedOut: Bool
+
+        var batchedElement: AXUIElement? {
+            guard batchIndex != nil, status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+            else { return nil }
+            return unsafeDowncast(value, to: AXUIElement.self)
+        }
     }
     struct Result {
         let status: AXError
@@ -32,9 +38,14 @@ import ApplicationServices
         let fields: [Field]
     }
 
-    static func read(_ element: AXUIElement, fields: [String], api: API = API(), withinBudget: () throws -> Bool) throws
-        -> Result
-    {
+    static func read(
+        _ element: AXUIElement, fields requestedFields: [String], batchOnlyFields: [String] = [], api: API = API(),
+        withinBudget: () throws -> Bool
+    ) throws -> Result {
+        // Opportunistic relation slots share an existing batch. The relation
+        // reader owns their independent fallback when no typed value arrives.
+        let extras = requestedFields.isEmpty ? [] : batchOnlyFields.filter { !requestedFields.contains($0) }
+        let fields = requestedFields + extras
         let queried = try !fields.isEmpty && withinBudget()
         let (status, raw) =
             fields.isEmpty
@@ -43,7 +54,8 @@ import ApplicationServices
         let validBatch = status == .success && values?.count == fields.count
         let fallback =
             queried && !validBatch
-            && (status == .success || status == .notImplemented || status == .cannotComplete || status == .failure)
+            && (status == .success || status == .notImplemented || status == .cannotComplete || status == .failure
+                || !extras.isEmpty && status == .attributeUnsupported)
         var result = [Field]()
         for (index, name) in fields.enumerated() {
             if validBatch {
@@ -51,6 +63,10 @@ import ApplicationServices
                     Field(
                         name: name, value: values![index] as CFTypeRef, status: .success, batchIndex: index,
                         timedOut: false))
+            } else if index >= requestedFields.count {
+                result.append(
+                    Field(name: name, value: nil, status: status == .success ? .failure : status, batchIndex: nil,
+                          timedOut: false))
             } else if fallback, try withinBudget() {
                 let (error, value) = api.single(element, name)
                 result.append(

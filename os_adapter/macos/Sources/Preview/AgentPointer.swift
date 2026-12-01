@@ -238,6 +238,9 @@ import QuartzCore
         anchors.removeAll()
         pulsePending = 0
         dragging = false
+        // Retiring the panel must not leave an AppKit order-out animation
+        // running after the driver exits.
+        panel?.animationBehavior = .none
         hide()
         appearance?.stop()
         if let panel {

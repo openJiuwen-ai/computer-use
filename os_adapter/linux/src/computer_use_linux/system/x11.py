@@ -42,8 +42,10 @@ class X11:
             )
         from PIL import Image
         from Xlib import XK, X, display, protocol
+        from Xlib.error import BadWindow
 
         self.xlib, self.keysym, self.events, self.image = X, XK, protocol.event, Image
+        self.bad_window_error = BadWindow
         self.d = display.Display()
         self.screen = self.d.screen()
         self.root = self.screen.root
@@ -96,6 +98,8 @@ class X11:
         wmclass = w.get_wm_class() or ()
         pid_data = self.prop(w, "_NET_WM_PID", [])
         pid = int(pid_data[0]) if (len(pid_data) > 0) else 0
+        if not pid:
+            pid = self._resource_pid(xid) or 0
         transient = w.get_wm_transient_for()
         states = self.prop(w, "_NET_WM_STATE", [])
         rect = (translated.x, translated.y, geometry.width, geometry.height)
@@ -176,9 +180,18 @@ class X11:
             raise Failure("Working window was closed.", "stale_target")
         try:
             current = self.info(instance.window.key)
+        except self.bad_window_error as error:
+            bad = error.resource_id
+            if getattr(bad, "id", bad) == instance.window.key:
+                self.retire(instance.window.key)
+                raise Failure("Working window no longer exists.", "stale_target") from error
+            raise Failure(
+                "A different window disappeared while querying this one.", "observation_incomplete"
+            ) from error
+        except Failure:
+            raise
         except Exception as error:
-            self.retire(instance.window.key)
-            raise Failure("Working window no longer exists.", "stale_target") from error
+            raise Failure("Could not query the working window.", "observation_incomplete") from error
         if (current.pid, current.process_start) != (instance.window.pid, instance.window.process_start):
             self.retire(current.key)
             raise Failure("Window identity changed.", "stale_target")
@@ -353,11 +366,13 @@ class X11:
             # clipboard requestor. The PID comes from the server, not a property
             # that the toolkit may omit. LocalClientPIDMask is 1 << 1.
             reply = self.d.res_query_client_ids([dict(client=xid, mask=2)])
-            pids = {
-                int(item.value[0])
-                for item in reply.ids
-                if item.spec.client == xid and item.spec.mask == 2 and len(item.value) == 1
-            }
+            pids = set()
+            for item in reply.ids:
+                if item.spec.mask != 2 or len(item.value) != 1:
+                    continue
+                # Xorg can return the owner's resource base instead of the requested window.
+                if item.spec.client == xid or self._same_resource_client(xid, item.spec.client):
+                    pids.add(int(item.value[0]))
             if pids:
                 return next(iter(pids)) if len(pids) == 1 else 0
         except Exception:

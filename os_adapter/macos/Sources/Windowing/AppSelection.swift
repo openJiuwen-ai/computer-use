@@ -9,6 +9,7 @@ enum AppSelection {
         let ref: String
         let parent: String?
         let modal: Bool
+        var presentedSheetOrder: Int? = nil
     }
 
     static func current(root: String, windows: [Window], focused: String?) -> String {

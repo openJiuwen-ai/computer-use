@@ -201,6 +201,7 @@ def build_wheels(
             source = temporary / target
             shutil.copytree(root, source, ignore=skip_local_artifacts)
             environment = {**os.environ, "COMPUTER_USE_BACKEND_ARCHIVE": str(backend.resolve())}
+            environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
             environment.pop("COMPUTER_USE_BACKEND_DIR", None)
             environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
             environment["COMPUTER_USE_SDK_NATIVE_ARCHIVE"] = str(engine.resolve())

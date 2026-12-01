@@ -6,7 +6,7 @@ import Foundation
 /// from diagnostic text and from requested-input progress.
 struct NativePreparationEffect {
     enum Kind {
-        case focusNotification, windowSelection
+        case focusNotification, windowSelection, receiverFocus, passiveTitle
         case foregroundActivation, menuContext, viewport
     }
     enum Phase { case willSend, returned }

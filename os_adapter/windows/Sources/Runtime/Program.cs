@@ -27,8 +27,7 @@ namespace ComputerUse.Windows
             var pointer = new NativePointer(new NativeWindowsPointer(reader.Store, captures, globalInputAllowed));
             var clipboard = new NativeWindowsClipboard();
             var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pointer, allowGlobalInput: globalInputAllowed), clipboard);
-            var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard,
-                                                     NativeStartMenu.HasVisibleForeground);
+            var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard);
             var execution = new NativeExecution(new NativeUiaObjects(reader.Store), keyboard, pointer,
                                                 new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard,
                                                 new NativeUiaCurrentReceiver(reader.Store));

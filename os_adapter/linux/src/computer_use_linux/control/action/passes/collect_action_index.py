@@ -8,7 +8,7 @@ Effect and failure behavior remain the original native stage contract.
 
 from computer_use_linux.contracts.protocol import require
 
-from ..support import action_matches
+from ..support import action_matches, equivalent_action
 
 
 def collect_action_index(contract, selected, target, within, ctx, target_service, facts):
@@ -21,6 +21,13 @@ def collect_action_index(contract, selected, target, within, ctx, target_service
     )
     match_by = contract.get("matchBy", "name")
     catalogue = facts.action_catalogue(obj, ctx, descriptions=role_required)
+    if contract.get("menu") or contract.get("click", {}).get("equivalence") == "elementClick":
+        kind = "openMenu" if contract.get("menu") else "click"
+        require(
+            equivalent_action(kind, role, [item["name"] for item in catalogue["items"]]) == selected["name"],
+            "The retained AT-SPI action no longer implements this intent.",
+            "input_unavailable",
+        )
     if not role_required and match_by == "description" and catalogue["state"] == "complete":
         catalogue = facts.action_descriptions(obj, catalogue)
     matches = action_matches(catalogue, selected, match_by=match_by)

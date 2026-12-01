@@ -10,6 +10,7 @@ cleanup and receipts; this unit supplies the element-bound gesture guard.
 """
 
 import math
+import time
 from typing import Any, NamedTuple
 
 from computer_use_linux.contracts.protocol import Failure, require
@@ -77,8 +78,92 @@ class NativeElementPointer(NativePointer):
             current, reported = child, True
         raise Failure("Native pointer hit path exceeded its budget.", "input_unavailable")
 
-    def query_geometry(self, read, ctx, *, kind, options):
-        obj, states, interfaces, _, enabled, _, native = read
+    @staticmethod
+    def _candidate_pixels(frame, window, fixed_point, *, find_recipient):
+        x, y, width, height = window
+        left, top = max(frame[0], x), max(frame[1], y)
+        right, bottom = min(frame[0] + frame[2], x + width), min(frame[1] + frame[3], y + height)
+        require(
+            right > left and bottom > top, "The selected control is outside its working window.", "input_unavailable"
+        )
+        # AT-SPI SCREEN and XTEST share integer screen pixels. Only an element
+        # click may choose among its own pixels, and only before the first motion.
+        min_x, min_y = math.ceil(left), math.ceil(top)
+        max_x, max_y = math.ceil(right) - 1, math.ceil(bottom) - 1
+        require(
+            min_x <= max_x and min_y <= max_y, "The visible control region has no usable pixel.", "input_unavailable"
+        )
+        if fixed_point is not None:
+            require(
+                min_x <= fixed_point[0] <= max_x and min_y <= fixed_point[1] <= max_y,
+                "The previously selected click point left the visible control.",
+                "input_unavailable",
+            )
+            return (fixed_point,)
+        mid_x, mid_y = (min_x + max_x + 1) // 2, (min_y + max_y + 1) // 2
+        points = ((mid_x, mid_y),)
+        if find_recipient:
+            # Interior half-axes and near-corners give bounded coverage for an
+            # overlapping sibling, another window, or a narrow visible edge.
+            near_x, far_x = min(min_x + 1, mid_x), max(max_x - 1, mid_x)
+            near_y, far_y = min(min_y + 1, mid_y), max(max_y - 1, mid_y)
+            points += (
+                ((min_x + mid_x) // 2, mid_y),
+                ((mid_x + max_x + 1) // 2, mid_y),
+                (mid_x, (min_y + mid_y) // 2),
+                (mid_x, (mid_y + max_y + 1) // 2),
+                (near_x, near_y),
+                (far_x, near_y),
+                (near_x, far_y),
+                (far_x, far_y),
+            )
+        return tuple(dict.fromkeys(points))
+
+    def _optional_fact(self, ctx, interface, method, obj, *args):
+        try:
+            return self.target.call(interface, method, obj, *args)
+        except (Failure, self.ax.glib.Error) as error:
+            ctx.check()
+            if isinstance(error, Failure) and error.code not in ("input_unavailable", "stale_target"):
+                raise
+            return None
+
+    def _sibling_regions(self, recipient, frame, ctx):
+        # ATK's default ref_accessible_at_point returns the first containing
+        # child in accessibility order. A later painted sibling can receive the
+        # real button. Prefer a pixel outside a positively observed overlap.
+        parent = self._optional_fact(ctx, "Accessible", "get_parent", recipient)
+        if parent is None:
+            return []
+        count = self._optional_fact(ctx, "Accessible", "get_child_count", parent)
+        if not isinstance(count, int) or count < 2:
+            return []
+        index = self._optional_fact(ctx, "Accessible", "get_index_in_parent", recipient)
+        if not isinstance(index, int) or not 0 <= index < count:
+            return []
+        # Bound optional discovery in very large lists/virtual tables.
+        start = max(0, min(index - 8, count - 16))
+        regions = []
+        for i in range(start, min(start + 16, count)):
+            if i == index:
+                continue
+            sibling = self._optional_fact(ctx, "Accessible", "get_child_at_index", parent, i)
+            if sibling is None or self.ax.native_key(sibling) == self.ax.native_key(recipient):
+                continue
+            rect = self._optional_fact(ctx, "Component", "get_extents", sibling, self.ax.atspi.CoordType.SCREEN)
+            if rect is None or rect.width <= 0 or rect.height <= 0:
+                continue
+            left, top = max(frame[0], rect.x), max(frame[1], rect.y)
+            right = min(frame[0] + frame[2], rect.x + rect.width)
+            bottom = min(frame[1] + frame[3], rect.y + rect.height)
+            if left < right and top < bottom:
+                states = self._optional_fact(ctx, "Accessible", "get_state_set", sibling)
+                if states is not None and states.contains(self.ax.atspi.StateType.SHOWING):
+                    regions.append((sibling, left, top, right, bottom))
+        return regions
+
+    def query_geometry(self, read, ctx, *, kind, options, recipient=None, fixed_point=None):
+        obj, states, interfaces, _, enabled, selected, native = read
         require(
             getattr(self.desktop, "can_input", False),
             "This desktop has no native pointer event route.",
@@ -102,38 +187,86 @@ class NativeElementPointer(NativePointer):
             "The selected control has invalid pointer bounds.",
             "input_unavailable",
         )
-        x, y, width, height = native.rect
-        left, top = max(frame[0], x), max(frame[1], y)
-        right, bottom = min(frame[0] + frame[2], x + width), min(frame[1] + frame[3], y + height)
-        require(
-            right > left and bottom > top, "The selected control is outside its working window.", "input_unavailable"
-        )
-        # Both AT-SPI SCREEN and XTEST use integer screen pixels. Use the same
-        # in-bounds pixel for hit testing and event delivery, including 1px areas.
-        point = (math.floor((left + right) / 2), math.floor((top + bottom) / 2))
-        require(
-            left <= point[0] < right and top <= point[1] < bottom,
-            "The visible control region has no usable pixel.",
-            "input_unavailable",
-        )
-        try:
-            self.desktop.pointer_preflight(kind, (point,), **options)
-        except Failure as error:
-            if error.code != "invalid_request":
-                raise
-            # The intent was validated at begin. This coordinate came from the
-            # provider, not the user: an offscreen/unsupported native pixel must
-            # only disable the pointer route, leaving an addressed Action usable.
-            raise Failure(
-                "Native element pointer geometry is unavailable: " + str(error), "input_unavailable"
-            ) from error
+        recipient_key = self.ax.native_key(recipient) if recipient is not None else None
+        points = self._candidate_pixels(frame, native.rect, fixed_point, find_recipient=recipient is not None)
         root = native.accessible
         if root is None:
             root = self.ax.matching_window(native, self.ax.windows())
         require(root is not None, "The working window has no unique native accessibility root.", "input_unavailable")
-        hit = self._hit(root, point, ctx)
-        require(hit is not None, "The native pointer hit at the control center is unavailable.", "input_unavailable")
-        return (point,), (tuple(native.rect), frame, point), hit
+        first_hit = covered_target = None
+        sibling_regions = None
+        for point in points:
+            try:
+                self.desktop.pointer_preflight(kind, (point,), **options)
+            except Failure as error:
+                if error.code != "invalid_request":
+                    raise
+                # Native geometry can reach beyond XTEST's absolute coordinate space.
+                continue
+            try:
+                hit = self._hit(root, point, ctx)
+            except (Failure, self.ax.glib.Error) as error:
+                ctx.check()
+                if fixed_point is not None or recipient_key is None:
+                    raise
+                if isinstance(error, Failure) and error.code not in (
+                    "stale_target",
+                    "input_unavailable",
+                    "observation_incomplete",
+                ):
+                    raise
+                # The hit provider can lose a sibling or fail at one pixel.
+                # Only positive evidence can qualify another pixel in this sample.
+                continue
+            if hit is None:
+                continue
+            result = (point,), (tuple(native.rect), frame, point), hit
+            if recipient is None:
+                return result
+            if self.ax.native_key(hit) == recipient_key:
+                if sibling_regions is None:
+                    sibling_regions = self._sibling_regions(recipient, frame, ctx)
+                if any(
+                    left <= point[0] < right
+                    and top <= point[1] < bottom
+                    and self._optional_fact(
+                        ctx, "Component", "contains", sibling, *point, self.ax.atspi.CoordType.SCREEN
+                    )
+                    is not False
+                    for sibling, left, top, right, bottom in sibling_regions
+                ):
+                    continue
+                if fixed_point is not None or self._route(selected, point):
+                    return result
+                if covered_target is None:
+                    covered_target = result
+            if first_hit is None:
+                first_hit = result
+        # A covered target can still be exposed. A child hit still supports
+        # a separate, guarded controlPart query without authorizing that child.
+        if covered_target is not None:
+            return covered_target
+        if first_hit is not None:
+            return first_hit
+        raise Failure("No native pointer hit was available within the control.", "input_unavailable")
+
+    def _gesture_geometry(self, operation, read, selection, ctx, *, fixed_point=None):
+        kind = operation.intent["kind"]
+        recipient = None
+        if kind == "click":
+            recipient = (
+                read[0]
+                if selection is None
+                else self.store.get(selection.recipient["node"], selection.recipient["surface"]).obj
+            )
+        return self.query_geometry(
+            read,
+            ctx,
+            kind=kind,
+            options=self.options(operation.intent),
+            recipient=recipient,
+            fixed_point=fixed_point,
+        )
 
     def _member(self, operation, target, within, selection, ctx, *, continuing_hit=None):
         if selection is None:
@@ -207,19 +340,22 @@ class NativeElementPointer(NativePointer):
             root = self.ax.matching_window(native, self.ax.windows())
         return hit is not None and root is not None and self.ax.native_key(hit) == self.ax.native_key(root)
 
-    def _sample(self, operation, contract, ctx, *, preparing=False) -> ElementPointerSample:
+    def _bound_target(self, contract, ctx):
         read = self.read_target(contract["target"], contract["within"], ctx)
-        obj, _, _, role, _, selected, native = read
         require(
-            self.ax.native_key(obj) == contract["object"] and role == contract["role"],
+            self.ax.native_key(read.obj) == contract["object"] and read.role == contract["role"],
             "The original pointer control identity or role changed.",
             "stale_target",
         )
+        return read
+
+    def _sample(self, operation, contract, ctx, *, preparing=False) -> ElementPointerSample:
+        read = self._bound_target(contract, ctx)
+        selected, native = read.selected, read.native
         geometry = self._geometry_read(operation, contract["target"], contract.get("selection"), ctx, read)
-        points, frame, hit = self.query_geometry(
-            geometry, ctx, kind=operation.intent["kind"], options=self.options(operation.intent)
-        )
         selection = contract.get("selection")
+        frozen = contract["gesture"] if operation.intent["kind"] == "click" else None
+        points, frame, hit = self._gesture_geometry(operation, geometry, selection, ctx, fixed_point=frozen)
         continuing = (
             hit
             if (contract.get("scrollStarted") and selection is not None and selection.actuator.get("contentPath"))
@@ -246,6 +382,56 @@ class NativeElementPointer(NativePointer):
             return False
         return True
 
+    def _can_reveal(self, read):
+        atspi = self.ax.atspi
+        return (
+            read.enabled
+            and read.native.mapped
+            and "Component" in read.interfaces
+            and read.states.contains(atspi.StateType.VISIBLE)
+            and not read.states.contains(atspi.StateType.SHOWING)
+            and callable(getattr(getattr(atspi, "Component", None), "scroll_to", None))
+            and getattr(getattr(atspi, "ScrollType", None), "ANYWHERE", None) is not None
+        )
+
+    def reveal_click_target(self, operation, contract, ctx, evidence):
+        read = self._bound_target(contract, ctx)
+        if read.states.contains(self.ax.atspi.StateType.SHOWING):
+            return  # The original target became visible after the offer.
+        key = ("scrollIntoView", contract["object"])
+        require(
+            self._can_reveal(read) and key not in operation.background_unavailable,
+            "The original element cannot be scrolled into view.",
+            "input_unavailable",
+        )
+        ctx.sent()
+        operation.background_unavailable.add(key)
+        row = {
+            "kind": "pointerPreparation",
+            "scope": dict(contract["target"]),
+            "dispatch": "unknown",
+            "effect": "contentPossible",
+            "continuation": "observe",
+            "observations": ["Requested Component.scroll_to on the original offscreen element."],
+            "wait": "unavailable",
+        }
+        evidence.append(row)
+        accepted = self.target.call("Component", "scroll_to", read.obj, self.ax.atspi.ScrollType.ANYWHERE)
+        row["dispatch"] = "dispatched"
+        require(accepted, "The provider did not confirm scrolling the original element into view.", "input_unavailable")
+        until = min(ctx.deadline, time.monotonic() + 0.2)
+        while True:
+            current = self._bound_target(contract, ctx)
+            if current.states.contains(self.ax.atspi.StateType.SHOWING):
+                row.update(continuation="withinScope", wait="satisfied")
+                row["observations"].append("originalTargetViewportProgress=confirmed")
+                return
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                row["wait"] = "exhausted"
+                raise Failure("The original element did not become visible after scrolling.", "input_unavailable")
+            ctx.pause(min(remaining, 0.02))
+
     def inspect(self, operation, target, within, ctx, selection=None):
         read = self.read_target(target, within, ctx)
         obj, _, _, role, enabled, selected, native = read
@@ -253,13 +439,12 @@ class NativeElementPointer(NativePointer):
         hit, points = None, None
         try:
             geometry = self._geometry_read(operation, target, selection, ctx, read)
-            points, _, hit = self.query_geometry(
-                geometry, ctx, kind=operation.intent["kind"], options=self.options(operation.intent)
-            )
+            points, _, hit = self._gesture_geometry(operation, geometry, selection, ctx)
         except (Failure, self.ax.glib.Error) as error:
             if isinstance(error, Failure) and error.code not in (
                 "input_unavailable",
                 "unsupported_operation",
+                "observation_incomplete",
                 "stale_target",
             ):
                 raise
@@ -271,6 +456,14 @@ class NativeElementPointer(NativePointer):
         supported = bool(getattr(self.desktop, "can_input", False)) and (
             not exact or ready or not native.override_redirect
         )
+        reveal = (
+            supported
+            and operation.click_contract is not None
+            and operation.intent["kind"] == "click"
+            and selection is None
+            and self._can_reveal(read)
+            and ("scrollIntoView", self.ax.native_key(obj)) not in operation.background_unavailable
+        )
         identifier = operation.contract(
             "pointer_sequence",
             target,
@@ -279,6 +472,7 @@ class NativeElementPointer(NativePointer):
             role=role,
             supported=supported,
             elementPointer=True,
+            scrollIntoView=reveal,
             gesture=None,
             selection=selection,
         )
@@ -293,7 +487,7 @@ class NativeElementPointer(NativePointer):
             supported="yes" if supported else "no",
             readiness="yes" if ready else "no",
             pending=pending,
-            backgroundPreparation="no",
+            backgroundPreparation="yes" if reveal else "no",
         )
         result = self.target.context(target, within, [primitive], enabled, role)
         result["input"].update(geometryCurrent="yes" if geometry else "unknown", pointerRoute="yes" if ready else "no")
@@ -321,13 +515,18 @@ class NativeElementPointer(NativePointer):
         require(not during_drag, "Element pointer input does not support dragging.", "invalid_request")
         points, frame, selected, native, _ = self._sample(operation, contract, ctx)
         self.desktop.require_hit(selected, points[0])
-        if contract["gesture"] is None:
-            # Inspection/preparation may move this same control. Freeze only at
-            # delivery, then stop if hover/layout changes before a later press.
+        if operation.intent["kind"] == "click":
+            # The event train already owns this absolute pixel after its motion.
+            # _sample rechecks the same pixel, recipient and scope before every press.
+            contract["gesture"] = points[0]
+        elif contract["gesture"] is None:
             contract["gesture"] = frame
-        require(
-            contract["gesture"] == frame, "Element pointer geometry changed during the sequence.", "input_unavailable"
-        )
+        else:
+            require(
+                contract["gesture"] == frame,
+                "Element pointer geometry changed during the sequence.",
+                "input_unavailable",
+            )
         return points, selected, native
 
     def click_state(self, operation, contract, ctx) -> PointerRouteState:

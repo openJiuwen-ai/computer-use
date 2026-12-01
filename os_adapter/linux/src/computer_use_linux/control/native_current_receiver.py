@@ -11,8 +11,6 @@ from computer_use_linux.control.native_target import NativeTarget
 class NativeCurrentReceiver:
     """Own no input state; report local focus gaps without retiring the scope."""
 
-    _FOCUS_CONTAINERS = frozenset(("panel", "section", "filler", "viewport", "embedded", "grouping"))
-
     def __init__(self, backend, store, directory):
         self.backend, self.ax, self.store = backend, backend.ax, store
         self.target = NativeTarget(backend, store, directory)
@@ -42,17 +40,6 @@ class NativeCurrentReceiver:
                 evidence["detail"] = detail
             return evidence
 
-        def terminal(candidate):
-            # Only known AT-SPI grouping roles justify searching below a
-            # focused object. Missing role evidence does not license a child
-            # search; the public resolver checks the candidate's own semantics.
-            try:
-                role = self.ax.call(self.ax.atspi.Accessible.get_role_name, candidate)
-            except self.ax.glib.Error:
-                ctx.check()
-                return True
-            return not isinstance(role, str) or role not in self._FOCUS_CONTAINERS
-
         try:
             root = window.accessible
             if root is None:
@@ -61,24 +48,25 @@ class NativeCurrentReceiver:
                 return publish("unavailable", detail="The original window has no confirmed accessibility root.")
             self.ax.pump()
             discovery = NativeFocusDiscovery(self.ax, root, ctx)
+            terminal = discovery.text_receiver_terminal
             focused, path = discovery.discover(terminal=terminal)
             if focused is None:
                 return publish("absent", detail="No current accessible receiver was reported in the original window.")
             requested = self.ax.native_key(obj)
-            if requested not in path:
-                return publish("conflict", detail="The current receiver is outside the requested container.")
-            if discovery.source in ("event", "collection") and not terminal(focused):
-                # These sources may name a FOCUSED toolkit container while
-                # its descendant is the actual editor. Refine only that
-                # positive branch using the same discovery object, node set
-                # and original request deadline. This is not another window
-                # census and does not consume continuous-input hints.
+            if discovery.source in ("event", "collection") and (requested not in path or not terminal(focused)):
+                # A positive notification can name a focus scope. Refine only
+                # its intersection with the caller's original native subtree.
                 candidate = self.ax.native_key(focused)
-                focused, path = discovery.discover(probe=True, subtree=focused, terminal=terminal)
+                branch = focused
+                if requested not in path:
+                    if candidate not in (discovery.focus_path(obj) or ()):
+                        return publish("conflict", detail="The current receiver is outside the requested container.")
+                    branch = obj
+                focused, path = discovery.discover(probe=True, subtree=branch, terminal=terminal)
                 if focused is None or candidate not in path:
                     return publish("unavailable", detail="The focused candidate branch changed during observation.")
-                if requested not in path:
-                    return publish("conflict", detail="The current receiver left the requested container.")
+            if requested not in path:
+                return publish("conflict", detail="The current receiver is outside the requested container.")
             index = path.index(requested)
             ancestors = [
                 self.store.keep(target["surface"], discovery.objects[key]) for key in path[slice(1, index + 1)]

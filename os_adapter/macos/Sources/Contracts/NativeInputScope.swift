@@ -18,10 +18,12 @@ struct NativeInputScope {
     /// the same graph for fixed-root and original-owner modal boundaries.
     var windowEvidence: WindowEvidence? = nil
 
+    var applicationContent = false
+
     func requireWindow() throws -> AXUIElement {
         guard menuRoot == nil, let window else {
             throw DriverError(
-                "this input unit requires a window surface, not an application menu", code: .inputUnavailable)
+                "this input unit requires a window surface", code: .inputUnavailable)
         }
         return window
     }

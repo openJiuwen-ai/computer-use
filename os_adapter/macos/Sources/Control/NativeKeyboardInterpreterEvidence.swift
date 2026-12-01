@@ -16,6 +16,24 @@ enum NativeKeyboardInterpreterEvidence {
         let actualPID: Int32
         let parentFailure: ParentQueryFailure
     }
+    struct LocalContinuation<Node> {
+        let editor: Node
+        let area: Node
+        let presenter: Int32
+        var failedAtAreaWithNoValue = false
+    }
+    struct DirectWindowFacts {
+        let id: UInt32?
+        let publicPID: Int32
+        let actualPID: Int32
+    }
+    struct LocalScopeFacts {
+        let original: DirectWindowFacts
+        let editor: DirectWindowFacts
+        let area: DirectWindowFacts
+        let linksAgree: Bool
+        var provedForwardMembership = false
+    }
     struct RemoteScopeFacts {
         let editorScope: ContinuationScope
         let areaScope: ContinuationScope
@@ -31,6 +49,7 @@ enum NativeKeyboardInterpreterEvidence {
         var uncertainty: Uncertainty? = nil
         var complete = false
         var remoteContinuation: RemoteContinuation<Node>? = nil
+        var localContinuation: LocalContinuation<Node>? = nil
     }
     enum Policy: Equatable { case existing, webObserved, localWebNoProcess }
 
@@ -75,22 +94,38 @@ enum NativeKeyboardInterpreterEvidence {
         return .init(kind: .remoteWeb, area: partial.area, complete: true)
     }
 
+    static func supplementLocal<Node>(_ observation: Observation<Node>, facts: LocalScopeFacts) -> Observation<Node> {
+        guard observation.kind == .observedWebOwnershipUnknown, observation.uncertainty == .queryUnavailable,
+            let partial = observation.localContinuation, let window = facts.original.id, window != 0, facts.linksAgree,
+            [facts.original, facts.editor, facts.area].allSatisfy({
+                ($0.id == nil || $0.id == window) && $0.publicPID == partial.presenter && $0.actualPID == partial.presenter
+            })
+        else { return observation }
+        let hasDirectMembership = facts.editor.id != nil && facts.area.id != nil
+        guard hasDirectMembership || (partial.failedAtAreaWithNoValue && facts.provedForwardMembership) else {
+            return observation
+        }
+        return .init(kind: .localWeb, area: partial.area, complete: true)
+    }
+
     /// PURE: follow only the actual parent chain of this call's editor.
     static func classify<Node>(
-        editor: Node?, window: Node, presenter: Int32, limit: Int = 32, same: (Node, Node) -> Bool,
+        editor: Node?, window: Node, presenter: Int32,
+        limit maximumParentHops: Int = NativeReceiverEvidence.maximumFocusParentHops, same: (Node, Node) -> Bool,
         role: (Node) -> String?, owner: (Node) -> Int32?, actualPID: (Node) -> Int32?, parent: (Node) -> Parent<Node>,
         check: () throws -> Void = {}
     ) throws -> Observation<Node> {
         guard let editor else { return .init(kind: .noObservedWeb, area: nil) }
         var current = editor
         var seen = [Node](), area: Node?, actual: Int32?, editorActual: Int32?, areaCount = 0, ownershipKnown = true,
-            conflict = false
+            conflict = false, passedPopover = false
         func unavailable() -> Observation<Node> {
             .init(
                 kind: area == nil ? .noObservedWeb : .observedWebOwnershipUnknown, area: area,
                 uncertainty: area == nil ? nil : (conflict ? .identityConflict : .queryUnavailable))
         }
-        while seen.count < limit {
+        // Inspect the origin and the node reached on the last parent hop.
+        while seen.count <= maximumParentHops {
             try check()
             guard !seen.contains(where: { same($0, current) }) else { return unavailable() }
             seen.append(current)
@@ -112,6 +147,7 @@ enum NativeKeyboardInterpreterEvidence {
                 return .init(kind: actual == presenter ? .localWeb : .remoteWeb, area: area, complete: true)
             }
             let currentRole = role(current)
+            if currentRole == "AXPopover" { passedPopover = true }
             if currentRole == "AXWebArea" {
                 areaCount += 1
                 if area == nil {
@@ -133,6 +169,7 @@ enum NativeKeyboardInterpreterEvidence {
                 if area != nil { conflict = true }
                 return unavailable()
             }
+            guard seen.count <= maximumParentHops else { return unavailable() }
             switch parent(current) {
             case .value(let next): current = next
             case .queryUnavailable(let failure):
@@ -142,6 +179,13 @@ enum NativeKeyboardInterpreterEvidence {
                 {
                     result.remoteContinuation = .init(
                         editor: editor, area: area, presenter: presenter, actualPID: actual, parentFailure: failure)
+                }
+                if presenter > 0, areaCount == 1, let area, actual == presenter, editorActual == presenter,
+                    ownershipKnown, !conflict, !passedPopover
+                {
+                    result.localContinuation = .init(
+                        editor: editor, area: area, presenter: presenter,
+                        failedAtAreaWithNoValue: failure == .noValue && same(current, area))
                 }
                 return result
             case .unavailable: return unavailable()

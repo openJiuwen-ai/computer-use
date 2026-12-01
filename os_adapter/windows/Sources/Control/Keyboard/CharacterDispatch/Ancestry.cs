@@ -7,8 +7,8 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeCharacterAncestor
     {
-        internal string Identity, Role;
-        internal bool Within, Root;
+        internal string Identity;
+        internal bool Within, Root, Transparent;
     }
     internal static class NativeCharacterAncestry
     {
@@ -23,14 +23,11 @@ namespace ComputerUse.Windows
                     var ancestor = next();
                     request.Check();
                     if (ancestor == null || !ancestor.Within || String.IsNullOrEmpty(ancestor.Identity) ||
-                        String.IsNullOrEmpty(ancestor.Role) || !seen.Add(ancestor.Identity))
-                        return false;
-                    if (ancestor.Role == "ControlType.ComboBox" || ancestor.Role == "ControlType.Spinner")
+                        !seen.Add(ancestor.Identity))
                         return false;
                     if (ancestor.Root)
                         return true;
-                    if (ancestor.Role != "ControlType.Pane" && ancestor.Role != "ControlType.Group" &&
-                        ancestor.Role != "ControlType.Custom")
+                    if (!ancestor.Transparent)
                         return false;
                 }
                 return false;

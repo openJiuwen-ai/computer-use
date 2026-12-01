@@ -25,6 +25,12 @@ def resolve_native_step(params, session, current, finished, decode_binding):
     require(type(command["foreground"]) is bool, "Invalid foreground flag.")
     operation = current if current and current.token == params["operation"] else finished.get(params["operation"])
     require(operation is not None and operation.writable, "Unknown writable native operation.", "stale_target")
+    if command["kind"] == "global_input" or operation.target.get("global") or command["target"].get("global"):
+        require(
+            operation.target.get("global") is True and command["target"] == operation.target
+            and command["kind"] == "global_input" and params["step"] == 1,
+            "Global input requires one step within the original explicit global scope.",
+        )
     return NativeInputStep(operation, params["step"], command)
 
 

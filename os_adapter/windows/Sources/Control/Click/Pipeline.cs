@@ -44,8 +44,6 @@ namespace ComputerUse.Windows
                     operation.Click.StartAttempt();
                     if (contract.Unit == "native_action")
                     {
-                        if (contract.FixedClickChoice)
-                            operation.Click.RequireObservation();
                         // This span includes the existing UIA query/prepare/final
                         // guard/send boundary. Keep those calls adjacent.
                         using (NativeClickDiagnostics.Measure(diagnostics, "uiaObject")) result =
@@ -94,7 +92,7 @@ namespace ComputerUse.Windows
                         String.IsNullOrWhiteSpace(error.Message) ? "Native click failed." : error.Message;
                     if (operation.Click.Preparation.Any(p => p.Observation == "unknown" || p.Cleanup != "complete"))
                         operation.Click.RequireObservation();
-                    if (phase != "dispatch" && !operation.Click.HasRequestedInput &&
+                    if (!operation.Click.HasRequestedInput &&
                         operation.Click.ContinuationCompatible && (string)result["errorCode"] == "input_unavailable")
                         result["retryReason"] = phase == "prepare" ? "preparationUnavailable" : "routeUnavailable";
                 }

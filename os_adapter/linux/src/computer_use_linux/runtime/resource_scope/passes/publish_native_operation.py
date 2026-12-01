@@ -10,11 +10,13 @@ this leaf never selects another route, retries or acquires another budget.
 
 def publish_native_operation(operation, target, ctx, owner, store):
     owner.current = operation
-    if "application" not in target and target["node"] is not None:
+    if target.get("node") is not None:
         store.pins.add(target["node"])
     result = dict(operation=operation.token, target=dict(target), remainingMs=ctx.remaining_ms)
     if operation.click_contract is not None:
         result["clickContract"] = operation.click_contract
+    if operation.action_intent_offers:
+        result["actionIntentOffers"] = "v1"
     return result
 
 

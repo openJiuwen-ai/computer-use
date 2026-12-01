@@ -51,11 +51,14 @@ import ApplicationServices
     private static func data(_ value: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
     }
-    static func scalar(value: Any?, status: [String: Any]?) throws -> Fact {
+    static func scalar(property: String, value: Any?, status: [String: Any]?) throws -> Fact {
         if let state = status?["state"] as? String {
             return try Fact(data: data(["state": state]), unavailable: !["absent", "unsupported"].contains(state))
         }
         guard let value else { throw DriverError("uncollected selection field", code: .invalidRequest) }
+        if property == kAXEnabledAttribute, let enabled = AXAccess.enabledValue(value as CFTypeRef) {
+            return try Fact(data: data(["value": enabled]))
+        }
         return try Fact(data: data(["value": value]))
     }
     static func actions(_ value: [String: Any]) throws -> Fact {
@@ -94,7 +97,7 @@ import ApplicationServices
         for node in batch.nodes {
             var value = try snapshot(node.id)
             for key in node.requested where Self.fields.contains(key) {
-                value.fields[key] = try Self.scalar(value: node.values[key], status: node.statuses[key])
+                value.fields[key] = try Self.scalar(property: key, value: node.values[key], status: node.statuses[key])
             }
             value.actions = try Self.actions(node.actions)
             pending[[observed, node.id]] = value
@@ -156,6 +159,16 @@ import ApplicationServices
 
     func validate(_ basis: [Dependency], scope: String) throws { _ = try selected(basis, scope: scope) }
 
+    /// Use only after validating the operation-local dependency set.
+    func retainedFocusRow(_ node: String, in basis: [Dependency], scope: String) -> AXUIElement? {
+        for entry in basis where entry.node == node && entry.fields.contains(kAXRoleAttribute) {
+            if let snapshot = snapshots[[entry.observed, node]], snapshot.scope == scope,
+                snapshot.target.role == kAXRowRole
+            { return snapshot.target.element }
+        }
+        return nil
+    }
+
     /// New observation IDs with identical facts retain the preparation contract.
     /// A changed semantic fact cannot inherit a prior contract's ready marker.
     func equivalent(_ left: [Dependency], _ right: [Dependency], scope: String) -> Bool {
@@ -188,6 +201,7 @@ import ApplicationServices
                     var writable = DarwinBoolean(false)
                     let status = AXUIElementIsAttributeSettable(element, key as CFString, &writable)
                     actual = try Self.scalar(
+                        property: property,
                         value: status == .success ? writable.boolValue : nil,
                         status: status == .success ? nil : AXFactEncoding.status(status))
                 } else {
@@ -196,7 +210,7 @@ import ApplicationServices
                     let decoded =
                         status == .success
                         ? AXFactEncoding.scalar(raw) : (value: nil, failure: AXFactEncoding.status(status))
-                    actual = try Self.scalar(value: decoded.value, status: decoded.failure)
+                    actual = try Self.scalar(property: property, value: decoded.value, status: decoded.failure)
                 }
             case "actions":
                 var raw: CFArray?

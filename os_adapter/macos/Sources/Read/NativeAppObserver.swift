@@ -37,6 +37,17 @@ import ApplicationServices
             try NativeAppObserver.register($0, context: $1)
         }
     }
+    struct WindowLayoutScope: Equatable {
+        let instance: String
+        let surface: String
+        let window: String
+        let id: CGWindowID
+    }
+    private struct WindowLayout {
+        let scope: WindowLayoutScope
+        let root: AXUIElement
+        var epoch: UInt64?
+    }
     private final class Record {
         let owner: NSRunningApplication
         let process: NativeProcessIdentity
@@ -46,6 +57,7 @@ import ApplicationServices
         let registration: Registration
         var epoch: UInt64 = 0
         var last = [String: UInt64]()
+        var windowLayouts = [WindowLayout]()
         init(owner: NSRunningApplication, process: NativeProcessIdentity, application: String, session: String,
              registration: Registration) {
             self.owner = owner; self.process = process; self.application = application
@@ -95,18 +107,18 @@ import ApplicationServices
         let metric = RequestDiagnostics.metrics?.start(.appObserverRegistration)
         defer { metric?.end() }
         var observer: AXObserver?
-        let status = AXObserverCreate(pid, { observer, _, name, context in
+        let status = AXObserverCreate(pid, { observer, element, name, context in
             guard let context else { return }
             MainActor.assumeIsolated {
                 Unmanaged<NativeAppObserver>.fromOpaque(context).takeUnretainedValue()
-                    .notified(observer, name: name as String)
+                    .notified(observer, element: element, name: name as String)
             }
         }, &observer)
         guard status == .success, let observer else { return nil }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.05)
         let names = [
-            "AXWindowCreated", "AXUIElementDestroyed", "AXLayoutChanged", "AXFocusedUIElementChanged",
+            "AXWindowCreated", "AXSheetCreated", "AXUIElementDestroyed", "AXLayoutChanged", "AXFocusedUIElementChanged",
             "AXMainWindowChanged", "AXFocusedWindowChanged", "AXValueChanged", "AXSelectedTextChanged",
             "AXMenuOpened", "AXMenuClosed"
         ]
@@ -177,24 +189,64 @@ import ApplicationServices
     func windowScopeEpoch(owner: NSRunningApplication, session: String) -> (incarnation: String, epoch: UInt64)? {
         guard !closed, let record = records[owner.processIdentifier], record.owner.isEqual(owner),
             record.session == session else { return nil }
-        let notifications = ["AXWindowCreated", "AXUIElementDestroyed", "AXMenuOpened", "AXMenuClosed"]
+        let notifications = ["AXWindowCreated", "AXSheetCreated", "AXUIElementDestroyed", "AXMenuOpened", "AXMenuClosed"]
         let epoch = notifications.compactMap { record.last[$0] }.max() ?? 0
         return (record.incarnation, epoch)
     }
 
-    private func notified(_ observer: AXObserver, name: String) {
+    private func layoutRecord(_ stamp: Stamp, process: NativeProcessIdentity) -> (Record, UInt64)? {
+        guard !closed, let record = records[process.pid], record.process == process,
+            record.session == stamp.session, record.application == stamp.application,
+            record.incarnation == stamp.incarnation,
+            record.registration.notifications.contains("AXLayoutChanged")
+        else { return nil }
+        let prefix = record.incarnation + ":"
+        guard stamp.token.hasPrefix(prefix), let epoch = UInt64(stamp.token.dropFirst(prefix.count)),
+            epoch <= record.epoch else { return nil }
+        return (record, epoch)
+    }
+
+    /// Track only a write's retained exact root. Older bounded entries are hints, never lifetime authority.
+    func trackWindowLayout(_ stamp: Stamp, process: NativeProcessIdentity, scope: WindowLayoutScope,
+                           root: AXUIElement) {
+        guard let (record, _) = layoutRecord(stamp, process: process) else { return }
+        let prior = record.windowLayouts.firstIndex { $0.scope == scope }.map { record.windowLayouts.remove(at: $0) }
+        let epoch = prior.flatMap { CFEqual($0.root, root) ? $0.epoch : nil }
+        record.windowLayouts.append(WindowLayout(scope: scope, root: root, epoch: epoch))
+        let matching = record.windowLayouts.indices.filter { CFEqual(record.windowLayouts[$0].root, root) }
+        if matching.count > 1 {
+            for index in matching { record.windowLayouts[index].epoch = nil }
+        }
+        if record.windowLayouts.count > 32 { record.windowLayouts.removeFirst() }
+    }
+
+    /// Publish only evidence for the current confirmed root and no newer than the catalogue's sampled stamp.
+    func windowLayoutToken(_ stamp: Stamp, process: NativeProcessIdentity, scope: WindowLayoutScope,
+                           root: AXUIElement) -> String? {
+        guard let (record, sampledEpoch) = layoutRecord(stamp, process: process),
+            let layout = record.windowLayouts.first(where: { $0.scope == scope && CFEqual($0.root, root) }),
+            let epoch = layout.epoch, epoch <= sampledEpoch else { return nil }
+        return "\(record.incarnation):\(epoch)"
+    }
+
+    private func notified(_ observer: AXObserver, element: AXUIElement, name: String) {
         guard let record = records.values.first(where: {
             $0.registration.observer.map { CFEqual($0, observer) } == true
         }) else { return }
-        recordEvent(pid: record.process.pid, incarnation: record.incarnation, name: name)
+        recordEvent(pid: record.process.pid, incarnation: record.incarnation, name: name, element: element)
     }
 
     /// The same leaf event adapter is used by AX callbacks and mechanism probes.
-    func recordEvent(pid: pid_t, incarnation: String, name: String) {
+    func recordEvent(pid: pid_t, incarnation: String, name: String, element: AXUIElement? = nil) {
         guard let record = records[pid], record.incarnation == incarnation,
             record.registration.notifications.contains(name) else { return }
         record.epoch += 1
         record.last[name] = record.epoch
+        if name == "AXLayoutChanged", let element {
+            // The callback neither queries AX nor infers a window from a descendant. Leave unmatched hints app-wide.
+            let matching = record.windowLayouts.indices.filter { CFEqual(record.windowLayouts[$0].root, element) }
+            if matching.count == 1 { record.windowLayouts[matching[0]].epoch = record.epoch }
+        }
         for id in waiters.keys.filter({ waiters[$0]?.incarnation == incarnation }) { complete(id, reason: "event") }
     }
 

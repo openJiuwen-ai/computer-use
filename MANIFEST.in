@@ -6,7 +6,7 @@ recursive-include scripts/cloud_build *.py
 include os_adapter/macos/Package.swift
 include os_adapter/macos/Resources/AppIcon.icns
 include os_adapter/linux/pyproject.toml os_adapter/linux/requirements.lock
-recursive-include os_adapter/macos/Sources *.swift
+recursive-include os_adapter/macos/Sources *.swift *.m *.h
 recursive-include os_adapter/linux/src *.py
 recursive-include os_adapter/windows/Sources *.cs
 recursive-include os_adapter/windows/Build *.cs *.py

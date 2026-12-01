@@ -20,7 +20,14 @@ def build_click_receipt(operation, plan, ledger, result):
     else:
         transport = dict(kind="none", callEntered=False, callReturned=False, submitted=None, expected=None)
     ambiguous_preparation = any(
-        row["effect"] != "contextOnly" or row["continuation"] == "observe" for row in ledger.preparation
+        row["continuation"] == "observe" or (
+            row["effect"] != "contextOnly" and not (
+                row["kind"] == "pointerPreparation" and row["effect"] == "contentPossible"
+                and row["dispatch"] == "dispatched" and row["continuation"] == "withinScope"
+                and "originalTargetViewportProgress=confirmed" in row["observations"]
+            )
+        )
+        for row in ledger.preparation
     )
     if ledger.dispatch != "notDispatched" or ambiguous_preparation:
         continuation = "observe"
