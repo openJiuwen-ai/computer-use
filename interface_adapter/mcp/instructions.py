@@ -275,9 +275,11 @@ Each window/page has its own accessibility coverage. Unknown or incomplete AX do
 not rule out image input, and a failed route does not rule out other methods.
 For "Blocked by: w", use window=w to address the blocking window.
 
-On macOS, App and Element use background input. When a control needs foreground mouse
-input, reuse its App image point with computer.click(target=p). Direct keyboard input
-goes to the current OS focus. The host controls whether global input is available.
+On macOS, App and Element use background input. For foreground mouse input, use
+computer.click(target=p) when the driver supports that point's route. If window-bound
+global clicking is reported unsupported, read the desktop and use computer.point for
+a visible location; do not reinterpret App pixels as native screen coordinates.
+Direct keyboard input goes to the current OS focus. The host controls whether global input is available.
 Windows/Linux object operations may use global input.
 On Windows, ordinary clicks prefer eligible foreground mouse input when global input
 is allowed. The SDK can activate the target and scroll an offscreen element into view
@@ -448,7 +450,7 @@ For a point from an already delivered image, choose the input method for this ac
 ```python
 p = app.point((x, y), window=ref)  # Use the constructor and pixels shown beside the image.
 app.click(at=p)
-# For foreground mouse input on macOS, use computer.click(target=p) with the same point.
+# For foreground mouse input, use computer.click(target=p) if the driver supports this point's route.
 ```
 """
 

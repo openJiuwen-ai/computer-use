@@ -1,0 +1,49 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Positive AX classification of a system capture status child, never a name filter."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from computer_use.session.interfaces import WindowIdentity
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from computer_use.protocol.records import NativeDirectory, SurfaceInfo
+
+    from .window_parts import WindowPart
+
+
+SHARING_CONTROL_FIELDS = (
+    "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXHelp", "AXURL", "AXValue", "AXEnabled",
+    "AXFocused", "AXModal", "AXSelectedText", "AXPlaceholderValue",
+)
+
+
+@dataclass(frozen=True)
+class CapturedSharingControl:
+    """Current exact source facts; no claim that the parent's image contains this child."""
+
+    parent: WindowIdentity
+    root: str
+    button: str
+
+
+def captured_parent(item: SurfaceInfo, directory: NativeDirectory, parts: Sequence[WindowPart]):
+    """Consider only an unfocused, nonmodal child of a successfully captured current parent."""
+    if directory.get("platform") != "macos" or item["kind"] != "dialog" or item["modal"] is not False:
+        return None
+    if item["parentState"] != "known" or item["parent"] is None or directory.get("focusedWindow") == item["window"]:
+        return None
+    parent = next((row for row in directory["surfaces"] if row["window"] == item["parent"]), None)
+    if parent is None:
+        return None
+    identity = WindowIdentity.of(parent)
+    return next((
+        part for part in parts
+        if part.image is not None and part.image.target.session == directory["session"]
+        and WindowIdentity(part.image.target.root_window, part.image.target.surface, part.image.target.instance) == identity
+    ), None)

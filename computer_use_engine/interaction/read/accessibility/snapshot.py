@@ -10,7 +10,6 @@ from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NotRequired, Protocol, TypeAlias, TypedDict
 
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Mapping, Sequence
 
@@ -101,6 +100,9 @@ class ReadCaptureHandle(Protocol):
         ...
 
     def lookup_evidence(self, fields: Sequence[str]) -> Record:
+        ...
+
+    def sharing_control_signature(self, root: str) -> tuple[str, str] | None:
         ...
 
     def collection_issues(self) -> list[tuple[str, str | None]]:

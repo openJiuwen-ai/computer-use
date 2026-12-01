@@ -124,6 +124,11 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
             )
         if part.source is not None:
             lines.extend(part.source.context_notes)
+        if part.capture_status is not None:
+            lines.append(template(
+                "Capture status (system sharing indicator, Window {0}): identified by its current "
+                "accessibility tree; separate indicator pixels were not collected.", ref,
+            ))
         capture_statuses.append((len(lines), key, part))
         lines.append("")
         blockers = [

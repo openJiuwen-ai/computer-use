@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 
 from computer_use.diagnostics import diagnostic
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import (
     adopt,
     refresh,
@@ -17,6 +18,7 @@ from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
 from computer_use.session.interfaces import WindowIdentity
 
+from .capture_companions import SHARING_CONTROL_FIELDS, CapturedSharingControl, captured_parent
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
 from .initial_window import read_initial_window
@@ -215,6 +217,38 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                             "node": part.target.node})
                 recheck_pending = True
                 continue
+        if part is None and key not in (ui._anchor, plan.principal) and identity != plan.menu_origin:
+            parent = captured_parent(item, directory, parts) if "image" in components(member_view) else None
+            if parent is not None and view == "image" and item.get("node") is None:
+                # Visual catalogues can omit AX. Enrich only this secondary
+                # child's classification, retaining the exact scheduled identity.
+                try:
+                    directory = await refresh(controller, ui, accessibility=True)
+                except (ComputerUseError, TimeoutError):
+                    if controller.port.calls.retired or controller.transport.session != directory["session"]:
+                        raise
+                else:
+                    permitted = scoped_members(ui, related, directory)
+                    plan.update(directory, permitted)
+                    item = permitted.get(key)
+                    if item is None or WindowIdentity.of(item) != identity:
+                        continue
+                    parent = captured_parent(item, directory, parts) if key != plan.principal else None
+            if parent is not None and item.get("node") is not None and item.get("accessibility") is True:
+                probe = await reader.member(
+                    ui, item, "tree", max_nodes=8, max_depth=2,
+                    fields=None if request.full else list(SHARING_CONTROL_FIELDS),
+                    component_budget_ms=2000 if related is not None else None,
+                )
+                if (
+                    probe.tree is not None and probe.snapshots_numbered and probe.identity == identity
+                    and probe.target.session == directory["session"] and probe.target.node == item["node"]
+                ):
+                    signature = probe.tree.capture.sharing_control_signature(probe.target.node)
+                    if signature is not None:
+                        probe.capture_status = CapturedSharingControl(parent.identity, *signature)
+                        plan.fold_capture_status(identity)
+                        part = probe
         if part is None:
             part = await reader.member(
                 ui,
