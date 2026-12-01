@@ -217,13 +217,24 @@ class GlobalInput(Node):
             if error is caught:
                 raise
             raise error from caught
-        action_completed(receipt)
-        # The global route uses the session-owned result constructor without object routing.
-        # pylint: disable-next=protected-access
-        return self.controller._action_result(
-            receipt,
-            observation=ObservedAction(receipt, observation_status="not_requested", window_lifecycle="not_applicable"),
-        )
+        try:
+            action_completed(receipt)
+            # The global route uses the session-owned result constructor without object routing.
+            # pylint: disable-next=protected-access
+            return self.controller._action_result(
+                receipt,
+                observation=ObservedAction(
+                    receipt, observation_status="not_requested", window_lifecycle="not_applicable",
+                ),
+            )
+        except BaseException as caught:
+            if intent.kind == "drag_begin":
+                # Native begin and finish succeeded, but no public gesture can
+                # be returned. The public-call boundary closes this driver;
+                # native shutdown releases its pair independently of registry.
+                port.calls.retired = True
+                caught.action_receipt = freeze_result(receipt)
+            raise
 
     async def _captured_input(self, request):
         """Execute with the original binding, or with captured coordinates on older drivers."""

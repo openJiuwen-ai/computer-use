@@ -384,7 +384,17 @@ class SessionExecutor:
         async def release():
             async with self._resource_cleanup:
                 if self._external:
-                    await self._release_held_drag(controller)
+                    try:
+                        await self._release_held_drag(controller)
+                    except (Exception, asyncio.CancelledError) as release_error:
+                        # An unconfirmed mouse-up cannot leave the connection
+                        # alive for host activity. Retire it before reporting.
+                        try:
+                            await self._close_resource(controller)
+                        except (Exception, asyncio.CancelledError) as close_error:
+                            release_error.add_note(f"Driver close also failed: {close_error}")
+                            raise release_error from close_error
+                        raise
                 if self._external and not getattr(controller, "_sdk_closed", False):
                     self._mark_client_closed(controller)
                     if await self._handoff_closed_activity(controller):

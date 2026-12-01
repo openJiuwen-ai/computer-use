@@ -1,15 +1,18 @@
 """Held drags retain their identity across observations without replaying a press."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from computer_use.client.computer import computer_for_controller
+from computer_use.client.factory import session_controller
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ObserveDesktop
 from computer_use.interaction.global_input import GlobalInput
 from computer_use.interaction.requests import ComputerInput
 from computer_use.native.contracts import HostPolicy, Intent
 from computer_use.native.transport import ConnectionPort
+from computer_use.session import events
 from computer_use.session.results import action_result
 
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
@@ -104,6 +107,57 @@ def test_native_confirmed_duplicate_release_is_successful_without_dispatch(tmp_p
     result = connection.run(GlobalInput(controller).arun(ComputerInput(Intent("drag_end", {"gestureId": "one"}, True))))
     assert result["status"] == "verified"
     assert result["impact"]["attempts"][0]["dispatch"] == "notDispatched"
+
+
+@pytest.mark.parametrize("delivery", ["handler", "result"])
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+def test_started_drag_retires_if_its_handle_cannot_be_delivered(tmp_path, monkeypatch, delivery, error_type):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+
+    def fail_delivery(*_args, **_kwargs):
+        raise error_type("receipt delivery failed")
+
+    monkeypatch.setattr(events, "_action_handler", fail_delivery if delivery == "handler" else None)
+    if delivery == "result":
+        monkeypatch.setattr(controller, "_action_result", fail_delivery)
+    with computer_for_controller(controller) as computer:
+        with pytest.raises(error_type, match="receipt delivery failed") as caught:
+            computer.begin_drag((20, 30))
+        assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+        # Native begin/finish succeeded. Retiring this driver releases the
+        # hold whose public handle was never returned.
+        assert connection.session_identity is None
+        assert caught.value.action_receipt["intent"] == "drag_begin"
+        assert caught.value.action_receipt["status"] == "dispatched"
+
+
+def test_native_admission_refusal_keeps_the_existing_hold_registered(tmp_path, monkeypatch):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+    monkeypatch.setattr(events, "_action_handler", None)
+    with computer_for_controller(controller) as computer:
+        gesture = computer.begin_drag((20, 30))
+        identity = connection.session_identity
+        native_begin = controller.port.begin
+
+        async def reject_begin(*_args):
+            raise ComputerUseError({
+                "code": "invalid_request", "effect": "none", "target": "Computer",
+                "detail": "a held drag owns the desktop",
+            })
+
+        # Production NativeDragSession rejects a second begin at admission;
+        # exercise the public boundary's handling of that no-effect refusal.
+        monkeypatch.setattr(controller.port, "begin", reject_begin)
+        with pytest.raises(ComputerUseError, match="held drag owns"):
+            computer.begin_drag((40, 30))
+        assert connection.session_identity == identity
+        monkeypatch.setattr(controller.port, "begin", native_begin)
+        gesture.release()
+    begins = [params for method, params in connection.requests if method == "begin"]
+    assert [params["intent"]["kind"] for params in begins] == ["drag_begin", "drag_end"]
+    assert begins[0]["intent"]["parameters"]["gestureId"] == begins[1]["intent"]["parameters"]["gestureId"]
 
 
 def test_release_failure_does_not_hide_original_error(monkeypatch):

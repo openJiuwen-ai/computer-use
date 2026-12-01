@@ -186,3 +186,127 @@ def test_public_close_releases_hold_before_retaining_host_activity():
         await executor.aclose()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("host_activity", [False, True])
+def test_public_close_retires_connection_when_held_release_fails(error_type, host_activity):
+    async def scenario():
+        failure = error_type("release did not complete")
+
+        class FailingEnd(Recording):
+            async def run(self, request):
+                if request.intent.kind == "drag_end":
+                    self.actions.append(request)
+                    raise failure
+                return await super().run(request)
+
+        executor = SessionExecutor(loop=asyncio.get_running_loop())
+        controller = FailingEnd()
+        controller.transport = transport = HeldTransport()
+        transport.settled.set()
+        if host_activity:
+            controller.port = SimpleNamespace(activity_scopes=("host-activity",))
+        try:
+            with execution_scope(executor):
+                computer = computer_for_controller(controller)
+                gesture = await asyncio.to_thread(computer.begin_drag, (20, 30))
+                with pytest.raises(error_type) as caught:
+                    await asyncio.to_thread(computer.close)
+                assert caught.value is failure
+                assert transport.close_calls == 1
+                assert controller._sdk_closed
+                assert id(controller) not in executor._resources
+                assert id(controller) not in executor._held_drags
+                with pytest.raises(RuntimeError, match="closed"):
+                    await asyncio.to_thread(gesture.move_to, (40, 30))
+                assert [request.intent.kind for request in controller.actions] == ["drag_begin", "drag_end"]
+        finally:
+            await executor.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_public_close_preserves_release_error_when_transport_cleanup_also_fails():
+    async def scenario():
+        failure = RuntimeError("release did not complete")
+
+        class FailingEnd(Recording):
+            async def run(self, request):
+                if request.intent.kind == "drag_end":
+                    raise failure
+                return await super().run(request)
+
+        class FailingClose(HeldTransport):
+            async def wait_closed(self):
+                if not self.settled.is_set():
+                    raise RuntimeError("shutdown unconfirmed")
+                await super().wait_closed()
+
+        executor = SessionExecutor(loop=asyncio.get_running_loop())
+        controller = FailingEnd()
+        controller.transport = transport = FailingClose()
+        try:
+            with execution_scope(executor):
+                computer = computer_for_controller(controller)
+                await asyncio.to_thread(computer.begin_drag, (20, 30))
+                with pytest.raises(RuntimeError) as caught:
+                    await asyncio.to_thread(computer.close)
+                assert caught.value is failure
+                assert "shutdown unconfirmed" in failure.__notes__[0]
+                assert controller._sdk_closed
+                assert transport.close_calls == 1
+                assert id(controller) in executor._resources, "unconfirmed teardown remains retryable"
+        finally:
+            transport.settled.set()
+            await executor.aclose()
+        assert id(controller) not in executor._resources
+
+    asyncio.run(scenario())
+
+
+def test_repeated_close_cancellation_starts_retirement_and_keeps_cleanup_retryable():
+    async def scenario():
+        releasing = asyncio.Event()
+        waiting_for_exit = asyncio.Event()
+        owner_task = None
+
+        class BlockedEnd(Recording):
+            async def run(self, request):
+                nonlocal owner_task
+                if request.intent.kind == "drag_end":
+                    owner_task = asyncio.current_task()
+                    releasing.set()
+                    await asyncio.Future()
+                return await super().run(request)
+
+        class RetiringTransport(HeldTransport):
+            async def wait_closed(self):
+                waiting_for_exit.set()
+                await super().wait_closed()
+
+        executor = SessionExecutor(loop=asyncio.get_running_loop())
+        controller = BlockedEnd()
+        controller.transport = transport = RetiringTransport()
+        try:
+            with execution_scope(executor):
+                computer = computer_for_controller(controller)
+                await asyncio.to_thread(computer.begin_drag, (20, 30))
+                closing = asyncio.create_task(asyncio.to_thread(computer.close))
+                await asyncio.wait_for(releasing.wait(), 1)
+                owner_task.cancel("first stop")
+                await asyncio.wait_for(waiting_for_exit.wait(), 1)
+                assert transport.close_calls == 1, "retirement must start despite release cancellation"
+                owner_task.cancel("second stop")
+                with pytest.raises(asyncio.CancelledError) as caught:
+                    await asyncio.wait_for(closing, 1)
+                assert str(caught.value) == "first stop"
+                assert "second stop" in caught.value.__notes__[0]
+                assert controller._sdk_closed
+                assert id(controller) in executor._resources
+        finally:
+            transport.settled.set()
+            await executor.aclose()
+        assert id(controller) not in executor._resources
+
+    asyncio.run(scenario())

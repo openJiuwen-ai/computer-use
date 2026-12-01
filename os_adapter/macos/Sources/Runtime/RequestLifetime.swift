@@ -24,9 +24,16 @@ import Foundation
 
     private var active: Task<Void, Never>?
     private var deadline: Task<Void, Never>?
+    private let waitForDeadline: @MainActor (Int) async throws -> Void
     private var performingGlobalInput = false
     private(set) var cancellation: Cancellation?
     private(set) var stopping = false
+
+    init(waitForDeadline: @escaping @MainActor (Int) async throws -> Void = {
+        try await Task.sleep(for: .milliseconds($0))
+    }) {
+        self.waitForDeadline = waitForDeadline
+    }
 
     func start(
         timeoutMs: Int? = nil,
@@ -48,7 +55,10 @@ import Foundation
         }
         if let timeoutMs {
             deadline = Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
+                do { try await self.waitForDeadline(timeoutMs) } catch { return }
+                // Completion cancels this timer before admitting another request.
+                // Its already-ready continuation must not act on that new request.
+                guard !Task.isCancelled, self.active != nil else { return }
                 self.cancelActive(.deadline)
                 onTimeout()
             }

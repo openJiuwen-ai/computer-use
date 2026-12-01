@@ -63,6 +63,7 @@ enum WindowSharing {
         try await expiredAndStaleHandles()
         try await cancellationAndShutdown()
         try await requestLifetimeAndSharingStop()
+        try await completedRequestDeadlineIsIgnored()
         try await absoluteTimer()
         try await malformedRequests()
         try addressedEndpointContracts()
@@ -82,6 +83,13 @@ enum WindowSharing {
         expectFailure {
             _ = try scene.session.admit(kind: "focus", parameters: [:], globalInput: false, writable: true)
         }
+        var secondBegin = scene.parameters(UUID().uuidString)
+        secondBegin["timeoutMs"] = 30_000
+        expectFailure {
+            _ = try scene.session.admit(kind: "drag_begin", parameters: secondBegin, globalInput: true, writable: true)
+        }
+        precondition(scene.downs == 1 && scene.ups == 0 && scene.leasesReleased == 0,
+                     "a rejected second begin must preserve the original held gesture")
         try await scene.move(x: 110.8)
         // A screenshot/read between segments leaves the same native down held.
         _ = try scene.session.admit(kind: "read", parameters: [:], globalInput: false, writable: false)
@@ -211,6 +219,60 @@ enum WindowSharing {
             _ = try scene.session.admit(kind: "drag_begin", parameters: request, globalInput: false, writable: true)
         }
         precondition(scene.events.isEmpty && scene.leasesTaken == 0)
+    }
+
+    /// A timer can be ready before cancellation, with its continuation still
+    /// queued behind the operation's completion on MainActor. Deliver that
+    /// continuation explicitly so this regression does not depend on timing.
+    @MainActor static func completedRequestDeadlineIsIgnored() async throws {
+        for replacement in [false, true] {
+            let scene = Scene()
+            try await scene.begin()
+            var timeoutContinuation: CheckedContinuation<Void, Never>?
+            var timeoutReturned = false
+            let lifetime = RequestLifetime(waitForDeadline: { _ in
+                await withCheckedContinuation { timeoutContinuation = $0 }
+                timeoutReturned = true
+            })
+            var operationContinuation: CheckedContinuation<Void, Never>?
+            var replacementFinished = false
+            var timeouts = 0
+            require(lifetime.start(timeoutMs: 1, onTimeout: {
+                timeouts += 1
+                scene.session.stop()
+            }) {
+                await withCheckedContinuation { operationContinuation = $0 }
+            })
+            while timeoutContinuation == nil || operationContinuation == nil { await Task.yield() }
+            operationContinuation!.resume()
+            operationContinuation = nil
+            // start succeeds only after the old operation's defer has cleared
+            // active and cancelled its timer. The next operation remains live.
+            while !lifetime.start({
+                await withCheckedContinuation { operationContinuation = $0 }
+                precondition(!Task.isCancelled, "old deadline cancelled a later request")
+                replacementFinished = true
+            }) { await Task.yield() }
+            while operationContinuation == nil { await Task.yield() }
+            if !replacement {
+                operationContinuation!.resume()
+                operationContinuation = nil
+                // The operation and its enclosing defer finish on MainActor
+                // without another suspension after publishing this flag.
+                while !replacementFinished { await Task.yield() }
+            }
+            timeoutContinuation!.resume()
+            timeoutContinuation = nil
+            // Returning from the injected wait and the deadline decision run
+            // in the same MainActor turn, with no intervening suspension.
+            while !timeoutReturned { await Task.yield() }
+            precondition(timeouts == 0 && scene.ups == 0,
+                         "a completed request's timer released an independently held gesture")
+            precondition(lifetime.cancellation == nil, "old deadline affected the current request")
+            operationContinuation?.resume()
+            while !replacementFinished { await Task.yield() }
+            _ = try await scene.end()
+        }
     }
 
     static func addressedEndpointContracts() throws {
