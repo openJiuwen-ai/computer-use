@@ -39,6 +39,7 @@ namespace ComputerUse.Windows
             state.TextWritable = valueReadOnly == true || textReadOnly == true     ? false
                                  : valueReadOnly == false || textReadOnly == false ? (bool?) true
                                                                                    : null;
+            state.WritableTextRange = textReadOnly == false && state.TextWritable == true;
             if (!selection)
                 return;
             try
@@ -73,17 +74,6 @@ namespace ComputerUse.Windows
             readonly bool appInsertPinned;
             UIA.IUIAutomationCacheRequest focusedIdentityCache;
             uint? paragraphStyle, paragraphMode;
-            bool RichMultiline
-            {
-                get {
-                    return multiline &&
-                           (nativeClass.Equals("RichEdit20W", StringComparison.OrdinalIgnoreCase) ||
-                            nativeClass.Equals("RICHEDIT50W", StringComparison.OrdinalIgnoreCase) ||
-                            nativeClass.StartsWith("WindowsForms10.RichEdit20W.", StringComparison.OrdinalIgnoreCase) ||
-                            nativeClass.StartsWith("WindowsForms10.RICHEDIT50W.", StringComparison.OrdinalIgnoreCase));
-                }
-            }
-
             uint ReadMode(uint message, Request r)
             {
                 r.Check();
@@ -99,7 +89,7 @@ namespace ComputerUse.Windows
 
             public bool FinalParagraph(Request r)
             {
-                if (!RichMultiline)
+                if (!multiline || !NativeCharacterWin32.ClassEvidence(focus, r).RichEdit20)
                     return false;
                 Validate(r);
                 // EM_GETEDITSTYLE / EM_GETTEXTMODE are read-only. Plain-text or
@@ -161,7 +151,7 @@ namespace ComputerUse.Windows
                 r.Check();
                 target.Window.Native.Validate();
                 if (!Native.IsWindow(focus) || Native.PID(focus) != pid || Native.Generation(focus) != generation ||
-                    RichMultiline && (Native.Class(focus) != nativeClass ||
+                    (paragraphStyle.HasValue || paragraphMode.HasValue) && (Native.Class(focus) != nativeClass ||
                                       (Native.GetWindowLongPtr(focus, -16).ToInt64() & 4) == 0) ||
                     !Native.Inside(target.Window.Native.Handle, focus) ||
                     Native.GetForegroundWindow() != target.Window.Native.Handle ||
@@ -218,41 +208,21 @@ namespace ComputerUse.Windows
             {
                 owner.RequireExplicitWithin(target, r);
             }
-            void UiaRecipient(Request r)
+            void ValidateOriginalReceiver(Request r)
             {
                 if (element == null)
                     return;
-                r.Check();
-                var current = UiaElement.FocusedElement;
-                r.Check();
-                if (current == null || NativeReadStore.Runtime(current) != runtime ||
-                    NativeReadStore.Runtime(element) != runtime ||
-                    NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r)
-                            as ControlType != role ||
-                    !owner.store.Within(element, target.Window, r) ||
-                    !NativeKeyboardRoute.Contains(target.Window.Native.Handle, owner.store.NativeHandle(element, r),
-                                                  focus, true))
-                    throw new Failure("input_unavailable",
-                                      "the UIA keyboard recipient changed during continuous input");
-            }
-            public void ValidateDispatchReceiver(Request r)
-            {
-                if (element == null)
-                    return;
-                // Cache only the query specification, never a focus result or
-                // permission. All retained-element provider callbacks precede
-                // the fresh focused-element query for this scalar.
-                if (focusedIdentityCache == null)
-                    focusedIdentityCache = UiaClient.Cache(new[] { AutomationElement.RuntimeIdProperty.Id });
                 r.Check();
                 if (NativeReadStore.Runtime(element) != runtime ||
-                    NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r)
-                            as ControlType != role ||
                     !owner.store.Within(element, target.Window, r) ||
                     !NativeKeyboardRoute.Contains(target.Window.Native.Handle, owner.store.NativeHandle(element, r),
                                                   focus, true))
                     throw new Failure("input_unavailable",
                                       "the original UIA keyboard recipient changed during continuous input");
+            }
+            public void ValidateDispatchReceiver(Request r)
+            {
+                ValidateOriginalReceiver(r);
                 // Scoped directed qualification must precede the terminal ancestor check.
                 // The later focus stage samples only a fresh focused RuntimeId.
                 if (directedCharacters && target.Within.Length != 0)
@@ -268,7 +238,11 @@ namespace ComputerUse.Windows
                     NativeCharacterEligibility.ValidateFocus(this, focus, r);
                     return;
                 }
-                if (SampleFocusedRuntime(ref focusedIdentityCache, r) != runtime)
+                RequireFocusedReceiver(r);
+            }
+            void RequireFocusedReceiver(Request r)
+            {
+                if (element != null && SampleFocusedRuntime(ref focusedIdentityCache, r) != runtime)
                     throw new Failure("input_unavailable",
                                       "the UIA keyboard recipient changed during continuous input");
             }
@@ -291,24 +265,14 @@ namespace ComputerUse.Windows
                 owner.ValidateTarget(target, r);
                 if (target.Editor != null)
                     owner.ValidateEditor(target, r);
-                UiaRecipient(r);
-                // Scoped paragraph-paste mode queries execute the original
-                // recipient's window procedure. Keep those queries before the
-                // terminal explicit scope/fresh focus checks, then native-only last.
-                bool scopedParagraph = target.Within.Length != 0 && (paragraphStyle.HasValue || paragraphMode.HasValue);
-                if (scopedParagraph)
+                ValidateOriginalReceiver(r);
+                // Paragraph mode reads call into the recipient's window procedure. Finish
+                // those and all provider callbacks before sampling the focused UIA leaf.
+                if (paragraphStyle.HasValue || paragraphMode.HasValue)
                     NativeRoute(r);
-                if (target.Within.Length != 0)
-                {
-                    owner.RequireExplicitWithin(target, r);
-                    if (SampleFocusedRuntime(ref focusedIdentityCache, r) != runtime)
-                        throw new Failure("input_unavailable",
-                                          "the UIA keyboard recipient changed after explicit scope validation");
-                }
-                if (scopedParagraph)
-                    NativeRecipient(r);
-                else
-                    NativeRoute(r); // Provider callbacks cannot leave an unchecked native queue.
+                owner.RequireExplicitWithin(target, r);
+                RequireFocusedReceiver(r);
+                NativeRecipient(r);
             }
         }
 

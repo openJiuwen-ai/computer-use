@@ -13,7 +13,7 @@ from computer_use_linux.runtime.native_operation import NativeOperation
 def create_native_operation(target, intent, writable, ctx, selection_factory, click_contract=None):
     operation = NativeOperation(target, ctx.deadline, intent, writable)
     operation.click_contract = click_contract
-    if writable:
+    if writable and not target.get("global"):
         operation.selection_facts = selection_factory()
     return operation
 

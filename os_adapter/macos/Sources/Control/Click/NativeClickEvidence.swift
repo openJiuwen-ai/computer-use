@@ -5,6 +5,8 @@ import Foundation
 /// One attempt's typed evidence. NativeOperation owns admission/step history;
 /// this object only accumulates the effects of that admitted attempt.
 @MainActor final class NativeClickEvidence {
+    @TaskLocal static var pointerTransport: NativeClickEvidence?
+
     struct Preparation {
         let kind: String
         let effect: String
@@ -22,6 +24,8 @@ import Foundation
     private var transportKind = "none"
     private var entered = false
     private var returned = false
+    private var requestedPointerPackets: Int?
+    private var submittedPointerPackets = 0
     private var continuation = "stop"
     private var pendingPreparation: Int?
 
@@ -43,6 +47,12 @@ import Foundation
         case .windowSelection:
             kind = "windowSelection"
             effect = "contextOnly"
+        case .receiverFocus:
+            kind = "receiverFocus"
+            effect = "contextOnly"
+        case .passiveTitle:
+            kind = "windowSelection"
+            effect = "contentPossible"
         case .foregroundActivation:
             kind = "activation"
             effect = "contextOnly"
@@ -116,6 +126,8 @@ import Foundation
         preparation[preparation.count - 1].wait = outcome.rawValue
     }
     func markReturned() { returned = true }
+    func expectPointerPackets(_ count: Int) { requestedPointerPackets = count }
+    func recordPointerPacket() { submittedPointerPackets += 1 }
     func complete() { continuation = "stop" }
     func fail(dispatch: String, cleanup: String, retryReason: String?, refreshWithinScope: Bool = false) {
         if !permitsReselection {
@@ -129,6 +141,7 @@ import Foundation
     }
 
     var wire: [String: Any] {
+        let expected = transportKind == "posted" ? requestedPointerPackets : nil
         let effects: [[String: Any]] = preparation.map { item in
             [
                 "kind": item.kind, "scope": target, "dispatch": item.dispatch, "effect": item.effect,
@@ -139,8 +152,9 @@ import Foundation
         return [
             "preparationEvidence": effects,
             "transportEvidence": [
-                "kind": transportKind, "callEntered": entered, "callReturned": returned, "submitted": NSNull(),
-                "expected": NSNull()
+                "kind": transportKind, "callEntered": entered, "callReturned": returned,
+                "submitted": expected.map { _ in submittedPointerPackets } as Any? ?? NSNull(),
+                "expected": expected as Any? ?? NSNull()
             ] as [String: Any],
             "continuation": ["kind": continuation, "target": target, "routeFamily": routeFamily] as [String: Any]
         ]

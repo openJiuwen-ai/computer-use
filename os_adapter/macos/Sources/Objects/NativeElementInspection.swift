@@ -173,7 +173,7 @@ import ApplicationServices
     }
 
     func requireEnabled(_ element: AXUIElement, preparedMenu: Bool = false) throws {
-        guard (attribute(element, kAXEnabledAttribute) as? NSNumber)?.boolValue != false else {
+        guard AXAccess.enabled(element) != false else {
             if preparedMenu {
                 throw DriverError(
                     "menu command remains disabled after target preparation; requested command was not dispatched",

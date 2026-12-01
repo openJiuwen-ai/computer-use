@@ -12,15 +12,15 @@ enum LocalMenuAttachment {
         leaf: Node, ancestors: [Node], window: Node, currentWindow: Node?, attachedMenuAction: Bool,
         same: (Node, Node) -> Bool, role: (Node) -> String?, children: (Node) throws -> [Node]
     ) rethrows -> Bool {
-        if let currentWindow, same(currentWindow, window) { return true }
+        if let currentWindow { return same(currentWindow, window) }
         guard attachedMenuAction else { return false }
         return try confirms(
-            leaf: leaf, ancestors: ancestors, window: window, requireKnownRoles: currentWindow == nil,
+            leaf: leaf, ancestors: ancestors, window: window, requireKnownRoles: true,
             same: same, role: role, children: children)
     }
 
     static func confirms<Node>(
-        leaf: Node, ancestors: [Node], window: Node, requireKnownRoles: Bool = false,
+        leaf: Node, ancestors: [Node], window: Node, requireKnownRoles: Bool = false, publishedBy popup: Node? = nil,
         same: (Node, Node) -> Bool, role: (Node) -> String?,
         children: (Node) throws -> [Node]
     ) rethrows -> Bool {
@@ -42,6 +42,14 @@ enum LocalMenuAttachment {
                 ["AXMenuBar", "AXMenuBarItem", "AXWindow", "AXSheet"].contains($0)
             })
         else { return false }
-        return try ObservedPath.matches(path, root: window, same: same, children: children)
+        guard try ObservedPath.matches(path, root: window, same: same, children: children) else { return false }
+        guard let popup else { return true }
+        // A second physical window without a parent link must present the same
+        // menu/list object from the opener's verified path. A same-shaped list
+        // in another document cannot establish this relationship.
+        let containers = path.indices.filter { roles[$0] == "AXMenu" || roles[$0] == "AXList" }.map { path[$0] }
+        if containers.contains(where: { same($0, popup) }) { return true }
+        let current = try children(popup)
+        return containers.contains { container in current.filter { same($0, container) }.count == 1 }
     }
 }

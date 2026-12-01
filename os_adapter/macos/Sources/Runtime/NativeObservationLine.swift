@@ -19,7 +19,7 @@ enum NativeObservationLine {
             prefix.append(contentsOf: ",\"result\":".utf8)
             let suffix = try JSONSerialization.data(
                 withJSONObject: ["session": session, "version": version], options: [.sortedKeys, .fragmentsAllowed])
-            var writer = NativeObservationJSON(prefix: prefix)
+            var writer = NativeObservationJSON(prefix: prefix, sharedRelations: proof.sharedRelations)
             // A large unframed reply still uses the original writer. This
             // local fast-path cap does not limit what the driver can send.
             guard var line = try writer.encodeLineBody(observation, maximumSize: limit - suffix.count - 1)
@@ -41,7 +41,93 @@ private struct NativeObservationLineProof {
     typealias Encoding = NativeObservationEncoding
     typealias Record = Encoding.Record
 
-    private var templates = [ObjectIdentifier: Int]()
+    private var templates = [ObjectIdentifier: (bytes: Int, expansion: Int)]()
+    private var relationUses = [ObjectIdentifier: (template: Encoding.RelationReadTemplate, count: Int)]()
+    private var relationOrder = [ObjectIdentifier]()
+    private var metadata = [Record]()
+    private var valueCosts = [Int]()
+    // Both readers enforce 64 MiB. Keep headroom for reader implementation
+    // overhead and retain ordinary inline encoding if the estimate is too high.
+    private var expansionRemaining = 48 << 20
+
+    var sharedRelations: [Encoding.RelationReadTemplate] {
+        var available = expansionRemaining
+        var result = [Encoding.RelationReadTemplate]()
+        for identity in relationOrder {
+            guard let candidate = relationUses[identity], candidate.count >= 3,
+                let details = candidate.template.record["details"] as? [[Any]],
+                let charge = relationCost(details), charge <= available / candidate.count
+            else { continue }
+            available -= charge * candidate.count
+            result.append(candidate.template)
+        }
+        return result
+    }
+
+    private func relationCost(_ details: [[Any]]) -> Int? {
+        // Exact templates have a fixed Boolean/optional ASCII API header,
+        // plus ordered typed details. Only scalar pool entries can take this
+        // route. In particular, an object reference cannot hide in a value.
+        guard details.count >= 2 else { return nil }
+        var cost = 1024
+        for pair in details {
+            guard pair.count == 2, let name = pair[0] as? String, let index = Self.marker(pair[1]),
+                metadata.indices.contains(index), Self.isRelationScalar(metadata[index])
+            else { return nil }
+            cost += 128 + 8 * name.utf8.count + valueCosts[index]
+        }
+        return cost
+    }
+
+    private static func isRelationScalar(_ value: Record) -> Bool {
+        guard value.count == 2, let type = value["nativeType"] as? String, let data = value["data"]
+        else { return false }
+        if type == "CFString" { return data is String }
+        if type == "CFBoolean" { return data is Bool }
+        guard type.hasPrefix("CFNumber."), let integer = data as? [String: String]
+        else { return false }
+        return integer.count == 1 && integer["integer"] != nil
+    }
+
+    private static func marker(_ value: Any) -> Int? {
+        guard let record = value as? Record, record.count == 1 else { return nil }
+        return record["metadataValue"] as? Int
+    }
+
+    private mutating func chargeExpansion(_ cost: Int) {
+        expansionRemaining -= min(cost, expansionRemaining)
+    }
+
+    private mutating func chargeMetadata(_ index: Int) {
+        chargeExpansion(valueCosts.indices.contains(index) ? valueCosts[index] : expansionRemaining)
+    }
+
+    private static func metadataCost(_ record: Record, depth: Int = 0) -> Int {
+        // A typed value with a raw or metadata transformation can grow
+        // differently in the consumers. Decline pooling on graphs using one.
+        guard depth < 32, record.count == 2, let type = record["nativeType"] as? String,
+            let data = record["data"]
+        else { return 64 << 20 }
+        if let text = data as? String, type == "CFString" { return 64 + 8 * text.utf8.count }
+        if type.hasPrefix("CFNumber.") || type == "CFBoolean" || type == "CFNull" || type == "AXValue.AXError" {
+            if let integer = (data as? [String: String])?["integer"] { return 64 + 8 * integer.utf8.count }
+            if data is NSNumber || data is NSNull { return 128 }
+        }
+        if type == "AXUIElement", let ref = (data as? [String: String])?["ref"] { return 160 + 8 * ref.utf8.count }
+        if type == "CFArray", let items = (data as? Record)?["items"] as? [Record] {
+            return 64 + items.reduce(0) { min(64 << 20, $0 + metadataCost($1, depth: depth + 1)) }
+        }
+        if type == "record", let fields = (data as? Record)?["fields"] as? [[Any]] {
+            var cost = 64
+            for pair in fields {
+                guard pair.count == 2, let key = pair[0] as? String, let value = pair[1] as? Record
+                else { return 64 << 20 }
+                cost = min(64 << 20, cost + 64 + 8 * key.utf8.count + metadataCost(value, depth: depth + 1))
+            }
+            return cost
+        }
+        return 64 << 20
+    }
     private var remainingBytes: Int
 
     init(remainingBytes: Int) { self.remainingBytes = remainingBytes }
@@ -53,6 +139,8 @@ private struct NativeObservationLineProof {
     }
 
     mutating func accepts(_ observation: Encoding.Publication, session: String) -> Bool {
+        metadata = observation.metadataValues
+        valueCosts = metadata.map { Self.metadataCost($0) }
         // Conservative syntax reservations cover the outer envelope and
         // statically written observation, node, property, and batch wrappers.
         guard reserve(256), acceptsString(session), accepts(observation.session), accepts(observation.roots),
@@ -90,10 +178,16 @@ private struct NativeObservationLineProof {
         switch read {
         case nil: return true
         case .record(let value): return accepts(value)
-        case .relationTemplate(let template): return acceptsTemplate(template, record: template.record)
+        case .relationTemplate(let template):
+            let id = ObjectIdentifier(template)
+            if relationUses[id] == nil { relationOrder.append(id) }
+            relationUses[id, default: (template, 0)].count += 1
+            return acceptsTemplate(template, record: template.record)
         case .issueTemplate(let template): return acceptsTemplate(template, record: template.read)
         case .batch(let batch):
             guard batch.owner >= 0, batch.position >= 0, reserve(192) else { return false }
+            chargeMetadata(batch.owner)
+            chargeMetadata(batch.position)
             switch batch.issues {
             case nil: return true
             case .raw(let issues): return accepts(issues)
@@ -105,10 +199,14 @@ private struct NativeObservationLineProof {
 
     private mutating func acceptsTemplate(_ template: AnyObject, record: Record) -> Bool {
         let id = ObjectIdentifier(template)
-        if let bytes = templates[id] { return reserve(bytes) }
+        if let cost = templates[id] {
+            chargeExpansion(cost.expansion)
+            return reserve(cost.bytes)
+        }
         let before = remainingBytes
+        let beforeExpansion = expansionRemaining
         guard accepts(record) else { return false }
-        templates[id] = before - remainingBytes
+        templates[id] = (before - remainingBytes, beforeExpansion - expansionRemaining)
         return true
     }
 
@@ -129,6 +227,7 @@ private struct NativeObservationLineProof {
         // Try only Swift value containers. Do not bridge a foreign graph to
         // discover its shape, and stop before deeply nested recursion.
         if let record = value as? Record {
+            if let index = Self.marker(record) { chargeMetadata(index) }
             return reserve(2 * record.count + 2)
                 && record.allSatisfy { acceptsString($0.key) && accepts($0.value, remaining: remaining - 1) }
         }

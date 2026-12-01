@@ -14,8 +14,7 @@ namespace ComputerUse.Windows
                                  Request request, Dictionary<string, object> result)
         {
             ValidateSelectionInsertPayloadPass.Run(text);
-            if (offer == null || offer.Sequence == null || offer.Initial == null ||
-                offer.Initial.Role != "ControlType.Edit")
+            if (offer == null || offer.Sequence == null || offer.Initial == null)
                 throw new Failure("input_unavailable", "the original native selection-edit contract is unavailable");
             if (operation.InputTerminated)
                 throw new Failure(
@@ -23,13 +22,12 @@ namespace ComputerUse.Windows
                     "the operation already has input or unresolved cleanup; no selection edit is replayed");
             var sequence = offer.Sequence;
             var replacement = sequence as INativeSelectionReplacementSequence;
-            string role = offer.Initial.Role;
             IDisposable buffer = null;
             Exception primary = null;
             try
             {
                 var state = ReadSelectionInsertStatePass.Run(sequence, request);
-                CheckSelectionInsertStatePass.Run(state, role);
+                CheckSelectionInsertStatePass.Run(state);
                 if (text.Length == 0 && replacement == null)
                 {
                     result["confirmation"] = "confirmed";
@@ -40,13 +38,13 @@ namespace ComputerUse.Windows
                 if (replacement == null)
                 {
                     state = ReadSelectionInsertStatePass.Run(sequence, request);
-                    CheckSelectionInsertStatePass.Run(state, role);
+                    CheckSelectionInsertStatePass.Run(state);
                 }
                 if (replacement != null && !CoversText(state))
                 {
                     SelectReplacementRange(replacement, operation, request, result);
                     state = ReadSelectionInsertStatePass.Run(sequence, request);
-                    CheckSelectionInsertStatePass.Run(state, role);
+                    CheckSelectionInsertStatePass.Run(state);
                     if (!CoversText(state))
                         throw new Failure("input_unavailable", "the original edit did not retain the complete selection");
                 }

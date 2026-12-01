@@ -8,6 +8,8 @@ from computer_use_linux.contracts.protocol import Failure, require
 
 def prepare_pointer_exposure(operation, plan, ledger, ctx):
     unit, contract = plan.unit, plan.contract
+    if contract.get("scrollIntoView"):
+        unit.reveal_click_target(operation, contract, ctx, ledger.preparation)
     points, selected, native, ready = unit.click_state(operation, contract, ctx)
     if ready:
         return True

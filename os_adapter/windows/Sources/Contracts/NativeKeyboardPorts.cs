@@ -25,7 +25,7 @@ namespace ComputerUse.Windows
         internal NativeWindowRecord InteractionWindow;
         internal string Role, Label, EditorRole, FocusedNode, EditorNode, EditorOwner;
         internal bool? Enabled, Focusable, TextWritable;
-        internal bool TextSelection, SelectionPreparable;
+        internal bool TextSelection, SelectionPreparable, WritableTextRange;
         internal bool Foreground, WindowRoute, Focused;
         internal bool Ready
         {

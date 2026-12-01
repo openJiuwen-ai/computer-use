@@ -12,6 +12,16 @@ namespace ComputerUse.Windows
 {
     internal static class NativeUiaActions
     {
+        internal static readonly AutomationProperty[] ActivationProperties = {
+            AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsTogglePatternAvailableProperty,
+            AutomationElement.IsSelectionItemPatternAvailableProperty, AutomationElement.IsExpandCollapsePatternAvailableProperty
+        };
+
+        internal static bool HasCachedActivationPattern(UiaElement element)
+        {
+            return ActivationProperties.Any(property => element.GetCachedPropertyValue(property, true) as bool? == true);
+        }
+
         internal static readonly Dictionary<string, AutomationPattern> Patterns =
             new Dictionary<string, AutomationPattern> {
                 { "Invoke.Invoke", InvokePattern.Pattern },

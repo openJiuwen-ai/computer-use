@@ -36,10 +36,10 @@ sudo apt install build-essential python3-gi python3-venv at-spi2-core \
 The source wheel packages driver dependencies for the system Python ABI. It uses `/usr/bin/python3` by default. Use system CPython 3.11–3.14 with access to `gi.repository.Atspi` to match the pinned [Pillow 11.3.0 wheels](https://pypi.org/project/Pillow/11.3.0/#files). The SDK can use a different Python version. If you set `COMPUTER_USE_PYTHON`, use the same driver interpreter at build time and runtime.
 
 ```sh
-/usr/bin/python3 -c "import sys, gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print(sys.version.split()[0], hasattr(Atspi.Accessible, 'clear_cache_single'))"
+/usr/bin/python3 -c "import sys, gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print(sys.version.split()[0], Atspi.Accessible.__name__)"
 ```
 
-The check should print `True` after the Python version. Debian 13's AT-SPI 2.56.2 passed verification. On Debian 12 with AT-SPI 2.46.0, the wheel built and installed, but application enumeration timed out. If the check returns `False`, use a distribution that provides a newer AT-SPI package. [Debian 13 AT-SPI package](https://packages.debian.org/trixie/at-spi2-core) · [Debian 12 AT-SPI package](https://packages.debian.org/bookworm/at-spi2-core)
+The check should print the Python version followed by `Accessible`. Debian 13's AT-SPI 2.56.2 passed verification. An isolated GTK/X11 desktop using Debian 12's AT-SPI 2.46.0 also passed application discovery, live control state, text entry and paste checks. [Debian 13 AT-SPI package](https://packages.debian.org/trixie/at-spi2-core) · [Debian 12 AT-SPI package](https://packages.debian.org/bookworm/at-spi2-core)
 
 After installing the platform tools, install the project's pinned Rust 1.85.1 and the example's Python 3.12. Make sure `rustup`, `cargo`, and `rustc` are on `PATH` in the current shell.
 
@@ -88,7 +88,7 @@ To use an existing host Python environment, replace `--python .venv` with its pa
 
 Open a terminal on the logged-in, unlocked target desktop, enter the runtime directory from step 3, and check permissions. Windows needs the interactive desktop session. On Linux, the terminal must inherit the display and D-Bus environment from the target graphical session.
 
-On macOS, the first operation that needs a missing permission opens the corresponding System Settings pane and shows the **Jiuwen CUA** guide at the bottom of the window. You can also open it with the second command. Turn on **Jiuwen CUA** if it is already listed. Otherwise, drag the app from the guide into the list and turn it on. If dragging is unavailable, click **Copy App Path** and close the guide. In System Settings, click **+**, press **Shift-Command-G**, paste the path, and select **Open**. If macOS asks you to quit and reopen the app, follow the prompt and check permissions again.
+On macOS, SDK results report missing permissions. When you need to configure them, run the second command to open the corresponding pane in System Settings and the **Jiuwen CUA** guide. Turn on **Jiuwen CUA** if it is already listed. Otherwise, drag the app from the guide into the list and turn it on. If dragging is unavailable, click **Copy App Path** and close the guide. In System Settings, click **+**, press **Shift-Command-G**, paste the path, and select **Open**. If macOS asks you to quit and reopen the app, follow the prompt and check permissions again.
 
 ```sh
 uv run --no-project --python .venv computer-use-permissions
@@ -98,7 +98,14 @@ uv run --no-project --python .venv computer-use-permissions
 uv run --no-project --python .venv computer-use-permissions --request
 ```
 
-Source builds use ad hoc signing. If the permission check reports missing access after a rebuild, grant access to the current **Jiuwen CUA** build in System Settings.
+For repeated macOS development, create an **Apple Development** identity in Xcode Settings under Apple Accounts →
+Manage Certificates. Run `security find-identity -v -p codesigning` and save the selected identity's 40-character
+fingerprint on its own line in `~/.computer-use/macos-signing-identity` (create the parent directory first).
+`computer-use-build` uses this identity across worktrees. Grant Accessibility and Screen Recording on the first
+switch from ad hoc signing. Subsequent builds with the same signing identity can normally retain those grants.
+
+`CUA_MACOS_SIGN_IDENTITY` overrides the local setting. Unconfigured builds use ad hoc signing, as does an explicit
+`-`. The private key stays in Keychain. Update the saved fingerprint when the certificate changes or is renewed.
 
 Open an app with a visible window, such as Calculator. The first command lists running apps. Replace `APP_NAME` in the second with a name from the list. The output should contain controls or text from the actual window.
 
@@ -114,6 +121,23 @@ uv run --no-project --python .venv python -c "from computer_use.paths import ins
 ```
 
 ## 5. Run or connect an Agent
+
+### Select capture windows before a macOS task
+
+On macOS 15.2 or later, a Python host can prepare exact windows before a task. Get each WindowServer window ID and its owner PID from the same desktop session, then have the user confirm each window in the system picker. Preparation and the task share one `Computer`.
+
+```python
+from computer_use import Computer
+from computer_use.native.macos_app import prepare_window_sharing
+
+
+def run_with_selected_windows(windows, run_task):
+    with Computer(allow_global_input=False) as computer:
+        prepare_window_sharing(computer, windows, timeout=120)
+        return run_task(computer)
+```
+
+Pass `windows` as an ordered sequence of `(WID, PID)` pairs. Call the helper once before the first SDK request and start the Agent after it returns. A mismatched selection, cancellation, or timeout ends preparation. Authorization ends with the driver session. The host can create a fresh `Computer` and explicitly prepare it for the next task. Agent and MCP reads and actions use their existing interfaces.
 
 ### Run the bundled DeepAgent
 
@@ -172,5 +196,17 @@ uv run --python 3.12 --no-sync computer-use-permissions
 - After editing Python source, restart the SDK host, MCP, or Agent session. After changing dependencies or entry points, rerun your original `uv sync` command.
 - After editing Rust source or changing the Python version, add `--reinstall-package openjiuwen-computeruse` to your original `uv sync` command to rebuild the extension, then restart the session.
 - After editing a platform driver, rerun `uv run --python 3.12 --no-sync computer-use-build` and restart the session.
+
+### macOS development with host permissions
+
+Run the following commands from the source checkout in a terminal that already has Accessibility and Screen Recording access. The SDK launches the debug driver directly under the development host's authorization. After editing Swift code, rebuild and restart the SDK or MCP server from the same host.
+
+```sh
+export COMPUTER_USE_MACOS_DRIVER=parent
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
+```
+
+Pass the environment variable to the process that starts the SDK or MCP server. The development executable is `os_adapter/macos/.build/parent/computer-use-driver`. To test the system window sharing picker, run `unset COMPUTER_USE_MACOS_DRIVER` to return to the source checkout's default `Jiuwen CUA.app` route. Release builds and installed wheels always use the separately signed `Jiuwen CUA.app`.
 
 See also [MCP integration](mcp.en.md), [DeepAgent integration](deepagent.en.md), and [release packaging](../PACKAGING.md).

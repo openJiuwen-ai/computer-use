@@ -26,6 +26,8 @@ struct NativeFocusOutcome {
     let check: @MainActor () throws -> Void
     let onPreparation: @MainActor (String) -> Void
     let onCleanupUnknown: @MainActor () -> Void
+    var preparesApplicationActivity = true
+    var preparesWindowCommand = false
     var onNativePreparation: @MainActor (NativePreparationEffect) -> Void = { _ in }
 }
 
@@ -44,5 +46,7 @@ struct NativeFocusPlan {
     let selectWindow: @MainActor (NativeFocusRequest) throws -> Void
     let settle: @MainActor (NativeFocusRequest) async throws -> Void
     let confirm: @MainActor (NativeFocusRequest) throws -> Void
+    var prepareColdCommand: @MainActor (NativeFocusRequest) async throws -> Bool = { _ in false }
+    var restoreCommandResponder: @MainActor (NativeFocusRequest) throws -> Void = { _ in }
     var finishPreparation: @MainActor (NativeFocusRequest) async throws -> Bool = { _ in false }
 }

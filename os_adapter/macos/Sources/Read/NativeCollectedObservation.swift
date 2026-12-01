@@ -46,7 +46,7 @@ struct NativeCollectedObservation {
     let stamp: Stamp
     let roots: [String]
     var nodes = [Node]()
-    let relations: [Record]
+    var relations: [Record]
     var requestedRelations: [String]?
     var unread = [String]()
     var stopReasons = [String]()

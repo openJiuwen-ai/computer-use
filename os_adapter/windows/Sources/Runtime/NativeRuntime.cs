@@ -227,7 +227,7 @@ namespace ComputerUse.Windows
 
             if (method == "begin")
             {
-                Wire.Keys(p, "mode,target,intent", "clickContract");
+                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers");
                 string mode = Wire.Str(p, "mode");
                 var intent = Wire.Object(p["intent"]);
                 var target = NativeBinding.Resolve(p["target"], session, allowGlobal: true, allowInstallation: launch != null);
@@ -242,8 +242,17 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request", "global input requires an explicit primitive write intent");
                 if (global)
                     NativeGlobalInput.Require(r.GlobalInputAllowed);
-                if (clickV1 && (Wire.Str(p, "clickContract") != "v1" || !writable || kind != "click"))
-                    throw new Failure("invalid_request", "clickContract v1 requires a write click operation");
+                string clickVersion = clickV1 ? Wire.Str(p, "clickContract") : null;
+                if (clickV1 && ((clickVersion != "v1" && clickVersion != "v3") || !writable || kind != "click"))
+                    throw new Failure("invalid_request", "a negotiated click contract requires a write click operation");
+                bool actionIntentOffers = p.ContainsKey("actionIntentOffers");
+                if (actionIntentOffers && (Wire.Str(p, "actionIntentOffers") != "v1" || !writable || installation ||
+                    global || !(kind == "openMenu" || kind == "click" && clickVersion == "v3")))
+                    throw new Failure("invalid_request", "action offers require an addressed menu or v3 click");
+                bool intentEvidence = p.ContainsKey("intentEvidence");
+                if (intentEvidence && (Wire.Str(p, "intentEvidence") != "v1" || !writable || installation || global ||
+                    target["node"] == null || !new[] { "insert", "replace", "paste", "openMenu" }.Contains(kind)))
+                    throw new Failure("invalid_request", "intent evidence requires an addressed element edit or menu");
                 if (installation)
                 {
                     if (!writable || kind != "launch" || parameters.Count != 0)
@@ -274,7 +283,8 @@ namespace ComputerUse.Windows
                 original = target;
                 deadline = r.Deadline;
                 highStep = 0;
-                write = writable ? new NativeWriteOperation(target, intent, clickV1) : null;
+                write = writable ? new NativeWriteOperation(target, intent, clickV1, clickVersion == "v3",
+                                                            intentEvidence, actionIntentOffers) : null;
                 if (write != null && !installation && displayPointer != null)
                 {
                     string displayOperation = operation;
@@ -285,13 +295,24 @@ namespace ComputerUse.Windows
 
                 var begun = Wire.Obj("operation", operation, "target", new Dictionary<string, object>(original),
                                      "remainingMs", Math.Max(0, (int)Math.Floor(deadline - Wire.Now)));
+                if (intentEvidence)
+                    begun["intentEvidence"] = "v1";
+                if (actionIntentOffers)
+                    begun["actionIntentOffers"] = "v1";
                 if (clickV1)
-                    begun["clickContract"] = "v1";
+                    begun["clickContract"] = clickVersion;
                 return begun;
             }
 
             if (method == "execute")
                 return Execute(p, r);
+            if (method == "locatePoint")
+            {
+                Wire.Keys(p, "target,point");
+                if (writer == null)
+                    throw new Failure("unsupported_operation", "point location is unavailable");
+                return writer.LocatePoint(binding(p["target"]), p["point"], r);
+            }
             if (method == "capture")
                 return captures.Run(p, r, new NativeOperationView(operation, original, write, deadline));
             if (method == "prepareObservation")

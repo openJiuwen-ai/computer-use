@@ -17,7 +17,7 @@ struct NativeKeyboardTextEntry: Equatable {
         guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
         else { return nil }
         switch enabled {
-        case .value(let raw) where (raw as? Bool) == true: break
+        case .value(let raw) where AXAccess.enabledValue(raw) == true: break
         case .unsupported, .unavailable(.noValue): break
         default: return nil
         }

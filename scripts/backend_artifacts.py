@@ -54,9 +54,12 @@ def fingerprint(root, target):
     root = Path(root)
     system = {"darwin": "macos", "win32": "windows", "linux": "linux"}[TARGETS[target][0]]
     files = [root / name for name in ("scripts/native.py", "scripts/backend_artifacts.py", "scripts/distribution.py")]
-    directories = [root / f"os_adapter/{system}"]
+    native = root / f"os_adapter/{system}"
+    directories = [native]
     if system == "macos":
-        files.append(root / "scripts/macos_signing.py")
+        # Only the package manifest, production sources and assets contribute to the driver.
+        files.extend((root / "scripts/macos_signing.py", native / "Package.swift"))
+        directories = [native / "Sources", native / "Resources"]
     if system != "linux":
         files.extend((
             root / "scripts/pointer.py",
@@ -64,6 +67,7 @@ def fingerprint(root, target):
             root / "computer_use_engine/interaction/read/presentation/formatting.py",
         ))
         directories.append(root / "os_adapter/assets/agent-pointer")
+
     def source_name(name):
         return not (name.startswith(".") or name in ("__pycache__", "build", "dist") or name.endswith(".egg-info"))
 

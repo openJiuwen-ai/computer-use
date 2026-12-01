@@ -15,7 +15,7 @@ import ApplicationServices
     }
 
     static func evidence(
-        _ application: AXUIElement, pid: pid_t, containing: AXUIElement? = nil,
+        _ application: AXUIElement, pid: pid_t, containing: AXUIElement? = nil, excludeMenuBranches: Bool = false,
         role: (AXUIElement) -> String?,
         elements: (AXUIElement, String, Int) throws -> AXRead<[AXUIElement]>,
         owner: (AXUIElement) -> pid_t?, withinBudget: () throws -> Bool
@@ -38,7 +38,9 @@ import ApplicationServices
                 guard kind == kAXApplicationRole else { return .incomplete }
             } else if windowsAndSheets.contains(kind) || kind == kAXApplicationRole {
                 return .absent
-            } else if !menus.contains(kind) {
+            } else if menus.contains(kind) {
+                if excludeMenuBranches { continue }
+            } else {
                 hasContent = true
             }
             seen.append(element)

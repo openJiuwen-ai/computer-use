@@ -18,8 +18,28 @@ def dispatch_pointer_click(operation, plan, ledger, ctx, diagnostics):
             expected = unit.captures.pointer_destination(contract["target"], points[0], ctx) if desktop_target else None
             return points
 
-    def barrier():
-        operation.dispatched = True
+    def progress(phase, kind, detail, *, cleanup=False):
+        if not cleanup and kind == unit.desktop.xlib.MotionNotify:
+            if phase == "enter":
+                ledger.preparation.append({
+                    "kind": "pointerPreparation",
+                    "scope": dict(contract["target"]),
+                    "dispatch": "unknown",
+                    "effect": "unknown",
+                    "continuation": "observe",
+                    "observations": ["XTEST pointer motion entered before the first press."],
+                    "wait": "notNeeded",
+                })
+            else:
+                ledger.preparation[-1].update(
+                    dispatch="dispatched", effect="contextOnly", continuation="withinScope",
+                    observations=["XTEST moved the pointer; the button has not been pressed."],
+                )
+            return
+        if phase == "enter" and not cleanup:
+            # From the first button call onward, even a lost reply prohibits replay.
+            operation.dispatched = True
+        ledger.event(phase, kind, detail, cleanup=cleanup)
 
     with diagnostics.stage("xtestSequenceAndOwnedRelease"):
         unit.desktop.pointer_sequence(
@@ -28,9 +48,8 @@ def dispatch_pointer_click(operation, plan, ledger, ctx, diagnostics):
             ctx,
             **unit.options(operation.intent),
             callbacks=PointerCallbacks(
-                before_dispatch=barrier,
                 validate=lambda: unit.guard(operation, contract, ctx),
-                event_progress=ledger.event,
+                event_progress=progress,
                 freeze_points=freeze_points,
             ),
         )
