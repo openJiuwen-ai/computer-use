@@ -66,7 +66,7 @@ def scene(native_modules):
         Accessible=accessible,
         StateType=SimpleNamespace(**{flag: flag for flag in flags}),
         StateSet=States,
-        CollectionMatchType=SimpleNamespace(ALL="all"),
+        CollectionMatchType=SimpleNamespace(ALL="all", ANY="any"),
         CollectionSortOrder=SimpleNamespace(CANONICAL="canonical"),
         MatchRule=SimpleNamespace(new=lambda *_: object()),
         Collection=SimpleNamespace(get_matches=lambda *_: matches[:1]),
