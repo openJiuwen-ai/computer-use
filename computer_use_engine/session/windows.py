@@ -9,6 +9,7 @@ from weakref import WeakKeyDictionary
 from computer_use.diagnostics import local_failure
 from computer_use.identity import FrozenRecord
 from computer_use.native.contracts import Knowledge
+from computer_use.native.query.directory import complete_surface_directory
 from computer_use.session.interfaces import (
     DirectoryMembership,
     InstanceState,
@@ -97,7 +98,7 @@ class WindowReferences:
             state.reconcile(
                 directory,
                 DirectoryMembership(
-                    not directory.get("stopReasons", ()),
+                    complete_surface_directory(directory),
                     tuple(WindowMembership(WindowIdentity.of(item), Knowledge.YES) for item in directory["surfaces"]),
                     tuple(WindowIdentity.of(item) for item in directory.get("endedWindows", ())),
                 ),
@@ -215,23 +216,28 @@ class WindowReferences:
 
     def capture_references(self):
         """Live delivered/pending canvas maps, piggybacked on native captures."""
-        images = [
-            image
-            for state in self._applications.values()
-            for image in (*state.window_images.values(), *state.sampled_window_images.values())
-        ]
         captures = set()
-        for image in images:
-            if not image.expired:
-                captures.update(
-                    piece.image.target.capture for piece in image.pieces
-                    if piece.scope_confirmed and piece.image.target.capture is not None
-                )
-        return frozenset(captures) | frozenset(self._target_captures.values())
+        for state in self._applications.values():
+            # Updating one fixed view does not replace the delivered App coordinates.
+            images = (state.delivered_image, *state.window_images.values(), *state.sampled_window_images.values())
+            for image in images:
+                if image is None or image.expired:
+                    continue
+                for piece in image.pieces:
+                    target = piece.image.target
+                    if not piece.scope_confirmed or target.capture is None:
+                        continue
+                    identity = WindowIdentity(piece.window, target.surface, target.instance)
+                    evidence = state.evidence.get(identity)
+                    if evidence is None or evidence.lifetime is not WindowLifetime.RETIRED:
+                        captures.add(target.capture)
+        for mappings in self._target_captures.values():
+            captures.update(mappings)
+        return frozenset(captures)
 
-    def retain_target_capture(self, target, capture):
+    def retain_target_capture(self, target, *captures):
         """Keep native capture mappings while a public spatial target is live."""
-        self._target_captures[target] = capture
+        self._target_captures[target] = captures
 
     def choices(self, directory, name=""):
         aliases = self.register_directory(directory, name)

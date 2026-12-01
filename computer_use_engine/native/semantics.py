@@ -516,7 +516,7 @@ def action_for_intent(
         return None
     if platform == "linux":
         # AT-SPI names are provider-defined, not positional default-action IDs.
-        # Map established GTK/Qt names only where their role has click semantics;
+        # Generic click is explicit; interpreting alternate names depends on role.
         # Entry.activate submits text, and row.activate may open a document.
         if not complete:
             return None
@@ -534,7 +534,7 @@ def action_for_intent(
         if intent != "click":
             return None
         if normalized not in ("button", "menuButton", "checkBox", "radioButton", "comboBox", "menuItem", "link", "tab"):
-            return None
+            return unique("click")
         primary = unique("click", "press")
         if primary is not None:
             return primary
@@ -584,7 +584,13 @@ def field_value(platform, node, semantic):
     if semantic in BOOLEAN_FIELDS:
         # Exact types preserve scalar validation and identity contracts.
         # pylint: disable-next=unidiomatic-typecheck
-        return value if type(value) is bool else UNKNOWN
+        if type(value) is bool:
+            return value
+        # Keep the same two provider representations as the macOS read projection.
+        macos_boolean = platform == "macos" and key in ("AXEnabled", "AXSelected")
+        if macos_boolean and type(value) in (int, float) and (value in (0, 1)):
+            return bool(value)
+        return UNKNOWN
     if semantic == "nativeWindowHandle":
         # pylint: disable-next=unidiomatic-typecheck
         return value if type(value) is int else UNKNOWN
@@ -773,7 +779,7 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
     Unknown capabilities do not erase native fields or actions.
     """
     caps = {key: "unknown" for key in ("click", "typeText", "replaceText", "focus")}
-    if scope_kind == "applicationContent":
+    if scope_kind == "applicationContent" and platform != "macos":
         return dict.fromkeys(caps, "unavailable")
     if platform == "windows":
         scope = node["values"].get("UIA.ReferenceScopeEvidence")
@@ -845,7 +851,7 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
         matches_driver_features = (
             True
             if (
-                "nativeKeyboardIntents" in driver_features
+                ("nativeFocusIntentV1" in driver_features or "nativeKeyboardIntents" in driver_features)
                 and isinstance(interfaces, tuple)
                 and "Component" in interfaces
                 and values["focusWritable"] is True
@@ -920,6 +926,13 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
         )
         else False
     )
+    if scope_kind == "applicationContent":
+        caps = dict.fromkeys(caps, "unavailable")
+        if supports_native_click:
+            caps["click"] = "available"
+        elif actions["state"] != "complete":
+            caps["click"] = "unknown"
+        return caps
     if supports_native_click:
         caps["click"] = "available"
     if "nativeKeyboardIntents" in driver_features and values["focusWritable"] is True:

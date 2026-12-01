@@ -19,18 +19,20 @@ class _WindowsLaunchLookupRequired(ComputerUseError):
     """A partial running catalogue calls for a targeted Windows lookup."""
 
 
-def supports_windows_launch_lookup(directory, capabilities):
-    return (
-        WINDOWS_APPLICATION_LOOKUP in capabilities
-        and directory.get("platform") == "windows"
-        and directory.get("scope") == "runningWindows"
+def select_or_query_application(directory, selector, capabilities, *, lookup_installed):
+    """Select from the catalogue or supply the provider's precise follow-up query."""
+    can_lookup = (
+        lookup_installed and WINDOWS_APPLICATION_LOOKUP in capabilities
+        and directory.get("platform") == "windows" and directory.get("scope") == "runningWindows"
     )
-
-
-def should_lookup_windows_launch(error):
-    return error.effect == "none" and (
-        error.code == "element_not_found" or isinstance(error, _WindowsLaunchLookupRequired)
-    )
+    try:
+        return select_application(directory, selector, allow_catalogue_lookup=can_lookup), None
+    except ComputerUseError as error:
+        if not can_lookup or error.effect != "none":
+            raise
+        if error.code != "element_not_found" and (not isinstance(error, _WindowsLaunchLookupRequired)):
+            raise
+        return None, {"kind": "applications", "launchSelector": selector}
 
 
 def _refuse(code, detail, target="working window"):
@@ -80,13 +82,13 @@ def _running_match(directory, installation):
     return dict(running[0])
 
 
-def select_application(directory, selector, *, allow_windows_lookup=False):
+def select_application(directory, selector, *, allow_catalogue_lookup=False):
     """Resolve observed facts in Python; selection never starts an application."""
     if not isinstance(selector, str) or not selector.strip():
         raise ValueError("A nonempty application selector is required")
     entries = directory["applications"]
     if "launchSelector" in directory:
-        if not allow_windows_lookup or directory["launchSelector"] != selector:
+        if not allow_catalogue_lookup or directory["launchSelector"] != selector:
             _refuse(
                 "invalid_request", "Windows launch candidates require an explicit lookup for this selector.",
                 "application",
@@ -125,7 +127,7 @@ def select_application(directory, selector, *, allow_windows_lookup=False):
     active = [item for item in matches if item["isRunning"]]
     matches = active or matches
     if directory["stopReasons"]:
-        if allow_windows_lookup and not matches:
+        if allow_catalogue_lookup and not matches:
             raise _WindowsLaunchLookupRequired(
                 {
                     "code": "observation_incomplete",
@@ -146,7 +148,7 @@ def select_application(directory, selector, *, allow_windows_lookup=False):
         )
         # An exact ID observed by Win32 stands independently of desktop UIA enrichment.
         exact_id = len(matches) == 1 and matches[0]["identifier"] == selector
-        complete_win32_lookup = allow_windows_lookup and exact_id and any(
+        complete_win32_lookup = allow_catalogue_lookup and exact_id and any(
             row["application"] == matches[0]["id"] for row in native_processes or ()
         )
         if not (exact_windows_process or complete_win32_lookup):
@@ -157,7 +159,7 @@ def select_application(directory, selector, *, allow_windows_lookup=False):
             )
     if len(matches) != 1:
         if not matches and directory.get("scope") == "runningWindows":
-            if allow_windows_lookup:
+            if allow_catalogue_lookup:
                 _refuse("element_not_found", f"No observed running window matches {selector}.", "application")
             _refuse(
                 "element_not_found",
@@ -242,6 +244,11 @@ def select_surface(directory, window=None, *, follow_modal=True):
             visited.add(view)
     selected = entries[view]
     return Binding(directory["session"], entries[root]["instance"], root, selected["surface"], selected["node"])
+
+
+def complete_surface_directory(directory):
+    """Only a complete enumeration can supply negative window-lifetime evidence."""
+    return not directory.get("stopReasons") and directory.get("rootDiscoveryComplete", True)
 
 
 class SurfaceReadProfile(Enum):

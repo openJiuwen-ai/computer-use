@@ -53,9 +53,8 @@ from computer_use.interaction.read.app_read.startup.pipeline import StartupServi
 from computer_use.native.contracts import ApplicationBinding, Dispatch, Intent
 from computer_use.native.query.directory import (
     applications_query,
-    should_lookup_windows_launch,
+    select_or_query_application,
     surfaces_query,
-    supports_windows_launch_lookup,
 )
 from computer_use.native.scopes import PendingApplicationLaunch
 from computer_use.pipeline import Contract, Effect, Pipeline, Scope, Select, Sequence
@@ -133,18 +132,13 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
                         )
                     elif applications["session"] != read.target.session:
                         raise failure("stale_target", "The selected installation belongs to a previous driver session.")
-                    windows_lookup = window is None and request.allow_launch and supports_windows_launch_lookup(
-                        applications, services.port.connection.capabilities,
+                    application, lookup = select_or_query_application(
+                        applications, selector, services.port.connection.capabilities,
+                        lookup_installed=window is None and request.allow_launch,
                     )
-                    try:
-                        application = select_application(applications, selector, allow_windows_lookup=windows_lookup)
-                    except ComputerUseError as error:
-                        if not windows_lookup or not should_lookup_windows_launch(error):
-                            raise
-                        applications = await services.directory.collect(
-                            read, {"kind": "applications", "launchSelector": selector}, _control=control,
-                        )
-                        application = select_application(applications, selector, allow_windows_lookup=windows_lookup)
+                    if lookup is not None:
+                        applications = await services.directory.collect(read, lookup, _control=control)
+                        application = select_application(applications, selector, allow_catalogue_lookup=True)
                     if not application["isRunning"]:
                         pending = services.pending_launches.get(application["id"])
                 if pending is not None:

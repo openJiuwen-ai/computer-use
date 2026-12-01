@@ -143,12 +143,14 @@ class SessionController:
         pass
 
     @overload
-    async def run(self, request: ComputerInput | ExecuteAction | ActOnElement | UIKeyboard | UIPointer) -> ActionResult:
+    async def run(
+        self, request: ComputerInput | ExecuteAction | ActOnElement | ReopenApplication | UIKeyboard | UIPointer,
+    ) -> ActionResult:
         pass
 
     async def run(self, request: InteractionRequest) -> InteractionResult:
         owner = current_operation_budget() is None
-        with operation_budget() as budget:
+        with operation_budget() as budget, self.port.calls.public_call():
             request_type = type(request).__name__
             if owner:
                 diagnostic(
@@ -199,7 +201,7 @@ class SessionController:
 
     def register(self, owner: object, scope: Record) -> None:
         self.bindings.register(owner, scope)
-        if scope.get("_nativeState") is None:
+        if scope.get("_nativeState") is None and getattr(owner, "_window_title", None) is None:
             state = self.bindings.state(owner)
             retained = self.interfaces.windows.application_for_selector(self.transport.session, state.selector)
             if retained is not None:
@@ -353,6 +355,7 @@ if TYPE_CHECKING:
         ObserveElement,
         ObserveText,
         ObserveUI,
+        ReopenApplication,
         ResolveElement,
         UIKeyboard,
         UIPointer,

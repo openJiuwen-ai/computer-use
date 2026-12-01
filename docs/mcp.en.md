@@ -146,7 +146,7 @@ Follow the example next to the image. The SDK converts scale and placement.
 ```python
 p = app.point((120, 80), window=ref)  # From an App screenshot already received.
 app.click(at=p)
-computer.click(target=p)             # Explicit global click at the same point.
+# If the control still needs foreground mouse input, reuse the point with computer.click(target=p).
 
 p = computer.point((120, 80))         # From a desktop screenshot already received.
 computer.click(target=p)
@@ -155,13 +155,16 @@ computer.click(target=p)
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 
-**Foreground and global input.** Ordinary reads on macOS and Windows observe the window in its current state.
-Pass `app.read(window=ref, allow_foreground=True)` to allow observation preparation and receive its `preparation` record.
-On macOS, `app.read(view="both", allow_foreground=True)` can reopen a running app with no observable windows and
-read the window that appears.
-On macOS, direct Computer input goes to the current system desktop or keyboard focus. Bare coordinates are screen points
-and can include negative coordinates on secondary displays. Explicit global input can dispatch directly. Read separately
-for UI feedback. Set `Computer(allow_global_input=False)` to restrict the session's global input.
+**Foreground and global input.** On macOS, `app.read()` observes a running application in place. The
+`allow_foreground=True` read option is deprecated on this platform. When the app is running without a window,
+use `app.reopen()` to request a window in the background. Its receipt distinguishes dispatch from confirmed window state.
+On Windows, `app.read(window=ref, allow_foreground=True)` allows observation preparation and returns a `preparation` record.
+Explicit `computer.click(at=(x, y))` takes platform screen coordinates. Current macOS, Windows and X11 drivers with XTEST
+accept them without a screenshot. macOS uses screen points and supports negative coordinates on secondary displays.
+For a point taken from a delivered screenshot, use `app.point()` or `computer.point()` to retain the image-to-screen mapping.
+On macOS, `computer.click(target=p)` accepts an app image point or element and brings its window forward as needed in the same click. A desktop image point clicks the current screen location.
+Global keystrokes go to the current system keyboard focus. On Linux, global input depends on the desktop's capabilities.
+Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_input=False)` to restrict the session's global input.
 
 See the [SDK API](../computer_use_engine/__init__.pyi) for complete signatures. To install the SDK alone, use
 `uv sync --no-dev`. See the [packaging guide](../PACKAGING.md) for development packages.

@@ -21,9 +21,6 @@ from computer_use.interaction.read.presentation.rendering.document.model import 
 from computer_use.interaction.read.presentation.rendering.document.passes.format_document import (
     stage as format_document,
 )
-from computer_use.interaction.read.presentation.rendering.document.passes.plan_capture_context import (
-    stage as plan_capture_context,
-)
 from computer_use.pipeline import Contract, Pass, Pipeline, Sequence
 from computer_use.pipeline.core import Node
 
@@ -130,7 +127,7 @@ class DocumentRenderingPipeline(Pipeline["DocumentRenderRequest", "str"]):
     def build(self) -> Step[DocumentRenderRequest, str]:
         return Sequence(
             name="DocumentRenderingPipeline",
-            steps=[plan_capture_context(), _RenderSnapshotSources(), format_document()],
+            steps=[_RenderSnapshotSources(), format_document()],
         )
 
 
@@ -141,7 +138,4 @@ class PrepareDocumentRenderingPipeline(Pipeline["DocumentRenderRequest", "Render
         super().__init__(root=self.build())
 
     def build(self) -> Step[DocumentRenderRequest, RenderedDocumentInput]:
-        return Sequence(
-            name="PrepareDocumentRenderingPipeline",
-            steps=[plan_capture_context(), _RenderSnapshotSources()],
-        )
+        return Sequence(name="PrepareDocumentRenderingPipeline", steps=[_RenderSnapshotSources()])

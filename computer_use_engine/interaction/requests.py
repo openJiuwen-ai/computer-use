@@ -70,7 +70,7 @@ class ExecuteAction:
 
 @dataclass(frozen=True)
 class ComputerInput:
-    """Explicit global input, with optional points that need only geometric location."""
+    """Explicit global input with optional desktop or window-bound targets."""
 
     intent: Intent
     points: tuple[object, ...] = ()

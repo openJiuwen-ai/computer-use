@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Single-task and interactive entry points for the same DeepAgent."""
@@ -35,7 +34,7 @@ def parser():
     )
     result.add_argument(
         "--desktop-check", action=argparse.BooleanOptionalAction, default=None,
-        help="Check the desktop backend before the first model request (default: enabled).",
+        help="Run an optional application-directory diagnostic before the first model request.",
     )
     result.add_argument(
         "--pause-on-user-input", action=argparse.BooleanOptionalAction, default=None,

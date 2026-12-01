@@ -9,6 +9,7 @@ pub(crate) mod view;
 
 pub(crate) mod lookup;
 pub(crate) mod progress;
+pub(crate) mod recovery;
 
 use std::collections::{HashMap, HashSet};
 

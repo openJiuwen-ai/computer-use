@@ -21,6 +21,7 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_host, transient_content
 
 from .related import RelatedRead, window_lifecycle
+from .source import observation_source
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
@@ -82,11 +83,11 @@ class CollectionPlan:
     order: tuple[WindowIdentity, ...] = ()
     principal: str | None = None
     selection_error: ComputerUseError | None = None
-    capture_status: set[WindowIdentity] = field(default_factory=set)
     reused_content: dict[WindowIdentity, dict] = field(default_factory=dict)
     reused_images: dict[WindowIdentity, dict] = field(default_factory=dict)
     menu_origin: WindowIdentity | None = None
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
+    capture_access_unavailable: bool = False
 
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
         anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor
@@ -114,12 +115,14 @@ class CollectionPlan:
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]
-        windows_visual = directory["platform"] == "windows" and self.view == "image" and self.related is not None
+        preserve_images = self.related is not None and observation_source(directory["platform"]).preserve_visual_view(
+            self.view
+        )
         keys = dict.fromkeys(
-            (*(newly_seen if windows_visual else ()), self.principal, *attached, *newly_seen, *presented)
+            (*(newly_seen if preserve_images else ()), self.principal, *attached, *newly_seen, *presented)
         )
         can_reselect = (
-            windows_visual and not self.related.window_family_only and not self.strict_window
+            preserve_images and not self.related.window_family_only and not self.strict_window
         )
         if can_reselect and self.principal not in permitted:
             keys.update(dict.fromkeys(permitted))
@@ -157,7 +160,7 @@ class CollectionPlan:
                 root is not None and identity in self.attempted_tree_roots
                 and self.attempted_tree_roots[identity] is None
             )
-            needs_tree_upgrade = first_ax_root and not windows_visual
+            needs_tree_upgrade = first_ax_root and not preserve_images
             if (
                 needs_tree_upgrade and "tree" not in self.captured_components.get(identity, ())
                 and identity not in self.tree_upgrades
@@ -165,28 +168,28 @@ class CollectionPlan:
                 self.tree_upgrades.add(identity)
                 self.pending_upgrades.add(identity)
             requested = components(self.view)
-            if self.view != "tree" and self.related is not None and not windows_visual:
+            if self.view != "tree" and self.related is not None and not preserve_images:
                 needs_both = identity not in self.related.known_windows or (
                     item["modal"] is True and identity.window == self.principal
                     and identity != self.related.original_window
                 )
                 if needs_both:
                     requested = components("both")
-            if identity in self.capture_status:
-                requested = components("tree")
             if identity == self.menu_origin:
                 requested = requested | {"tree"} if identity.window in keys else frozenset({"tree"})
             self.requested[identity] = self.requested.get(identity, frozenset()) | requested
 
-    def next(self) -> tuple[WindowIdentity, str] | None:
+    def next(self) -> tuple[WindowIdentity, str, bool] | None:
         for identity in self.order:
             attempted = self.attempted.get(identity, frozenset())
             if identity not in self.attempted and len(self.attempted) >= self.limit:
                 continue
             missing = self.requested[identity] - attempted
-            missing |= self.changed_components.pop(identity, frozenset())
+            changed = self.changed_components.pop(identity, frozenset())
+            missing |= changed
             if identity in self.pending_upgrades and "tree" in self.requested[identity]:
                 missing |= {"tree"}
+            missing = self.available_components(missing)
             if missing:
                 if identity == self.menu_origin and "tree" in missing:
                     missing = frozenset({"tree"})
@@ -194,8 +197,12 @@ class CollectionPlan:
                 if "tree" in missing:
                     self.attempted_tree_roots[identity] = self.tree_roots.get(identity)
                     self.pending_upgrades.discard(identity)
-                return identity, component_view(missing)
+                return identity, component_view(missing), bool(missing & changed)
         return None
+
+    def available_components(self, requested: frozenset[str]) -> frozenset[str]:
+        """Stop new pixel requests within this read after authority refuses access."""
+        return requested - {"image"} if self.capture_access_unavailable else requested
 
     def reuse_attached_content(self, parts, members) -> None:
         """Avoid rereading a menu that is fully present in the same host capture."""
@@ -236,19 +243,10 @@ class CollectionPlan:
         if identity in self.order:
             self.changed_components[identity] = self.requested[identity] & requested
 
-    def fold_capture_status(self, identity: WindowIdentity) -> None:
-        """A positively classified automatic status companion needs its tree summary.
-
-        Its Window entry and explicit read capabilities remain intact. The
-        planner had scheduled both components before the small source probe;
-        no image was attempted, and accounting must not claim otherwise.
-        """
-        self.requested[identity] = frozenset({"tree"})
-        self.capture_status.add(identity)
-        self.attempted[identity] = self.attempted.get(identity, frozenset()) & {"tree"}
-
     def captured(self, item, part) -> None:
         """An inner collector may already have captured the newly selected modal."""
+        if any(gap.capture_access_unavailable for gap in part.gaps):
+            self.capture_access_unavailable = True
         identity = WindowIdentity.of(item)
         captured = frozenset(name for name in ("tree", "image") if getattr(part, name) is not None)
         self.attempted[identity] = self.attempted.get(identity, frozenset()) | captured
@@ -316,3 +314,11 @@ class CollectionPlan:
                 }
             )
         return tuple(records)
+
+
+def scoped_members(ui, related, directory):
+    if getattr(ui, "_strict_window", False):
+        return allowed(ui)
+    if related is not None and related.window_family_only:
+        return related.content_members(directory, allowed(ui))
+    return observation_members(ui, related)
