@@ -6,17 +6,22 @@ import ApplicationServices
 /// Tab buttons select their page through AXPress. A generic check or radio
 /// can instead expose a state-only toggle, insufficient for an ordinary click.
 enum NativeToggleClickPolicy {
-    nonisolated static func isTabButton(role: String?, subrole: String?) -> Bool {
-        role == kAXRadioButtonRole && subrole == "AXTabButton"
+    static func containsTab(
+        _ tab: AXUIElement, tabs: [AXUIElement]?, subrole: @autoclosure () -> String?,
+        children: @autoclosure () -> [AXUIElement]?
+    ) -> Bool {
+        if let tabs { return tabs.contains { CFEqual($0, tab) } }
+        return subrole() == "AXTabButton" && children()?.contains { CFEqual($0, tab) } == true
     }
 
     @MainActor static func tabGroup(of element: AXUIElement, role: String?) -> AXUIElement? {
         guard role == kAXRadioButtonRole,
-            isTabButton(role: role, subrole: AXAccess.read(element, kAXSubroleAttribute).value as? String),
             let group = AXAccess.element(element, kAXParentAttribute),
             AXAccess.read(group, kAXRoleAttribute).value as? String == kAXTabGroupRole,
-            AXAccess.enabled(group) == true,
-            AXAccess.elements(group, kAXChildrenAttribute, limit: 128)?.contains(where: { CFEqual($0, element) }) == true
+            AXAccess.enabled(group) != false,
+            containsTab(element, tabs: AXAccess.read(group, kAXTabsAttribute).value as? [AXUIElement],
+                        subrole: AXAccess.read(element, kAXSubroleAttribute).value as? String,
+                        children: AXAccess.read(group, kAXChildrenAttribute).value as? [AXUIElement])
         else { return nil }
         return group
     }

@@ -8,7 +8,7 @@ use crate::delivery_budget::{DeliveryBudget, DeliveryInterrupted};
 
 use super::{
     signature::{sequence, Digest}, ComparisonNode, ComparisonTree, ContextNode, CurrentTree,
-    DisplayOptions, DisplayRoot, InvalidContext, RootContexts, Scope, Signatures, Value,
+    DisplayOptions, DisplayRoot, InvalidContext, LayoutOrders, RootContexts, Scope, Signatures, Value,
 };
 use super::super::projection::Projection;
 
@@ -80,28 +80,49 @@ fn pair(key: &str, value: Value) -> Value {
     Value::Seq(vec![Value::Text(key.to_owned()), value])
 }
 
+fn anchored_region(kind: &str, synthetic: bool, position: Option<&str>, labelled: bool) -> bool {
+    synthetic && kind == "region" && (labelled || matches!(position, Some("left" | "right")))
+}
+
 fn block_signature(block: &Value, pattern: Option<&Value>) -> Result<Value> {
-    const KEYS: [&str; 19] = [
+    const KEYS: [&str; 20] = [
         "key", "kind", "layout", "primary_ref", "source_refs", "children", "origin", "position", "label_ref",
         "shared_prefix_ref", "columns", "column_prefix_refs", "region_role", "field_target_ref", "member_roles",
-        "heading_style", "visual_unit", "column_slots", "column_alignments",
+        "heading_style", "visual_unit", "column_slots", "column_alignments", "record_entry_ref",
     ];
+    // A region with a spatial or semantic anchor is still the same
+    // containing region when its child membership changes.
+    let synthetic = matches!(required(block, "primary_ref")?, Value::Null);
+    let anchored = anchored_region(
+        text(block, "kind")?, synthetic, block.get("position").and_then(Value::as_str),
+        block.get("label_ref").and_then(Value::as_str).is_some(),
+    );
+    let logical_records = text(block, "layout")? == "logical-records";
     let mut result = Vec::with_capacity(KEYS.len() + 4 * usize::from(pattern.is_some()));
     for key in KEYS {
         let value = match key {
-            "children" if !matches!(required(block, "primary_ref")?, Value::Null) => Value::Seq(Vec::new()),
+            "key" if anchored => Value::Null,
+            "children" if !synthetic || anchored || logical_records => Value::Seq(Vec::new()),
             "visual_unit" if super::truth(block.get(key)) => Value::Text("control".to_owned()),
             "visual_unit" => Value::Null,
+            "record_entry_ref" => block.get(key).cloned().unwrap_or(Value::Null),
             _ => required(block, key)?.clone(),
         };
         result.push(pair(key, value));
     }
+    if let Some(spans) = block.get("column_spans").filter(|v| v.as_seq().is_some_and(|s| !s.is_empty())) {
+        result.push(pair("column_spans", spans.clone()));
+    }
     if let Some(pattern) = pattern {
         result.push(pair("pattern_kind", required(pattern, "kind")?.clone()));
         result.push(pair("pattern_columns", required(pattern, "column_count")?.clone()));
-        let pattern_rows = rows(pattern, "rows")?.iter().map(|row| tuple(row, ["key", "ref", "members", "slots"]));
-        result.push(pair("pattern_rows", Value::Seq(pattern_rows.collect::<Result<_>>()?)));
-        result.push(pair("pattern_remaining", required(pattern, "remaining_keys")?.clone()));
+        // The logical row path already records its own members and slots.
+        // A change in that row has no effect on the table's other rows.
+        if text(pattern, "kind")? != "logical-cells" {
+            let pattern_rows = rows(pattern, "rows")?.iter().map(|row| tuple(row, ["key", "ref", "members", "slots"]));
+            result.push(pair("pattern_rows", Value::Seq(pattern_rows.collect::<Result<_>>()?)));
+            result.push(pair("pattern_remaining", required(pattern, "remaining_keys")?.clone()));
+        }
     }
     Ok(Value::Seq(result))
 }
@@ -265,9 +286,15 @@ struct PreparedRow {
 #[derive(Default)]
 struct ComparisonEvidence {
     layouts: HashMap<String, Digest>,
+    layout_orders: LayoutOrders,
+    viewport_columns: HashMap<String, String>,
     field_layouts: HashMap<String, Value>,
     group_layouts: HashMap<String, Value>,
     readable_layouts: HashMap<String, Value>,
+    collection_details: HashMap<crate::numbering::NodeId, HashSet<String>>,
+    outline_levels: HashMap<crate::numbering::NodeId, Value>,
+    row_cell_fields: HashMap<crate::numbering::NodeId, Value>,
+    viewport_notes: HashMap<String, Vec<crate::compact::ViewportNote>>,
     outside: HashSet<String>,
     selected: HashSet<String>,
     versions: HashMap<String, Option<String>>,
@@ -277,6 +304,83 @@ struct ComparisonRoot<'a> {
     reference: &'a str,
     members: &'a [String],
     projection: Option<&'a Projection>,
+    compact: Option<&'a crate::compact::CompactRoot>,
+}
+
+fn comparison_fields(
+    node: &crate::projection::ProjectionNode, root: &ComparisonRoot<'_>, details: bool,
+    evidence: &ComparisonEvidence,
+) -> Result<Fields> {
+    let mut fields: Fields = node.fields.iter().filter(|(key, _)| !matches!(key.as_str(), "children" | "native"))
+        .cloned().collect();
+    if let Some(compact) = root.compact.filter(|_| !details) {
+        let atom = compact.atoms.atoms.get(&node.id)
+            .ok_or(InvalidPreparedComparison::Evidence("comparison display atom"))?;
+        // Control membership guides composition. The resulting caption, editor
+        // owner and layout are compared independently of their hidden carriers.
+        fields.retain(|(key, _)| key != "control");
+        // Use the same admitted actions as the compact tree. Keep whether the
+        // owner's catalogue was observed as a separate coverage fact.
+        if node.field("actions").is_some() {
+            put(&mut fields, "actions", Value::Seq(Vec::new()));
+        }
+        if !atom.actions.is_empty() {
+            let actions = atom.actions.iter().map(|action| Value::Seq(vec![
+                Value::Text(action.reference.clone()), Value::Text(action.name.clone()),
+                Value::Text(action.label.clone()), Value::Bool(action.ambiguous), Value::Bool(action.item_invoke),
+            ])).collect();
+            put(&mut fields, "_secondaryActions", Value::Seq(actions));
+        }
+        if let Some(omitted) = evidence.collection_details.get(&node.id) {
+            fields.retain(|(key, _)| !omitted.contains(key));
+        }
+        if let Some(level) = evidence.outline_levels.get(&node.id) {
+            put(&mut fields, "_outlineHeading", level.clone());
+        }
+        if let Some(cell_fields) = evidence.row_cell_fields.get(&node.id) {
+            put(&mut fields, "_outlineCellFields", cell_fields.clone());
+        }
+        return Ok(fields);
+    }
+    let projection = root.projection.ok_or(InvalidPreparedComparison::Evidence("comparison source projection"))?;
+    let source_ref = |id| projection.node(id).map(|source| Value::Text(source.reference.clone()))
+        .ok_or(InvalidPreparedComparison::Evidence("comparison source reference"));
+    let source_refs = node.source_refs.iter().copied().map(source_ref).collect::<Result<_>>()?;
+    let text_sources = node.text_sources.iter().map(|part| Ok(Value::Map(vec![
+        ("sourceRef".to_owned(), source_ref(part.fact.source)?),
+        ("attribute".to_owned(), Value::Text(part.fact.attribute.clone())),
+        ("field".to_owned(), Value::Text(part.field.clone())), ("text".to_owned(), part.text.clone()),
+    ]))).collect::<Result<_>>()?;
+    put(&mut fields, "sourceRefs", Value::Seq(source_refs));
+    put(&mut fields, "textSources", Value::Seq(text_sources));
+    Ok(fields)
+}
+
+/// Keep native coverage distinctions that the display's child counts cannot
+/// represent. Issue ordinals and cursor tokens belong to a single capture.
+pub(super) fn relation_coverage<'a>(facts: &'a Value) -> HashMap<&'a str, Vec<Value>> {
+    const COVERAGE_FIELDS: &[&str] = &[
+        "property", "kind", "state", "certainty", "enumeration", "detail", "offset", "total",
+        "positions", "inspectedCount", "unavailablePositions", "consistency", "targets",
+    ];
+    let mut by_source: HashMap<_, Vec<_>> = HashMap::new();
+    for relation in facts.get("relations").and_then(Value::as_seq).unwrap_or_default() {
+        let field = |key| relation.get(key).and_then(Value::as_str);
+        let sampled = field("enumeration") == Some("sampled");
+        let incomplete_children = field("kind") == Some("children")
+            && (field("state") != Some("complete") || field("certainty") != Some("confirmed"));
+        if !(sampled || incomplete_children) || matches!(field("state"), Some("absent" | "unsupported")) {
+            continue;
+        }
+        if let Some(source) = field("source") {
+            let mut coverage: Vec<_> = COVERAGE_FIELDS.iter().filter_map(|&key| {
+                relation.get(key).map(|value| (key.to_owned(), value.clone()))
+            }).collect();
+            coverage.push(("canContinue".to_owned(), Value::Bool(relation.get("cursor").is_some())));
+            by_source.entry(source).or_default().push(Value::Map(coverage));
+        }
+    }
+    by_source
 }
 
 /// Materialize the same pre-text node facts used by the existing baseline. A
@@ -308,7 +412,7 @@ pub(crate) fn prepare_comparison_tree(
         if let Some(fields) = root.fields { field_signatures(fields, &mut evidence.field_layouts)?; }
     }
     let roots: Vec<_> = roots.iter().map(|root| ComparisonRoot {
-        reference: root.reference, members: root.members, projection: root.projection,
+        reference: root.reference, members: root.members, projection: root.projection, compact: None,
     }).collect();
     compare_rows(scope, options, indent, semantic, facts, &roots, evidence, inactive_selections, budget)
 }
@@ -325,6 +429,9 @@ fn compare_rows(
     budget: &mut DeliveryBudget<'_>,
 ) -> Result<CurrentTree> {
     let mut fallback = None;
+    let mut coverage = relation_coverage(facts);
+    let bindings: HashMap<_, _> = fields(semantic, "refs")?.iter()
+        .filter_map(|(reference, token)| token.as_str().map(|token| (reference.as_str(), token))).collect();
     let mut result = Vec::new();
     for root in roots {
         if let Some(projection) = root.projection {
@@ -336,23 +443,12 @@ fn compare_rows(
                     return Err(InvalidPreparedComparison::Evidence("duplicate projected node"));
                 }
                 let node = projection.node(id).ok_or(InvalidPreparedComparison::Evidence("projected node"))?;
+                if root.compact.is_some_and(|compact| compact.represented_by_outline_row(id)) {
+                    pending.extend(node.children.iter().rev().map(|&child| (child, parent, depth)));
+                    continue;
+                }
                 let reference = node.reference.as_str();
-                let mut fields: Fields = node.fields.iter().filter(|(key, _)| !matches!(key.as_str(), "children" | "native"))
-                    .cloned().collect();
-                // The Python ViewNode exports these source-accounting fields
-                // alongside the display row. The Rust arena retains them as
-                // separate typed metadata until this comparison boundary.
-                let source_ref = |id| projection.node(id).map(|source| Value::Text(source.reference.clone()))
-                    .ok_or(InvalidPreparedComparison::Evidence("comparison source reference"));
-                let source_refs = node.source_refs.iter().copied().map(source_ref).collect::<Result<_>>()?;
-                let text_sources = node.text_sources.iter().map(|part| Ok(Value::Map(vec![
-                    ("sourceRef".to_owned(), source_ref(part.fact.source)?),
-                    ("attribute".to_owned(), Value::Text(part.fact.attribute.clone())),
-                    ("field".to_owned(), Value::Text(part.field.clone())),
-                    ("text".to_owned(), part.text.clone()),
-                ]))).collect::<Result<_>>()?;
-                put(&mut fields, "sourceRefs", Value::Seq(source_refs));
-                put(&mut fields, "textSources", Value::Seq(text_sources));
+                let mut fields = comparison_fields(node, root, options.details, &evidence)?;
                 if evidence.selected.contains(reference) {
                     let interval = &inactive_selections.expect("matched claim has a selection proof")[reference];
                     fields.retain(|(key, value)| key != "selectionRange" || !covers_selection(interval, value));
@@ -364,6 +460,9 @@ fn compare_rows(
                     if let Some(value) = source.get(reference) { put(&mut fields, name, value.clone()); }
                 }
                 if evidence.outside.contains(reference) { put(&mut fields, "_boundsOutsideWindow", Value::Bool(true)); }
+                if let Some(coverage) = bindings.get(reference).and_then(|token| coverage.remove(token)) {
+                    put(&mut fields, "_relationCoverage", Value::Seq(coverage));
+                }
                 result.push(PreparedRow {
                     reference: reference.to_owned(), parent: parent.map(str::to_owned), depth, fields,
                     layout: evidence.layouts.get(reference).copied(),
@@ -399,16 +498,27 @@ fn compare_rows(
     let mut context = Vec::with_capacity(result.len());
     for row in &result {
         budget.step()?;
-        let (signature, content) = signatures.capture_with_layout(&row.fields, row.layout);
+        let (signature, content, coverage) = signatures.capture_with_layout(&row.fields, row.layout);
         context.push(ContextNode::from_fields(&row.fields).map_err(InvalidPreparedComparison::Context)?);
-        nodes.push(ComparisonNode { reference: row.reference.clone(), parent: row.parent.clone(), depth: row.depth, signature, content });
+        let action_catalogue_complete = row.fields.iter().any(|(key, _)| key == "actions").then(|| {
+            !row.fields.iter().any(|(key, value)| key == "actionsUnavailable" && super::truth(Some(value)))
+        });
+        nodes.push(ComparisonNode {
+            reference: row.reference.clone(), parent: row.parent.clone(), depth: row.depth, signature, content, coverage,
+            action_catalogue_complete,
+        });
     }
     let comparison = ComparisonTree {
-        scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
+        visible_lines: None, scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
+        layout_orders: evidence.layout_orders,
+        viewport_columns: evidence.viewport_columns,
+        viewport_notes: evidence.viewport_notes,
+        reading_predecessors: Default::default(),
+        model_notes: Default::default(),
         failed: roots.iter().any(|root| root.projection.is_none()),
     };
     let roots = roots.iter().map(|root| DisplayRoot { reference: root.reference.to_owned(), members: root.members.to_vec() }).collect();
-    Ok(CurrentTree { comparison: comparison.into(), context, roots })
+    Ok(CurrentTree { comparison: comparison.into(), context, roots, ..Default::default() })
 }
 
 #[cfg(test)]

@@ -20,6 +20,8 @@ mod composition;
 mod compound;
 mod evidence;
 mod partition;
+pub(crate) mod order;
+pub(crate) mod decision;
 mod patterns;
 mod regions;
 mod rows;
@@ -60,10 +62,15 @@ pub(crate) struct Block {
     pub(crate) column_prefix_refs: Vec<Option<NodeId>>,
     pub(crate) region_role: Option<&'static str>,
     pub(crate) field_target_ref: Option<NodeId>,
+    /// Original ancestors whose envelope covers the fields. Geometry establishes ownership only.
+    pub(crate) record_owners: Vec<NodeId>,
+    // The original action source can be inside a distinct visual record boundary.
+    pub(crate) record_entry_ref: Option<NodeId>,
     pub(crate) member_roles: Vec<(NodeId, &'static str)>,
     pub(crate) heading_style: &'static str,
     pub(crate) visual_unit: bool,
     pub(crate) column_slots: Vec<Option<usize>>,
+    pub(crate) column_spans: Vec<columns::ColumnSpan>,
     pub(crate) column_alignments: Vec<&'static str>,
 }
 
@@ -84,10 +91,13 @@ impl Block {
             column_prefix_refs: Vec::new(),
             region_role: None,
             field_target_ref: None,
+            record_owners: Vec::new(),
+            record_entry_ref: None,
             member_roles: Vec::new(),
             heading_style: "atom",
             visual_unit: false,
             column_slots: Vec::new(),
+            column_spans: Vec::new(),
             column_alignments: Vec::new(),
         }
     }
@@ -143,8 +153,6 @@ pub(crate) struct AtomLayoutEvidence {
     pub(crate) declarations: bool,
     pub(crate) partial: bool,
     pub(crate) focused: bool,
-    pub(crate) unexpanded_menu: bool,
-    pub(crate) action_cost: usize,
     pub(crate) slots: Vec<AtomSlot>,
 }
 
@@ -164,14 +172,19 @@ pub(crate) struct GeometricPlan {
     pub(crate) projected_parents: HashMap<NodeId, NodeId>,
     pub(crate) evidence: HashMap<NodeId, NodeEvidence>,
     pub(crate) relations: Vec<Relation>,
+    pub(crate) reading_edges: Vec<(NodeId, NodeId)>,
+    caption_relations: Vec<usize>,
     pub(crate) parent_reports: HashMap<NodeId, ParentReport>,
+    reading_scopes: HashMap<NodeId, evidence::ReadingScope>,
+    inline_captions: HashSet<NodeId>,
+    directions: HashMap<NodeId,evidence::ReadingDirection>,
     pub(crate) geometric_patterns: Vec<patterns::PatternPlan>,
     pub(crate) decisions: Vec<String>,
     pub(crate) enabled: bool,
     blocks: Vec<Option<Block>>,
     keys: HashMap<String, BlockId>,
     source_blocks: HashMap<NodeId, BlockId>,
-    pub(crate) regions: Vec<(BlockId, HashMap<NodeId, Vec<usize>>)>,
+    regions: regions::RegionMembership,
 }
 
 impl GeometricPlan {
@@ -183,25 +196,20 @@ impl GeometricPlan {
         units::expand_transparent_frontier(&mut plan, context)?;
         patterns::apply_patterns(&mut plan, context)?;
         let alignment = regions::alignments(&plan, context);
-        let relations = regions::capture_relations(&alignment);
-        composition::group_heading_sections(&mut plan, context)?;
-        regions::canonicalize(&mut plan, context, &alignment, &relations)?;
-        composition::group_form_bands(&mut plan, context, &alignment)?;
+        composition::group_heading_sections(&mut plan, context, &alignment)?;
+        regions::canonicalize(&mut plan, context, &alignment)?;
+        composition::group_form_bands(&mut plan, context)?;
         composition::associate_field_labels(&mut plan, context)?;
-        regions::arrange(&mut plan, context, &relations)?;
+        regions::arrange(&mut plan, context, &alignment)?;
         composition::associate_value_controls(&mut plan, context)?;
+        structure::group_radio_options(&mut plan, context)?;
         rows::group_rows(&mut plan, context)?;
         composition::build_records(&mut plan, context)?;
         structure::build_record_blocks(&mut plan, context)?;
         structure::organize_subfields(&mut plan, context)?;
-        structure::group_radio_options(&mut plan, context)?;
         rows::order_regions(&mut plan, context);
         rows::order_rows(&mut plan, context);
-        terminal::group_empty_atoms(&mut plan, context);
-        terminal::group_inline_members(&mut plan, context);
-        terminal::share_inline_headers(&mut plan, context)?;
         terminal::plan_record_members(&mut plan, context)?;
-        terminal::plan_visual_chains(&mut plan, context)?;
         templates::select_templates(&mut plan, context);
         columns::plan_columns(&mut plan, context)?;
         validation::finish(plan, context)
@@ -220,18 +228,28 @@ impl GeometricPlan {
             projected_parents: HashMap::new(),
             evidence: HashMap::new(),
             relations: Vec::new(),
+            reading_edges: Vec::new(),
+            caption_relations: Vec::new(),
             parent_reports: HashMap::new(),
+            reading_scopes: HashMap::new(),
+            directions: evidence::directions(context),
+            inline_captions: context.atoms.into_iter().flat_map(|atoms| atoms.keys().copied())
+                .filter(|&id| context.projection.node(id).is_some_and(|n| matches!(role(n), "staticText" | "heading"))
+                    && crate::content::record::inline_caption(context, id)).collect(),
             geometric_patterns: Vec::new(),
             decisions: Vec::new(),
             enabled,
             blocks: Vec::new(),
             keys: HashMap::new(),
             source_blocks: HashMap::new(),
-            regions: Vec::new(),
+            regions: regions::RegionMembership::default(),
         };
         let (relations, parents) = evidence::capture(context);
-        plan.relations = relations;
+        plan.set_relations(relations);
         plan.parent_reports = parents;
+        if enabled {
+            plan.reading_scopes = evidence::reading_scopes(&plan, context);
+        }
         for (i, &id) in plan.target_refs.iter().enumerate() {
             plan.source_blocks.insert(id, BlockId(i));
         }
@@ -331,6 +349,33 @@ impl GeometricPlan {
         output
     }
 
+    fn set_relations(&mut self, relations: Vec<Relation>) {
+        self.reading_edges.clear();
+        self.caption_relations.clear();
+        self.relations.clear();
+        for relation in relations {
+            if matches!(relation.kind.as_str(), "flows_to" | "flows_from") {
+                if relation.confirmed {
+                    for &target in &relation.targets {
+                        let source = relation.source;
+                        if source != target {
+                            self.reading_edges.push(if relation.kind == "flows_from" { (target, source) } else { (source, target) });
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes") {
+                self.caption_relations.push(self.relations.len());
+            }
+            self.relations.push(relation);
+        }
+    }
+
+    fn caption_relations(&self) -> impl Iterator<Item = &Relation> {
+        self.caption_relations.iter().map(|&index| &self.relations[index])
+    }
+
     pub(crate) fn block_bounds(&self, id: BlockId, geometry: &Geometry) -> Option<Box> {
         let block = self.block(id)?;
         if let Some(source) = block.primary_ref {
@@ -356,10 +401,7 @@ impl GeometricPlan {
     }
 
     pub(crate) fn same_region(&self, references: &[NodeId]) -> bool {
-        self.regions.iter().all(|(_, paths)| {
-            let mut assigned = references.iter().filter_map(|id| paths.get(id));
-            assigned.next().is_none_or(|first| assigned.all(|path| path == first))
-        })
+        regions::RegionRun::default().extend(&self.regions, references)
     }
 
     pub(crate) fn same_scope(&self, refs: &[NodeId], context: &GeometricContext<'_>) -> bool {
@@ -500,9 +542,11 @@ impl GeometricPlan {
                     ),
                     ("region_role", block.region_role.map(text).unwrap_or(Value::Null)),
                     ("field_target_ref", optional_ref(block.field_target_ref)?),
+                    ("record_entry_ref", optional_ref(block.record_entry_ref)?),
                     ("member_roles", Value::Seq(members)),
                     ("heading_style", text(block.heading_style)),
                     ("visual_unit", Value::Bool(block.visual_unit)),
+                    ("column_spans", columns::span_value(&block.column_spans)),
                     (
                         "column_slots",
                         Value::Seq(

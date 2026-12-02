@@ -763,10 +763,7 @@ impl NumberedReadCapture {
         let window = window.map(|(window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed)| {
             WindowContext { window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed }
         });
-        let geometric = compact && public_api && share_descriptions;
-        let quiet_windows_context = geometric && self.capture.capture.part().scope_kind == Some("window")
-            && text(&self.capture.capture.snapshot.observation, "backend") == Some("windows")
-            && window.as_ref().is_some_and(|window| window.scope_confirmed);
+        let geometric = compact && public_api;
         let prepared = py.detach(|| {
             let prepared = self.capture.capture.prepare_projected_checked(
                 &self.aliases, Arc::clone(&self.semantic),
@@ -783,22 +780,35 @@ impl NumberedReadCapture {
                 Ok(PreparedRead::Legacy(LegacySnapshot::new(prepared)))
             }
         })?;
-        Ok(NativePrepared { prepared, recovery_prefix, compact, public_api, quiet_windows_context })
+        Ok(NativePrepared { prepared, recovery_prefix, compact, public_api, public_render: Default::default() })
     }
 }
 
 #[pyclass(frozen, module = "computer_use.interaction.read.accessibility._ax_read")]
 pub(super) struct NativePrepared {
     prepared: PreparedRead,
+    public_render: std::sync::OnceLock<delivery::NativeRendered>,
     recovery_prefix: usize,
     compact: bool,
     public_api: bool,
-    quiet_windows_context: bool,
 }
 
 enum PreparedRead {
     Compact(CompactSnapshot),
     Legacy(LegacySnapshot),
+}
+
+impl NativePrepared {
+    fn model_render(&self, budget: &mut crate::delivery_budget::DeliveryBudget<'_>) -> PyResult<&delivery::NativeRendered> {
+        if self.public_render.get().is_none() {
+            let rendered = match &self.prepared {
+                PreparedRead::Compact(compact) => delivery::render(compact, false, budget)?,
+                PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, false, budget)?,
+            };
+            let _ = self.public_render.set(rendered);
+        }
+        Ok(self.public_render.get().expect("completed compact render"))
+    }
 }
 
 #[pymethods]
@@ -825,12 +835,16 @@ impl NativePrepared {
         }
     }
 
-    #[pyo3(signature = (scope, indent, details, checkpoint=None))]
+    #[pyo3(signature = (scope, indent, details, checkpoint=None, used_note_lines=0))]
     fn comparison(
-        &self, py: Python<'_>, scope: Vec<Option<String>>, indent: i64, details: bool, checkpoint: Option<Py<PyAny>>,
+        &self, py: Python<'_>, scope: Vec<Option<String>>, indent: i64, details: bool, checkpoint: Option<Py<PyAny>>, used_note_lines: usize,
     ) -> PyResult<delivery::NativeCurrent> {
         py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
-            PreparedRead::Compact(compact) => delivery::comparison(compact, scope, indent, details, self.quiet_windows_context, budget),
+            PreparedRead::Compact(compact) if !details => delivery::public_comparison(compact, scope, indent, self.model_render(budget)?, used_note_lines, budget),
+            PreparedRead::Compact(compact) => delivery::comparison(compact, scope, indent, details, budget),
+            PreparedRead::Legacy(legacy) if !details && !legacy.has_uncompressed_preparation() => {
+                delivery::legacy_model_comparison(legacy, scope, indent, self.model_render(budget)?, used_note_lines, budget)
+            }
             PreparedRead::Legacy(legacy) => delivery::legacy_comparison(legacy, scope, indent, DisplayOptions {
                 compact: self.compact, public_api: self.public_api, details,
             }, budget),
@@ -840,6 +854,7 @@ impl NativePrepared {
     #[pyo3(signature = (details, checkpoint=None))]
     fn render(&self, py: Python<'_>, details: bool, checkpoint: Option<Py<PyAny>>) -> PyResult<delivery::NativeRendered> {
         py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
+            _ if !details => Ok(self.model_render(budget)?.clone()),
             PreparedRead::Compact(compact) => delivery::render(compact, details, budget),
             PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, details, budget),
         }))
@@ -860,7 +875,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NumberedReadCapture>()?;
     module.add_class::<NativePrepared>()?;
     delivery::register(module)?;
-    module.add("NATIVE_READ_CONTRACT", 2)?;
+    module.add("NATIVE_READ_CONTRACT", 5)?;
     module.add("NATIVE_READ_CALLBACK_CONTRACT", 1)?;
     module.add_function(wrap_pyfunction!(open_read_frame, module)?)?;
     module.add_function(wrap_pyfunction!(open_read_envelope, module)?)

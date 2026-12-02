@@ -6,6 +6,15 @@ import ApplicationServices
 /// QUERY/RESOURCE: publish fixed-delivery click offers without preparing any
 /// route. All facts remain bound to the existing operation and target.
 @MainActor enum SampleNativeClickOffersPass {
+    /// Only the read-only pointer probe can lose these facts while the original AX action remains usable.
+    static func missingPointerObservation(_ error: Error) -> String? {
+        if let error = error as? DriverError,
+            [.inputUnavailable, .observationIncomplete, .unsupportedOperation].contains(error.code),
+            error.effect != .possible && error.effect != .partial { return error.description }
+        if error is NativePreparationUnavailable || error is NativeRouteUnavailable { return String(describing: error) }
+        return nil
+    }
+
     static func run(
         _ plan: NativeInputContextPlan, declarations: NativePrimitiveDeclarations, access: NativeQueryAccess
     ) async throws -> NativeSampledInput {
@@ -109,10 +118,22 @@ import ApplicationServices
                     input: input, nativeRole: nil, actionsComplete: false, applicationMenu: false)
             }
             var choice: NativeQtComboChoice?
-            let receiver = try pointer.addressedPointerReceiver(at: point) { hit, role in
-                gridCell = NativeVCLGridCell.sample(hit, role: role, in: pointer.application)
+            var gridCover: CGWindowID?
+            let receiver = try pointer.addressedPointerReceiver(at: point) { hit, role, owner in
                 choice = try NativeQtComboChoice.captured(captured, pixels: request.start!, hit: hit, role: role)
-                return choice != nil ? .declaredInteraction : nil
+                if choice != nil { return .declaredInteraction }
+                if let window = pointer.nativeWindow, let owner = owner(), !CFEqual(owner, window),
+                    let process = NativeProcessIdentity.read(pointer.window.pid),
+                    NativeMappedInputProvider.aquaVCL.isLoaded(in: process) {
+                    gridCover = NativeCoveredWindowClick.sibling(owner, over: window, at: point, mapping: pointer.window)
+                }
+                if gridCover == nil { gridCell = NativeVCLGridCell.sample(hit, role: role, in: pointer.application) }
+                return nil
+            }
+            if let gridCover {
+                declarations.declareClick(.pointer(.click), offer: NativeCoveredWindowClick.offer(gridCover, captured: true))
+                return NativeSampledInput(plan: plan, declarations: declarations, enabled: nil, foreground: false,
+                                          input: input, nativeRole: nil, actionsComplete: false, applicationMenu: false)
             }
             if var cell = gridCell, cell.windowID == pointer.window.id, op.clickContract == "v3", NativeCoordinateMenuPress.permits(op.request), cell.canSelect {
                 cell.pixels = request.start
@@ -211,7 +232,7 @@ import ApplicationServices
                 // own selection. Popup choices additionally bind their owner.
                 let permitsPopupSelection = role == kAXMenuItemRole && plan.receiver == nil
                     && NativePopupClickPolicy.permitsIntent(op.request)
-                let permitsTabSelection = role == kAXRadioButtonRole && facts.actions?.isEmpty == true
+                let permitsTabSelection = role == kAXRadioButtonRole && facts.enabled == true
                     && plan.receiver == nil && NativeTabSelection.permits(op.request)
                 if !continuesReveal, (op.clickContract == "v2" || op.clickContract == "v3"), plan.actuator == nil,
                     role == kAXRowRole || permitsPopupSelection || permitsTabSelection
@@ -303,6 +324,13 @@ import ApplicationServices
                         throw DriverError("the current point does not hit the selected control part", code: .inputUnavailable)
                     }
                     input["geometryCurrent"] = "yes"
+                    if plan.actuator == nil, plan.receiver == nil, facts.popupContext == nil,
+                        !op.request.windowCloseControl, let cover = NativeCoveredWindowClick.sibling(unit, viewport, sampled)
+                    {
+                        declarations.declareClick(.pointer(.click), offer: NativeCoveredWindowClick.offer(cover))
+                        input["pointerRoute"] = "no"
+                        return false
+                    }
                     if let hit = sampled.hit {
                         if CFEqual(hit, unit.element) {
                             input["pointerHit"] = binding.node!
@@ -429,15 +457,15 @@ import ApplicationServices
                 }
                 do {
                     preferOpaqueRowPointer = try await sampleElementPointer()
-                } catch let error as DriverError where error.code == .inputUnavailable || error.code == .unsupportedOperation
-                {
-                    // A pointer geometry failure cannot erase an independent
-                    // action on the retained object.
+                } catch {
+                    guard let reason = missingPointerObservation(error) else { throw error }
+                    try RequestDiagnostics.checkCancellation()
+                    try op.check()
                     declarations.declareClick(
                         .pointer(.click),
                         offer: .init(
                             routeFamily: "macos.windowDirected.v1", delivery: .windowDirected,
-                            admission: .insufficientEvidence, reason: error.description, preparationOptions: []))
+                            admission: .insufficientEvidence, reason: reason, preparationOptions: []))
                 }
             }
             if !continuesReveal { try actionOffers(preferOpaqueRowPointer) }

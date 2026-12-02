@@ -54,7 +54,7 @@ pub(crate) fn referenceable_caption(node: &ProjectionNode) -> Result<bool> {
         && node.field("control").is_none())
 }
 
-fn relation(label: &Box, target: &Box, role: &str, competing_only: bool, field_like: bool) -> Option<&'static str> {
+fn relation(label: &Box, target: &Box, competing_only: bool, field_like: bool) -> Option<&'static str> {
     if !label.comparable(target) {
         return None;
     }
@@ -68,8 +68,7 @@ fn relation(label: &Box, target: &Box, role: &str, competing_only: bool, field_l
         if (0.0..=2.0 * label.height).contains(&(target.x - label.right())) {
             return Some("left");
         }
-        if (matches!(role, "checkBox" | "radioButton" | "switch") || competing_only)
-            && (0.0..=2.0 * label.height).contains(&(label.x - target.right()))
+        if (0.0..=2.0 * label.height).contains(&(label.x - target.right()))
         {
             return Some("right");
         }
@@ -88,35 +87,76 @@ struct LabelMatch {
     label: NodeId,
     target: NodeId,
     relation: &'static str,
+    distance: f64,
+    assignable: bool,
 }
 
 fn unique_matches(
-    projection: &Projection, labels: &[NodeId], targets: &[NodeId], geometry: &Geometry,
+    projection: &Projection,
+    labels: &[NodeId],
+    targets: &[NodeId],
+    geometry: &Geometry,
 ) -> Result<Vec<LabelMatch>> {
     let mut by_label = Vec::new();
-    let mut target_counts = HashMap::new();
+    let mut nearest_label = HashMap::new();
     for &label in labels {
-        let Some(label_box) = geometry.get(&label) else { continue };
+        let Some(label_box) = geometry.get(&label) else {
+            continue;
+        };
+        let label_node = projection.display_node(label)?;
         let mut candidates = Vec::new();
         for &id in targets {
             let Some(target_box) = geometry.get(&id) else { continue };
             let target = projection.display_node(id)?;
-            if let Some(relation) = relation(label_box, target_box, role(&target.fields), !caption_target(target), form_control(target)) {
-                candidates.push(LabelMatch { label, target: id, relation });
+            if target.scope != label_node.scope || !same_blocking(target, label_node)? {
+                continue;
+            }
+            if let Some(relation) = relation(label_box, target_box, !caption_target(target), form_control(target)) {
+                let gap = match relation {
+                    "left" => target_box.x - label_box.right(),
+                    "right" => label_box.x - target_box.right(),
+                    "above" => target_box.y - label_box.bottom(),
+                    _ => 0.0,
+                };
+                // A control on the other side is evidence of ambiguity. Only a
+                // trailing-caption control has evidence for attaching that label.
+                let assignable =
+                    relation != "right" || matches!(role(&target.fields), "checkBox" | "radioButton" | "switch");
+                candidates.push(LabelMatch {
+                    label,
+                    target: id,
+                    relation,
+                    distance: gap / label_box.height,
+                    assignable,
+                });
             }
         }
         if candidates.iter().any(|candidate| candidate.relation == "inside") {
             candidates.retain(|candidate| candidate.relation == "inside");
         }
+        if let Some(nearest) = candidates.iter().map(|c| c.distance).reduce(f64::min) {
+            candidates.retain(|c| c.distance <= nearest + 0.25);
+        }
         for candidate in &candidates {
-            *target_counts.entry(candidate.target).or_insert(0) += 1;
+            let nearest = nearest_label.entry(candidate.target).or_insert(f64::INFINITY);
+            *nearest = nearest.min(candidate.distance);
         }
         by_label.push(candidates);
     }
-    Ok(by_label.into_iter().filter_map(|candidates| {
-        let [candidate] = candidates.as_slice() else { return None };
-        (target_counts[&candidate.target] == 1).then_some(*candidate)
-    }).collect())
+    let mut contenders = HashMap::new();
+    for c in by_label.iter().flatten() {
+        if c.distance <= nearest_label[&c.target] + 0.25 {
+            *contenders.entry(c.target).or_insert(0) += 1;
+        }
+    }
+    Ok(by_label
+        .into_iter()
+        .filter_map(|candidates| {
+            let [c] = candidates.as_slice() else { return None };
+            (c.assignable && contenders.get(&c.target) == Some(&1) && c.distance <= nearest_label[&c.target] + 0.25)
+                .then_some(*c)
+        })
+        .collect())
 }
 
 fn label_event(projection: &mut Projection, candidate: LabelMatch, kind: &str) -> Result<()> {

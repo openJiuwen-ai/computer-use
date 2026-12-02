@@ -138,7 +138,12 @@ import ApplicationServices
             }
         }
         var wheelExposed = false
-        if let clippedLeaf = plan.offer.clippedLeaf, case .element(let unit) = plan.target {
+        if let cover = plan.offer.coveringSibling, case .element(let unit) = plan.target {
+            try NativeCoveredWindowClick.prepare(cover, unit, boundary: boundary, receipt: receipt, evidence: evidence)
+        } else if let cover = plan.offer.coveringSibling, case .captured(let pointer) = plan.target, let pixels = plan.pointer?.start {
+            try NativeCoveredWindowClick.prepareCaptured(cover, pointer, pixels: pixels, boundary: boundary,
+                                                        receipt: receipt, evidence: evidence)
+        } else if let clippedLeaf = plan.offer.clippedLeaf, case .element(let unit) = plan.target {
             try await clippedLeaf.reveal(unit, operation: plan.operation, boundary: boundary, receipt: receipt, evidence: evidence)
         } else if !plan.operation.requiresRevealedLeafHit(plan.command.target, within: plan.within) {
             if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {

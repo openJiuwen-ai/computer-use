@@ -35,13 +35,14 @@ struct LegacyRoot {
     section: RenderedSection,
     claims: Option<Vec<Claim>>,
     deferred_urls: Vec<Value>,
-    published_columns: Vec<Value>,
 }
 
 impl LegacySnapshot {
     pub(crate) fn new(capture: PreparedCapture) -> Self {
         Self { capture }
     }
+
+    pub(crate) fn prepared_capture(&self) -> &PreparedCapture { &self.capture }
 
     pub(crate) fn projections(&self) -> impl Iterator<Item = &Projection> {
         self.capture.projections()
@@ -161,7 +162,7 @@ impl LegacySnapshot {
         let packed = line_layout::pack(frame).map_err(|_| TextError::Invalid("native line layout reference"))?;
         let claims = std::mem::take(&mut seed.claims);
         let section = seed.finish(packed.lines);
-        Ok(LegacyRoot { section, claims: Some(claims), deferred_urls, published_columns: packed.published_table_columns })
+        Ok(LegacyRoot { section, claims: Some(claims), deferred_urls })
     }
 
     fn fallback_root(&self, members: &[String], failure: &PresentationFailure) -> Result<LegacyRoot> {
@@ -175,7 +176,7 @@ impl LegacySnapshot {
         )?;
         let rendered = fallback::render(&source, members, failure)?;
         Ok(LegacyRoot {
-            section: rendered.section, claims: None, deferred_urls: Vec::new(), published_columns: Vec::new(),
+            section: rendered.section, claims: None, deferred_urls: Vec::new(),
         })
     }
 
@@ -212,7 +213,7 @@ impl LegacySnapshot {
                 members: &branch.members, projection: branch.projection.as_deref().ok(),
                 atoms: None, claims: root.claims.as_deref().unwrap_or_default(),
                 fields: None, collections: None, disclosure: None, groups: None, sharing: None, text_slices: None,
-                deferred_native_fields: &root.deferred_urls, published_columns: &root.published_columns,
+                deferred_native_fields: &root.deferred_urls,
                 uncompressed: root.claims.is_none(),
             }).collect();
         let compact = options.compact;
@@ -239,12 +240,6 @@ impl LegacySnapshot {
                 body.parts.push(RenderedPart::Text("\n\n".to_owned()));
             }
             body.parts.push(RenderedPart::Text(note));
-        }
-        if let Some((full, incremental)) = plan.table_warning {
-            if !body.parts.is_empty() {
-                body.parts.push(RenderedPart::Text("\n\n".to_owned()));
-            }
-            body.parts.push(RenderedPart::Literal { full, incremental });
         }
         Ok(body)
     }

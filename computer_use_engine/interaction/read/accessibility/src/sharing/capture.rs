@@ -87,44 +87,38 @@ fn issue_record(issue: &Value, path: Vec<Value>) -> Value {
     Value::Map(record)
 }
 
-fn catalogue_key(
-    native: &[Value], actions: &[Action], issues: &[&Value], scope: NodeId, session: &Value, capture: &Value,
-) -> Value {
-    let names: HashSet<_> = actions.iter().map(|action| action.name.as_str()).collect();
-    let mut selected = HashMap::new();
+/// Derive an independent key where a displayed operation maps uniquely to
+/// one native occurrence. The caller already partitions by snapshot and scope.
+fn action_keys(native: &[Value], display: &[Action], issues: &[&Value]) -> Vec<Value> {
     let mut by_name = HashMap::new();
     for (index, action) in native.iter().enumerate() {
-        if let Some(name) = action.get("key").and_then(Value::as_str).filter(|name| names.contains(name)) {
-            selected.insert(index, name);
-            by_name.insert(name, action);
+        if let Some(name) = action.get("key").and_then(Value::as_str) {
+            by_name.entry(name).and_modify(|entry| *entry = None).or_insert(Some(index));
         }
     }
-    let projected = selected.len() == by_name.len() && by_name.len() == names.len() && names.len() == actions.len()
-        && issues.iter().all(|issue| items(issue.get("path")).get(3)
-            .and_then(Value::as_i64).is_some_and(|index| 0 <= index && index < native.len() as i64));
-    let native_actions = if projected {
-        actions.iter().map(|action| action_record(by_name[action.name.as_str()])).collect()
-    } else {
-        native.iter().map(action_record).collect()
-    };
-    let normalized_issues = issues.iter().filter_map(|issue| {
-        let path = items(issue.get("path"));
-        if projected {
-            let position = path[3].as_i64().unwrap() as usize;
-            let name = selected.get(&position)?;
-            let path = std::iter::once(Value::Text((*name).to_owned())).chain(path[4..].iter().cloned()).collect();
-            Some(issue_record(issue, path))
-        } else {
-            Some(issue_record(issue, path[2..].to_vec()))
+    let positions: Option<Vec<_>> = display.iter().map(|action| by_name.get(action.name.as_str()).copied().flatten()).collect();
+    if let Some(positions) = positions {
+        let mut notes: HashMap<usize, Vec<Value>> = HashMap::new();
+        for issue in issues {
+            // complete_actions accepted only indexed description issues.
+            let path = items(issue.get("path"));
+            let index = path[3].as_i64().expect("validated native action issue") as usize;
+            notes.entry(index).or_default().push(issue_record(issue, path[4..].to_vec()));
         }
-    }).collect();
-    Value::Seq(vec![
-        Value::Seq(vec![session.clone(), capture.clone(), Value::Int(scope.0 as i64)]),
-        Value::Seq(native_actions),
-        Value::Seq(actions.iter().map(|action| Value::Text(action.name.clone())).collect()),
-        Value::Seq(actions.iter().map(|action| Value::Text(action.label.clone())).collect()),
-        Value::Seq(normalized_issues),
-    ])
+        return positions.into_iter().map(|index| {
+            Value::Seq(vec![action_record(&native[index]), Value::Seq(notes.remove(&index).unwrap_or_default())])
+        }).collect();
+    }
+    // A normalized action without a unique native occurrence can still be
+    // shared when the entire ordered source catalogue and presentation match.
+    let full = Value::Seq(vec![
+        Value::Seq(native.iter().map(action_record).collect()),
+        Value::Seq(display.iter().map(|action| Value::Seq(vec![
+            Value::Text(action.name.clone()), Value::Text(action.label.clone()), action.record.clone(),
+        ])).collect()),
+        Value::Seq(issues.iter().map(|issue| issue_record(issue, items(issue.get("path"))[2..].to_vec())).collect()),
+    ]);
+    vec![full; display.len()]
 }
 
 pub(crate) fn capture_sharing_evidence(
@@ -136,8 +130,6 @@ pub(crate) fn capture_sharing_evidence(
 ) -> Result<SharingEvidence> {
     let observation = &snapshot.observation;
     let native = observation.get("nodes").and_then(Value::as_map).ok_or(SharingError("missing native sharing sources"))?;
-    let session = observation.get("session").ok_or(SharingError("missing native sharing session"))?;
-    let capture = observation.get("id").ok_or(SharingError("missing native sharing capture"))?;
     let facts: HashMap<_, _> = items(snapshot.facts.get("nodes")).iter().filter_map(|fact| {
         Some((fact.get("node")?.as_str()?, fact))
     }).collect();
@@ -200,10 +192,9 @@ pub(crate) fn capture_sharing_evidence(
             continue;
         }
         let (token, native) = &native[id.0];
-        let key = catalogue_key(items(native.get("actions")), &display, issues.get(token.as_str()).unwrap_or(&empty),
-            node.scope, session, capture);
+        let keys = action_keys(items(native.get("actions")), &display, issues.get(token.as_str()).unwrap_or(&empty));
         let names = display.into_iter().map(|action| action.name).collect();
-        result.actions.insert(id, ActionCatalogue { names, key });
+        result.actions.insert(id, ActionCatalogue { names, keys });
     }
     Ok(result)
 }

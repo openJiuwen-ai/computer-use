@@ -236,8 +236,10 @@ namespace ComputerUse.Windows
                     var options = Wire.Object(operation.Intent["parameters"]);
                     bool ordinary = (!options.ContainsKey("button") || (string)options["button"] == "left") &&
                                     (!options.ContainsKey("count") || Convert.ToInt32(options["count"]) == 1);
-                    if (!ordinary || error.Code != "input_unavailable")
+                    bool missingClickGeometry = operation.ClickV1 && error.Code == "observation_unavailable";
+                    if (!ordinary || (error.Code != "input_unavailable" && !missingClickGeometry))
                         throw;
+                    r.Check();
                     pointerUnavailable = error.Message;
                     // Geometry absence may leave an independent object action.
                     // No pointer input or focus preparation has been sent.

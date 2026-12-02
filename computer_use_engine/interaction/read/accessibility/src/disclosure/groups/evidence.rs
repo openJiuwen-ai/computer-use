@@ -96,7 +96,8 @@ fn protections(
             let kind = field(action, "kind");
             action.get("available") != Some(&Value::Bool(false))
                 && (present(action.get("key")) || !matches!(kind, Some("focus" | "set_value" | "replace_selection")))
-                && !matches!(kind, Some("show_menu" | "scroll_into_view"))
+                && kind != Some("scroll_into_view")
+                && (kind != Some("show_menu") || present(action.get("key")))
                 && !request.deferred_actions.is_some_and(|actions| actions.contains(&(id, index)))
         }) {
             result.push("independent-actions");

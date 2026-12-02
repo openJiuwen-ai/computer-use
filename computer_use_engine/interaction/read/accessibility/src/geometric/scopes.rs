@@ -1,141 +1,22 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
 
 use super::{
-    alignment::{analyze, cmp, compare_keys, key_name, Alignment, LayoutItem},
-    evidence::{ordered_ancestry, reading_scope, rtl, rtl_text},
-    field_text, role, seq, truth, BlockId, Box, GeometricContext, GeometricPlan, NodeId, Relation, Value,
+    alignment::{analyze, cmp, Alignment, LayoutItem},
+    evidence::{reading_scope, row_direction, ReadingDirection},
+    regions::RegionRun,
+    field_text, role, seq, truth, BlockId, Box, GeometricContext, GeometricPlan, NodeId, Value,
 };
 
-pub(crate) fn stable_order(keys: &[BlockId], edges: &[(BlockId, BlockId)]) -> Option<Vec<BlockId>> {
-    let positions: HashMap<_, _> = keys.iter().enumerate().map(|(i, key)| (*key, i)).collect();
-    let mut incoming = vec![0; keys.len()];
-    let mut outgoing = vec![Vec::new(); keys.len()];
-    for &(before, after) in edges {
-        let (Some(&before), Some(&after)) = (positions.get(&before), positions.get(&after)) else {
-            continue;
-        };
-        if before != after && !outgoing[before].contains(&after) {
-            outgoing[before].push(after);
-            incoming[after] += 1;
-        }
-    }
-    let mut ready: BinaryHeap<_> = incoming
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &count)| (count == 0).then_some(Reverse(index)))
-        .collect();
-    let mut result = Vec::with_capacity(keys.len());
-    while let Some(Reverse(index)) = ready.pop() {
-        result.push(keys[index]);
-        for &after in &outgoing[index] {
-            incoming[after] -= 1;
-            if incoming[after] == 0 {
-                ready.push(Reverse(after));
-            }
-        }
-    }
-    (result.len() == keys.len()).then_some(result)
-}
-
-pub(crate) fn native_edges(
-    keys: &[BlockId],
-    owners: &HashMap<NodeId, BlockId>,
-    relations: &[Relation],
-) -> Option<Vec<(BlockId, BlockId)>> {
-    let mut edges = Vec::new();
-    for relation in relations {
-        if !matches!(relation.kind.as_str(), "flows_to" | "flows_from") {
-            continue;
-        }
-        let Some(&source) = owners.get(&relation.source) else {
-            continue;
-        };
-        if !relation.complete || !relation.confirmed {
-            return None;
-        }
-        for target in &relation.targets {
-            let Some(&target) = owners.get(target) else { continue };
-            let edge = if relation.kind == "flows_from" {
-                (target, source)
-            } else {
-                (source, target)
-            };
-            if edge.0 != edge.1 && !edges.contains(&edge) {
-                edges.push(edge);
-            }
-        }
-    }
-    stable_order(keys, &edges).map(|_| edges)
-}
-
-pub(crate) fn external_flow(owners: &HashMap<NodeId, BlockId>, relations: &[Relation]) -> bool {
-    relations
-        .iter()
-        .filter(|relation| matches!(relation.kind.as_str(), "flows_to" | "flows_from"))
-        .any(|relation| {
-            let endpoints = std::iter::once(&relation.source).chain(&relation.targets);
-            endpoints.clone().any(|id| owners.contains_key(id)) && !endpoints.clone().all(|id| owners.contains_key(id))
-        })
-}
-
-pub(crate) fn add_compatible_edge(edges: &mut Vec<(BlockId, BlockId)>, before: BlockId, after: BlockId) {
-    let mut pending = vec![after];
-    let mut seen = HashSet::new();
-    while let Some(key) = pending.pop() {
-        if key == before {
-            return;
-        }
-        if seen.insert(key) {
-            pending.extend(edges.iter().filter_map(|&(left, right)| (left == key).then_some(right)));
-        }
-    }
-    if !edges.contains(&(before, after)) {
-        edges.push((before, after));
-    }
-}
+pub(crate) use super::order::stable_order;
 
 fn original_role<'a>(context: &'a GeometricContext<'_>, id: NodeId) -> Option<&'a str> {
     let node = context.projection.node(id)?;
     node.native_fields
         .iter()
         .find_map(|(key, value)| (key == "role").then(|| value.as_str()).flatten())
-}
-
-fn ordered_outside_unit(context: &GeometricContext<'_>, id: NodeId) -> bool {
-    let mut seen = HashSet::from([id]);
-    let mut current = context.projection.node(id).and_then(|node| node.parent);
-    while let Some(id) = current {
-        if !seen.insert(id) {
-            return true;
-        }
-        let Some(role) = original_role(context, id) else {
-            return true;
-        };
-        if matches!(
-            role,
-            "list"
-                | "outline"
-                | "table"
-                | "row"
-                | "cell"
-                | "column"
-                | "document"
-                | "menu"
-                | "menuBar"
-                | "toolbar"
-                | "tabGroup"
-        ) {
-            return true;
-        }
-        if matches!(role, "window" | "sheet") {
-            return false;
-        }
-        current = context.projection.node(id).and_then(|node| node.parent);
-    }
-    false
 }
 
 fn unwrap_source(context: &GeometricContext<'_>, mut id: NodeId) -> Option<NodeId> {
@@ -203,7 +84,7 @@ pub(crate) fn document_flow_scope(plan: &GeometricPlan, context: &GeometricConte
     false
 }
 
-fn measured_units(
+fn measure_units(
     keys: impl Iterator<Item = BlockId>,
     plan: &GeometricPlan,
     context: &GeometricContext<'_>,
@@ -213,8 +94,7 @@ fn measured_units(
         let Some(block) = plan.block(key).filter(|block| block.layout != "source-only") else {
             continue;
         };
-        let refs = plan.block_sources(key);
-        let Some(anchor) = block.primary_ref.or_else(|| refs.first().copied()) else {
+        let Some(anchor) = block.primary_ref.or_else(|| plan.block_sources(key).first().copied()) else {
             continue;
         };
         let Some(node) = context.projection.node(anchor) else {
@@ -239,12 +119,6 @@ fn measured_units(
                 )
             )
             || matches!(role(node), "closeButton" | "minimizeButton" | "zoomButton")
-            || ordered_outside_unit(context, anchor)
-            || !plan.same_scope(&refs, context)
-            || ["name", "value", "description", "help", "placeholder"]
-                .into_iter()
-                .filter_map(|name| field_text(node, name))
-                .any(rtl)
         {
             continue;
         }
@@ -252,17 +126,21 @@ fn measured_units(
             result.push(LayoutItem { key, bounds });
         }
     }
+    result
+}
+
+fn discard_coincident(items: &mut Vec<LayoutItem>) {
     let mut counts = HashMap::new();
-    for item in &result {
+    for item in &*items {
         *counts.entry(box_key(&item.bounds)).or_insert(0_usize) += 1;
     }
-    let ambiguous: HashSet<_> = result
-        .iter()
+    let ambiguous: HashSet<_> = items.iter()
         .filter(|item| counts[&box_key(&item.bounds)] > 1)
         .map(|item| item.key)
         .collect();
-    result.retain(|item| !ambiguous.contains(&item.key));
-    result
+    if !ambiguous.is_empty() {
+        items.retain(|item| !ambiguous.contains(&item.key));
+    }
 }
 
 fn box_key(bounds: &Box) -> (&str, [u64; 4]) {
@@ -290,9 +168,7 @@ pub(crate) fn comparable_members(
     let scope = reading_scope(plan, context, first);
     if !plan.same_scope(&refs, context)
         || refs.iter().any(|&id| {
-            plan.evidence.get(&id).is_none_or(|node| node.hidden || node.incomplete)
-                || ordered_ancestry(plan, context, id, true, true)
-                || rtl_text(context, id)
+            plan.evidence.get(&id).is_none_or(|node| node.hidden)
                 || reading_scope(plan, context, id) != scope
         })
     {
@@ -328,11 +204,8 @@ pub(crate) fn linked_members(
                     .and_then(|node| owners.get(&node.id))
                     .is_some_and(|target| target != owner)
             })
-    }) || plan.relations.iter().any(|relation| {
-        matches!(
-            relation.kind.as_str(),
-            "labelled_by" | "labels" | "described_by" | "describes"
-        ) && owners.get(&relation.source).is_some_and(|source| {
+    }) || plan.caption_relations().any(|relation| {
+        owners.get(&relation.source).is_some_and(|source| {
             relation
                 .targets
                 .iter()
@@ -344,8 +217,8 @@ pub(crate) fn linked_members(
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScopePlan {
-    pub(crate) items: Vec<LayoutItem>,
-    pub(crate) alignment: Alignment,
+    geometry: Rc<ScopeGeometry>,
+    pub(crate) sources: HashMap<BlockId, Vec<NodeId>>,
     pub(crate) before: Vec<(BlockId, BlockId)>,
     pub(crate) keep_together: Vec<Vec<BlockId>>,
     pub(crate) source_order: Vec<BlockId>,
@@ -353,7 +226,90 @@ pub(crate) struct ScopePlan {
     pub(crate) segments: Vec<Vec<BlockId>>,
 }
 
-pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: BlockId) -> Option<ScopePlan> {
+#[derive(Debug)]
+struct ScopeGeometry {
+    measurements: Vec<LayoutItem>,
+    alignment: Alignment,
+}
+
+impl ScopePlan {
+    pub(crate) fn alignment(&self) -> &Alignment {
+        &self.geometry.alignment
+    }
+
+    pub(crate) fn same_geometry(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.geometry, &other.geometry)
+    }
+}
+
+fn visit_spatial_overlaps(
+    ordered: &[&LayoutItem],
+    bands: &HashMap<BlockId, usize>,
+    mut visit: impl FnMut(&LayoutItem, &LayoutItem),
+) {
+    let mut active: Vec<&LayoutItem> = Vec::new();
+    for &item in ordered {
+        active.retain(|other| other.bounds.bottom() > item.bounds.y);
+        for &other in &active {
+            if bands[&item.key] != bands[&other.key]
+                && item.bounds.intersection_area(&other.bounds) > 0.0
+                && !item.bounds.contains(&other.bounds)
+                && !other.bounds.contains(&item.bounds)
+            {
+                visit(item, other);
+            }
+        }
+        active.push(item);
+    }
+}
+
+/// Keep ambiguous overlap local. Detect an unreliable extent first so it
+/// does not also suppress the unrelated, well-separated rows it crosses.
+fn spatial_conflicts(items: &[LayoutItem], bands: &HashMap<BlockId, usize>) -> HashSet<BlockId> {
+    let mut ordered: Vec<_> = items.iter().collect();
+    ordered.sort_by(|a, b| cmp(a.bounds.y, b.bounds.y).then_with(|| a.key.cmp(&b.key)));
+    let mut peers: HashMap<BlockId, (f64, f64)> = HashMap::new();
+    let mut outliers = HashSet::new();
+    visit_spatial_overlaps(&ordered, bands, |a, b| {
+        let (tall, peer) = if a.bounds.height > b.bounds.height { (a, b) } else { (b, a) };
+        if tall.bounds.height < 2.5 * peer.bounds.height {
+            return;
+        }
+        // Two shorter peers in disjoint vertical bands are independent
+        // evidence against using the taller extent for layout.
+        let extent = peers.entry(tall.key).or_insert((peer.bounds.bottom(), peer.bounds.y));
+        if extent.0 <= peer.bounds.y || peer.bounds.bottom() <= extent.1 {
+            outliers.insert(tall.key);
+        }
+        extent.0 = extent.0.min(peer.bounds.bottom());
+        extent.1 = extent.1.max(peer.bounds.y);
+    });
+    let mut conflicts = outliers.clone();
+    visit_spatial_overlaps(&ordered, bands, |a, b| {
+        if !outliers.contains(&a.key) && !outliers.contains(&b.key) {
+            conflicts.extend([a.key, b.key]);
+        }
+    });
+    conflicts
+}
+
+fn analyze_scope(items: Vec<LayoutItem>) -> Option<ScopeGeometry> {
+    let mut alignment = analyze(&items)?;
+    let bands = alignment.rows.iter().enumerate()
+        .flat_map(|(row, band)| band.members.iter().map(move |&key| (key, row)))
+        .collect::<HashMap<_, _>>();
+    let conflicts = spatial_conflicts(&items, &bands);
+    if !conflicts.is_empty() {
+        let independent: Vec<_> = items.iter()
+            .filter(|item| !conflicts.contains(&item.key)).cloned().collect();
+        alignment = analyze(&independent)?;
+    }
+    Some(ScopeGeometry { measurements: items, alignment })
+}
+
+pub(crate) fn scope_plan(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, owner: BlockId, previous: Option<&ScopePlan>,
+) -> Option<ScopePlan> {
     let parent = plan.block(owner)?;
     if !plan.enabled
         || parent.children.len() < 2
@@ -385,6 +341,16 @@ pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, o
         return None;
     }
     let keys = &parent.children;
+    let mut items = measure_units(
+        keys.iter().copied().filter(|&child| {
+            parent.label_ref.is_none() || plan.block(child).and_then(|block| block.primary_ref) != parent.label_ref
+        }),
+        plan,
+        context,
+    );
+    if items.is_empty() {
+        return None;
+    }
     let sources: HashMap<_, _> = keys.iter().map(|&child| (child, plan.block_sources(child))).collect();
     let owners: HashMap<_, _> = keys
         .iter()
@@ -393,44 +359,37 @@ pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, o
     if !plan.same_scope(&owners.keys().copied().collect::<Vec<_>>(), context) {
         return None;
     }
-    let mut items = measured_units(
-        keys.iter().copied().filter(|&child| {
-            parent.label_ref.is_none() || plan.block(child).and_then(|block| block.primary_ref) != parent.label_ref
-        }),
-        plan,
-        context,
-    );
-    let space = items.first()?.bounds.space.clone();
-    if items.iter().any(|item| item.bounds.space != space) {
+    items.retain(|item| plan.same_scope(&sources[&item.key], context));
+    discard_coincident(&mut items);
+    let frame = parent.primary_ref.and_then(|id| context.geometry.get(&id));
+    let space = frame.unwrap_or(&items.first()?.bounds).space.clone();
+    items.retain(|item| {
+        item.bounds.space == space
+            && frame.is_none_or(|bounds| bounds.contains(&item.bounds))
+    });
+    if items.is_empty() {
         return None;
     }
-    if let Some(bounds) = parent.primary_ref.and_then(|id| context.geometry.get(&id)) {
-        items.retain(|item| bounds.contains(&item.bounds));
-        if items.is_empty() {
-            return None;
+    // The presentation forest may have moved while the measured units
+    // stayed identical. Reuse only the pure analysis of those exact boxes.
+    let geometry = if let Some(prior) = previous.filter(|prior| prior.geometry.measurements == items) {
+        Rc::clone(&prior.geometry)
+    } else {
+        Rc::new(analyze_scope(items)?)
+    };
+    let positions: HashMap<_, _> = keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
+    let mut before = Vec::new();
+    for row in &geometry.alignment.rows {
+        if row.members.len() < 2 { continue; }
+        let mut members = row.members.clone();
+        match row_direction(plan, row.members.iter().flat_map(|key| sources[key].iter().copied())) {
+            ReadingDirection::LeftToRight => continue,
+            ReadingDirection::RightToLeft => members.reverse(),
+            ReadingDirection::Source => members.sort_unstable_by_key(|key| positions[key]),
         }
+        before.extend(members.windows(2).map(|pair| (pair[0], pair[1])));
     }
-    let alignment = analyze(&items, plan)?;
-    let bands: HashMap<_, _> = alignment
-        .rows
-        .iter()
-        .enumerate()
-        .flat_map(|(i, row)| row.members.iter().map(move |&key| (key, i)))
-        .collect();
-    for (i, left) in items.iter().enumerate() {
-        if items[i + 1..].iter().any(|right| {
-            bands[&left.key] != bands[&right.key]
-                && left.bounds.intersection_area(&right.bounds) > 0.0
-                && !left.bounds.contains(&right.bounds)
-                && !right.bounds.contains(&left.bounds)
-        }) {
-            return None;
-        }
-    }
-    let before = native_edges(keys, &owners, &plan.relations)?;
-    if external_flow(&owners, &plan.relations) {
-        return None;
-    }
+    let measured: HashSet<_> = geometry.alignment.items.iter().map(|item| item.key).collect();
     let mut protected = HashSet::<Vec<BlockId>>::new();
     let mut protect = |members: Vec<BlockId>| {
         let mut members = members
@@ -438,18 +397,13 @@ pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, o
             .collect::<HashSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        members.sort_by(|&a, &b| key_name(plan, a).cmp(key_name(plan, b)));
+        members.sort_unstable();
         if members.len() > 1 {
             protected.insert(members);
         }
     };
-    for relation in &plan.relations {
-        if matches!(
-            relation.kind.as_str(),
-            "labelled_by" | "labels" | "described_by" | "describes"
-        ) && relation.complete
-            && relation.confirmed
-        {
+    for relation in plan.caption_relations() {
+        if relation.complete && relation.confirmed {
             protect(
                 std::iter::once(&relation.source)
                     .chain(&relation.targets)
@@ -490,31 +444,27 @@ pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, o
         }
     }
     let mut keep_together: Vec<_> = protected.into_iter().collect();
-    keep_together.sort_by(|a, b| compare_keys(plan, a, b));
+    keep_together.sort_unstable();
     let mut segments = Vec::<Vec<BlockId>>::new();
     let mut current = Vec::new();
+    let mut region = RegionRun::default();
     let mut unplaced = Vec::new();
     for &child in keys {
         if plan.block(child)?.layout == "source-only" {
             continue;
         }
-        if bands.contains_key(&child) {
-            if !current.is_empty()
-                && !plan.same_region(
-                    &current
-                        .iter()
-                        .chain(std::iter::once(&child))
-                        .flat_map(|member| sources[member].iter().copied())
-                        .collect::<Vec<_>>(),
-                )
-            {
+        if measured.contains(&child) {
+            if !region.extend(&plan.regions, &sources[&child]) && !current.is_empty() {
                 segments.push(std::mem::take(&mut current));
+                region.clear();
+                region.extend(&plan.regions, &sources[&child]);
             }
             current.push(child);
         } else {
             unplaced.push(child);
             if !current.is_empty() {
                 segments.push(std::mem::take(&mut current));
+                region.clear();
             }
         }
     }
@@ -526,16 +476,19 @@ pub(crate) fn scope_plan(plan: &GeometricPlan, context: &GeometricContext<'_>, o
         .enumerate()
         .flat_map(|(i, segment)| segment.iter().map(move |&key| (key, i)))
         .collect();
-    let positions: HashMap<_, _> = keys.iter().enumerate().map(|(i, &key)| (key, i)).collect();
-    if before
-        .iter()
-        .any(|&(a, b)| segment_of.get(&a) != segment_of.get(&b) && positions[&a] > positions[&b])
-    {
-        return None;
+    // A backward dependency across a gap can move its endpoints. Leave
+    // those endpoints out of visual re-grouping while retaining the edge;
+    // canonicalization applies it to the stable complete sibling sequence.
+    let crossing: HashSet<_> = before.iter().filter(|(a,b)| segment_of.get(a)!=segment_of.get(b) && positions[a]>positions[b])
+        .flat_map(|&(a,b)| [a,b]).collect();
+    if !crossing.is_empty() {
+        segments = segments.iter().flat_map(|s| s.split(|k| crossing.contains(k)))
+            .filter(|s| !s.is_empty()).map(<[_]>::to_vec).collect();
+        unplaced = keys.iter().copied().filter(|k| !measured.contains(k) || crossing.contains(k)).collect();
     }
     Some(ScopePlan {
-        items,
-        alignment,
+        geometry,
+        sources,
         before,
         keep_together,
         source_order: keys.clone(),
@@ -584,7 +537,7 @@ pub(crate) fn pane_columns(keys: &[BlockId], plan: &GeometricPlan, context: &Geo
         return Vec::new();
     }
     panes
-        .sort_by(|(a, left), (b, right)| cmp(left.x, right.x).then_with(|| key_name(plan, *a).cmp(key_name(plan, *b))));
+        .sort_by(|(a, left), (b, right)| cmp(left.x, right.x).then_with(|| a.cmp(b)));
     for (i, (_, left)) in panes.iter().enumerate() {
         if panes[i + 1..].iter().any(|(_, right)| {
             left.bottom().min(right.bottom()) - left.y.max(right.y) < 0.6 * left.height.min(right.height)

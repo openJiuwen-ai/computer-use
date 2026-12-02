@@ -588,20 +588,6 @@ enum NativeAnchoredWheelHit {
             }, isContentRoot: { CFEqual($0, contentRoot) })
     }
 
-    private func exactSiblingWindow(
-        _ owner: AXUIElement, mapping: WindowGeometry.WindowMapping
-    ) -> NativeInputWindowHit.PublicWindow? {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(owner, &pid) == .success, pid == mapping.pid,
-            AXAccess.read(owner, kAXRoleAttribute).value as? String == kAXWindowRole,
-            let id = BackgroundEvents.nativeWindowID(owner), id != mapping.id,
-            let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
-            let sibling = rows.lazy.compactMap(NativeInputWindowQuery.row).first(where: { $0.id == id }),
-            sibling.pid == pid
-        else { return nil }
-        return sibling
-    }
-
     private func sampleAnchoredWheel(_ viewport: NativeElementViewport, frozen: Geometry?) throws -> Sample {
         let mapping = viewport.mapping
         let wheel = viewport.wheel
@@ -895,7 +881,7 @@ enum NativeAnchoredWheelHit {
                 return cached.result.flatMap { $0.frame.contains(point) ? $0 : nil }
             }
             guard siblingWindows.count < NativeElementHitSelection.maximumSiblingCovers else { return nil }
-            let result = exactSiblingWindow(owner, mapping: mapping)
+            let result = NativeInputWindowQuery.sibling(owner, mapping: mapping)
             siblingWindows.append((owner, result))
             try RequestDiagnostics.checkCancellation()
             return result.flatMap { $0.frame.contains(point) ? $0 : nil }

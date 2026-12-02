@@ -1,5 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{any, append, integer, is_bool, is_text, map, nonnegative, number, path, set, text, truthy, Builder, Value};
 
 const MAC_ROLES: &[(&str, &str)] = &[
@@ -24,6 +26,7 @@ const ROLE_DETAILS: &[(&str, &str)] = &[
     ("AXZoomButton", "zoom"),
     ("AXFullScreenButton", "fullscreen"),
     ("AXSearchField", "search"),
+    ("AXSwitch", "switch"),
     ("AXSecureTextField", "password"),
     ("AXStandardWindow", "standard"),
     ("AXFloatingWindow", "floating"),
@@ -101,6 +104,8 @@ const RELATIONS: &[(&str, &str)] = &[
 const ACTION_KINDS: &[(&str, &str)] = &[
     ("AXPress", "invoke"),
     ("AXShowMenu", "show_menu"),
+    ("AXShowDefaultUI", "show_default_ui"),
+    ("AXShowAlternateUI", "show_alternate_ui"),
     ("AXRaise", "raise"),
     ("AXIncrement", "increment"),
     ("AXDecrement", "decrement"),
@@ -112,6 +117,22 @@ const ACTION_KINDS: &[(&str, &str)] = &[
     ("AXScrollLeft", "scroll"),
     ("AXScrollRight", "scroll"),
 ];
+
+/// The AX UI variants commonly mirror entering and leaving hover. A
+/// provider's own description, target or shortcut can make one discoverable.
+pub(crate) fn hover_action_in_details(action: &Value) -> bool {
+    if !matches!(action.get("kind").and_then(Value::as_str), Some("show_default_ui" | "show_alternate_ui")) {
+        return false;
+    }
+    let name = action.get("name").or_else(|| action.get("key")).and_then(Value::as_str);
+    let bare = |field| {
+        action.get(field).is_none_or(|value| matches!(value, Value::Null)
+            || value.as_str().is_some_and(|text| text.trim().is_empty() || Some(text) == name))
+    };
+    bare("description") && bare("label")
+        && action.get("target").is_none_or(|target| matches!(target, Value::Null))
+        && action.get("shortcuts").is_none_or(|shortcuts| shortcuts.as_seq() == Some(&[]))
+}
 
 const ROLES: &str = "application window dialog alert sheet popover group split_group scroll_area toolbar separator button toggle_button checkbox radio_button switch menu_button popup_button combo_box text_field text_area slider spinner scrollbar progress_indicator static_text heading image link document web_area list list_item tree tree_item row column cell table grid row_header column_header tab_group tab menu_bar menu_bar_item menu menu_item unknown header_item value_indicator browser ruler handle color_well date_field time_field disclosure_triangle grow_area dock_item increment_arrow decrement_arrow increment_page decrement_page";
 
@@ -338,6 +359,11 @@ fn special(node: &mut Builder<'_>, name: &str, value: &Value) -> bool {
             node.put(name, &["structure", span], Value::Int(length), any);
         }
         "AXMenuItemCmdChar" | "AXMenuItemCmdModifiers" | "AXMenuItemCmdVirtualKey" | "AXMenuItemCmdGlyph" => (),
+        "settable.AXSelected" if value.as_bool() == Some(true)
+            && node.values.get("AXRole").and_then(Value::as_str) == Some("AXRow")
+            && node.row.get("fieldStatus").and_then(|s| s.get(name)).is_none() => {
+            node.put(name, &["states", "selectable"], Value::Bool(true), is_bool);
+        }
         name if name.starts_with("settable.") => (),
         _ => return super::text::field(node, name, value),
     }
@@ -492,6 +518,68 @@ fn shortcuts(node: &mut Builder<'_>) {
             {
                 node.supplement(name, value, Some(&format!("provider.macos.shortcut.{name}")), false);
             }
+        }
+    }
+}
+
+/// The platform selects an AXRow by replacing its owner's selected-row set.
+/// A confirmed owner reports membership in its selection independently of whether it can change it.
+pub(super) fn collection_selection(builders: &mut [Builder<'_>], ordinals: &HashMap<&str, usize>, relations: &[Value]) {
+    fn targets<'a>(node: &'a Builder<'_>, kind: &str) -> Option<&'a [Value]> {
+        let edge = node.relations.get(kind)?;
+        matches!(edge.get("evidence")?.as_str()?, "reported" | "verified")
+            .then(|| edge.get("targets")?.as_seq()).flatten()
+    }
+
+    let selections: HashMap<_, _> = relations.iter().filter_map(|edge| {
+        if edge.get("property")?.as_str()? != "AXSelectedRows" || edge.get("certainty")?.as_str()? != "confirmed" {
+            return None;
+        }
+        let complete = match edge.get("state")?.as_str()? {
+            "complete" => true,
+            "partial" => false,
+            _ => return None,
+        };
+        let selected: HashSet<_> = edge.get("targets")?.as_seq()?.iter().filter_map(Value::as_str).collect();
+        Some((edge.get("source")?.as_str()?, (selected, complete)))
+    }).collect();
+    let mut members = Vec::new();
+    for owner in builders.iter() {
+        if !matches!(owner.values.get("AXRole").and_then(Value::as_str), Some("AXTable" | "AXOutline")) {
+            continue;
+        }
+        let writable = owner.values.get("AXEnabled").and_then(Value::as_bool) != Some(false)
+            && owner.values.get("settable.AXSelectedRows").and_then(Value::as_bool) == Some(true)
+            && owner.row.get("fieldStatus").and_then(|s| s.get("settable.AXSelectedRows")).is_none();
+        let selection = selections.get(owner.identity);
+        if !writable && selection.is_none() { continue }
+        let Some(rows) = targets(owner, "rows") else { continue };
+        for token in rows.iter().filter_map(Value::as_str) {
+            let Some(&index) = ordinals.get(token) else { continue };
+            let row = &builders[index];
+            if row.values.get("AXRole").and_then(Value::as_str) == Some("AXRow")
+                && matches!(targets(row, "parent"), Some([parent]) if parent.as_str() == Some(owner.identity))
+            {
+                let selected = if row.values.get("AXSelected").and_then(Value::as_bool).is_none() {
+                    selection.and_then(|(selected, complete)| {
+                        let included = selected.contains(token);
+                        (included || *complete).then_some(included)
+                    })
+                } else { None };
+                let selectable = writable && row.values.get("AXEnabled").and_then(Value::as_bool) != Some(false);
+                if selectable || selected.is_some() {
+                    members.push((index, selectable, selected));
+                }
+            }
+        }
+    }
+    for (index, selectable, selected) in members {
+        let states = builders[index].group("states");
+        if selectable {
+            set(states, "selectable", Value::Bool(true));
+        }
+        if let Some(selected) = selected {
+            set(states, "selected", Value::Bool(selected));
         }
     }
 }

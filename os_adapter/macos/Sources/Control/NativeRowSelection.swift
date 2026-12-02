@@ -172,13 +172,11 @@ extension NativeElementControl {
             let fixed = try NativeFixedInputWindow.available(originalWindow),
             let cell = NativeVCLGridCell.sample(target.element, role: facts.role, in: target.application),
             CFEqual(cell.window, fixed.window), cell.canSelect { return .aquaCell(cell) }
-        if facts.role == kAXRadioButtonRole, facts.actions?.isEmpty == true, facts.enabled == true,
+        if facts.role == kAXRadioButtonRole, facts.enabled == true,
             let fixed = try NativeFixedInputWindow.available(originalWindow),
             fixed.application.isEqual(target.application)
         {
-            return NativeTabSelection.sample(
-                target.element, role: facts.role, actions: facts.actions?.map(\.name), enabled: facts.enabled, in: fixed
-            ).map(NativeSelectionContract.tab)
+            return NativeTabSelection.sample(target.element, facts: facts, in: fixed).map(NativeSelectionContract.tab)
         }
         guard facts.role == kAXMenuItemRole, facts.actions?.isEmpty == true,
             let fixed = try NativeFixedInputWindow.available(originalWindow),

@@ -112,7 +112,7 @@ fn run(projection: &Projection, facts: &FactSnapshot) -> CollectionDocument {
         },
     )
     .unwrap();
-    prepare(&interface, projection, &atoms, facts).unwrap()
+    prepare(&interface, projection, &atoms, facts, &geometry).unwrap()
 }
 
 #[test]
@@ -184,7 +184,8 @@ fn unavailable_suffix_can_keep_complete_prefix_but_unproved_or_overlapping_exten
     assert_eq!(table.layout, "table");
     assert_eq!(table.rows.len(), 2);
     assert_eq!(table.remaining_refs, [NodeId(5)]);
-    assert!(table.detail_fields.is_empty());
+    assert_eq!(table.detail_fields.iter().map(|field| (field.reference, field.slot.key.as_str()))
+        .collect::<Vec<_>>(), [(NodeId(2), "rowRange"), (NodeId(4), "rowRange")]);
 
     let (projection, facts) = fixture(true, 3, false, true, false);
     let document = run(&projection, &facts);

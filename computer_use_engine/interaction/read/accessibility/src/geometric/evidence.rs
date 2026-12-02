@@ -158,6 +158,10 @@ pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap
             && zero_offset(relation.get("offset"), empty_known)
             && total_equals(relation.get("total"), targets.len())
             && exact_positions(relation.get("positions"), targets.len(), empty_known);
+        // A reported endpoint may be usable even when enumeration was partial.
+        // Failed probes and missing endpoints contribute no printing constraint.
+        if matches!(kind, "flows_to" | "flows_from") && !(confirmed
+            && matches!(state, Some("complete" | "partial")) && !targets.is_empty()) { continue; }
         if kind == "parent" {
             if let Some(report) = source.and_then(|id| states.get_mut(&id)) {
                 let reliable = confirmed
@@ -176,7 +180,10 @@ pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap
                 }
             }
         } else if kind == "children" {
-            let reliable = confirmed && matches!(state, Some("complete" | "partial")) && enumerated;
+            // A sampled children relation can have unavailable slots. Its
+            // confirmed targets still establish ownership for those slots;
+            // collection-level coverage remains in Relation::complete.
+            let reliable = confirmed && matches!(state, Some("complete" | "partial"));
             for target in &targets {
                 let report = states.get_mut(target).expect("known source");
                 match (reliable, source) {
@@ -207,11 +214,11 @@ pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap
                 || state.missing_parent && !state.parents.is_empty()
             {
                 ParentReport::Conflict
-            } else if state.uncertain || state.missing_parent {
-                ParentReport::Unknown
             } else if let Some(parent) = state.parents.into_iter().next() {
+                // A partial read on another relationship is not evidence of a
+                // different parent when a captured edge is already confirmed.
                 ParentReport::Confirmed(parent)
-            } else if state.roots {
+            } else if state.roots && !state.uncertain {
                 ParentReport::Root
             } else {
                 ParentReport::Unknown
@@ -297,41 +304,84 @@ pub(crate) fn ordered_ancestry(
     false
 }
 
-pub(crate) fn reading_scope(
-    plan: &GeometricPlan,
-    context: &GeometricContext<'_>,
-    source: NodeId,
-) -> Vec<(NodeId, bool)> {
-    let mut scopes = Vec::new();
-    let mut current = Some(source);
-    let mut seen = HashSet::new();
-    while let Some(id) = current {
-        let Some(role) = original_role(context, id).filter(|_| seen.insert(id)) else {
-            scopes.push((id, false));
-            break;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadingScope {
+    first_boundary: Option<NodeId>,
+    unresolved: Option<NodeId>,
+}
+
+impl ReadingScope {
+    pub(crate) fn resolved(self) -> bool { self.unresolved.is_none() }
+
+    fn within(self, id: NodeId, boundary: bool) -> Self {
+        if boundary { Self { first_boundary: Some(id), ..self } } else { self }
+    }
+}
+
+fn scope_step(plan: &GeometricPlan, context: &GeometricContext<'_>, id: NodeId) -> (bool, Option<NodeId>, Option<NodeId>) {
+    let Some(role) = original_role(context, id) else { return (false, None, Some(id)) };
+    if matches!(role.as_str(), "window" | "sheet") {
+        return (true, None, None);
+    }
+    let isolated = context.projection.node(id).is_some_and(|node| {
+        is_true(fields(&node.native_fields, "modal"))
+            || matches!(
+                fields(&node.native_fields, "subrole").and_then(Value::as_str),
+                Some("dialog" | "alert" | "systemDialog" | "popover")
+            )
+    });
+    let boundary = matches!(role.as_str(), "scrollArea" | "menu" | "menuBar") || isolated;
+    let (parent, known) = original_parent(plan, id);
+    (boundary, parent, (!known).then_some(id))
+}
+
+pub(super) fn reading_scopes(plan: &GeometricPlan, context: &GeometricContext<'_>) -> HashMap<NodeId, ReadingScope> {
+    // Given the first boundary and the point where the walk became uncertain,
+    // the original parent graph determines the entire sequence of boundaries.
+    // Keep that pair per source without copying a long chain for every child.
+    let mut scopes = HashMap::with_capacity(plan.parent_reports.len());
+    let mut path: Vec<(NodeId, bool)> = Vec::new();
+    let mut visiting = HashMap::new();
+    for &source in plan.parent_reports.keys().chain(&plan.target_refs) {
+        if scopes.contains_key(&source) { continue; }
+        let mut current = source;
+        let mut scope = loop {
+            if let Some(&known) = scopes.get(&current) { break known; }
+            if let Some(start) = visiting.insert(current, path.len()) {
+                // For nodes on the cycle the traversal ends when it meets its
+                // own starting point again. Find each node's first boundary
+                // with one backward walk, including boundaries before the wrap.
+                let cycle = &path[start..];
+                let mut first = cycle.iter().find_map(|&(id, boundary)| boundary.then_some(id));
+                for &(id, boundary) in cycle.iter().rev() {
+                    if boundary { first = Some(id); }
+                    scopes.insert(id, ReadingScope { first_boundary: first, unresolved: Some(id) });
+                    visiting.remove(&id);
+                }
+                path.truncate(start);
+                break scopes[&current];
+            }
+            let (boundary, parent, unresolved) = scope_step(plan, context, current);
+            path.push((current, boundary));
+            let Some(parent) = parent else {
+                break ReadingScope { first_boundary: None, unresolved };
+            };
+            current = parent;
         };
-        let window = matches!(role.as_str(), "window" | "sheet");
-        let isolated = context.projection.node(id).is_some_and(|node| {
-            is_true(fields(&node.native_fields, "modal"))
-                || matches!(
-                    fields(&node.native_fields, "subrole").and_then(Value::as_str),
-                    Some("dialog" | "systemDialog" | "popover")
-                )
-        });
-        if window || role == "scrollArea" || isolated {
-            scopes.push((id, true));
+        for (id, boundary) in path.drain(..).rev() {
+            scope = scope.within(id, boundary);
+            scopes.insert(id, scope);
+            visiting.remove(&id);
         }
-        if window {
-            break;
-        }
-        let (parent, known) = original_parent(plan, id);
-        if !known {
-            scopes.push((id, false));
-            break;
-        }
-        current = parent;
     }
     scopes
+}
+
+pub(crate) fn reading_scope(plan: &GeometricPlan, context: &GeometricContext<'_>, source: NodeId) -> ReadingScope {
+    plan.reading_scopes.get(&source).copied().unwrap_or_else(|| {
+        let (boundary, _, unresolved) = scope_step(plan, context, source);
+        ReadingScope { first_boundary: boundary.then_some(source), unresolved }
+    })
 }
 
 pub(crate) fn source_partition(plan: &GeometricPlan, context: &GeometricContext<'_>, source: NodeId) -> Option<NodeId> {
@@ -343,15 +393,16 @@ pub(crate) fn source_partition(plan: &GeometricPlan, context: &GeometricContext<
         }
         let node = context.projection.node(id)?;
         let field = |name| fields(&node.native_fields, name);
-        if truth(field("partialReason"))
-            || is_false(field("visible"))
+        if is_false(field("visible"))
             || is_false(field("showing"))
             || is_true(field("offscreen"))
-            || incomplete(field("childrenRead"), field("childCount"), node.native_children.len())
         {
             return None;
         }
-        if node.native_children.len() != 1 {
+        let flattened = plan.source_block(id).and_then(|key| plan.block(key)).is_some_and(|block| block.layout == "source-only");
+        let branching = node.native_children.len() != 1
+            || field("childCount").and_then(integer).is_some_and(|total| total > 1);
+        if !flattened && branching {
             return Some(id);
         }
         (parent, known) = original_parent(plan, id);
@@ -359,14 +410,54 @@ pub(crate) fn source_partition(plan: &GeometricPlan, context: &GeometricContext<
     None
 }
 
-pub(crate) fn rtl_text(context: &GeometricContext<'_>, id: NodeId) -> bool {
-    let Some(node) = context.projection.node(id) else {
-        return true;
-    };
-    ["name", "value", "description", "help", "placeholder"]
-        .into_iter()
-        .filter_map(|name| fields(&node.native_fields, name).and_then(Value::as_str))
-        .any(rtl)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReadingDirection { LeftToRight, RightToLeft, Source }
+
+/// A reported direction applies to its reading scope. Text is only a hint
+/// to keep the source order when no direction was explicitly supplied.
+pub(super) fn directions(context: &GeometricContext<'_>) -> HashMap<NodeId, ReadingDirection> {
+    let mut known = HashMap::new();
+    let mut pending: Vec<_> = context.projection.roots.iter().map(|&id| (id, None)).collect();
+    let mut seen = HashSet::new();
+    while let Some((id, inherited)) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(node) = context.projection.node(id) else {
+            continue;
+        };
+        let declared = match node.field("writingDirection").and_then(Value::as_str) {
+            Some("rtl" | "right-to-left") => Some(ReadingDirection::RightToLeft),
+            Some("ltr" | "left-to-right") => Some(ReadingDirection::LeftToRight),
+            _ => inherited,
+        };
+        let hint = declared.or_else(|| {
+            ["name", "value", "description", "help", "placeholder"]
+                .iter()
+                .filter_map(|key| fields(&node.native_fields, key).and_then(Value::as_str))
+                .any(rtl)
+                .then_some(ReadingDirection::Source)
+        });
+        if let Some(d) = hint {
+            known.insert(id, d);
+        }
+        pending.extend(node.children.iter().filter_map(|&child| {
+            let inner = context.projection.node(child)?;
+            Some((child, if inner.scope == node.scope { declared } else { None }))
+        }));
+    }
+    known
+}
+
+pub(super) fn row_direction(plan: &GeometricPlan, sources: impl Iterator<Item = NodeId>) -> ReadingDirection {
+    let mut agreed = None;
+    for d in sources.filter_map(|id| plan.directions.get(&id).copied()) {
+        if d == ReadingDirection::Source || agreed.is_some_and(|prior| prior != d) {
+            return ReadingDirection::Source;
+        }
+        agreed = Some(d);
+    }
+    agreed.unwrap_or(ReadingDirection::LeftToRight)
 }
 
 pub(super) fn rtl(value: &str) -> bool {

@@ -355,6 +355,7 @@ import ApplicationServices
         if rootPage != nil { relations = [pageProperty] + relations.filter { $0 != pageProperty } }
         var branchDeadline: TimeInterval?
         var nodeLimit = maxNodes
+        var ownerSelection = AXOwnerSelectionRead(fields: requested, followed: followed, relations: relations)
         func reading() throws -> Bool {
             try Task.checkCancellation()
             return budget.canCollect() && (branchDeadline.map { clock() < $0 } ?? true)
@@ -663,7 +664,12 @@ import ApplicationServices
                 if let value = decoded.value { values[name] = value }
                 if let failure = decoded.failure { missing[name] = failure }
             }
-            for (name, attribute) in writableFields {
+            // Window observations sample once per collection. Only a row
+            // observed as the root needs its own fresh selection evidence.
+            let selectionProbe = AXAttributeProfile.selectionProbe(
+                role: target.role, isRoot: nodeID == ref, requested: requested)
+            let nodeWritable = writableFields + (selectionProbe.map { [$0] } ?? [])
+            for (name, attribute) in nodeWritable {
                 guard missing[name] == nil else { continue }
                 guard try canRead() else {
                     missing[name] = ["state": "timeout", "detail": "collection time budget"]
@@ -684,6 +690,7 @@ import ApplicationServices
                     missing[name] = AXFactEncoding.status(status)
                 }
             }
+            ownerSelection.sampled(nodeID, role: target.role, values: values)
             if textContent && textCountDeclared {
                 nativeProperties += try AXTextContentReader.read(
                     target.element, values: values, failures: missing, withinBudget: canRead).map { .raw($0) }
@@ -739,7 +746,8 @@ import ApplicationServices
             }
             nativeProperties += actionRead.nativeProperties.map { .raw($0) }
             nodes.append(.init(
-                id: nodeID, requested: requested, values: values, statuses: missing, actions: actionRead.facts,
+                id: nodeID, requested: requested + (selectionProbe.map { [$0.0] } ?? []),
+                values: values, statuses: missing, actions: actionRead.facts,
                 extra: nativeProperties,
                 read: .batch(fields: keys, status: status.rawValue, queried: canReadFields),
                 nativeReads: nativeReads))
@@ -890,7 +898,12 @@ import ApplicationServices
 
             // The caller chooses which raw edges to follow. Collecting an edge
             // does not reinterpret it as parentage or input ownership.
-            for property in relations {
+            // Report selection as a relationship on the owner. Only the caller's
+            // requested traversal edges may enqueue additional nodes.
+            let probeSelection = ownerSelection.considers(role: target.role)
+            var needsSelection = false
+            for property in probeSelection ? relations + [kAXSelectedRowsAttribute] : relations {
+                if probeSelection, property == kAXSelectedRowsAttribute, !needsSelection { continue }
                 if let failure = relationFailures[property], failure["state"] as? String == "unsupported" {
                     var link: [String: Any] = [
                         "source": nodeID, "property": property, "targets": [String](), "certainty": "unknown"
@@ -988,6 +1001,9 @@ import ApplicationServices
                             childInsertion += 1
                         }
                         return .target(life)
+                    }
+                    if probeSelection, property == kAXRowsAttribute {
+                        needsSelection = ownerSelection.needsSelection(for: registration.targets)
                     }
                     edgeCount += registration.targets.count
                     var link = relationReader.encode(page, registration: registration)

@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::geometry::Geometry;
+use crate::{facts::hover_action_in_details, geometry::Geometry};
 
 mod members;
 mod labels;
@@ -58,11 +58,14 @@ pub(super) fn action_kind(action: &Value) -> Result<&str> {
 }
 
 pub(super) fn independent_actions(node: &ProjectionNode) -> Result<bool> {
-    if let Some(actions) = node.field("actions") {
-        for action in actions.as_seq().ok_or(ProjectionError::Invalid("semantic actions must be ordered"))? {
-            if !matches!(action_kind(action)?, "show_menu" | "scroll_into_view") {
-                return Ok(true);
-            }
+    let Some(actions) = node.field("actions") else { return Ok(false) };
+    has_independent_actions(actions.as_seq().ok_or(ProjectionError::Invalid("semantic actions must be ordered"))?)
+}
+
+pub(super) fn has_independent_actions(actions: &[Value]) -> Result<bool> {
+    for action in actions {
+        if action_kind(action)? != "scroll_into_view" && !hover_action_in_details(action) {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -88,19 +91,6 @@ pub(super) fn incomplete_fields(fields: &super::Fields, children: usize) -> Resu
 
 pub(super) fn incomplete(node: &ProjectionNode) -> Result<bool> {
     incomplete_fields(&node.fields, node.children.len())
-}
-
-fn disclosure(node: &ProjectionNode) -> bool {
-    let expandable = truth(node, "expandable");
-    if matches!(node.field("expanded"), Some(Value::Bool(true))) || expandable || matches!(role(node), "row" | "disclosureTriangle") {
-        if let Some(expanded) = node.field("expanded") {
-            return !matches!(expanded, Value::Null);
-        }
-        if expandable || matches!(node.field("disclosing"), Some(Value::Bool(true))) {
-            return node.field("disclosing").is_some_and(|value| !matches!(value, Value::Null));
-        }
-    }
-    false
 }
 
 pub(super) fn protected_content(node: &ProjectionNode) -> Result<bool> {
@@ -196,7 +186,7 @@ fn layout(node: &ProjectionNode, ignore_preserve_group: bool, ignore_focus: bool
         && (ignore_focus || !truth(node, "focused"))
         && !truth(node, "expandable")
         && !truth(node, "submenu")
-        && !disclosure(node))
+        && !node.disclosure_state().is_some())
 }
 
 fn anonymous(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
@@ -271,7 +261,7 @@ pub(super) fn display_boundaries(
             .any(|key| node.field(key).is_some_and(|value| !matches!(value, Value::Bool(false))))
         || !empty_content(node.field("selectedText"))
         || node.field("selectionRange").is_some_and(|value| !neutral_selection(value))
-        || node.field("toggleState").is_some() || truth(node, "expandable") || disclosure(node) || truth(node, "menuMark");
+        || node.field("toggleState").is_some() || truth(node, "expandable") || node.disclosure_state().is_some() || truth(node, "menuMark");
     let region = evidence.semantic_regions.contains(&node.id)
         || matches!(
             role(node),
@@ -401,7 +391,7 @@ impl Projection {
             && Some(node.id) != self.options.focused
             && !["focused", "pressable", "selectable", "focusable", "selected"].iter().any(|key| truth(node, key))
             && !explicit_false(node, "enabled")
-            && !disclosure(node)
+            && !node.disclosure_state().is_some()
             && !truth(node, "expandable")
             && !truth(node, "submenu")
             && !truth(node, "valueExpected")
@@ -573,16 +563,6 @@ impl Projection {
                 && (!WRAPPERS.contains(&role(parent)) || truth(parent, "name") || truth(parent, "description"))
         });
         let compact = self.options.compact;
-        if compact && self.options.subtree.is_none() && parent.is_some() && !in_table && !self.keep(id)
-            && Some(id) != self.options.focused && evidence.coincident_groups.contains(&id)
-            && !truth(node, "spatialPosition") && !truth(node, "name") && !truth(node, "description")
-            && !truth(node, "labelTargets") && node.children.len() == 1
-            && self.node(node.children[0]).is_some_and(|child| child.scope == node.scope && same_blocking(node, child))
-        {
-            let children = node.children.clone();
-            self.elide(id, ElisionKind::Splice, children.clone(), "prune_layout", "coincident Windows groups", None)?;
-            return Ok(Some(children));
-        }
         let mut removable = if compact { anonymous(node, false)? } else { layout(node, false, false, false)? };
         if !removable && compact && evidence.provider_wrappers.contains(&id)
             && node.children.len() == 1 && !truth(node, "spatialPosition")
@@ -729,7 +709,7 @@ impl Projection {
             || !node.children.is_empty()
             || ["selected", "selectable", "focused", "pressable"].iter().any(|key| truth(node, key))
             || explicit_false(node, "enabled")
-            || disclosure(node)
+            || node.disclosure_state().is_some()
             || independent(node, false)?
             || Some(id) == focused
             || node.source_refs.iter().any(|&source| {

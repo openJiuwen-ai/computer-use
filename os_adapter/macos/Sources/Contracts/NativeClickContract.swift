@@ -40,6 +40,7 @@ struct NativeClickContract: Equatable {
     var qtComboChoice: NativeQtComboChoice? = nil
     var coordinateMenuPress: NativeCoordinateMenuPress? = nil
     var clippedLeaf: NativeClickClippedLeaf? = nil
+    var coveringSibling: CGWindowID? = nil
     var actionRequirement: ActionRequirement? = nil
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var textGroupPoint: NativeTextGroupPoint? = nil
@@ -60,6 +61,7 @@ struct NativeClickContract: Equatable {
         guard popupPointer == nil else { return false }
         guard textGroupPoint == nil || delivery == .windowDirected && !hasActuator && pointerRequirement == .addressedWindow else { return false }
         guard clippedLeaf == nil || delivery == .windowDirected && !hasActuator else { return false }
+        guard coveringSibling == nil || requiresExactElementHit && pointerRequirement == .addressedWindow else { return false }
         guard !requiresExactElementHit || delivery == .windowDirected && !hasActuator else { return false }
         guard !requiresForegroundGeometry || delivery == .windowDirected && !hasActuator else { return false }
         return pointerRequirement == .contentReceiver || delivery == .windowDirected && !hasActuator
@@ -85,6 +87,7 @@ struct NativeClickContract: Equatable {
         default: coordinateMatches = false
         }
         return coordinateMatches && comboMatches && popupMatches && lhs.clippedLeaf == rhs.clippedLeaf
+            && lhs.coveringSibling == rhs.coveringSibling
             && lhs.actionRequirement == rhs.actionRequirement
             && lhs.routeFamily == rhs.routeFamily && lhs.delivery == rhs.delivery
             && lhs.admission == rhs.admission && lhs.reason == rhs.reason

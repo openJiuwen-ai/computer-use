@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    alignment::{analyze, cmp, compare_keys, median, Alignment, LayoutItem},
+    alignment::{analyze, cmp, median, Alignment, LayoutItem},
+    decision::{residual, Evidence},
     scopes::stable_order,
-    BlockId, GeometricPlan, GeometryError, Result,
+    BlockId, GeometryError, Result,
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -48,7 +49,7 @@ struct Cut {
     gap: Gap,
     first: Vec<BlockId>,
     second: Vec<BlockId>,
-    score: f64,
+    evidence: Evidence,
 }
 
 fn gaps(items: &[&LayoutItem], axis: Axis) -> Vec<Gap> {
@@ -154,6 +155,57 @@ fn columns_supported(
     true
 }
 
+/// Two successive bands can establish a gutter for just part of a
+/// scope. A full-width heading and footer may both cross its x position.
+fn gutter_boundaries(alignment: &Alignment, items: &Items<'_>, scale: f64) -> Vec<f64> {
+    let rows = &alignment.rows;
+    let corridors: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            row.members
+                .windows(2)
+                .filter_map(|pair| {
+                    let (a, b) = (&items[&pair[0]].bounds, &items[&pair[1]].bounds);
+                    (b.x - a.right() >= 0.75 * scale).then_some((a.right(), b.x))
+                })
+                .collect()
+        })
+        .collect();
+    let mut boundaries = Vec::new();
+    for i in 1..rows.len() {
+        let (left, right) = (&corridors[i - 1], &corridors[i]);
+        let (mut a, mut b) = (0, 0);
+        while a < left.len() && b < right.len() {
+            let (lo, hi) = (left[a].0.max(right[b].0), left[a].1.min(right[b].1));
+            if hi - lo >= 0.75 * scale {
+                let crosses = |index: usize| {
+                    rows[index].members.iter().any(|k| {
+                        let rect = &items[k].bounds;
+                        rect.x < lo && rect.right() > hi
+                    })
+                };
+                if i >= 2 && crosses(i - 2) && rows[i - 2].bounds.bottom() < rows[i - 1].bounds.y {
+                    boundaries.push((rows[i - 2].bounds.bottom() + rows[i - 1].bounds.y) * 0.5);
+                }
+                if i + 1 < rows.len() && crosses(i + 1) && rows[i].bounds.bottom() < rows[i + 1].bounds.y {
+                    boundaries.push((rows[i].bounds.bottom() + rows[i + 1].bounds.y) * 0.5);
+                }
+            }
+            match cmp(left[a].1, right[b].1) {
+                std::cmp::Ordering::Less => a += 1,
+                std::cmp::Ordering::Greater => b += 1,
+                std::cmp::Ordering::Equal => {
+                    a += 1;
+                    b += 1;
+                }
+            }
+        }
+    }
+    boundaries.sort_by(|a, b| cmp(*a, *b));
+    boundaries.dedup();
+    boundaries
+}
+
 fn spanning_boundary(
     first: &[BlockId],
     second: &[BlockId],
@@ -232,7 +284,6 @@ fn cut_order(first: &[BlockId], second: &[BlockId], edges: &[Edge]) -> Option<bo
 }
 
 struct Partition<'a> {
-    plan: &'a GeometricPlan,
     items: Items<'a>,
     groups: Vec<HashSet<BlockId>>,
     before: &'a [Edge],
@@ -253,8 +304,7 @@ impl Partition<'_> {
                 "geometric partition alignment differs from its input",
             ));
         }
-        let keys =
-            stable_order(&geometric, self.before).ok_or(GeometryError::Invalid("cyclic partition precedence"))?;
+        let keys = stable_order(&geometric, self.before).ok_or(GeometryError::Invalid("cyclic partition precedence"))?;
         if keys.len() < 2 {
             return Ok(Region::leaf(keys));
         }
@@ -267,73 +317,134 @@ impl Partition<'_> {
         } else {
             median(horizontal.iter().map(|gap| gap.width()))
         };
+        let horizontal_threshold = if horizontal.len() > 1 {
+            (1.5 * scale).max(1.65 * ordinary_gap)
+        } else {
+            1.5 * scale
+        };
+        // If all boxes admit one common x coordinate, every subset does
+        // too. None of the horizontal cuts can expose a vertical gutter.
+        let can_span = local.iter().map(|item| item.bounds.x).reduce(f64::max).unwrap()
+            > local.iter().map(|item| item.bounds.right()).reduce(f64::min).unwrap();
         let width = local.iter().map(|item| item.bounds.right()).reduce(f64::max).unwrap()
             - local.iter().map(|item| item.bounds.x).reduce(f64::min).unwrap();
+        let local_boundaries = gutter_boundaries(alignment, &self.items, scale);
         let key_set: HashSet<_> = keys.iter().copied().collect();
-        let cuts = vertical.iter().chain(&horizontal).filter_map(|&gap| {
-            let (first, second): (Vec<_>, Vec<_>) = keys.iter().copied().partition(|key| {
-                let bounds = &self.items[key].bounds;
-                (match gap.axis {
-                    Axis::Vertical => bounds.right(),
-                    Axis::Horizontal => bounds.bottom(),
-                }) <= gap.start
-            });
-            if first.is_empty() || second.is_empty() {
-                return None;
-            }
-            if self.groups.iter().any(|group| {
-                group.is_subset(&key_set)
-                    && group.iter().any(|key| first.contains(key))
-                    && group.iter().any(|key| second.contains(key))
-            }) {
-                return None;
-            }
-            if gap.axis == Axis::Vertical {
-                let minimum = if pane(&first, &self.independent) || pane(&second, &self.independent) {
-                    0.25 * scale
+        let cuts = vertical
+            .iter()
+            .chain(&horizontal)
+            .filter_map(|&gap| {
+                if gap.axis == Axis::Horizontal && !can_span && gap.width() < horizontal_threshold {
+                    return None;
+                }
+                let (first, second): (Vec<_>, Vec<_>) = keys.iter().copied().partition(|key| {
+                    let bounds = &self.items[key].bounds;
+                    (match gap.axis {
+                        Axis::Vertical => bounds.right(),
+                        Axis::Horizontal => bounds.bottom(),
+                    }) <= gap.start
+                });
+                if first.is_empty() || second.is_empty() {
+                    return None;
+                }
+                if self.groups.iter().any(|group| {
+                    group.is_subset(&key_set)
+                        && group.iter().any(|key| first.contains(key))
+                        && group.iter().any(|key| second.contains(key))
+                }) {
+                    return None;
+                }
+                if gap.axis == Axis::Vertical {
+                    let minimum = if pane(&first, &self.independent) || pane(&second, &self.independent) {
+                        0.25 * scale
+                    } else {
+                        (1.25 * scale).min(0.06 * width)
+                    };
+                    if gap.width() < minimum {
+                        return None;
+                    }
+                }
+                let reverse = cut_order(&first, &second, self.before)?;
+                let spanning = if gap.axis == Axis::Vertical {
+                    if !columns_supported(&first, &second, &self.items, &self.groups, alignment, &self.independent) {
+                        return None;
+                    }
+                    false
                 } else {
-                    (1.25 * scale).min(0.06 * width)
+                    let begins_or_ends_gutter = local_boundaries.get(local_boundaries.partition_point(|&y| y < gap.start))
+                        .is_some_and(|&y| y<=gap.stop);
+                    let spanning = begins_or_ends_gutter || (can_span && spanning_boundary(&first, &second, &self.items, scale, &self.independent));
+                    if horizontal.len() == 1 && !spanning && repeated_pair(&first, &second, alignment) {
+                        return None;
+                    }
+                    if gap.width() < horizontal_threshold && !spanning {
+                        return None;
+                    }
+                    spanning
                 };
-                if gap.width() < minimum {
-                    return None;
-                }
-            }
-            let reverse = cut_order(&first, &second, self.before)?;
-            let spanning = if gap.axis == Axis::Vertical {
-                if !columns_supported(&first, &second, &self.items, &self.groups, alignment, &self.independent) {
-                    return None;
-                }
-                false
-            } else {
-                let spanning = spanning_boundary(&first, &second, &self.items, scale, &self.independent);
-                if horizontal.len() == 1 && !spanning && repeated_pair(&first, &second, alignment) {
-                    return None;
-                }
-                let mut threshold = 1.5 * scale;
-                if horizontal.len() > 1 {
-                    threshold = threshold.max(1.65 * ordinary_gap);
-                }
-                if gap.width() < threshold && !spanning {
-                    return None;
-                }
-                spanning
-            };
-            let balance = first.len().min(second.len()) as f64 / keys.len() as f64;
-            let score = gap.width() / scale + 0.1 * balance + if spanning { 1.0 } else { 0.0 };
-            let (first, second) = if reverse { (second, first) } else { (first, second) };
-            Some(Cut {
-                gap,
-                first,
-                second,
-                score,
+                let crossing_rows = if gap.axis == Axis::Vertical {
+                    let left: HashSet<_> = first.iter().copied().collect();
+                    alignment
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.members.iter().any(|k| left.contains(k)) && row.members.iter().any(|k| !left.contains(k))
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                let support = 1
+                    + usize::from(spanning)
+                    + usize::from(pane(&first, &self.independent))
+                    + usize::from(pane(&second, &self.independent))
+                    + usize::from(
+                        self.groups
+                            .iter()
+                            .any(|group| group.len() >= 2 && group.iter().all(|k| first.contains(k))),
+                    )
+                    + usize::from(
+                        self.groups
+                            .iter()
+                            .any(|group| group.len() >= 2 && group.iter().all(|k| second.contains(k))),
+                    );
+                let evidence = Evidence {
+                    support,
+                    broken: crossing_rows,
+                    missing: 0,
+                    residual: residual(scale / gap.width()),
+                };
+                let (first, second) = if reverse { (second, first) } else { (first, second) };
+                Some(Cut {
+                    gap,
+                    first,
+                    second,
+                    evidence,
+                })
             })
-        });
-        let best = cuts.min_by(|a, b| {
-            cmp(b.score, a.score)
-                .then_with(|| a.gap.axis.cmp(&b.gap.axis))
+            .collect::<Vec<_>>();
+        // Parallel gutters are compatible recursive cuts. A perpendicular
+        // explanation must lose on evidence before imposing cross-pane order.
+        let axes = [Axis::Horizontal, Axis::Vertical]
+            .map(|axis| cuts.iter().filter(|cut| cut.gap.axis == axis).collect::<Vec<_>>());
+        let survivors: Vec<_> = cuts
+            .iter()
+            .filter(|cut| {
+                let competing = &axes[usize::from(cut.gap.axis == Axis::Horizontal)];
+                !competing.iter().any(|other| other.evidence.dominates(cut.evidence))
+            })
+            .collect();
+        let axis = survivors.first().map(|c| c.gap.axis);
+        if survivors.iter().any(|c| Some(c.gap.axis) != axis) {
+            return Ok(Region::leaf(keys));
+        }
+        let best = survivors.into_iter().min_by(|a, b| {
+            b.first
+                .len()
+                .min(b.second.len())
+                .cmp(&a.first.len().min(a.second.len()))
+                .then_with(|| a.evidence.residual.cmp(&b.evidence.residual))
                 .then_with(|| cmp(a.gap.start, b.gap.start))
-                .then_with(|| compare_keys(self.plan, &a.first, &b.first))
-                .then_with(|| compare_keys(self.plan, &a.second, &b.second))
         });
         let Some(cut) = best else {
             return Ok(Region::leaf(keys));
@@ -342,40 +453,59 @@ impl Partition<'_> {
         Ok(Region {
             keys,
             axis: Some(cut.gap.axis),
-            children: vec![Region::leaf(cut.first), Region::leaf(cut.second)],
+            children: vec![Region::leaf(cut.first.clone()), Region::leaf(cut.second.clone())],
         })
     }
 
-    fn select(&self, keys: &[BlockId], alignment: Option<&Alignment>, depth: usize) -> Result<Region> {
-        let owned;
-        let alignment = if let Some(alignment) = alignment {
-            alignment
-        } else {
-            let local = keys.iter().map(|key| self.items[key].clone()).collect::<Vec<_>>();
-            owned = analyze(&local, self.plan)
-                .ok_or(GeometryError::Invalid("geometric partition requires comparable boxes"))?;
-            &owned
-        };
-        let choice = self.choose(keys, alignment)?;
-        if choice.children.is_empty() || depth >= 32 {
-            return Ok(Region::leaf(choice.keys));
+    fn select(&self, keys: Vec<BlockId>, alignment: Option<&Alignment>) -> Result<Region> {
+        enum Work<'a> {
+            Visit(Vec<BlockId>, Option<&'a Alignment>),
+            Join(Axis),
         }
-        let children = choice
-            .children
-            .iter()
-            .map(|child| self.select(&child.keys, None, depth + 1))
-            .collect::<Result<Vec<_>>>()?;
-        let keys = children.iter().flat_map(|child| child.keys.iter().copied()).collect();
-        Ok(Region {
-            keys,
-            axis: choice.axis,
-            children,
-        })
+        let mut pending = vec![Work::Visit(keys, alignment)];
+        let mut done = Vec::<Region>::new();
+        while let Some(work) = pending.pop() {
+            match work {
+                Work::Visit(keys, cached) => {
+                    let owned;
+                    let analysis = if let Some(analysis) = cached {
+                        analysis
+                    } else {
+                        let local: Vec<_> = keys.iter().map(|k| self.items[k].clone()).collect();
+                        owned = analyze(&local).ok_or(GeometryError::Invalid("incomparable partition members"))?;
+                        &owned
+                    };
+                    let choice = self.choose(&keys, analysis)?;
+                    if let Some(axis) = choice.axis {
+                        pending.push(Work::Join(axis));
+                        pending.extend(
+                            choice
+                                .children
+                                .into_iter()
+                                .rev()
+                                .map(|child| Work::Visit(child.keys, None)),
+                        );
+                    } else {
+                        done.push(choice);
+                    }
+                }
+                Work::Join(axis) => {
+                    let right = done.pop().expect("completed second partition");
+                    let left = done.pop().expect("completed first partition");
+                    let keys = left.keys.iter().chain(&right.keys).copied().collect();
+                    done.push(Region {
+                        keys,
+                        axis: Some(axis),
+                        children: vec![left, right],
+                    });
+                }
+            }
+        }
+        done.pop().ok_or(GeometryError::Invalid("empty partition traversal"))
     }
 }
 
 pub(super) fn partition(
-    plan: &GeometricPlan,
     items: &[LayoutItem],
     together: &[Vec<BlockId>],
     before: &[Edge],
@@ -411,26 +541,21 @@ pub(super) fn partition(
         ));
     }
     let partition = Partition {
-        plan,
         items: measured,
         groups,
         before,
         independent: independent.iter().copied().collect(),
     };
-    let keys = items.iter().map(|item| item.key).collect::<Vec<_>>();
-    partition.select(&keys, alignment, 0)
+    let keys = items.iter().map(|item| item.key).collect();
+    partition.select(keys, alignment)
 }
 
-pub(super) fn paths(forest: &[Region]) -> Result<Vec<(BlockId, Vec<usize>)>> {
-    let mut pending: Vec<_> = forest
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(i, region)| (region, vec![i]))
-        .collect();
-    let mut paths = Vec::new();
+pub(super) fn leaf_memberships(forest: &[Region]) -> Result<Vec<(BlockId, usize)>> {
+    let mut pending: Vec<_> = forest.iter().rev().collect();
+    let mut members = Vec::new();
     let mut seen = HashSet::new();
-    while let Some((region, path)) = pending.pop() {
+    let mut leaf = 0;
+    while let Some(region) = pending.pop() {
         if region.children.is_empty() {
             for &key in &region.keys {
                 if !seen.insert(key) {
@@ -438,8 +563,9 @@ pub(super) fn paths(forest: &[Region]) -> Result<Vec<(BlockId, Vec<usize>)>> {
                         "geometric region unit occurs in multiple leaves",
                     ));
                 }
-                paths.push((key, path.clone()));
+                members.push((key, leaf));
             }
+            leaf += 1;
         } else {
             if !region
                 .keys
@@ -450,12 +576,8 @@ pub(super) fn paths(forest: &[Region]) -> Result<Vec<(BlockId, Vec<usize>)>> {
                     "geometric region children changed parent membership",
                 ));
             }
-            pending.extend(region.children.iter().enumerate().rev().map(|(i, child)| {
-                let mut path = path.clone();
-                path.push(i);
-                (child, path)
-            }));
+            pending.extend(region.children.iter().rev());
         }
     }
-    Ok(paths)
+    Ok(members)
 }

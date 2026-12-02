@@ -1,12 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! Share equivalent initial coverage at a displayed ancestor while preserving
+//! Share equivalent child coverage at a displayed ancestor while preserving
 //! the original per-target evidence for details and comparison.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use super::super::{numbering::NodeId, projection::Projection, render::atoms::{AtomPlan, Coverage}, value::Value};
+use super::super::{numbering::NodeId, projection::Projection, render::atoms::{coverage_lines, AtomPlan, Coverage}, value::Value};
 use super::has_value;
 
 pub(crate) struct CoverageBlock<'a, B> {
@@ -18,8 +18,7 @@ pub(crate) struct CoverageBlock<'a, B> {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct SharedCoverage {
     pub(crate) refs: Vec<NodeId>,
-    pub(crate) total: i64,
-    pub(crate) reason: String,
+    pub(crate) detail: String,
     pub(crate) scope: NodeId,
 }
 
@@ -60,26 +59,35 @@ fn original_scope(source: &Projection, id: NodeId) -> Result<NodeId, CoverageErr
     source.node(id).map(|node| node.scope).ok_or(CoverageError::MissingSource)
 }
 
-fn empty_initial<'a>(source: &Projection, coverage: &'a Coverage, id: NodeId) -> Option<(i64, &'a str)> {
-    let total = coverage.total.filter(|total| *total > 0)?;
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct Page<'a> {
+    total: i64,
+    start: i64,
+    end: i64,
+    read: i64,
+    reason: &'a str,
+}
+
+fn partial_page<'a>(source: &Projection, coverage: &'a Coverage, id: NodeId) -> Option<Page<'a>> {
+    let (start, end, total, read) = (coverage.start?, coverage.end?, coverage.total?, coverage.read?);
     let reason = coverage.reason.as_deref().filter(|reason| !reason.is_empty())?;
-    if coverage.unexpanded_menu || coverage.start != Some(0) || coverage.end != Some(0)
-        || coverage.read.is_some_and(|read| read != 0) || coverage.next.is_some() || !coverage.omissions.is_empty()
+    if coverage.unexpanded_menu || coverage.enumeration_unsupported || coverage.next.is_some()
+        || !coverage.omissions.is_empty() || !(0 <= start && start <= end && end <= total)
+        || !(0 <= read && read <= end - start && read < total)
     {
         return None;
     }
     let node = source.node(id)?;
     let check = |fields: &[(String, Value)], children: &[NodeId]| {
         let field = |key: &str| fields.iter().find(|(name, _)| name == key).map(|(_, value)| value);
-        let zero = Some(&Value::Int(0));
-        field("childrenStart") == zero && field("childrenEnd") == zero
-            && field("childCount") == Some(&Value::Int(total)) && children.is_empty()
+        field("childrenStart") == Some(&Value::Int(start)) && field("childrenEnd") == Some(&Value::Int(end))
+            && field("childCount") == Some(&Value::Int(total))
             && field("partialReason").and_then(Value::as_str) == Some(reason)
             && !has_value(field("childOmissions")) && field("nextChildOffset").is_none()
-            && field("childrenRead").is_none_or(|read| matches!(read, Value::Int(0) | Value::Bool(false)))
+            && field("childrenRead").and_then(Value::as_i64).unwrap_or(children.len() as i64) == read
     };
     if !check(&node.fields, &node.children) || !check(&node.native_fields, &node.native_children) { return None; }
-    Some((total, reason))
+    Some(Page { total, start, end, read, reason })
 }
 
 fn common_prefix<B: Eq>(shared: &mut Vec<B>, next: &[B]) {
@@ -113,21 +121,21 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
         pending.extend(entry.children.iter().rev().map(|child| (*child, path.clone(), scope)));
     }
     let mut keys = HashMap::new();
-    let mut candidates: Vec<(NodeId, i64, &str, Vec<NodeId>)> = Vec::new();
+    let mut candidates: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
     for reference in target_refs {
         let coverage = &atoms.atoms.get(reference).ok_or(CoverageError::MissingAtom)?.coverage;
-        let Some((total, reason)) = empty_initial(source, coverage, *reference) else { continue };
+        let Some(page) = partial_page(source, coverage, *reference) else { continue };
         let scope = original_scope(source, *reference)?;
         let shown_scope = scopes.get(reference).ok_or(CoverageError::MissingBlock)?;
-        let index = *keys.entry((scope, *shown_scope, total, reason)).or_insert_with(|| {
-            candidates.push((scope, total, reason, Vec::new()));
+        let index = *keys.entry((scope, *shown_scope, page)).or_insert_with(|| {
+            candidates.push((scope, Vec::new()));
             candidates.len() - 1
         });
-        candidates[index].3.push(*reference);
+        candidates[index].1.push(*reference);
     }
     let mut plan = CoveragePlan::default();
     let mut owner_indexes = HashMap::new();
-    for (scope, total, reason, refs) in candidates {
+    for (scope, refs) in candidates {
         if refs.len() < 2 { continue; }
         let mut common = paths.get(&refs[0]).ok_or(CoverageError::MissingBlock)?.clone();
         let mut references_cost = 0usize;
@@ -137,16 +145,19 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
             references_cost = references_cost.saturating_add(reference.chars().count() + 2);
         }
         let Some(owner) = common.last().copied() else { continue };
-        let total_width = total.to_string().len();
-        let separate = refs.len().saturating_mul(42 + total_width);
-        let shared = 75usize.saturating_add(total_width).saturating_add(reason.chars().count()).saturating_add(references_cost);
+        let atom = atoms.atoms.get(&refs[0]).ok_or(CoverageError::MissingAtom)?;
+        let Some(detail) = coverage_lines(atom).into_iter().next() else { continue };
+        let detail = detail.strip_prefix("Children: ").unwrap_or(&detail);
+        let width = detail.chars().count();
+        let separate = refs.len().saturating_mul(10 + width);
+        let shared = 24usize.saturating_add(width).saturating_add(references_cost);
         if shared >= separate { continue; }
         let index = *owner_indexes.entry(owner).or_insert_with(|| {
             plan.by_block.push((owner, Vec::new()));
             plan.by_block.len() - 1
         });
         plan.omitted_refs.extend(refs.iter().copied());
-        plan.by_block[index].1.push(SharedCoverage { refs, total, reason: reason.to_owned(), scope });
+        plan.by_block[index].1.push(SharedCoverage { refs, detail: detail.to_owned(), scope });
     }
     Ok(plan)
 }
