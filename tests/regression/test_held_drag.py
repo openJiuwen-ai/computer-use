@@ -1,6 +1,7 @@
 """Held drags retain their identity across observations without replaying a press."""
 
 import asyncio
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -16,10 +17,23 @@ from computer_use.session import events
 from computer_use.session.results import action_result
 
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
-from regression.compatibility.test_public_sync_sdk import Controller
+from regression.compatibility.test_public_sync_sdk import Controller, Transport
+
+
+class RecordingTransport(Transport):
+    session_identity = (0, "recording-session")
+
+    @contextmanager
+    def retain_session(self, identity):
+        assert identity == self.session_identity
+        yield
 
 
 class Recording(Controller):
+    def __init__(self):
+        super().__init__()
+        self.transport = RecordingTransport()
+
     async def run(self, request):
         self.actions.append(request)
         if isinstance(request, ObserveDesktop):
@@ -158,6 +172,54 @@ def test_native_admission_refusal_keeps_the_existing_hold_registered(tmp_path, m
     begins = [params for method, params in connection.requests if method == "begin"]
     assert [params["intent"]["kind"] for params in begins] == ["drag_begin", "drag_end"]
     assert begins[0]["intent"]["parameters"]["gestureId"] == begins[1]["intent"]["parameters"]["gestureId"]
+
+
+@pytest.mark.parametrize("method", ["move_to", "release"])
+@pytest.mark.parametrize("replacement", ["none", "connection", "gesture"])
+def test_old_gesture_cannot_reconnect_or_use_a_replacement_session(tmp_path, monkeypatch, method, replacement):
+    connection = PrimitiveConnection(
+        tmp_path / "wire.jsonl", held_drag=True, extra_capabilities=("nativeGlobalInput:click",),
+    )
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+    monkeypatch.setattr(events, "_action_handler", None)
+    with computer_for_controller(controller) as computer:
+        old_gesture = computer.begin_drag((20, 30))
+        controller._executor.run(connection.aclose)
+        new_gesture = None
+        if replacement == "connection":
+            computer.click(at=(40, 30))
+        elif replacement == "gesture":
+            new_gesture = computer.begin_drag((40, 30))
+        identity, requests = connection.session_identity, connection.requests
+        error = None
+        try:
+            if method == "move_to":
+                old_gesture.move_to((80, 30))
+            else:
+                old_gesture.release()
+        except ComputerUseError as caught:
+            error = caught
+        assert connection.session_identity == identity, "an old gesture must not start a replacement driver"
+        assert connection.requests == requests, "an old gesture must not send input to a replacement session"
+        assert error is not None and error.code == "stale_target"
+        if new_gesture is not None:
+            assert controller._executor._held_drags[id(controller)][1] == new_gesture._gesture_id
+            new_gesture.move_to((60, 30))
+            new_gesture.release()
+
+
+def test_confirmed_release_remains_idempotent_after_connection_retirement(tmp_path, monkeypatch):
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+    monkeypatch.setattr(events, "_action_handler", None)
+    with computer_for_controller(controller) as computer:
+        gesture = computer.begin_drag((20, 30))
+        receipt = gesture.release()
+        controller._executor.run(connection.aclose)
+        requests = connection.requests
+        assert gesture.release() is receipt
+        assert connection.session_identity is None
+        assert connection.requests == requests
 
 
 def test_release_failure_does_not_hide_original_error(monkeypatch):

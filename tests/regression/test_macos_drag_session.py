@@ -2,6 +2,7 @@
 
 """Compile and exercise the real native gesture owner without desktop input."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ def test_native_drag_session_keeps_pair_across_observation_and_cleans_up(tmp_pat
         native / "Contracts/NativeTarget.swift",
         native / "Contracts/NativePointerIntent.swift",
         native / "Control/PairedInput.swift",
+        native / "Control/NativeDragPair.swift",
         native / "Control/NativeDragSession.swift",
         root / "tests/native/NativeDragSessionTest.swift",
     ]
@@ -43,3 +45,71 @@ def test_native_drag_session_keeps_pair_across_observation_and_cleans_up(tmp_pat
     result = subprocess.run([str(executable)], check=False, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "NativeDragSession:" in result.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS native driver")
+def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_path):
+    compiler = os.environ.get("SWIFTC") or shutil.which("swiftc")
+    if not compiler:
+        pytest.skip("Swift compiler is unavailable")
+    root = Path(__file__).resolve().parents[2]
+    native = root / "os_adapter/macos/Sources"
+    execution = (native / "Runtime/NativeExecution.swift").read_text()
+
+    def production_method(source, signature):
+        start = source.index(signature)
+        opening = source.index("{", start)
+        depth = 1
+        end = opening + 1
+        while depth:
+            depth += (source[end] == "{") - (source[end] == "}")
+            end += 1
+        return source[start:end]
+
+    # Exercise the real protocol timeout callback and its production fan-out.
+    # The receiver fixture substitutes OS windows, never cancellation policy.
+    methods = tmp_path / "NativeExecutionCancellation.swift"
+    methods.write_text(
+        "extension NativeExecution {\n"
+        + production_method(execution, "func cancel()")
+        + "\n"
+        + production_method(execution, "private func stopObservingClicks(")
+        + "\n}\n"
+        + "extension PendingClick {\n"
+        + "\n".join(
+            production_method((native / "Runtime/NativeOperation.swift").read_text(), signature)
+            for signature in ["func observeCompletedClick()", "func stop(_ reason:", "func finishForegroundReturn("]
+        )
+        + "\n}\n"
+    )
+    sources = [
+        native / name
+        for name in [
+            "Runtime/Failure.swift",
+            "Runtime/Protocol.swift",
+            "Runtime/RequestLedger.swift",
+            "Runtime/RequestLifetime.swift",
+            "Runtime/NativeMetrics.swift",
+            "Runtime/ObservationBudget.swift",
+            "Runtime/Driver.swift",
+            "Control/NativeDragPair.swift",
+            "Control/NativeDragSession.swift",
+        ]
+    ]
+    sources.extend([root / "tests/native/NativeDriverTimeoutTest.swift", methods])
+    executable = tmp_path / "native-driver-timeout-test"
+    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+    compiled = subprocess.run(
+        [compiler, "-swift-version", "6", "-sdk", sdk, *map(str, sources), "-o", str(executable)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+    result = subprocess.run([str(executable)], check=False, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "NativeDriverTimeout:" in result.stdout
+    replies = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    hellos = [reply for reply in replies if reply.get("id") == 0]
+    assert hellos and all("nativeOptionalObservationBudgetV1" in reply["result"]["capabilities"] for reply in hellos)

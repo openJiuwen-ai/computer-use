@@ -251,6 +251,8 @@ class DragGesture:
         self._input_point = input_point
         self._send_input = send_input
         self._gesture_id = gesture_id
+        self._transport = controller.transport
+        self._session_identity = self._transport.session_identity
         self._released = False
         self._release_result = None
 
@@ -259,17 +261,26 @@ class DragGesture:
         """Move with the left button held; target is the pointer endpoint, not object position."""
         if self._released:
             raise local_failure("this drag gesture has already been released")
-        point = self._input_point(target)
-        return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
+        with self._retain_session():
+            point = self._input_point(target)
+            return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
 
     @synchronous
     async def release(self):
         """Release this hold. A confirmed release is not dispatched twice."""
         if not self._released:
-            self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
+            with self._retain_session():
+                self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
             self._released = True
             self._executor.forget_held_drag(self._controller, self._gesture_id)
         return self._release_result
+
+    def _retain_session(self):
+        if self._controller.transport is not self._transport:
+            raise local_failure("this drag gesture's original native connection was replaced", "stale_target")
+        # The hold belongs to the driver that pressed the button. The existing
+        # connection lease also checks after awaits, without reconnecting it.
+        return self._transport.retain_session(self._session_identity)
 
     def __enter__(self):
         return self

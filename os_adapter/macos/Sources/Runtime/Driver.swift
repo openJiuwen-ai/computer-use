@@ -178,6 +178,7 @@ import CoreGraphics
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
                                 "nativeResultRowSettling",
                                 "nativeRelations", "nativeNodePages", "nativeNodeDepthBudget", "nativeRelationPages",
+                                "nativeOptionalObservationBudgetV1",
                                 "nativeCapturedText", "nativeParameterizedText", "nativeRawNodeMetadata",
                                 "nativeAttributeCataloguePool",
                                 "nativeAXAttributeQueries", "nativeActionIntents", "nativeWindowScope",
@@ -254,7 +255,9 @@ import CoreGraphics
             activeID = id
             let deadline = ProcessInfo.processInfo.systemUptime + timeout / 1000
             _ = requests.start(timeoutMs: Int(timeout), onTimeout: {
-                self.native.cancel()
+                // An RPC timeout must not close a different completed click
+                // awaiting postwrite observation and foreground restoration.
+                self.native.drags.stop()
             }) {
                 await self.perform(raw, id: id, deadline: deadline)
             }

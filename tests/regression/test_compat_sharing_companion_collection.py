@@ -13,10 +13,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from compat_read_fixtures import scalar, snapshot_from_wire
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.read.acquisition.reader import NativeReader
 from computer_use.interaction.read.views.source import WindowSource
 from computer_use.interaction.read.views.window_collection import collect_window_batch
 from computer_use.interaction.read.views.window_parts import ViewRequest, WindowPart
+from computer_use.interaction.read.views.window_reader import WindowReader
+from computer_use.native.contracts import HostPolicy
+from computer_use.native.lifecycle import CallLifecycle
+from computer_use.native.queries import remaining_observation_budget_ms
+from computer_use.native.transport import ConnectionPort
 from computer_use.session.interfaces import WindowIdentity
 
 pytestmark = pytest.mark.usefixtures("native_read")
@@ -51,7 +58,8 @@ def window(key, *, parent=None):
 
 def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete=False, no_parent_pixels=False,
              visual_only=False, rootless=False, modal=False, focused=None, explicit_child=False,
-             stale_probe=False, wrong_session=False, missing_parent=False):
+             stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
+             probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
@@ -64,13 +72,43 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                    "provider": {"status": "notRequested", "attribute": None, "writeStatus": None}}
     state = SimpleNamespace(directory=catalog, members={w["window"]: w for w in catalog["surfaces"]}, anchor=None)
     ui = SimpleNamespace(_instance=state, _anchor="C" if explicit_child else "A", _strict_window=False)
-    controller = SimpleNamespace(port=SimpleNamespace(calls=SimpleNamespace(retired=False)),
-                                 transport=SimpleNamespace(session="session"))
+    port = SimpleNamespace()
+    port.calls = CallLifecycle(port)
+    capabilities = ("nativeDirectory", "nativeOptionalObservationBudgetV1") if soft_budget else ("nativeDirectory",)
+    if native_requests is not None:
+        async def native_request(method, params, options, **_):
+            native_requests.append((method, params, options))
+            if method == "begin":
+                return {"operation": "probe", "target": params["target"]}
+            if method == "inspect":
+                if params["query"]["kind"] == "surfaces":
+                    await asyncio.sleep(.06)
+                    return {**catalog, "surfaces": [a, child]}
+                await asyncio.sleep(params.get("observationBudgetMs", 0) / 1000)
+                raise ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
+                                        "detail": "optional collection allowance exhausted"})
+            assert method == "finish"
+            return {"cleanup": "complete"}
+
+        connection = SimpleNamespace(
+            protocol_version=6, session="session", session_identity=(1, "session"), platform="macos",
+            capabilities=capabilities, request=native_request,
+        )
+        port = ConnectionPort(connection, HostPolicy())
+    controller = SimpleNamespace(port=port,
+                                 transport=SimpleNamespace(session="session", capabilities=capabilities))
+    controller.reader = SimpleNamespace(reader=NativeReader(port))
     calls, remembered = [], []
 
     def image(item):
         return SimpleNamespace(target=replace(member_target(state, item), node=None, capture="pixels:" + item["window"]),
-                               scope_changed=False)
+                               scope_changed=transition is not None)
+
+    async def delayed_query(delay):
+        with port.calls.claim(30000) as remaining:
+            assert remaining() > 29000  # optional work must not shorten the operation's hard deadline
+            await asyncio.sleep(min(delay, remaining_observation_budget_ms() / 1000 + .002))
+            remaining_observation_budget_ms()
 
     async def member(owner, item, requested, **kwargs):
         calls.append((item["window"], requested, kwargs))
@@ -78,6 +116,12 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
             return WindowPart(member_target(state, a), image=None if no_parent_pixels else image(a))
         target = member_target(state, item)
         if kwargs.get("max_nodes") == 8:
+            if native_requests is not None:
+                return await WindowReader(controller).member(owner, item, requested, **kwargs)
+            if probe_error is not None:
+                raise probe_error
+            if probe_delay:
+                await delayed_query(probe_delay)
             if stale_probe:
                 target = replace(target, instance="old-instance")
             if wrong_session:
@@ -87,8 +131,21 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                           image=image(item) if requested != "tree" else None)
 
     async def refresh(*args, **kwargs):
-        assert kwargs["accessibility"] is True
+        if native_requests is not None:
+            async with port.calls.open(member_target(state, a), 30000) as lease:
+                await port.directory(lease.token, lease.target, {"kind": "surfaces", "application": "application"},
+                                     lease.remaining())
+        if refresh_delay:
+            await delayed_query(refresh_delay)
         upgraded = {**catalog, "surfaces": [a, child]}
+        if transition == "modal":
+            child["modal"] = True
+        elif transition == "focused":
+            upgraded["focusedWindow"] = "C"
+        elif transition == "parent":
+            child.update(parent=None, parentState="unknown", content={"kind": "popup", "host": "A"})
+        elif transition == "root":
+            child["node"] = "new:root"
         state.directory, state.members = upgraded, {w["window"]: w for w in upgraded["surfaces"]}
         return upgraded
 
@@ -98,6 +155,7 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     reader = SimpleNamespace(controller=controller, member=AsyncMock(side_effect=member))
     request = ViewRequest(view, full, None, None, None, True, True)
     batch = asyncio.run(collect_window_batch(reader, ui, request, catalog, None, WindowSource, started=time.monotonic()))
+    assert remaining_observation_budget_ms() is None
     return batch, calls, remembered, child
 
 
@@ -133,3 +191,72 @@ def test_unproved_or_explicit_child_keeps_normal_image_capability(monkeypatch, c
     assert captured.image is not None
     assert any(call[0:2] == ("C", "both") for call in calls)
     assert "image" in batch.plan.requested[WindowIdentity.of(child)]
+
+
+@pytest.mark.parametrize("transition", ["modal", "focused", "parent", "root"])
+def test_changed_companion_context_restores_current_window_pixels(monkeypatch, transition):
+    batch, calls, _, child = scenario(monkeypatch, transition=transition)
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert captured.image is not None
+    assert captured.capture_status is None
+    assert calls[-1][0:2] == ("C", "both")
+    assert "image" in batch.plan.requested[WindowIdentity.of(child)]
+
+
+@pytest.mark.parametrize("rootless_refresh", [False, True])
+def test_optional_classification_has_short_budget_and_keeps_pixels(monkeypatch, rootless_refresh):
+    started = time.monotonic()
+    batch, calls, _, child = scenario(
+        monkeypatch, view="image", ordinary=True, visual_only=rootless_refresh,
+        probe_delay=0 if rootless_refresh else .160, refresh_delay=.160 if rootless_refresh else 0,
+    )
+    elapsed = time.monotonic() - started
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert captured.image is not None and captured.capture_status is None
+    assert calls[-1][0:2] == ("C", "image")
+    assert elapsed < .145, f"optional classification delayed image delivery by {elapsed:.3f}s"
+
+
+def test_optional_classification_preserves_user_cancellation(monkeypatch):
+    with pytest.raises(asyncio.CancelledError, match="user cancelled"):
+        scenario(monkeypatch, view="image", probe_error=asyncio.CancelledError("user cancelled"))
+
+
+def test_optional_probe_budget_reaches_native_query_and_finishes_its_lease(monkeypatch):
+    native_requests = []
+    batch, _, _, child = scenario(monkeypatch, view="image", native_requests=native_requests)
+    assert [method for method, _, _ in native_requests] == ["begin", "inspect", "finish"]
+    begin, query, finish = native_requests
+    assert 0 < query[1]["observationBudgetMs"] <= 100
+    assert 1000 < query[2]["timeoutMs"] <= begin[2]["timeoutMs"]
+    assert query[1]["query"]["kind"] == "nodes"
+    assert finish[2]["timeoutMs"] == 1000  # cleanup retains its ordinary independent grace
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert captured.image is not None and captured.capture_status is None
+
+
+def test_optional_directory_and_nodes_share_soft_budget_without_shortening_rpc(monkeypatch):
+    requests = []
+    batch, _, _, child = scenario(monkeypatch, view="image", visual_only=True, native_requests=requests)
+    reads = [(params, options) for method, params, options in requests if method == "inspect"]
+    assert [params["query"]["kind"] for params, _ in reads] == ["surfaces", "nodes"]
+    assert 0 < reads[1][0]["observationBudgetMs"] < reads[0][0]["observationBudgetMs"] - 30
+    assert all(options["timeoutMs"] > 1000 for _, options in reads)
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None
+
+
+@pytest.mark.parametrize("ordinary", [False, True])
+def test_older_driver_keeps_its_existing_classification_and_pixel_capabilities(monkeypatch, ordinary):
+    batch, calls, _, child = scenario(monkeypatch, view="image", soft_budget=False, ordinary=ordinary)
+    expected = [("A", "image"), ("C", "tree")] + ([("C", "image")] if ordinary else [])
+    assert [(key, view) for key, view, _ in calls] == expected
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert (captured.image is not None) is ordinary
+
+
+def test_older_driver_receives_no_optional_budget_field_or_short_hard_deadline(monkeypatch):
+    requests = []
+    batch, _, _, child = scenario(monkeypatch, view="image", soft_budget=False, native_requests=requests)
+    assert all("observationBudgetMs" not in params for _, params, _ in requests)
+    assert all(options["timeoutMs"] > 1000 for method, _, options in requests if method != "finish")
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None

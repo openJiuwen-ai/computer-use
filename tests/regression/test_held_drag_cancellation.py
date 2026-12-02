@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
+from computer_use.client.factory import session_controller
 from computer_use.client.host import (
     set_action_handler,
     set_diagnostic_handler,
@@ -18,9 +19,12 @@ from computer_use.client.host import (
     set_preview_handler,
     set_text_page_handler,
 )
+from computer_use.native.contracts import HostPolicy
+from computer_use.native.transport import ConnectionPort
 from computer_use.session import images, operations
 from computer_use_mcp.runtime import Runtime
 
+from regression.compatibility.global_input_fixtures import PrimitiveConnection
 from regression.test_held_drag import Recording
 
 
@@ -162,6 +166,66 @@ def test_successful_mcp_calls_keep_hold_until_explicit_release():
             assert transport.close_calls == 0
         assert [request.intent.kind for request in controller.actions] == ["drag_begin", "drag_move", "drag_end"]
         await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_mcp_receipt_publish_failure_retires_hold_without_a_public_handle(tmp_path):
+    async def scenario():
+        connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+        controller = session_controller(ConnectionPort(connection, HostPolicy()))
+        published = []
+
+        def send(event):
+            if "receipt" in event:
+                published.append(event["receipt"])
+                raise RuntimeError("host receipt publication failed")
+
+        runtime = Runtime(send, computer_factory=lambda: computer_for_controller(controller))
+        cancellation = ExecutionCancellation()
+        try:
+            result = await runtime.execute({
+                "executionId": 1,
+                "code": "try:\n    gesture = computer.begin_drag((20, 30))\nexcept Exception as error:\n"
+                        "    failure = error\n    raise",
+            }, cancellation=cancellation)
+            assert result.get("isError"), result
+            assert published
+            assert "gesture" not in runtime.task_namespace
+            failure = runtime.task_namespace["failure"]
+            assert "host receipt publication failed" in str(failure)
+            assert connection.session_identity is None
+            assert failure.action_receipt["intent"] == "drag_begin"
+            assert failure.action_receipt["status"] == "dispatched"
+            assert not runtime.executor._held_drags
+            assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+            cancellation.cancel()
+            await runtime.executor.drain(cancellation)
+            assert connection.session_identity is None
+        finally:
+            await runtime.close()
+
+    asyncio.run(scenario())
+
+
+def test_external_close_after_mcp_code_ends_retires_connection_when_real_guard_rejects(tmp_path):
+    async def scenario():
+        connection = PrimitiveConnection(tmp_path / "wire.jsonl", held_drag=True)
+        controller = session_controller(ConnectionPort(connection, HostPolicy()))
+        runtime = Runtime(lambda _event: None, computer_factory=lambda: computer_for_controller(controller))
+        try:
+            result = await runtime.execute({"executionId": 1, "code": "gesture = computer.begin_drag((20, 30))"})
+            assert not result.get("isError"), result
+            assert connection.session_identity is not None
+            with pytest.raises(RuntimeError, match="Tool execution ended. Command dispatch: not sent"):
+                await asyncio.to_thread(runtime.task_namespace["computer"].close)
+            assert connection.session_identity is None
+            assert controller._sdk_closed
+            assert id(controller) not in runtime.executor._resources
+            assert id(controller) not in runtime.executor._held_drags
+            assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+        finally:
+            await runtime.close()
 
     asyncio.run(scenario())
 

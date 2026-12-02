@@ -35,33 +35,30 @@ import Foundation
 
     @MainActor private final class Held {
         let id: String
-        let deadline: TimeInterval
+        var deadline: TimeInterval?
+        let timeout: TimeInterval
         let source: CGEventSource
         let group = Int64.random(in: 1...Int64(Int16.max))
         let releaseDesktop: () -> Void
         let post: (CGEvent) -> Void
+        let onEnded: (CGPoint) -> Void
         var point: CGPoint
         let origin: CGPoint
         var closing = false
-        var timer: Task<Void, Never>?
-        lazy var pair = PairedInput<CGEvent>(
-            source: source, post: post, canRelease: { true },
-            postRelease: { [weak self] event in
-                guard let self else { return }
-                event.location = self.point
-                event.timestamp = DispatchTime.now().uptimeNanoseconds
-                self.post(event)
-            })
+        let pair: NativeDragPair
 
-        init(request: Request, source: CGEventSource, deadline: TimeInterval,
-             releaseDesktop: @escaping () -> Void, post: @escaping (CGEvent) -> Void) {
+        init(request: Request, source: CGEventSource, releaseDesktop: @escaping () -> Void,
+             post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
+             onEnded: @escaping (CGPoint) -> Void) {
             id = request.id
             point = request.point!
             origin = request.point!
             self.source = source
-            self.deadline = deadline
+            timeout = Double(request.timeoutMs!) / 1000
             self.releaseDesktop = releaseDesktop
             self.post = post
+            self.onEnded = onEnded
+            pair = NativeDragPair(postRelease: postRelease)
         }
 
         func event(_ type: CGEventType, at point: CGPoint) throws -> CGEvent {
@@ -111,14 +108,15 @@ import Foundation
 
     func begin(parameters: [String: Any], source: CGEventSource, takeDesktop: () throws -> (() -> Void),
                check: () throws -> Void, onDispatch: () throws -> Void,
-               post: @escaping (CGEvent) -> Void, onPosted: () -> Void) async throws {
+               post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
+               onEnded: @escaping (CGPoint) -> Void = { _ in }, onPosted: () -> Void) async throws {
         _ = try admit(kind: "drag_begin", parameters: parameters, globalInput: true, writable: true)
         let request = try Request(kind: "drag_begin", parameters: parameters)
         // Construct the complete press/release pair before transferring the
         // lease or posting any input. Allocation failure has no desktop effect.
         var releaseDesktop: (() -> Void)?
-        let value = Held(request: request, source: source, deadline: now() + Double(request.timeoutMs!) / 1000,
-                         releaseDesktop: { releaseDesktop?() }, post: post)
+        let value = Held(request: request, source: source, releaseDesktop: { releaseDesktop?() },
+                         post: post, postRelease: postRelease, onEnded: onEnded)
         let move = try value.event(.mouseMoved, at: value.point)
         let down = try value.event(.leftMouseDown, at: value.point)
         let up = try value.event(.leftMouseUp, at: value.point)
@@ -126,25 +124,23 @@ import Foundation
         try check()
         releaseDesktop = try takeDesktop()
         held = value
-        let remaining = max(0, value.deadline - now())
-        value.timer = Task { @MainActor [weak self, weak value] in
-            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
-            guard let self, let value, self.held === value else { return }
-            self.stop()
-        }
         do {
             try onDispatch()
-            post(move)
+            try value.pair.send(move, post: post)
             onPosted()
             try await Task.sleep(for: .milliseconds(15))
             try checkHeld(value, check: check)
-            down.timestamp = DispatchTime.now().uptimeNanoseconds
-            try value.pair.press(down, release: up)
+            value.deadline = now() + value.timeout
+            try value.pair.press(down, release: up, timeout: value.timeout, post: post) { [weak self, weak value] in
+                Task { @MainActor in
+                    guard let self, let value, self.held === value else { return }
+                    self.stop()
+                }
+            }
             onPosted()
             try await Task.sleep(for: .milliseconds(12))
             try checkHeld(value, check: check)
-            tracking.timestamp = DispatchTime.now().uptimeNanoseconds
-            post(tracking)
+            try value.pair.send(tracking, post: post)
             onPosted()
         } catch {
             await finish(value)
@@ -184,9 +180,8 @@ import Foundation
             for (event, point) in events {
                 try await Task.sleep(for: .milliseconds(12))
                 try checkHeld(value, check: check)
+                try value.pair.send(event, post: value.post)
                 value.point = point
-                event.timestamp = DispatchTime.now().uptimeNanoseconds
-                value.post(event)
                 onPosted()
             }
         } catch {
@@ -212,13 +207,15 @@ import Foundation
 
     private func checkHeld(_ value: Held, check: () throws -> Void) throws {
         expire()
-        guard held === value, !value.closing else {
+        guard held === value, !value.closing, !value.pair.isClosed else {
             throw DriverError("drag gesture expired or was released", code: .staleTarget)
         }
         try check()
     }
 
-    private func expire() { if let held, now() >= held.deadline { stop() } }
+    private func expire() {
+        if let held, held.pair.isClosed || held.deadline.map({ now() >= $0 }) == true { stop() }
+    }
 
     /// Per-request failure closes the held pair, except when capture alone was
     /// revoked: explicit global input retains its independent permission.
@@ -231,11 +228,10 @@ import Foundation
     func stop() {
         guard let value = held, !value.closing else { return }
         value.closing = true
-        value.timer?.cancel()
-        value.timer = nil
-        try? value.pair.release() // Global delivery has no receiver liveness gate.
+        value.pair.release(post: value.post) // Global delivery has no receiver liveness gate.
+        value.onEnded(value.point)
         ending = Task { @MainActor [weak self] in
-            await value.pair.finish()
+            await value.pair.settle()
             value.releaseDesktop()
             guard let self, self.held === value else { return }
             self.lastEndedID = value.id

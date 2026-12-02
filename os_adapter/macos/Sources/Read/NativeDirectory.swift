@@ -824,9 +824,10 @@ import ApplicationServices
         var provider: [String: Any] = [
             "status": "permissionUnavailable", "attribute": NSNull(), "writeStatus": NSNull()
         ]
-        if profile == .visual {
+        if profile == .visual || RequestDiagnostics.observationBudget?.boundsAXReads == true {
             // This narrow contract avoids provider initialization and content
-            // reads. Window-level AX facts remain optional live evidence.
+            // opt-in writes. A short optional classification uses the provider
+            // already available; missing evidence falls back to window pixels.
             provider["status"] = "notRequested"
         } else if windowServices.trusted() {
             // Provider initialization is a platform operation, not window

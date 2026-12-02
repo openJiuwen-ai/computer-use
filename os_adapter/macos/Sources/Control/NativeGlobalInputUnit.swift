@@ -46,7 +46,11 @@ import CoreGraphics
                         device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                     event.post(tap: .cghidEventTap)
                     effect?.returned()
-                }, onPosted: posted)
+                }, postRelease: { event in event.post(tap: .cghidEventTap) },
+                onEnded: { [pointer = AgentPointer.current] point in
+                    pointer?.move(to: point, window: nil, dragging: false)
+                },
+                onPosted: posted)
         case "drag_move":
             try await drags.move(
                 parameters: operation.request.parameters, check: check, onDispatch: dispatched, onPosted: posted)

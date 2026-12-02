@@ -313,7 +313,7 @@ import ApplicationServices
         // The request already owns its absolute deadline. Preserve its local
         // encoding/final-check reserve once, proportionally to time actually
         // left; a fixed 200ms reserve used to discard every short observation.
-        let budget = retryBudget ?? ObservationBudget(
+        let budget = retryBudget ?? RequestDiagnostics.observationBudget ?? ObservationBudget(
             deadline: min(RequestDiagnostics.deadline ?? .infinity, startedAt + 5), startedAt: startedAt, clock: clock)
         let deadline = budget.collectionDeadline
         if childrenPage == nil, relationPage == nil, root.role == kAXWindowRole {
@@ -365,13 +365,26 @@ import ApplicationServices
         }
         func reading(_ element: AXUIElement) throws -> Bool {
             guard try reading() else { return false }
-            guard anchoredRoot != nil || branchDeadline != nil else { return true }
             let remaining = (branchDeadline ?? deadline) - clock()
+            // A short ordinary read also bounds each synchronous AX message;
+            // checking the deadline only between messages cannot stop a slow getter.
+            let ceiling = anchoredRoot != nil || branchDeadline != nil ? 0.045 : Double(AXMessaging.timeoutSeconds)
             guard remaining > 0,
-                AXMessaging.configure(element, timeout: Float(min(0.045, remaining))) == .success
+                AXMessaging.configure(element, timeout: Float(min(ceiling, remaining))) == .success
             else { return false }
             limitedProxies[ObjectIdentifier(element)] = element
             return true
+        }
+        func identityWithinBudget(_ element: AXUIElement) -> AXRead<ElementIdentity.Facts> {
+            guard let optional = RequestDiagnostics.observationBudget, optional.boundsAXReads else {
+                return readIdentity(element)
+            }
+            let started = clock()
+            let ceiling = anchoredRoot != nil || branchDeadline != nil ? 0.045 : Double(AXMessaging.timeoutSeconds)
+            let identityBudget = ObservationBudget(
+                deadline: min(optional.collectionDeadline, branchDeadline ?? deadline, started + ceiling),
+                startedAt: started, clock: clock, boundsAXReads: true)
+            return RequestDiagnostics.$observationBudget.withValue(identityBudget) { readIdentity(element) }
         }
         let displayFields = requested.filter(AXSubtreePrefetch.displayFields.contains)
         let subtree: AXSubtreePrefetch?
@@ -538,7 +551,7 @@ import ApplicationServices
                         identity = .invalid
                     } else {
                         let fallback = RequestDiagnostics.metrics?.start(.readIdentityFallback)
-                        let independent = try canRead() ? readIdentity(element) : .unavailable(.cannotComplete)
+                        let independent = try canRead() ? identityWithinBudget(element) : .unavailable(.cannotComplete)
                         fallback?.end()
                         identity = Self.reconcileSamples(sampled, independent)
                         identityConflict = identity == nil

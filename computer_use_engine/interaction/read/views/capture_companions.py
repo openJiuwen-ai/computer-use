@@ -22,6 +22,21 @@ SHARING_CONTROL_FIELDS = (
     "AXFocused", "AXModal", "AXSelectedText", "AXPlaceholderValue",
 )
 
+# Classification only avoids an incidental pixel read; it must leave the
+# requested image time to run. Native collectors share this soft allowance;
+# operation/RPC deadlines and cleanup retain their ordinary lifetimes.
+SHARING_CONTROL_BUDGET_MS = 100
+
+
+def sharing_control_context(item: SurfaceInfo, directory: NativeDirectory, principal: str | None) -> tuple:
+    """Record the current relationships that justify omitting this child's pixels."""
+    parent = next((row for row in directory["surfaces"] if row["window"] == item["parent"]), None)
+    return (
+        directory["session"], principal, directory.get("focusedWindow"), item["kind"], item["modal"],
+        item["parentState"], item["parent"], WindowIdentity.of(parent) if parent is not None else None,
+        item.get("node"), item.get("accessibility"),
+    )
+
 
 @dataclass(frozen=True)
 class CapturedSharingControl:

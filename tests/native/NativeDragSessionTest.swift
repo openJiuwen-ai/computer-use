@@ -14,13 +14,25 @@ enum WindowSharing {
 /// Real CoreGraphics events with a recording transport. Never posts to the
 /// user's desktop; exercises the production pair/session and protocol parser.
 @main struct NativeDragSessionTest {
+    final class EventLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded = [(CGEvent, TimeInterval)]()
+        var events: [CGEvent] { lock.withLock { recorded.map { $0.0 } } }
+        var times: [(CGEventType, TimeInterval)] { lock.withLock { recorded.map { ($0.0.type, $0.1) } } }
+        func append(_ event: CGEvent) {
+            lock.withLock { recorded.append((event.copy()!, ProcessInfo.processInfo.systemUptime)) }
+        }
+    }
+
     @MainActor final class Scene {
         let session: NativeDragSession
         let id = UUID().uuidString
         let source = CGEventSource(stateID: .privateState)!
-        var events = [CGEvent]()
+        let log = EventLog()
+        var events: [CGEvent] { log.events }
         var leasesTaken = 0
         var leasesReleased = 0
+        var leaseReturnTimes = [TimeInterval]()
         var dispatches = 0
         var accepted = 0
 
@@ -38,9 +50,16 @@ enum WindowSharing {
             parameters["timeoutMs"] = timeoutMs
             try await session.begin(
                 parameters: parameters, source: source,
-                takeDesktop: { self.leasesTaken += 1; return { self.leasesReleased += 1 } },
+                takeDesktop: {
+                    self.leasesTaken += 1
+                    return {
+                        self.leasesReleased += 1
+                        self.leaseReturnTimes.append(ProcessInfo.processInfo.systemUptime)
+                    }
+                },
                 check: { try Task.checkCancellation() }, onDispatch: { self.dispatches += 1 },
-                post: { self.events.append($0) }, onPosted: { self.accepted += 1 })
+                post: { self.log.append($0) }, postRelease: { [log] in log.append($0) },
+                onPosted: { self.accepted += 1 })
         }
         func move(x: Double, y: Double = 20.5) async throws {
             try await session.move(parameters: parameters(x: x, y: y), check: { try Task.checkCancellation() },
@@ -49,6 +68,13 @@ enum WindowSharing {
         func end(_ id: String? = nil) async throws -> Bool {
             try await session.end(parameters: ["gestureId": id ?? self.id],
                                   onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 })
+        }
+        func requireDeliverySettled() {
+            let ups = log.times.filter { $0.0 == .leftMouseUp }.map { $0.1 }
+            precondition(ups.count == leaseReturnTimes.count)
+            for (up, returned) in zip(ups, leaseReturnTimes) {
+                precondition(returned - up >= 0.025, "desktop lease returned before mouse-up delivery settled")
+            }
         }
     }
 
@@ -65,6 +91,9 @@ enum WindowSharing {
         try await requestLifetimeAndSharingStop()
         try await completedRequestDeadlineIsIgnored()
         try await absoluteTimer()
+        try await blockedMainActorDeadline()
+        try await deadlineRacesWithMoveAndRelease()
+        try await endedTimerCannotReleaseNextGesture()
         try await malformedRequests()
         try addressedEndpointContracts()
         print("NativeDragSession: held observation, adjustment, release, stale handles, TTL, cancellation and validation passed")
@@ -105,6 +134,7 @@ enum WindowSharing {
         let afterEnd = scene.events.count
         require(try await !scene.end())
         precondition(scene.events.count == afterEnd && scene.leasesReleased == 1)
+        scene.requireDeliverySettled()
     }
 
     @MainActor static func expiredAndStaleHandles() async throws {
@@ -137,6 +167,7 @@ enum WindowSharing {
         begin.cancel()
         do { try await begin.value; preconditionFailure("cancelled begin succeeded") } catch {}
         precondition(beginScene.downs == 1 && beginScene.ups == 1 && beginScene.leasesReleased == 1)
+        beginScene.requireDeliverySettled()
 
         let moveScene = Scene()
         try await moveScene.begin()
@@ -147,6 +178,7 @@ enum WindowSharing {
         precondition(moveScene.downs == 1 && moveScene.ups == 1 && moveScene.leasesReleased == 1)
         let lastDrag = moveScene.events.last { $0.type == .leftMouseDragged }!
         precondition(moveScene.events.last!.location == lastDrag.location)
+        moveScene.requireDeliverySettled()
 
         let shutdownScene = Scene()
         try await shutdownScene.begin()
@@ -155,6 +187,7 @@ enum WindowSharing {
         await shutdownScene.session.finish()
         await shutdownScene.session.finish()
         precondition(shutdownScene.ups == 1 && shutdownScene.leasesReleased == 1)
+        shutdownScene.requireDeliverySettled()
     }
 
     @MainActor static func absoluteTimer() async throws {
@@ -165,6 +198,72 @@ enum WindowSharing {
         try await Task.sleep(for: .milliseconds(350))
         precondition(scene.ups == 1 && scene.leasesReleased == 1, "move must not renew the absolute gesture TTL")
         require(try await !scene.end())
+    }
+
+    /// Models a synchronous AX call occupying MainActor longer than the TTL.
+    /// Only the event transport is observed; no input reaches the user's desktop.
+    @MainActor static func blockedMainActorDeadline() async throws {
+        let scene = Scene()
+        try await scene.begin(timeoutMs: 1_000)
+        blockMainActor(seconds: 1.65)
+        let times = scene.log.times
+        let down = times.first { $0.0 == .leftMouseDown }!.1
+        let up = times.first { $0.0 == .leftMouseUp }?.1
+        precondition(up != nil, "deadline mouse-up remained queued behind a synchronous AX read")
+        precondition(up! - down < 1.3, "absolute drag timeout exceeded while MainActor was blocked")
+        await scene.session.finish()
+        require(try await !scene.end())
+        precondition(scene.ups == 1 && scene.leasesReleased == 1,
+                     "deadline and explicit release must share exactly one mouse-up and lease return")
+        print("blocked MainActor: held \(up! - down) seconds, exactly one mouse-up")
+    }
+
+    static func blockMainActor(seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    @MainActor static func deadlineRacesWithMoveAndRelease() async throws {
+        for iteration in 0..<12 {
+            let log = EventLog()
+            let source = CGEventSource(stateID: .privateState)!
+            let pair = NativeDragPair(postRelease: { log.append($0) })
+            func event(_ type: CGEventType, x: Double) -> CGEvent {
+                CGEvent(mouseEventSource: source, mouseType: type,
+                        mouseCursorPosition: CGPoint(x: x, y: 20), mouseButton: .left)!
+            }
+            try pair.press(event(.leftMouseDown, x: 10), release: event(.leftMouseUp, x: 10),
+                           timeout: 0.010, post: log.append, onExpiry: {})
+            let release = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(8 + iteration % 5))
+                pair.release(post: log.append)
+            }
+            // Several sends deliberately compete with the independent deadline.
+            for step in 0..<6 {
+                try await Task.sleep(for: .milliseconds(2))
+                do { try pair.send(event(.leftMouseDragged, x: 11 + Double(step)), post: log.append) }
+                catch { break }
+            }
+            await release.value
+            await pair.settle()
+            pair.release(post: log.append)
+            let events = log.events
+            precondition(events.filter { $0.type == .leftMouseUp }.count == 1)
+            precondition(events.last?.type == .leftMouseUp, "dragged event appeared after terminal mouse-up")
+            precondition(events.last?.location == events.dropLast().last?.location,
+                         "mouse-up must use the last actually submitted point")
+        }
+    }
+
+    @MainActor static func endedTimerCannotReleaseNextGesture() async throws {
+        let scene = Scene()
+        try await scene.begin(timeoutMs: 1_000)
+        try await Task.sleep(for: .milliseconds(800))
+        require(try await scene.end())
+        let next = UUID().uuidString
+        try await scene.begin(timeoutMs: 1_000, id: next)
+        try await Task.sleep(for: .milliseconds(300))
+        precondition(scene.downs == 2 && scene.ups == 1 && scene.leasesReleased == 1,
+                     "the old absolute timer released a replacement gesture")
+        require(try await scene.end(next))
+        precondition(scene.ups == 2 && scene.leasesReleased == 2)
     }
 
     @MainActor static func requestLifetimeAndSharingStop() async throws {

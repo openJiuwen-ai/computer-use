@@ -1,10 +1,11 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Immutable request shapes for the native observation adapter."""
 
 from __future__ import annotations
 
+import math
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,6 +18,32 @@ if TYPE_CHECKING:
 
 
 preserve_window_refresh = ContextVar("preserve_window_refresh", default=False)
+_observation_deadline = ContextVar("optional_observation_deadline", default=None)
+
+
+@contextmanager
+def optional_observation_budget(timeout_ms: int) -> Iterator[None]:
+    """Share a soft collection allowance without shortening input/resource lifetimes."""
+    if type(timeout_ms) is not int or not 1 <= timeout_ms <= 120000:
+        raise ValueError("Invalid optional observation budget")
+    deadline = time.monotonic() + timeout_ms / 1000
+    previous = _observation_deadline.get()
+    token = _observation_deadline.set(min(previous, deadline) if previous is not None else deadline)
+    try:
+        yield
+    finally:
+        _observation_deadline.reset(token)
+
+
+def remaining_observation_budget_ms() -> int | None:
+    """Inspect messages carry the remaining soft budget; no RPC timer is cancelled."""
+    deadline = _observation_deadline.get()
+    if deadline is None:
+        return None
+    remaining = math.ceil((deadline - time.monotonic()) * 1000)
+    if remaining < 1:
+        raise TimeoutError("Optional observation collection budget exhausted")
+    return remaining
 
 
 @contextmanager
