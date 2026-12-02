@@ -15,6 +15,7 @@ def select_native_unit(operation, command, units):
     pointer = units.element_pointer if contract.get("elementPointer") is True else units.pointer
     keyboard = units.typed_text if contract.get("typedText") is True else units.keyboard
     unit = {
+        "global_input": units.global_input,
         "launch_application": units.launch,
         "native_text_edit": units.text,
         "native_action": units.action,

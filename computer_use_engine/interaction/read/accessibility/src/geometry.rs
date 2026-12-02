@@ -2,9 +2,11 @@
 
 //! Comparable read geometry. Missing bounds do not remove a native target.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{numbering::NodeId, value::Value};
+
+pub(crate) mod headings;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Box {
@@ -179,11 +181,11 @@ fn comparable_box(geometry: &Value, spaces: &Value, issues: &Restrictions<'_>) -
 
 pub(crate) type Geometry = HashMap<NodeId, Box>;
 
-pub(crate) fn collect_geometry(observation: &Value) -> Geometry {
-    let Some(nodes) = observation.get("nodes").and_then(Value::as_map) else { return HashMap::new(); };
-    let Some(spaces) = observation.get("coordinate_spaces") else { return HashMap::new(); };
+pub(crate) fn collect_bounds(observation: &Value) -> (Geometry,Geometry) {
+    let Some(nodes) = observation.get("nodes").and_then(Value::as_map) else { return Default::default(); };
+    let Some(spaces) = observation.get("coordinate_spaces") else { return Default::default(); };
     let issues = Restrictions::collect(observation.get("issues").and_then(Value::as_seq).unwrap_or_default());
-    if issues.all || issues.all_nodes || issues.all_spaces { return HashMap::new(); }
+    if issues.all || issues.all_nodes || issues.all_spaces { return Default::default(); }
 
     let ordinals: HashMap<_, _> = nodes.iter().enumerate().map(|(i, (token, _))| (token.as_str(), i)).collect();
     let mut excluded = vec![false; nodes.len()];
@@ -210,11 +212,209 @@ pub(crate) fn collect_geometry(observation: &Value) -> Geometry {
             }
         }
     }
-    nodes.iter().enumerate().filter_map(|(index, (token, node))| {
-        if excluded[index] || issues.nodes.contains(token.as_str()) { return None; }
-        let bounds = node.get("geometry")?.get("bounds")?;
-        comparable_box(bounds, spaces, &issues).map(|rect| (NodeId(index), rect))
-    }).collect()
+    let mut layout = Geometry::new();
+    let mut clipped = Geometry::new();
+    for (index,(token,node)) in nodes.iter().enumerate() {
+        if issues.nodes.contains(token.as_str()) { continue; }
+        if let Some(area) = node.get("geometry").and_then(|g| g.get("bounds")).and_then(|b| comparable_box(b, spaces,&issues)) {
+            let target = if excluded[index] { &mut clipped } else { &mut layout };
+            target.insert(NodeId(index),area);
+        }
+    }
+    (layout,clipped)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewportKind {
+    Window,
+    ScrollArea,
+}
+
+pub(crate) struct ViewportRange {
+    pub(crate) kind: ViewportKind,
+    pub(crate) inside: Vec<NodeId>,
+    pub(crate) outside: Vec<NodeId>,
+    pub(crate) intersects_edge: Vec<NodeId>,
+    pub(crate) unknown: Vec<NodeId>,
+    pub(crate) page_text: Vec<(NodeId, NodeId)>,
+}
+
+struct Clip {
+    owner: NodeId,
+    // One intersection per comparable coordinate space. None is a proven empty clip.
+    limits: Vec<(String, Option<Box>)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ClipPath {
+    page: Option<NodeId>,
+    clip: Option<usize>,
+    incomplete: bool,
+}
+
+impl ClipPath {
+    fn merge(self, other: Self) -> Self {
+        if self.clip == other.clip {
+            Self { clip: self.clip, page: self.page.filter(|page| Some(*page) == other.page), incomplete: self.incomplete || other.incomplete }
+        } else {
+            Self { clip: None, page: None, incomplete: true }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IncomingClips {
+    remaining: usize,
+    path: Option<ClipPath>,
+}
+
+impl IncomingClips {
+    fn admit(&mut self, path: ClipPath) {
+        self.path = Some(self.path.map_or(path, |prior| prior.merge(path)));
+    }
+}
+
+fn clip_kind(node: &Value) -> (bool, Option<ViewportKind>) {
+    let role = text(node, "role");
+    let modal = node.get("states").and_then(|state| state.get("modal")).and_then(Value::as_bool) == Some(true);
+    let floating = modal || matches!(role, Some("dialog" | "alert" | "sheet" | "popover" | "menu"));
+    match role {
+        Some("window") => (true, Some(ViewportKind::Window)),
+        Some("scroll_area") => (floating, Some(ViewportKind::ScrollArea)),
+        _ => (floating, None),
+    }
+}
+
+fn intersection(first: &Box, second: &Box) -> Option<Box> {
+    let x = first.x.max(second.x);
+    let y = first.y.max(second.y);
+    let width = first.right().min(second.right()) - x;
+    let height = first.bottom().min(second.bottom()) - y;
+    (width > 0.0 && height > 0.0).then(|| Box { space: first.space.clone(), x, y, width, height })
+}
+
+fn document_page(node: &Value) -> bool {
+    match text(node, "role") {
+        Some("page") => true,
+        Some("unknown") => node.get("supplements").and_then(Value::as_seq).unwrap_or_default().iter()
+            .any(|item| text(item, "key") == Some("provider.role") && text(item, "value") == Some("AXPage")),
+        _ => false,
+    }
+}
+
+/// Apply the reported bounds of windows and scroll areas along confirmed
+/// source edges. These are geometric relationships, not screen occlusion
+/// or input eligibility. An overlay starts its own clipping path.
+pub(crate) fn viewport_ranges(
+    observation: &Value,
+    geometry: &Geometry,
+    other_bounds: &Geometry,
+    members: &[NodeId],
+) -> BTreeMap<NodeId, ViewportRange> {
+    let Some(nodes) = observation.get("nodes").and_then(Value::as_map) else { return BTreeMap::new(); };
+    let admitted: HashMap<_, _> = members.iter().filter_map(|&id| nodes.get(id.0).map(|(key, _)| (key.as_str(), id))).collect();
+    let mut links = HashSet::new();
+    let mut incoming: HashMap<_, IncomingClips> = members.iter().map(|&id| (id, IncomingClips::default())).collect();
+    for &id in members {
+        let Some((_, node)) = nodes.get(id.0) else { continue; };
+        let Some(relations) = node.get("relations").and_then(Value::as_map) else { continue; };
+        for (_, relation) in relations {
+            if !matches!(text(relation, "evidence"), Some("reported" | "verified")) { continue; }
+            let targets = relation.get("targets").and_then(Value::as_seq).unwrap_or_default();
+            let target = |token: &Value| token.as_str().and_then(|token| admitted.get(token)).copied();
+            match text(relation, "kind") {
+                Some("parent") => {
+                    for token in targets {
+                        if let Some(owner) = target(token) {
+                            links.insert((owner, id));
+                        } else {
+                            incoming.get_mut(&id).expect("admitted member").admit(ClipPath::default());
+                        }
+                    }
+                }
+                Some("children") => links.extend(targets.iter().filter_map(target).map(|child| (id, child))),
+                _ => {}
+            }
+        }
+    }
+
+    let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
+    for (parent, child) in links {
+        children.entry(parent).or_default().push(child);
+        incoming.get_mut(&child).expect("admitted child").remaining += 1;
+    }
+    let mut pending: Vec<_> = members.iter().copied().filter(|id| incoming[id].remaining == 0).collect();
+
+    let mut clips: Vec<Clip> = Vec::new();
+    let mut ranges = BTreeMap::new();
+    while let Some(id) = pending.pop() {
+        let mut path = incoming[&id].path.unwrap_or_default();
+        let Some((_, node)) = nodes.get(id.0) else { continue; };
+        let (surface, kind) = clip_kind(node);
+        if surface {
+            path = ClipPath::default();
+        }
+        let bounds = geometry.get(&id).or_else(|| other_bounds.get(&id));
+        if let Some(parent) = path.clip.map(|index| &clips[index]) {
+            let range: &mut ViewportRange = ranges.get_mut(&parent.owner).expect("known clip owner");
+            let comparable = bounds.and_then(|b| parent.limits.iter().find(|(space, _)| *space == b.space)
+                .and_then(|(_, clip)| clip.as_ref().map(|clip| (b, clip))));
+            if parent.limits.iter().any(|(_, clip)| clip.is_none())
+                || comparable.is_some_and(|(b, clip)| clip.intersection_area(b) == 0.0) {
+                range.outside.push(id);
+            } else if let Some((bounds, clip)) = comparable.filter(|_| !path.incomplete && parent.limits.len() == 1) {
+                if clip.contains(bounds) {
+                    range.inside.push(id);
+                    if let Some(page) = path.page {
+                        if range.kind == ViewportKind::ScrollArea && geometry.contains_key(&id) && text(node, "role") == Some("static_text")
+                            && geometry.get(&page).is_some_and(|frame| frame.contains(bounds)) {
+                            range.page_text.push((page, id));
+                        }
+                    }
+                } else {
+                    range.intersects_edge.push(id);
+                }
+            } else {
+                range.unknown.push(id);
+            }
+        }
+        if document_page(node) { path.page = Some(id); }
+        if let Some(kind) = kind {
+            path.page = None;
+            let mut limits = path.clip.map(|i| clips[i].limits.clone()).unwrap_or_default();
+            if let Some(bounds) = bounds {
+                if let Some((_, clip)) = limits.iter_mut().find(|(space, _)| *space == bounds.space) {
+                    *clip = clip.as_ref().and_then(|outer| intersection(outer, bounds));
+                } else {
+                    limits.push((bounds.space.clone(), Some(bounds.clone())));
+                }
+            } else {
+                path.incomplete = true;
+            }
+            path.clip = Some(clips.len());
+            clips.push(Clip { owner: id, limits });
+            ranges.insert(id, ViewportRange { kind, inside: Vec::new(), outside: Vec::new(),
+                intersects_edge: Vec::new(), unknown: Vec::new(), page_text: Vec::new() });
+        }
+        for child in children.remove(&id).into_iter().flatten() {
+            let parent = incoming.get_mut(&child).expect("admitted child");
+            parent.admit(path);
+            parent.remaining -= 1;
+            if parent.remaining == 0 {
+                pending.push(child);
+            }
+        }
+    }
+    for range in ranges.values_mut() {
+        for ids in [&mut range.inside, &mut range.intersects_edge, &mut range.outside, &mut range.unknown] {
+            ids.sort_unstable();
+        }
+        range.page_text.sort_by(|(p, a), (q, b)| p.cmp(q)
+            .then_with(|| geometry[a].y.total_cmp(&geometry[b].y))
+            .then_with(|| geometry[a].x.total_cmp(&geometry[b].x))
+            .then_with(|| a.cmp(b)));
+    }
+    ranges
 }
 
 /// The caller selects this cue only for the compact public macOS window view.
@@ -287,8 +487,10 @@ mod tests {
                 "child":{"geometry":{"bounds":{"space":"s","x":0,"y":0,"width":1,"height":1}}}
             }
         }"#);
-        let boxes = collect_geometry(&capture);
+        let boxes = collect_bounds(&capture).0;
         assert_eq!(boxes.len(), 1);
         assert!(boxes.contains_key(&NodeId(0)));
     }
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/geometry.rs"));
 }

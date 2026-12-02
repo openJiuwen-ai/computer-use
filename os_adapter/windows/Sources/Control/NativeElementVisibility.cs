@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
+using UIA = NativeUIA;
 
 namespace ComputerUse.Windows
 {
@@ -28,12 +29,26 @@ namespace ComputerUse.Windows
                 var window = (NativeWindowRecord)selected.Native;
                 var node = windows.Node((string)target["node"], (string)target["surface"], r);
                 var viewport = ScrollViewport(node, selected.WindowBounds, r, true);
-                if (viewport == null)
-                    throw new Failure("input_unavailable", "the original element has no observed scroll viewport; no wheel or requested click sent");
-                bool horizontal;
-                int amount = NativeElementVisibility.Wheel(selected.Bounds, viewport, out horizontal);
+                bool horizontal = false;
+                int amount = selected.Bounds == null || viewport == null ? 0 :
+                    NativeElementVisibility.Wheel(selected.Bounds, viewport, out horizontal);
                 if (amount == 0)
+                {
+                    // A virtual item may have no bounds or report bounds in the viewport while still offscreen.
+                    // Its own ScrollItem is an addressed reveal operation; arbitrary wheel direction is not.
+                    if (RevealWithScrollItem(node, window, target, within, r, ref effect))
+                    {
+                        double settle = Math.Min(until, Wire.Now + 400);
+                        do
+                        {
+                            selected = Element(target, within, r);
+                            if (!selected.VisibilityDeferred || Wire.Now >= settle)
+                                break;
+                            r.Wait(20);
+                        } while (true);
+                    }
                     break;
+                }
                 var point = new NativePointerPoint(viewport.X + viewport.NativeWidth / 2,
                                                    viewport.Y + viewport.NativeHeight / 2);
                 var hit = Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
@@ -57,7 +72,7 @@ namespace ComputerUse.Windows
                 var next = Element(target, within, r);
                 if (effect != null)
                     effect.Observation = next.VisibilityDeferred ? "unavailable" : "confirmed";
-                moved |= next.Bounds != null &&
+                moved |= next.Bounds != null && selected.Bounds != null &&
                          (next.Bounds.X != selected.Bounds.X || next.Bounds.Y != selected.Bounds.Y);
                 selected = next;
             }
@@ -71,6 +86,27 @@ namespace ComputerUse.Windows
                     ? "the original element made viewport progress but is still outside the bounded preparation; no requested click sent"
                     : "the original element did not become visible during bounded scroll preparation; no requested click sent");
             }
+        }
+
+        bool RevealWithScrollItem(NativeNodeRecord node, NativeWindowRecord window, Dictionary<string, object> target,
+                                  string[] within, Request r, ref NativePreparationEffect effect)
+        {
+            var pattern = NativePointerProperty.Read(() =>
+            {
+                object value;
+                return node.Element.TryGetCurrentPattern(ScrollItemPattern.Pattern, out value) ? value : null;
+            }, r) as UIA.IUIAutomationScrollItemPattern;
+            if (pattern == null)
+                return false;
+            NativeUiaBoundary.SameWindow(window, new NativeUiaBoundary(windows).Validate(target, within, r), r);
+            r.Check();
+            effect = r.ClickPreparation == null ? null : r.ClickPreparation.Preparing("scrollIntoView");
+            r.Effect = true;
+            pattern.ScrollIntoView();
+            if (effect != null)
+                effect.Dispatch = "dispatched";
+            Native.NoteVisualInput();
+            return true;
         }
 
         NativeCaptureGeometry ScrollViewport(NativeNodeRecord node, NativeCaptureGeometry fallback, Request r,

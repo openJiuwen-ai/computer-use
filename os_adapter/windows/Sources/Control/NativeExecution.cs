@@ -14,7 +14,8 @@ namespace ComputerUse.Windows
         static readonly string[] ObjectCapabilities = { "nativeBoundContracts",  "nativeUnitReadinessV2",
                                                         "nativeActionIntents",   "nativeWindowScope",
                                                         "nativeTextReplacement", "desktopCoordination",
-                                                        "nativeClickPipelineV1" };
+                                                        "nativeClickPipelineV1", "nativeClickPipelineV3", "nativeIntentEvidenceV1",
+                                                        "nativeActionIntentOffersV1" };
         internal string[] Capabilities
         {
             get {
@@ -24,7 +25,13 @@ namespace ComputerUse.Windows
                     .Concat(pointer != null && pointer.SupportsElements ? new[] { "nativeElementPointer" }
                                                                         : new string[0])
                     .Concat(pointer != null && pointer.SupportsDesktop ? new[] { "nativeDesktopInput" } : new string[0])
-                    .Concat(SupportsGlobalKeyboard ? new[] { "nativeGlobalInput" } : new string[0])
+                    .Concat(new[] { "nativeGlobalInputIntentsV1" })
+                    .Concat(desktopKeyboard != null || SupportsGlobalPointer ? new[] { "nativeGlobalInput" } : new string[0])
+                    .Concat(desktopKeyboard == null ? new string[0] : new[] { "nativeGlobalInput:key" })
+                    .Concat(desktopKeyboard != null && desktopKeyboard.SupportsText ? new[] { "nativeGlobalInput:insert" } : new string[0])
+                    .Concat(desktopKeyboard != null && desktopKeyboard.SupportsPaste ? new[] { "nativeGlobalInput:paste" } : new string[0])
+                    .Concat(SupportsGlobalPointer ? new[] { "nativeGlobalInput:click", "nativeGlobalInput:scroll",
+                                                           "nativeGlobalInput:drag", "nativePointLocation" } : new string[0])
                     .Concat(currentReceiver == null ? new string[0] : new[] { "nativeCurrentReceiver" })
                     .Concat(scroll == null ? new string[0] : new[] { "nativeScrollPattern" })
                     .ToArray();
@@ -39,11 +46,18 @@ namespace ComputerUse.Windows
         readonly NativePointer pointer;
         readonly NativeScroll scroll;
         readonly INativeCurrentReceiverProvider currentReceiver;
-        bool SupportsGlobalKeyboard
+        bool SupportsGlobalPointer
         {
-            get {
-                return desktopKeyboard != null && desktopKeyboard.SupportsPaste;
-            }
+            get { return pointer != null && pointer.SupportsGlobal; }
+        }
+
+        internal object LocatePoint(Dictionary<string, object> target, object pixel, Request r)
+        {
+            if (!SupportsGlobalPointer)
+                throw new Failure("unsupported_operation", "point location is unavailable");
+            var point = pointer.Locate(target, pixel, r);
+            r.Check();
+            return Wire.Obj("point", Wire.Obj("x", point.X, "y", point.Y));
         }
         internal NativeExecution(INativeObjectProvider provider, NativeKeyboard keyboard = null,
                                  NativePointer pointer = null, NativeScroll scroll = null,
@@ -69,9 +83,12 @@ namespace ComputerUse.Windows
         {
             if (NativeBinding.IsGlobal(target))
             {
-                if (!SupportsGlobalKeyboard || !new[] { "key", "insert", "paste" }.Contains((string)intent["kind"]))
-                    throw new Failure("unsupported_operation", "Windows raw global input supports key, insert and paste");
-                desktopKeyboard.ValidateIntent(intent);
+                string kind = (string)intent["kind"];
+                if (SupportsGlobalPointer && new[] { "click", "scroll", "drag" }.Contains(kind))
+                    NativePointer.ValidateParameters(intent, true);
+                else if (desktopKeyboard != null && new[] { "key", "insert", "paste" }.Contains(kind))
+                    desktopKeyboard.ValidateIntent(intent);
+                else throw new Failure("unsupported_operation", "the requested Windows desktop input is unavailable");
             }
             else if (pointer != null && (NativePointer.Intent(intent, target) || pointer.ElementIntent(intent, target)))
                 pointer.Validate(intent, target);
@@ -158,7 +175,7 @@ namespace ComputerUse.Windows
             if (NativePointer.Intent(operation.Intent, target) && pointer != null)
                 return pointer.Inspect(operation, target, within, r);
             if ((string)operation.Intent["kind"] == "scroll" && scroll != null)
-                return scroll.Inspect(operation, target, within, r);
+                return InspectElementScroll(operation, target, within, r);
             if (KeyboardIntent(operation.Intent) && keyboard != null)
             {
                 var keyboardFacts = Wire.Object(keyboard.Inspect(operation, target, within, r));
@@ -185,7 +202,8 @@ namespace ComputerUse.Windows
                         operation.Contracts.Add(contract.Id, contract);
                         var primitive =
                             Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "object", "globalInput", "no", "supported", "yes",
-                                     "readiness", "yes", "pending", new string[0], "backgroundPreparation", "no");
+                                     "readiness", "yes", "pending", new string[0], "backgroundPreparation", "no",
+                                     "preparationOptions", new string[0]);
                         keyboardFacts["primitives"] =
                             Wire.Array(keyboardFacts["primitives"]).Concat(new[] { primitive }).ToArray();
                     }
@@ -218,8 +236,10 @@ namespace ComputerUse.Windows
                     var options = Wire.Object(operation.Intent["parameters"]);
                     bool ordinary = (!options.ContainsKey("button") || (string)options["button"] == "left") &&
                                     (!options.ContainsKey("count") || Convert.ToInt32(options["count"]) == 1);
-                    if (!ordinary || error.Code != "input_unavailable")
+                    bool missingClickGeometry = operation.ClickV1 && error.Code == "observation_unavailable";
+                    if (!ordinary || (error.Code != "input_unavailable" && !missingClickGeometry))
                         throw;
+                    r.Check();
                     pointerUnavailable = error.Message;
                     // Geometry absence may leave an independent object action.
                     // No pointer input or focus preparation has been sent.
@@ -246,35 +266,49 @@ namespace ComputerUse.Windows
             // Button/Hyperlink/SplitButton with Invoke+Expand stays physical.
             bool primaryExpansion =
                 hasExpansion && (originalRole == "ControlType.ComboBox" || originalRole == "ControlType.MenuItem");
-            bool semanticOcclusion = false;
-            if (occludedThisInspection)
+            var parameters = Wire.Object(operation.Intent["parameters"]);
+            bool plainClick = operation.ClickV1 && target["node"] != null && target["capture"] == null &&
+                              (!parameters.ContainsKey("button") || (string)parameters["button"] == "left") &&
+                              (!parameters.ContainsKey("count") || Convert.ToInt32(parameters["count"]) == 1) &&
+                              (!parameters.ContainsKey("pointerOnly") || !(bool)parameters["pointerOnly"]);
+            string primaryAction = null;
+            if (plainClick && (occludedThisInspection || operation.ActionIntentOffers || operation.ClickEquivalence && primaryExpansion))
             {
                 if (hasExpansion)
                 {
                     var expansion = provider as INativeExpansionObjectProvider;
                     if (primaryExpansion && expansion != null)
                     {
-                        state = expansion.ReadExpansion(target, within, r);
+                        NativeObjectState expanded = null;
+                        try { expanded = expansion.ReadExpansion(target, within, r); }
+                        catch (Failure error)
+                        {
+                            if (error.Code != "input_unavailable" && error.Code != "unsupported_operation")
+                                throw;
+                        }
+                        catch (COMException) { /* The optional pattern could not be sampled. */ }
                         r.Check();
-                        semanticOcclusion =
+                        if (expanded != null) state = expanded;
+                        if (expanded != null &&
                             state.Role == originalRole &&
                             (state.Role == "ControlType.ComboBox" || state.Role == "ControlType.MenuItem") &&
                             state.CollapsedExpansion == true && state.Enabled == true && state.ActionsComplete &&
-                            state.Actions.Count(action => action == "ExpandCollapse.Expand") == 1;
+                            state.Actions.Count(action => action == "ExpandCollapse.Expand") == 1)
+                            primaryAction = "ExpandCollapse.Expand";
                     }
                 }
-                else
-                    semanticOcclusion =
-                        new[] { "ControlType.Button", "ControlType.Hyperlink", "ControlType.SplitButton",
+                else if (state.Enabled == true && NativeClickAction.DefaultToggle(state))
+                    primaryAction = "Toggle.Toggle";
+                else if (new[] { "ControlType.Button", "ControlType.Hyperlink", "ControlType.SplitButton",
                                 "ControlType.ComboBox", "ControlType.MenuItem" }
                             .Contains(state.Role) &&
                         state.Enabled == true && state.ActionsComplete &&
-                        state.Actions.Count(action => action == "Invoke.Invoke") == 1;
-                if (!semanticOcclusion)
+                        state.Actions.Count(action => action == "Invoke.Invoke") == 1 &&
+                        (!operation.ActionIntentOffers || NativeClickAction.UnambiguousInvoke(state)))
+                    primaryAction = "Invoke.Invoke";
+                if (occludedThisInspection && primaryAction == null && !operation.ActionIntentOffers)
                 {
-                    // An original primary Expand cannot silently become raw
-                    // Invoke after expansion evidence changes. Require a physical click
-                    // for this inspected mechanism instead of changing its primary action.
+                    // Older clients consume a physical preference across the full action catalog.
                     foreach (var current in currentPointers)
                     {
                         var offer = current.Click;
@@ -297,19 +331,21 @@ namespace ComputerUse.Windows
             string kind = (string)operation.Intent["kind"];
             Action<string, string, bool?> declare = (unit, action, supported) =>
             {
+                if (operation.ClickV1 && unit == "native_action" && !plainClick)
+                    return;
                 var contract = new NativeInputContract { Id = "primitive:" + Guid.NewGuid().ToString("N"),
                                                          Target = new Dictionary<string, object>(target),
                                                          Within = (string[])within.Clone(),
                                                          Unit = unit,
                                                          Action = action,
+                                                         ActionIntent = operation.ActionIntentOffers && action != null ? kind : null,
                                                          Role = state.Role,
                                                          SelectionInsert = kind == "replace" ? state.SelectionReplacement : null,
                                                          ExplicitAction = kind == "action" };
-                contract.FixedClickChoice =
-                    operation.ClickV1 && semanticOcclusion &&
-                    (primaryExpansion ? action == "ExpandCollapse.Expand" : action == "Invoke.Invoke");
-                contract.RequireCollapsedExpansion = contract.FixedClickChoice && action == "ExpandCollapse.Expand";
-                if (contract.FixedClickChoice)
+                bool qualifiedAction = operation.ClickV1 && primaryAction != null && action == primaryAction;
+                contract.RequireCollapsedExpansion = qualifiedAction && action == "ExpandCollapse.Expand";
+                contract.FixedClickChoice = qualifiedAction && (occludedThisInspection || operation.ActionIntentOffers);
+                if (qualifiedAction && occludedThisInspection)
                     contract.ClickTargetCondition =
                         currentPointers
                             .First(current => current.Pointer.Occlusion != null &&
@@ -326,6 +362,9 @@ namespace ComputerUse.Windows
                                     "backgroundPreparation", "no");
                 if (action != null)
                     item["action"] = Wire.Obj("name", action, "description", action);
+                if (operation.ActionIntentOffers && kind == "openMenu" &&
+                    action == "ExpandCollapse.Expand" && state.Enabled == true)
+                    item["satisfiesIntent"] = "openMenu";
                 if (operation.ClickV1)
                 {
                     contract.Click = new NativeClickOffer("windows.uia." + action, "semantic", "object_action",
@@ -336,8 +375,12 @@ namespace ComputerUse.Windows
                                                               ? null
                                                               : "The selected UIA action is not currently enabled.",
                                                           new string[0]);
-                    item["click"] = contract.Click.WireValue();
+                    var click = contract.Click.WireValue();
+                    if (operation.ClickEquivalence)
+                        click["equivalence"] = qualifiedAction ? "elementClick" : "fallbackOnly";
+                    item["click"] = click;
                 }
+                else item["preparationOptions"] = new string[0];
 
                 primitives.Add(item);
             };
@@ -349,6 +392,15 @@ namespace ComputerUse.Windows
                 if (state.ExactAction == null || state.ExactAction.Name != explicitAction)
                     throw new Failure("input_unavailable", "the requested exact UIA action evidence was not returned");
                 declare("native_action", explicitAction, state.ExactAction.Available);
+            }
+            else if (operation.ActionIntentOffers)
+            {
+                string action = NativeClickAction.Select(state, kind == "openMenu");
+                // A known foreign-root obstruction only admits an independently
+                // certified original primary action. Never publish an ambiguous
+                // semantic fallback and ask another route to veto it.
+                if (action != null && (!occludedThisInspection || action == primaryAction))
+                    declare("native_action", action, true);
             }
             else if (state.ActionsComplete)
                 foreach (string action in state.Actions)
@@ -410,6 +462,53 @@ namespace ComputerUse.Windows
             return result;
         }
 
+        object InspectElementScroll(NativeWriteOperation operation, Dictionary<string, object> target, string[] within, Request r)
+        {
+            bool wheelAllowed = r.GlobalInputAllowed && pointer != null && pointer.ElementIntent(operation.Intent, target);
+            if (!wheelAllowed) return scroll.Inspect(operation, target, within, r);
+            // A provider can omit or fail its ScrollPattern query while the original point remains usable.
+            object sampled;
+            try { sampled = NativePointerProperty.Read(() => scroll.Inspect(operation, target, within, r), r); }
+            catch (Failure error)
+            {
+                if (error.Code != "input_unavailable" || r.Effect || r.Dispatched) throw;
+                r.Check();
+                sampled = null;
+            }
+            if (sampled == null)
+            {
+                if (operation.UnavailableScrollPattern != null && operation.UnavailableScrollPattern.ContainingViewport != null)
+                    throw new Failure("input_unavailable", "the selected scroll item's viewport could not be rechecked");
+                return pointer.Inspect(operation, target, within, r);
+            }
+            var pattern = Wire.Object(sampled);
+            var declared = Wire.Object(Wire.Array(pattern["primitives"])[0]);
+            if ((string)declared["readiness"] == "yes" && operation.UnavailableScrollPattern == null)
+                return pattern;
+
+            // This candidate uses the same retained node, scope and window. No input is sent while locating it.
+            try
+            {
+                var wheel = Wire.Object(pointer.Inspect(operation, target, within, r));
+                var scrollContract = operation.Contracts[(string)declared["id"]];
+                if (scrollContract.ContainingViewport != null)
+                {
+                    var offered = Wire.Object(Wire.Array(wheel["primitives"])[0]);
+                    var wheelPlan = operation.Contracts[(string)offered["id"]].Pointer;
+                    string direction = Wire.Str(Wire.Object(operation.Intent["parameters"]), "direction");
+                    wheelPlan.CheckScrollViewport = request => scroll.RequireWheelViewport(scrollContract, direction, request);
+                }
+                pattern["primitives"] = Wire.Array(pattern["primitives"]).Concat(Wire.Array(wheel["primitives"])).ToArray();
+                pattern["input"] = wheel["input"];
+            }
+            catch (Failure e)
+            {
+                if (e.Code != "input_unavailable") throw;
+                pattern["unavailableReason"] = e.Message;
+            }
+            return pattern;
+        }
+
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r,
                                 string operationId = null, long? step = null)
         {
@@ -421,7 +520,8 @@ namespace ComputerUse.Windows
                     throw new Failure("stale_target", "global input cannot change the original session scope");
                 if (kind != "global_input" || !Equals(command["primitiveId"], "global") || (bool)command["foreground"])
                     throw new Failure("invalid_request", "global input has no object contract or foreground preparation");
-                return desktopKeyboard.Execute(operation, command, r);
+                return SupportsGlobalPointer && new[] { "click", "scroll", "drag" }.Contains((string)operation.Intent["kind"])
+                    ? pointer.ExecuteGlobal(operation, r) : desktopKeyboard.Execute(operation, command, r);
             }
             if (operation.ClickV1)
                 return clicks.Execute(operation, command, r, operationId, step);

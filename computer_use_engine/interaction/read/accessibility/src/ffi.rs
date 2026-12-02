@@ -15,13 +15,14 @@ use pyo3::{
 use super::{
     capture::{CaptureError, ReadCapture},
     compact::{CompactBranch, CompactError, CompactSnapshot},
+    delivery_budget::{DeliveryBudget, DeliveryInterrupted},
     diff::DisplayOptions,
     disclosure::groups::WindowContext,
     facts::{query::{self, Query}, FactsError, FactsFailureKind},
     legacy::LegacySnapshot,
     numbering::{PartAliases, SessionAliases},
-    projection::{recursion::{ProjectionBudget, ProjectionStage}, ProjectionOptions},
-    publication::{self, loading, lookup, menu, progress, view, Binding, CapturedText, Continuation, ExpectedPage, PublicationError},
+    projection::ProjectionOptions,
+    publication::{self, loading, lookup, menu, progress, recovery, view, Binding, CapturedText, Continuation, ExpectedPage, PublicationError},
     render::details::DetailSource,
     value::{SemanticTree, Value},
     wire,
@@ -161,6 +162,24 @@ fn checkpoint(callback: Option<&Py<PyAny>>) -> Result<(), BoundaryError> {
         Python::attach(|py| callback.call0(py)).map_err(BoundaryError)?;
     }
     Ok(())
+}
+
+fn run_delivery<T>(
+    callback: Option<&Py<PyAny>>, deliver: impl FnOnce(&mut DeliveryBudget<'_>) -> PyResult<T>,
+) -> PyResult<T> {
+    let Some(callback) = callback else { return deliver(&mut DeliveryBudget::default()) };
+    let mut error = None;
+    let mut poll = || {
+        checkpoint(Some(callback)).map_err(|BoundaryError(cause)| {
+            error = Some(cause);
+            DeliveryInterrupted
+        })
+    };
+    let result = deliver(&mut DeliveryBudget::new(Some(&mut poll)));
+    match error {
+        Some(error) => Err(error),
+        None => result,
+    }
 }
 
 #[derive(FromPyObject)]
@@ -309,16 +328,20 @@ impl NativeReadFrame {
         py.detach(|| -> PyResult<NativeReadCapture> {
             if let Some(body) = body {
                 let modified = wire::decode_json(body).map_err(|error| facts_error(error.into()))?;
-                if query.has_semantic_urls {
-                    semantic = Some(query::collect(&modified).map_err(facts_error)?);
-                } else {
-                    let original = match original {
-                        Some(original) => original,
-                        None => wire::decode_json(diagnostic).map_err(|error| facts_error(error.into()))?,
-                    };
-                    let modified = replace_callback_nodes(original, modified)
-                        .ok_or_else(|| PyValueError::new_err("Native read diagnostic changed indexed node identities"))?;
-                    query.replace_properties(query::collect(&modified).map_err(facts_error)?);
+                // Ordinary callbacks can inspect the wire data without editing
+                // it. The same graph has already passed native admission.
+                if !callback_unchanged(original.as_ref(), &modified, query.has_semantic_urls) {
+                    if query.has_semantic_urls {
+                        semantic = Some(query::collect(&modified).map_err(facts_error)?);
+                    } else {
+                        let original = match original {
+                            Some(original) => original,
+                            None => wire::decode_json(diagnostic).map_err(|error| facts_error(error.into()))?,
+                        };
+                        let modified = replace_callback_nodes(original, modified)
+                            .ok_or_else(|| PyValueError::new_err("Native read diagnostic changed indexed node identities"))?;
+                        query.replace_properties(query::collect(&modified).map_err(facts_error)?);
+                    }
                 }
             }
             let capture = ReadCapture::from_query(query, semantic, scope_kind, features).map_err(capture_error)?;
@@ -356,6 +379,36 @@ fn collect_read_queries(value: &Value) -> Result<(Query, Option<Query>), FactsEr
     let query = query::collect_wire(value)?;
     let semantic = query.has_semantic_urls.then(|| query::collect(value)).transpose()?;
     Ok((query, semantic))
+}
+
+fn callback_unchanged(original: Option<&Value>, modified: &Value, full: bool) -> bool {
+    let Some(before) = original.and_then(|value| if full { Some(value) } else { value.get("nodes") }) else {
+        return false;
+    };
+    // Ordered maps and typed numbers are significant to native evidence.
+    // Keep the walk off the call stack for deeply nested native values.
+    let mut pending = vec![(before, modified)];
+    while let Some((left, right)) = pending.pop() {
+        match (left, right) {
+            (Value::Float(left), Value::Float(right)) => {
+                if left.to_bits() != right.to_bits() { return false; }
+            }
+            (Value::Seq(left), Value::Seq(right)) => {
+                if left.len() != right.len() { return false; }
+                pending.extend(left.iter().zip(right));
+            }
+            (Value::Map(left), Value::Map(right)) => {
+                if left.len() != right.len() { return false; }
+                for ((left_key, left_value), (right_key, right_value)) in left.iter().zip(right) {
+                    if left_key != right_key { return false; }
+                    pending.push((left_value, right_value));
+                }
+            }
+            _ if left != right => return false,
+            _ => (),
+        }
+    }
+    true
 }
 
 fn replace_callback_nodes(mut original: Value, modified: Value) -> Option<Value> {
@@ -511,6 +564,25 @@ impl NativeReadCapture {
         menu::complete_content(&self.capture.snapshot, node)
     }
 
+    fn recovery_parent(&self, clicked_node: &str) -> Option<&str> {
+        if self.backend() != "macos" { return None; }
+        recovery::recovery_parent(&self.capture.snapshot, clicked_node)
+    }
+
+    fn added_recovery_child<'a>(&self, after: &'a Self, parent: &str) -> Option<&'a str> {
+        if self.backend() != "macos" || after.backend() != self.backend()
+            || after.session() != self.session() || self.surface().is_none()
+            || after.surface() != self.surface()
+        {
+            return None;
+        }
+        recovery::added_recovery_child(&self.capture.snapshot, &after.capture.snapshot, parent)
+    }
+
+    fn has_recovery_parent(&self, child: &str, parent: &str) -> bool {
+        self.backend() == "macos" && recovery::has_recovery_parent(&self.capture.snapshot, child, parent)
+    }
+
     fn selected_click_target(&self, node: &str) -> Option<&str> {
         view::selected_click_target(&self.capture.snapshot, node)
     }
@@ -530,14 +602,6 @@ impl NativeReadCapture {
     fn new_local_menu(&self, after: &Self, target: &str, root: &str, published: Vec<String>) -> bool {
         let published: HashSet<_> = published.iter().map(String::as_str).collect();
         menu::new_local_menu(&self.capture.snapshot, &after.capture.snapshot, target, root, &published).is_some()
-    }
-
-    fn sharing_control_signature(&self, root: &str) -> Option<(&str, &str)> {
-        menu::sharing_control_signature(&self.capture.snapshot, root)
-    }
-
-    fn capture_companion_evidence(&self, root: &str) -> Option<(&str, &str)> {
-        menu::capture_companion_evidence(&self.capture.snapshot, root)
     }
 
     fn resolve_observed(
@@ -677,10 +741,8 @@ impl NumberedReadCapture {
         &self, py: Python<'_>, checkpoint: Option<Py<PyAny>>, observer: Option<Py<PyAny>>,
     ) -> PyResult<Vec<&str>> {
         let mut events = Vec::new();
-        let recursion = Some(ProjectionBudget::capture(py, ProjectionStage::Numbering)?);
         let visible = py.detach(|| self.capture.capture.preview_projected_traced_checked(
             &self.aliases, &self.semantic, observer.as_ref().map(|_| &mut events),
-            recursion,
             || self::checkpoint(checkpoint.as_ref()),
         ));
         if let Some(observer) = observer {
@@ -701,17 +763,12 @@ impl NumberedReadCapture {
         let window = window.map(|(window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed)| {
             WindowContext { window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed }
         });
-        let geometric = compact && public_api && share_descriptions;
-        let quiet_windows_context = geometric && self.capture.capture.part().scope_kind == Some("window")
-            && text(&self.capture.capture.snapshot.observation, "backend") == Some("windows")
-            && window.as_ref().is_some_and(|window| window.scope_confirmed);
-        let recursion = Some(ProjectionBudget::capture(py, ProjectionStage::Publication)?);
+        let geometric = compact && public_api;
         let prepared = py.detach(|| {
             let prepared = self.capture.capture.prepare_projected_checked(
                 &self.aliases, Arc::clone(&self.semantic),
                 ProjectionOptions {
                     compact, public_api, share_descriptions, trace, defer_visual_composition: geometric,
-                    recursion,
                     ..ProjectionOptions::default()
                 },
                 || self::checkpoint(checkpoint.as_ref()),
@@ -723,22 +780,35 @@ impl NumberedReadCapture {
                 Ok(PreparedRead::Legacy(LegacySnapshot::new(prepared)))
             }
         })?;
-        Ok(NativePrepared { prepared, recovery_prefix, compact, public_api, quiet_windows_context })
+        Ok(NativePrepared { prepared, recovery_prefix, compact, public_api, public_render: Default::default() })
     }
 }
 
 #[pyclass(frozen, module = "computer_use.interaction.read.accessibility._ax_read")]
 pub(super) struct NativePrepared {
     prepared: PreparedRead,
+    public_render: std::sync::OnceLock<delivery::NativeRendered>,
     recovery_prefix: usize,
     compact: bool,
     public_api: bool,
-    quiet_windows_context: bool,
 }
 
 enum PreparedRead {
     Compact(CompactSnapshot),
     Legacy(LegacySnapshot),
+}
+
+impl NativePrepared {
+    fn model_render(&self, budget: &mut crate::delivery_budget::DeliveryBudget<'_>) -> PyResult<&delivery::NativeRendered> {
+        if self.public_render.get().is_none() {
+            let rendered = match &self.prepared {
+                PreparedRead::Compact(compact) => delivery::render(compact, false, budget)?,
+                PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, false, budget)?,
+            };
+            let _ = self.public_render.set(rendered);
+        }
+        Ok(self.public_render.get().expect("completed compact render"))
+    }
 }
 
 #[pymethods]
@@ -765,20 +835,29 @@ impl NativePrepared {
         }
     }
 
-    fn comparison(&self, py: Python<'_>, scope: Vec<Option<String>>, indent: i64, details: bool) -> PyResult<delivery::NativeCurrent> {
-        py.detach(|| match &self.prepared {
-            PreparedRead::Compact(compact) => delivery::comparison(compact, scope, indent, details, self.quiet_windows_context),
+    #[pyo3(signature = (scope, indent, details, checkpoint=None, used_note_lines=0))]
+    fn comparison(
+        &self, py: Python<'_>, scope: Vec<Option<String>>, indent: i64, details: bool, checkpoint: Option<Py<PyAny>>, used_note_lines: usize,
+    ) -> PyResult<delivery::NativeCurrent> {
+        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
+            PreparedRead::Compact(compact) if !details => delivery::public_comparison(compact, scope, indent, self.model_render(budget)?, used_note_lines, budget),
+            PreparedRead::Compact(compact) => delivery::comparison(compact, scope, indent, details, budget),
+            PreparedRead::Legacy(legacy) if !details && !legacy.has_uncompressed_preparation() => {
+                delivery::legacy_model_comparison(legacy, scope, indent, self.model_render(budget)?, used_note_lines, budget)
+            }
             PreparedRead::Legacy(legacy) => delivery::legacy_comparison(legacy, scope, indent, DisplayOptions {
                 compact: self.compact, public_api: self.public_api, details,
-            }),
-        })
+            }, budget),
+        }))
     }
 
-    fn render(&self, py: Python<'_>, details: bool) -> PyResult<delivery::NativeRendered> {
-        py.detach(|| match &self.prepared {
-            PreparedRead::Compact(compact) => delivery::render(compact, details),
-            PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, details),
-        })
+    #[pyo3(signature = (details, checkpoint=None))]
+    fn render(&self, py: Python<'_>, details: bool, checkpoint: Option<Py<PyAny>>) -> PyResult<delivery::NativeRendered> {
+        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
+            _ if !details => Ok(self.model_render(budget)?.clone()),
+            PreparedRead::Compact(compact) => delivery::render(compact, details, budget),
+            PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, details, budget),
+        }))
     }
 
     fn inline_child_refs(&self) -> PyResult<Vec<&str>> {
@@ -796,7 +875,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NumberedReadCapture>()?;
     module.add_class::<NativePrepared>()?;
     delivery::register(module)?;
-    module.add("NATIVE_READ_CONTRACT", 1)?;
     module.add("NATIVE_READ_CALLBACK_CONTRACT", 1)?;
     module.add_function(wrap_pyfunction!(open_read_frame, module)?)?;
     module.add_function(wrap_pyfunction!(open_read_envelope, module)?)

@@ -3,6 +3,15 @@
 import AppKit
 import ApplicationServices
 
+struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvertible {
+    let code = FailureCode.inputUnavailable
+    let description = "the original element has no visible point or exposure in its original window"
+
+    func recovery(in context: NativeClickRecoveryContext) -> NativeClickRecovery {
+        context.prepared ? .refreshCandidate : .refreshWithinScope
+    }
+}
+
 /// QUERY: sample geometry and readiness of the selected pointer delivery only.
 @MainActor enum SampleNativeClickPreparationPass {
     static func needed(_ offer: NativeClickContract, pointerReady: Bool, foreground: Bool) -> Bool {
@@ -24,7 +33,19 @@ import ApplicationServices
             point = try pointer.point(plan.pointer!.start!)
         case .element(let unit):
             let viewport = try afterPreparation ? nil : unit.viewport()
-            if let exposure = viewport?.exposure {
+            if let viewport, plan.offer.admission == .ready, plan.offer.routeFamily == "macos.windowDirected.v1",
+                unit.member == nil, unit.logicalWindow == nil, unit.qtComboChoice == nil,
+                unit.exposedButtonCandidate == nil, unit.textGroupPoint == nil, unit.interiorCandidate == nil,
+                viewport.parentPath != nil, viewport.clipped.isEmpty, viewport.exposure == nil
+            {
+                // The element and its physical window still match. This
+                // particular directed geometry cannot supply any click point.
+                try unit.pointerUnit(mapping: viewport.mapping).validateWindowIdentity()
+                try BackgroundEvents.requirePointerRoute(window: viewport.mapping)
+                try RequestDiagnostics.checkCancellation()
+                throw NativeClickViewportLost()
+            }
+            if let exposure = viewport?.exposure, unit.exposedButtonCandidate == nil, unit.textGroupPoint == nil {
                 pointer = unit.exposurePointerUnit(exposure)
                 point = exposure.point
                 // Exposure addresses a passive wheel receiver. A click/key

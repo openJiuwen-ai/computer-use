@@ -4,14 +4,14 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     alignment::{cmp, same_row, LayoutItem},
-    block_key, field_text, ordered_ancestry, reading_scope, role,
+    block_key, field_text, reading_scope, role,
     scopes::{
-        add_compatible_edge, comparable_members, external_flow, linked_members, native_edges, owners, stable_order,
+        comparable_members, document_flow_scope, linked_members, owners,
+        stable_order,
     },
     seq, source_partition, truth, union, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, NodeId,
     Result, Value,
 };
-use crate::projection::ProjectionNode;
 
 pub(crate) struct RowUnit {
     pub(crate) target_ref: NodeId,
@@ -84,22 +84,6 @@ pub(crate) fn inline_unit_refs(key: BlockId, plan: &GeometricPlan) -> Option<Vec
     (owned.len() == sources.len() && owned == roles.keys().copied().collect()).then_some(sources)
 }
 
-pub(crate) fn single_line(node: &ProjectionNode) -> bool {
-    [
-        "name",
-        "description",
-        "value",
-        "help",
-        "placeholder",
-        "selectedText",
-        "fullDescription",
-        "valueDescription",
-        "rangeDescription",
-    ]
-    .iter()
-    .all(|name| field_text(node, name).is_none_or(|value| !value.contains(['\n', '\r', '\t', '|'])))
-}
-
 pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricContext<'_>) -> Option<RowUnit> {
     let sources = inline_unit_refs(key, plan)?;
     let scope = reading_scope(plan, context, *sources.first()?);
@@ -113,10 +97,7 @@ pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricCo
         let node = context.projection.node(id)?;
         let evidence = plan.evidence.get(&id)?;
         if evidence.boundary && !path
-            || evidence.incomplete
             || evidence.hidden
-            || !path && ordered_ancestry(plan, context, id, true, true)
-            || !single_line(node)
             || matches!(
                 field_text(node, "subrole"),
                 Some("close" | "minimize" | "zoom" | "fullscreen")
@@ -229,7 +210,7 @@ pub(crate) fn local_parent(
     if parent.visual_unit
         || matches!(
             parent.layout,
-            "records" | "record-blocks" | "record-path" | "compact-list" | "chain" | "inline" | "visual-row"
+            "records" | "logical-records" | "record-blocks" | "record-path" | "inline" | "visual-row" | "sequence"
         )
         || matches!(parent.kind, "table" | "collection" | "record")
         || parent.children.len() < minimum
@@ -247,10 +228,9 @@ pub(crate) fn local_parent(
     };
     matches!(
         role(node),
-        "window" | "sheet" | "group" | "splitGroup" | "tabPanel" | "scrollArea" | "navigation"
+        "window" | "sheet" | "group" | "splitGroup" | "tabPanel" | "scrollArea" | "navigation" | "webArea"
+            | "application" | "unknown"
     ) && (!truth(node.field("layoutGroups")) || prepared_rows(parent, plan, context).is_some())
-        && !ordered_ancestry(plan, context, id, true, true)
-        && !evidence.incomplete
         && !evidence.hidden
 }
 
@@ -294,26 +274,17 @@ pub(crate) fn row_geometry(
             bounds: unit.bounds,
         })
         .collect();
-    same_row(&items, plan, require_order)
+    same_row(&items, require_order)
 }
 
 fn flush(
     owner: BlockId,
-    parent: &Block,
     pending: &mut Vec<BlockId>,
     assembled: &mut Vec<BlockId>,
     plan: &mut GeometricPlan,
     context: &GeometricContext<'_>,
 ) -> Result<()> {
-    let units: Vec<_> = pending.iter().filter_map(|&id| row_unit(id, plan, context)).collect();
-    let roles: HashSet<_> = units
-        .iter()
-        .filter_map(|unit| context.projection.node(unit.target_ref).map(role))
-        .collect();
-    let visual = pending
-        .iter()
-        .any(|&key| plan.block(key).is_some_and(|block| block.visual_unit));
-    if pending.len() < 2 || parent.kind != "field" && !(roles.len() > 1 || roles.contains("staticText") || visual) {
+    if pending.len() < 2 {
         assembled.append(pending);
     } else {
         let key = block_key(plan, "visual-row", owner, pending)?;
@@ -321,12 +292,12 @@ fn flush(
         row.layout = "visual-row";
         row.origin = "visual";
         assembled.push(plan.insert(row));
-        let refs = units
+        let refs = plan.block_sources(*assembled.last().unwrap())
             .iter()
-            .filter_map(|unit| {
+            .filter_map(|&id| {
                 context
                     .projection
-                    .node(unit.target_ref)
+                    .node(id)
                     .map(|node| node.reference.as_str())
             })
             .collect::<Vec<_>>()
@@ -356,29 +327,39 @@ pub(super) fn group_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_
             .collect();
         let mut output = Vec::new();
         let mut run = Vec::new();
+        let mut previous: Option<Box> = None;
         for &key in &parent.children {
             let child = plan.block(key).ok_or(GeometryError::MissingBlock(key))?;
-            if parent.label_ref.is_some() && child.primary_ref == parent.label_ref
-                || row_unit(key, plan, context).is_none()
-            {
-                flush(owner, &parent, &mut run, &mut output, plan, context)?;
+            let unit = if parent.label_ref.is_some() && child.primary_ref == parent.label_ref {
+                None
+            } else {
+                row_unit(key, plan, context)
+            };
+            let Some(unit) = unit else {
+                flush(owner, &mut run, &mut output, plan, context)?;
                 output.push(key);
+                previous = None;
                 continue;
-            }
+            };
             if let Some(last) = run.last() {
-                if !rows.is_empty() && rows.get(last) != rows.get(&key) {
-                    flush(owner, &parent, &mut run, &mut output, plan, context)?;
+                // A common vertical span is required for a row. Ignore
+                // the expensive full group checks for ordinary columns.
+                let disjoint = previous.as_ref().is_some_and(|bounds| {
+                    bounds.bottom() <= unit.bounds.y || unit.bounds.bottom() <= bounds.y
+                });
+                if disjoint || (!rows.is_empty() && rows.get(last) != rows.get(&key)) {
+                    flush(owner, &mut run, &mut output, plan, context)?;
+                } else {
+                    let candidates: Vec<_> = run.iter().copied().chain(std::iter::once(key)).collect();
+                    if !row_geometry(&candidates, plan, context, false) {
+                        flush(owner, &mut run, &mut output, plan, context)?;
+                    }
                 }
             }
-            if !run.is_empty() {
-                let test: Vec<_> = run.iter().copied().chain(std::iter::once(key)).collect();
-                if !row_geometry(&test, plan, context, false) {
-                    flush(owner, &parent, &mut run, &mut output, plan, context)?;
-                }
-            }
+            previous = Some(unit.bounds);
             run.push(key);
         }
-        flush(owner, &parent, &mut run, &mut output, plan, context)?;
+        flush(owner, &mut run, &mut output, plan, context)?;
         if output != parent.children {
             plan.block_mut(owner).unwrap().children = output;
         }
@@ -396,35 +377,63 @@ fn order_children(
         return keys.to_vec();
     }
     let owners = owners(plan, keys);
-    let Some(mut edges) = native_edges(keys, &owners, &plan.relations) else {
-        return keys.to_vec();
-    };
-    if let Some(measured) = (geometry && !linked_members(&owners, plan, context))
+    let Some(measured) = (geometry
+        && !linked_members(&owners, plan, context))
         .then(|| comparable_members(keys, plan, context))
         .flatten()
+    else {
+        return keys.to_vec();
+    };
+    vertical_order(keys, &measured)
+}
+
+fn vertically_precedes(before: &Box, after: &Box) -> bool {
+    after.y - before.bottom() >= 0.25 * before.height.min(after.height) && before.horizontal_overlap(after) >= 0.6
+}
+
+fn vertical_order(keys: &[BlockId], measured: &HashMap<BlockId, Box>) -> Vec<BlockId> {
+    if keys
+        .windows(2)
+        .all(|pair| measured[&pair[0]].y <= measured[&pair[1]].y)
     {
-        let overlap = keys.iter().enumerate().any(|(i, key)| {
-            keys[i + 1..]
-                .iter()
-                .any(|other| measured[key].intersection_area(&measured[other]) > 0.0)
-        });
-        if !overlap {
-            let mut vertical = keys.to_vec();
-            vertical.sort_by(|a, b| cmp(measured[a].y, measured[b].y));
-            for (i, before) in vertical.iter().enumerate() {
-                let first = &measured[before];
-                for after in &vertical[i + 1..] {
-                    let second = &measured[after];
-                    if first.horizontal_overlap(second) >= 0.6
-                        && second.y - first.bottom() >= 0.25 * first.height.min(second.height)
-                    {
-                        add_compatible_edge(&mut edges, *before, *after);
-                    }
-                }
+        // Adding forward edges preserves the existing stable topological order.
+        return keys.to_vec();
+    }
+    let mut vertical = keys.to_vec();
+    vertical.sort_by(|a, b| cmp(measured[a].y, measured[b].y));
+    if vertical
+            .windows(2)
+            .all(|pair| vertically_precedes(&measured[&pair[0]], &measured[&pair[1]]))
+    {
+        // Consecutive gaps certify non-overlap and the chain already implies
+        // every other forward edge. A column needs no pairwise graph.
+        return vertical;
+    }
+    let mut overlapping = HashSet::new();
+    for (i, key) in vertical.iter().enumerate() {
+        let first = &measured[key];
+        for other in vertical[i + 1..]
+            .iter()
+            .take_while(|other| measured[other].y < first.bottom())
+        {
+            if first.intersection_area(&measured[other]) > 0.0 {
+                overlapping.extend([*key, *other]);
             }
         }
     }
-    stable_order(keys, &edges).expect("compatible geometric and native precedence")
+    let mut weak = Vec::new();
+    for (i, before) in vertical
+        .iter()
+        .enumerate()
+        .filter(|(_, key)| !overlapping.contains(key))
+    {
+        for after in &vertical[i + 1..] {
+            if !overlapping.contains(after) && vertically_precedes(&measured[before], &measured[after]) {
+                weak.push((*before, *after));
+            }
+        }
+    }
+    stable_order(keys, &weak).expect("strict vertical geometry is acyclic")
 }
 
 pub(super) fn order_regions(plan: &mut GeometricPlan, context: &GeometricContext<'_>) {
@@ -448,7 +457,7 @@ pub(super) fn order_regions(plan: &mut GeometricPlan, context: &GeometricContext
         let scope = reading_scope(plan, context, first);
         if !plan.same_region(&refs)
             || refs.iter().any(|&ref_id| {
-                ordered_ancestry(plan, context, ref_id, true, true) || reading_scope(plan, context, ref_id) != scope
+                reading_scope(plan, context, ref_id) != scope
             })
         {
             continue;
@@ -460,7 +469,15 @@ pub(super) fn order_regions(plan: &mut GeometricPlan, context: &GeometricContext
                     .is_some_and(|member| bounds.contains(&member))
             })
         });
-        let ordered = order_children(&block.children, plan, context, block.label_ref.is_none() && inside);
+        let ordered_children = block.primary_ref
+            .and_then(|id| context.projection.node(id))
+            .is_some_and(|node| matches!(role(node),
+                "list" | "outline" | "table" | "row" | "cell" | "column"
+                    | "menu" | "menuBar" | "toolbar" | "tabGroup"
+            )) || document_flow_scope(plan, context, id);
+        let ordered = order_children(
+            &block.children, plan, context, !ordered_children && block.label_ref.is_none() && inside,
+        );
         if ordered != block.children {
             let decision = format!("interface-reading-order:{}", block.key);
             plan.block_mut(id).unwrap().children = ordered;
@@ -488,18 +505,14 @@ pub(super) fn order_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_
             continue;
         };
         let owners = owners(plan, keys);
-        if external_flow(&owners, &plan.relations) {
+        let direction = super::evidence::row_direction(plan, owners.keys().copied());
+        if direction == super::evidence::ReadingDirection::Source {
             continue;
         }
-        let Some(mut edges) = native_edges(keys, &owners, &plan.relations) else {
-            continue;
-        };
         let mut horizontal = keys.clone();
         horizontal.sort_by(|a, b| cmp(measured[a].x, measured[b].x));
-        for pair in horizontal.windows(2) {
-            add_compatible_edge(&mut edges, pair[0], pair[1]);
-        }
-        let ordered = stable_order(keys, &edges).expect("compatible row order");
+        if direction == super::evidence::ReadingDirection::RightToLeft { horizontal.reverse(); }
+        let ordered = horizontal;
         if ordered != *keys {
             let decision = format!("geometric-row-order:{}", block.key);
             plan.block_mut(id).unwrap().children = ordered;

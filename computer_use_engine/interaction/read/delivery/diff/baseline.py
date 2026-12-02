@@ -29,27 +29,43 @@ class ComparisonTree:
     handle: object
 
     @classmethod
-    def capture(cls, tree: DisplayTree, *, checkpoint=None):
-        baseline = _comparison_trees.get(tree)
+    def capture(cls, tree: DisplayTree, *, checkpoint=None, used_note_lines=0):
+        cached = _comparison_trees.get(tree) or {}
+        baseline = cached.get(used_note_lines)
         if baseline is None:
-            baseline = cls(tree.scope, native_current_tree(tree, checkpoint=checkpoint).baseline())
-            _comparison_trees.set(tree, baseline)
+            current = native_current_tree(tree, checkpoint=checkpoint, used_note_lines=used_note_lines)
+            baseline = cls(tree.scope, current.baseline())
+            cached[used_note_lines] = baseline
+            _comparison_trees.set(tree, cached)
         return baseline
 
     def to_data(self):
         return self.handle.to_data()
 
 
-def native_current_tree(tree: DisplayTree, *, checkpoint=None):
-    current = _current_trees.get(tree)
+def native_current_tree(tree: DisplayTree, *, checkpoint=None, used_note_lines=0):
+    cached = _current_trees.get(tree) or {}
+    current = cached.get(used_note_lines)
     if current is None:
         if checkpoint is not None:
             checkpoint()
-        current = tree.prepared.handle.comparison(tree.scope, tree.indent, tree.details)
+        options = {"used_note_lines": used_note_lines} if used_note_lines else {}
+        current = tree.prepared.handle.comparison(
+            tree.scope, tree.indent, tree.details, checkpoint=checkpoint, **options
+        )
         if checkpoint is not None:
             checkpoint()
-        _current_trees.set(tree, current)
+        cached[used_note_lines] = current
+        _current_trees.set(tree, cached)
     return current
+
+
+def scoped_note_offsets(trees, *, used_note_lines=0, checkpoint=None):
+    """Each tree inherits the note slots consumed by the preceding full trees."""
+    for tree in trees:
+        yield tree, used_note_lines
+        current = native_current_tree(tree, checkpoint=checkpoint, used_note_lines=used_note_lines)
+        used_note_lines += current.note_lines()
 
 
 @dataclass(frozen=True)
@@ -57,10 +73,11 @@ class ComparisonDocument:
     trees: tuple[ComparisonTree, ...]
 
     @classmethod
-    def capture(cls, document: DisplayDocument, *, checkpoint=None):
+    def capture(cls, document: DisplayDocument, *, checkpoint=None, used_note_lines=0):
+        parts = (part for part in document.parts if isinstance(part, DisplayTree))
         return cls(tuple(
-            ComparisonTree.capture(part, checkpoint=checkpoint)
-            for part in document.parts if isinstance(part, DisplayTree)
+            ComparisonTree.capture(tree, checkpoint=checkpoint, used_note_lines=offset)
+            for tree, offset in scoped_note_offsets(parts, used_note_lines=used_note_lines, checkpoint=checkpoint)
         ))
 
     def measure(self, measurement: DocumentSize) -> int:

@@ -3,7 +3,7 @@
 import ApplicationServices
 import Foundation
 
-/// Read short text whose provider exposes a character range but an empty AXValue.
+/// Read short range-backed text when the provider supplies no scalar text value.
 /// Each getter consumes the collection budget; no selection or input is changed.
 @MainActor enum AXTextContentReader {
     static let maximumUnits = 4096
@@ -40,7 +40,10 @@ import Foundation
         _ element: AXUIElement, values: [String: Any], failures: [String: Any], api: API = API(),
         withinBudget: () throws -> Bool
     ) throws -> [[String: Any]] {
-        guard values["AXValue"] as? String == "", failures["AXValue"] == nil, failures["AXNumberOfCharacters"] == nil,
+        let valueState = (failures[kAXValueAttribute] as? [String: Any])?["state"] as? String
+        let missingValue = values[kAXValueAttribute] == nil && ["absent", "unsupported"].contains(valueState)
+        let emptyValue = values[kAXValueAttribute] as? String == "" && failures[kAXValueAttribute] == nil
+        guard missingValue || emptyValue, failures["AXNumberOfCharacters"] == nil,
             values["AXSubrole"] as? String != kAXSecureTextFieldSubrole,
             values["AXSubrole"] is String
                 || ["absent", "unsupported"].contains(

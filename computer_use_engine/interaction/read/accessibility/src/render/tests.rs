@@ -49,11 +49,9 @@ fn preserves_full_and_incremental_rendering_boundaries() {
                 ..RenderedSection::default()
             }),
             RenderedPart::Text("\n\n".to_owned()),
-            RenderedPart::Literal {
-                full: "Full note".to_owned(),
-                incremental: "Diff note".to_owned(),
-            },
+            RenderedPart::Text("Observation note".to_owned()),
         ],
+        model_notes: Default::default(),
         details: "entire detail".to_owned(),
         detail_supplement: Some("detail supplement".to_owned()),
         content_directory: Some(("Directory".to_owned(), "Payload".to_owned())),
@@ -82,7 +80,7 @@ fn preserves_full_and_incremental_rendering_boundaries() {
     ];
     assert_eq!(
         document(&parts, &snapshots, None).unwrap(),
-        "Directory\n\nPayload\n\nApp: B\nTree: full\nWindow\n0 pane\n1 first\n2 second\n3 third\n\nFull note\n\tdetail supplement\nCaptured details available."
+        "Directory\n\nPayload\n\nApp: B\nTree: full\nWindow\n0 pane\n1 first\n2 second\n3 third\n\nObservation note\n\tdetail supplement\nCaptured details available."
     );
 
     let delta = TreeDelta::new(
@@ -100,9 +98,11 @@ fn preserves_full_and_incremental_rendering_boundaries() {
     };
     assert_eq!(
         document(&parts, &snapshots, Some(&plan)).unwrap(),
-        "App: A\nTree: diff\nWindow\nRemoved element IDs: 7\nNot observed in this read: 8, 9\n 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nDiff note\nFull tree for this scope:\n\tdetail supplement\nCaptured details available."
+        "App: A\nTree: diff\nWindow\nRemoved element IDs: 7\nNot observed in this read: 8, 9\n 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nObservation note\nFull tree for this scope:\n\tdetail supplement\nCaptured details available."
     );
 }
+
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/render.rs"));
 
 fn v(value: &str) -> Value {
     Value::Text(value.to_owned())
@@ -262,7 +262,7 @@ fn projected_lines_preserve_value_paragraphs_focus_and_action_uncertainty() {
         compact: true,
         ..LineOptions::default()
     };
-    let render = render_projection(&projection, &options).unwrap();
+    let render = render_projection(&projection, &options, &mut Default::default()).unwrap();
     assert_eq!(
         render.section.text,
         concat!(
@@ -348,7 +348,7 @@ fn geometric_row_preserves_independent_target_and_region_context() {
     plan.block_mut(toolbar).unwrap().children = vec![row];
     let plan = plan.freeze().unwrap();
     let options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
-    let rendered = render_geometric(&plan, &projection, &atoms, &options).unwrap().section;
+    let rendered = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
     assert_eq!(
         rendered.text,
         "0 window Demo\n\tToolbar: 1 toolbar Tools\n\t\t2 button Open | 3 button 保存"

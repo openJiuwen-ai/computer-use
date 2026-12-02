@@ -98,7 +98,8 @@ import ApplicationServices
         guard
             let anchor = try NativeCellEditorEvidence.capture(
                 owner: node(focus, children: 1, geometry: true), table: node(table),
-                region: node(region, children: 64, selected: true), window: window, pid: pid, same: { CFEqual($0, $1) })
+                region: node(region, children: 64, selected: true), window: window, pid: pid,
+                windowOrigin: position(window), same: { CFEqual($0, $1) })
         else { return nil }
         return Self(anchor: anchor)
     }
@@ -108,13 +109,15 @@ import ApplicationServices
             state.window.map({ CFEqual($0, anchor.window) }) == true, let current = state.focus,
             !CFEqual(current, anchor.owner), let root = AXAccess.element(current, kAXParentAttribute)
         else { return nil }
+        let owner = try Self.node(anchor.owner, children: 1, geometry: true)
+        let windowOrigin = owner.frame == anchor.frame || confirmed != nil ? nil : Self.position(anchor.window)
         guard
             let proof = try NativeCellEditorEvidence.prove(
-                anchor, owner: Self.node(anchor.owner, children: 1, geometry: true), table: Self.node(anchor.table),
+                anchor, owner: owner, table: Self.node(anchor.table),
                 region: Self.node(anchor.region, children: 64, selected: true),
                 root: Self.node(root, children: 2, selected: true, geometry: confirmed == nil, origin: true),
                 editor: Self.node(current, geometry: confirmed == nil, origin: true), retained: confirmed,
-                same: { CFEqual($0, $1) })
+                windowOrigin: windowOrigin, same: { CFEqual($0, $1) })
         else { return nil }
         try RequestDiagnostics.checkCancellation()
         let application = AXUIElementCreateApplication(anchor.pid)
@@ -125,6 +128,35 @@ import ApplicationServices
         // check. The registry owns any cross-call association, not this adapter.
         confirmed = proof
         return proof
+    }
+
+    /// During a window move, consecutive AX frame reads can describe different
+    /// animation frames. Wait only for the same new editor under this cell's region.
+    /// The ordinary ownership proof must pass before the unread suffix can continue.
+    func settleMovingEditor(
+        _ initial: NativeReceiverSnapshot, failure: NativeReceiverContinuity.Lost,
+        resample: () throws -> NativeReceiverSnapshot, validate: (inout NativeReceiverSnapshot) throws -> Void
+    ) async throws {
+        guard let editor = initial.focus, let oldPosition = anchor.windowOrigin,
+            let now = Self.position(anchor.window), oldPosition != now,
+            initial.window.map({ CFEqual($0, anchor.window) }) == true,
+            AXAccess.read(editor, kAXRoleAttribute).value as? String == kAXTextAreaRole,
+            let root = AXAccess.element(editor, kAXParentAttribute),
+            !anchor.siblings.contains(where: { CFEqual($0, root) }),
+            AXAccess.element(root, kAXParentAttribute).map({ CFEqual($0, anchor.region) }) == true,
+            confirmed.map({ CFEqual($0.root, root) && CFEqual($0.editor, editor) }) != false
+        else { throw failure }
+        let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.30)
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            try await Task.sleep(for: .milliseconds(16))
+            try RequestDiagnostics.checkCancellation()
+            var next = try resample()
+            guard next.focus.map({ CFEqual($0, editor) }) == true,
+                AXAccess.element(editor, kAXParentAttribute).map({ CFEqual($0, root) }) == true else { throw failure }
+            do { try validate(&next); return }
+            catch is NativeReceiverContinuity.Lost { continue }
+        }
+        throw failure
     }
 
     /// QUERY: retain only the exact already-established editor through a

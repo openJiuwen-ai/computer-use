@@ -197,6 +197,7 @@ fn format_error(error: TextError) -> ReadError {
         TextError::Invalid("nonfinite literal") => "Out of range float values are not JSON compliant",
         TextError::Unsupported("binary JSON value") => "Cannot serialize bytes",
         TextError::Invalid(detail) | TextError::Unsupported(detail) => detail,
+        TextError::Interrupted => "delivery interrupted",
     };
     ReadError(detail.to_owned())
 }
@@ -826,11 +827,21 @@ fn make_node(
             value = Cow::Owned(Value::Bool(*state));
             Some(*field)
         } else if let Some(
-            state @ ("enabled" | "focused" | "focusable" | "selected" | "selectable" | "modal" | "busy" | "visible"
+            state @ ("enabled" | "focused" | "focusable" | "selected" | "selectable" | "editable" | "modal" | "busy" | "visible"
             | "showing"),
         ) = key.strip_prefix("states.")
         {
             Some(state)
+        } else if key == "states.expanded"
+            && metadata.field_sources.and_then(|sources| sources.get(key)).and_then(Value::as_str)
+                == Some("ExpandCollapse.ExpandCollapseState")
+            && matches!(original.as_str(), Some("expanded" | "collapsed" | "partial" | "leaf"))
+        {
+            // Keep the binary geometry/outline hint only for the two definite binary states.
+            if matches!(original.as_str(), Some("expanded" | "collapsed")) {
+                put(&mut node, "expanded", Value::Bool(original.as_str() == Some("expanded")));
+            }
+            Some("expandCollapseState")
         } else if key == "states.expanded" && matches!(original.as_str(), Some("expanded" | "collapsed")) {
             value = Cow::Owned(Value::Bool(original.as_str() == Some("expanded")));
             Some("expanded")
@@ -995,6 +1006,15 @@ fn make_node(
         if let Some(description) = description {
             put(&mut record, "description", description.clone());
         }
+        // A field action and an unavailable action cannot stand in for
+        // the object's ordinary click, even when their names match.
+        for (field, value) in action.as_map().into_iter().flatten() {
+            if (field == "available" && value.as_bool() == Some(false))
+                || (field == "target" && value.as_seq().is_some_and(|path| !path.is_empty()))
+            {
+                put(&mut record, field, value.clone());
+            }
+        }
         actions.push(Value::Map(record));
     }
     put(&mut node, "actions", Value::Seq(actions));
@@ -1056,6 +1076,51 @@ struct Node {
     record: Option<Record>,
     children: Vec<usize>,
     token: String,
+}
+
+/// Place a window's separately witnessed content in the display tree. The
+/// source AXChildren relation, including a confirmed zero count, stays intact.
+fn place_window_content(
+    snapshot: &FactSnapshot, root: &str, nodes: &mut [Node], indices: &HashMap<&str, usize>,
+    ordinals: &HashMap<String, NodeId>,
+) {
+    let native = snapshot.observation.get("nodes").and_then(|items| items.get(root));
+    let Some(branches) = native.and_then(|node| node.get("relations"))
+        .and_then(|relations| relations.get("window_content_branches"))
+        .filter(|edge| edge.get("evidence").and_then(Value::as_str) == Some("reported"))
+        .and_then(|edge| edge.get("targets")).and_then(Value::as_seq)
+    else { return };
+    let Some(&window) = indices.get(root) else { return };
+    if !nodes[window].children.is_empty() { return; }
+    let mut pending = Vec::new();
+    for top in branches.iter().filter_map(|item| indices.get(item.as_str()?).copied()) {
+        if top != window && nodes[top].record.is_some() && !pending.contains(&top) {
+            pending.push(top);
+        }
+    }
+    nodes[window].children.extend_from_slice(&pending);
+    if pending.is_empty() { return; }
+
+    // Unlabelled icons can have identical roles and entirely different screen
+    // positions. Give their real element numbers with window-relative AX
+    // geometry, independent of screenshot scaling or a composite's origin.
+    let (geometry, _) = super::geometry::collect_bounds(&snapshot.observation);
+    let Some(origin) = ordinals.get(root).and_then(|id| geometry.get(id)) else { return };
+    let mut seen = HashSet::new();
+    while let Some(index) = pending.pop() {
+        if !seen.insert(index) { continue; }
+        let node = &mut nodes[index];
+        if !node.children.is_empty() {
+            pending.extend_from_slice(&node.children);
+            continue;
+        }
+        let Some(record) = node.record.as_mut() else { continue };
+        if ["name", "description", "help"].iter().any(|key| truth(get(record, key))) { continue; }
+        if let Some(bounds) = ordinals.get(&node.token).and_then(|id| geometry.get(id)).filter(|b| origin.comparable(b)) {
+            put(record, "windowRelativeBounds", text(format!("({}, {}, {}, {})",
+                bounds.x - origin.x, bounds.y - origin.y, bounds.width, bounds.height)));
+        }
+    }
 }
 
 fn integer_sum(left: i64, right: i64) -> Value {
@@ -1416,6 +1481,9 @@ pub(crate) fn project_numbered(
         &unread_set,
         &aliases,
     )?;
+    for root in &requested_roots {
+        place_window_content(snapshot, root, &mut nodes, &indices, ordinals);
+    }
     let contexts = related_contexts(&extra, &aliases)?;
     let mut visited = nodes
         .iter()

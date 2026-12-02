@@ -14,15 +14,13 @@ SDK operations run in order and return results directly, while available observa
 images and action receipts are presented automatically in the tool result.
 The preloaded print and print_image helpers display other values and custom PNG images.
 
-Reference signatures follow; use the existing objects rather than executing these
-declarations. Import ClickOption or ComputerUseError from computer_use when needed. Result classes
-show the fields used to choose subsequent actions; additional impact diagnostics
-record actual preparation, input and cleanup.
+Use the existing objects with the signatures below. Import ClickOption or ComputerUseError
+from computer_use when needed. Result classes show the fields used to choose the next action.
 
 ```python
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Literal, Mapping, TypedDict, overload
+from typing import Literal, TypedDict, overload
 
 Point = tuple[float, float]
 View = Literal["tree", "image", "both"]
@@ -41,7 +39,7 @@ class ElementMatch(TypedDict, total=False):
 
 ElementPath = list[str | ElementMatch]  # Ancestor-to-descendant names or matching fields.
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class VisualRef:
     ref: int  # vN from the observation's visual table
 
@@ -71,10 +69,10 @@ class Computer:
     # Retain a point in the desktop image actually delivered to this Computer.
     def point(self, at: Point) -> Target: ...
 
-    # macOS: direct global input, without activation/focus preparation or automatic observations.
-    # click/scroll require exactly one of at or target. An Element target locates its center, not its receiver.
-    # Bare macOS Point tuples are native screen coordinates; screenshot pixels must use point().
-    # Windows pointer input and Linux Computer input retain captured-desktop adapters.
+    # For click/scroll, pass either at or target. An Element supplies its center.
+    # On macOS and Windows, clicking an App image point or Element brings its window forward as needed in the same call.
+    # A desktop image point clicks what is on screen there. Use point() for screenshot pixels.
+    # Current macOS, Windows and X11/XTEST drivers take bare tuples in native screen coordinates.
     def click(
         self, options: ClickOption | None = None, *,
         at: Point | Target | None = None, target: Element | Target | None = None,
@@ -98,6 +96,8 @@ class App:
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # macOS/Windows: request normal close of this window; does not choose save/discard.
     def close_window(self, window: int) -> ActionResult: ...
+    # On macOS, request a window in the background for a running app that has none.
+    def reopen(self) -> ActionResult: ...
 
     # Element refs belong to this App and stay bound across reads.
     # Name/path lookup reuses returned observations, with live fallback.
@@ -109,8 +109,8 @@ class App:
         self, target: ElementSelector, *, timeout_ms: int = 3000, window: int | None = None, fresh: bool = False
     ) -> Element | VisualElement: ...
     # Read the app/window or an application menu path of exact titles.
-    # allow_foreground=True permits window preparation. On macOS it can reopen a running app with no window.
-    # If a read returns only the application menu, use app.read(view="both", allow_foreground=True) to show its window.
+    # macOS reads in the background. If the running app has no window, use app.reopen().
+    # allow_foreground=True permits foreground preparation on Windows and is deprecated on macOS.
     # Title-bound Apps reject menu_path.
     def read(
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
@@ -119,7 +119,7 @@ class App:
     ) -> Observation: ...
 
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
-    # force_pointer=True requests the mouse sequence and still stays within non-global App input.
+    # force_pointer=True requests a window-directed mouse sequence on macOS.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
         window: int | None = None, force_pointer: bool = False
@@ -154,9 +154,26 @@ class Element:
     def press_key(self, key: str) -> ActionResult: ...
     # Explicit focus is available; ordinary input already performs necessary preparation.
     def focus(self) -> ActionResult: ...
+    # Use when the element's actions indicate it can show a menu.
     def open_menu(self) -> ActionResult: ...
     # Invoke a secondary action actually shown for this element, including window roots.
     def perform_action(self, action: str) -> ActionResult: ...
+
+class VisualElement:
+    # A pointer-addressable region from App.read(visual=...).
+    @property
+    def ref(self) -> int: ...
+    @property
+    def label(self) -> str: ...
+    @property
+    def rect(self) -> tuple[float, float, float, float]: ...
+    @property
+    def confidence(self) -> float: ...
+    @property
+    def target(self) -> Target: ...
+    def click(self, options: ClickOption | None = None) -> ActionResult: ...
+    def scroll(self, direction: Direction, *, pages: float = 1) -> ActionResult: ...
+    def read_text(self, *, length: int = 4096) -> TextPage: ...
 
 # Read-only result shapes, not objects to construct.
 class AppInfo:
@@ -183,38 +200,43 @@ class TextPage:
     total: int
     next: str | None
 
+class VisualElementInfo:
+    ref: int
+    label: str
+    rect: tuple[float, float, float, float]
+    source: str
+    confidence: float
+    frame_id: str
+    @property
+    def center(self) -> tuple[float, float]: ...
+
+class VisualIndex:
+    frame_id: str
+    elements: tuple[VisualElementInfo, ...]
+    truncated: bool
+    source: str
+    detail: str
+    def element(self, ref: int) -> VisualElementInfo | None: ...
+
 class Observation:
     text: str
     screenshot: bytearray | None
-    preparation: Mapping[str, object] | None
+    visual: VisualIndex | None
     # Captured details from this observation, not a new UI read. Omit element for all captured details.
     # Print the returned page; length is 1..16384 characters.
     def read_details(
         self, *, element: int | None = None, cursor: str | None = None, length: int = 4096
     ) -> TextPage: ...
 
-class ObservationError:
-    code: str
-    detail: str
-    session_usable: bool
-
 class ActionResult:
-    target: str
-    intent: str | None
     status: Literal["dispatched", "verified"]
-    detail: str
     observation: Observation | None
-    observation_status: Literal["available", "partial", "unavailable", "not_requested"]
-    observation_error: ObservationError | None
     window_lifecycle: Literal["observed", "closed", "unknown", "not_applicable"]
     choices: tuple[WindowInfo, ...]
 
 class ComputerUseError(Exception):
     code: str
     effect: Literal["none", "possible", "partial"]
-    target: str
-    detail: str
-    # Errors may also retain an action receipt, observation and execution-impact details.
 ```
 
 ## Workflow
@@ -242,12 +264,12 @@ is missing. Choose explicit Computer input when desktop routing is needed. These
 preferences, not required attempts; reuse established behavior for each target.
 Each window/page has its own accessibility coverage. Unknown or incomplete AX does
 not rule out image input, and a failed route does not rule out other methods.
+For "Blocked by: w", use window=w to address the blocking window.
 
-On macOS, App/Element operations may activate/focus their target but never inject
-global events, including preparation and recovery. Windows/Linux object operations
-may use global input. A host policy can forbid global input. For direct Computer input,
-use evidence about the actual screen point or keyboard receiver; inspect if unclear.
-macOS global input does not require a preceding read, AX lookup or window catalogue.
+On macOS, App and Element use background input. When a control needs foreground mouse
+input, reuse its App image point with computer.click(target=p). Direct keyboard input
+goes to the current OS focus. The host controls whether global input is available.
+Windows/Linux object operations may use global input.
 On Windows, ordinary clicks prefer eligible foreground mouse input when global input
 is allowed. The SDK can activate the target and scroll an offscreen element into view
 within the same call. Use the returned screenshot to continue; perform_action requests
@@ -258,8 +280,8 @@ the specifically named native action instead of an ordinary click.
 Reads and action observations display automatically, as do receipts. A batch keeps
 every receipt and the latest automatic observation per scope; explicit reads remain
 in call order. Use print for other values and print_image(png_bytes) for custom PNGs.
-macOS direct input and Windows direct keyboard input return receipts without forced
-observations; read when the next decision needs evidence.
+Direct Computer input on current macOS, Windows and X11/XTEST drivers returns a receipt.
+Read when the next decision needs a new observation.
 Windows ordinary App/Element input includes fresh screenshots with its automatic
 observation, prioritizing new popups without rereading the original form's full
 accessibility tree or automatically requesting a popup tree. Existing Element
@@ -353,7 +375,7 @@ app.element(VisualRef(1)).click()
 
 Visual references are frame-scoped: they have no accessibility identity or keyboard receiver,
 so `type_text`/`paste`/`press_key` remain unavailable until a real AX element supplies the
-receiver. Resolve a `VisualRef` before the next read and keep the returned `Element`; a later
+receiver. Resolve a `VisualRef` before the next read and keep the returned `VisualElement`; a later
 read invalidates the old vN even though the resolved handle remains safe. The image must be
 delivered before its mapping can be used for input. A new read, scroll, resize, or
 display-scale change invalidates the old vN. Text already named by an AX row is not assigned a
@@ -379,9 +401,9 @@ Keys include 'super+a', 'Return', 'Escape'; modifiers are super, ctrl, alt, shif
 On macOS, '+' and '?' can be final keys, such as 'super++'. Click toggles only when the
 observed state differs from the requested state. Use app.read(menu_path=['Edit'], window=ref)
 with exact visible menu titles. Choose an enabled item and use
-app.element(item_ref).click() on the same App. If progress confirms the command did not
-run, a shortcut displayed for that enabled item can be sent with
-app.press_key(shown_shortcut, window=ref), after checking the item and receiver still apply.
+app.element(item_ref).click() on the same App. If the receipt confirms no command was
+dispatched and the displayed shortcut invokes that command in the window's current context,
+use app.press_key(shown_shortcut, window=ref).
 
 After observing the name field as element 12 and the Format menu as element 18,
 batch the known operations and inspect the returned menu:
@@ -394,7 +416,7 @@ For a point from an already delivered image, choose the input method for this ac
 ```python
 p = app.point((x, y), window=ref)  # Use the constructor and pixels shown beside the image.
 app.click(at=p)
-# When desktop routing is intended, choose computer.click(target=p) for that action.
+# For foreground mouse input on macOS, use computer.click(target=p) with the same point.
 ```
 """
 

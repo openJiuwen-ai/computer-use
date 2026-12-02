@@ -1,0 +1,239 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Acquire and reconcile the scheduled windows within the retained operation budget."""
+
+from __future__ import annotations
+
+import time
+
+from computer_use.diagnostics import diagnostic
+from computer_use.interaction.query.instances.scope import (
+    adopt,
+    refresh,
+)
+from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
+from computer_use.interaction.records import instance_state, window_anchor
+from computer_use.native.preview import follow_window_preview
+from computer_use.session.interfaces import WindowIdentity
+
+from .close_transition import wait_for_close_transition
+from .collection import CollectionPlan, components, scoped_members
+from .initial_window import read_initial_window
+from .window_parts import CollectedWindowScope, WindowBatch, _collection_gap, merge_member_capture, remember
+
+
+async def collect_window_batch(reader, ui, request, directory, first, source, *, started):
+    controller, instance = reader.controller, instance_state(ui)
+    view, related = request.view, request.related
+    window_family_only = related is not None and related.window_family_only
+    permitted = scoped_members(ui, related, directory)
+    # A fixed close must not fall through to the App's new display anchor.
+    # pylint: disable-next=protected-access
+    anchor = related.original.root_window if window_family_only else ui._anchor or (
+        instance.anchor.root.root_window if instance.anchor is not None else None
+    )
+    if related is not None:
+        anchor = related.preferred(directory, anchor)
+    plan = CollectionPlan(anchor, view, related, strict_window=getattr(ui, "_strict_window", False))
+    plan.update(directory, permitted)
+    principal, principal_error = plan.principal, plan.selection_error
+    if request.explicit_read:
+        item = permitted.get(principal) if principal_error is None else None
+        follow_window_preview(controller.transport, item["surface"] if item is not None else None)
+    parts, collection_gaps = [], []
+    ui._lookup_scopes, ui._menu_only = (), False
+    initial = True
+    recheck_pending = False
+    reconciled_captures = None
+    change_waited = False
+    visibility_attempted = False
+    visibility_retry = None
+    supplemental = None
+    settling_started = None
+    first_collection_ms = 0
+    if related is not None and related.seek_editor and principal_error is None:
+        editor = await reader.related_editor(ui, plan, directory, permitted)
+        if editor is not None:
+            item = permitted[editor.identity.window]
+            parts.append(editor)
+            plan.captured(item, editor)
+            remember(controller, ui, editor)
+            initial, recheck_pending, change_waited = False, True, True
+    # Only an epoch sampled before this component batch proves which
+    # notifications its capture may cover. A later catalogue reconciliation
+    # can see an event whose tree/pixels we have not acquired yet.
+    change_directory = directory
+    layout_baseline = directory
+    while True:
+        plan.reuse_attached_content(parts, permitted)
+        work = plan.next()
+        if work is None:
+            can_wait_for_change = not recheck_pending and not change_waited and related is not None
+            has_change_baseline = (
+                can_wait_for_change and related.changes is not None and related.changes.baseline is not None
+            )
+            close_transition = can_wait_for_change and related.close_dispatched
+            if close_transition or has_change_baseline and not related.new_windows(directory):
+                change_waited = True
+                original = None
+                for candidate in parts:
+                    if (
+                        candidate.target.root_window, candidate.target.surface, candidate.target.instance
+                    ) == (related.original.root_window, related.original.surface, related.original.instance):
+                        original = candidate
+                        break
+                if close_transition:
+                    try:
+                        confirmed_directory = await wait_for_close_transition(
+                            controller, related, directory, original,
+                            collection_ms=int((time.monotonic() - started) * 1000),
+                        )
+                        if confirmed_directory is not None:
+                            adopt(controller, ui, confirmed_directory)
+                            directory = confirmed_directory
+                            permitted = scoped_members(ui, related, directory)
+                            plan.update(directory, permitted)
+                            continue
+                    except Exception as error:  # noqa: BLE001 - keep the already captured close observation
+                        diagnostic({"kind": "close_observation_incomplete", "error": type(error).__name__})
+                elif related.changes.needs_observation(original):
+                    original_item = permitted.get(plan.principal)
+                    if not visibility_attempted and source.claim_layout_recovery(
+                        controller, related.changes, original, original_item, layout_baseline, directory,
+                    ):
+                        visibility_attempted, visibility_retry = True, (original, directory)
+                        plan.changed(original.identity, frozenset({"tree"}))
+                        continue
+                    first_wait = settling_started is None
+                    if first_wait:
+                        settling_started = time.monotonic()
+                        first_collection_ms = int((settling_started - started) * 1000)
+                    try:
+                        changed = await related.changes.wait(
+                            controller, change_directory,
+                            collection_ms=first_collection_ms, settling_started=settling_started,
+                        )
+                        if changed:
+                            directory = await refresh(controller, ui, accessibility=True)
+                            permitted = scoped_members(ui, related, directory)
+                            plan.update(directory, permitted)
+                            if not related.new_windows(directory) and original is not None:
+                                identity = WindowIdentity(
+                                    original.target.root_window, original.target.surface, original.target.instance
+                                )
+                                plan.changed(identity, components(view))
+                                # A focus or sibling event can wake the first
+                                # retry before the selected window publishes.
+                                # Both attempts share the original allowance.
+                                change_directory = directory
+                                change_waited = not first_wait
+                            continue
+                    except Exception as error:  # noqa: BLE001 - the first capture remains available
+                        collection_gaps.append(_collection_gap("changes", error))
+            capture_changes = (
+                {part.image.target for part in parts if part.image is not None and part.image.scope_changed}
+                if related is None and view != "tree" else set()
+            )
+            capture_recheck = bool(capture_changes) and reconciled_captures is None
+            if not recheck_pending and not capture_recheck:
+                if reconciled_captures is not None and capture_changes - reconciled_captures:
+                    collection_gaps.append(ObservationGap(
+                        "directory", "observation_incomplete",
+                        "Window scope changed again after its bounded capture refresh.",
+                    ))
+                break
+            # Reconcile once after the currently known component batch,
+            # not once for every child toolbar/tree/image. Any new member
+            # or newly available AX root becomes concrete missing work.
+            recheck_pending = False
+            if capture_recheck:
+                reconciled_captures = capture_changes
+            try:
+                directory = await refresh(controller, ui, accessibility=related is not None or view != "image")
+                permitted = scoped_members(ui, related, directory)
+                plan.update(directory, permitted)
+            except Exception as error:  # noqa: BLE001 - optional recheck cannot erase captured content
+                await source.reconcile_close(controller, related, directory, error)
+                collection_gaps.append(_collection_gap("directory", error))
+                break
+            continue
+        identity, member_view, recollecting = work
+        key = identity.window
+        item = permitted[key]
+        selecting_initial_member = initial and principal_error is None and (related is not None)
+        if selecting_initial_member and source.selected_member is not None:
+            selected = await source.selected_member(reader, ui, related, directory, item, permitted)
+            if selected is not None:
+                parts.append(selected)
+                plan.captured(item, selected)
+                remember(controller, ui, selected)
+                initial, recheck_pending, change_waited = False, True, True
+                continue
+        # The App reader can follow another modal from its working root.
+        # A scoped close and menu evidence need the scheduled member's own root.
+        # A new independent modal selected as its own root needs image-first
+        # collection. Its exact AX root can precede a visual catalogue mapping.
+        initial_app_root = (
+            initial
+            and not window_family_only
+            and principal_error is None
+            and window_anchor(ui) is None
+            and identity != plan.menu_origin
+            and source.read_app_root(plan, directory, item, anchor, member_view)
+        )
+        if initial_app_root:
+            initial = False
+            directory, permitted, principal, principal_error, observed = await read_initial_window(
+                controller, ui, plan, directory, member_view, first, parts, source,
+            )
+            anchor = plan.anchor
+            if observed:
+                continue
+        initial = False
+        if key not in permitted or WindowIdentity.of(permitted[key]) != identity:
+            continue
+        item = permitted[key]
+        part = None
+        if visibility_retry is not None and visibility_retry[0].identity == identity and recollecting:
+            (earlier, triggered_directory), visibility_retry = visibility_retry, None
+            unchanged_complete = False
+            try:
+                part, unchanged_complete = await source.recover_layout(
+                    controller, reader.member, ui, item, earlier, related.original.node,
+                )
+            except Exception as error:  # noqa: BLE001 - keep the already captured tree and dispatch
+                collection_gaps.append(_collection_gap("changes", error))
+            if part is None:
+                change_waited = False
+                if unchanged_complete and view == "tree" and directory is triggered_directory:
+                    change_directory = source.next_change_baseline(change_directory, triggered_directory, item)
+                continue
+            if part.local_detail:
+                supplemental = part
+                diagnostic({"kind": "postwrite_change_window_branch", "window": identity.window,
+                            "node": part.target.node})
+                recheck_pending = True
+                continue
+        if part is None:
+            part = await reader.member(
+                ui,
+                item,
+                member_view,
+                max_nodes=DEFAULT_WINDOW_MAX_NODES
+                if not parts or recollecting or identity == plan.menu_origin
+                else 200,
+                component_budget_ms=2000 if related is not None else None,
+                **source.member_options(controller, ui, request, item, member_view, recollecting),
+            )
+        part = merge_member_capture(
+            parts, part, recollecting=recollecting,
+            upgraded_tree=identity in plan.tree_upgrades and "tree" in components(member_view),
+        )
+        plan.captured(item, part)
+        remember(controller, ui, part)
+        if related is not None:
+            # Only automatic related reads follow member transitions.
+            recheck_pending = True
+    scope = CollectedWindowScope(directory, permitted, principal, principal_error)
+    return WindowBatch(scope, plan, parts, collection_gaps, supplemental)

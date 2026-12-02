@@ -298,6 +298,9 @@ impl<'a> DetailSource<'a> {
             nodes,
             prefix,
             suffix: String::new(),
+            frame_hint: None,
+            viewport_notes: Vec::new(),
+            viewport_root: None,
             refresh,
         })
     }

@@ -33,6 +33,7 @@ enum WindowServerInfo {
     /// cannot; keep this distinction for historical native-window lifetimes.
     static func read(
         _ id: CGWindowID,
+        describe: (CGWindowID) -> [[String: Any]]? = exactDescription,
         query: (CGWindowListOption, CGWindowID) -> [[String: Any]]? = {
             CGWindowListCopyWindowInfo($0, $1) as? [[String: Any]]
         }
@@ -41,8 +42,22 @@ enum WindowServerInfo {
             rows.first { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id }
         }
         if let direct = query(.optionIncludingWindow, id), let found = matching(direct) { return .present(found) }
+        // Auxiliary windows can have an exact description even when the
+        // ordered list omits them. A missed ID alone cannot prove absence.
+        if let descriptions = describe(id), let found = matching(descriptions) { return .present(found) }
         guard let all = query(.optionAll, kCGNullWindowID) else { return .unavailable }
         return matching(all).map(Presence.present) ?? .absent
+    }
+
+    private static func exactDescription(_ id: CGWindowID) -> [[String: Any]]? {
+        descriptions([id])
+    }
+
+    static func descriptions(_ windows: [CGWindowID]) -> [[String: Any]]? {
+        // Quartz takes an array of raw CGWindowID values, not CFNumber objects.
+        var values = windows.filter { $0 != kCGNullWindowID }.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard !values.isEmpty, let ids = CFArrayCreate(nil, &values, values.count, nil) else { return nil }
+        return CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]]
     }
 
     static func window(

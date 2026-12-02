@@ -3,9 +3,10 @@
 
 """Explicit query-only input declaration stages, using shared native units."""
 
-from computer_use_linux.contracts.protocol import require
+from computer_use_linux.contracts.protocol import Failure, require
 from computer_use_linux.control.click.passes.project_click_offers import project_click_offers
 
+from .optional_candidates import local_query_failure
 from .passes.attach_selected_context import attach_selected_context
 from .passes.collect_current_receiver import collect_current_receiver
 from .passes.collect_keyboard_contracts import collect_keyboard_contracts
@@ -31,23 +32,27 @@ class NativeInputContextPipeline:
             return collect_current_receiver(scope, ctx, self.current_receiver)
         unit = select_context_unit(scope, self.units, self.capabilities)
         selected = resolve_context_selection(scope)
-        result = collect_unit_contracts(unit, scope, selected, ctx)
+        collecting_click_actions = (
+            unit is self.units.action and selected is None and (scope.operation.intent["kind"] == "click")
+        )
+        if collecting_click_actions and "nativeElementPointer" in self.capabilities:
+            try:
+                actions = collect_unit_contracts(unit, scope, selected, ctx)
+            except (Failure, unit.ax.glib.Error) as error:
+                ctx.check()
+                if not local_query_failure(error, ctx.effect):
+                    raise
+                result = collect_unit_contracts(self.units.element_pointer, scope, None, ctx)
+                result["actionsComplete"] = False
+                result["unavailableReason"] = "The AT-SPI action query is unavailable. " + str(error)
+            else:
+                result = collect_pointer_contracts(scope, actions, ctx, self.units.element_pointer)
+        else:
+            result = collect_unit_contracts(unit, scope, selected, ctx)
         if unit is self.units.text and getattr(self.desktop, "can_input", False):
             options = {} if selected is None else dict(selection=selected)
             result = collect_keyboard_contracts(scope, options, result, ctx, self.units.typed_text)
-        matches_selected = (
-            True
-            if (
-                selected is None
-                and scope.target["capture"] is None
-                and scope.operation.intent["kind"] == "click"
-                and "nativeElementPointer" in self.capabilities
-            )
-            else False
-        )
-        if matches_selected:
-            result = collect_pointer_contracts(scope, result, ctx, self.units.element_pointer)
         result = attach_selected_context(scope.target, selected, result)
-        if scope.operation.click_contract == "v1":
+        if scope.operation.click_contract is not None:
             result = project_click_offers(scope.operation, result)
         return result

@@ -8,14 +8,14 @@ import ApplicationServices
 @MainActor enum NativeCellEditorPreparationPipeline {
     static func run(
         element: AXUIElement, application: NSRunningApplication, window: AXUIElement,
-        state: NativeCellEditorState, foreground: Bool, check: @escaping @MainActor () throws -> Void,
+        state: NativeCellEditorState, check: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void,
         onCleanupUnknown: @escaping @MainActor () -> Void
     ) async throws {
         try check()
         let plan = try CaptureCellEditorPreparationPass.run(element: element, application: application, window: window)
         try await PrepareCellEditorPointerPass.run(
-            plan, foreground: foreground, check: check, onPreparation: onPreparation,
+            plan, check: check, onPreparation: onPreparation,
             onCleanupUnknown: onCleanupUnknown)
         var entered = false
         do {

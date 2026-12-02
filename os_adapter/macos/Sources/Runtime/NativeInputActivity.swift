@@ -2,6 +2,7 @@
 
 import AppKit
 import ApplicationServices
+import Darwin
 
 /// One admitted execute step owns its audit. No input, AX queries, waits or
 /// admission decisions originate here. A returned post is submission evidence,
@@ -11,10 +12,13 @@ import ApplicationServices
     @TaskLocal static var stage = Stage.input
     private static let keyboardEventDetailsEnabled =
         ProcessInfo.processInfo.environment["COMPUTER_USE_DIAGNOSE_KEY_EVENTS"] == "1"
+    static let windowOrderDetailsEnabled =
+        ProcessInfo.processInfo.environment["COMPUTER_USE_DIAGNOSE_WINDOW_ORDER"] == "1"
 
     enum Stage: String, Hashable { case preparation, input, cleanup }
     enum Device: String, Hashable { case mouse, keyboard, focus, element, clipboard, application }
     enum Transport: String, Hashable { case globalHID, process, accessibility, activation, windowServer, clipboard, launch }
+    enum WindowOrderScope { case addressedWindow, applicationWindows, hostedPointer(presenterWindow: CGWindowID) }
 
     private struct ImpactEffect: Hashable {
         let stage: Stage
@@ -40,14 +44,20 @@ import ApplicationServices
         fileprivate let started: TimeInterval
         fileprivate let owner: NativeInputActivity
 
-        func returned(nativeInvoked: Bool? = true, status: Int? = nil, accepted: Bool? = nil) {
-            owner.returned(self, nativeInvoked: nativeInvoked, status: status, accepted: accepted)
+        func returned(
+            nativeInvoked: Bool? = true, status: Int? = nil, accepted: Bool? = nil,
+            nativeInvokedAtNs: UInt64? = nil, nativeReturnedAtNs: UInt64? = nil
+        ) {
+            owner.returned(
+                self, nativeInvoked: nativeInvoked, status: status, accepted: accepted,
+                nativeInvokedAtNs: nativeInvokedAtNs, nativeReturnedAtNs: nativeReturnedAtNs)
         }
     }
 
     private let metadata: [String: Any]
     private let clock: () -> TimeInterval
     private let snapshot: @MainActor () -> [String: Any]
+    private let sampleWindowOrder: (@MainActor () -> [NativeWindowOrder.Window]?)?
     private let emit: ([String: Any]) -> Void
     private let started: TimeInterval
     private let initial: [String: Any]
@@ -72,20 +82,26 @@ import ApplicationServices
     private var clipboardRestoration = "notUsed"
     private var foregroundRestorations = Set<String>()
     private var summaryCompacted = false
+    private var windowOrder: NativeWindowOrder?
 
     init(
         operation: String, step: Int64, command: String, intent: String, target: [String: Any], globalInputAllowed: Bool,
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         snapshot: @escaping @MainActor () -> [String: Any] = NativeInputActivity.desktopSnapshot,
+        sampleWindowOrder: (@MainActor () -> [NativeWindowOrder.Window]?)? = nil,
         emit: @escaping ([String: Any]) -> Void = { diagnose($0) }
     ) {
         self.clock = clock
         self.snapshot = snapshot
+        self.sampleWindowOrder = sampleWindowOrder ?? (Self.windowOrderDetailsEnabled ? NativeWindowOrder.snapshot : nil)
         self.emit = emit
         started = clock()
         initial = snapshot()
         previousForeground = initial["foregroundPID"] as? Int32
         foregroundObservationUnknown = previousForeground == nil
+        if let sample = self.sampleWindowOrder {
+            windowOrder = NativeWindowOrder(baseline: sample(), foreground: previousForeground)
+        }
         metadata = [
             "kind": "input_activity", "version": 1, "activityId": UUID().uuidString, "operation": operation,
             "step": step, "command": command, "intent": intent, "target": target, "globalInputAllowed": globalInputAllowed
@@ -105,20 +121,22 @@ import ApplicationServices
     /// Called only at an actual effect boundary, not when generating offers.
     static func begin(
         device: Device, transport: Transport, mechanism: String, pid: pid_t? = nil, window: CGWindowID? = nil,
-        event: CGEvent? = nil, stage: Stage? = nil, presenterPID: pid_t? = nil
+        event: CGEvent? = nil, stage: Stage? = nil, presenterPID: pid_t? = nil,
+        windowOrderScope: WindowOrderScope = .addressedWindow
     ) -> Effect? {
         let release = event.map { [.leftMouseUp, .rightMouseUp, .otherMouseUp, .keyUp].contains($0.type) } ?? false
         return current?.begin(
             device: device, transport: transport, mechanism: mechanism, pid: pid, window: window,
             eventType: event.map { Int($0.type.rawValue) }, point: device == .mouse ? event?.location : nil,
-            stage: stage ?? (release ? .cleanup : Self.stage), presenterPID: presenterPID, event: event)
+            stage: stage ?? (release ? .cleanup : Self.stage), presenterPID: presenterPID, event: event,
+            windowOrderScope: windowOrderScope)
     }
 
     /// The injected ports exercise the same recorder without sending OS input.
     func begin(
         device: Device, transport: Transport, mechanism: String, pid: pid_t? = nil, window: CGWindowID? = nil,
         eventType: Int? = nil, point: CGPoint? = nil, stage: Stage = .input, presenterPID: pid_t? = nil,
-        event: CGEvent? = nil
+        event: CGEvent? = nil, windowOrderScope: WindowOrderScope = .addressedWindow
     ) -> Effect? {
         guard !ended else { return nil }
         effects += 1
@@ -133,6 +151,7 @@ import ApplicationServices
             effect: ImpactEffect(stage: stage, device: device, transport: transport, mechanism: summaryMechanism, state: "possible"))
         if device == .clipboard { clipboardRestoration = "unknown" }
         let presenter = presenterPID ?? pid
+        observeWindowOrder(window: window, presenter: presenter, recipient: pid, scope: windowOrderScope)
         let receiver = device == .keyboard && presenter != nil && (before["foregroundPID"] as? Int32) == presenter
         foregroundReceiver = foregroundReceiver || receiver
         var fields: [String: Any] = [
@@ -147,6 +166,7 @@ import ApplicationServices
             } as Any? ?? NSNull(), "point": point.map { ["x": $0.x, "y": $0.y] } as Any? ?? NSNull(),
             "sharedResources": resources, "foregroundReceiver": receiver
         ]
+        if case .hostedPointer(let presenterWindow) = windowOrderScope { fields["presenterWindow"] = presenterWindow }
         // Read only the already-constructed event. Text payload and the
         // operation's structured receipt stay outside this opt-in trace.
         if Self.keyboardEventDetailsEnabled, device == .keyboard, let event,
@@ -154,6 +174,24 @@ import ApplicationServices
         {
             fields["keycode"] = event.getIntegerValueField(.keyboardEventKeycode)
             fields["flags"] = event.flags.rawValue
+        }
+        if sampleWindowOrder != nil, device == .mouse, transport == .process, let event,
+            [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]
+                .contains(event.type)
+        {
+            // Compare the submitted pair with the window order samples
+            // without querying the receiver or changing either event.
+            fields["pointerEvent"] = [
+                "timestampNs": event.timestamp,
+                "flags": event.flags.rawValue,
+                "pressure": event.getDoubleValueField(.mouseEventPressure),
+                "button": event.getIntegerValueField(.mouseEventButtonNumber),
+                "clickCount": event.getIntegerValueField(.mouseEventClickState),
+                "eventNumber": event.getIntegerValueField(.mouseEventNumber),
+                "subtype": event.getIntegerValueField(.mouseEventSubtype),
+                "addressedPID": event.getIntegerValueField(.eventTargetUnixProcessID),
+                "handlingWindow": event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent),
+            ] as [String: Any]
         }
         let effect = Effect(id: effects, fields: fields, before: before, started: clock(), owner: self)
         record("willCall", fields.merging(["before": before]) { _, new in new })
@@ -184,20 +222,27 @@ import ApplicationServices
         return []
     }
 
-    private func returned(_ effect: Effect, nativeInvoked: Bool?, status: Int?, accepted: Bool?) {
+    private func returned(
+        _ effect: Effect, nativeInvoked: Bool?, status: Int?, accepted: Bool?,
+        nativeInvokedAtNs: UInt64?, nativeReturnedAtNs: UInt64?
+    ) {
         guard !ended, let pendingEffect = pending.removeValue(forKey: effect.id) else { return }
         var summary = pendingEffect.effect
         summary.state = nativeInvoked == true ? "invoked" : nativeInvoked == false ? "notInvoked" : "possible"
         completedEffects.insert(summary)
         let after = snapshot()
         observeForeground(after)
+        observeWindowOrder()
         let resources = effect.fields["sharedResources"] as? [String] ?? []
         if nativeInvoked == true { shared.formUnion(resources) }
         if nativeInvoked == nil { possible.formUnion(resources) }
         let changed = Self.foregroundNetChanged(effect.before, after)
+        var fields = effect.fields
+        fields["nativeInvokedAtNs"] = nativeInvokedAtNs
+        fields["nativeReturnedAtNs"] = nativeReturnedAtNs
         record(
             "didReturn",
-            effect.fields.merging([
+            fields.merging([
                 "nativeInvoked": nativeInvoked as Any? ?? NSNull(), "nativeStatus": status as Any? ?? NSNull(),
                 "nativeAccepted": accepted as Any? ?? NSNull(), "after": after, "foregroundNetChanged": changed,
                 "durationMs": max(0, clock() - effect.started) * 1000
@@ -209,6 +254,7 @@ import ApplicationServices
         ended = true
         let final = snapshot()
         observeForeground(final)
+        observeWindowOrder()
         possible.formUnion(pending.values.flatMap { $0.resources })
         completedEffects.formUnion(pending.values.map { $0.effect })
         var summaries = completedEffects
@@ -248,6 +294,7 @@ import ApplicationServices
                 "possibleSharedResources": possible.sorted(), "foregroundReceiver": foregroundReceiver,
                 "desktop": final, "foregroundNetChanged": Self.foregroundNetChanged(initial, final),
                 "foregroundChanged": impact["foregroundChanged"] as Any,
+                "clipboardRestoration": clipboardRestoration,
                 "durationMs": max(0, clock() - started) * 1000
             ])
         return impact
@@ -262,9 +309,27 @@ import ApplicationServices
         previousForeground = current
     }
 
+    private func observeWindowOrder(
+        window: CGWindowID? = nil, presenter: pid_t? = nil, recipient: pid_t? = nil, scope: WindowOrderScope = .addressedWindow
+    ) {
+        guard let sampleWindowOrder else { return }
+        let windows = sampleWindowOrder()
+        if case .hostedPointer(let presenterWindow) = scope {
+            // Compare each exact window with its own owner in the same order sample.
+            windowOrder?.track(window: presenterWindow, owner: presenter, current: windows)
+            windowOrder?.track(window: window, owner: recipient, current: windows)
+        } else if case .applicationWindows = scope, window == nil {
+            windowOrder?.trackProcess(presenter, current: windows)
+        } else if window != nil || presenter != nil {
+            windowOrder?.track(window: window, owner: presenter, current: windows)
+        }
+        windowOrder?.observe(windows)
+    }
+
     func recordClipboardRestoration(_ result: PasteboardTransaction.RestoreResult) {
         guard !ended, clipboardRestoration != "notUsed" else { return }
         switch result {
+        case .notUsed: break
         case .restored: clipboardRestoration = "restored"
         case .ownershipLost: clipboardRestoration = "ownershipLost"
         case .failed: clipboardRestoration = "failed"
@@ -279,17 +344,22 @@ import ApplicationServices
         observeForeground(["foregroundPID": pid as Any? ?? NSNull()])
     }
 
-    func recordForegroundRestoration(_ outcome: String, originalPID: pid_t?, targetPID: pid_t?) {
+    /// The write's workspace observer also covers the interval between its
+    /// dispatch receipt and its optional public after-action observation.
+    func recordOwnedForegroundExcursion() { foregroundChangeObserved = true }
+
+    func recordForegroundRestoration(_ outcome: String, originalPID: pid_t?, targetPID: pid_t?, windowOrderOnly: Bool = false) {
         guard !ended else { return }
         let known = ["notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"]
         let result = known.contains(outcome) ? outcome : "unknown"
         foregroundRestorations.insert(result)
         // A confirmed restoration reports an observed excursion, even if its
         // asynchronous activation fell between the effect-boundary snapshots.
-        if result == "restored", let originalPID, let targetPID, originalPID != targetPID {
+        if !windowOrderOnly, result == "restored", let originalPID, let targetPID, originalPID != targetPID {
             foregroundChangeObserved = true
         }
         record("foregroundRestoration", [
+            "scope": windowOrderOnly ? "windowOrder" : "foreground",
             "outcome": result, "originalPID": originalPID as Any? ?? NSNull(),
             "targetPID": targetPID as Any? ?? NSNull()
         ])
@@ -311,20 +381,37 @@ import ApplicationServices
 
     private func record(_ phase: String, _ fields: [String: Any]) {
         sequence += 1
+        let details = fields.merging(windowOrder?.diagnostics ?? [:]) { _, new in new }
         emit(
-            metadata.merging(fields) { _, new in new }.merging([
+            metadata.merging(details) { _, new in new }.merging([
                 "phase": phase, "sequence": sequence, "uptime": clock(),
+                "monotonicNs": clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
                 "nativeTimestamp": wallClock.string(from: Date())
             ]) { _, new in new })
     }
 
-    /// Configure failures are outside this boundary; no mutation was invoked.
-    static func accessibility(_ element: AXUIElement, mechanism: String, focus: Bool, body: () -> AXError) -> AXError {
-        guard current != nil else { return body() }
+    static func beginAccessibility(
+        _ element: AXUIElement, mechanism: String, focus: Bool, window: CGWindowID? = nil
+    ) -> Effect? {
+        guard current != nil else { return nil }
         var pid: pid_t = 0
         let owner = AXUIElementGetPid(element, &pid) == .success ? pid : nil
-        let effect = begin(
-            device: focus ? .focus : .element, transport: .accessibility, mechanism: mechanism, pid: owner)
+        return begin(device: focus ? .focus : .element, transport: .accessibility,
+                     mechanism: mechanism, pid: owner, window: window)
+    }
+
+    /// Configure failures are outside this boundary; no mutation was invoked.
+    static func accessibility(
+        _ element: AXUIElement, mechanism: String, focus: Bool, window: CGWindowID? = nil,
+        allowCall: () -> Bool = { true }, body: () -> AXError
+    ) -> AXError {
+        let effect = beginAccessibility(element, mechanism: mechanism, focus: focus, window: window)
+        // Snapshot collection above can take time. A guarded window raise
+        // checks the physical user's activity at the actual AX call boundary.
+        guard allowCall() else {
+            effect?.returned(nativeInvoked: false)
+            return .cannotComplete
+        }
         let status = body()
         effect?.returned(status: Int(status.rawValue))
         return status

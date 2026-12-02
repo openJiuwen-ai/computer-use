@@ -43,7 +43,7 @@ fn reason(plan: &GeometricPlan, context: &GeometricContext<'_>, pattern: &Patter
     if distinct(&supplied).as_ref() != Some(&expected) {
         return Some("selected pattern input differs from the original owner scope");
     }
-    let selected: Vec<_> = if pattern.kind == "grid" {
+    let selected: Vec<_> = if matches!(pattern.kind, "grid" | "logical-cells") {
         pattern.rows.iter().flat_map(|row| row.members.iter().copied()).collect()
     } else {
         let Some(selected) = pattern.rows.iter().map(|row| plan.by_key(&row.key)).collect() else { return Some(MEMBERS); };
@@ -59,23 +59,24 @@ fn reason(plan: &GeometricPlan, context: &GeometricContext<'_>, pattern: &Patter
     if pattern.kind == "grid" {
         let grids: Vec<_> = owner.children.iter().filter_map(|id| plan.block(*id))
             .filter(|block| block.layout == "visual-grid").collect();
-        let [grid] = grids.as_slice() else { return Some(GRID); };
-        if grid.columns.len() != pattern.column_count || pattern.column_count < 2
-            || grid.children.iter().copied().map(Some).ne(pattern.rows.iter().map(|row| plan.by_key(&row.key)))
-        {
-            return Some(GRID);
-        }
+        if grids.len() != pattern.grid_segments.len() || grids.iter().zip(&pattern.grid_segments).any(|(grid,(range,align))| {
+            let rows = &pattern.rows[range.clone()];
+            align.len()<2 || grid.column_alignments != *align || grid.columns.len()!=align.len()
+                || grid.children.iter().copied().map(Some).ne(rows.iter().map(|row| plan.by_key(&row.key)))
+        }) { return Some(GRID); }
         for row in &pattern.rows {
             let Some(block) = plan.by_key(&row.key).and_then(|id| plan.block(id)) else { return Some(GRID_ROW); };
             if row.reference.is_some() || block.primary_ref.is_some() || !block.source_refs.is_empty()
                 || block.layout != "visual-row" || block.children != row.members || row.members.len() != row.slots.len()
-                || block.column_slots.iter().copied().ne(row.slots.iter().copied().map(Some))
-                || !row.slots.windows(2).all(|slots| slots[0] < slots[1])
-                || row.slots.iter().any(|slot| *slot >= pattern.column_count)
+                || block.column_slots != row.slots || block.column_spans != row.spans
+                || !row.slots.iter().flatten().is_sorted_by(|a,b| a < b)
+                || row.slots.iter().flatten().any(|slot| *slot >= pattern.column_count)
             {
                 return Some(GRID_ROW);
             }
         }
+    } else if pattern.kind == "logical-cells" {
+        if !super::logical::valid(plan, context, owner, pattern) { return Some(TABLE); }
     } else if matches!(pattern.kind, "table" | "cards" | "list") {
         for row in &pattern.rows {
             let (Some(reference), Some(block)) = (row.reference, plan.by_key(&row.key).and_then(|id| plan.block(id))) else {
@@ -92,6 +93,7 @@ fn reason(plan: &GeometricPlan, context: &GeometricContext<'_>, pattern: &Patter
                     return Some(TABLE);
                 }
                 for (id, slot) in row.members.iter().zip(&row.slots) {
+                    let Some(slot) = slot else { return Some(TABLE) };
                     let column = plan.block(*id).and_then(|block| block.primary_ref)
                         .and_then(|reference| context.projection.node(reference))
                         .and_then(|node| node.field("columnRange"));

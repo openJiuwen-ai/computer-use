@@ -8,6 +8,7 @@ import ApplicationServices
 @MainActor final class NativeApplicationAccess: NativeQueryObjectAccess, NativeControlObjectAccess {
     typealias ReadRoot = NativeApplicationReader.ReadRoot
     typealias Window = NativeApplicationReader.Window
+    let chromiumWindowReads = NativeChromiumWindowRead()
     private let registry: ApplicationElements
     private let reader: NativeApplicationReader
     private let control: NativeElementControl
@@ -26,6 +27,7 @@ import ApplicationServices
     /// Consume a directory's positive end-of-lifetime evidence, never a missing
     /// node in a partial content observation or a cache capacity decision.
     func retireScope(owner: NSRunningApplication, scope: String) {
+        chromiumWindowReads.retire(scope)
         registry.invalidate { $0.application.isEqual(owner) && $0.scope == scope }
     }
 
@@ -65,12 +67,17 @@ import ApplicationServices
         _ ref: String, session: String, fields: [String], maxNodes: Int, maxDepth: Int,
         childrenPage: NativeInspectQuery.ChildrenPage? = nil, relationPage: NativeInspectQuery.RelationPage? = nil,
         advertisedFields: [String] = [], followRelations: [String] = [], textContent: Bool = false,
-        actionDetail: NativeActionDetail = .full, focusedElement: Bool = false
-    ) throws -> NativeCollectedObservation {
-        try facts.collect(
+        actionDetail: NativeActionDetail = .full, focusedElement: Bool = false, fullWindowRead: Bool = false,
+        preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil
+    ) async throws -> NativeCollectedObservation {
+        let collection = try facts.collect(
             ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: childrenPage,
             relationPage: relationPage, advertisedFields: advertisedFields, followRelations: followRelations,
-            textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement)
+            textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement,
+            windowRead: fullWindowRead ? chromiumWindowReads : nil, preserveWindowReadRefresh: preserveWindowReadRefresh,
+            resultRows: resultRows)
+        if let resultRows { return try await resultRows.settle(original: collection) }
+        return collection
     }
 
     func nativeReadTarget(_ ref: String) throws -> ApplicationElements.Target { try facts.readTarget(ref) }
@@ -139,23 +146,36 @@ import ApplicationServices
         try control.nativeActionFacts(ref, explicitRequest: request)
     }
 
-    func nativeSelectionContract(_ ref: String) throws -> NativeRowSelection.Contract? {
-        try control.nativeSelectionContract(ref)
+    func nativeSelectionContract(_ ref: String, originalWindow: () throws -> NativeFixedInputWindow?) throws
+        -> NativeSelectionContract?
+    {
+        try control.nativeSelectionContract(ref, originalWindow: originalWindow)
     }
 
     func executeNativeSelection(
-        _ ref: String, contract: NativeRowSelection.Contract, onDispatch: @MainActor () throws -> Void,
+        _ ref: String, contract: NativeSelectionContract, originalWindow: () throws -> NativeFixedInputWindow?,
+        onDispatch: @MainActor () throws -> Void,
         onReturned: @MainActor () -> Void
     ) throws -> NativeElementControl.ActionResult {
-        try control.executeNativeSelection(ref, contract: contract, onDispatch: onDispatch, onReturned: onReturned)
+        try control.executeNativeSelection(
+            ref, contract: contract, originalWindow: originalWindow, onDispatch: onDispatch, onReturned: onReturned)
     }
 
     func executeNativeAction(
-        _ ref: String, action: String, description: String?, onDispatch: @MainActor () throws -> Void,
+        _ ref: String, action: String, description: String?, requirement: NativeClickContract.ActionRequirement?,
+        diagnosticWindow: CGWindowID?, onDispatch: @MainActor () throws -> Void,
         onReturned: @MainActor () -> Void = {}
     ) throws {
         try control.executeNativeAction(
-            ref, action: action, description: description, onDispatch: onDispatch, onReturned: onReturned)
+            ref, action: action, description: description, requirement: requirement,
+            diagnosticWindow: diagnosticWindow, onDispatch: onDispatch, onReturned: onReturned)
+    }
+
+    func executePendingMenuOpen(
+        _ ref: String, onDispatch: NativeUnitBoundary.Dispatch, onReturned: @MainActor () -> Void,
+        whilePending: @MainActor (_ isPending: @escaping @MainActor () -> Bool) async -> Void
+    ) async throws {
+        try await control.executePendingMenuOpen(ref, onDispatch: onDispatch, onReturned: onReturned, whilePending: whilePending)
     }
 
     func executeNativeExplicitAction(
@@ -175,7 +195,7 @@ import ApplicationServices
 
     func executeNativeTextValue(
         _ ref: String, contract: NativeElementControl.TextValueContract, text: String,
-        onDispatch: @MainActor () throws -> Void, originalWindow: () throws -> AXUIElement?
+        onDispatch: NativeUnitBoundary.Dispatch, originalWindow: () throws -> AXUIElement?
     ) throws -> NativeElementControl.ActionResult {
         try control.executeNativeTextValue(
             ref, contract: contract, text: text, onDispatch: onDispatch, originalWindow: originalWindow)

@@ -73,17 +73,6 @@ fn shell(observation: &Value) -> bool {
     let Some(root) = root.as_str() else {
         return false;
     };
-    let Some(root_node) = nodes.get(root) else {
-        return false;
-    };
-    if !matches!(
-        root_node.get("role").and_then(Value::as_str),
-        Some("window" | "sheet")
-    ) || nonempty(inner(root_node, "control_value", "value"))
-        || nonempty(inner(root_node, "text", "content"))
-    {
-        return false;
-    }
     let mut limited_relations = HashSet::new();
     let mut unavailable_labels = HashSet::new();
     for issue in items(observation, "issues") {
@@ -236,18 +225,17 @@ fn shell(observation: &Value) -> bool {
 
 pub(crate) fn window_content_unexposed(snapshot: &FactSnapshot) -> bool {
     let observation = &snapshot.observation;
-    let roots: HashSet<_> = items(observation, "roots")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let [key] = items(observation, "roots") else { return false };
+    let Some(root) = key.as_str() else { return false };
     let nodes = entries(observation, "nodes");
-    let client = nodes
-        .iter()
-        .filter(|(key, _)| roots.contains(key.as_str()))
-        .find_map(|(_, node)| {
-            let client = inner(node, "geometry", "client")?;
-            Some((client, rect(client)?))
-        });
+    let Some((_, window)) = nodes.iter().find(|(key, _)| key == root) else { return false };
+    if !matches!(window.get("role").and_then(Value::as_str), Some("window" | "sheet"))
+        || nonempty(inner(window, "control_value", "value"))
+        || nonempty(inner(window, "text", "content"))
+    {
+        return false;
+    }
+    let client = inner(window, "geometry", "client").and_then(|value| Some((value, rect(value)?)));
     let Some((client, [x, y, w, h])) = client else {
         return shell(observation);
     };
@@ -257,7 +245,7 @@ pub(crate) fn window_content_unexposed(snapshot: &FactSnapshot) -> bool {
         return false;
     }
     for (key, node) in nodes {
-        if roots.contains(key.as_str())
+        if key == root
             || node.get("role").and_then(Value::as_str) == Some("window")
             || node.get("role_detail").and_then(Value::as_str) == Some("title_bar")
             || !content(node)

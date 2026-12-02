@@ -8,9 +8,9 @@ use std::{collections::HashMap, sync::{Arc, OnceLock}};
 use super::{
     capabilities::{operation_capabilities, input_containers},
     facts::{self, FactSnapshot, FactsError},
-    geometry::{collect_geometry, Geometry},
+    geometry::{collect_bounds, Geometry},
     numbering::{acquisition_aliases, NodeId, NumberingError, Part, PartAliases, SessionAliases},
-    projection::{branch_members, recursion::ProjectionBudget, BranchError, CompressionEvidence, Projection, ProjectionError, ProjectionEvent, ProjectionOptions},
+    projection::{branch_members, BranchError, CompressionEvidence, Projection, ProjectionError, ProjectionEvent, ProjectionOptions},
     render::fallback::{FailureStage, PresentationFailure},
     semantic::{self, ProjectionSources, ReadError},
     value::{SemanticTree, Value},
@@ -56,7 +56,7 @@ pub(crate) struct ReadCapture {
     ordinals: HashMap<String, NodeId>,
     source_order: Vec<NodeId>,
     features: Vec<String>,
-    geometry: OnceLock<Arc<Geometry>>,
+    geometry: OnceLock<(Arc<Geometry>, Geometry)>,
     projection_sources: ProjectionSources,
 }
 
@@ -238,9 +238,15 @@ impl ReadCapture {
         )?.into())
     }
 
-    pub(crate) fn geometry(&self) -> &Arc<Geometry> {
-        self.geometry.get_or_init(|| Arc::new(collect_geometry(&self.snapshot.observation)))
+    fn bounds(&self) -> &(Arc<Geometry>,Geometry) {
+        self.geometry.get_or_init(|| {
+            let (visible,remaining) = collect_bounds(&self.snapshot.observation);
+            (Arc::new(visible),remaining)
+        })
     }
+
+    pub(crate) fn geometry(&self) -> &Arc<Geometry> { &self.bounds().0 }
+    pub(crate) fn other_bounds(&self) -> &Geometry { &self.bounds().1 }
 
     pub(crate) fn tokens(&self) -> &[String] { &self.tokens }
 
@@ -294,19 +300,18 @@ impl ReadCapture {
     pub(super) fn preview_projected_checked<E: From<CaptureError>>(
         &self, aliases: &PartAliases, semantic: &Value, checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<NodeId>, E> {
-        self.preview_projected_traced_checked(aliases, semantic, None, None, checkpoint)
+        self.preview_projected_traced_checked(aliases, semantic, None, checkpoint)
     }
 
     pub(super) fn preview_projected_traced_checked<E: From<CaptureError>>(
         &self, aliases: &PartAliases, semantic: &Value, mut trace: Option<&mut Vec<ProjectionEvent>>,
-        recursion: Option<ProjectionBudget>,
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<NodeId>, E> {
         checkpoint()?;
         let ids = self.display_index(aliases);
         let roots = semantic.get("roots").and_then(Value::as_seq)
             .ok_or(CaptureError::Invalid("missing semantic roots"))?;
-        let options = ProjectionOptions { compact: true, recursion, ..ProjectionOptions::default() };
+        let options = ProjectionOptions { compact: true, ..ProjectionOptions::default() };
         let mut evidence = None;
         let mut order = Vec::new();
         for root in roots {
@@ -373,7 +378,6 @@ fn projection_failure(error: ProjectionError) -> Result<PresentationFailure, Pro
         ProjectionError::MissingField(name) => ("KeyError", super::diff::python_str_repr(name)),
         ProjectionError::UnknownReference(reference) => ("KeyError", super::diff::python_str_repr(&reference)),
         ProjectionError::DuplicateReference(_) => ("ValueError", "Projection contains a duplicate occurrence".to_owned()),
-        ProjectionError::Recursion(detail) => ("RecursionError", detail),
         ProjectionError::Invalid(detail) => {
             let detail = match detail {
                 "projection removed an element without recording its source" => "Projection removed an element without recording its source",
@@ -527,10 +531,11 @@ mod tests {
             assert!(matches!(compact.roots.as_slice(), [CompactBranch::Projected(_)]));
             let comparison = compact.comparison(
                 vec![Some("surface".into())], DisplayOptions { compact: true, public_api: true, details: false }, 0,
+                &mut Default::default(),
             ).unwrap();
             assert_eq!(comparison.comparison.nodes.len(), COUNT);
             let leaf = format!("Layer {}", COUNT - 1);
-            let mut rendered = compact.render().unwrap();
+            let mut rendered = compact.render(&mut Default::default()).unwrap();
             let text = rendered.body.text();
             assert!(text.contains(&leaf));
             assert!(!text.contains("Presentation fallback"));
@@ -597,7 +602,9 @@ mod tests {
         let mut display_refs = SessionAliases::new("session".into());
         let numbers = number_parts(&mut display_refs, &[capture.part()], |_, _| Ok::<_, CaptureError>(visible.clone())).unwrap();
         let formal = capture.prepare(&numbers[0], ProjectionOptions::default()).unwrap();
-        let seed = render_projection(formal.projections().next().unwrap(), &LineOptions::default()).unwrap();
+        let seed = render_projection(
+            formal.projections().next().unwrap(), &LineOptions::default(), &mut Default::default(),
+        ).unwrap();
         let section = seed.finish_unpacked();
         assert_eq!(section.text, "0 window Rust fixture, Secondary Actions: <unavailable>");
         assert_eq!(section.nodes[0].reference, "0");
@@ -641,10 +648,10 @@ mod tests {
         };
         let prepared = capture.prepare(aliases, options.clone()).unwrap();
         let mut compact = CompactSnapshot::prepare(prepared, None, 0).unwrap();
-        let rendered = compact.render().unwrap().body;
+        let rendered = compact.render(&mut Default::default()).unwrap().body;
         let scope = vec![Some("surface".into())];
         let display = DisplayOptions { compact: true, public_api: true, details: false };
-        let comparison = compact.comparison(scope.clone(), display, 0).unwrap();
+        let comparison = compact.comparison(scope.clone(), display, 0, &mut Default::default()).unwrap();
         let baseline = ComparisonDocument { trees: vec![comparison.comparison.clone()] };
         let bindings = HashMap::from([("0".into(), "root".into())]);
         let delta = diff::plan_document_diff(Some(&baseline), Some(&[comparison]), &bindings, &bindings, &HashSet::new()).unwrap();
@@ -655,10 +662,10 @@ mod tests {
         assert_eq!(render::document(&document, &rendered, Some(&delta)).as_deref(), Some("Tree: unchanged"));
         let next = changed.prepare(aliases, options).unwrap();
         let next = CompactSnapshot::prepare(next, None, 0).unwrap();
-        let comparison = next.comparison(scope, display, 0).unwrap();
+        let comparison = next.comparison(scope, display, 0, &mut Default::default()).unwrap();
         let delta = diff::plan_document_diff(Some(&baseline), Some(&[comparison]), &bindings, &bindings, &HashSet::new()).unwrap();
         assert_eq!(delta.mode, Mode::Diff);
-        let incremental = render::document(&document, &[next.render().unwrap().body], Some(&delta)).unwrap();
+        let incremental = render::document(&document, &[next.render(&mut Default::default()).unwrap().body], Some(&delta)).unwrap();
         assert_eq!(incremental, "~0 window Updated, Secondary Actions: <unavailable>\nTree: diff");
 
         // A terminal layout failure keeps the original root capture and binding.
@@ -666,7 +673,7 @@ mod tests {
             panic!("original root should have a geometric projection");
         };
         root.interface.roots.push(BlockId(usize::MAX));
-        let mut fallback = compact.render().unwrap();
+        let mut fallback = compact.render(&mut Default::default()).unwrap();
         let [RenderedPart::Section(section), ..] = &fallback.body.parts[..] else {
             panic!("uncompressed root section was not retained");
         };
@@ -688,9 +695,9 @@ mod tests {
             || Ok::<_, CaptureError>(()),
         ).unwrap();
         let legacy = LegacySnapshot::new(prepare(false));
-        let legacy_body = legacy.render(true).unwrap();
+        let legacy_body = legacy.render(true, &mut Default::default()).unwrap();
         let compact = CompactSnapshot::prepare(prepare(true), None, 0).unwrap();
-        let compact_body = compact.render().unwrap().body;
+        let compact_body = compact.render(&mut Default::default()).unwrap().body;
         for body in [&legacy_body, &compact_body] {
             let [RenderedPart::Section(section), ..] = body.parts.as_slice() else {
                 panic!("prepared fallback must retain the original branch");
@@ -702,8 +709,11 @@ mod tests {
         }
         let comparison = compact.comparison(
             vec![Some("surface".into())], DisplayOptions { compact: true, public_api: true, details: false }, 0,
+            &mut Default::default(),
         ).unwrap();
         assert_eq!(comparison.comparison.nodes[0].reference, "0");
         assert_eq!(comparison.comparison.versions.get("0"), Some(&None));
     }
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/capture.rs"));
 }

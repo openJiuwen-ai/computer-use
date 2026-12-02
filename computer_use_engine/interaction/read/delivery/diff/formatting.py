@@ -7,8 +7,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.accessibility._native import require_read_engine
-from computer_use.interaction.read.delivery.coverage import native_coverage
-from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument, native_current_tree
+from computer_use.interaction.read.delivery.coverage import document_coverage, native_coverage
+from computer_use.interaction.read.delivery.diff.baseline import (
+    ComparisonDocument,
+    native_current_tree,
+    scoped_note_offsets,
+)
 from computer_use.interaction.read.presentation.delta import DeltaPlan, RustDeltaPlan
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
 
@@ -28,6 +32,11 @@ def plan_document_diff(
     coverage: tuple[Record | None, Record | None] | None = None,
 ) -> DeltaPlan | RustDeltaPlan:
     """Choose complete or incremental delivery using only structured observation data."""
+    if coverage is None and isinstance(after, DisplayDocument) and any(
+        ref not in current_refs for ref in previous_refs
+    ):
+        before_coverage = document_coverage(before) if isinstance(before, DisplayDocument) else None
+        coverage = (before_coverage, document_coverage(after))
     if isinstance(before, DisplayDocument):
         before = ComparisonDocument.capture(before)
     matches_before = not isinstance(before, ComparisonDocument) or not isinstance(after, DisplayDocument)
@@ -35,7 +44,8 @@ def plan_document_diff(
         return DeltaPlan(reason="no-structured-baseline")
     if not before.trees:
         return DeltaPlan()
-    current = tuple(native_current_tree(part) for part in after.parts if isinstance(part, DisplayTree))
+    parts = (part for part in after.parts if isinstance(part, DisplayTree))
+    current = tuple(native_current_tree(tree, used_note_lines=offset) for tree, offset in scoped_note_offsets(parts))
     handle = require_read_engine().plan_read_document_diff(
         tuple(tree.handle for tree in before.trees),
         current,

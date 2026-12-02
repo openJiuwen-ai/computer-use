@@ -14,6 +14,7 @@ import ApplicationServices
     var window: AXUIElement? = nil
     var surface: AXUIElement? = nil
     var scopeRoute = "yes"
+    var windowRouteBeforeDelivery: String? = nil
     var reportedFocus: AXUIElement? = nil
     var focusReportAbsent = false
     /// Raw status belongs to this one sample; nil is not a window change.
@@ -24,10 +25,33 @@ import ApplicationServices
     var rawFocusOwner: AXUIElement? = nil
     var rawLocalFocus: Bool? = nil
     /// A fresh concrete local receiver, independent of any synthetic receipt.
-    /// This does not satisfy the separate window-command preparation contract.
-    var localReceiverConfirmed = false
+    var localReceiverWindowID: CGWindowID? = nil
+    var localReceiverConfirmed: Bool { localReceiverWindowID != nil }
+    /// Sampled by keyboard delivery on the receiver process, independently of system activation.
+    var localApplicationActive: Bool? = nil
+
+    var reportedFocusWindowID: CGWindowID? {
+        guard let value = focusedWindowRead?.value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return BackgroundEvents.nativeWindowID(unsafeDowncast(value, to: AXUIElement.self))
+    }
+
+    /// The current concrete receiver may belong to a sibling of the selected
+    /// window. Use the unfiltered AX facts without changing the selected scope.
+    func localKeyWindowID(pid: pid_t) -> CGWindowID? {
+        guard let focusedWindow = focusedWindowRead?.value, CFGetTypeID(focusedWindow) == AXUIElementGetTypeID(),
+            let rawFocus, let rawFocusOwner, CFEqual(focusedWindow, rawFocusOwner), !CFEqual(rawFocus, rawFocusOwner),
+            rawLocalFocus == true, BackgroundEvents.accessibilityProcessID(rawFocus) == pid
+        else { return nil }
+        return BackgroundEvents.nativeWindowID(rawFocusOwner)
+    }
 
     func receives(_ element: AXUIElement?) -> Bool { receiver(element) == "yes" }
+
+    /// DOM focus can outlive the native responder. Reconnecting a paste editor
+    /// is confirmed only when the application reports that same local receiver.
+    func receivesPreparedPasteEditor(_ editor: AXUIElement) -> Bool {
+        localReceiverConfirmed && focus.map { CFEqual($0, editor) } == true
+    }
 
     func receiver(_ element: AXUIElement?) -> String {
         guard windowRoute == "yes" else { return windowRoute }
@@ -153,7 +177,7 @@ import ApplicationServices
         // selection, not a delivery guard. Selected receiver relations below
         // still validate their own exact ancestry on every sample.
         if includeAncestors, var current = usable {
-            for _ in 0..<40 {
+            for _ in 0..<NativeReceiverEvidence.maximumFocusParentHops {
                 try RequestDiagnostics.checkCancellation()
                 guard !CFEqual(current, window), let parent = AXAccess.element(current, kAXParentAttribute),
                     !CFEqual(parent, current), !ancestors.contains(where: { CFEqual($0, parent) })

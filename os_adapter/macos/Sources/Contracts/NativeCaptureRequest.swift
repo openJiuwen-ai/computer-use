@@ -12,11 +12,13 @@ struct NativeCaptureRequest {
     let maxDimension: Int
     let retainedCaptures: Set<String>?
     let visualText: Bool
+    let confirmRetainedWindow: Bool
 
     init(_ raw: Any?) throws {
         var keys: Set<String> = ["operation", "target", "kind", "maxDimension"]
         if (raw as? [String: Any])?["retainedCaptures"] != nil { keys.insert("retainedCaptures") }
         if (raw as? [String: Any])?["visualText"] != nil { keys.insert("visualText") }
+        if (raw as? [String: Any])?["confirmRetainedWindow"] != nil { keys.insert("confirmRetainedWindow") }
         let p = try object(raw, keys: keys)
         if let value = p["visualText"] {
             visualText = try boolean(value, label: "visualText")
@@ -36,6 +38,12 @@ struct NativeCaptureRequest {
             throw DriverError("unsupported capture kind", code: .invalidRequest)
         }
         self.kind = kind
+        confirmRetainedWindow = try p["confirmRetainedWindow"].map {
+            try boolean($0, label: "confirmRetainedWindow")
+        } ?? false
+        if confirmRetainedWindow, kind != .window {
+            throw DriverError("retained-window confirmation requires a window capture", code: .invalidRequest)
+        }
         target = try NativeTarget(p["target"]).wire
         guard target["node"] is NSNull, target["capture"] is NSNull else {
             throw DriverError("capture needs a read scope, not an element or old image", code: .invalidRequest)

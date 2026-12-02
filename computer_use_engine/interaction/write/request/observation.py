@@ -14,11 +14,15 @@ from computer_use.identity import FrozenRecord
 from computer_use.interaction.query.instances.scope import require_identity
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.interaction.read.views.changes import PostwriteChanges
+from computer_use.interaction.read.views.close_transition import captured_close_document
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
 from computer_use.interaction.requests import ExecuteAction
+from computer_use.interaction.write.request.foreground_return import complete_return
 from computer_use.interaction.write.request.menu_observation import observed_menu_window
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
+from computer_use.native.foreground_return import foreground_return_scope
+from computer_use.native.queries import preserve_window_read_refresh
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
@@ -59,7 +63,8 @@ def selection_target(request, before_tree, before_target) -> Binding | None:
 class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
     """Compose the existing write and read branches around the same original owner.
 
-    The native write and its event publication finish before this optional read.
+    The write completes before this optional read. When its native mechanism
+    retains foreground restitution, the same public call settles that cleanup.
     Reading uses ordinary binding and image delivery services with no activation.
     There is no replay branch. Related windows are observed through the owning
     App, while the receipt and lifecycle remain bound to the original target.
@@ -77,7 +82,20 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         # A new read claim must not grant a new deadline after a failed write.
         # limit() also covers element scope refresh before native admission.
         with self.controller.port.calls.limit(WRITE_WITH_OBSERVATION_MS):
-            return await self.run_observed(request, control)
+            port = self.controller.port
+            if request.intent.kind != "click" or request.intent.global_input:
+                return await self.run_observed(request, control)
+            with foreground_return_scope(port) as owner:
+                outcome = None
+                primary = None
+                try:
+                    outcome = await self.run_observed(request, control)
+                    return outcome
+                except BaseException as error:
+                    primary = error
+                    raise
+                finally:
+                    await complete_return(owner, outcome, primary)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
         session_identity = self.controller.transport.session_identity
@@ -129,7 +147,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         )
         menu_origin = None
         target = request.target
-        observe_menu = related is not None and prior["platform"] == "macos" and request.intent.kind == "openMenu"
+        observe_menu = related is not None and request.intent.kind == "openMenu"
         window_menu = isinstance(target, Binding) and target.root_window is not None
         if observe_menu and window_menu and prior["session"] == target.session:
             origin = WindowIdentity(target.root_window, target.surface, target.instance)
@@ -183,11 +201,29 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
 
                 action_observation_completed(error)
             raise
+        observation_intent = receipt.pop("observationIntent", None)
+        observation_target = receipt.pop("observationTarget", None)
+        dispatched_family_action = related is not None and window_family_only and (receipt["status"] == "dispatched")
+        closing_window = dispatched_family_action and observation_intent == "closeWindow"
+        if closing_window and isinstance(observation_target, Binding) and (
+            window_binding(observation_target) == window_binding(request.target)
+        ):
+            document_observed = (
+                before_target is not None and window_binding(before_target) == window_binding(request.target)
+                and captured_close_document(before_tree, before_target)
+            )
+            related = replace(related, close_dispatched=True, close_document_observed=document_observed)
         baseline = receipt.pop("appChangeBaseline", None)
         input_baseline = receipt.pop("appChangeInputBaseline", None)
+        observe_layout = receipt.pop("observeWindowLayout", False)
         if related is not None and baseline is not None and receipt["status"] == "dispatched":
             related = replace(related, changes=PostwriteChanges(
-                input_baseline or baseline, before_tree, input_sampled=input_baseline is not None,
+                input_baseline or baseline, before_tree, recover_window_layout=(
+                    prior["platform"] == "macos" and request.intent.kind == "click" and not request.intent.global_input
+                    and input_baseline is not None and isinstance(target, Binding) and before_target is not None
+                    and window_binding(before_target) == window_binding(target)
+                    and observe_layout
+                ),
             ))
         if related is not None and prior["platform"] == "macos" and not request.intent.global_input:
             related = replace(
@@ -244,6 +280,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             with (
                 self.controller.transport.retain_session(session_identity),
                 self.controller.port.calls.limit(POSTWRITE_OBSERVATION_MS),
+                preserve_window_read_refresh(),
             ):
                 options = {"related": related} if related is not None and not strict_window else {}
                 try:

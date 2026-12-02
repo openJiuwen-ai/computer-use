@@ -197,6 +197,7 @@ fn provider_subrole(native: &Value) -> bool {
 fn common_label(role: &str, detail: Option<&str>, description: &str) -> Option<&'static str> {
     Some(match (role, detail, description) {
         ("button", None, "按钮") => "button",
+        ("button" | "checkbox", Some("switch"), "转换" | "开关" | "switch") => "switch",
         ("static_text", None, "文本") => "text",
         ("window", Some("standard"), "标准窗口") => "standard window",
         ("button", Some("close"), "关闭按钮") => "close button",
@@ -330,7 +331,7 @@ fn has_status(facts: &Value, property: &str) -> bool {
     })
 }
 
-fn diagnostic_fields(source: &Source<'_>, result: &mut AtomDetailPolicy) -> Result<()> {
+fn diagnostic_fields(source: &Source<'_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
     let mut issues = HashMap::<_, Vec<_>>::new();
     for issue in source.snapshot.observation.seq("issues") {
         let path = issue.seq("path");
@@ -363,6 +364,7 @@ fn diagnostic_fields(source: &Source<'_>, result: &mut AtomDetailPolicy) -> Resu
         };
         let Some(values) = facts.get("values") else { continue };
         for (attribute, property, path) in [
+            ("value", "control_value.value", &["control_value", "value"][..]),
             (
                 "valueDescription",
                 "control_value.description",
@@ -376,6 +378,19 @@ fn diagnostic_fields(source: &Source<'_>, result: &mut AtomDetailPolicy) -> Resu
             ("role", "role", &["role"][..]),
             ("roleDescription", "role_description", &["role_description"][..]),
         ] {
+            if attribute == "value" && (
+                !matches!(node.text("role"), Some("group" | "splitGroup" | "row" | "toolbar" | "scrollArea" | "outline" | "list"))
+                || evidence.concrete_inputs.contains(id) || evidence.semantic_regions.contains(id)
+                || evidence.contested_sources.contains(id) || evidence.incomplete_content.contains(id)
+                || ["editable", "protected", "focused", "selected", "valueExpected"].iter().any(|key| node.flag(key))
+                || node.text("valueKind") == Some("document")
+                || node.field("capabilities").is_some_and(|caps| ["typeText", "replaceText"].iter()
+                    .any(|key| caps.text(key) == Some("available")))
+                || node.field("selectionRange").is_some() || node.text("selectedText").is_some_and(|s| !s.is_empty())
+                || source.snapshot.metadata.text("focused_element") == Some(token)
+            ) {
+                continue;
+            }
             let role = matches!(attribute, "role" | "roleDescription");
             let key = FactKey {
                 source: *id,
@@ -430,18 +445,17 @@ pub(crate) fn plan(
     summarized: &HashSet<NodeId>,
 ) -> Result<AtomDetailPolicy> {
     let mut result = AtomDetailPolicy::new();
-    if !projection.options.compact
-        || !projection.options.public_api
-        || !projection.options.share_descriptions
-        || projection.options.subtree.is_some()
-    {
+    if !projection.options.compact || !projection.options.public_api {
         return Ok(result);
     }
     let source = Source::new(snapshot, semantic, projection)?;
-    diagnostic_fields(&source, &mut result)?;
-    code_descriptions(&source, evidence, &mut result)?;
-    empty_selected_text(&source, summarized, &mut result)?;
     role_aliases(&source, &mut result)?;
+    if !projection.options.share_descriptions || projection.options.subtree.is_some() {
+        return Ok(result);
+    }
+    diagnostic_fields(&source, evidence, &mut result)?;
+    code_descriptions(&source, evidence, &mut result)?;
+    empty_selected_text(&source, evidence, summarized, &mut result)?;
     Ok(result)
 }
 
@@ -595,8 +609,20 @@ fn code_descriptions(source: &Source<'_>, evidence: &CompressionEvidence, result
 
 const SELECTION_PROPERTIES: [&str; 4] = ["text.source", "text.unit", "text.selections", "text.selected_text"];
 
-fn empty_selected_text(source: &Source<'_>, selected: &HashSet<NodeId>, result: &mut AtomDetailPolicy) -> Result<()> {
+fn inactive_default_selection(native: &Value, facts: &Value, text: &Value, start: i64) -> bool {
+    start == 0
+        && native.get("states").and_then(|states| states.get("focused")) == Some(&Value::Bool(false))
+        && facts.get("values").and_then(|values| values.get("states.focused")) == Some(&Value::Bool(false))
+        && ["states.focused", "text.caret", "text.caret_active"].into_iter().all(|key| !has_status(facts, key))
+        && text.get("caret_active") != Some(&Value::Bool(true))
+        && (text.get("caret").is_none() || text.get("caret_active") == Some(&Value::Bool(false)))
+}
+
+fn empty_selected_text(
+    source: &Source<'_>, evidence: &CompressionEvidence, selected: &HashSet<NodeId>, result: &mut AtomDetailPolicy,
+) -> Result<()> {
     let mut blocked = HashSet::new();
+    let mut absent_ranges = HashSet::new();
     for issue in source.snapshot.observation.seq("issues") {
         let path = issue.seq("path");
         if path.is_empty() || path_matches(path, &["nodes"]) && issue.text("state") != Some("partial") {
@@ -610,18 +636,19 @@ fn empty_selected_text(source: &Source<'_>, selected: &HashSet<NodeId>, result: 
                 && (path.len() == 3
                     || matches!(
                         path[3].as_str(),
-                        Some("source" | "unit" | "selections" | "selected_text")
+                        Some("source" | "unit" | "selections" | "selected_text" | "caret" | "caret_active")
                     ))
         {
             if let Some(token) = path[1].as_str() {
-                blocked.insert(token);
+                if path_matches(&path[2..], &["text", "selections"]) && issue.text("state") == Some("absent") {
+                    absent_ranges.insert(token);
+                } else {
+                    blocked.insert(token);
+                }
             }
         }
     }
     for id in &source.projection.source_order {
-        if !selected.contains(id) {
-            continue;
-        }
         let node = source
             .projection
             .node(*id)
@@ -636,11 +663,7 @@ fn empty_selected_text(source: &Source<'_>, selected: &HashSet<NodeId>, result: 
             || node.native_fields.text("selectedText") != Some("")
             || node.text("selectedText") != Some("")
             || values.text("text.selected_text") != Some("")
-            || values.value("text.source") != text.value("source")
-            || values.value("text.unit") != text.value("unit")
-            || SELECTION_PROPERTIES
-                .into_iter()
-                .any(|property| has_status(facts, property))
+            || has_status(facts, "text.selected_text")
             || !source.exact_field(
                 &node.reference,
                 token,
@@ -650,6 +673,28 @@ fn empty_selected_text(source: &Source<'_>, selected: &HashSet<NodeId>, result: 
                 "field",
                 Some(""),
             )
+        {
+            continue;
+        }
+        // A noneditor can report an empty selected string without supporting
+        // ranges at all. Preserve that exact field in details independently
+        // of the selection and caret summaries below.
+        let inactive_noneditor = text.seq("selections").is_empty()
+            && text.get("caret").is_none() && !text.flag("caret_active")
+            && native.get("states").and_then(|states| states.get("focused")) == Some(&Value::Bool(false))
+            && values.get("states.focused") == Some(&Value::Bool(false)) && !has_status(facts, "states.focused")
+            && source.snapshot.metadata.text("focused_element") != Some(token)
+            && !evidence.concrete_inputs.contains(id)
+            && !matches!(node.text("role"), Some("textField" | "textArea" | "comboBox" | "document"))
+            && !node.flag("editable") && !node.flag("protected");
+        if inactive_noneditor {
+            source.destination(result, *id, token, "text.selected_text", "selectedText", &["text", "selected_text"], "")?;
+            continue;
+        }
+        if absent_ranges.contains(token)
+            || values.value("text.source") != text.value("source")
+            || values.value("text.unit") != text.value("unit")
+            || SELECTION_PROPERTIES.into_iter().any(|property| has_status(facts, property))
             || !source.exact_field(
                 &node.reference,
                 token,
@@ -694,9 +739,14 @@ fn empty_selected_text(source: &Source<'_>, selected: &HashSet<NodeId>, result: 
             || !span
                 .value("text")
                 .is_none_or(|value| *value == Value::Null || value.as_str() == Some(""))
-            || !covers(node)
             || !covers(&node.native_fields)
         {
+            continue;
+        }
+        let already_summarized = selected.contains(id) && covers(node);
+        let inactive_default = source.snapshot.metadata.text("focused_element") != Some(token)
+            && inactive_default_selection(native, facts, text, start);
+        if !already_summarized && !inactive_default {
             continue;
         }
         source.destination(

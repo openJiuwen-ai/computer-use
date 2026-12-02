@@ -10,6 +10,7 @@ use std::{
 use super::super::collections::{CollectionDocument, CollectionMemberPrefix};
 use super::super::content::readable::{ReadableHeading, ReadablePlan};
 use super::super::content::{FieldContentPlan, FieldPresentation, MemberMode};
+use super::super::delivery_budget::DeliveryBudget;
 use super::super::disclosure::{
     coverage::CoveragePlan, groups::GroupDisclosurePlan, DisclosurePlan,
 };
@@ -26,6 +27,9 @@ use super::{RenderedNode, RenderedSection, TextError};
 mod collections;
 pub(crate) mod groups;
 mod inline;
+mod native_items;
+mod reading;
+mod visual_records;
 mod traversal;
 mod width;
 
@@ -48,6 +52,8 @@ pub(crate) struct WriterOptions<'a> {
     pub(crate) collections: Option<&'a CollectionDocument>,
     pub(crate) notes_only: HashSet<NodeId>,
     pub(crate) omit_coverage: HashSet<NodeId>,
+    pub(crate) outside_viewport: Option<&'a HashSet<NodeId>>,
+    pub(crate) intersects_viewport: Option<&'a HashSet<NodeId>>,
     pub(crate) fields: Option<&'a FieldContentPlan>,
     pub(crate) headings: Option<&'a ReadablePlan>,
     pub(crate) declarations: HashMap<BlockId, Vec<String>>,
@@ -128,10 +134,9 @@ impl<'a> WriterOptions<'a> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     statements.push(format!(
-                        "Children [elements {}]: 0/{} read; partial: {}; inspect each with element(ref).read()",
+                        "Children [elements {}]: {}",
                         reference_set(refs.into_iter())?,
-                        group.total,
-                        field(&group.reason)
+                        group.detail
                     ));
                 }
             }
@@ -195,6 +200,13 @@ impl<'a> WriterOptions<'a> {
         for (block, groups) in &sharing.by_block {
             let mut statements = Vec::new();
             for group in &groups.actions {
+                if let [action] = group.actions.as_slice() {
+                    if action.toolbar_invoke {
+                        statements.push(format!("Activate elements {} with perform_action({})",
+                            refs(&group.refs)?, super::quoted(&action.name)));
+                        continue;
+                    }
+                }
                 let labels: Vec<_> = group
                     .actions
                     .iter()
@@ -332,12 +344,16 @@ struct Writer<'a> {
     nodes: Vec<RenderedNode>,
     order: Vec<NodeId>,
     seen: HashSet<NodeId>,
+    shared_actions_unavailable: HashSet<NodeId>,
+    // Only affects the full compact body. Individual records keep their own facts.
+    inline_omissions: HashMap<NodeId, Vec<String>>,
     menus: Vec<NodeId>,
     declaration_counts: HashMap<BlockId, usize>,
     group_sections: HashSet<String>,
     background: HashMap<String, Vec<String>>,
     depths: HashMap<NodeId, usize>,
     work: Vec<Work<'a>>,
+    flow: reading::Trace,
 }
 
 impl<'a> Writer<'a> {
@@ -352,6 +368,15 @@ impl<'a> Writer<'a> {
         self.plan
             .block(id)
             .ok_or(TextError::Invalid("geometric block"))
+    }
+
+    fn local_control_role(&self, id: NodeId) -> bool {
+        self.projection.node(id).is_some_and(|node| {
+            let role = super::lines::role(node);
+            super::lines::standard_click(node) || matches!(role,
+                "tab" | "slider" | "incrementor" | "scrollBar" | "disclosureTriangle" | "splitButton"
+            )
+        })
     }
 
     fn atom_role(&self, id: NodeId) -> Result<String> {
@@ -448,9 +473,10 @@ impl<'a> Writer<'a> {
         let values = self.values(id, slots.unwrap_or(&atom.slots), shared)?;
         let mut style = self.style(id);
         style.slots = slots;
-        style.short = short;
+        style.short = short && !self.local_control_role(id);
         style.value_overrides = Some(&values);
         style.include_native_notes = !shared;
+        style.shared_actions_unavailable = shared && self.shared_actions_unavailable.contains(&id);
         if !shared {
             style.omit_slots = &[];
             style.omit_actions = &[];
@@ -470,12 +496,17 @@ impl<'a> Writer<'a> {
             style.label_overrides = Some(&labels);
         }
         let mut omissions = style.omit_slots.to_vec();
+        if shared {
+            if let Some(keys) = self.inline_omissions.get(&id) {
+                omissions.extend(keys.iter().cloned());
+            }
+        }
         if let Some(member) = member {
             omissions.extend(member.slot_keys.iter().cloned());
-            style.omit_slots = &omissions;
             style.states_to_remove = &member.state_indices;
             style.prefix_member = true;
         }
+        style.omit_slots = &omissions;
         atom_lines(atom, &style, self.atoms)
     }
 
@@ -486,6 +517,12 @@ impl<'a> Writer<'a> {
         context: &Context,
         slots: Option<&[Slot]>,
     ) -> Result<()> {
+        self.remember_member(id, depth, context, slots, false)
+    }
+
+    fn remember_member(
+        &mut self, id: NodeId, depth: usize, context: &Context, slots: Option<&[Slot]>, prefix_member: bool,
+    ) -> Result<()> {
         if !self.seen.insert(id) {
             return Err(TextError::Invalid("geometric duplicate target"));
         }
@@ -495,6 +532,7 @@ impl<'a> Writer<'a> {
         }
         let values = self.values(id, slots.unwrap_or(&atom.slots), false)?;
         let mut style = self.style(id);
+        style.prefix_member = prefix_member;
         style.omit_slots = &[];
         style.omit_actions = &[];
         style.label_overrides = None;
@@ -581,6 +619,7 @@ impl<'a> Writer<'a> {
             *self.declaration_counts.entry(id).or_insert(0) += 1;
             let prefix = "\t".repeat(depth + 1);
             let at = at.unwrap_or(self.lines.len()).min(self.lines.len());
+            self.flow.edit(at..at, lines.len());
             self.lines
                 .splice(at..at, lines.iter().map(|line| format!("{prefix}{line}")));
         }
@@ -592,6 +631,7 @@ impl<'a> Writer<'a> {
         depth: usize,
         start: usize,
     ) -> Result<(String, Vec<String>)> {
+        self.flow.edit(start..self.lines.len(), 0);
         let mut lines = self.lines.split_off(start).into_iter();
         if let Some(main) = lines.next() {
             let indent = "\t".repeat(depth);
@@ -861,13 +901,16 @@ impl<'a> Writer<'a> {
         };
         let heading = format!("{indent}{label}: {}", headings.join(" | "));
         self.lines.push(heading.clone());
+        let logical = block.layout == "logical-records";
         let mut matrix = Vec::new();
         let mut irregular = HashMap::new();
         let mut annotations = HashMap::new();
-        for row_id in &block.children {
+        let mut row_start = self.order.len();
+        for (row_index, row_id) in block.children.iter().enumerate() {
             let row = self.block(*row_id)?;
-            let row_context = nested(context, &row.key, &heading);
-            let mut cells = vec![String::new(); block.columns.len()];
+            let heading_owner = if logical { &block.key } else { &row.key };
+            let row_context = nested(context, heading_owner, &heading);
+            let mut cells = if logical { Vec::new() } else { vec![String::new(); block.columns.len()] };
             let mut ordered = Vec::new();
             let mut trailing = Vec::new();
             let defaults: Vec<_> = (0..row.children.len()).map(Some).collect();
@@ -885,16 +928,37 @@ impl<'a> Writer<'a> {
                     .primary_ref
                     .filter(|_| member.children.is_empty())
                     .ok_or(TextError::Invalid("geometric record cell"))?;
+                if self.flow.enabled {
+                    if let Some(heading) = slot.and_then(|slot| headings.get(slot)) {
+                        let number = self.projection.node(id).and_then(|n| n.field("rowRange"))
+                            .and_then(|r| r.get("location")).and_then(|v| v.as_i64())
+                            .and_then(|r| usize::try_from(r).ok()).unwrap_or(row_index);
+                        self.flow.cell(id, number.saturating_add(1), heading);
+                    }
+                }
                 self.remember(id, depth + 1, &row_context, None)?;
                 let prefix = slot
                     .and_then(|slot| block.column_prefix_refs.get(slot))
                     .copied()
                     .flatten()
                     .is_some();
-                let (main, rest) = self.packed_atom(id, depth + 1, prefix)?;
-                if let Some(slot) = slot {
+                let (mut main, rest) = self.packed_atom(id, depth + 1, prefix)?;
+                if logical {
+                    if let Some(node) = self.projection.node(id) {
+                        for (field, label) in [("rowRange","rows"),("columnRange","columns")] {
+                            if let Some(range) = node.field(field) {
+                                let start = range.get("location").and_then(crate::value::Value::as_i128);
+                                let len = range.get("length").and_then(crate::value::Value::as_i128);
+                                if let (Some(start),Some(len)) = (start,len.filter(|n| *n>1)) {
+                                    main.push_str(&format!(" [{label} {}–{}]",start+1,start+len));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = slot.filter(|_| !logical) {
                     cells
-                        .get_mut(*slot)
+                        .get_mut(slot)
                         .ok_or(TextError::Invalid("geometric record column"))?
                         .clone_from(&main);
                 }
@@ -902,7 +966,19 @@ impl<'a> Writer<'a> {
                 trailing.extend(rest);
             }
             annotations.insert(*row_id, trailing);
-            if slots.contains(&None) {
+            if logical {
+                let logical_row = row.children.first().and_then(|key| self.plan.block(*key))
+                    .and_then(|cell| cell.primary_ref).and_then(|id| self.projection.node(id))
+                    .and_then(|node| node.field("rowRange")).and_then(|range| range.get("location"))
+                    .and_then(|index| index.as_i128().and_then(|index| index.checked_add(1)))
+                    .ok_or(TextError::Invalid("logical record row index"))?;
+                let sparse = ordered.len() != block.columns.len();
+                let cells = ordered.into_iter().map(|(slot, text)| {
+                    let label = slot.and_then(|slot| headings.get(slot)).ok_or(TextError::Invalid("logical record column"))?;
+                    Ok(if sparse { format!("{label} = {text}") } else { text })
+                }).collect::<Result<Vec<_>>>()?;
+                irregular.insert(*row_id, format!("Row {logical_row}: {}", cells.join(" | ")));
+            } else if slots.contains(&None) {
                 irregular.insert(*row_id, floating_row(&ordered, cells.len())?);
             } else {
                 matrix.push(cells);
@@ -915,6 +991,7 @@ impl<'a> Writer<'a> {
         };
         let mut ordinary = rows.into_iter();
         for row_id in &block.children {
+            let start = self.lines.len();
             let line = irregular
                 .remove(row_id)
                 .or_else(|| ordinary.next())
@@ -931,58 +1008,33 @@ impl<'a> Writer<'a> {
                     .ok_or(TextError::Invalid("geometric record owner"))?;
                 self.coverage(id, depth + 1)?;
             }
+            let end = row_start + self.block(*row_id)?.children.len();
+            self.flow.record(row_start..end, start..self.lines.len());
+            row_start = end;
         }
         Ok(())
     }
 
-    fn write_chain(&mut self, block: &Block, depth: usize, context: &LayoutContext) -> Result<()> {
-        let mut current = block;
-        let mut member_depth = depth;
-        let mut cells = Vec::new();
-        let mut annotations = Vec::new();
-        let mut members = Vec::new();
-        loop {
-            let id = current
-                .primary_ref
-                .ok_or(TextError::Invalid("geometric chain target"))?;
-            self.remember(id, member_depth, context, None)?;
-            let mut lines = self.atom_lines(id, false, true, None)?.into_iter();
-            cells.push(
-                lines
-                    .next()
-                    .ok_or(TextError::Invalid("geometric chain cell"))?,
-            );
-            annotations.extend(lines);
-            if !matches!(current.layout, "chain" | "record-path") {
-                break;
-            }
-            let Some(&child) = current.children.first() else {
-                return Err(TextError::Invalid("geometric chain child"));
-            };
-            members.push(child);
-            current = self.block(child)?;
-            member_depth += 1;
+    // Keep a leading zero-width text leaf at its existing position and
+    // print its number on the owner's line. Mixed text stays literal. A
+    // separate source record still serves element reads and diffs.
+    fn inline_marker(&mut self, key: BlockId, depth: usize, context: &Context, line: usize) -> Result<bool> {
+        let block = self.block(key)?;
+        let Some(id) = block.primary_ref else { return Ok(false) };
+        if !block.children.is_empty() || block.source_refs != [id] || block.layout != "tree"
+            || self.options.declarations.contains_key(&key) || self.options.notes_only.contains(&id)
+            || !self.options.headings.and_then(|plan| plan.node(id)).is_some_and(|style| style.zero_width_space)
+        {
+            return Ok(false);
         }
-        self.lines
-            .push(format!("{}{}", "\t".repeat(depth), cells.join(" > ")));
-        append_padded(&mut self.lines, depth, annotations);
-        for child in members {
-            self.declarations(child, depth, None);
-        }
-        let start = self.lines.len();
-        let padding = "\t".repeat(member_depth - depth);
-        if !padding.is_empty() {
-            self.defer(move |writer| {
-                for line in &mut writer.lines[start..] {
-                    if line.starts_with(&padding) {
-                        line.drain(..padding.len());
-                    }
-                }
-                Ok(())
-            });
-        }
-        self.children(&current.children, member_depth + 1, context, false);
-        Ok(())
+        let text = self.atom_lines(id, false, true, None)?;
+        let [caption] = text.as_slice() else { return Ok(false) };
+        if !caption.contains('\u{200b}') { return Ok(false); }
+        let shown = caption.replace('\u{200b}', "U+200B");
+        self.remember(id, depth, context, None)?;
+        self.flow.edit(line..line + 1, 1);
+        self.lines[line].push_str(&format!(" [{shown}]"));
+        Ok(true)
     }
 
     fn write_block(
@@ -1022,7 +1074,7 @@ impl<'a> Writer<'a> {
             "control-unit" | "compound-control" => {
                 return self.write_bound_sources(block, depth, &context)
             }
-            "visual-row" => {
+            "visual-row" | "record-row" => {
                 return self.write_visual_row(
                     &block.children,
                     depth,
@@ -1032,27 +1084,7 @@ impl<'a> Writer<'a> {
                 );
             }
             "visual-grid" => return self.write_grid(id, block, depth, context),
-            "compact-list" => {
-                let prefix = self.atom_role(
-                    block
-                        .shared_prefix_ref
-                        .ok_or(TextError::Invalid("geometric group prefix"))?,
-                )?;
-                let mut refs = Vec::new();
-                for child in &block.children {
-                    let id = self
-                        .block(*child)?
-                        .primary_ref
-                        .ok_or(TextError::Invalid("geometric compact list target"))?;
-                    self.remember(id, depth + 1, &context, None)?;
-                    refs.push(self.atom(id)?.reference.as_str());
-                }
-                self.lines.push(format!(
-                    "{indent}Elements [{prefix}]: {}",
-                    reference_set(refs.into_iter())?
-                ));
-                return Ok(());
-            }
+            "visual-record" => return self.write_visual_record(id, block, depth, context),
             "record-blocks" => {
                 let prefix = block
                     .shared_prefix_ref
@@ -1080,20 +1112,7 @@ impl<'a> Writer<'a> {
                 );
                 return Ok(());
             }
-            "chain" | "record-path" => return self.write_chain(block, depth, &context),
-            "rows" => {
-                let prefix = self.atom_role(
-                    block
-                        .shared_prefix_ref
-                        .ok_or(TextError::Invalid("geometric row prefix"))?,
-                )?;
-                let heading = format!("{indent}Elements [{prefix}]:");
-                self.lines.push(heading.clone());
-                let context = nested(&context, &block.key, &heading).into();
-                self.children(&block.children, depth + 1, &context, true);
-                return Ok(());
-            }
-            "records" => return self.write_records(block, depth, &context),
+            "records" | "logical-records" => return self.write_records(block, depth, &context),
             "inline" => {
                 let prefix = block
                     .shared_prefix_ref
@@ -1176,18 +1195,31 @@ impl<'a> Writer<'a> {
             }
             return Ok(());
         }
+        let first_line = self.lines.len();
         let child_depth = if let Some(id) = block.primary_ref {
             self.write_atom(
                 id,
                 depth,
                 &context,
-                inherited_prefix && block.kind == "record",
+                inherited_prefix,
             )?;
             depth + 1
         } else {
             depth
         };
-        self.children(&block.children, child_depth, &context, false);
+        let mut children = block.children.as_slice();
+        if let Some(parent) = block.primary_ref.filter(|_| self.lines.len() > first_line) {
+            for child in children {
+                if let Some(child) = self.block(*child)?.primary_ref {
+                    self.inherit_item_caption(parent, child);
+                }
+            }
+            while let Some((&first, remaining)) = children.split_first() {
+                if !self.inline_marker(first, child_depth, &context, first_line)? { break; }
+                children = remaining;
+            }
+        }
+        self.write_ordered_children(children, child_depth, &context);
         Ok(())
     }
 
@@ -1295,6 +1327,8 @@ impl<'a> Writer<'a> {
                 let start = self.lines.len();
                 self.defer(move |writer| {
                     if start < writer.lines.len() {
+                        writer.flow.edit(start..start + 1, 0);
+                        writer.flow.edit(heading..heading + 1, 1);
                         let line = writer.lines.remove(start);
                         writer.lines[heading].push(' ');
                         writer.lines[heading].push_str(line.trim_start_matches('\t'));
@@ -1308,7 +1342,9 @@ impl<'a> Writer<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct GeometricRendered {
+    pub(crate) reading_predecessors: HashMap<String, Option<String>>,
     pub(crate) section: RenderedSection,
     pub(crate) background: HashMap<String, Vec<String>>,
 }
@@ -1318,11 +1354,20 @@ pub(crate) fn render_geometric(
     projection: &Projection,
     atoms: &AtomPlan,
     options: &WriterOptions<'_>,
+    budget: &mut DeliveryBudget<'_>,
+) -> Result<GeometricRendered> {
+    render_in_order(plan, projection, atoms, options, budget, None)
+}
+
+fn render_in_order(
+    plan: &GeometricPlan, projection: &Projection, atoms: &AtomPlan, options: &WriterOptions<'_>,
+    budget: &mut DeliveryBudget<'_>, corrections: Option<&[(usize, usize)]>,
 ) -> Result<GeometricRendered> {
     let mut depths = HashMap::new();
     if options.groups.is_some() {
         let mut pending: Vec<_> = projection.roots.iter().map(|id| (*id, 0)).collect();
         while let Some((id, depth)) = pending.pop() {
+            budget.step()?;
             let node = projection
                 .node(id)
                 .ok_or(TextError::Invalid("geometric group depth target"))?;
@@ -1341,15 +1386,33 @@ pub(crate) fn render_geometric(
         nodes: Vec::new(),
         order: Vec::new(),
         seen: HashSet::new(),
+        shared_actions_unavailable: HashSet::new(),
+        inline_omissions: HashMap::new(),
         menus: Vec::new(),
         declaration_counts: HashMap::new(),
         group_sections: HashSet::new(),
         background: HashMap::new(),
         depths,
         work: Vec::new(),
+        flow: Default::default(),
     };
-    writer.run()?;
-    let expected: HashSet<_> = plan.target_refs.iter().copied().collect();
+    writer.flow.enabled = corrections.is_some();
+    writer.run(budget)?;
+    if let Some(edges) = corrections {
+        writer.finish_reading_order(edges, budget)?;
+    } else {
+        let edges = writer.reading_constraints();
+        if !edges.is_empty() {
+            drop(writer);
+            return render_in_order(plan, projection, atoms, options, budget, Some(&edges));
+        }
+    }
+    let mut expected: HashSet<_> = plan.target_refs.iter().copied().collect();
+    if let Some(collections) = options.collections {
+        for reference in collections.folded_outline_members() {
+            expected.remove(&reference);
+        }
+    }
     if writer.seen != expected {
         return Err(TextError::Invalid("serialized interface target inventory"));
     }
@@ -1374,6 +1437,7 @@ pub(crate) fn render_geometric(
     }
     let mut groups: Vec<(Option<i64>, Vec<&str>)> = Vec::new();
     for id in &writer.menus {
+        budget.step()?;
         let atom = writer.atom(*id)?;
         if let Some((_, group)) = groups
             .iter_mut()
@@ -1397,10 +1461,21 @@ pub(crate) fn render_geometric(
                 Ok(format!("{} ({total})", reference_set(refs.into_iter())?))
             })
             .collect::<Result<Vec<_>>>()?;
-        format!("Menus unexpanded: {}.", groups.join("; "))
+        let mut summary = format!("Menus unexpanded: {}.", groups.join("; "));
+        if options.headings.is_some_and(|plan| plan.application_menu_bar)
+            && writer.menus.iter().filter_map(|&id| projection.node(id)).any(|node| {
+                node.parent == Some(projection.root)
+                    && node.field("role").and_then(crate::value::Value::as_str) == Some("menuBarItem")
+                    && node.field("name").and_then(crate::value::Value::as_str).is_some_and(|name| !name.trim().is_empty())
+            })
+        {
+            summary.push_str(" To list commands, use app.read(view=\"tree\", menu_path=[title]) with the displayed menu title.");
+        }
+        summary
     };
     let mut notes = Vec::new();
     for id in &writer.order {
+        budget.step()?;
         let atom = writer.atom(*id)?;
         let values = writer.values(*id, &atom.slots, false)?;
         let mut style = writer.style(*id);
@@ -1425,6 +1500,18 @@ pub(crate) fn render_geometric(
     } else {
         String::new()
     };
+    let mut frame_hint = None;
+    if let Some(id) = options.headings.and_then(|plan| plan.window_frame_close) {
+        if !prefix.is_empty() {
+            prefix.push('\n');
+        }
+        let reference = &writer.atom(id)?.reference;
+        let hint = format!(
+            "Only the window frame is listed in this AX view. To close this window, use app.element({reference}).click()."
+        );
+        prefix.push_str(&hint);
+        frame_hint = Some(hint);
+    }
     if atoms.shared_index_basis {
         if !prefix.is_empty() {
             prefix.push('\n');
@@ -1449,11 +1536,15 @@ pub(crate) fn render_geometric(
     let section = RenderedSection {
         text: lines.join("\n"),
         nodes: writer.nodes,
+        frame_hint,
         prefix,
         suffix,
+        viewport_notes: Vec::new(),
+        viewport_root: None,
         refresh: false,
     };
     Ok(GeometricRendered {
+        reading_predecessors: writer.flow.predecessors,
         section,
         background: writer.background,
     })
@@ -1511,7 +1602,7 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(512 * 1024)
                 .spawn_scoped(scope, || {
-                    render_geometric(&plan, &projection, &atoms, &options)
+                    render_geometric(&plan, &projection, &atoms, &options, &mut DeliveryBudget::default())
                         .unwrap()
                         .section
                 })
@@ -1549,7 +1640,7 @@ mod tests {
             std::thread::Builder::new()
                 .stack_size(512 * 1024)
                 .spawn_scoped(scope, || {
-                    render_geometric(&plan, &projection, &atoms, &options)
+                    render_geometric(&plan, &projection, &atoms, &options, &mut DeliveryBudget::default())
                         .unwrap()
                         .section
                 })

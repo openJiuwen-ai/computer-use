@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from computer_use.interaction.write.model import AttemptOutcome
+from computer_use.interaction.write.progress import failure
 from computer_use.native.contracts import Cleanup, Dispatch
 from computer_use.pipeline import Contract, Effect, Pass
 
@@ -73,7 +74,15 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
         )
         if step.cleanup != Cleanup.COMPLETE:
             native.calls.retired = True
-            raise ValueError("Native input cleanup was not confirmed")
+            detail = step.detail if step.error_code is not None else ""
+            raise failure(
+                "execution_failed" if state.dispatched == Dispatch.NOT_DISPATCHED else "execution_unknown",
+                outcome.resolved.target.facts.target_label,
+                detail or "Native input cleanup was not confirmed",
+                state.dispatched,
+                state.preparation,
+                minimum_effect="possible" if state.native_mutation_possible else "none",
+            )
         return outcome
 
     return record_step

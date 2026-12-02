@@ -10,6 +10,16 @@ import ApplicationServices
         receiver: NativeInspectQuery.Receiver?, basis: [NativeInspectQuery.Dependency], access: NativeQueryAccess
     ) throws -> NativeInputQueryScope {
         try access.sharing.checkAvailable()
+        if let popup = op.presentedPopupPress {
+            guard within.isEmpty, actuator == nil, receiver == nil, basis.isEmpty else {
+                throw DriverError("the original popup Press does not accept a refined target", code: .invalidRequest)
+            }
+            try popup.requireCurrent(p["target"])
+            let scope = try string(popup.binding["surface"], label: "surface")
+            return NativeInputQueryScope(
+                binding: (popup.binding, [], popup.binding["node"] as? String),
+                selection: access.contracts.selectionBasis(op.token), scope: scope)
+        }
         let windowKeyboardScope: NativeInputScope?
         if op.intent == "key", within.isEmpty, actuator == nil, receiver == nil, basis.isEmpty,
             let target = p["target"] as? [String: Any], target["rootWindow"] is String,
@@ -34,7 +44,12 @@ import ApplicationServices
                     : actuator?.relation == "controlPart" ? op.intent == "click" : op.intent == "scroll")
         else { throw DriverError("this input intent does not accept the selected actuator", code: .invalidRequest) }
         try access.scopes.checkContainment(binding.wire, within: within, op: op)
-        try access.scopes.checkActuator(binding.wire, actuator: actuator, op: op)
+        var pageRouteUnavailable = false
+        do {
+            try access.scopes.checkActuator(binding.wire, actuator: actuator, op: op)
+        } catch is NativeRouteUnavailable where actuator?.relation == "scrollPage" {
+            pageRouteUnavailable = true
+        }
         guard (actuator == nil && receiver == nil) || !basis.isEmpty else {
             throw DriverError("a selected actuator requires its semantic selection dependencies", code: .invalidRequest)
         }
@@ -46,12 +61,33 @@ import ApplicationServices
         else {
             throw DriverError("receiver relation requires a keyboard or text receiver intent", code: .invalidRequest)
         }
-        if let receiver { _ = try access.units.receiverRelation(binding.wire, actuator: actuator, receiver: receiver) }
         let selection = access.contracts.selectionBasis(op.token)
         let scope = try string(binding.wire["surface"], label: "surface")
         try selection.validate(basis, scope: scope)
+        var optionalFocusRowUnavailable = false
+        if let receiver {
+            let row: AXUIElement?
+            if op.intent == "key", actuator == nil, binding.wire["rootWindow"] is String,
+                let original = binding.node, original == op.target["node"] as? String,
+                !NativeKeyboardIntent.usesWindowCommand(.key, key: op.request.parameters["key"] as? String),
+                case .containedFocus(let ref) = receiver, ref != original
+            {
+                row = selection.retainedFocusRow(ref, in: basis, scope: scope)
+            } else {
+                row = nil
+            }
+            do {
+                try access.units.checkInputContextReceiver(
+                    binding.wire, actuator: actuator, receiver: receiver, optionalFocusRow: row)
+            } catch is NativeRouteUnavailable where row != nil {
+                try access.scopes.checkContainment(binding.wire, within: within, op: op)
+                optionalFocusRowUnavailable = true
+            }
+        }
         return NativeInputQueryScope(
-            binding: binding, selection: selection, scope: scope, windowKeyboardScope: windowKeyboardScope)
+            binding: binding, selection: selection, scope: scope, pageRouteUnavailable: pageRouteUnavailable,
+            optionalFocusRowUnavailable: optionalFocusRowUnavailable,
+            windowKeyboardScope: windowKeyboardScope)
 
     }
 }

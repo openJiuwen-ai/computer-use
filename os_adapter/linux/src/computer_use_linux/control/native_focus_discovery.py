@@ -65,18 +65,18 @@ class NativeFocusDiscovery:
     def text_receiver_terminal(self, obj):
         """Recognize the focused text control itself, not a focus container.
 
-        AT-SPI FOCUSED identifies the keyboard receiver and EDITABLE describes
-        this object's contents. Its ordinary text/annotation descendants are
-        not a prerequisite for capturing that receiver. Document/composite
-        roles and MANAGES_DESCENDANTS scopes still require refinement; an
-        active descendant is not interchangeable with direct keyboard focus.
+        Only a focused, editable text control can end the search without
+        enumerating annotations. Composite and unclassified roles can expose
+        the same Text interfaces while a descendant holds the keyboard focus.
         """
         try:
             if self._call("get_role_name", obj) not in self._TEXT_RECEIVER_ROLES:
                 return False
             interfaces = self._call("get_interfaces", obj)
-            if not isinstance(interfaces, (list, tuple)) or not any(
-                interface in interfaces for interface in ("Text", "EditableText")
+            if (
+                not isinstance(interfaces, (list, tuple))
+                or "Document" in interfaces
+                or not any(interface in interfaces for interface in ("Text", "EditableText"))
             ):
                 return False
             states = self._states(obj)

@@ -5,14 +5,19 @@ import ApplicationServices
 import Carbon
 
 @MainActor enum Input {
-    private static let keys: [String: CGKeyCode] = [
+    // These ANSI positions enumerate the main typing area; the active layout
+    // determines which position sends a requested printable key.
+    private static let printableKeys: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
         "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26,
         "8": 28, "0": 29, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
         "-": CGKeyCode(kVK_ANSI_Minus), "=": CGKeyCode(kVK_ANSI_Equal), "[": CGKeyCode(kVK_ANSI_LeftBracket),
         "]": CGKeyCode(kVK_ANSI_RightBracket), "\\": CGKeyCode(kVK_ANSI_Backslash), ";": CGKeyCode(kVK_ANSI_Semicolon),
         "'": CGKeyCode(kVK_ANSI_Quote), ",": CGKeyCode(kVK_ANSI_Comma), ".": CGKeyCode(kVK_ANSI_Period),
-        "/": CGKeyCode(kVK_ANSI_Slash), "`": CGKeyCode(kVK_ANSI_Grave), "Return": 36, "Tab": 48, "space": 49,
+        "/": CGKeyCode(kVK_ANSI_Slash), "`": CGKeyCode(kVK_ANSI_Grave),
+    ]
+    private static let namedKeys: [String: CGKeyCode] = [
+        "Return": 36, "Tab": 48, "space": 49,
         "BackSpace": 51, "Escape": 53, "Delete": 117, "Home": 115, "End": 119, "Page_Up": 116, "Page_Down": 121,
         "Left": 123, "Right": 124, "Down": 125, "Up": 126, "F1": CGKeyCode(kVK_F1), "F2": CGKeyCode(kVK_F2),
         "F3": CGKeyCode(kVK_F3), "F4": CGKeyCode(kVK_F4), "F5": CGKeyCode(kVK_F5), "F6": CGKeyCode(kVK_F6),
@@ -25,14 +30,18 @@ import Carbon
 
     // The main typing area includes the extra ISO/JIS keys but no keypad keys.
     private static let typingKeyCodes = (
-        keys.filter { $0.key.utf8.count == 1 }.values
+        Array(printableKeys.values)
             + [CGKeyCode(kVK_ISO_Section), CGKeyCode(kVK_JIS_Yen), CGKeyCode(kVK_JIS_Underscore)]
     ).sorted()
 
+    private static func currentKeyboardLayout() -> TISInputSource? {
+        TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+    }
+
     private static func withKeyboardLayout<Result>(
-        asciiFallback: Bool, _ read: (UnsafePointer<UCKeyboardLayout>, UInt32) -> Result
+        _ inputSource: TISInputSource?, asciiFallback: Bool, _ read: (UnsafePointer<UCKeyboardLayout>, UInt32) -> Result
     ) -> Result? {
-        var source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        var source = inputSource
         var property = source.flatMap { TISGetInputSourceProperty($0, kTISPropertyUnicodeKeyLayoutData) }
         if property == nil && asciiFallback {
             source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
@@ -47,27 +56,39 @@ import Carbon
         }
     }
 
-    private static func asciiCharacter(
-        layout: UnsafePointer<UCKeyboardLayout>, keyboardType: UInt32, code: CGKeyCode, shifted: Bool, textInput: Bool
+    private static func translatedCharacter(
+        layout: UnsafePointer<UCKeyboardLayout>, keyboardType: UInt32, code: CGKeyCode,
+        shifted: Bool, command: Bool = false, control: Bool = false, textInput: Bool, printableASCIIOnly: Bool = true
     ) -> String? {
         var dead: UInt32 = 0, length = 0
         var buffer = [UniChar](repeating: 0, count: 8)
         let options = textInput ? OptionBits(1 << kUCKeyTranslateNoDeadKeysBit) : 0
+        let flags = (shifted ? shiftKey : 0) | (command ? cmdKey : 0) | (control ? controlKey : 0)
         let status = UCKeyTranslate(
-            layout, code, UInt16(kUCKeyActionDown), shifted ? UInt32(shiftKey >> 8) : 0, keyboardType,
+            layout, code, UInt16(kUCKeyActionDown), UInt32(flags >> 8), keyboardType,
             options, &dead, buffer.count, &length, &buffer)
-        guard status == noErr, textInput || dead == 0, length == 1, (32...126).contains(buffer[0]) else { return nil }
-        return String(utf16CodeUnits: buffer, count: length)
+        guard status == noErr, textInput || dead == 0, (1...2).contains(length) else { return nil }
+        // Control layouts can yield ASCII control letters (Ctrl+A = 0x01)
+        // even when the same physical key types another letter without Ctrl.
+        if control, (1...26).contains(buffer[0]) { buffer[0] += 0x60 }
+        if printableASCIIOnly {
+            guard length == 1, (32...126).contains(buffer[0]) else { return nil }
+        }
+        let result = String(utf16CodeUnits: buffer, count: length)
+        guard result.utf16.elementsEqual(buffer.prefix(length)), result.unicodeScalars.count == 1,
+            let scalar = result.unicodeScalars.first, !CharacterSet.controlCharacters.contains(scalar)
+        else { return nil }
+        return result
     }
 
     private static func asciiKeys() -> [String: (CGKeyCode, CGEventFlags)] {
         // Some apps retranslate key codes and ignore CGEvent's Unicode field.
         // Match printable ASCII to the current layout so both paths receive the same text.
-        withKeyboardLayout(asciiFallback: true) { layout, keyboardType in
+        withKeyboardLayout(currentKeyboardLayout(), asciiFallback: true) { layout, keyboardType in
             var result = [String: (CGKeyCode, CGEventFlags)]()
             for shifted in [false, true] {
                 for code in UInt16(0)..<128 {
-                    if let text = asciiCharacter(
+                    if let text = translatedCharacter(
                         layout: layout, keyboardType: keyboardType, code: code, shifted: shifted, textInput: true
                     ), result[text] == nil {
                         result[text] = (code, shifted ? .maskShift : [])
@@ -78,10 +99,71 @@ import Carbon
         } ?? [:]
     }
 
+    /// Keycodes for text that the active input source can type directly. An IME's
+    /// underlying or ASCII-fallback layout does not describe its text interpretation.
+    @MainActor struct LayoutText {
+        struct Source: Equatable {
+            let id: String
+            let data: Data
+            let keyboardType: UInt32
+
+            static func current() -> Self? {
+                guard let active = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+                return read(active)
+            }
+
+            static func read(_ active: TISInputSource) -> Self? {
+                guard let type = TISGetInputSourceProperty(active, kTISPropertyInputSourceType),
+                    CFEqual(unsafeBitCast(type, to: CFString.self), kTISTypeKeyboardLayout),
+                    let id = TISGetInputSourceProperty(active, kTISPropertyInputSourceID),
+                    let data = TISGetInputSourceProperty(active, kTISPropertyUnicodeKeyLayoutData)
+                else { return nil }
+                return .init(id: unsafeBitCast(id, to: CFString.self) as String,
+                    data: unsafeBitCast(data, to: CFData.self) as Data, keyboardType: UInt32(LMGetKbdType()))
+            }
+        }
+        let source: Source
+        let keys: [Unicode.Scalar: (CGKeyCode, CGEventFlags)]
+
+        static func plan(_ text: String, source: Source? = Source.current()) -> Self? {
+            let needed = Set(text.unicodeScalars)
+            guard let source, !needed.isEmpty else { return nil }
+            var keys = [Unicode.Scalar: (CGKeyCode, CGEventFlags)]()
+            source.data.withUnsafeBytes { bytes in
+                guard let layout = bytes.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return }
+                for shifted in [false, true] {
+                    for code in typingKeyCodes + [CGKeyCode(kVK_Space)] {
+                        guard let value = translatedCharacter(layout: layout, keyboardType: source.keyboardType, code: code,
+                            shifted: shifted, textInput: false, printableASCIIOnly: false)?.unicodeScalars.first,
+                            needed.contains(value), keys[value] == nil else { continue }
+                        keys[value] = (code, shifted ? .maskShift : [])
+                        if keys.count == needed.count { return }
+                    }
+                }
+            }
+            return keys.count == needed.count ? Self(source: source, keys: keys) : nil
+        }
+
+        func events(for scalar: Unicode.Scalar, source eventSource: CGEventSource) throws -> (CGEvent, CGEvent) {
+            guard let (code, flags) = keys[scalar],
+                let down = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: true),
+                let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false)
+            else { throw DriverError("the literal text key could not be encoded", code: .inputUnavailable) }
+            for event in [down, up] {
+                event.flags = flags
+                event.setIntegerValueField(.keyboardEventKeyboardType, value: Int64(source.keyboardType))
+            }
+            return (down, up)
+        }
+    }
+
     static func glyphKey(
         _ glyph: String, requiresShift: Bool, translate: (CGKeyCode, Bool) -> String?
     ) -> (code: CGKeyCode, shifted: Bool)? {
         for shifted in requiresShift ? [true] : [false, true] {
+            if let position = printableKeys[glyph], translate(position, shifted) == glyph {
+                return (position, shifted)
+            }
             if let code = typingKeyCodes.first(where: { translate($0, shifted) == glyph }) {
                 return (code, shifted)
             }
@@ -89,19 +171,8 @@ import Carbon
         return nil
     }
 
-    private static func shortcutGlyph(
-        _ glyph: String, requiresShift: Bool
-    ) -> (code: CGKeyCode, shifted: Bool, keyboardType: UInt32)? {
-        withKeyboardLayout(asciiFallback: false) { layout, keyboardType in
-            glyphKey(glyph, requiresShift: requiresShift) { code, shifted in
-                asciiCharacter(layout: layout, keyboardType: keyboardType, code: code, shifted: shifted, textInput: false)
-            }.map { ($0.code, $0.shifted, keyboardType) }
-        } ?? nil
-    }
-
     static func source() throws -> CGEventSource {
         guard CGPreflightPostEventAccess() else {
-            DesktopPermission.postEvents.guideOnce()
             throw DriverError(
                 "accessibility permission denied; enable Jiuwen CUA in System Settings > Privacy & Security",
                 code: .desktopUnavailable)
@@ -126,26 +197,53 @@ import Carbon
 
     static func chord(
         _ key: String,
-        resolveGlyph: @MainActor (String, Bool) -> (code: CGKeyCode, shifted: Bool, keyboardType: UInt32)? = shortcutGlyph
+        layout: @MainActor () -> TISInputSource? = currentKeyboardLayout
     ) throws -> KeyChord {
         let parts = key.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         let names = Array(parts.dropLast())
         guard Set(names).count == names.count, names.allSatisfy({ modifiers[$0] != nil }) else {
             throw DriverError("invalid modifiers: \(key)", code: .invalidRequest)
         }
-        if let name = parts.last, let code = keys[name] {
+        guard let name = parts.last else { throw DriverError("unsupported key: \(key)", code: .invalidRequest) }
+        if let code = namedKeys[name] {
             return KeyChord(code: code, modifiers: names, keyboardType: nil)
         }
-        guard let name = parts.last, let glyph = ["literal-plus": "+", "?": "?"][name] else {
+        let literal = ["literal-plus": "+", "?": "?"][name]
+        guard literal != nil || printableKeys[name] != nil else {
             throw DriverError("unsupported key: \(key)", code: .invalidRequest)
         }
+        let glyph = literal ?? name
         let explicitShift = names.contains("shift")
-        guard let key = resolveGlyph(glyph, explicitShift) else {
+        // Command and Ctrl can each select a distinct letter layout. Option
+        // modifies the located key, as does explicit Shift on a base key
+        // (Shift+1). The final '+' and '?' instead request the literal glyph.
+        let command = names.contains("super")
+        let control = names.contains("ctrl") && glyph.utf8.first.map { (97...122).contains($0) } == true
+        let binding: KeyChord? = withKeyboardLayout(layout(), asciiFallback: false) { layout, keyboardType in
+            guard let key = glyphKey(glyph, requiresShift: literal != nil && explicitShift, translate: { code, shifted in
+                @MainActor func character(shifted: Bool, command: Bool) -> String? {
+                    translatedCharacter(layout: layout, keyboardType: keyboardType, code: code, shifted: shifted,
+                        command: command, control: control, textInput: false)
+                }
+                let value = character(shifted: shifted, command: command)
+                // US Command+Shift+/ reports "/" even though the shortcut for
+                // "?" still uses Shift+/. Recover the key's shifted symbol
+                // only when Command preserves this exact base key.
+                if value != glyph, shifted, command, !control, let value,
+                    value == character(shifted: false, command: true),
+                    value == character(shifted: false, command: false)
+                {
+                    return character(shifted: true, command: false)
+                }
+                return value
+            }) else { return nil }
+            return KeyChord(code: key.code, modifiers: key.shifted && !explicitShift ? names + ["shift"] : names,
+                keyboardType: keyboardType)
+        } ?? nil
+        guard let binding else {
             throw DriverError("the current keyboard layout has no matching typing key for \(glyph)", code: .inputUnavailable)
         }
-        return KeyChord(
-            code: key.code, modifiers: key.shifted && !explicitShift ? names + ["shift"] : names,
-            keyboardType: key.keyboardType)
+        return binding
     }
 
     /// Validation must happen before an element command performs focus preparation.
@@ -153,10 +251,9 @@ import Carbon
 
     static func applicationCommandCode(_ key: String) throws -> CGKeyCode? {
         let encoded = try chord(key)
-        guard let character = key.split(separator: "+").last.map(String.init),
-            let translated = asciiKeys()[character], translated.0 == encoded.code, translated.1.isEmpty
-        else { return nil }
-        return encoded.code
+        // The menu unit already requires a Command + lowercase letter. Its
+        // key code must come from the same Command layout used for dispatch.
+        return encoded.modifiers == ["super"] && encoded.keyboardType != nil ? encoded.code : nil
     }
 
     /// Consume before awaiting: failed handoff never replays a key prefix or
@@ -202,14 +299,22 @@ import Carbon
     /// authorized desktop input; a missing recipient cannot select global input.
     static func preparedKey(
         _ key: String, delivery: NativeKeyboardDelivery, validate: @escaping @MainActor () async throws -> Void,
-        onDispatch: @escaping @MainActor () throws -> Void, onPosted: @escaping @MainActor () -> Void,
+        onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onCleanupUnknown: @escaping () -> Void,
-        beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil
+        beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
+        onReleased: (@MainActor (AXUIElement?) -> Void)? = nil
     ) async throws {
         let encoded = try chord(key)
         let source = try source()
         let events = try keyEvents(encoded, source: source)
         var index = 0
+        var checkedFocus: AXUIElement?
+        let captureFocus: (@MainActor (AXUIElement?) -> Void)?
+        if onReleased != nil {
+            captureFocus = { focus in checkedFocus = focus }
+        } else {
+            captureFocus = nil
+        }
         try await withPreparedRoute(
             source: source, delivery: delivery, validate: {
                 try await validate()
@@ -221,7 +326,8 @@ import Carbon
                     throw DriverError("the keyboard layout changed before the shortcut key", code: .inputUnavailable)
                 }
             }, onDispatch: onDispatch, onPosted: onPosted,
-            onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown
+            onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown,
+            onValidatedFocus: captureFocus
         ) { press, release in
             for event in events.downs.indices {
                 index = event
@@ -229,21 +335,23 @@ import Carbon
             }
             try await Task.sleep(for: .milliseconds(15))
             try release()
+            onReleased?(checkedFocus)
         }
     }
 
-    /// Unicode insertion is a selected keyboard primitive, not replacement or
-    /// implicit clipboard paste. The execution unit supplies the verified route.
+    /// The selected receiver supplies either Unicode delivery or a complete
+    /// plan of literal layout keys. Both keep the original paired-input scope.
     static func preparedText(
         _ text: String, delivery: NativeKeyboardDelivery, applicationPID: pid_t?,
-        validate: @escaping @MainActor () async throws -> Void, onDispatch: @escaping @MainActor () throws -> Void,
+        validate: @escaping @MainActor () async throws -> Void, onDispatch: @escaping NativeUnitBoundary.Dispatch,
         onPosted: @escaping @MainActor () -> Void, onCleanupUnknown: @escaping () -> Void,
         beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
         savePanelPath: (@MainActor (String) throws -> NativeSavePanelPathContinuation.Proof?)? = nil,
         attachedEditor: (@MainActor () throws -> NativeAppEditorHandoff.Proof?)? = nil
     ) async throws {
         try validateText(text)
-        let source = try source(), ascii = asciiKeys()
+        let layout = delivery.processRecipient?.layoutText
+        let source = try source(), ascii = layout == nil ? asciiKeys() : [:]
         var postedPrefix = ""
         var releasedContent = false
         let nextPath: (@MainActor () async throws -> NativeSavePanelPathContinuation.Proof?)?
@@ -259,9 +367,8 @@ import Carbon
             onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown,
             savePanelPath: nextPath, attachedEditor: nextEditor
         ) { press, release in
-            var notBefore: TimeInterval?
-            for scalar in text.unicodeScalars {
-                let (down, up) = try unicodeEvents(
+            try await sendTextPairs(text) { scalar, notBefore in
+                let (down, up) = try layout?.events(for: scalar, source: source) ?? unicodeEvents(
                     scalar, source: source, key: ascii[String(scalar)], foreground: delivery.isGlobal)
                 try await press(down, up, notBefore)
                 // Keep release behind a bounded provider round trip. This is
@@ -278,11 +385,19 @@ import Carbon
                 try release()
                 releasedContent = true
                 if savePanelPath != nil { postedPrefix.unicodeScalars.append(scalar) }
-                // Subsequent preflight work counts toward the same minimum
-                // release interval. Every wait is followed by fresh checks.
-                notBefore = ProcessInfo.processInfo.systemUptime + 0.010
             }
-            if notBefore != nil { try await Task.sleep(for: .milliseconds(10)) }
+        }
+    }
+
+    /// Each scalar owns its down and release. Subsequent receiver validation
+    /// counts toward the interval between the released pair and the next down.
+    static func sendTextPairs(
+        _ text: String, sendPair: (Unicode.Scalar, TimeInterval?) async throws -> Void
+    ) async throws {
+        var notBefore: TimeInterval?
+        for scalar in text.unicodeScalars {
+            try await sendPair(scalar, notBefore)
+            notBefore = ProcessInfo.processInfo.systemUptime + 0.010
         }
     }
 
@@ -371,7 +486,7 @@ import Carbon
     /// paired release and delivery settling as ordinary keyboard text.
     static func preparedAtomicText(
         _ events: AtomicTextEvents, delivery: NativeKeyboardDelivery, applicationPID: pid_t?,
-        validate: @escaping @MainActor () async throws -> Void, onDispatch: @escaping @MainActor () throws -> Void,
+        validate: @escaping @MainActor () async throws -> Void, onDispatch: @escaping NativeUnitBoundary.Dispatch,
         onPosted: @escaping @MainActor () -> Void, onCleanupUnknown: @escaping () -> Void
     ) async throws {
         try await withPreparedRoute(
@@ -387,9 +502,15 @@ import Carbon
             } else {
                 try await Task.sleep(for: .milliseconds(10))
             }
-            try release()
-            try await Task.sleep(for: .milliseconds(10))
+            try await releaseAtomicText(release)
         }
+    }
+
+    static func releaseAtomicText(_ release: () throws -> Void) async throws {
+        try release()
+        // This pair is complete. PairedInput still settles the release, and
+        // any subsequent fragment checks cancellation before its own down.
+        try? await Task.sleep(for: .milliseconds(10))
     }
 
     static func unicodeEvents(
@@ -419,11 +540,12 @@ import Carbon
 
     private static func withPreparedRoute(
         source: CGEventSource, delivery: NativeKeyboardDelivery, validate: @escaping @MainActor () async throws -> Void,
-        onDispatch: @escaping @MainActor () throws -> Void, onPosted: @escaping @MainActor () -> Void,
+        onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onCleanupUnknown: @escaping () -> Void,
         beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
         savePanelPath: (@MainActor () async throws -> NativeSavePanelPathContinuation.Proof?)? = nil,
         attachedEditor: (@MainActor () throws -> NativeAppEditorHandoff.Proof?)? = nil,
+        onValidatedFocus: (@MainActor (AXUIElement?) -> Void)? = nil,
         send:
             @MainActor (
                 _ press: @MainActor (CGEvent, CGEvent, TimeInterval?) async throws -> Void,
@@ -443,18 +565,22 @@ import Carbon
             canRelease: { activeDelivery.canRelease(expectedProcess: process) },
             postRelease: { activeDelivery.post($0) },
             skipped: onCleanupUnknown)
-        func validateOriginal() async throws {
-            try await validate()
+        func checkOriginalEndpoint() throws {
             guard recipient.map({ NativeProcessIdentity.read($0.pid) == process }) ?? true else {
                 throw DriverError("keyboard receiving process changed", code: .staleTarget)
             }
-            try recipient?.validateFocus()
+            let focus = try recipient?.validateFocus()
+            if let layout = recipient?.layoutText, LayoutText.Source.current() != layout.source {
+                throw DriverError("the active layout changed before the literal text key", code: .inputUnavailable)
+            }
+            onValidatedFocus?(focus)
         }
+        var checkEndpoint: @MainActor () throws -> Void = checkOriginalEndpoint
         func usePath(_ proof: NativeSavePanelPathContinuation.Proof) throws {
             guard let recipient, proof.authorizes(recipient, lifetime: process),
                 NativeProcessIdentity.read(recipient.pid) == process
             else { throw DriverError("the Go To keyboard service changed", code: .staleTarget) }
-            try proof.validateFocus()
+            checkEndpoint = proof.validateFocus
             // This callback is supplied only to literal text. Its prefix
             // includes only released pairs, so no held event can be retargeted.
             activeDelivery = .process(proof.recipient)
@@ -469,12 +595,18 @@ import Carbon
                             guard let recipient, editor.authorizes(recipient, lifetime: process) else {
                                 throw DriverError("the attached editor changed keyboard process", code: .staleTarget)
                             }
-                            try editor.validateFocus()
+                            checkEndpoint = editor.validateFocus
                             activeDelivery = .process(editor.recipient)
                             return
                         }
                         if let path = try await savePanelPath?() { try usePath(path); return }
-                        do { try await validateOriginal() } catch {
+                        do {
+                            try await validate()
+                            checkEndpoint = checkOriginalEndpoint
+                            // This specialized path can appear during a provider read.
+                            // Preserve its bounded transition before the final synchronous check.
+                            if savePanelPath != nil { try checkOriginalEndpoint() }
+                        } catch {
                             // The modal/focus change may arrive during ordinary
                             // validation. Only the same exact path proof can
                             // handle it; all other errors keep their meaning.
@@ -485,7 +617,7 @@ import Carbon
                             try usePath(path)
                         }
                     }
-                    try onDispatch()
+                    try onDispatch(checkEndpoint)
                     try pair.press(down, release: up)
                     onPosted()
                 }, { try pair.release() })

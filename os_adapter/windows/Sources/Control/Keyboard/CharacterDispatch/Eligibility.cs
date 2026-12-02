@@ -6,7 +6,7 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeCharacterEvidence
     {
-        internal string Role, Runtime, HwndRuntime;
+        internal string Runtime, HwndRuntime;
         internal IntPtr RawWindow, NativeFocus;
         internal bool Composite, SameElement, Leaf, Standalone, Unicode, KnownEditFamily;
         internal bool? Focused, Enabled, Writable;
@@ -22,7 +22,7 @@ namespace ComputerUse.Windows
     {
         internal static bool Eligible(NativeCharacterEvidence evidence)
         {
-            return !evidence.Composite && evidence.Role == "ControlType.Edit" && evidence.RawWindow != IntPtr.Zero &&
+            return !evidence.Composite && evidence.RawWindow != IntPtr.Zero &&
                    evidence.RawWindow == evidence.NativeFocus && !String.IsNullOrEmpty(evidence.Runtime) &&
                    evidence.Runtime == evidence.HwndRuntime && evidence.SameElement && evidence.Leaf &&
                    evidence.Standalone && evidence.Unicode && evidence.KnownEditFamily && evidence.Focused == true &&

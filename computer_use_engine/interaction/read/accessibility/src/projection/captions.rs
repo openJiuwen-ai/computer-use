@@ -24,13 +24,7 @@ fn complete_text(value: &str) -> bool {
 }
 
 fn original_action(node: &ProjectionNode) -> Result<bool> {
-    let Some(actions) = field(&node.native_fields, "actions").and_then(Value::as_seq) else { return Ok(false) };
-    for action in actions {
-        if !matches!(rules::action_kind(action)?, "show_menu" | "scroll_into_view") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    rules::has_independent_actions(field(&node.native_fields, "actions").and_then(Value::as_seq).unwrap_or_default())
 }
 
 struct Candidate<'a> {

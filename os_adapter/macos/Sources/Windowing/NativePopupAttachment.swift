@@ -19,12 +19,18 @@ struct NativePopupFacts<Node, Process: Equatable> {
 /// parent instead names a document control. These two independently retained
 /// paths constrain identity; they grant no native action or pointer permission.
 enum NativePopupAttachment {
+    /// The retained list must occur exactly once in the popup's direct children.
+    /// Captions and other distinct siblings do not change that edge.
+    static func containsList<Node>(_ list: Node, in children: [Node]?, same: (Node, Node) -> Bool) -> Bool {
+        children?.filter { same($0, list) }.count == 1
+    }
+
     static func observe<Node, Process>(
         popup: Node, list: Node, facts: NativePopupFacts<Node, Process>, same: (Node, Node) -> Bool
     ) throws -> NativePopupOwnerStamp<Node, Process>? {
         guard try facts.role(popup) == "AXWindow", try facts.subrole(popup) == "AXDialog",
-            try facts.modal(popup) == false, try facts.role(list) == "AXList", let children = try facts.children(popup),
-            children.count == 1, same(children[0], list), let popupID = try facts.windowID(popup), popupID != 0,
+            try facts.modal(popup) == false, try facts.role(list) == "AXList",
+            try containsList(list, in: facts.children(popup), same: same), let popupID = try facts.windowID(popup), popupID != 0,
             let listID = try facts.windowID(list), listID != 0, listID != popupID, let process = try facts.process()
         else { return nil }
         var reverse = [Node](), roles = [String](), current = list
@@ -35,8 +41,7 @@ enum NativePopupAttachment {
             reverse.append(current)
             roles.append(role)
             if role == "AXWindow" {
-                guard !same(current, popup), try facts.subrole(current) == "AXStandardWindow",
-                    try facts.modal(current) == false, try facts.windowID(current) == listID,
+                guard !same(current, popup), try facts.modal(current) == false, try facts.windowID(current) == listID,
                     try facts.process() == process
                 else { return nil }
                 return .init(
@@ -92,12 +97,12 @@ enum NativePopupAttachment {
         guard same(stamp.reverse[0], list),
             try facts.process() == stamp.process, try facts.role(popup) == "AXWindow",
             try facts.subrole(popup) == "AXDialog", try facts.modal(popup) == false,
-            try facts.role(leaf) == "AXStaticText", try facts.windowID(popup) == stamp.popupWindowID,
+            try facts.windowID(popup) == stamp.popupWindowID,
             try facts.windowID(list) == stamp.ownerWindowID, try facts.windowID(leaf) == stamp.ownerWindowID,
             try facts.windowID(currentOwner) == stamp.ownerWindowID,
-            try facts.subrole(currentOwner) == "AXStandardWindow", try facts.modal(currentOwner) == false,
+            try facts.modal(currentOwner) == false,
             let parent = try facts.parent(leaf), same(parent, list),
-            let popupChildren = try facts.children(popup), popupChildren.count == 1, same(popupChildren[0], list),
+            try containsList(list, in: facts.children(popup), same: same),
             let choices = try facts.children(list), choices.contains(where: { same($0, leaf) })
         else { return false }
         for index in stamp.reverse.indices {

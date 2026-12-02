@@ -21,7 +21,7 @@ from .toolkit import ComputerUseToolkit
 class ComputerUseAgent(DeepAgent):
     """A DeepAgent with a conversation-scoped Computer Use toolkit.
 
-    invoke, stream and Runner integration are inherited from DeepAgent.
+    Each invocation owns background application use until its native cleanup boundary.
     Use an async context manager or call close when the conversation ends.
     """
 
@@ -73,6 +73,23 @@ class ComputerUseAgent(DeepAgent):
             "enable_model_anomaly_detection_rail": False,
         }
         apply_deep_agent_parts(self, resolve_deep_agent_parts(model, **options))
+
+    async def invoke(self, inputs, session=None):
+        async with self.toolkit.connection.activity_turn() as turn:
+            return await turn.run(super().invoke(inputs, session))
+
+    async def stream(self, inputs, session=None, stream_modes=None):
+        exhausted = object()
+        async with self.toolkit.connection.activity_turn() as turn:
+            chunks = super().stream(inputs, session, stream_modes)
+            try:
+                while True:
+                    chunk = await turn.run(anext(chunks, exhausted))
+                    if chunk is exhausted:
+                        break
+                    yield chunk
+            finally:
+                await turn.run(chunks.aclose())
 
     async def compact(self, session=None, *, conversation_id: str | None = None):
         await self.ensure_initialized()

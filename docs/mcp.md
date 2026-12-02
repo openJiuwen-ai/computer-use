@@ -136,7 +136,7 @@ macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处�
 ```python
 p = app.point((120, 80), window=ref)  # 取自已收到的应用截图。
 app.click(at=p)
-computer.click(target=p)             # 显式全局点击同一位置。
+# 若观察确认控件仍需前台鼠标输入，可复用该点执行 computer.click(target=p)。
 
 p = computer.point((120, 80))         # 取自已收到的桌面截图。
 computer.click(target=p)
@@ -145,12 +145,43 @@ computer.click(target=p)
 macOS 的 App 单左键坐标点击精确命中已展开菜单的可选项时，可以使用该项的 Press。
 需要实际鼠标事件时用 `app.click(at=p, force_pointer=True)`。
 
-**前台与全局输入。** macOS 和 Windows 的普通读取使用窗口当前状态。可显式传入
-`app.read(window=ref, allow_foreground=True)` 允许为观察准备目标窗口，结果包含 `preparation`。
-macOS 上运行中的应用如果没有可观察窗口，可以调用 `app.read(view="both", allow_foreground=True)`，
-在同一次调用内请求系统重新显示该应用并读取出现的窗口。
-macOS 的 Computer 直接输入使用系统当前桌面和键盘焦点。裸坐标是系统屏幕 point，可以包含副屏负坐标。
-显式全局输入可以直接派发，需核对界面时另行读取。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
+**前台与全局输入。** macOS 的 `app.read()` 直接观察运行中的应用，旧参数 `allow_foreground=True`
+在此平台已弃用。若应用正在运行且没有窗口，使用 `app.reopen()` 在后台请求打开窗口；
+回执区分请求已派发与已确认的窗口状态。Windows 可显式传入
+`app.read(window=ref, allow_foreground=True)` 为观察准备目标窗口，结果包含 `preparation`。
+显式 `computer.click(at=(x, y))` 使用平台的屏幕坐标。当前 macOS、Windows 和提供 XTEST 的 X11 驱动均支持直接传入坐标，无需先截图。
+macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 交付的截图，可用 `app.point()` 或 `computer.point()` 保留图像到屏幕的换算关系。
+macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
+全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。
 开发出包见[打包说明](../PACKAGING.md)。
+
+### 在 MCP Apps 宿主中显示窗口预览
+
+支持 MCP Apps 的客户端在初始化时声明 `io.modelcontextprotocol/ui` 和 MIME 类型
+`text/html;profile=mcp-app`，即可使用 `computer_use` 工具关联的内嵌视图。
+宿主需支持视图通过 `serverResources` 读取服务端资源。要看到第一次操作，请在工具调用开始时挂载视图。
+画面跟随 Agent 最近操作的应用或窗口，空闲和读取桌面目录时继续显示。macOS 有屏幕录制权限时，
+预览按桌面层序合成该应用实例的可见窗口。点击预览中的放大按钮可请求宿主切换到画中画或全屏模式。
+重置或结束会话会清空预览，关闭视图可释放采集资源。普通 stdio 连接通过宿主资源桥观看，
+适用于客户端与桌面位于不同电脑的情况。浏览器和桌面明确
+在同一台电脑时，可以给 MCP 服务设置环境变量 `COMPUTER_USE_PREVIEW_LOCAL_MEDIA=1`，
+通过只读回环地址连续播放，连接不可用时组件自动使用资源桥。
+
+有自定义 Web 或 Electron 界面的宿主可以直接挂载播放器。组件源码随项目放在
+`interface_adapter/mcp/preview/`，在前端项目中用 `npm install /绝对路径/interface_adapter/mcp/preview`
+安装。以下的 `client` 是已连接的 MCP 客户端。
+
+```js
+import { ComputerUsePreview, mcpPreview } from "@openjiuwen/computer-use-preview";
+
+const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
+// 宿主销毁侧栏时调用 view.dispose()。
+```
+
+嵌入 Python SDK 的宿主可用 `async with window_preview(computer) as preview`
+（从 `computer_use_mcp.preview` 导入）。在首次读写前进入该上下文，将
+`await preview.local_url()` 交给同机前端的 `mediaPreview(url)`，或从 `preview.frames()`
+异步读取最新帧，通过宿主自己的已授权连接交付给远端用户。观看地址在该上下文存续期间有效。
+macOS 使用系统窗口选择器授权时，预览只显示获准共享的窗口。Windows 使用 WGC 采集所选窗口。

@@ -142,9 +142,9 @@ def _serve(depth):
         sys.stdout.flush()
 
 
-@pytest.mark.parametrize("depth", [8, 240])
+@pytest.mark.parametrize(("depth", "text_limit"), [(8, 65536), (240, 1024 * 1024), (240, 1024)])
 @pytest.mark.usefixtures("native_read")
-def test_deep_read_retains_mcp_continuation(depth, monkeypatch, tmp_path):
+def test_deep_read_obeys_the_output_budget_and_delivers_its_leaf(depth, text_limit, monkeypatch, tmp_path):
     monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
 
     async def run():
@@ -164,18 +164,17 @@ def test_deep_read_retains_mcp_continuation(depth, monkeypatch, tmp_path):
                 f"connection.native_driver = lambda: {{'command': sys.executable, "
                 f"'args': [{str(Path(__file__).resolve())!r}, {str(depth)!r}]}}\n"
                 "sys.setrecursionlimit(256)\n"
-                # A small synthetic tree with minimal fields can exhaust this smaller text budget.
-                "OutputBuffer.TEXT_LIMIT = 65536\n"
+                f"OutputBuffer.TEXT_LIMIT = {text_limit}\n"
                 "app = computer.app(computer.list_apps()[0].id)"
             )
             delivered = await execute("observation = app.read(view='tree', full=True)")
-            if depth == 8:
+            await execute("assert 'Presentation fallback' not in observation.text and 'Deep leaf' in observation.text")
+            if text_limit > 1024:
                 assert "Tree: full" in delivered
                 assert "Deep leaf" in delivered
                 return
             assert "Tree: deferred (MCP text budget)." in delivered
             assert "captured_observation_1.read_details()" in delivered
-            await execute("assert 'Presentation fallback' in observation.text and 'RecursionError' in observation.text")
             excerpt = await execute("page = captured_observation_1.read_details(length=64)\nprint(page.text)")
             assert excerpt.startswith("Captured details (same observation)")
             await execute(

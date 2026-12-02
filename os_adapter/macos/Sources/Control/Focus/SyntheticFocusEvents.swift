@@ -2,33 +2,41 @@
 
 import AppKit
 import ApplicationServices
+import AppKitFocusEvent
 
 /// Process-addressed notifications observed in SkyComputerUseService 26.1013.1001501.
 /// These prepare AppKit's local state without requesting global activation.
 enum SyntheticFocusEvents {
+    // Read once per driver. A configuration change cannot interrupt a paired gesture.
+    static let compatibilityEnabled = ProcessInfo.processInfo.environment["COMPUTER_USE_MACOS_BACKGROUND_COMPATIBILITY"] != "0"
+
     /// Public event construction, with independently observed AppKit delivery.
     /// Posting is not proof that the application consumed the notification.
-    static func applicationActivation() -> CGEvent? {
-        guard
+    static func applicationActivation(window: CGWindowID? = nil) -> CGEvent? {
+        applicationEvent(.applicationActivated, window: window)
+    }
+
+    static func applicationDeactivation() -> CGEvent? { applicationEvent(.applicationDeactivated, window: nil) }
+
+    private static func applicationEvent(_ subtype: NSEvent.EventSubtype, window: CGWindowID?) -> CGEvent? {
+        guard compatibilityEnabled,
             let event = NSEvent.otherEvent(
-                with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
-                subtype: NSEvent.EventSubtype.applicationActivated.rawValue, data1: 0, data2: 0)?.cgEvent
+                with: .appKitDefined, location: .zero, modifierFlags: window == nil ? [] : [.control, .option],
+                timestamp: 0, windowNumber: Int(window ?? 0), context: nil,
+                subtype: subtype.rawValue, data1: 0, data2: 0)?.cgEvent
         else { return nil }
         event.timestamp = DispatchTime.now().uptimeNanoseconds
         return event
     }
 
-    // Native evidence: 0x100735ff4, 0x10073617c and notifyWindowKeyFocusReturned.
-    static let processNotification: UInt = 21
-    static let keyFocusReturned: Int16 = .min
-
     static func keyFocus() throws -> CGEvent {
-        guard let kind = NSEvent.EventType(rawValue: processNotification),
-            let event = NSEvent.otherEvent(
-                with: kind, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: 0, context: nil, subtype: keyFocusReturned, data1: 0, data2: 0)?.cgEvent
-        else { throw NativePreparationUnavailable(description: "process focus notification is unavailable") }
-        return event
+        try keyFocus(make: CUCreateKeyFocusNotification)
     }
 
+    static func keyFocus(make: () -> CGEvent?) throws -> CGEvent {
+        guard compatibilityEnabled, let event = make() else {
+            throw NativePreparationUnavailable(description: "process focus notification is unavailable")
+        }
+        return event
+    }
 }

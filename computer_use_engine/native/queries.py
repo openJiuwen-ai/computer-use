@@ -5,13 +5,28 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from computer_use.protocol.records import RelationPage
+
+
+preserve_window_refresh = ContextVar("preserve_window_refresh", default=False)
+
+
+@contextmanager
+def preserve_window_read_refresh() -> Iterator[None]:
+    """Keep a related receipt's observation from consuming the caller's window refresh."""
+    token = preserve_window_refresh.set(True)
+    try:
+        yield
+    finally:
+        preserve_window_refresh.reset(token)
 
 
 @dataclass(frozen=True)
@@ -35,6 +50,7 @@ class NativeNodeQuery:
         action_detail: Negotiated action evidence demand for internal matching; None retains full observation.
         focused_element: Optional same-scope focus sample supplementing the ordinary native children.
         strict_window: Windows-only collection restricted to the bound native window.
+        settle_result_rows_ms: Optional macOS settling deadline measured from native collection start.
     """
 
     fields: Iterable[str]
@@ -50,3 +66,4 @@ class NativeNodeQuery:
     action_detail: str | None = None
     focused_element: bool | None = None
     strict_window: bool = False
+    settle_result_rows_ms: int | None = None

@@ -13,6 +13,11 @@ fn alias_targets<'a>(source: &Sources<'a>, relation: &Value) -> Result<Vec<&'a s
 
 pub(super) fn selection_relations(source: &Sources<'_>) -> Result<Vec<String>> {
     let mut result = Vec::new();
+    visit_selected(source, false, |_, line| result.push(line))?;
+    Ok(result)
+}
+
+fn visit_selected(source: &Sources<'_>, compact: bool, mut emit: impl FnMut(String, String)) -> Result<()> {
     for relation in seq(source.request.snapshot.facts.get("relations")) {
         let name = match field(relation, "kind") {
             Some("selected_children") => "children",
@@ -31,7 +36,11 @@ pub(super) fn selection_relations(source: &Sources<'_>) -> Result<Vec<String>> {
         let mut details = Vec::new();
         if certainty != "confirmed" { details.push(format!("membership {certainty}")); }
         if state != "complete" { details.push(state.to_owned()); }
-        if let Some(total) = relation.get("total") { details.push(format!("{} listed of {}", targets.len(), scalar(total))); }
+        if let Some(total) = relation.get("total") {
+            if !compact || state != "complete" || certainty != "confirmed" || total.as_i64() != Some(targets.len() as i64) {
+                details.push(format!("{} listed of {}", targets.len(), scalar(total)));
+            }
+        }
         if let Some(offset) = relation.get("offset").filter(|offset| truthy(Some(offset))) {
             details.push(format!("offset {}", scalar(offset)));
         }
@@ -56,20 +65,47 @@ pub(super) fn selection_relations(source: &Sources<'_>) -> Result<Vec<String>> {
         {
             details.push(format!("separate count reports {count}"));
         }
+        if compact && targets.is_empty() && state == "complete" && certainty == "confirmed"
+            && relation.get("total").is_none_or(|total| total.as_i64() == Some(0)) && count.unwrap_or(0) == 0
+            && relation.get("offset").is_none_or(|v| v.as_i64() == Some(0))
+            && ["issues", "unavailablePositions", "cursor"].iter().all(|key| !truthy(relation.get(key)))
+            && field(relation, "enumeration").is_none_or(|v| v == "enumerated") {
+            continue;
+        }
         let listed = if targets.is_empty() {
             if state == "complete" && certainty == "confirmed" { "none".to_owned() } else { "no confirmed items collected".to_owned() }
         } else { alias_targets(source, relation)?.join(", ") };
         let suffix = if details.is_empty() { String::new() } else { format!(" ({})", details.join("; ")) };
-        result.push(format!("Selected {name} of {reference}: {listed}{suffix}"));
+        let key = format!("Selected {name} of {reference}");
+        let line = format!("{key}: {listed}{suffix}");
+        emit(key, line);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn excerpt(value: &str, limit: usize) -> (&str, bool) {
     value.char_indices().nth(limit).map_or((value, false), |(index, _)| (&value[..index], true))
 }
 
-fn relation_summaries(source: &Sources<'_>, omit_empty: bool) -> Result<Vec<String>> {
+fn description(source: &Sources<'_>, relation: &Value, reference: &str, partial: bool) -> Result<String> {
+    let mut descriptions = Vec::new();
+    for target in seq(relation.get("targets")) {
+        let token = target.as_str().ok_or(TextError::Invalid("described target"))?;
+        let target = source.alias(token)?;
+        let name = source.facts.get(token).and_then(|row| row.get("values")).and_then(|values| field(values, "name"));
+        let mut rendered = target.to_owned();
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            let (name, clipped) = excerpt(name, 160);
+            rendered.push(' ');
+            rendered.push_str(&literal(&text(format!("{name}{}", if clipped { "…" } else { "" })))?);
+        }
+        descriptions.push(rendered);
+    }
+    let suffix = if partial { " (partial/ambiguous)" } else { "" };
+    Ok(format!("Description of {reference}: elements {}{suffix}", descriptions.join(", ")))
+}
+
+fn relation_summaries(source: &Sources<'_>, compact: bool) -> Result<Vec<String>> {
     let mut result = Vec::new();
     let mut flows = Groups::<&str, &str>::default();
     let mut unsafe_order = false;
@@ -82,27 +118,18 @@ fn relation_summaries(source: &Sources<'_>, omit_empty: bool) -> Result<Vec<Stri
         let partial = state != "complete" || certainty != "confirmed";
         match field(relation, "kind") {
             Some("described_by") => {
-                if omit_empty && !partial && seq(relation.get("targets")).is_empty()
-                    && relation.get("total") == Some(&Value::Int(0))
-                    && relation.get("offset").is_none_or(|value| value == &Value::Int(0))
-                    && field(relation, "enumeration").is_none_or(|value| value == "enumerated")
+                let reported_empty = relation.get("targets").and_then(Value::as_seq)
+                    .is_some_and(<[Value]>::is_empty);
+                if compact && reported_empty && !partial && field(relation, "enumeration").is_none_or(|value| value == "enumerated")
+                    && relation.get("total").map_or(field(&source.request.snapshot.observation, "backend") != Some("windows"), |total| total.as_i64() == Some(0))
+                    && relation.get("offset").is_none_or(|offset| offset.as_i64() == Some(0))
                     && ["cursor", "issues", "unavailablePositions"].iter().all(|key| !truthy(relation.get(key)))
-                { continue; }
-                let mut descriptions = Vec::new();
-                for target in seq(relation.get("targets")) {
-                    let token = target.as_str().ok_or(TextError::Invalid("described target"))?;
-                    let target = source.alias(token)?;
-                    let name = source.facts.get(token).and_then(|row| row.get("values")).and_then(|values| field(values, "name"));
-                    let mut rendered = target.to_owned();
-                    if let Some(name) = name.filter(|name| !name.is_empty()) {
-                        let (name, clipped) = excerpt(name, 160);
-                        rendered.push(' ');
-                        rendered.push_str(&literal(&text(format!("{name}{}", if clipped { "…" } else { "" })))?);
-                    }
-                    descriptions.push(rendered);
+                {
+                    // The complete absence of labels describing this node
+                    // contributes neither content nor a coverage limitation.
+                    continue;
                 }
-                let suffix = if partial { " (partial/ambiguous)" } else { "" };
-                result.push(format!("Description of {reference}: elements {}{suffix}", descriptions.join(", ")));
+                result.push(description(source, relation, reference, partial)?);
             }
             Some(kind @ ("flows_to" | "flows_from")) => {
                 let targets = seq(relation.get("targets"));
@@ -326,6 +353,19 @@ fn sorted(value: &Value) -> Value {
     }
 }
 
+fn passive_text_facet(row: &Value, values: &Value) -> bool {
+    matches!(field(values, "role"), Some("static_text" | "heading" | "cell" | "row" | "column_header" | "row_header" | "list_item"))
+        && values.get("states.focused") == Some(&Value::Bool(false))
+        && values.get("states.editable") == Some(&Value::Bool(false))
+        && values.get("text.read_only") != Some(&Value::Bool(false))
+        && values.get("text.caret_active") != Some(&Value::Bool(true))
+        && !truthy(values.get("text.selected_text"))
+        && !entries(row.get("fieldStatus")).iter().any(|(path, _)| {
+            matches!(path.as_str(), "role" | "states" | "text" | "text.source" | "text.unit" | "text.read_only"
+                | "states.focused" | "states.editable" | "text.selected_text") || path.starts_with("text.caret")
+        })
+}
+
 pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
     let facts = &source.request.snapshot.facts;
     let mut scopes = HashMap::new();
@@ -413,19 +453,25 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
                 literal(&shape).map(|key| ((*scope).to_owned(), key))
             }).transpose()?
         } else { None };
-        let focus_issues = statuses.iter().any(|(key, _)| key == "states" || ["states.focused", "text.selected_text", "text.caret", "text.caret_active"]
-            .iter().any(|base| below(key, base)));
-        let inactive = clean && !uncertain_capture && !uncertain_sources.contains(token) && interval.is_some_and(|(_, size)| size == 0)
-            && spans.len() == 1 && values.get("states.focused") == Some(&Value::Bool(false)) && !focus_issues
+        let focus_issue = |key: &str| key == "states" || ["states.focused", "text.selected_text", "text.caret", "text.caret_active"]
+            .iter().any(|base| below(key, base));
+        let focus_issues = statuses.iter().any(|(key, _)| focus_issue(key));
+        let inactive_range = interval.is_some_and(|(_, size)| size == 0) && spans.len() == 1
+            && values.get("states.focused") == Some(&Value::Bool(false)) && !focus_issues
             && values.get("text.caret_active") != Some(&Value::Bool(true))
             && (values.get("text.caret").is_none() || values.get("text.caret_active") == Some(&Value::Bool(false)))
             && !truthy(values.get("text.selected_text")) && spans[0].get("collapsed") == Some(&Value::Bool(true)) && !has_text(&spans[0]);
+        let passive_empty = spans.is_empty() && !inputs.contains(reference) && passive_text_facet(row, values);
+        let inactive = clean && !uncertain_capture && !uncertain_sources.contains(token) && (inactive_range || passive_empty);
         let compact = selection_suffix(spans, state, total, unit)?;
+        let empty_selection_focus_issue = statuses.iter().any(|(key, status)| {
+            focus_issue(key) && !(key == "text.caret" && field(status, "state") == Some("unsupported"))
+        });
         let empty_unfocused = clean && spans.is_empty() && total == Some(&Value::Int(0))
             && !uncertain_capture && !uncertain_sources.contains(token)
             && !matches!(field(values, "role"), None | Some("unknown" | "text_field" | "text_area" | "combo_box" | "document" | "web_area"))
             && !inputs.contains(reference) && values.get("states.editable") != Some(&Value::Bool(true))
-            && values.get("states.focused") == Some(&Value::Bool(false)) && !focus_issues
+            && values.get("states.focused") == Some(&Value::Bool(false)) && !empty_selection_focus_issue
             && !statuses.iter().any(|(key, _)| key == "role" || key == "states.editable")
             && values.get("text.caret").is_none() && values.get("text.caret_active") != Some(&Value::Bool(true))
             && !truthy(values.get("text.selected_text"));
@@ -470,7 +516,7 @@ fn text_slice<'a>(value: &'a str, start: usize, end: usize, unit: Option<&str>) 
     value.get(byte(start)?..byte(end)?)
 }
 
-fn embedded_summaries(row: &Value, reference: &str, source: &Sources<'_>) -> Result<Vec<String>> {
+fn embedded_summaries(row: &Value, reference: &str, source: &Sources<'_>, concise: bool) -> Result<Vec<(String, String)>> {
     let Some(values) = row.get("values") else { return Ok(Vec::new()); };
     let objects = seq(values.get("text.embedded"));
     if objects.is_empty() { return Ok(Vec::new()); }
@@ -485,8 +531,10 @@ fn embedded_summaries(row: &Value, reference: &str, source: &Sources<'_>) -> Res
         };
         pieces.push(format!("{alias}{position}"));
     }
-    let mut output = vec![format!("Embedded objects of {reference} ({}): {}; text-range membership is separate from containment.",
-        unit_label(unit), pieces.join(", "))];
+    let key = format!("Embedded objects of {reference}");
+    let detail = if concise { "" } else { "; text-range membership is separate from containment." };
+    let line = format!("{key} ({}): {}{detail}", unit_label(unit), pieces.join(", "));
+    let mut output = vec![(key, line)];
     let coverage = supplements(values).remove("text.embedded.coverage").unwrap_or(Value::Null);
     let Some(content) = embedded_content(row) else { return Ok(output); };
     if entries(row.get("fieldStatus")).iter().any(|(name, _)| name.starts_with("text.embedded"))
@@ -525,7 +573,9 @@ fn embedded_summaries(row: &Value, reference: &str, source: &Sources<'_>) -> Res
     let Some(trailing) = text_slice(content, previous, length, unit) else { return Ok(output); };
     if !trailing.is_empty() { pieces.push(preview(trailing)?); }
     let suffix = if clipped { " (preview; full text and ranges remain in details)" } else { "" };
-    output.push(format!("Reading sequence of {reference}: {}{suffix}", pieces.join(" → ")));
+    let key = format!("Reading sequence of {reference}");
+    let line = format!("{key}: {}{suffix}", pieces.join(" → "));
+    output.push((key, line));
     Ok(output)
 }
 
@@ -566,29 +616,26 @@ fn line_summary(row: &Value, reference: &str) -> Result<Option<String>> {
     Ok(Some(format!("Native line-unit spans of {reference} ({unit}): {}", pieces.join("; "))))
 }
 
+fn observation_scope(values: &Value) -> Option<&Value> {
+    let mut scopes = entries(Some(values)).iter().filter_map(|(key, item)| {
+        (key.starts_with("supplements[") && field(item, "key") == Some("observation_scope"))
+            .then(|| item.get("value")).flatten()
+    });
+    let scope = scopes.next()?;
+    (field(scope, "input") == Some("observationOnly") && scopes.all(|other| exact(other, scope))).then_some(scope)
+}
+
 fn node_context(values: &Value, reference: &str) -> Vec<String> {
-    let mut scope = None;
-    let mut conflicting = false;
-    let mut memberships = Vec::new();
-    for (name, item) in entries(Some(values)) {
-        if !name.starts_with("supplements[") { continue; }
-        let value = item.get("value").unwrap_or(&Value::Null);
-        match field(item, "key") {
-            Some("observation_scope") => {
-                conflicting |= scope.is_some_and(|prior| !exact(prior, value));
-                scope = Some(value);
-            }
-            Some("relation_membership") if value.as_map().is_some() => memberships.push(value),
-            _ => (),
-        }
-    }
     let mut output = Vec::new();
-    if let Some(scope) = scope.filter(|scope| !conflicting && field(scope, "input") == Some("observationOnly")) {
+    if let Some(scope) = observation_scope(values) {
         let ownership = field(scope, "ownership").unwrap_or_default();
         let detail = field(scope, "detail").unwrap_or_default();
         output.push(format!("Observation {reference}: read only; window ownership {ownership}. {detail}"));
     }
-    for membership in memberships {
+    for membership in entries(Some(values)).iter().filter_map(|(key, item)| {
+        (key.starts_with("supplements[") && field(item, "key") == Some("relation_membership")).then(|| item.get("value")).flatten()
+            .filter(|v| v.as_map().is_some())
+    }) {
         let relation = field(membership, "relation").unwrap_or_default();
         let completed = membership.get("completedAt").map_or_else(|| "None".to_owned(), scalar);
         output.push(format!("Relation {relation} of {reference}: membership captured at {completed}; node values sampled separately."));
@@ -613,17 +660,37 @@ fn unspecified_body(row: &Value, facts: &Value) -> bool {
 pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool, concise: bool) -> Result<Vec<String>> {
     let facts = &source.request.snapshot.facts;
     let windows_compact = compact && field(&source.request.snapshot.observation, "backend") == Some("windows");
-    let mut output = relation_summaries(source, windows_compact)?;
+    let mut output = relation_summaries(source, compact)?;
     if !compact { output.extend(geometry_summaries(source)?); }
     let by_ref: HashMap<_, _> = selections.iter().map(|entry| (entry.reference.as_str(), entry)).collect();
+    let mut sampled = Groups::<&str, &str>::default();
     for relation in seq(facts.get("relations")) {
         if field(relation, "enumeration") != Some("sampled") || matches!(field(relation, "state"), Some("absent" | "unsupported")) { continue; }
         let reference = source.alias(field(relation, "source").ok_or(TextError::Invalid("sampled source"))?)?;
         let kind = field(relation, "kind").unwrap_or_default();
+        if compact {
+            // Child coverage and Read notes already qualify confirmed partial
+            // enumerations, including pages with unavailable native slots.
+            if kind == "children" && field(relation, "state") == Some("partial")
+                && field(relation, "certainty") == Some("confirmed") && relation.get("total").is_some()
+            {
+                continue;
+            }
+            sampled.add(kind, reference);
+            continue;
+        }
         if kind == "viewport_candidates" {
             output.push(format!("Viewport candidates of {reference}: sampled; full viewport coverage and occlusion are unknown."));
         } else {
             output.push(format!("Relation {kind} of {reference}: sampled targets; complete collection membership is unknown."));
+        }
+    }
+    for (kind, refs) in sampled.rows {
+        let refs = reference_set(refs.into_iter())?;
+        if kind == "viewport_candidates" {
+            output.push(format!("Viewport candidates [elements {refs}]: sampled; full viewport coverage and occlusion are unknown."));
+        } else {
+            output.push(format!("Relation {kind} [elements {refs}]: sampled targets; complete collection membership is unknown."));
         }
     }
     for row in seq(facts.get("nodes")) {
@@ -652,7 +719,11 @@ pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool
         }
         let active = values.get("text.caret_active");
         let span = values.get("text.caret");
-        if active.is_some() || span.is_some() {
+        let passive_zero = compact && concise && span.is_some_and(|span| {
+            span.get("start") == Some(&Value::Int(0)) && span.get("end") == Some(&Value::Int(0))
+                && span.get("collapsed") == Some(&Value::Bool(true)) && !truthy(span.get("text"))
+        }) && passive_text_facet(row, values);
+        if (active.is_some() || span.is_some()) && !passive_zero {
             let position = match span.and_then(|span| span.get("start").zip(span.get("end"))) {
                 Some((start, end)) => format!("{} {}..{}", unit_label(field(values, "text.unit")), scalar(start), scalar(end)),
                 None => "position unconfirmed".to_owned(),
@@ -661,7 +732,7 @@ pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool
             output.push(if compact { format!("Caret [{reference}]: active={activity}; {position}") }
                 else { format!("Caret of {reference} (active={activity}): {position}; keyboard focus and selection are independent.") });
         }
-        output.extend(embedded_summaries(row, reference, source)?);
+        output.extend(embedded_summaries(row, reference, source, compact && concise)?.into_iter().map(|(_, line)| line));
         output.extend(line_summary(row, reference)?);
         if !compact {
             if let Some(visible) = values.get("text.visible_ranges") {
@@ -681,6 +752,63 @@ pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool
         }
     }
     Ok(output)
+}
+
+/// Facts that can change an agent's next input. Provider accounting stays in captured details.
+pub(super) fn model_notes(source: &Sources<'_>) -> Result<Vec<(String, String)>> {
+    let mut notes = Vec::new();
+    let mut other_selections = Vec::new();
+    for selection in selection_plan(source)? {
+        if selection.inactive || selection.empty_unfocused { continue; }
+        let reference = &selection.reference;
+        let row = source.facts.get(selection.source.as_str()).and_then(|row| row.get("values"));
+        let focused = row.and_then(|v| v.get("states.focused")) == Some(&Value::Bool(true));
+        if !focused && selection.spans.is_empty() && selection.read_state == "complete" { continue; }
+        if selection.read_state == "complete" && !selection.spans.is_empty()
+            && selection.spans.iter().all(|span| span.get("collapsed") == Some(&Value::Bool(true))
+                && span.get("start").and_then(Value::as_i64).is_none() && !truthy(span.get("text")))
+            && !truthy(row.and_then(|values| values.get("text.selected_text"))) {
+            continue;
+        }
+        let note = (format!("Text selection [{reference}]"), selection.statement(reference, true));
+        if focused { notes.push(note); } else { other_selections.push(note); }
+    }
+    let mut embedded = Vec::new();
+    let mut read_only = Vec::new();
+    for row in seq(source.request.snapshot.facts.get("nodes")) {
+        let reference = source.alias(field(row, "node").ok_or(TextError::Invalid("summary source"))?)?;
+        let Some(values) = row.get("values") else { continue; };
+        if observation_scope(values).is_some() { read_only.push(reference); }
+        if values.get("text.embedded").is_some() {
+            embedded.extend(embedded_summaries(row, reference, source, true)?);
+        }
+        if values.get("text.caret_active") == Some(&Value::Bool(true)) {
+            let span = values.get("text.caret");
+            let key = format!("Caret [{reference}]");
+            let position = match span.and_then(|s| s.get("start").zip(s.get("end"))) {
+                Some((start, end)) => format!("{} {}..{}", unit_label(field(values, "text.unit")), scalar(start), scalar(end)),
+                None => "position unconfirmed".to_owned(),
+            };
+            notes.push((key.clone(), format!("{key}: active; {position}")));
+        }
+    }
+    for relation in seq(source.request.snapshot.facts.get("relations")) {
+        if field(relation, "kind") != Some("described_by") || seq(relation.get("targets")).is_empty()
+            || field(relation, "certainty") != Some("confirmed") { continue; }
+        let Some(token) = field(relation, "source") else { continue };
+        let values = source.facts.get(token).and_then(|row| row.get("values"));
+        if values.and_then(|v| v.get("states.focused")) != Some(&Value::Bool(true)) { continue; }
+        let reference = source.alias(token)?;
+        let line = description(source, relation, reference, field(relation, "state") != Some("complete"))?;
+        notes.push((format!("Description of {reference}"), line));
+    }
+    visit_selected(source, true, |key, line| notes.push((key, line)))?;
+    if !read_only.is_empty() {
+        notes.push(("Read-only elements".to_owned(), format!("Read-only elements: {}", reference_set(read_only.into_iter())?)));
+    }
+    notes.extend(embedded);
+    notes.extend(other_selections);
+    Ok(notes)
 }
 
 pub(super) fn summarized_interval(entry: &Selection, inline: &Value) -> bool {

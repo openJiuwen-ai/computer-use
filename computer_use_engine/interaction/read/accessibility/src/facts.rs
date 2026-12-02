@@ -9,11 +9,15 @@ pub(super) mod provider;
 pub(super) mod query;
 mod text;
 
+pub(crate) use macos::hover_action_in_details;
+
 use std::collections::{HashMap, HashSet};
 
 use super::value::Value;
 use super::wire::WireError;
 use super::wire_value::WireProperty;
+
+pub(super) use macos::binary_flag as macos_enabled_flag;
 
 #[derive(Debug)]
 pub(crate) enum FactsError {
@@ -892,13 +896,17 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
         ordinals.insert(token, builders.len());
         builders.push(builder);
     }
-    for edge in array(required(&query.facts, "relations")?)? {
+    let relations = array(required(&query.facts, "relations")?)?;
+    for edge in relations {
         let token = required(edge, "source")?.as_str().ok_or(FactsError::Invalid("expected relation source"))?;
         let builder = ordinals.get(token).and_then(|index| builders.get_mut(*index))
             .ok_or(FactsError::Invalid("undeclared relation source"))?;
         macos::relation(builder, edge);
         if let Some(error) = builder.normalization_error.take() { return Err(error); }
         builder.drain_issues(&mut issues, &mut issue_alternatives, &mut first_deep_alternative);
+    }
+    if backend == "macos" {
+        macos::collection_selection(&mut builders, &ordinals, relations);
     }
     let mut nodes = Vec::with_capacity(builders.len());
     let mut node_index = HashMap::with_capacity(builders.len());

@@ -3,8 +3,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{
-    compound, field_text, patterns::pattern_issues, role, rows::inline_unit_refs, same_prefix,
-    units::transparent_group, Block, BlockId, GeometricContext, GeometricPlan, GeometryError, NodeId, Result,
+    compound, patterns::pattern_issues, role, rows::{inline_unit_refs, row_geometry}, same_prefix,
+    structure::{record_issue, record_row_issue}, units::frontier_wrapper, Block, BlockId, GeometricContext,
+    GeometricPlan, GeometryError, NodeId, Result,
 };
 
 fn column_issue(
@@ -34,7 +35,10 @@ fn column_issue(
                     .any(|kind| !matches!(*kind, "left" | "right" | "center")))
         || rows.iter().zip(&slots).any(|(row, slots)| {
             let used = slots.iter().flatten().copied().collect::<Vec<_>>();
-            slots.len() != row.children.len()
+            row.column_spans.iter().any(|s| s.first >= s.last || s.last >= block.columns.len()
+                || slots.get(s.member) != Some(&Some(s.first))
+                || slots.iter().enumerate().any(|(i,p)| i != s.member && p.is_some_and(|p| (s.first..=s.last).contains(&p))))
+                || slots.len() != row.children.len()
                 || slots.is_empty()
                 || used.iter().any(|&i| i >= block.columns.len())
                 || used.windows(2).any(|pair| pair[0] >= pair[1])
@@ -96,9 +100,9 @@ pub(super) fn layout_issues(plan: &GeometricPlan, context: &GeometricContext<'_>
             if block.primary_ref.is_none()
                 || block.source_refs.as_slice() != block.primary_ref.as_slice()
                 || !block.children.is_empty()
-                || block.primary_ref.is_none_or(|id| !transparent_group(plan, context, id))
+                || block.primary_ref.is_none_or(|id| !frontier_wrapper(plan, context, id))
             {
-                reason = Some("source-only wrapper lacks complete passive source evidence");
+                reason = Some("source-only wrapper lacks matching local layout evidence");
             }
         } else if block.layout == "compound-control" {
             reason = compound::issue(block, plan, context);
@@ -120,7 +124,11 @@ pub(super) fn layout_issues(plan: &GeometricPlan, context: &GeometricContext<'_>
             if !block.visual_unit || block.field_target_ref.is_none() || block.kind != "field" {
                 reason = Some("control unit lacks its original control target and membership evidence");
             }
-        } else if matches!(block.layout, "chain" | "record-path") {
+        } else if block.layout == "visual-record" {
+            reason = record_issue(block, plan, context);
+        } else if block.layout == "record-row" {
+            reason = record_row_issue(block, plan, context);
+        } else if matches!(block.layout, "record-path") {
             let pair = match (block.primary_ref, children.as_slice()) {
                 (Some(parent), [child]) => child.primary_ref.map(|id| (parent, id)),
                 _ => None,
@@ -131,26 +139,13 @@ pub(super) fn layout_issues(plan: &GeometricPlan, context: &GeometricContext<'_>
                 Some((parent, child))
                     if parent.children == [child.id] && plan.projected_parents.get(&child.id) == Some(&parent.id) =>
                 {
-                    if block.layout == "chain" && field_text(parent, "visualChainChild") != Some(&child.reference) {
-                        reason = Some("visual chain has no source evidence");
-                    } else if block.layout == "record-path" && child.parent != Some(parent.id) {
+                    if child.parent != Some(parent.id) {
                         reason = Some("record path crosses original native parents");
                     }
                 }
                 _ => reason = Some("path differs from its unique original source edge"),
             }
-        } else if block.layout == "compact-list" {
-            if block.primary_ref.is_some()
-                || block.shared_prefix_ref.is_none()
-                || children.len() < 3
-                || children
-                    .iter()
-                    .any(|member| member.primary_ref.is_none() || !member.children.is_empty())
-                || children.first().and_then(|member| member.primary_ref) != block.shared_prefix_ref
-            {
-                reason = Some("compact list lacks its independent leaf targets");
-            }
-        } else if matches!(block.layout, "records" | "visual-grid") {
+        } else if matches!(block.layout, "records" | "logical-records" | "visual-grid") {
             reason = column_issue(plan, context, block, &children);
         } else if block.layout == "record-blocks" {
             let refs: Vec<_> = children.iter().map(|child| child.primary_ref).collect();
@@ -175,33 +170,28 @@ pub(super) fn layout_issues(plan: &GeometricPlan, context: &GeometricContext<'_>
             if block.children.iter().zip(&children).any(|(&key, child)| {
                 inline_unit_refs(key, plan).is_none() || child.visual_unit && child.layout != "control-unit"
             }) {
-                reason = Some("visual row lacks complete single-line units");
+                reason = Some("visual row lacks complete layout units");
+            } else if !row_geometry(&block.children, plan, context, false) {
+                reason = Some("visual row lacks a common geometric band");
             }
         } else if block.layout == "inline" {
             if children
                 .iter()
                 .any(|member| member.primary_ref.is_none() || !member.children.is_empty())
             {
-                reason = Some("inline layout has a non-atomic member");
+                reason = Some("packed layout has a non-atomic member");
+            } else if block.layout == "inline"
+                && block.kind == "collection"
+                && !row_geometry(&block.children, plan, context, false)
+            {
+                reason = Some("inline collection lacks a common geometric band");
             }
-        } else if block.layout == "rows"
-            && (block.shared_prefix_ref.is_none() || children.iter().any(|child| child.layout != "inline"))
-        {
-            reason = Some("row group lacks its typed inline children");
         }
         if let Some(prefix) = block.shared_prefix_ref.filter(|_| reason.is_none()) {
             let refs = match block.layout {
-                "inline" | "compact-list" | "record-blocks" => {
+                "inline" | "record-blocks" => {
                     children.iter().map(|member| member.primary_ref).collect::<Vec<_>>()
                 }
-                "rows" => children
-                    .iter()
-                    .flat_map(|row| {
-                        row.children
-                            .iter()
-                            .map(|&id| plan.block(id).and_then(|block| block.primary_ref))
-                    })
-                    .collect(),
                 _ => Vec::new(),
             };
             if refs

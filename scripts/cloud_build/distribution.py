@@ -62,13 +62,15 @@ def fingerprint(root, target):
         "macos": ("Sources", "Package.swift", "Resources/AppIcon.icns"),
         "windows": ("Sources", "Build", "Workers"),
     }
+    if system == "macos":
+        inputs.append(root / "scripts/macos_signing.py")
     source_names = sources.get(system)
     if source_names is None:
         raise ValueError(f"Unknown backend target: {target}")
     for name in source_names:
         path = native / name
         if path.is_dir():
-            inputs.extend(p for p in path.rglob("*") if p.suffix in (".swift", ".cs", ".py") and p.is_file())
+            inputs.extend(p for p in path.rglob("*") if p.suffix in (".swift", ".m", ".h", ".cs", ".py") and p.is_file())
         else:
             inputs.append(path)
     if system != "linux":
@@ -181,6 +183,7 @@ def _assemble_platform(source, archive, staging, target, *, python_tag="cp311"):
     if tag is None:
         raise ValueError(f"Unknown wheel platform: {target}")
     environment = {**os.environ, "COMPUTER_USE_BACKEND_DIR": str(payload)}
+    environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
     environment.pop("COMPUTER_USE_BACKEND_ARCHIVE", None)
     environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
     sdk = runpy.run_path(str(source / "scripts/sdk_native.py"))
@@ -219,6 +222,14 @@ def _assemble_platform(source, archive, staging, target, *, python_tag="cp311"):
                 raise ValueError(f"Built wheel contains the wrong backend file: {name}")
             if target == "macos-arm64" and info.external_attr >> 16 & 0o777 != (payload / name).stat().st_mode & 0o777:
                 raise ValueError(f"Built wheel lost macOS backend permissions: {name}")
+    if target.startswith("macos-") and "CUA_MACOS_RELEASE_TEAM_ID" in environment:
+        subprocess.run(
+            [
+                sys.executable, source / "scripts/macos_signing.py",
+                "--team-id", environment["CUA_MACOS_RELEASE_TEAM_ID"], wheel,
+            ],
+            check=True,
+        )
     return wheel
 
 

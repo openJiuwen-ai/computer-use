@@ -9,6 +9,7 @@ import ApplicationServices
     let session: String
     let state: NativeDesktopState
     let cancelActive: () -> Void
+    let preview = WindowPreviewStream()
     var current: NativeOperation?
     var pointerActivity: AgentPointer.Activity?
     var retained = [String: NativeOperation]()
@@ -18,21 +19,62 @@ import ApplicationServices
     private var foregroundContinuation: (owner: NativeForegroundResponsibility, target: [String: Any])?
     lazy var directory = NativeDirectory(state: state, session: session)
     lazy var captures = NativeCapture(directory: directory, sharing: state.sharing)
-    var hasUnfinishedOperation: Bool { current.map { $0.state != .closed || $0.cleanup != "complete" } ?? false }
+    var hasUnfinishedOperation: Bool { blocksNewOperation("write") }
 
-    init(state: NativeDesktopState, session: String, cancelActive: @escaping () -> Void) {
+    private func blocksNewOperation(_ mode: String) -> Bool {
+        if retained.values.contains(where: { $0.state == .observingClick }), mode != "read" { return true }
+        return current.map {
+            ($0.state != .closed && $0.state != .observingClick) || $0.cleanup != "complete"
+        } ?? false
+    }
+
+    private func stopObservingClicks(_ reason: String) {
+        for operation in retained.values where [.observingClick, .returningForeground].contains(operation.state) {
+            operation.stop(reason)
+        }
+    }
+
+    init(
+        state: NativeDesktopState, session: String, cancelActive: @escaping () -> Void,
+        cancelForSharingStop: @escaping () -> Void
+    ) {
         self.state = state
         self.session = session
         self.cancelActive = cancelActive
+        state.sharing.onPreviewStreamEnded = { [weak self] stream in self?.preview.sourceEnded(stream) }
+        state.sharing.onUserStop = { [weak self] in
+            guard let self else { return }
+            self.preview.stop(clearing: true)
+            self.state.pointer.stop()
+            self.state.appObserver.stop()
+            SyntheticFocusCoordinator.shared.invalidatePreparation()
+            NativeWindowTrackingRegion.shared.stop()
+            cancelForSharingStop()
+            // A public operation can own the desktop between individual RPCs.
+            // Its own lifetime still has to unwind when capture is revoked.
+            current?.stopForSharingRevocation()
+            stopObservingClicks("sharing_stopped")
+            discardForegroundContinuation()
+        }
     }
 
-    func cancel() { current?.stop("cancelled") }
-    func shutdown() {
+    func cancel() {
+        current?.stop("cancelled")
+        stopObservingClicks("cancelled")
+    }
+    func shutdown() async {
+        preview.stop()
         current?.stop("connection_closed")
+        stopObservingClicks("connection_closed")
         discardForegroundContinuation()
         state.pointer.stop()
-        SyntheticFocusCoordinator.shared.stop()
+        NativeWindowTrackingRegion.shared.stop()
         state.appObserver.stop()
+        // A live capture can expose its own panel in the target. Finish the
+        // already-requested shutdown before rechecking its remaining windows.
+        let capturedWindows = state.sharing.startedWindowIDs
+        await state.sharing.stop()
+        await SyntheticFocusCoordinator.shared.stop(afterStoppingCaptureOf: capturedWindows)
     }
 
     lazy var scopes = NativeScopeResolver(
@@ -46,12 +88,15 @@ import ApplicationServices
     var queryAccess: NativeQueryAccess {
         NativeQueryAccess(
             session: session, scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
-            objects: state.applications, directory: directory, sharing: state.sharing, contracts: self)
+            objects: state.applications, directory: directory, accessibilityActivation: state.accessibilityActivation,
+            sharing: state.sharing, contracts: self)
     }
     var controlAccess: NativeControlAccess {
         NativeControlAccess(
             scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
-            objects: state.applications, sharing: state.sharing, contracts: self, recordEffect: state.recordEffect)
+            objects: state.applications, accessibilityActivation: state.accessibilityActivation,
+            sharing: state.sharing, contracts: self, recordEffect: state.recordEffect,
+            windowReads: state.applications.chromiumWindowReads)
     }
     var launchAccess: NativeLaunchAccess {
         NativeLaunchAccess(
@@ -61,7 +106,7 @@ import ApplicationServices
     var resourceAccess: NativeResourceAccess {
         NativeResourceAccess(
             directory: directory, scopes: scopes, sharing: state.sharing, objects: state.applications,
-            hasUnfinishedOperation: { [weak self] in self?.hasUnfinishedOperation ?? false },
+            blocksNewOperation: { [weak self] in self?.blocksNewOperation($0) ?? false },
             register: registerNativeResourceScope, cancelActive: cancelActive)
     }
 
@@ -74,7 +119,7 @@ import ApplicationServices
     func registerNativeResourceScope(
         _ op: NativeOperation, selection: NativeSelectionBasis, mode: String, intent: String
     ) {
-        if op.request.globalInput || mode == "write" && ["focus", "launch"].contains(intent) {
+        if op.request.globalInput || mode == "write" && (intent == "focus" || op.request.isApplicationLifecycle) {
             discardForegroundContinuation() // Local bookkeeping only; global input gains no query or gate.
         } else if mode == "write" {
             var continuationTarget = op.target
@@ -90,16 +135,20 @@ import ApplicationServices
                 return true
             }
         }
-        let activity = mode == "write" && intent != "launch" ? state.pointer.begin() : nil
+        let activity = mode == "write" && !op.request.isApplicationLifecycle ? state.pointer.begin() : nil
         pointerActivity = activity
-        op.onClose = { success in activity?.finish(success: success) }
+        let use = op.activityUse
+        op.onClose = { success in
+            activity?.finish(success: success)
+            if let use { SyntheticFocusCoordinator.shared.finish(use) }
+        }
         current = op
         retained[op.token] = op
         order.append(op.token)
         contracts[op.token] = []
         selections[op.token] = selection
-        while order.count > 8 {
-            let token = order.removeFirst()
+        while order.count > 8, let index = order.firstIndex(where: { retained[$0]?.state == .closed }) {
+            let token = order.remove(at: index)
             retained.removeValue(forKey: token)
             contracts.removeValue(forKey: token)
             selections.removeValue(forKey: token)
@@ -107,7 +156,6 @@ import ApplicationServices
     }
 
     func perform(_ method: String, _ raw: Any?, timeoutMs: Int) async throws -> NativeCommandResult {
-        if method == "prepareObservation" { discardForegroundContinuation() }
         let token = (raw as? [String: Any])?["operation"] as? String
         let activity = token == current?.token ? pointerActivity : nil
         return try await NativeInputAuthorization.$globalInputAllowed.withValue(state.globalInputAllowed) {

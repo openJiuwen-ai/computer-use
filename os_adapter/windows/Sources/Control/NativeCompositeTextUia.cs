@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Automation;
 
 namespace ComputerUse.Windows
@@ -9,9 +10,20 @@ namespace ComputerUse.Windows
     internal sealed partial class NativeUiaKeyboard
     {
         readonly Dictionary<string, string> editors = new Dictionary<string, string>();
-        static bool Layout(ControlType role)
+        static readonly int[] layoutProperties = NativeUiaActions.ActivationProperties.Select(property => property.Id)
+            .Concat(new[] { AutomationElement.IsControlElementProperty.Id, AutomationElement.IsKeyboardFocusableProperty.Id })
+            .ToArray();
+
+        static bool Layout(UiaElement element, ControlType role, Request request)
         {
-            return role == ControlType.Group || role == ControlType.Pane || role == ControlType.Custom;
+            request.Check();
+            var current = element.Snapshot(UiaClient.Cache(layoutProperties));
+            request.Check();
+            return NativeCompositeEditorLayout.CanTraverse(
+                role == ControlType.Group || role == ControlType.Pane || role == ControlType.Custom,
+                current.GetCachedPropertyValue(AutomationElement.IsControlElementProperty, true) as bool?,
+                current.GetCachedPropertyValue(AutomationElement.IsKeyboardFocusableProperty, true) as bool?,
+                NativeUiaActions.HasCachedActivationPattern(current));
         }
 
         bool OwnedEditor(UiaElement editor, NativeNodeRecord owner, Request r, List<UiaElement> layouts = null)
@@ -34,7 +46,7 @@ namespace ComputerUse.Windows
                 if (seen.Count > 1)
                 {
                     var role = NativeUiaBoundary.Property(current, AutomationElement.ControlTypeProperty, r) as ControlType;
-                    if (!Layout(role))
+                    if (!Layout(current, role, r))
                         return false; // Do not cross another interactive owner.
                     confirmedLayouts.Add(current);
                 }
@@ -63,7 +75,7 @@ namespace ComputerUse.Windows
                     if (capability.TextWritable == true && capability.TextSelection)
                         found[runtime] = child;
                 }
-                else if (Layout(role))
+                else if (Layout(child, role, r))
                     CollectEditors(child, found, visited, r, depth + 1);
             }
         }

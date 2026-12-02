@@ -59,7 +59,7 @@ pub(crate) struct SharingPlan {
 #[derive(Clone, Debug)]
 pub(crate) struct ActionCatalogue {
     pub names: Vec<String>,
-    pub key: Value,
+    pub keys: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -255,6 +255,36 @@ impl Planner<'_> {
         Ok(native_owner)
     }
 
+    fn action_declaration_parent(&self, refs: &[NodeId]) -> Result<Option<BlockId>> {
+        if let Some(owner) = self.declaration_parent(refs)? {
+            return Ok(Some(owner));
+        }
+        // The declaration enumerates the original targets. Its position only
+        // specifies where to print it when native nesting and layout differ.
+        // All occurrences were already checked for native scope and action.
+        let interface = self.request.interface;
+        let mut common: Option<Vec<BlockId>> = None;
+        for &id in refs {
+            let Some(&location) = interface.ref_locations.get(&id) else { return Ok(None) };
+            if !interface.block(location).is_some_and(|block| block.source_refs.contains(&id)) {
+                return Ok(None);
+            }
+            let mut path = vec![location];
+            while let Some(parent) = self.display_parents.get(path.last().unwrap()) {
+                path.push(*parent);
+            }
+            path.reverse();
+            if let Some(common) = &mut common {
+                let length = common.iter().zip(path).take_while(|(left, right)| **left == *right).count();
+                common.truncate(length);
+                if common.is_empty() { return Ok(None); }
+            } else {
+                common = Some(path);
+            }
+        }
+        Ok(common.and_then(|path| path.last().copied()))
+    }
+
     fn rendered_refs(&self, refs: &[NodeId]) -> Result<String> {
         let refs = refs.iter().map(|reference| self.request.atoms.atoms.get(reference)
             .map(|atom| atom.reference.as_str()).ok_or(SharingError("missing sharing atom"))).collect::<Result<Vec<_>>>()?;
@@ -313,48 +343,64 @@ fn grouped<K: Eq + Hash, V>(
     groups[index].push(value);
 }
 
-fn action_signature(actions: &[Action]) -> Option<Vec<(&str, &str, bool, Canonical)>> {
-    actions.iter().map(|action| {
-        Some((action.name.as_str(), action.label.as_str(), action.ambiguous, canonical(&action.record)?))
-    }).collect()
-}
-
 fn share_actions(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
     let request = &planner.request;
+    let mut scopes = HashMap::new();
     let mut indexes = HashMap::new();
-    let mut groups = Vec::new();
+    let mut occurrences = Vec::new();
     for &id in &request.atoms.order {
         if request.excluded_sources.contains(&id) || request.evidence.contested_sources.contains(&id) {
             continue;
         }
         let Some(source) = request.evidence.actions.get(&id) else { continue };
         let atom = &request.atoms.atoms[&id];
-        if atom.actions.is_empty() || atom.actions_unavailable || atom.actions.iter().any(|action| action.source != id)
+        if atom.actions_unavailable || atom.actions.iter().any(|action| action.source != id)
             || atom.actions.iter().map(|action| &action.name).ne(source.names.iter())
         {
             continue;
         }
-        let (Some(scope), Some(key), Some(signature)) = (
-            member_scope(request, atom, false)?, canonical(&source.key), action_signature(&atom.actions),
-        ) else { continue };
-        grouped(&mut indexes, &mut groups, (scope, key, signature), id);
-    }
-    for refs in groups {
-        let Some(block) = planner.declaration_parent(&refs)? else { continue };
-        let actions = &request.atoms.atoms[&refs[0]].actions;
-        let saved = action_saving(&refs, &planner.rendered_refs(&refs)?, actions);
-        if saved == 0 {
-            continue;
+        let Some(scope) = member_scope(request, atom, false)? else { continue };
+        let next = scopes.len();
+        let scope = *scopes.entry(scope).or_insert(next);
+        for (position, (action, raw)) in atom.actions.iter().zip(&source.keys).enumerate() {
+            // Only ancillary mechanisms may move entirely to a declaration.
+            // The keys for the item's own commands travel with its reference.
+            let kind = action.record.get("kind").and_then(Value::as_str);
+            if !matches!(kind, Some("raise" | "scroll_into_view")) {
+                continue;
+            }
+            let (Some(raw), Some(record)) = (canonical(raw), canonical(&action.record)) else { continue };
+            let toolbar = action.toolbar_invoke.then_some(atom.parent).flatten();
+            let key = (scope, toolbar, raw, &action.name, &action.label, action.ambiguous, record);
+            grouped(&mut indexes, &mut occurrences, key, (id, position));
         }
-        for &id in &refs {
-            let member = &request.atoms.atoms[&id];
-            let indices = member.actions.iter().map(|action| action.catalogue_index).collect();
-            if plan.omitted_actions.insert(id, indices).is_some() {
+    }
+    // Operations with exactly the same readership form one declaration.
+    // Each occurrence keeps its own native index, even if an extra operation
+    // appears before it on one member.
+    let mut bundles = Vec::new();
+    let mut support = HashMap::new();
+    for group in occurrences.into_iter().filter(|group| group.len() >= 2) {
+        let refs: Vec<_> = group.iter().map(|&(id, _)| id).collect();
+        grouped(&mut support, &mut bundles, refs, group);
+    }
+    for bundle in bundles {
+        let refs: Vec<_> = bundle[0].iter().map(|&(id, _)| id).collect();
+        let Some(block) = planner.action_declaration_parent(&refs)? else { continue };
+        let actions: Vec<_> = bundle.iter().map(|group| {
+            let (id, position) = group[0];
+            request.atoms.atoms[&id].actions[position].clone()
+        }).collect();
+        let saved = action_saving(&refs, &planner.rendered_refs(&refs)?, &actions);
+        if saved == 0 { continue; }
+        for (id, position) in bundle.into_iter().flatten() {
+            let action = &request.atoms.atoms[&id].actions[position];
+            if !plan.omitted_actions.entry(id).or_default().insert(action.catalogue_index) {
                 return Err(SharingError("shared action occurrence has multiple declarations"));
             }
         }
         plan.by_block.entry(block).or_default().actions.push(SharedActionGroup {
-            refs, actions: actions.clone(), estimated_saved_characters: saved,
+            refs, actions, estimated_saved_characters: saved,
         });
     }
     Ok(())

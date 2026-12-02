@@ -40,7 +40,7 @@ from computer_use.interaction.read.presentation.content import (
 )
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.native.contracts import Binding, Dispatch
-from computer_use.native.query.directory import SurfaceReadProfile
+from computer_use.native.query.directory import SurfaceReadProfile, complete_surface_directory
 from computer_use.native.scopes import (
     RunningApplication,
     SelectedApplicationWindow,
@@ -409,7 +409,10 @@ class NativeAppReader:
             The existing working scope, or a scope anchored to the resolved root.
         """
         if root_id is not None and not any(item["window"] == root_id for item in directory["surfaces"]):
-            absence_is_unknown = directory["stopReasons"] or directory["platform"] in ("macos", "windows")
+            absence_is_unknown = not complete_surface_directory(directory) or directory["platform"] in (
+                "macos",
+                "windows",
+            )
             if previous is not None:
                 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed
 

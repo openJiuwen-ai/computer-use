@@ -124,6 +124,9 @@ fn shared_prefix(
     let mut states = Vec::new();
     let mut state_facts = Vec::new();
     for (first_index, label) in first.states.iter().enumerate() {
+        if !crate::render::atoms::shared_state(label) {
+            continue;
+        }
         let tag = format!("state:{label}");
         let mut selected = vec![first_index];
         for (position, atom) in atoms.iter().enumerate().skip(1) {
@@ -256,6 +259,46 @@ pub(super) fn passive_cell_chain(
         .collect()
 }
 
+/// The table identifies possible headers. A column index or a cell's own
+/// header relation establishes which column a header describes.
+fn reported_column_headers<'a>(source: &Source<'a>, plan: &TablePlan) -> HashMap<usize, Option<&'a str>> {
+    let mut headers = HashMap::new();
+    let mut record = |column, token| {
+        headers.entry(column).and_modify(|prior| {
+            if *prior != token { *prior = None; }
+        }).or_insert(token);
+    };
+    if let Some(targets) = source.relation_targets(plan.reference, "column_headers", false) {
+        for token in targets.iter().filter_map(Value::as_str) {
+            let Some(header) = source.native.get("nodes").and_then(|nodes| nodes.get(token)) else { continue };
+            let Some(structure) = header.get("structure") else { continue };
+            let field = if structure.get("column_index").is_some() {
+                "column_index"
+            } else if text(header, "role") == Some("column") {
+                "index"
+            } else {
+                continue;
+            };
+            let Some(index) = nonnegative(structure.get(field)) else { continue };
+            if !source.overlapping_token(token, &["structure", field], false)
+                && nonnegative(structure.get("column_span")).is_none_or(|span| span == 1)
+            {
+                record(index, Some(token));
+            }
+        }
+    }
+    for cell in plan.rows.iter().flat_map(|row| &row.cells).filter(|cell| cell.column_span == 1) {
+        if let Some(targets) = source.relation_targets(cell.reference, "column_headers", false) {
+            match targets {
+                [] => {}
+                [header] => record(cell.column, header.as_str()),
+                _ => record(cell.column, None),
+            }
+        }
+    }
+    headers
+}
+
 pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
     let indices: BTreeSet<_> = plan
         .rows
@@ -263,8 +306,9 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
         .flat_map(|row| row.cells.iter().map(|cell| cell.column))
         .collect();
     let mut prefixes = Vec::new();
+    let declared = reported_column_headers(source, plan);
     let mut labels = Vec::new();
-    for &index in &indices {
+    for (slot, &index) in indices.iter().enumerate() {
         let cells: Vec<_> = plan
             .rows
             .iter()
@@ -291,28 +335,30 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
             .filter_map(|column| {
                 let name = text(source.native_node(column.reference)?, "name")
                     .filter(|name| !name.is_empty())?;
-                let token = source.original_tokens.get(&column.reference)?;
-                let path = ["nodes", token, "name"];
-                let unavailable = source
-                    .global_issues
-                    .iter()
-                    .copied()
-                    .chain(
-                        source
-                            .issues_by_node
-                            .get(token)
-                            .into_iter()
-                            .flatten()
-                            .copied(),
-                    )
-                    .any(|issue| path_prefix(items(issue.get("path")), &path));
-                (!unavailable).then_some(name)
+                source.clean(column.reference, &["name"]).then_some(name)
             });
         let name = names
             .next()
             .filter(|_| names.next().is_none())
             .map(str::to_owned);
-        labels.push(name);
+        let label = match declared.get(&index) {
+            Some(token) => {
+                // A header in another projection retains its own public reference
+                // there. An overlapping button cannot borrow that reference here.
+                if let Some(heading) = plan.headings.get_mut(slot) {
+                    if heading.as_ref().and_then(|h| source.original_tokens.get(&h.reference)) != token.as_ref() {
+                        *heading = None;
+                    }
+                }
+                token.and_then(|token| {
+                    if source.overlapping_token(token, &["name"], false) { return None; }
+                    let name = text(source.native.get("nodes")?.get(token)?, "name")?;
+                    (!name.trim().is_empty() && !name.contains(['\n', '\r'])).then(|| name.to_owned())
+                })
+            }
+            None => name,
+        };
+        labels.push(label);
     }
     plan.column_indices = indices.into_iter().collect();
     plan.column_labels = labels;
@@ -330,55 +376,84 @@ fn number(value: usize) -> Value {
         .unwrap_or_else(|_| Value::BigInt(value.to_string()))
 }
 
-fn retain_detail(
+fn detail_field(
     atoms: &AtomPlan,
-    fields: &mut Vec<CollectionDetailField>,
     reference: NodeId,
     key: &str,
     value: &Value,
-) {
-    let Some(slot) = atoms.atoms.get(&reference).and_then(|atom| slot(atom, key)) else {
-        return;
-    };
-    if typed_equal(&slot.value, value)
+) -> Option<CollectionDetailField> {
+    let slot = slot(atoms.atoms.get(&reference)?, key)?;
+    (typed_equal(&slot.value, value)
         && !slot.facts.is_empty()
         && slot.facts.iter().all(|fact| {
             fact.key.source == reference
                 && fact.key.attribute == key
                 && typed_equal(&fact.value, value)
-        })
-    {
-        fields.push(CollectionDetailField {
-            reference,
-            slot: slot.clone(),
-        });
+        }))
+    .then(|| CollectionDetailField { reference, slot: slot.clone() })
+}
+
+pub(super) fn defer_matching_row_extents(plan: &mut TablePlan, atoms: &AtomPlan) {
+    for row in &plan.rows {
+        let Some(index) = row.index.filter(|index| {
+            atoms.atoms.get(&row.reference)
+                .and_then(|atom| slot(atom, "index"))
+                .is_some_and(|slot| number_equal(Some(&slot.value), *index))
+        }) else {
+            continue;
+        };
+        for cell in row.cells.iter().filter(|cell| cell.row == index && cell.row_span == 1) {
+            let Some(range) = atoms.atoms.get(&cell.reference).and_then(|atom| slot(atom, "rowRange")) else {
+                continue;
+            };
+            if range.value.as_map().is_some_and(|values| values.len() == 2)
+                && number_equal(range.value.get("location"), index)
+                && number_equal(range.value.get("length"), 1)
+            {
+                plan.detail_fields.extend(detail_field(atoms, cell.reference, "rowRange", &range.value));
+            }
+        }
     }
 }
 
+fn outline_levels(plan: &mut TablePlan, atoms: &AtomPlan) -> Vec<Option<(usize, CollectionDetailField)>> {
+    let mut levels: Vec<_> = plan.rows.iter().map(|row| {
+        let level = row.outline_level?;
+        let field = detail_field(atoms, row.reference, "disclosureLevel", &number(level))?;
+        Some((level, field))
+    }).collect();
+    let same_level = |left: &Option<(usize, CollectionDetailField)>, right: &Option<(usize, CollectionDetailField)>| {
+        matches!((left, right), (Some((left, _)), Some((right, _))) if left == right)
+    };
+    if levels.first().is_some_and(|first| levels.iter().all(|candidate| same_level(first, candidate))) {
+        return levels;
+    }
+    // A missing level or an unconfirmed source ends the current run.
+    let mut start = 0;
+    for run in levels.chunk_by_mut(same_level) {
+        let end = start + run.len();
+        match run {
+            [only] => *only = None,
+            [Some((level, _)), ..] => plan.outline_level_runs.push(OutlineLevelRun { rows: start..end, level: *level }),
+            _ => {}
+        }
+        start = end;
+    }
+    levels
+}
+
 pub(super) fn select_outline_layout(plan: &mut TablePlan, atoms: &AtomPlan) {
-    if plan.kind != "outline" || plan.layout != "table" || plan.partial || plan.column_indices != [0]
+    if plan.kind != "outline" || plan.layout != "table" || !plan.has_complete_outline_records() || plan.column_indices != [0]
         || !matches!(plan.column_count, None | Some(1)) || plan.rows.iter().any(|row| {
             !matches!(row.cells.as_slice(), [cell] if cell.row_span == 1 && cell.column_span == 1)
         }) { return; }
-    let levels: HashSet<_> = plan
-        .rows
-        .iter()
-        .filter_map(|row| row.outline_level)
-        .collect();
+    let levels = outline_levels(plan, atoms);
     let mut fields = Vec::new();
-    for row in &plan.rows {
+    for (row, level) in plan.rows.iter().zip(levels) {
         if let Some(index) = row.index {
-            retain_detail(atoms, &mut fields, row.reference, "index", &number(index));
+            fields.extend(detail_field(atoms, row.reference, "index", &number(index)));
         }
-        if let Some(level) = row.outline_level.filter(|_| levels.len() == 1) {
-            retain_detail(
-                atoms,
-                &mut fields,
-                row.reference,
-                "disclosureLevel",
-                &number(level),
-            );
-        }
+        fields.extend(level.map(|(_, field)| field));
         let cell = &row.cells[0];
         for (key, location, length) in [
             ("rowRange", cell.row, cell.row_span),
@@ -395,7 +470,7 @@ pub(super) fn select_outline_layout(plan: &mut TablePlan, atoms: &AtomPlan) {
                 && number_equal(slot.value.get("location"), location)
                 && number_equal(slot.value.get("length"), length)
             {
-                retain_detail(atoms, &mut fields, cell.reference, key, &slot.value);
+                fields.extend(detail_field(atoms, cell.reference, key, &slot.value));
             }
         }
     }

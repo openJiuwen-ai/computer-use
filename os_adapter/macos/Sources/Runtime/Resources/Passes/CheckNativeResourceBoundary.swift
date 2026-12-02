@@ -9,7 +9,11 @@ import ApplicationServices
         Any]
     {
         let initial = resolved.initial
-        if resolved.globalInput { return initial }
+        if resolved.globalInput || resolved.runningApplication { return initial }
+        if let popup = resolved.presentedPopupPress {
+            try popup.requireCurrent(initial)
+            return initial
+        }
         return resolved.installation
             ? try access.directory.installation(initial).wire
             : resolved.discovery

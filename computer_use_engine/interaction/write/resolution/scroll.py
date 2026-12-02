@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import ScrollActuator, ScrollPointerActuator
 from computer_use.native.query.graph import UNKNOWN, NativeGraph
-from computer_use.native.semantics import role_name
+from computer_use.native.semantics import normalize_control_values, role_name
 
 if TYPE_CHECKING:
     from typing import Any, Mapping
@@ -59,7 +59,7 @@ class _ScrollRegionQuery(NativeGraph):
         enabled = await self._field(token, "enabled")
         if self.platform == "linux" and enabled is not True:
             sensitive = await self._field(token, "sensitive")
-            enabled = False if enabled is False and sensitive is False else sensitive
+            enabled = normalize_control_values("linux", {"enabled": enabled, "sensitive": sensitive})["enabled"]
         if enabled is False:
             self.fail("input_unavailable", "The selected scrolling control is disabled.")
 
@@ -82,6 +82,34 @@ class _ScrollRegionQuery(NativeGraph):
                 return None
             current = await self._one(current, "parent")
         return region
+
+    async def _web_wheel_anchor(self, region: str) -> str | None:
+        """Find a local boundary for an addressed landmark or plain text inside it."""
+        root = self.root.node
+        capabilities = getattr(self.port, "capabilities", ())
+        if self.platform != "macos" or "nativeScrollAnchor" not in capabilities:
+            return None
+        role = await self._field(root, "role")
+        if role == "AXGroup" and await self._field(root, "subrole") == "AXLandmarkRegion":
+            anchor = root
+        elif role == "AXStaticText" and "nativeScrollAncestorAnchor" in capabilities:
+            anchor = None
+        else:
+            return None
+        # nearest_region has already established this bounded, acyclic path.
+        current = await self._one(root, "parent")
+        while current is not None and current != region:
+            role = await self._field(current, "role")
+            if role == "AXWebArea":
+                return anchor
+            if anchor is None:
+                # Text wrapped by a control has its own input semantics.
+                if role not in ("AXGroup", "AXStaticText"):
+                    return None
+                if role == "AXGroup" and await self._field(current, "subrole") == "AXLandmarkRegion":
+                    anchor = current
+            current = await self._one(current, "parent")
+        return None
 
 
 class ScrollQuery(_ScrollRegionQuery):
@@ -152,6 +180,9 @@ class ScrollQuery(_ScrollRegionQuery):
         if region is None:
             return None
         role = await self._field(region, "role")
+        if role == "AXScrollArea" and await self._web_wheel_anchor(region) is not None:
+            # A page button on the containing document cannot address this local region.
+            return None
         await self._enabled(region)
         try:
             return await self._page(region, role, parameters)
@@ -242,15 +273,6 @@ class ScrollPointerQuery(_ScrollRegionQuery):
         ("textArea", "textField", "table", "outline", "list", "browser", "row", "column", "cell", "webArea", "document")
     )
     _LAYOUT_ROLES = frozenset(("group", "staticText", "heading", "image"))
-    # These describe clicks/context menus, editing confirmation or revealing an
-    # object, not wheel consumption. Web content commonly declares ScrollToVisible
-    # on every node; it does not identify a separate scrolling viewport. Increment,
-    # decrement, directional scrolling and unknown custom actions keep their own
-    # boundary, including when declared by a text field's parent.
-    _NON_WHEEL_ACTIONS = {
-        "macos": frozenset(("AXPress", "AXShowMenu", "AXConfirm", "AXCancel", "AXScrollToVisible")),
-        "linux": frozenset(("click", "press", "activate", "show menu", "edit", "expand or contract", "toggle")),
-    }
     _COLLECTION_ROLES = frozenset(("table", "outline", "list", "browser"))
     _ITEM_ROLES = frozenset(("row", "column", "cell"))
 
@@ -269,22 +291,34 @@ class ScrollPointerQuery(_ScrollRegionQuery):
             operation,
             target,
             remaining,
-            fields=("role", "enabled", "sensitive", "editable", "focusWritable", "valueWritable", "textWritable"),
+            fields=(
+                "role",
+                "subrole",
+                "enabled",
+                "sensitive",
+                "editable",
+                "focusWritable",
+                "valueWritable",
+                "textWritable",
+            ),
             max_nodes=max_nodes,
             max_depth=max_depth,
         )
 
-    async def resolve(self, hit: str | None = None) -> ScrollPointerActuator | None:
+    async def resolve(
+        self, hit: str | None = None, *, expected_region: str | None = None
+    ) -> ScrollPointerActuator | None:
         """Qualify a supplied wheel hit against the nearest scrolling region.
 
         Args:
             hit: Current native hit token, or None to use the region itself.
+            expected_region: Viewport already pinned by this operation.
 
         Returns:
             The wheel actuator and any proved collection-content path, or None
             when the hit belongs to another control or scrolling region.
         """
-        if self.platform not in self._NON_WHEEL_ACTIONS:
+        if self.platform not in ("macos", "linux"):
             return None
         region = await self.nearest_region()
         # Some providers expose a scrolling widget as an ordinary container.
@@ -298,6 +332,8 @@ class ScrollPointerQuery(_ScrollRegionQuery):
         )
         if addressed_container:
             region = self.root.node
+        if expected_region is not None and region != expected_region:
+            self.fail("input_unavailable", "The original scrolling region changed before the wheel fallback.")
         # A scroll bar has no content viewport; do not interpret its narrow
         # rectangle as a page. It retains the separate native-page route.
         if (
@@ -307,10 +343,12 @@ class ScrollPointerQuery(_ScrollRegionQuery):
         ):
             return None
         await self._enabled(region)
-        if hit is None or hit == region:
-            return ScrollPointerActuator(region, region)
+        anchor = await self._web_wheel_anchor(region)
+        boundary = anchor or region
+        if hit is None or hit == boundary:
+            return ScrollPointerActuator(boundary, region, anchor=anchor)
         current, visited, path = hit, set(), []
-        while current != region:
+        while current != boundary:
             if current in visited or len(visited) >= self.max_depth:
                 self.fail("observation_incomplete", "The wheel hit path is cyclic or exceeds the query budget.")
             visited.add(current)
@@ -318,13 +356,12 @@ class ScrollPointerQuery(_ScrollRegionQuery):
             path.append((current, role))
             if role not in self._CONTENT_ROLES and role not in self._LAYOUT_ROLES:
                 return None
-            actions = await self._actions(current)
-            if actions["state"] != "complete" or any(
-                (action["name"].casefold() if self.platform == "linux" else action["name"])
-                not in self._NON_WHEEL_ACTIONS[self.platform]
-                for action in actions["items"]
+            if anchor is not None and (
+                role in ("webArea", "document") or await self._field(current, "subrole") == "AXLandmarkRegion"
             ):
                 return None
+            # The hit's original viewport, roles and parent chain establish wheel
+            # ownership. Invokable actions on its content are independent of scrolling.
             if role in self._LAYOUT_ROLES:
                 # A generic wrapper may conceal an independent editor. In a
                 # declared document/collection, however, writable value/focus
@@ -336,12 +373,12 @@ class ScrollPointerQuery(_ScrollRegionQuery):
             current = await self._one(current, "parent")
             if current is None:
                 return None
-        path.append((region, role_name(self.platform, await self._field(region, "role"))))
+        path.append((boundary, role_name(self.platform, await self._field(boundary, "role"))))
         # Only a proven item path may change identities while its collection
         # remains fixed. Drivers compare new objects with these exact raw facts;
         # they do not classify rows, editors or independent controls themselves.
         content_path = ()
-        if "nativeScrollContentPath" in getattr(self.port, "capabilities", ()):
+        if anchor is None and "nativeScrollContentPath" in getattr(self.port, "capabilities", ()):
             for index, (_, role) in enumerate(path):
                 if role in self._COLLECTION_ROLES:
                     prefix = path[:index]
@@ -350,4 +387,4 @@ class ScrollPointerQuery(_ScrollRegionQuery):
                     ):
                         content_path = tuple(node for node, _ in path[: index + 1])
                     break
-        return ScrollPointerActuator(hit, region, content_path)
+        return ScrollPointerActuator(hit, region, content_path, anchor)

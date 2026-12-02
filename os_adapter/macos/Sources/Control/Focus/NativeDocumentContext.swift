@@ -5,14 +5,11 @@ import ApplicationServices
 
 /// The original standard window's action receiver context, separate from an editor.
 @MainActor protocol NativeActionDocumentInput {
-    var foreground: Bool { get }
     func focus() throws -> NativeDocumentContext.Focus
     func select(
         requireSelection: Bool, check: () throws -> Void, onPreparation: (String) -> Void,
         onNativePreparation: (NativePreparationEffect) -> Void) throws
-    func prepareForeground(
-        check: () throws -> Void, onPreparation: (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
-        onNativePreparation: (NativePreparationEffect) -> Void, onWait: (NativePreparationWait) -> Void) async throws
+
 }
 
 /// Exact standard-document context; never focuses an editor or sends a gesture.
@@ -20,7 +17,6 @@ import ApplicationServices
     enum Focus { case target, other, unavailable }
     let application: NSRunningApplication
     let window: AXUIElement
-    var foreground: Bool { BackgroundTarget(application).isForeground }
 
     static func permitsDispatch(_ focus: Focus, prepared: Bool) -> Bool {
         focus == .target || (!prepared && focus == .unavailable)
@@ -57,7 +53,7 @@ import ApplicationServices
             if NativeForegroundRestorationScope.current == nil {
                 // Explicit-action preparation may precede dispatch in another
                 // RPC. Its operation owner still retains this first context.
-                NativeForegroundResponsibility.current?.recordPreparation(
+                NativeForegroundResponsibility.current?.recordPotentialForegroundEffect(
                     target: BackgroundTarget(application).capturedProcessIdentity)
             }
             onNativePreparation(
@@ -83,32 +79,5 @@ import ApplicationServices
         }
     }
 
-    func prepareForeground(
-        check: () throws -> Void, onPreparation: (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
-        onNativePreparation: (NativePreparationEffect) -> Void, onWait: (NativePreparationWait) -> Void
-    ) async throws {
-        try check()
-        let mapping = try NativeWindowUnit(application: application, window: window).mapping()
-        var changed = false
-        try await ForegroundAssist().prepare(
-            BackgroundTarget(application), window: mapping.id,
-            onAction: {
-                if !changed {
-                    onNativePreparation(
-                        .init(
-                            kind: .foregroundActivation, phase: .willSend,
-                            detail: "action document foreground preparation", window: mapping.id))
-                }
-                changed = true
-                onPreparation("action document foreground preparation")
-            }, onWait: onWait, onCleanupUnknown: onCleanupUnknown)
-        if changed {
-            onNativePreparation(
-                .init(
-                    kind: .foregroundActivation, phase: .returned, detail: "action document foreground preparation",
-                    window: mapping.id))
-        }
-        try check()
-    }
 
 }

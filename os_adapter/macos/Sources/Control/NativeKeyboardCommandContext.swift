@@ -4,35 +4,8 @@ import AppKit
 import ApplicationServices
 
 /// AppKit command context can be stricter than ordinary text reception.
-/// These observations belong only to the selected paste or service shortcut.
+/// Remote view services may require foreground for their own window commands.
 @MainActor enum NativeKeyboardCommandContext {
-    struct ClipboardEvidence {
-        let standardWindow: Bool
-        let windowFocused: Bool?
-        let windowFocusWritable: Bool?
-        let applicationFocusWritable: Bool?
-
-        var needsForeground: Bool {
-            standardWindow && windowFocused == false
-                && windowFocusWritable == false && applicationFocusWritable == false
-        }
-    }
-
-    static func clipboardNeedsForeground(_ window: AXUIElement, pid: pid_t) throws -> Bool {
-        try RequestDiagnostics.checkCancellation()
-        guard AXAccess.read(window, kAXRoleAttribute).value as? String == kAXWindowRole,
-            AXAccess.read(window, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole,
-            AXAccess.read(window, kAXFocusedAttribute).value as? Bool == false
-        else { return false }
-        let writable = AXAccess.writable(window, kAXFocusedAttribute).value
-        guard writable == false else { return false }
-        let appWritable = AXAccess.writable(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute).value
-        try RequestDiagnostics.checkCancellation()
-        return ClipboardEvidence(
-            standardWindow: true, windowFocused: false, windowFocusWritable: writable,
-            applicationFocusWritable: appWritable).needsForeground
-    }
-
     static func isViewService(_ recipient: NativeKeyboardRecipient?) -> Bool {
         if case .viewService = recipient?.remoteRoute { return true }
         return false
@@ -71,32 +44,4 @@ import ApplicationServices
         return service != nil
     }
 
-    /// Only the standard-window clipboard mechanism retains the stricter
-    /// key-window proof. A generic activation may have prepared a different
-    /// supported receiver, including a focused AX root without AXFocusedWindow.
-    static func validateClipboard(
-        _ state: NativeReceiverSnapshot, window: AXUIElement, requiredKeyWindow: AXUIElement?,
-        needsForeground: () throws -> Bool
-    ) throws {
-        if let requiredKeyWindow {
-            guard CFEqual(requiredKeyWindow, window) else {
-                throw DriverError("the clipboard command's original key window changed", code: .staleTarget)
-            }
-            try requireForeground(state, window: window, exactKey: true)
-        } else if !state.foreground, try needsForeground() {
-            throw DriverError("the clipboard command requires the original key window in foreground",
-                              code: .inputUnavailable)
-        }
-    }
-
-    static func requireForeground(_ state: NativeReceiverSnapshot, window: AXUIElement, exactKey: Bool) throws {
-        guard state.foreground else {
-            throw DriverError("the command's original receiving window is no longer foreground", code: .inputUnavailable)
-        }
-        if exactKey {
-            guard let value = state.focusedWindowRead?.value, CFGetTypeID(value) == AXUIElementGetTypeID(),
-                CFEqual(value, window)
-            else { throw DriverError("the clipboard command's original key window is unconfirmed", code: .inputUnavailable) }
-        }
-    }
 }

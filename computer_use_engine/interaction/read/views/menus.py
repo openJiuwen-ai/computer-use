@@ -19,7 +19,7 @@ from computer_use.session.interfaces import SurfaceOwner, WindowIdentity
 from computer_use.session.operations import current_operation_budget
 from computer_use.session.state import AppState
 
-from .observation_preparation import APP_REOPEN_HINT
+from computer_use.interaction.application_reopen import APP_REOPEN_HINT
 from .publication import directory_text, publish, tree_document
 
 if TYPE_CHECKING:

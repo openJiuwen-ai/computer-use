@@ -9,6 +9,7 @@ use super::{block_key, role, synthetic_key, Block, BlockId, GeometricContext, Ge
 use crate::{numbering::NodeId, value::Value};
 
 mod grid;
+mod logical;
 mod source;
 mod validation;
 
@@ -26,7 +27,8 @@ pub(crate) struct PatternRow {
     pub key: String,
     pub reference: Option<NodeId>,
     pub members: Vec<BlockId>,
-    pub slots: Vec<usize>,
+    pub slots: Vec<Option<usize>>,
+    pub spans: Vec<super::columns::ColumnSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,8 @@ pub(crate) struct PatternPlan {
     pub rows: Vec<PatternRow>,
     pub remaining_keys: Vec<BlockId>,
     pub column_count: usize,
+    logical_columns: Vec<usize>,
+    grid_segments: Vec<(std::ops::Range<usize>,Vec<&'static str>)>,
     pub column_alignments: Vec<&'static str>,
     pub wrapper_chains: Vec<Vec<BlockId>>,
     pub evidence: &'static [&'static str],
@@ -56,7 +60,7 @@ impl PatternPlan {
     fn new(owner: BlockId, owner_ref: NodeId, block: &Block, kind: &'static str, evidence: &'static [&'static str]) -> Self {
         Self {
             owner, owner_ref, kind, rows: Vec::new(), remaining_keys: Vec::new(), column_count: 0,
-            column_alignments: Vec::new(), wrapper_chains: Vec::new(), evidence, candidates: Vec::new(),
+            column_alignments: Vec::new(), logical_columns: Vec::new(), grid_segments: Vec::new(), wrapper_chains: Vec::new(), evidence, candidates: Vec::new(),
             input_keys: block.children.clone(),
         }
     }
@@ -77,7 +81,7 @@ impl PatternPlan {
             ("key", text(&row.key)),
             ("ref", row.reference.map(reference).transpose()?.unwrap_or(Value::Null)),
             ("members", keys(&row.members)?),
-            ("slots", Value::Seq(row.slots.iter().map(|slot| number(*slot)).collect::<Result<_>>()?)),
+            ("slots", Value::Seq(row.slots.iter().map(|slot| slot.map(number).transpose().map(|v| v.unwrap_or(Value::Null))).collect::<Result<_>>()?)),
         ]))).collect::<Result<Vec<_>>>()?;
         let candidates = self.candidates.iter().map(|candidate| record(vec![
             ("kind", text(candidate.kind)),
@@ -117,8 +121,8 @@ fn table(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: BlockId, b
     for child in &block.children {
         let child = plan.block(*child)?;
         if let Some(cells) = source::complete_row_cells(plan, context, child).filter(|cells| cells.len() >= 2) {
-            let (members, slots) = cells.into_iter().unzip();
-            rows.push(PatternRow { key: child.key.clone(), reference: child.primary_ref, members, slots });
+            let (members, slots) = cells.into_iter().map(|(id, slot)| (id, Some(slot))).unzip();
+            rows.push(PatternRow { key: child.key.clone(), reference: child.primary_ref, members, slots, spans: Vec::new() });
         }
     }
     let (slots, count) = dominant(rows.iter().map(|row| &row.slots))?;
@@ -126,7 +130,7 @@ fn table(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: BlockId, b
         return None;
     }
     let slots = slots.clone();
-    let columns = slots.iter().max()?.checked_add(1)?;
+    let columns = slots.iter().flatten().max()?.checked_add(1)?;
     let mut result = PatternPlan::new(owner, owner_ref, block, "table", &["native-row-and-cell-identities", "repeated-logical-columns"]);
     result.rows = rows.into_iter().filter(|row| row.slots == slots).collect();
     let selected: HashSet<_> = result.rows.iter().map(|row| row.key.as_str()).collect();
@@ -176,7 +180,7 @@ fn cards(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: BlockId, b
     for (key, chain, _) in candidates.iter().filter(|(_, _, candidate)| candidate == shape) {
         let row = plan.block(*key)?;
         selected.insert(*key);
-        result.rows.push(PatternRow { key: row.key.clone(), reference: row.primary_ref, members: row.children.clone(), slots: Vec::new() });
+        result.rows.push(PatternRow { key: row.key.clone(), reference: row.primary_ref, members: row.children.clone(), slots: Vec::new(), spans: Vec::new() });
         if chain.len() > 1 {
             result.wrapper_chains.push(chain.clone());
         }
@@ -201,6 +205,7 @@ fn select(plan: &GeometricPlan, context: &GeometricContext<'_>) -> Result<Vec<Pa
         }
         let alternatives = [
             ("table", table(plan, context, owner, block), "requires two complete native rows with repeated logical columns"),
+            ("logical-cells", logical::select(plan, context, owner, block), "requires native table children with consistent row and column extents"),
             ("grid", grid::select(plan, context, owner, block)?, "requires a measured whole-item run with repeated rows and columns and compatible native order"),
             ("cards", cards(plan, context, owner, block), "requires two native single-cell rows with repeated multifield content"),
         ];
@@ -220,28 +225,48 @@ fn select(plan: &GeometricPlan, context: &GeometricContext<'_>) -> Result<Vec<Pa
 }
 
 fn apply_grid(plan: &mut GeometricPlan, owner: &Block, pattern: &PatternPlan) -> Result<Vec<BlockId>> {
-    let mut row_ids = Vec::with_capacity(pattern.rows.len());
-    for row in &pattern.rows {
-        let mut block = Block::new(row.key.clone(), "content", None, row.members.clone());
-        block.layout = "visual-row";
+    let positions: HashMap<_, _> = owner.children.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let mut replacements = HashMap::new();
+    let mut consumed = HashSet::new();
+    for (range, alignments) in &pattern.grid_segments {
+        let rows = &pattern.rows[range.clone()];
+        let mut row_ids = Vec::with_capacity(rows.len());
+        let mut first = None;
+        for row in rows {
+            for &key in &row.members {
+                consumed.insert(key);
+                let pos = positions[&key];
+                first = Some(first.map_or(pos, |i: usize| i.min(pos)));
+            }
+            let mut block = Block::new(row.key.clone(), "content", None, row.members.clone());
+            block.layout = "visual-row";
+            block.origin = "visual";
+            block.column_slots.clone_from(&row.slots);
+            block.column_spans.clone_from(&row.spans);
+            row_ids.push(plan.insert(block));
+        }
+        let key = block_key(plan, "collection-grid", pattern.owner, &row_ids)?;
+        let mut block = Block::new(key, "content", None, row_ids);
+        block.layout = "visual-grid";
         block.origin = "visual";
-        block.column_slots = row.slots.iter().copied().map(Some).collect();
-        row_ids.push(plan.insert(block));
+        block.columns = (0..alignments.len()).map(|i| i.to_string()).collect();
+        block.column_prefix_refs = vec![None; alignments.len()];
+        block.column_alignments.clone_from(alignments);
+        replacements.insert(
+            first.ok_or(GeometryError::Invalid("empty grid segment"))?,
+            plan.insert(block),
+        );
     }
-    let key = block_key(plan, "collection-grid", pattern.owner, &row_ids)?;
-    let mut block = Block::new(key, "content", None, row_ids);
-    block.layout = "visual-grid";
-    block.origin = "visual";
-    block.columns = (0..pattern.column_count).map(|index| index.to_string()).collect();
-    block.column_prefix_refs = vec![None; pattern.column_count];
-    block.column_alignments.clone_from(&pattern.column_alignments);
-    let grid = plan.insert(block);
-    let selected: HashSet<_> = pattern.rows.iter().flat_map(|row| row.members.iter().copied()).collect();
-    let first = owner.children.iter().find(|child| selected.contains(child))
-        .ok_or(GeometryError::Invalid("selected grid lost its first item"))?;
-    Ok(owner.children.iter().filter_map(|child| {
-        if child == first { Some(grid) } else { (!selected.contains(child)).then_some(*child) }
-    }).collect())
+    Ok(owner
+        .children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| {
+            replacements
+                .remove(&i)
+                .or_else(|| (!consumed.contains(k)).then_some(*k))
+        })
+        .collect())
 }
 
 fn flush_cards(plan: &mut GeometricPlan, owner: &Block, pending: &mut Vec<BlockId>, output: &mut Vec<BlockId>) -> Result<()> {
@@ -290,6 +315,7 @@ pub(crate) fn apply_patterns(plan: &mut GeometricPlan, context: &GeometricContex
         }
         let children = match pattern.kind {
             "grid" => Some(apply_grid(plan, &owner, pattern)?),
+            "logical-cells" => Some(logical::apply(plan, context, &owner, pattern)?),
             "cards" => Some(apply_cards(plan, &owner, pattern)?),
             _ => None,
         };

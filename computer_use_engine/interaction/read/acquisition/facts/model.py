@@ -36,6 +36,7 @@ class FactReadRequest:
         query_remaining: Optional tighter allowance for the native query. Returns
             positive integer milliseconds or raises TimeoutError on expiry.
             Normalization and its final check retain the enclosing lease deadline.
+        settle_result_rows: Permit bounded stabilization of a recently edited window result list.
     """
 
     read: OperationLease[Binding]
@@ -48,6 +49,7 @@ class FactReadRequest:
     scope_kind: str | None = None
     query_remaining: Remaining | None = None
     strict_window: bool = False
+    settle_result_rows: bool = False
 
 
 @dataclass(frozen=True)

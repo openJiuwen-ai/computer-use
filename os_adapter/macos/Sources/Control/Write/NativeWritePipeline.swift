@@ -14,13 +14,10 @@ import ApplicationServices
         if kind == "launch_application" {
             return try await NativeLaunchPipeline.execute(op, step: request.step, command: decoded, access: launch)
         }
-        guard !foreground || kind == "prepare_receiver" || op.clickContract != nil else {
-            throw DriverError("only receiver preparation may request the foreground", code: .invalidRequest)
-        }
         let id = decoded.primitiveID
         let payload = try JSONSerialization.data(
             withJSONObject: decoded.value, options: [.sortedKeys, .withoutEscapingSlashes])
-        return try await op.execute(step: request.step, payload: payload, candidateID: id) {
+        return try await op.execute(step: request.step, payload: payload) {
             let receipt = NativeExecutionReceipt(target: decoded.target, onEffect: access.recordEffect)
             let activity = NativeInputActivity(
                 operation: op.token, step: request.step, command: kind, intent: op.request.kind, target: decoded.target,
@@ -35,7 +32,10 @@ import ApplicationServices
                             target: decoded.target, family: offer?.routeFamily ?? "macos.unresolved")
                     }
                     if kind == "global_input" {
-                        do { try await NativeGlobalInputUnit.run(op, receipt: receipt, onEffect: access.recordEffect) }
+                        do {
+                            try await NativeGlobalInputUnit.run(op, receipt: receipt, resolveWindow: access.scopes.globalClickTarget,
+                                                                onEffect: access.recordEffect)
+                        }
                         catch { receipt.recordFailure(error) }
                         AgentPointer.current?.recordOutcome(success: receipt.succeeded)
                         receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
@@ -43,9 +43,13 @@ import ApplicationServices
                     }
                     do {
                         let resolved = try ResolveNativeTargetPass.run(decoded, op: op, access: access)
-                        let boundary = NativeUnitBoundary.make(
+                        let boundary = try NativeUnitBoundary.make(
                             decoded, op: op, resolved: resolved, receipt: receipt, access: access)
                         try CheckNativeWriteBoundaryPass.run(boundary)
+                        if let scope = resolved.binding.wire["surface"] as? String,
+                           let target = access.scopes.retainedWindowReadInput(scope) {
+                            SyntheticFocusCoordinator.shared.willAct(target.process, intent: op.intent)
+                        }
                         if op.clickContract != nil {
                             await NativeClickPipeline.run(
                                 decoded, resolved: resolved, operation: op, step: request.step, boundary: boundary,
@@ -55,11 +59,11 @@ import ApplicationServices
                                 decoded, op: op, resolved: resolved, boundary: boundary, receipt: receipt,
                                 access: access)
                             switch route {
+                            case .confirm(let observe): try observe()
                             case .prepare(let body):
                                 try await NativePreparePipeline.run(body, boundary: boundary, op: op, id: id)
                             case .dispatch(let body):
-                                if NativeForegroundResponsibility.current?.hasForegroundObligation == true,
-                                    let source = access.scopes.retainedForegroundSource(decoded.target) {
+                                if let source = access.scopes.retainedForegroundSource(decoded.target) {
                                     try await NativeForegroundRestorationScope.perform(
                                         target: BackgroundTarget(source.application), onPreparation: receipt.recordPreparation,
                                         onCleanupUnknown: receipt.recordCleanupUnknown, afterInput: true,
@@ -70,6 +74,17 @@ import ApplicationServices
                                             try NativeForegroundResult.presentation(
                                                 source.element, pid: source.application.processIdentifier)
                                         }) {
+                                            if !foreground {
+                                                switch resolved.contract.unit {
+                                                case .presentedMenuKey, .menuAction: break
+                                                case .keyboard where op.preparationConfirmed(id), .pointer where op.preparationConfirmed(id):
+                                                    break // This selected receiver already owns its window preparation.
+                                                default:
+                                                    try await NativeApplicationContextUnit.prepareObjectWrite(
+                                                        access.scopes.retainedWriteActivity(decoded.target), op: op, receipt: receipt)
+                                                }
+                                            }
+                                            _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
                                             NativeForegroundRestorationScope.current?.willDispatchInput()
                                             try await NativeDispatchPipeline.run(body, receipt: receipt)
                                         }
@@ -79,11 +94,15 @@ import ApplicationServices
                     } catch {
                         if op.clickContract != nil {
                             NativeClickPipeline.failResolution(
-                                error, command: decoded, operation: op, step: request.step, receipt: receipt)
+                                error, command: decoded, operation: op, receipt: receipt)
                         } else {
                             BuildNativeFailureReceiptPass.run(
                                 error, kind: kind, foreground: foreground, id: id, op: op, receipt: receipt)
                         }
+                    }
+                    if let owner = NativeForegroundResponsibility.current, owner.commandOrder != nil {
+                        await owner.finishCommandWindowOrder(keepForKey: kind == "prepare_receiver" && receipt.succeeded,
+                                                            deadline: op.deadline, receipt: receipt)
                     }
                     AgentPointer.current?.recordOutcome(success: receipt.succeeded)
                     NativeForegroundResponsibility.current?.report(to: activity)

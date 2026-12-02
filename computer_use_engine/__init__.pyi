@@ -96,8 +96,8 @@ class Computer:
     def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
 
     # 所有截图取点均使用显示图片像素，左上角为原点，无需换算：
-    # p = computer.point((x, y)); computer.click(target=p)。App 图用 app.point()。
-    # macOS 裸 at 元组为设备级系统屏幕点，不是截图输入；该入口不要求先读取。
+    # p = computer.point((x, y)); computer.click(target=p)。macOS 和 Windows 点击应用截图点或元素时会按需置前目标窗口。
+    # 当前 macOS、Windows 和 X11/XTEST 驱动可以直接接收系统屏幕坐标。macOS 单位为 point。
     def point(self, at: Point) -> Target: ...
     def click(
         self,
@@ -132,6 +132,7 @@ class App:
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # 正常请求关闭指定窗口，不自动确认保存、丢弃或关闭其他窗口。
     def close_window(self, window: int) -> ActionResult: ...
+    def reopen(self) -> ActionResult: ...
     # 应用范围；window= 可选地限定本次调用，同一应用共用元素编号。
     def element(
         self, target: ElementSelector, *, timeout_ms: int = 3000, window: int | None = None, fresh: bool = False

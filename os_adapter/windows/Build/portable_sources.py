@@ -34,6 +34,7 @@ EXPANSIONS = {
         "Control/Keyboard/CharacterDispatch",
     ),
     "NativePointer.cs": (
+        "Control/NativeGlobalPointer.cs",
         "Control/NativeElementHit.cs",
         "Control/NativeCapturedPointerFrame.cs",
         "Control/NativePointerClickAdmission.cs",

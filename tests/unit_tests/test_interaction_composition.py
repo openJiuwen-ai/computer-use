@@ -164,24 +164,23 @@ class InteractionBehaviorTests(IsolatedAsyncioTestCase):
         target = replace(self.target, node=None, capture="capture")
         piece = SimpleNamespace(window="window", image=SimpleNamespace(target=target))
         members = {
-            "window": {"window": "window", "surface": "surface", "parent": None, "parentState": "none", "modal": False}
+            "window": {"window": "window", "surface": "surface", "instance": "app",
+                       "parent": None, "parentState": "none", "modal": False}
         }
+        self.ui._instance.members = members
         self.ui._image = SimpleNamespace(
             png=b"image",
             digest=hashlib.sha256(b"image").digest(),
             expired=False,
             membership=signature(members),
             pieces=(piece,),
-            identities=(),
+            identities=(WindowIdentity.of(members["window"]),),
             content_hosts=(),
             hit=lambda point: (piece, (point[0] - 10, point[1] - 20)),
         )
         self.ui._instance.delivered_image = self.ui._image
         self.controller.adapters = replace(self.controller.adapters, image_delivery_required=lambda: False)
-        with (
-            patch("computer_use.interaction.write.ui.pipeline.refresh", new_callable=AsyncMock),
-            patch("computer_use.interaction.write.ui.pipeline.allowed", return_value=members),
-        ):
+        with patch("computer_use.interaction.query.instances.scope.refresh", new_callable=AsyncMock):
             await self.controller.run(UIPointer(self.ui, "click", ((30, 50),), {"button": "left"}))
         self.engine.assert_awaited_once()
         self.assertEqual(self.engine.call_args.args, (Intent("click", {"x": 20, "y": 30, "button": "left"}), target))

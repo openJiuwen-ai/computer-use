@@ -31,6 +31,8 @@ fn geometry(boxes: &[(usize, f64, f64, f64, f64)]) -> Geometry {
         .collect()
 }
 
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/geometric.rs"));
+
 #[test]
 fn shallow_source_keeps_deep_heading_sections_on_an_sdk_worker_stack() {
     const HEADINGS: usize = 1_200;
@@ -45,7 +47,7 @@ fn shallow_source_keeps_deep_heading_sections_on_an_sdk_worker_stack() {
     std::thread::scope(|scope| {
         std::thread::Builder::new().stack_size(512 * 1024).spawn_scoped(scope, || {
             let mut plan = GeometricPlan::seed(&context, true).unwrap();
-            composition::group_heading_sections(&mut plan, &context).unwrap();
+            composition::group_heading_sections(&mut plan, &context, &HashMap::new()).unwrap();
             let mut current = plan.block(plan.roots[0]).unwrap().children[0];
             for level in 1..=HEADINGS {
                 let section = plan.block(current).unwrap();
@@ -186,7 +188,7 @@ fn invalid_optional_layout_recovers_only_the_closed_original_subtree() {
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let owner = plan.source_block(NodeId(1)).unwrap();
     let stable_sibling = plan.source_block(NodeId(3)).unwrap();
-    plan.block_mut(owner).unwrap().layout = "compact-list";
+    plan.block_mut(owner).unwrap().layout = "visual-row";
     let plan = validation::finish(plan, &context).unwrap();
     assert_eq!(plan.source_block(NodeId(3)), Some(stable_sibling));
     let recovered = plan.source_block(NodeId(1)).unwrap();
@@ -194,7 +196,7 @@ fn invalid_optional_layout_recovers_only_the_closed_original_subtree() {
     assert_eq!(plan.block_sources(recovered), [NodeId(1), NodeId(2)]);
     assert_eq!(
         plan.decisions,
-        ["local-layout-fallback:1: compact list lacks its independent leaf targets"]
+        ["local-layout-fallback:1: visual row lacks a common geometric band"]
     );
 }
 
@@ -226,8 +228,8 @@ fn alignment_and_column_refinement_keep_sparse_rows_and_original_members() {
         key: plan.source_block(NodeId(id)).unwrap(),
         bounds: geometry[&NodeId(id)].clone(),
     });
-    let alignment = alignment::analyze(&items, &plan).unwrap();
-    let columns = columns::project_columns(&alignment, &plan).unwrap();
+    let alignment = alignment::analyze(&items).unwrap();
+    let columns = columns::project_columns(&alignment).unwrap();
     assert_eq!(columns.alignments, ["left", "left"]);
     assert_eq!(
         columns.rows.iter().map(|row| row.slots.as_slice()).collect::<Vec<_>>(),
@@ -249,8 +251,6 @@ fn atom(role: &str, caption: Option<&str>) -> AtomLayoutEvidence {
         declarations: false,
         partial: false,
         focused: false,
-        unexpanded_menu: false,
-        action_cost: 0,
         slots: caption
             .map(|caption| AtomSlot {
                 key: "name".into(),
@@ -296,16 +296,14 @@ fn final_member_plans_keep_all_empty_and_named_controls_addressable() {
     };
     let plan = GeometricPlan::build(&context, true).unwrap();
     let children = &plan.block(plan.roots[0]).unwrap().children;
-    assert_eq!(children.len(), 2);
-    assert_eq!(plan.block(children[0]).unwrap().layout, "compact-list");
-    assert_eq!(plan.block(children[1]).unwrap().layout, "inline");
-    assert_eq!(plan.block_sources(children[0]), [NodeId(1), NodeId(2), NodeId(3)]);
-    assert_eq!(plan.block_sources(children[1]), [NodeId(4), NodeId(5), NodeId(6)]);
-    assert_eq!(plan.decisions, ["empty-atom-list:1,2,3", "inline-members:4,5,6"]);
+    assert_eq!(children.len(), 6);
+    assert!(children.iter().all(|&id| plan.block(id).unwrap().layout == "tree"));
+    assert_eq!(children.iter().flat_map(|&id| plan.block_sources(id)).collect::<Vec<_>>(),
+        (1..=6).map(NodeId).collect::<Vec<_>>());
 }
 
 #[test]
-fn visual_chain_respects_the_total_typed_cost_without_rebinding_members() {
+fn wrapper_layout_does_not_depend_on_action_disclosure() {
     let projection = projection(
         r#"{"ref":"0","role":"window","children":[
       {"ref":"1","role":"group","name":"Wrapper","visualChainChild":"2","children":[
@@ -331,13 +329,15 @@ fn visual_chain_respects_the_total_typed_cost_without_rebinding_members() {
         )
         .unwrap()
     };
-    let compact = make_plan(&atoms);
-    let key = compact.source_block(NodeId(1)).unwrap();
-    assert_eq!(compact.block(key).unwrap().layout, "chain");
-    assert_eq!(compact.block_sources(key), [NodeId(1), NodeId(2)]);
-    atoms.get_mut(&NodeId(2)).unwrap().action_cost = 280;
-    let expanded = make_plan(&atoms);
-    let key = expanded.source_block(NodeId(1)).unwrap();
-    assert_eq!(expanded.block(key).unwrap().layout, "tree");
-    assert_eq!(expanded.block_sources(key), [NodeId(1), NodeId(2)]);
+    for available in [true, false] {
+        atoms.get_mut(&NodeId(2)).unwrap().has_actions = available;
+        let plan = make_plan(&atoms);
+        let root = plan.block(plan.roots[0]).unwrap();
+        let wrapper = plan.source_block(NodeId(1)).unwrap();
+        let target = plan.source_block(NodeId(2)).unwrap();
+        assert_eq!(root.children, [target, wrapper]);
+        assert_eq!(plan.block(wrapper).unwrap().layout, "source-only");
+        assert_eq!(plan.block_sources(wrapper), [NodeId(1)]);
+        assert_eq!(plan.block_sources(target), [NodeId(2)]);
+    }
 }

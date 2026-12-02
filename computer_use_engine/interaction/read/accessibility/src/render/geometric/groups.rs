@@ -252,6 +252,7 @@ impl<'a> Writer<'a> {
             .background
             .as_ref()
             .ok_or(TextError::Invalid("group writer background"))?;
+        self.flow.edit(start..self.lines.len(), 0);
         self.background
             .insert(group.section_key.clone(), self.lines.split_off(start));
         if !background.important_refs.is_empty() {

@@ -9,6 +9,8 @@ fn node(reference: &str, parent: Option<&str>, depth: i64) -> ComparisonNode {
         depth,
         signature: "full".to_owned(),
         content: "content".to_owned(),
+        coverage: None,
+        action_catalogue_complete: None,
     }
 }
 
@@ -21,7 +23,7 @@ fn tree(scope: &str, nodes: Vec<ComparisonNode>) -> CurrentTree {
             ..ComparisonTree::default()
         }.into(),
         context,
-        roots: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -111,12 +113,13 @@ fn preserves_old_missing_order_and_first_change_insertion() {
 
 #[test]
 fn content_changes_expand_current_non_root_descendants_only() {
-    let old = [tree("window", vec![
+    let mut old = [tree("window", vec![
         node("1", None, 0), node("2", Some("1"), 1), node("3", Some("2"), 2),
         node("4", Some("1"), 1), node("5", Some("4"), 2),
         node("6", None, 0), node("7", Some("6"), 1),
         node("8", Some("1"), 1),
     ])];
+    Arc::make_mut(&mut old[0].comparison).nodes[7].coverage = Some("partial".to_owned());
     let mut new = old.clone();
     let comparison = Arc::make_mut(&mut new[0].comparison);
     for index in [1, 3, 5] {
@@ -125,11 +128,10 @@ fn content_changes_expand_current_non_root_descendants_only() {
     for index in [1, 5] {
         comparison.nodes[index].content = "changed".to_owned();
     }
-    new[0].context[7].partial = true;
     let output = plan(&old, &new);
     let delta = output.trees[0].as_ref().unwrap();
     assert_eq!(delta.expanded, strings(&["3"]));
-    assert_eq!(delta.context, strings(&["1", "2", "3", "8"]));
+    assert_eq!(delta.context, strings(&["1", "2", "3"]));
     assert_eq!(delta.change("4"), Some(Change::Modified));
     assert_eq!(delta.change("5"), None);
 }
@@ -248,20 +250,14 @@ fn coverage_uses_native_forest_and_exactly_one_confirmed_child_view() {
 }
 
 #[test]
-fn context_uses_original_presence_truthiness_and_count_predicates() {
+fn context_retains_anonymous_cells_and_label_targets() {
     let fields = value_map([
-        ("role", text("cell")), ("name", text("")), ("partialReason", text("")),
+        ("role", text("cell")), ("name", text("")),
         ("labelTargets", Value::Seq(vec![text("1"), text("1")])),
     ]);
     let result = ContextNode::from_fields(fields.as_map().unwrap()).unwrap();
-    assert!(result.partial && result.anonymous_group_or_cell);
+    assert!(result.anonymous_group_or_cell);
     assert_eq!(result.label_targets, ["1", "1"]);
-    let fields = value_map([("nextChildOffset", Value::Null)]);
-    assert!(ContextNode::from_fields(fields.as_map().unwrap()).unwrap().partial);
-    let fields = value_map([("childrenRead", Value::Int(i64::MAX)), ("childCount", Value::BigInt("9223372036854775808".to_owned()))]);
-    assert!(ContextNode::from_fields(fields.as_map().unwrap()).unwrap().partial);
-    let fields = value_map([("partialReason", Value::Null), ("childOmissions", Value::Seq(Vec::new()))]);
-    assert!(!ContextNode::from_fields(fields.as_map().unwrap()).unwrap().partial);
 }
 
 #[test]
@@ -310,7 +306,9 @@ fn signatures_match_python_for_typed_nested_fields_and_unicode_14() {
         ("preserveGroup", Value::Bool(true)),
     ]);
     let mut signatures = Signatures::default();
-    let (full, content) = signatures.capture(fields.as_map().unwrap());
+    let (full, content, _) = signatures.capture(fields.as_map().unwrap());
     assert_eq!(full, "2eb559896e7d4048138afa3d99b257e487da7c86127363cd9c934117cd4fbcb6");
     assert_eq!(content, "8d646005cc4fb4dca8469f074a0eea1b9d41397cd1df5720c31ab9462f8f120e");
 }
+
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/diff.rs"));

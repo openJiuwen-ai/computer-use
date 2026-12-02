@@ -10,7 +10,9 @@ struct NativeResourceTarget {
     let discovery: Bool
     let visual: Bool
     let windowScope: Bool
+    var runningApplication = false
     var globalInput = false
+    var presentedPopupPress: NativePresentedPopupPress? = nil
 }
 
 @MainActor struct NativeResourceAccess {
@@ -18,7 +20,7 @@ struct NativeResourceTarget {
     let scopes: NativeScopeResolver
     let sharing: WindowSharing
     let objects: NativeApplicationAccess
-    let hasUnfinishedOperation: () -> Bool
+    let blocksNewOperation: (String) -> Bool
     let register: (NativeOperation, NativeSelectionBasis, String, String) -> Void
     let cancelActive: () -> Void
 }

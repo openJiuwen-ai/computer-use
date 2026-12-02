@@ -68,7 +68,9 @@ import ApplicationServices
             try RequestDiagnostics.checkCancellation()
         }
 
-        func blocked(in windows: [NativeApplicationAccess.Window], root: String, focused: String?) throws -> [String] {
+        func blocked(
+            in windows: [NativeApplicationAccess.Window], native: [NativeWindows.Window], root: String, focused: String?
+        ) throws -> [String] {
             let panels = windows.filter { CFEqual($0.element, panel) && $0.nativeID == panelID }
             let sheets = windows.filter { CFEqual($0.element, sheet) && $0.nativeID == sheetID }
             guard panels.count == 1, sheets.count == 1, let panel = panels.first, let sheet = sheets.first,
@@ -76,7 +78,7 @@ import ApplicationServices
             else { throw DriverError("the Go To sheet has no confirmed original SavePanel scope", code: .inputUnavailable) }
             return try NativeWindowBoundary.blocked(
                 root: root, target: sheet.ref,
-                windows: windows.map { .init(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) }, focused: focused)
+                windows: NativeWindowBoundary.inputWindows(windows, native: native), focused: focused)
         }
     }
 
@@ -128,7 +130,7 @@ import ApplicationServices
             Self.role(group, access) == kAXSplitGroupRole, Self.link(group, kAXParentAttribute, to: window, access),
             let groupChildren = Self.children(group, access), groupChildren.contains(where: { CFEqual($0, element) }),
             let panelChildren = Self.children(window, access), panelChildren.contains(where: { CFEqual($0, group) }),
-            Self.sheets(panelChildren, access)?.isEmpty == true, let panelID = access.receiver.windowID(window),
+            try Self.sheets(panelChildren, access)?.isEmpty == true, let panelID = access.receiver.windowID(window),
             panelID != 0, let serviceWindow = recipient.window, serviceWindow != 0,
             recipient.axWindow == serviceWindow, access.receiver.windowID(element) == serviceWindow,
             access.owner(panelID) == host.process.pid, access.owner(serviceWindow) == service.pid,
@@ -164,7 +166,7 @@ import ApplicationServices
             Self.link(original, kAXParentAttribute, to: group, access), Self.link(group, kAXParentAttribute, to: panel, access),
             let groupChildren = Self.children(group, access), groupChildren.contains(where: { CFEqual($0, original) }),
             let panelChildren = Self.children(panel, access), panelChildren.contains(where: { CFEqual($0, group) }),
-            let sheets = Self.sheets(panelChildren, access), sheets.count == 1, let sheet = sheets.first,
+            let sheets = try Self.sheets(panelChildren, access), sheets.count == 1, let sheet = sheets.first,
             access.read(sheet, kAXIdentifierAttribute).value as? String == "GoToWindow", access.publicPID(sheet) == presenter.pid,
             Self.link(sheet, kAXParentAttribute, to: panel, access),
             let sheetID = access.receiver.windowID(sheet), sheetID != 0, !initialWindows.contains(sheetID),
@@ -241,14 +243,13 @@ import ApplicationServices
     }
 
     private static func children(_ object: AXUIElement, _ access: Access) -> [AXUIElement]? {
-        guard let values = access.read(object, kAXChildrenAttribute).value as? [AXUIElement], values.count <= 16
-        else { return nil }
-        return values
+        access.read(object, kAXChildrenAttribute).value as? [AXUIElement]
     }
 
-    private static func sheets(_ children: [AXUIElement], _ access: Access) -> [AXUIElement]? {
+    private static func sheets(_ children: [AXUIElement], _ access: Access) throws -> [AXUIElement]? {
         var sheets = [AXUIElement]()
         for child in children {
+            try RequestDiagnostics.checkCancellation()
             guard let role = role(child, access) else { return nil }
             if role == kAXSheetRole { sheets.append(child) }
         }

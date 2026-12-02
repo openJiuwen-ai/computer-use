@@ -30,8 +30,9 @@ _LOG = logging.getLogger(__name__)
 BACKENDS = runpy.run_path(str(ROOT / "scripts/backend_artifacts.py"))
 READ_ENGINE = runpy.run_path(str(ROOT / "scripts/read_engine_build.py"))
 READ_ENGINE_MODULE = "computer_use.interaction.read.accessibility._ax_read"
-BACKEND_ARCHIVE = os.environ.get("COMPUTER_USE_BACKEND_ARCHIVE")
-BACKEND_DIR = os.environ.get("COMPUTER_USE_BACKEND_DIR")
+PACKAGE_ONLY = os.environ.get("COMPUTER_USE_PACKAGE_ONLY") == "1"
+BACKEND_ARCHIVE = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_BACKEND_ARCHIVE")
+BACKEND_DIR = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_BACKEND_DIR")
 if BACKEND_ARCHIVE and BACKEND_DIR:
     raise ValueError("Select one backend archive or one prepared backend directory.")
 BACKEND_TARGET = None
@@ -45,7 +46,7 @@ elif BACKEND_ARCHIVE:
     ARCHIVED_BACKEND = BACKENDS["inspect_archive"](BACKEND_ARCHIVE, root=ROOT)
     BACKEND_TARGET = ARCHIVED_BACKEND["target"]
 
-ENGINE_ARCHIVE = os.environ.get("COMPUTER_USE_SDK_NATIVE_ARCHIVE")
+ENGINE_ARCHIVE = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_SDK_NATIVE_ARCHIVE")
 if ENGINE_ARCHIVE:
     SDK_NATIVE = runpy.run_path(str(ROOT / "scripts/sdk_native.py"))
     ENGINE_MANIFEST = SDK_NATIVE["inspect_archive"](ROOT, ENGINE_ARCHIVE)
@@ -53,7 +54,7 @@ if ENGINE_ARCHIVE:
         raise ValueError("The Rust read engine artifact requires a matching prepared driver.")
     ENGINE_TAG, ENGINE_FILENAME = tuple(ENGINE_MANIFEST["wheel_tag"]), ENGINE_MANIFEST["filename"]
 else:
-    ENGINE_BUILD = READ_ENGINE["host_build"]()
+    ENGINE_BUILD = None if PACKAGE_ONLY else READ_ENGINE["host_build"]()
     if BACKEND_TARGET is not None and (ENGINE_BUILD is None or ENGINE_BUILD.backend_target != BACKEND_TARGET):
         raise RuntimeError(READ_ENGINE["HOST_REQUIREMENT"] + " For cross-host wheel assembly, supply its SDK archive.")
     ENGINE_TAG = ENGINE_BUILD.wheel_tag if ENGINE_BUILD else None
@@ -108,7 +109,7 @@ FILES = (
     "os_adapter/linux/requirements.lock",
 )
 
-RESOURCE_SUFFIXES = {".swift", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
+RESOURCE_SUFFIXES = {".swift", ".m", ".h", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
 
 
 def native_platform():
@@ -178,7 +179,12 @@ def install_source_backend(build_lib: Path, output: Path, platform_tag: str | No
                     check=True,
                 )
                 return publish_source_backend(staging, output, platform_tag)
-        except (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError):
+        except (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError) as error:
+            if platform_tag.startswith("macosx_") and (
+                "CUA_MACOS_RELEASE_TEAM_ID" in os.environ
+                or getattr(error, "returncode", None) == getattr(os, "EX_CONFIG", 78)
+            ):
+                raise
             (output / "backend.json").unlink(missing_ok=True)
             _LOG.debug("Could not assemble the source-built Computer Use driver.", exc_info=True)
             reason = "native_build_failed"
@@ -218,7 +224,7 @@ class BuildWithResources(build_py):
             backend = BACKENDS["unpack_archive"](BACKEND_ARCHIVE, output, root=ROOT)
             for name in ["backend.json", *backend["files"]]:
                 manifest[name] = hashlib.sha256((output / name).read_bytes()).hexdigest()
-        else:
+        elif not PACKAGE_ONLY:
             manifest.update(install_source_backend(resolved, output, self.native_platform))
         (output / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="utf-8"
@@ -296,7 +302,7 @@ class BuildReadEngine(build_ext):
 
 class BackendWheel(bdist_wheel):
     def finalize_options(self):
-        self.native_platform = None if BACKEND_ARCHIVE or BACKEND_DIR else native_platform()
+        self.native_platform = None if PACKAGE_ONLY or BACKEND_TARGET else native_platform()
         platform_tag = ENGINE_TAG[2] if ENGINE_TAG else self.native_platform
         if platform_tag:
             if self.plat_name not in (None, platform_tag):
@@ -324,7 +330,7 @@ class BackendWheel(bdist_wheel):
 setup(
     packages=discover_packages(),
     package_dir=PACKAGE_ROOTS,
-    ext_modules=[Extension(READ_ENGINE_MODULE, sources=[], optional=not ENGINE_ARCHIVE)],
+    ext_modules=[] if PACKAGE_ONLY else [Extension(READ_ENGINE_MODULE, sources=[], optional=not ENGINE_ARCHIVE)],
     cmdclass={
         "build_py": BuildWithResources,
         "bdist_wheel": BackendWheel,

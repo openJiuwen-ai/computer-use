@@ -4,7 +4,7 @@ import AppKit
 import ApplicationServices
 
 @MainActor enum ReadPipeline {
-    static func collect(_ raw: Any?, operation: (Any?) throws -> NativeOperation, access: NativeQueryAccess) throws
+    static func collect(_ raw: Any?, operation: (Any?) throws -> NativeOperation, access: NativeQueryAccess) async throws
         -> NativeCommandResult
     {
         let request = try ResolveNativeReadRequestPass.run(raw, operation: operation)
@@ -45,21 +45,36 @@ import ApplicationServices
             return .observation(publication)
         case .nodes(
             let fields, let nodes, let depth, let childrenPage, let relationPage, let advertisedFields,
-            let followRelations, let textContent, let actionDetail, let focusedElement, let shareAttributeCatalogues):
+            let followRelations, let textContent, let actionDetail, let focusedElement, let shareAttributeCatalogues,
+            let preserveWindowReadRefresh, let settleResultRowsMs):
             try ValidateNativeNodeProfilePass.run(
                 access: access, fields: fields, followRelations: followRelations, relationPage: relationPage)
-            let publication = try NativeNodeQueryPipeline.collect(
+            let resultRows: NativeResultRowSettling?
+            if let settleResultRowsMs, !op.writable, focusedElement, childrenPage == nil, relationPage == nil,
+               !preserveWindowReadRefresh
+            {
+                let deadline = min(
+                    op.deadline, RequestDiagnostics.deadline ?? .infinity,
+                    ProcessInfo.processInfo.systemUptime + Double(settleResultRowsMs) / 1000)
+                resultRows = NativeResultRowSettling(deadline: deadline) { stamp, timeoutMs in
+                    try await access.directory.waitResultRows(stamp, timeoutMs: timeoutMs)
+                }
+            } else {
+                resultRows = nil
+            }
+            let publication = try await NativeNodeQueryPipeline.collectNodes(
                 p["target"], op: op, access: access, shareAttributeCatalogues: shareAttributeCatalogues
             ) { node in
-                try access.objects.nativeFacts(
+                try await access.objects.nativeFacts(
                     node, session: access.session, fields: fields, maxNodes: nodes, maxDepth: depth,
                     childrenPage: childrenPage, relationPage: relationPage, advertisedFields: advertisedFields,
                     followRelations: followRelations, textContent: textContent, actionDetail: actionDetail,
-                    focusedElement: focusedElement)
+                    focusedElement: focusedElement, fullWindowRead: !op.writable && focusedElement,
+                    preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: resultRows)
             }
             return .observation(publication)
         case .inputContext(let within, let actuator, let receiver, let basis, let currentReceiver):
-            return try .fields(NativeInputContextPipeline.collect(
+            return try await .fields(NativeInputContextPipeline.collect(
                 p: p, op: op, within: within, actuator: actuator, receiver: receiver, basis: basis,
                 currentReceiver: currentReceiver, access: access))
         }

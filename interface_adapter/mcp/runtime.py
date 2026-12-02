@@ -10,6 +10,7 @@ import builtins
 import hashlib
 import io
 import json
+import logging
 import os
 import pprint
 import signal
@@ -39,13 +40,14 @@ from computer_use.client.images import (
     image_point_hints,
     require_image_delivery,
 )
-from computer_use.client.result_presentation import result_receipt, text_source_label
+from computer_use.client.result_presentation import result_receipt
 from computer_use.diagnostics import _register_observation_diagnostic, _register_pipeline_transport
-from computer_use.errors import ComputerUseError, confirmed_no_requested_input
+from computer_use.errors import ComputerUseError
 from computer_use.identity import Record, WeakIdentityMap
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
+from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import observation_delivered
 from computer_use.session.observation import (
     CapturedObservationText,
@@ -58,23 +60,24 @@ from computer_use.session.observation import (
     observation_screenshot,
     peek_observation_text,
 )
-from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
+from computer_use.session.operations import (
+    OperationDeadlineExceeded,
+    application_activity_scope,
+    current_operation_budget,
+)
 
 from .image_delivery import prepare_image, project_document
 from .image_presentation import PresentationImages
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer
-from .receipts import receipt_evidence
+from .preview.targets import PreviewTargets
+from .receipts import failure_evidence, failure_text, receipt_evidence
 from .receipts import receipt_summary as _receipt_summary
 from .window_images import independent_window_images
 from .worker_lifecycle import READY_ENV
 from .worker_transport import PIPELINE_TAG_ENV, WorkerMessageWriter, consume_protocol, read_message
 
 _runs = ContextVar("computer_use_execution", default=None)
-
-
-def _window_closed_without_input(error: ComputerUseError) -> bool:
-    """Require confirmed closure and complete evidence about the requested input."""
-    return error.window_lifecycle == "closed" and confirmed_no_requested_input(error.impact)
+_LOG = logging.getLogger(__name__)
 
 
 class Runtime:
@@ -83,6 +86,10 @@ class Runtime:
         self.send_observation = send_observation
         self.send_pipeline = send_pipeline
         self.executor = SessionExecutor(loop=asyncio.get_running_loop())
+        if os.environ.get("COMPUTER_USE_WINDOW_PREVIEW") == "1":
+            self.executor.preview_targets = PreviewTargets(
+                lambda target, application: self.send({"previewTarget": target, "applicationPreview": application})
+            )
         self.presenter = ObservationPresenter()
         self.presentation_images = PresentationImages()
         self.command_runs = {}
@@ -90,6 +97,7 @@ class Runtime:
         self.closed = False
         self._next_captured_observation = 0
         self._captured_observations = deque()
+        self._text_page_labels = WeakIdentityMap()
         require_image_delivery()
         set_execution_guard(self.guard)
         handler = self.diagnostic
@@ -299,16 +307,16 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        number, text = run["actions"].render(receipt)
-        write = run["lastWrite"]
-        if write is not None:
-            write["dispatched"] = receipt["status"] == "dispatched"
-            write["action"] = (current_operation_budget(), number) if write["dispatched"] else None
-        self.emit(
-            {"type": "text", "text": text},
-            True,
-            receipt={"number": number, **_receipt_summary(receipt)},
-        )
+        with run["actions"].render_for_output(receipt) as (number, text):
+            write = run["lastWrite"]
+            if write is not None:
+                write["dispatched"] = receipt["status"] == "dispatched"
+                write["action"] = (current_operation_budget(), number) if write["dispatched"] else None
+            self.emit(
+                {"type": "text", "text": text},
+                True,
+                receipt={"number": number, **_receipt_summary(receipt)},
+            )
 
     def text_page(self, source, page):
         if not self.executor.is_owner:
@@ -318,8 +326,9 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        self.emit(dict(type="text", text=text_source_label(source)), True)
-        run["textPages"].set(page, True)
+        ref = source.get("ref")
+        label = "Captured text." if ref is None else f"Captured text from element {ref}."
+        self._text_page_labels.set(page, label)
 
     def observation(self, event):
         if not self.executor.is_owner:
@@ -343,19 +352,22 @@ class Runtime:
         if event["kind"] == "action-observation":
             result = event["result"]
             failure = isinstance(result, ComputerUseError)
-            receipt = None if failure else result_receipt(result)
             data = vars(result) if failure else result
             self.flush_observations(run)
             gap = data["observation_error"]
-            target = result.target if failure else receipt["target"] if receipt is not None else "original target"
-            outcome = f"Effect: {result.effect}" if failure else f"Action: {result['status']}"
-            message = f"Related observation [{data['observation_status']}] for {target}: {gap['detail']}\n{outcome}"
+            number = None if failure else run["actions"].number_for(result_receipt(result))
+            target = data["target"] if number is None else f"action #{number}"
+            message = f"Related observation [{data['observation_status']}] for {target}: {gap['detail']}"
+            if number is None:
+                message += f"\nEffect: {result.effect}" if failure else f"\nAction: {result['status']}"
             if data["window_lifecycle"] == "closed":
                 message += "\nOriginal window: closed."
             if data["choices"]:
                 message += "\nCurrent windows:\n" + "\n".join(
                     f"window={choice['id']} {choice['title'] or '<untitled>'}" for choice in data["choices"]
                 )
+            if gap.get("session_usable") is False:
+                message += "\nRead the app again for current window and element references."
             self.emit(dict(type="text", text=message), True)
             return
         write = run["lastWrite"]
@@ -537,20 +549,6 @@ class Runtime:
         if file is not None and file not in (sys.stdout, sys.stderr):
             _original_print(*values, sep=sep, end=end, file=file, flush=flush)
             return
-        if len(values) == 1:
-            receipt = result_receipt(values[0])
-            if receipt is not None and run["actions"].has(receipt):
-                return
-            if receipt is not None:
-                self.emit(
-                    dict(
-                        type="text",
-                        text=f"Earlier action [{receipt['status']}]: {receipt['target']}. {receipt['detail']}",
-                    )
-                )
-                return
-            if run["textPages"].has(values[0]):
-                values = (dict(values[0]),)
         ordinary = []
 
         def emit_ordinary():
@@ -566,6 +564,25 @@ class Runtime:
             ordinary.clear()
 
         for value in values:
+            if isinstance(value, ComputerUseError):
+                ordinary.append(failure_text(value))
+                continue
+            label = self._text_page_labels.get(value)
+            if label is not None or isinstance(value, CapturedDetailPage):
+                self.flush_observations(run)
+                text = value.text or "Empty text."
+                if label is not None:
+                    text = f"{label}\n{text}"
+                if value.next is not None:
+                    text += f"\nNext cursor: {value.next!r}"
+                ordinary.append(text)
+                continue
+            receipt = result_receipt(value)
+            if receipt is not None:
+                summary = run["actions"].for_print(receipt, standalone=len(values) == 1)
+                if summary is not None:
+                    ordinary.append(summary)
+                continue
             captured = (
                 value
                 if isinstance(value, LazyObservation)
@@ -777,19 +794,8 @@ class Runtime:
             # The supervising host supplies the user-facing stop notice.
             result["isError"] = True
         elif error is not None:
-            message = type(error).__name__ + ": " + str(error)
             if isinstance(error, ComputerUseError):
-                failure = {"code": error.code, "target": error.target[:256], "effect": error.effect}
-                if error.action_receipt is not None:
-                    failure["receipt"] = _receipt_summary(error.action_receipt)
-                result["_meta"]["computer-use"]["failure"] = failure
-            if isinstance(error, ComputerUseError) and _window_closed_without_input(error):
-                detail, newline, facts = message.partition("\n")
-                outcome = "\nRequested input: not dispatched."
-                if error.observation_error is None:
-                    # An observation gap already reports the original window's lifecycle.
-                    outcome += "\nOriginal window: closed."
-                message = detail + outcome + newline + facts
+                result["_meta"]["computer-use"]["failure"] = failure_evidence(error)
             menu_hint = ""
             if (
                 isinstance(error, ComputerUseError)
@@ -801,9 +807,16 @@ class Runtime:
                     f"Use its menu elements in Window {error.observed_menu_window}. Exact opener unconfirmed."
                 )
             hints = menu_hint + point_hint
-            message = message[: 4096 - len(hints)] + hints
             if not run.get("evaluationStarted"):
-                message += "\nCode execution: not started."
+                hints += "\nCode execution: not started."
+            limit = 4096 - len(hints)
+            if isinstance(error, ComputerUseError):
+                message = failure_text(error, limit=limit) + hints
+            else:
+                reason = str(error)
+                if isinstance(error, StopIteration) and not reason:
+                    reason = "no next item."
+                message = (type(error).__name__ + ": " + reason)[:limit] + hints
             result["content"].append(dict(type="text", text=message))
             result["isError"] = True
         elif not result["content"]:
@@ -813,6 +826,12 @@ class Runtime:
                     text=("Completed (no output)."),
                 )
             )
+        completed = self.executor.take_activity_reports()
+        if completed:
+            result["completedActivity"] = completed
+        scope = application_activity_scope.get()
+        if scope:
+            result["activityRetained"] = self.executor.has_activity_scope(scope)
         self.send(result)
         return result
 
@@ -864,6 +883,9 @@ class Runtime:
             try:
                 run["evaluationStarted"] = True
                 exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
+            except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary
+                # asyncio.Future cannot carry an escaping StopIteration as its exception.
+                return error
             finally:
                 sys.settrace(previous)
 
@@ -893,6 +915,20 @@ class Runtime:
             result = dict(content=[dict(type="text", text="Execution runtime is closed.")], isError=True)
             self.send(result)
             return result
+        if message.get("code") is None and message.get("activityScope"):
+            result = {"content": []}
+            try:
+                cleanup = await self.executor.end_activity_scope(message["activityScope"])
+                result["_meta"] = {"computer-use": {"activityCleanup": cleanup}}
+                if any(report.get("cleanup") == "unconfirmed" for report in cleanup):
+                    result["isError"] = True
+                    result["content"].append({
+                        "type": "text", "text": "Application activity cleanup is unconfirmed for one or more drivers.",
+                    })
+            except Exception as error:  # noqa: BLE001 - report cleanup independently of the last script
+                result = {"isError": True, "content": [{"type": "text", "text": f"Activity cleanup: {error}"}]}
+            self.send(result)
+            return result
         execution = asyncio.current_task()
         self.executions.add(execution)
         # Bound automatic capture retention across calls. Ordinary user
@@ -917,7 +953,6 @@ class Runtime:
             pending=set(),
             observationLogs=deque(),
             actions=ActionPresentation(),
-            textPages=WeakIdentityMap(),
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},
@@ -925,6 +960,7 @@ class Runtime:
             deliveredObservations=[],
             cancellation=ExecutionCancellation() if cancellation is None else cancellation,
         )
+        scope = application_activity_scope.set(message.get("activityScope"))
         token = _runs.set(run)
         try:
             try:
@@ -941,15 +977,16 @@ class Runtime:
                     # Cancelling the waiting task cannot abandon the executing
                     # thread. First stop SDK admission, then settle native work
                     # and the script before publishing a result.
-                    await asyncio.shield(worker)
+                    script_error = await asyncio.shield(worker)
                 except asyncio.CancelledError:
                     await self.cancel_worker(worker, run["cancellation"])
                     raise
             except BaseException as error:
                 return await self.finish(error)
-            return await self.finish()
+            return await self.finish(script_error)
         finally:
             _runs.reset(token)
+            application_activity_scope.reset(scope)
             self.executions.discard(execution)
 
     async def close(self):
@@ -1029,6 +1066,13 @@ async def main(argv=None):
             message = await read_message(reader, protocol=protocol)
             if message is None:
                 break
+            if "previewOutput" in message:
+                if runtime.executor.preview_targets is not None:
+                    try:
+                        runtime.executor.preview_targets.configure(message["previewOutput"])
+                    except Exception:  # noqa: BLE001 - the preview producer cannot cancel the active script
+                        _LOG.debug("Window preview producer configuration failed.", exc_info=True)
+                continue
             if "cancelExecutionId" in message:
                 if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
                     cancellation.cancel()

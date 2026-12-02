@@ -40,7 +40,6 @@ class DisplayText:
         "member_heading",
         "image_header",
         "captured_metadata",
-        "capture_status",
     ]
     values: tuple[object, ...]
 
@@ -136,8 +135,6 @@ def render_text(value: DisplayText | str, *, snapshots: Mapping[int, RenderedTre
         from computer_use.interaction.read.presentation.rendering.desktop import render_desktop
 
         return render_desktop(*args)
-    if kind == "capture_status":
-        return f"Capture status (system sharing indicator, Window {args[0].window}):\n"
     if kind in ("interface_header", "member_heading", "image_header", "captured_metadata"):
         from computer_use.interaction.read.presentation import headers
 

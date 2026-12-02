@@ -32,6 +32,7 @@ class NativeOperation:
     background_unavailable: set = field(default_factory=set)
     click_contract: str | None = None
     click_attempt: object = None
+    action_intent_offers: bool = False
 
     def contract(self, unit, target, within, **native):
         identifier = token("primitive")

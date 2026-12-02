@@ -280,13 +280,17 @@ class ComputerUseToolkit:
             if self._desktop_checked:
                 return
             self.emit("desktop_check", {})
-            async with asyncio.timeout(45):
-                result = await self.connection.call(
-                    "computer_use", {"code": "len(computer.list_apps())", "title": "Check desktop availability"}
-                )
-            if result.isError:
-                detail = next((block.text for block in reversed(result.content) if block.type == "text"), "")
-                raise RuntimeError(detail[-1000:] or "The backend could not list desktop applications.")
+            try:
+                async with asyncio.timeout(45):
+                    result = await self.connection.call(
+                        "computer_use", {"code": "len(computer.list_apps())", "title": "Check application catalogue"}
+                    )
+            except Exception as error:  # noqa: BLE001 - this opted-in probe is diagnostic
+                self.emit("desktop_check_failed", {"error": str(error) or type(error).__name__})
+            else:
+                if result.isError:
+                    detail = next((block.text for block in reversed(result.content) if block.type == "text"), "")
+                    self.emit("desktop_check_failed", {"error": detail[-1000:] or "Application catalogue unavailable."})
             self._desktop_checked = True
 
     async def call(self, name, inputs, *, _program=False):

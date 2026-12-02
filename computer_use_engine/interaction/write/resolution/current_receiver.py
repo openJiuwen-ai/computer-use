@@ -72,7 +72,12 @@ class CurrentReceiverQuery(NativeGraph):
         # declaring text editing. Key/focus routes validate their own live
         # capability after this selection; text input also needs text-receiver
         # semantics, independently of whether its AX buffer can be replaced.
-        if intent.kind in ("insert", "paste"):
+        # A direct-only text driver inspects this exact token after binding.
+        # Its ready writable-range contract can qualify a peer reported as
+        # static text. Requiring an editor role here would discard that route.
+        capabilities = self.port.capabilities
+        direct_text = "nativeTextInput" in capabilities and "nativeActuators" not in capabilities
+        if intent.kind in ("insert", "paste") and not direct_text:
             await self._node(token, depth=0)
             raw = await self._field(token, "role")
             role = "unknown" if raw is UNKNOWN else role_name(self.platform, raw)

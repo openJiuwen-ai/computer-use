@@ -6,9 +6,23 @@ import ApplicationServices
 
 @MainActor final class WindowCapture {
     typealias WindowMapping = WindowGeometry.WindowMapping
-    private let observation = CapturedWindowIdentity()
+    private let observation: CapturedWindowIdentity
     private let sharing: WindowSharing?
-    init(sharing: WindowSharing? = nil) { self.sharing = sharing }
+    init(sharing: WindowSharing? = nil, observation: CapturedWindowIdentity = CapturedWindowIdentity()) {
+        self.sharing = sharing
+        self.observation = observation
+    }
+
+    static func pixelDimensions(_ size: CGSize, maxDimension: Int?) -> (width: Int, height: Int) {
+        let scale = maxDimension.map { min(1, CGFloat($0) / max(size.width, size.height)) } ?? 1
+        func pixels(_ points: CGFloat) -> Int {
+            let rounded = (points * scale).rounded(.up)
+            // A floating-point product at the cap can round up by one pixel.
+            if let maxDimension, rounded >= CGFloat(maxDimension) { return maxDimension }
+            return max(1, Int(rounded))
+        }
+        return (pixels(size.width), pixels(size.height))
+    }
 
     /// A successful window capture can contain no visible pixels. Check only
     /// formats whose alpha can be preserved exactly in an 8-bit alpha bitmap.
@@ -35,7 +49,26 @@ import ApplicationServices
 
     func validate(_ mapping: WindowMapping) throws { try observation.validate(mapping) }
 
-    func validateInputScope() throws { try observation.validateObservation() }
+    func validateDelivery(
+        _ mapping: WindowMapping, collectAttributes: () -> Void, validateScope: () throws -> Void,
+        validateOriginalWindow: () throws -> Void
+    ) throws {
+        // Optional provider reads can outlast the last live window declaration.
+        try RequestDiagnostics.checkCancellation()
+        collectAttributes()
+        try RequestDiagnostics.checkCancellation()
+        try validateScope()
+        try validate(mapping)
+        try validateOriginalWindow()
+    }
+
+    func validateInputScope(continuingDrag: Bool = false) throws {
+        do { try observation.validateObservation() }
+        catch is CapturedWindowIdentity.DocumentEvidenceUnavailable where continuingDrag {
+            // After its down, the drag still checks the original native receiver.
+            // A proved replacement throws independently of this missing AX read.
+        }
+    }
 
     func inputMapping(_ mapping: WindowMapping) throws -> WindowMapping { try observation.inputMapping(mapping) }
 
@@ -47,7 +80,9 @@ import ApplicationServices
 
     func captureWindow(
         _ app: NSRunningApplication, target: AXUIElement? = nil, nativeTarget: WindowMapping? = nil,
-        maxDimension: Int? = nil
+        maxDimension: Int? = nil, declaredWindowID: CGWindowID? = nil, maximumAttempts: Int? = nil,
+        validateWindowScope: @MainActor () throws -> Void,
+        validateDelivery: @MainActor (WindowMapping, @MainActor () throws -> Void) throws -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
         let metric = RequestDiagnostics.metrics?.start(.windowCapture)
         defer { metric?.end() }
@@ -57,20 +92,19 @@ import ApplicationServices
         var outcome = "error"
         defer { queryTiming?.finish(outcome: outcome) }
         try RequestDiagnostics.checkObservationBudget()
-        let permitted: Bool
-        do {
+        let pickerOnly = sharing?.pickerOnly == true
+        if !pickerOnly {
             let metric = RequestDiagnostics.metrics?.start(.capturePermissionPreflight)
             defer { metric?.end() }
-            permitted = CGPreflightScreenCaptureAccess()
-        }
-        guard permitted else {
-            DesktopPermission.screenCapture.guideOnce()
-            throw DriverError("screen recording permission denied", code: .desktopUnavailable)
+            guard CGPreflightScreenCaptureAccess() else {
+                throw DriverError(
+                    "screen recording permission denied", code: .desktopUnavailable, captureAccessUnavailable: true)
+            }
         }
         let application: BackgroundTarget
         let retainedTarget: AXUIElement?
-        let originalDocument: String?
         var retainedWindow: CGWindowID?
+        var attemptTarget = nativeTarget
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureStartupScope)
             defer { metric?.end() }
@@ -84,7 +118,7 @@ import ApplicationServices
             do {
                 let metric = RequestDiagnostics.metrics?.start(.captureDocumentIdentity)
                 defer { metric?.end() }
-                originalDocument = WindowGeometry.documentIdentity(retainedTarget, queryTiming: queryTiming)
+                try observation.beginCapture(retainedTarget, nativeTarget: nativeTarget, queryTiming: queryTiming)
             }
             do {
                 let metric = RequestDiagnostics.metrics?.start(.captureWindowHint)
@@ -103,18 +137,16 @@ import ApplicationServices
                 }
             }
         }
-        func validateOriginalScope() throws {
+        func validateOriginalScope(checkDeclaration: Bool) throws {
             let metric = RequestDiagnostics.metrics?.start(.captureRetryScope)
             defer { metric?.end() }
             try RequestDiagnostics.checkCancellation()
             try sharing?.checkAvailable()
             try application.validate()
-            if let originalDocument {
+            do {
                 let metric = RequestDiagnostics.metrics?.start(.captureDocumentIdentity)
                 defer { metric?.end() }
-                if WindowGeometry.documentIdentity(retainedTarget, queryTiming: queryTiming) != originalDocument {
-                    throw DriverError("the screenshot target changed document", code: .staleTarget)
-                }
+                try observation.validateObservation(queryTiming: queryTiming)
             }
             if let retainedWindow {
                 guard let info = WindowServerInfo.window(retainedWindow) else {
@@ -123,27 +155,86 @@ import ApplicationServices
                 guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier else {
                     throw ObservationChanged("the original screenshot window changed owner")
                 }
+                if checkDeclaration { try sharing?.validateCaptureStream(for: retainedWindow) }
+                if checkDeclaration, retainedWindow == declaredWindowID, let retainedTarget, !app.isHidden {
+                    let onScreen = (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue
+                        ?? WindowServerInfo.onScreenWindows()?.contains(retainedWindow)
+                    try WindowCaptureDeclaration.requireCurrent(
+                        retainedWindow, target: retainedTarget, onScreen: onScreen, hidden: app.isHidden,
+                        readWindows: {
+                            let root = AXUIElementCreateApplication(app.processIdentifier)
+                            AXUIElementSetMessagingTimeout(root, 0.05)
+                            return AXAccess.read(root, kAXWindowsAttribute)
+                        },
+                        readMinimized: { AXAccess.read(retainedTarget, kAXMinimizedAttribute) })
+                }
             }
-            // A supplied mapping cannot be repaired by adopting a new geometry.
-            if let nativeTarget { try observation.validate(nativeTarget) }
+            if checkDeclaration, let attemptTarget { try observation.validateCaptureGeometry(attemptTarget) }
         }
         let result = try await WindowCaptureRetry.run(
-            maximumAttempts: RequestDiagnostics.deadline == nil ? 4 : Int.max,
-            check: RequestDiagnostics.checkObservationBudget, validateOriginalScope: validateOriginalScope,
+            maximumAttempts: maximumAttempts ?? (RequestDiagnostics.deadline == nil ? 4 : Int.max),
+            check: RequestDiagnostics.checkObservationBudget,
+            validateOriginalScope: {
+                try validateWindowScope()
+                try validateOriginalScope(checkDeclaration: false)
+                if let nativeTarget { attemptTarget = try observation.captureBasis(nativeTarget) }
+            },
             permits: { WindowCaptureRetry.permits($0, originalWindowKnown: retainedWindow != nil) },
             onRetry: { error, attempt in
                 RequestDiagnostics.metrics?.count(.observationRetry)
                 diagnose(["kind": "window_capture_retry", "attempt": attempt,
                           "window": retainedWindow as Any? ?? NSNull(), "reason": String(describing: error)])
-            }
+            }, sharing: sharing
         ) {
-            let result = try await self.captureWindowOnce(
-                app, target: retainedTarget, nativeTarget: nativeTarget, retainedWindow: retainedWindow,
-                maxDimension: maxDimension, queryTiming: queryTiming, selected: { retainedWindow = $0 })
-            try validateOriginalScope()
+            let result: (image: CapturedImage, window: WindowMapping)
+            if let sharing, pickerOnly {
+                result = try await self.capturePickerWindow(
+                    app, sharing: sharing, retainedWindow: retainedWindow, nativeTarget: attemptTarget,
+                    maxDimension: maxDimension, queryTiming: queryTiming)
+            } else {
+                result = try await self.captureWindowOnce(
+                    app, target: retainedTarget, nativeTarget: attemptTarget, retainedWindow: retainedWindow,
+                    maxDimension: maxDimension, queryTiming: queryTiming, selected: { retainedWindow = $0 })
+            }
+            try validateDelivery(result.window, { try validateOriginalScope(checkDeclaration: true) })
             return result
         }
         outcome = "ok"
+        if pickerOnly {
+            diagnose(["kind": "window_picker_capture", "phase": "deliveryValidated",
+                      "window": result.window.id, "pid": result.window.pid, "captureID": result.image.id])
+        }
+        return result
+    }
+
+    private func capturePickerWindow(
+        _ app: NSRunningApplication, sharing: WindowSharing, retainedWindow: CGWindowID?, nativeTarget: WindowMapping?,
+        maxDimension: Int?, queryTiming: NativeWindowQueryTiming?
+    ) async throws -> (image: CapturedImage, window: WindowMapping) {
+        try RequestDiagnostics.checkObservationBudget()
+        let interval = CaptureInterval()
+        guard let id = retainedWindow, let info = WindowServerInfo.window(id),
+            (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier,
+            let raw = info[kCGWindowBounds as String] as? [String: Any],
+            let frame = CGRect(dictionaryRepresentation: raw as CFDictionary),
+            [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite), frame.width > 1, frame.height > 1
+        else { throw DriverError("the original picker capture window is unconfirmed", code: .observationIncomplete) }
+        if let nativeTarget, nativeTarget.frame != frame {
+            throw WindowCapturePending(description: "the original window changed geometry before picker capture")
+        }
+        let dimensions = Self.pixelDimensions(frame.size, maxDimension: maxDimension ?? 4096)
+        let mapping = WindowMapping(
+            id: id, pid: app.processIdentifier, frame: frame, title: info[kCGWindowName as String] as? String,
+            width: dimensions.width, height: dimensions.height)
+        try observation.prepareForPixels(nativeTarget: nativeTarget, queryTiming: queryTiming)
+        let image = try await sharing.pickerImage(mapping, owner: app)
+        let current = WindowServerInfo.window(id)
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let windowState = CapturedImage.WindowState(
+            sampledAt: CaptureClock.now(), onScreen: (current?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue,
+            ownerForeground: foreground.map { !$0.isTerminated && $0.processIdentifier == app.processIdentifier })
+        let result = try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+        diagnose(["kind": "window_picker_capture", "phase": "pixelsReady", "window": mapping.id, "pid": mapping.pid])
         return result
     }
 
@@ -171,7 +262,7 @@ import ApplicationServices
             do {
                 let metric = RequestDiagnostics.metrics?.start(.captureIdentityValidation)
                 defer { metric?.end() }
-                try observation.validate(nativeTarget)
+                try observation.validateCaptureGeometry(nativeTarget)
             }
             windows = windows.filter { $0.windowID == nativeTarget.id }
         }
@@ -242,14 +333,9 @@ import ApplicationServices
         let windowState = CapturedImage.WindowState(
             sampledAt: CaptureClock.now(), onScreen: onScreen, ownerForeground: ownerForeground)
         let configuration = SCStreamConfiguration()
-        let scale: CGFloat
-        if let maxDimension {
-            scale = min(1, CGFloat(maxDimension) / max(window.frame.width, window.frame.height))
-        } else {
-            scale = 1
-        }
-        configuration.width = max(1, min(maxDimension ?? Int.max, Int((window.frame.width * scale).rounded(.up))))
-        configuration.height = max(1, min(maxDimension ?? Int.max, Int((window.frame.height * scale).rounded(.up))))
+        let dimensions = Self.pixelDimensions(window.frame.size, maxDimension: maxDimension)
+        configuration.width = dimensions.width
+        configuration.height = dimensions.height
         configuration.showsCursor = false
         configuration.scalesToFit = true
         configuration.ignoreShadowsSingleWindow = true
@@ -267,8 +353,9 @@ import ApplicationServices
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureIdentityValidation)
             defer { metric?.end() }
-            observation.observeCapturedWindow(mapping, target: target)
-            try observation.validateObservation()
+            // Selection has fixed the physical window above. Sample the
+            // original AX object for document evidence before acquiring pixels.
+            try observation.prepareForPixels(nativeTarget: nativeTarget, queryTiming: queryTiming)
         }
         try RequestDiagnostics.checkObservationBudget()
         let image: CGImage
@@ -285,7 +372,6 @@ import ApplicationServices
             // They share no pixels/filter result, and their intervals overlap:
             // captureJoin is elapsed time; sharing + pixels must not be summed.
             image = try await WindowCaptureJoin.run(check: {
-                try RequestDiagnostics.checkObservationBudget()
                 try self.sharing?.checkAvailable()
             }, include: {
                 let metric = RequestDiagnostics.metrics?.start(.captureSharing)
@@ -301,6 +387,7 @@ import ApplicationServices
                 try await self.sharing?.include(window)
                 outcome = "ok"
             }, pixels: {
+                try RequestDiagnostics.checkObservationBudget()
                 let metric = RequestDiagnostics.metrics?.start(.capturePixels)
                 let began = ProcessInfo.processInfo.systemUptime
                 var outcome = "error"
@@ -318,7 +405,13 @@ import ApplicationServices
             })
             outcome = "ok"
         }
-        try RequestDiagnostics.checkObservationBudget()
+        return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+    }
+
+    private func finishWindowImage(
+        _ image: CGImage, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState
+    ) throws -> (image: CapturedImage, window: WindowMapping) {
+        try RequestDiagnostics.checkCancellation()
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureIdentityValidation)
             defer { metric?.end() }
@@ -327,13 +420,14 @@ import ApplicationServices
         guard image.width == mapping.width, image.height == mapping.height else {
             throw DriverError("unexpected window screenshot dimensions")
         }
-        try RequestDiagnostics.checkObservationBudget()
+        try RequestDiagnostics.checkCancellation()
         try Self.requireVisiblePixels(image)
         let result: String
         do {
             // Includes ImageIO PNG finalization and its wire base64 conversion.
             let metric = RequestDiagnostics.metrics?.start(.capturePNGEncoding)
             defer { metric?.end() }
+            try RequestDiagnostics.checkCancellation()
             result = try CapturedImage.encodePNG(image)
         }
         // Completed pixels and their validated identity can be published during

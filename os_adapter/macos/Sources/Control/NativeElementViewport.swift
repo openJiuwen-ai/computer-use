@@ -16,6 +16,7 @@ import ApplicationServices
         let pages: Double
         let distance: Double
         var inputPoint: CGPoint? = nil
+        var receiverBounds: CGRect? = nil
         var probe = false
         var point: CGPoint { inputPoint ?? CGPoint(x: viewport.midX, y: viewport.midY) }
     }
@@ -47,19 +48,30 @@ import ApplicationServices
     let exposure: Exposure?
     let verticalClip: VerticalClip?
     let mapping: WindowGeometry.WindowMapping
+    let requiresExactElementHit: Bool
+    var parentPath: [AXUIElement]? = nil
+    var contentGroups = [AXUIElement]()
 
-    static func sample(element: AXUIElement, window: AXUIElement, mapping: WindowGeometry.WindowMapping) throws
+    var wheel: (hitBounds: CGRect, pageSize: CGSize) {
+        // Ancestor clipping limits the wheel receiver's reachable points but
+        // does not make the visible fragment its page size.
+        (hitBounds: clipped, pageSize: frame.intersection(mapping.frame).size)
+    }
+
+    static func sample(
+        element: AXUIElement, window: AXUIElement, mapping: WindowGeometry.WindowMapping,
+        requiresExactElementHit: Bool = false
+    ) throws
         -> NativeElementViewport
     {
-        if AXAccess.read(element, kAXEnabledAttribute).value as? Bool == false {
-            throw DriverError("the selected pointer element is disabled", code: .inputUnavailable)
-        }
         guard let frame = WindowGeometry.hint(element)?.frame, frame.minX.isFinite, frame.minY.isFinite,
             frame.width.isFinite, frame.height.isFinite, frame.width > 0, frame.height > 0
         else { throw DriverError("the selected element has no usable pointer geometry", code: .inputUnavailable) }
         var regions = [(node: AXUIElement, bounds: CGRect, clips: Bool, scrollArea: Bool)]()
         var current = AXAccess.element(element, kAXParentAttribute)
         var seen = [AXUIElement]()
+        var knownContentPath = true
+        var contentGroups = [AXUIElement]()
         let deadline = ProcessInfo.processInfo.systemUptime + 0.15
         while let node = current, seen.count < 12, !CFEqual(node, window),
             !seen.contains(where: { CFEqual($0, node) }), ProcessInfo.processInfo.systemUptime < deadline
@@ -67,6 +79,10 @@ import ApplicationServices
             try RequestDiagnostics.checkCancellation()
             seen.append(node)
             let role = AXAccess.read(node, kAXRoleAttribute).value as? String
+            if role == kAXGroupRole { contentGroups.append(node) }
+            if role == nil || [kAXWindowRole, kAXSheetRole, "AXPopover"].contains(role ?? "") {
+                knownContentPath = false
+            }
             if [kAXScrollAreaRole, kAXListRole, kAXTableRole, kAXOutlineRole].contains(role ?? ""),
                 let bounds = WindowGeometry.hint(node)?.frame, !bounds.isEmpty
             {
@@ -120,7 +136,10 @@ import ApplicationServices
             }
         }
         return NativeElementViewport(
-            frame: frame, clipped: clipped, exposure: exposure, verticalClip: verticalClip, mapping: mapping)
+            frame: frame, clipped: clipped, exposure: exposure, verticalClip: verticalClip, mapping: mapping,
+            requiresExactElementHit: requiresExactElementHit,
+            parentPath: knownContentPath && current.map({ CFEqual($0, window) }) == true ? [element] + seen + [window] : nil,
+            contentGroups: contentGroups)
     }
 
     nonisolated static func clips(role: String?, distance: Int, elementRole: String?) -> Bool {
@@ -128,17 +147,27 @@ import ApplicationServices
     }
 
     nonisolated static func progressed(
-        frame: CGRect, clipped: CGRect, window: CGRect, from original: CGRect, originalWindow: CGRect, viewport: CGRect
+        frame: CGRect, clipped: CGRect, window: CGRect, from original: CGRect, originalWindow: CGRect, viewport: CGRect,
+        direction: String
     ) -> Bool {
         if !clipped.isNull && !clipped.isEmpty { return true }
-        let local = frame.offsetBy(dx: -window.minX, dy: -window.minY)
-        let originalLocal = original.offsetBy(dx: -originalWindow.minX, dy: -originalWindow.minY)
-        let viewportLocal = viewport.offsetBy(dx: -originalWindow.minX, dy: -originalWindow.minY)
-        guard local != originalLocal,
-            let before = movement(frame: originalLocal, viewport: viewportLocal),
-            let after = movement(frame: local, viewport: viewportLocal)
-        else { return false }
-        return before.direction == after.direction && after.distance < before.distance - 0.5
+        let edges: (CGRect) -> (near: CGFloat, far: CGFloat)
+        switch direction {
+        case "down": edges = { ($0.minY, $0.maxY) }
+        case "up": edges = { (-$0.maxY, -$0.minY) }
+        case "right": edges = { ($0.minX, $0.maxX) }
+        case "left": edges = { (-$0.maxX, -$0.minX) }
+        default: return false
+        }
+        let current = edges(frame.offsetBy(dx: -window.minX, dy: -window.minY))
+        let prior = edges(original.offsetBy(dx: -originalWindow.minX, dy: -originalWindow.minY))
+        let visible = edges(viewport.offsetBy(dx: -originalWindow.minX, dy: -originalWindow.minY))
+        let before = prior.near - visible.far
+        let after = current.near - visible.far
+        // Completing this axis can leave the target clipped on the other.
+        // Only count reduced distance or overlap on the axis just scrolled.
+        guard before >= 0, current.far > visible.near else { return false }
+        return after < 0 || after < before - 0.5
     }
 
     /// Pixel geometry only; no item order, labels, time increments or toolkit

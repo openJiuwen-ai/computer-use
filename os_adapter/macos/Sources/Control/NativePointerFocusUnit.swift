@@ -46,16 +46,6 @@ import ApplicationServices
             pointerRequirement: .foregroundWindowPoint, recipientElement: element)
     }
 
-    func backgroundPreparationAvailable() throws -> Bool {
-        if targetKind == .scalarText {
-            guard BackgroundEvents.capabilities.windowDirectedTransport, let sample = try scalar.sample() else {
-                return false
-            }
-            return scalarPointer(sample).ready(at: sample.point, delivery: .windowDirected)
-        }
-        return try pointer.backgroundPreparationAvailable()
-    }
-
     func readiness() throws -> NativeReadiness {
         if try NativeReceiverSnapshot.read(application: application, window: window, receiverRelation: receiverRelation)
             .receives(element)
@@ -64,14 +54,16 @@ import ApplicationServices
                 try cellEditor.association(window: window).map({ CFEqual($0.editor, element) }) != true {
                 return NativeReadiness([("receiver", "unknown")])
             }
-            return NativeReadiness()
+            return NativeReadiness(preparationOptions: [.background])
         }
         if targetKind == .scalarText {
             guard BackgroundEvents.capabilities.windowDirectedTransport, let sample = try scalar.sample() else {
-                return NativeReadiness([("geometry", "unknown")], preparationAllowed: false)
+                return NativeReadiness([("geometry", "unknown")])
             }
             let ready = scalarPointer(sample).ready(at: sample.point, delivery: .windowDirected)
-            return NativeReadiness([("foreground", ready ? "yes" : "no"), ("receiver", "no")])
+            return NativeReadiness(
+                [("foreground", ready ? "yes" : "no"), ("receiver", "no")],
+                preparationOptions: ready ? [.background] : [])
         }
         let facts = try pointer.conditions()
         return facts.readiness.awaitingReceiver()
@@ -86,7 +78,7 @@ import ApplicationServices
     }
 
     func prepare(
-        intent: NativeKeyboardIntent.Kind, foreground: Bool, check: @escaping @MainActor () throws -> Void,
+        intent: NativeKeyboardIntent.Kind, check: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void
     ) async throws {
         if targetKind == .scalarText {
@@ -94,7 +86,7 @@ import ApplicationServices
                 throw DriverError("scalar text-point preparation only authorizes replacement", code: .invalidRequest)
             }
             try await prepareScalarTextPoint(
-                foreground: foreground, check: check, onPreparation: onPreparation,
+                check: check, onPreparation: onPreparation,
                 onCleanupUnknown: onCleanupUnknown)
             return
         }
@@ -106,7 +98,7 @@ import ApplicationServices
             ready: { try readiness().ready }, selection: selection,
             preparePointer: {
                 try await pointer.prepare(
-                    foreground: foreground, check: check, onPreparation: onPreparation,
+                    check: check, onPreparation: onPreparation,
                     onCleanupUnknown: onCleanupUnknown)
             },
             clickPointer: {
@@ -139,7 +131,7 @@ import ApplicationServices
     /// transport. The point is a live property of the original scalar editor,
     /// not a capture, a whole-element center, or an authority to edit its value.
     private func prepareScalarTextPoint(
-        foreground: Bool, check: @escaping @MainActor () throws -> Void,
+        check: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void
     ) async throws {
         let checkEffect: @MainActor () throws -> Void = {
@@ -158,7 +150,7 @@ import ApplicationServices
                 }
                 let initial = try scalar.requireSample()
                 _ = try await scalarPointer(initial).prepareWindowContext(
-                    foreground: foreground, atNative: initial.point, delivery: .windowDirected,
+                    atNative: initial.point, delivery: .windowDirected,
                     check: checkEffect, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown)
                 try checkEffect()
                 let current = try scalar.requireSample()

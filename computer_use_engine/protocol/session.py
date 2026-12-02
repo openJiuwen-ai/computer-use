@@ -3,7 +3,7 @@
 
 """Session negotiation and structured failures for the native protocol."""
 
-from ..errors import ComputerUseError, public_error_code
+from ..errors import WINDOW_CLOSE_CONTROL_REPLACED, ComputerUseError, public_error_code
 from .action_context import decode_action_context
 from .primitives import finite, nonempty, record, safe_integer
 
@@ -12,6 +12,10 @@ NATIVE_PROTOCOL_VERSION = 6  # Public Computer and host setup use the same proto
 
 class NativeRequestDeadline(ComputerUseError):
     """The native driver acknowledged expiry of this request."""
+
+
+class NativeCaptureAccessUnavailable(ComputerUseError):
+    """The capture authority denied or suspended pixel access."""
 
 
 def remember_failure_context(error, context=None):
@@ -38,8 +42,14 @@ def decode_failure(value):
 
 
 def failure_error(method, failure):
-    error_type = NativeRequestDeadline if failure["code"] == "deadline_exceeded" else ComputerUseError
-    error = error_type({**failure, "code": public_error_code(failure["code"])}, method=method)
+    error_type = {
+        "deadline_exceeded": NativeRequestDeadline,
+        "capture_access_unavailable": NativeCaptureAccessUnavailable,
+    }.get(failure["code"], ComputerUseError)
+    code = failure["code"]
+    error = error_type(
+        {**failure, "code": code if code == WINDOW_CLOSE_CONTROL_REPLACED else public_error_code(code)}, method=method
+    )
     remember_failure_context(error, failure.get("context"))
     return error
 

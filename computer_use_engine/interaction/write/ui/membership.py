@@ -1,43 +1,59 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Keep the addressed image's original window binding before native input."""
 
 from __future__ import annotations
 
-from computer_use.session.interface_images import Membership
+from computer_use.interaction.query.instances.membership import ancestry
+from computer_use.interaction.query.instances.scope import allowed
+from computer_use.interaction.records import instance_state, window_anchor
+from computer_use.native.contracts import Knowledge
+from computer_use.session.interfaces import WindowIdentity, WindowLifetime
 
 
-def compatible_membership(captured: Membership, current: Membership, target: str) -> bool:
-    """Keep the addressed member and its captured ancestor bindings.
-
-    The existing state owner validates the target and instance identities.
-    This predicate retains the addressed member and its captured ancestor path.
-    Other member lifetimes do not change its frozen local-coordinate map.
-    Modality is current input state, not capture identity: native dispatch
-    checks it against the original binding immediately before each input.
-
-    Args:
-        captured: Ordered member/modal signature retained with the image.
-        current: Fresh signature produced by the same signature function.
-        target: Original member selected by hit testing the delivered pixels.
-
-    Returns:
-        Whether the original member and every captured ancestor retain their
-        surface and parent binding. New or changed peers, including unknown
-        parent or modal evidence, cannot invalidate this image. Native dispatch
-        still checks the original capture, current modality and physical hit.
-    """
-    previous = {item[0]: item for item in captured}
-    fresh = {item[0]: item for item in current}
-
-    path = set()
+def capture_membership(image, ui, target: str) -> Knowledge:
+    """Compare only the addressed capture's member and ancestors with current scope evidence."""
+    current = allowed(ui)
+    instance = instance_state(ui)
+    anchor = window_anchor(ui)
+    previous = {item[0]: item for item in image.membership}
+    identities = {identity.window: identity for identity in image.identities}
     member = target
+    seen = set()
     if member not in previous:
-        return False
+        return Knowledge.NO
     while member in previous:
-        if member in path or member not in fresh or previous[member][:4] != fresh[member][:4]:
-            return False
-        path.add(member)
-        member = previous[member][2]
-    return True
+        item = current.get(member)
+        identity = identities.get(member)
+        lifetime = instance.evidence.get(identity) if identity is not None else None
+        if member in seen:
+            return Knowledge.NO
+        if identity is not None and (lifetime is None or lifetime.lifetime is WindowLifetime.RETIRED):
+            return Knowledge.NO
+        if item is None:
+            if identity is None:
+                return Knowledge.NO
+            omitted_member = anchor is not None and member in instance.members
+            if omitted_member and (
+                getattr(ui, "_strict_window", False) or ancestry(instance.directory, member, anchor) is Knowledge.NO
+            ):
+                return Knowledge.NO
+            return Knowledge.UNKNOWN
+        if identity is not None and WindowIdentity.of(item) != identity or previous[member][1] != item["surface"]:
+            return Knowledge.NO
+        if member == anchor:
+            return Knowledge.YES
+        if anchor in current and member == target and item.get("nativeWindow"):
+            # Original and current containment establish the selected scope even
+            # when this native window gained or lost an intermediate parent.
+            root = identities.get(anchor)
+            if root is not None:
+                original = image.for_window(anchor)
+                if WindowIdentity.of(current[anchor]) != root or original is None:
+                    return Knowledge.NO
+                return Knowledge.YES if any(piece.window == target for piece in original.pieces) else Knowledge.NO
+        if previous[member][2:4] != (item["parent"], item["parentState"]):
+            return Knowledge.UNKNOWN if "unknown" in (previous[member][3], item["parentState"]) else Knowledge.NO
+        seen.add(member)
+        member = item["parent"]
+    return Knowledge.YES

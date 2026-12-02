@@ -13,6 +13,33 @@ namespace ComputerUse.Windows
     internal sealed class NativeIsolatedRuntime : INativeRuntime, INativeWorkerHealthStatus
     {
         readonly string session;
+        readonly WindowPreview preview = new WindowPreview();
+        readonly object windowGate = new object();
+        internal void ConfigurePreview(object raw)
+        {
+            var command = raw as Dictionary<string, object>;
+            Dictionary<string, object> entry = null;
+            long generation = 0;
+            object scope;
+            if (command != null && command.TryGetValue("surface", out scope) && scope is string)
+            {
+                // A read or input may run concurrently. Use the exact retained
+                // checkpoint, even if an auxiliary query just visited another HWND.
+                lock (windowGate)
+                    if (windows.TryGetValue((string)scope, out entry))
+                        generation = generations[(string)scope];
+            }
+            preview.Configure(raw, entry, generation);
+        }
+        void ForgetWindow(string id)
+        {
+            lock (windowGate)
+            {
+                windows.Remove(id);
+                generations.Remove(id);
+            }
+        }
+
         readonly bool globalInputAllowed;
         readonly AgentPointer pointer = new AgentPointer();
         INativeWorkerProcess child;
@@ -36,7 +63,7 @@ namespace ComputerUse.Windows
         public string[] Capabilities
         {
             get {
-                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness" }).ToArray();
+                return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1" }).ToArray();
             }
         }
         internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
@@ -79,8 +106,7 @@ namespace ComputerUse.Windows
             foreach (string id in windows.Keys.ToArray())
                 if (!Valid(windows[id], generations[id]))
                 {
-                    windows.Remove(id);
-                    generations.Remove(id);
+                    ForgetWindow(id);
                 }
             child = createChild();
             sequence = 0;
@@ -156,6 +182,12 @@ namespace ComputerUse.Windows
             }
         }
 
+        void CancelChild(long id)
+        {
+            try { child.Send(Wire.Obj("version", 6, "session", session, "cancel", id)); }
+            catch { }
+        }
+
         void Checkpoint(object raw, Dictionary<IntPtr, long> before)
         {
             foreach (object value in Wire.Array(raw))
@@ -170,13 +202,15 @@ namespace ComputerUse.Windows
                 // has since been reused. Never import it into a fresh worker.
                 if (!Valid(item, generation))
                 {
-                    windows.Remove(id);
-                    generations.Remove(id);
+                    ForgetWindow(id);
                     continue;
                 }
 
-                windows[id] = item;
-                generations[id] = generation;
+                lock (windowGate)
+                {
+                    windows[id] = item;
+                    generations[id] = generation;
+                }
             }
         }
         bool StopOwnedWorker(int grace = 0)
@@ -338,26 +372,54 @@ namespace ComputerUse.Windows
             child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
+            int cleanupGraceMs = 750;
             try
             {
                 // Input retains its own deadline/cleanup contract. This limit
                 // applies only to observations and never replays a command.
-                response =
-                    Receive(request, writeRequest ? request.Deadline
-                                                  : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs));
+                try
+                {
+                    response = Receive(request, writeRequest ? request.Deadline
+                                                             : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs));
+                }
+                catch (Failure interrupted)
+                {
+                    if (!writeRequest || method != "execute" ||
+                        (interrupted.Code != "cancelled" && interrupted.Code != "deadline_exceeded")) throw;
+                    // The worker owns dispatch and paired cleanup. Collect its terminal receipt
+                    // using the existing cleanup allowance; never grant it another action budget.
+                    CancelChild(id);
+                    var cleanup = new Request(CancellationToken.None, cleanupGraceMs);
+                    cleanupGraceMs = 0;
+                    response = Receive(cleanup, cleanup.Deadline);
+                    if (Convert.ToInt64(response["id"]) != id || !Equals(response["session"], session))
+                        throw new Failure("execution_unknown", "the interrupted write returned a different request");
+                    // The child may see our cancellation frame before its own local timer.
+                    // Preserve the original public reason and all of its observed input progress.
+                    if (interrupted.Code == "deadline_exceeded")
+                    {
+                        object rawReply;
+                        bool stepResult = response.TryGetValue("result", out rawReply);
+                        if (stepResult || response.TryGetValue("error", out rawReply))
+                        {
+                            var reply = Wire.Object(rawReply);
+                            string key = stepResult ? "errorCode" : "code";
+                            object reason;
+                            if (reply.TryGetValue(key, out reason) && Equals(reason, "cancelled"))
+                            {
+                                reply[key] = interrupted.Code;
+                                reply["detail"] = "Request deadline expired. " + reply["detail"];
+                            }
+                        }
+                    }
+                }
             }
             catch (Exception error)
             {
                 if (writeRequest)
                 {
                     request.Effect = method == "execute";
-                    try
-                    {
-                        child.Send(Wire.Obj("version", 6, "session", session, "cancel", id));
-                    }
-                    catch
-                    {
-                    }
+                    CancelChild(id);
 
                     // Let native units release paired keys before terminating.
                     retired = true;
@@ -365,7 +427,7 @@ namespace ComputerUse.Windows
                         WorkerRetirementReason = "native write worker did not return";
                     retiredOperation = operation;
                     retiredCleanup = "unknown";
-                    bool stopped = StopOwnedWorker(750);
+                    bool stopped = StopOwnedWorker(cleanupGraceMs);
                     throw new Failure(
                         "execution_unknown",
                         "native write worker stopped responding; no command was replayed; reconnect and observe" +
@@ -494,11 +556,13 @@ namespace ComputerUse.Windows
 
         internal void StopDisplay()
         {
+            preview.Configure(null);
             pointer.Dispose();
         }
 
         public void Close()
         {
+            preview.Configure(null);
             pointer.Dispose();
             if (child != null)
             {

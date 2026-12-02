@@ -9,26 +9,29 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.query.instances.membership import ancestor, interaction_contains
+from computer_use.interaction.query.instances.membership import ancestor, interaction_contains, retained_window_node
 from computer_use.interaction.read.model import WindowSelectionRequired
-from computer_use.native.contracts import Knowledge
+from computer_use.interaction.records import instance_state
+from computer_use.native.contracts import Binding, Knowledge
+from computer_use.native.lifecycle import NativeClaimDeadline
 from computer_use.native.query.directory import (
     SurfaceReadProfile,
-    select_application,
-    should_lookup_windows_launch,
-    supports_windows_launch_lookup,
+    select_or_query_application,
 )
 from computer_use.native.scopes import (
     FixedWindowInvalidated,
     FixedWindowUnconfirmed,
     RunningApplication,
     StartingApplication,
+    window_binding,
 )
+from computer_use.protocol.session import NativeRequestDeadline
 from computer_use.session.interfaces import (
     SurfaceOwner,
     WindowIdentity,
     WindowLifetime,
 )
+from computer_use.session.operations import current_operation_budget
 from computer_use.session.state import AppState
 from computer_use.session.surface_content import content_host, content_kind, display_host, transient_content
 
@@ -36,7 +39,12 @@ if TYPE_CHECKING:
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.records import UIHandle
     from computer_use.native.scopes import WorkingWindow
+    from computer_use.protocol.records import SurfaceInfo
     from computer_use.session.interfaces import InstanceState
+
+
+def member_target(instance: InstanceState, item: SurfaceInfo) -> Binding:
+    return Binding(instance.directory["session"], item["instance"], item["window"], item["surface"], item["node"])
 
 
 def validate_session(controller: SessionController, ui: UIHandle) -> None:
@@ -225,7 +233,56 @@ async def refresh(controller, ui, *, accessibility=True):
     return directory
 
 
-async def resolve(controller, ui, view, *, allow_windows_launch=False):
+def _inconclusive_scope_refresh(error, root):
+    if not isinstance(error, ComputerUseError):
+        return True  # The directory claim expired before it supplied a result.
+    if error.effect != "none" or error.scope_cleanup is not None:
+        return False
+    if error.code != "observation_incomplete" and not isinstance(error, NativeRequestDeadline):
+        return False
+    return not isinstance(error, FixedWindowUnconfirmed) or error.binding == root
+
+
+async def refresh_input_scope(controller, ui, *, root, accessibility, accepts_directory=None):
+    """Refresh membership, allowing a retained native root to answer an inconclusive read."""
+    try:
+        return await refresh(controller, ui, accessibility=accessibility)
+    except (ComputerUseError, NativeClaimDeadline) as error:
+        if root is None or controller.port.calls.retired or not _inconclusive_scope_refresh(error, root):
+            raise
+        # The optional catalogue has its own claim. Recovery may consume only the
+        # original operation's remaining time and must stay in the original session.
+        budget = current_operation_budget()
+        if budget is not None:
+            budget.checkpoint()
+        validate_session(controller, ui)
+        directory = getattr(error, "directory", None) or instance_state(ui).directory
+        if accepts_directory is not None and not accepts_directory(directory):
+            raise
+        return directory
+
+
+async def refresh_element_scope(controller, ui, snapshots, primary, *, need_accessibility=False):
+    """Refresh the scope of retained input nodes; native admission can verify exact same-window endpoints."""
+    for snapshot in snapshots:
+        controller.interfaces.validate_snapshot(ui, snapshot, allow_unknown=True)
+    root = window_binding(primary)
+    direct = all(
+        window_binding(snapshot["binding"]) == root and retained_window_node(ui, snapshot) for snapshot in snapshots
+    )
+    directory = None
+    if instance_state(ui).session is not None:
+        directory = await refresh_input_scope(
+            controller, ui, root=root if direct else None, accessibility=need_accessibility or not direct,
+        )
+    for snapshot in snapshots:
+        controller.interfaces.validate_snapshot(
+            ui, snapshot, allow_unknown=direct and retained_window_node(ui, snapshot)
+        )
+    return directory
+
+
+async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup=True):
     """Discover windows, select an observation primary, and retain exact targets."""
     validate_session(controller, ui)
     state = controller.state(ui)
@@ -244,16 +301,14 @@ async def resolve(controller, ui, view, *, allow_windows_launch=False):
             if selector.startswith("/")
             else await controller.reader.directory.applications()
         )
-        windows_lookup = allow_windows_launch and supports_windows_launch_lookup(
-            applications, controller.transport.capabilities,
+        application, lookup = select_or_query_application(
+            applications, selector, controller.transport.capabilities, lookup_installed=lookup_installed,
         )
-        try:
-            application = select_application(applications, selector, allow_windows_lookup=windows_lookup)
-        except ComputerUseError as error:
-            if not windows_lookup or not should_lookup_windows_launch(error):
-                raise
+        if lookup is not None:
             return await observe_application(controller, ui, selector, view, source_applications=applications)
         if not application["isRunning"]:
+            if not allow_startup:
+                raise local_failure("The selected application is not running.", "input_unavailable")
             return await observe_application(controller, ui, selector, view, source_applications=applications)
         state.running = RunningApplication(application["id"], application["displayName"], applications["session"])
         directory = await refresh(controller, ui, accessibility=view != "image")

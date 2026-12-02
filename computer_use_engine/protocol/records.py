@@ -169,6 +169,7 @@ class SurfaceInfo(TypedDict):
         modal: Reported modality; None means unknown.
         nativeWindow: Whether a native window identity was observed.
         accessibility: Whether an accessibility root was observed.
+        windowLayoutToken: Exact window layout marker within the sampled app observer incarnation.
     """
 
     window: str
@@ -183,6 +184,7 @@ class SurfaceInfo(TypedDict):
     content: NotRequired[SurfaceContent]
     nativeWindow: bool
     accessibility: bool
+    windowLayoutToken: NotRequired[str]
 
 
 class DesktopWindowInfo(TypedDict):

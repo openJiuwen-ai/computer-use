@@ -35,14 +35,14 @@ fn logical_table_selects_ordered_source_cells_and_leaves_unrelated_children() {
     assert_eq!(selected.kind, "table");
     assert_eq!(selected.column_count, 3);
     assert_eq!(selected.rows.iter().map(|row| row.reference).collect::<Vec<_>>(), [Some(NodeId(1)), Some(NodeId(4))]);
-    assert_eq!(selected.rows[0].slots, [0, 2]);
+    assert_eq!(selected.rows[0].slots, [Some(0), Some(2)]);
     assert_eq!(selected.remaining_keys, [*original.last().unwrap()]);
     let value = selected.to_value(&plan, &context).unwrap();
     assert_eq!(value.get("owner_key").and_then(Value::as_str), Some("element:0"));
 }
 
 #[test]
-fn measured_grid_keeps_whole_items_and_declines_conflicting_native_order() {
+fn measured_grid_keeps_positions_with_a_conflicting_reading_order() {
     let projection = projection(r#"{"ref":"0","role":"list","children":[
         {"ref":"1","role":"button","children":[]},{"ref":"2","role":"button","children":[]},
         {"ref":"3","role":"button","children":[]},{"ref":"4","role":"button","children":[]},
@@ -62,11 +62,11 @@ fn measured_grid_keeps_whole_items_and_declines_conflicting_native_order() {
     assert_eq!(plan.geometric_patterns[0].rows[0].members, original[..2]);
     assert_eq!(plan.geometric_patterns[0].remaining_keys, original[4..]);
     let mut conflicting = GeometricPlan::seed(&context, true).unwrap();
-    conflicting.relations.push(Relation {
+    conflicting.set_relations(vec![Relation {
         source: NodeId(1), property: "native".to_owned(), kind: "flows_from".to_owned(),
         targets: vec![NodeId(2)], complete: true, confirmed: true,
-    });
+    }]);
     apply_patterns(&mut conflicting, &context).unwrap();
-    assert!(conflicting.geometric_patterns.is_empty());
-    assert_eq!(conflicting.block(conflicting.roots[0]).unwrap().children, original);
+    assert_eq!(conflicting.geometric_patterns[0].rows[0].members, plan.geometric_patterns[0].rows[0].members);
+    assert_eq!(conflicting.block(conflicting.roots[0]).unwrap().children, plan.block(plan.roots[0]).unwrap().children);
 }

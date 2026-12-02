@@ -29,7 +29,9 @@ namespace ComputerUse.Windows
             }
             if (!plan.Contract.RequireCollapsedExpansion)
             {
-                var ordinary = provider.Read(plan.Target, plan.Contract.Within, r);
+                var click = plan.Contract.Click == null ? null : provider as INativeClickObjectProvider;
+                var ordinary = click == null ? provider.Read(plan.Target, plan.Contract.Within, r)
+                                             : click.ReadClick(plan.Target, plan.Contract.Within, r);
                 if (plan.Contract.ClickTargetCondition != null)
                     plan.Contract.ClickTargetCondition.Require(r);
                 return ordinary;
@@ -68,18 +70,26 @@ namespace ComputerUse.Windows
                 return;
             }
             if (contract.FixedClickChoice && contract.Unit == "native_action" && contract.Action == "Invoke.Invoke" &&
-                state.Actions.Contains("ExpandCollapse.Expand"))
+                (contract.ActionIntent != null ? !NativeClickAction.UnambiguousInvoke(state) :
+                                                 state.Actions.Contains("ExpandCollapse.Expand")))
                 throw new Failure(
                     "input_unavailable",
-                    "the selected Invoke control acquired an Expand action; no requested action was sent");
+                    "the selected Invoke control acquired a competing click action; no requested action was sent");
+            if (contract.FixedClickChoice && contract.Action == "Toggle.Toggle" && !NativeClickAction.DefaultToggle(state))
+                throw new Failure("input_unavailable", "the original checkbox no longer has an unambiguous Toggle action");
             if (contract.RequireCollapsedExpansion &&
                 (contract.Unit != "native_action" || contract.Action != "ExpandCollapse.Expand" ||
                  state.CollapsedExpansion != true))
                 throw new Failure(
                     "input_unavailable",
                     "the selected Expand control is no longer confirmed collapsed; no requested action was sent");
-            if (!NativeObjectActionPermission.Allows(state.Enabled, contract) || state.Role != contract.Role)
-                throw new Failure("input_unavailable", "the selected control's enabled state or role changed");
+            if (!NativeObjectActionPermission.Allows(state.Enabled, contract))
+                throw new Failure("input_unavailable", "the selected control does not allow the requested action");
+            if (contract.ActionIntent != null && NativeClickAction.Select(state, contract.ActionIntent == "openMenu") != contract.Action)
+                throw new Failure("input_unavailable", "the selected UIA action no longer represents the original intent");
+            // These click substitutions used the declared control type to identify its primary action.
+            if ((contract.FixedClickChoice || contract.RequireCollapsedExpansion) && state.Role != contract.Role)
+                throw new Failure("input_unavailable", "the selected control's primary click action is no longer confirmed");
             if (contract.Unit == "native_action" &&
                     (!state.ActionsComplete || state.Actions.Count(x => x == contract.Action) != 1) ||
                 contract.Unit == "native_text_edit" && state.Replaceable != true)

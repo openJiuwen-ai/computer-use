@@ -174,9 +174,14 @@ fn capture(node: &mut Builder<'_>, provider: &str, arguments: &[Value], value: O
     let subrole_status = statuses.and_then(|statuses| statuses.get("AXSubrole"))
         .and_then(|status| status.get("state")).and_then(Value::as_str);
     let protected = node.groups.get("states").and_then(|states| states.get("protected")) == Some(&Value::Bool(true));
-    if node.values.get("AXValue").and_then(Value::as_str) != Some("") || protected
+    let scalar_missing_or_empty = match (node.values.get("AXValue"), statuses.and_then(|statuses| statuses.get("AXValue"))) {
+        (Some(Value::Text(value)), None) => value.is_empty(),
+        (None, Some(status)) => matches!(status.get("state").and_then(Value::as_str), Some("absent" | "unsupported")),
+        _ => false,
+    };
+    if !scalar_missing_or_empty || protected
         || subrole == Some("AXSecureTextField") || subrole.is_none() && !matches!(subrole_status, Some("absent" | "unsupported"))
-        || ["AXValue", "AXNumberOfCharacters", provider].iter().any(|field| statuses.and_then(|statuses| statuses.get(field)).is_some())
+        || ["AXNumberOfCharacters", provider].iter().any(|field| statuses.and_then(|statuses| statuses.get(field)).is_some())
         || read.get("complete") != Some(&Value::Bool(true))
         || read.get("issues").and_then(Value::as_seq).is_some_and(|issues| !issues.is_empty())
         || read.get("api").and_then(Value::as_str) != Some("AXUIElementCopyParameterizedAttributeValue")

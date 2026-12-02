@@ -7,18 +7,58 @@ import ApplicationServices
 /// never finds a different button, walks into another scrolling region, focuses
 /// the app, or falls back to wheel input after an uncertain page action.
 @MainActor struct NativeScrollUnit {
+    private struct PageControlUnavailable: ClassifiedFailure, CustomStringConvertible {
+        let code: FailureCode
+        let description: String
+    }
+
+    @MainActor struct Queries {
+        var read: @MainActor (AXUIElement, String) -> AXRead<CFTypeRef> = AXAccess.read
+        var pageBarChildren: @MainActor (AXUIElement) throws -> [AXUIElement] = NativeScrollUnit.children
+        var actions: (AXUIElement) -> [String]? = { button in
+            var actions: CFArray?
+            guard AXUIElementCopyActionNames(button, &actions) == .success else { return nil }
+            return actions as? [String]
+        }
+        var press: (AXUIElement) -> AXError = { AXMessaging.performAction($0, kAXPressAction as CFString) }
+    }
+
     let requested: AXUIElement
     let region: AXUIElement
     let bar: AXUIElement
     let button: AXUIElement
+    let queries: Queries
+
+    init(
+        requested: AXUIElement, region: AXUIElement, bar: AXUIElement, button: AXUIElement,
+        queries: Queries = .init()
+    ) {
+        self.requested = requested
+        self.region = region
+        self.bar = bar
+        self.button = button
+        self.queries = queries
+    }
 
     private func read(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+        let auxiliary = !CFEqual(element, requested) && !CFEqual(element, region)
+            && (CFEqual(element, bar) || CFEqual(element, button))
+        return try Self.read(element, key, query: queries.read, auxiliary: auxiliary)
+    }
+
+    private static func read(
+        _ element: AXUIElement, _ key: String,
+        query: @MainActor (AXUIElement, String) -> AXRead<CFTypeRef>, auxiliary: Bool = false
+    ) throws -> CFTypeRef? {
         try RequestDiagnostics.checkCancellation()
-        let result = AXAccess.read(element, key)
-        switch result {
+        switch query(element, key) {
         case .value(let value): return value
         case .unsupported: return nil
-        case .invalid: throw DriverError("native scrolling object expired", code: .staleTarget)
+        case .invalid:
+            if auxiliary {
+                throw PageControlUnavailable(code: .staleTarget, description: "native scrolling object expired")
+            }
+            throw DriverError("native scrolling object expired", code: .staleTarget)
         case .unavailable(let error):
             if error == .noValue { return nil }
             throw DriverError("native scrolling relationship is unavailable", code: .inputUnavailable)
@@ -26,7 +66,11 @@ import ApplicationServices
     }
 
     private func element(_ value: AXUIElement, _ key: String) throws -> AXUIElement? {
-        guard let raw = try read(value, key) else { return nil }
+        try Self.element(try read(value, key))
+    }
+
+    private static func element(_ raw: CFTypeRef?) throws -> AXUIElement? {
+        guard let raw else { return nil }
         guard CFGetTypeID(raw) == AXUIElementGetTypeID() else {
             throw DriverError("native scroll relationship has an invalid type", code: .staleTarget)
         }
@@ -50,13 +94,32 @@ import ApplicationServices
     }
 
     func validate(direction: String? = nil) throws {
+        try validateOriginalRegion()
+        do {
+            try validateReceiver(direction: direction)
+        } catch let error as PageControlUnavailable {
+            // Only the page candidate changed. Recheck the addressed viewport
+            // before allowing an independent route in the same operation.
+            try validateOriginalRegion()
+            throw NativeRouteUnavailable(description: error.description)
+        }
+    }
+
+    private func validateOriginalRegion() throws {
+        try Self.validateOriginalRegion(requested: requested, region: region, read: queries.read)
+    }
+
+    static func validateOriginalRegion(
+        requested: AXUIElement, region: AXUIElement,
+        read: @MainActor (AXUIElement, String) -> AXRead<CFTypeRef> = AXAccess.read
+    ) throws {
         // The nearest scrolling ancestor is part of the selected route. A
         // later nested scroller cannot silently redirect this request outward.
         var current = requested, seen = [AXUIElement](), found = false
         for _ in 0..<40 {
             guard !seen.contains(where: { CFEqual($0, current) }) else { break }
             seen.append(current)
-            let role = try read(current, kAXRoleAttribute) as? String
+            let role = try Self.read(current, kAXRoleAttribute, query: read) as? String
             guard role != nil else {
                 throw DriverError("scrolling ancestor role is unavailable", code: .inputUnavailable)
             }
@@ -65,12 +128,15 @@ import ApplicationServices
                 break
             }
             if [kAXWindowRole, kAXSheetRole, kAXApplicationRole].contains(role ?? "") { break }
-            guard let parent = try element(current, kAXParentAttribute) else { break }
+            guard let parent = try element(Self.read(current, kAXParentAttribute, query: read)) else { break }
             current = parent
         }
         guard found else {
             throw DriverError("the nearest scrolling region changed or cannot be confirmed", code: .inputUnavailable)
         }
+    }
+
+    private func validateReceiver(direction: String?) throws {
         guard try read(bar, kAXRoleAttribute) as? String == kAXScrollBarRole,
             try read(button, kAXRoleAttribute) as? String == kAXButtonRole
         else { throw DriverError("the selected native scroll control changed", code: .staleTarget) }
@@ -103,23 +169,15 @@ import ApplicationServices
                     break
                 }
             }
-            guard linked else { throw DriverError("the selected scroll bar left its region", code: .inputUnavailable) }
+            guard linked else {
+                throw PageControlUnavailable(code: .inputUnavailable, description: "the selected scroll bar left its region")
+            }
             try validateParent(bar, expected: region)
         }
         try validateParent(button, expected: bar)
-        var count: CFIndex = 0
-        guard AXUIElementGetAttributeValueCount(bar, kAXChildrenAttribute as CFString, &count) == .success,
-            (1...256).contains(count)
-        else {
-            throw DriverError("scroll-bar children cannot be checked within the native budget", code: .inputUnavailable)
-        }
-        var raw: CFArray?
-        guard AXUIElementCopyAttributeValues(bar, kAXChildrenAttribute as CFString, 0, count, &raw) == .success,
-            let children = raw as? [AXUIElement], children.count == count,
-            children.contains(where: { CFEqual($0, button) })
-        else {
-            throw DriverError(
-                "the selected page button is no longer in the selected scroll bar", code: .inputUnavailable)
+        guard try queries.pageBarChildren(bar).contains(where: { CFEqual($0, button) }) else {
+            throw PageControlUnavailable(
+                code: .inputUnavailable, description: "the selected page button is no longer in the selected scroll bar")
         }
         // The requested content identifies the viewport; the selected region,
         // bar and page button own the scrolling operation. A disabled content
@@ -129,21 +187,48 @@ import ApplicationServices
                 throw DriverError("the selected scrolling control is disabled", code: .inputUnavailable)
             }
         }
-        var actions: CFArray?
-        guard AXUIElementCopyActionNames(button, &actions) == .success,
-            (actions as? [String])?.filter({ $0 == kAXPressAction }).count == 1
-        else { throw DriverError("the page button no longer declares its press action", code: .inputUnavailable) }
+        guard queries.actions(button)?.filter({ $0 == kAXPressAction }).count == 1 else {
+            throw DriverError("the page button no longer declares its press action", code: .inputUnavailable)
+        }
+    }
+
+    private static func children(_ bar: AXUIElement) throws -> [AXUIElement] {
+        var count: CFIndex = 0
+        guard AXUIElementGetAttributeValueCount(bar, kAXChildrenAttribute as CFString, &count) == .success,
+            (1...256).contains(count)
+        else {
+            throw DriverError("scroll-bar children cannot be checked within the native budget", code: .inputUnavailable)
+        }
+        var raw: CFArray?
+        guard AXUIElementCopyAttributeValues(bar, kAXChildrenAttribute as CFString, 0, count, &raw) == .success,
+            let children = raw as? [AXUIElement], children.count == count
+        else {
+            throw DriverError(
+                "the selected page button is no longer in the selected scroll bar", code: .inputUnavailable)
+        }
+        return children
     }
 
     func perform(
-        _ request: NativeScrollIntent, check: () throws -> Void, onDispatch: () throws -> Void, onAccepted: () -> Void
+        _ request: NativeScrollIntent, check: () throws -> Void, checkContinuation: () throws -> Void,
+        onDispatch: () throws -> Void, onAccepted: () -> Void
     ) async throws {
-        for _ in 0..<request.pages {
+        for page in 0..<request.pages {
             await Task.yield()
-            try check()
-            try validate(direction: request.direction)
+            if page == 0 {
+                try check()
+                try validate(direction: request.direction)
+            } else {
+                // The accepted page can recycle the row that located this viewport.
+                // The remaining pages belong to the same live region and controls.
+                try checkContinuation()
+                guard let role = try read(region, kAXRoleAttribute) as? String,
+                    [kAXScrollAreaRole, kAXScrollBarRole].contains(role)
+                else { throw DriverError("the original native scrolling region changed", code: .staleTarget) }
+                try validateReceiver(direction: request.direction)
+            }
             try onDispatch()
-            let status = AXMessaging.performAction(button, kAXPressAction as CFString)
+            let status = queries.press(button)
             guard status == .success else {
                 throw DriverError(
                     "native page action returned AX error \(status.rawValue); effect unknown, not retried",

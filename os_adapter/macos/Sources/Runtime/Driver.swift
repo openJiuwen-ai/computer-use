@@ -9,19 +9,26 @@ import CoreGraphics
     private let wireVersion = 6
     private var handshaken = false
     private lazy var native = NativeExecution(
-        state: state, session: session, cancelActive: { [weak self] in self?.requests.cancelActive() })
+        state: state, session: session, cancelActive: { [weak self] in self?.requests.cancelActive() },
+        cancelForSharingStop: { [weak self] in self?.requests.cancelActive(.sharingStopped) })
     private let ledger = RequestLedger()
     private var activeID: Int64?
-    private var cancellationCode: String?
     private let requests = RequestLifetime()
     private let state: NativeDesktopState
-    init() {
-        let state = NativeDesktopState()
-        self.state = state
-        state.sharing.onUserStop = { [weak self] in
-            self?.state.pointer.stop()
-            self?.state.appObserver.stop()
-            self?.requests.cancelActive()
+    private var closePickerSetup: (@MainActor () async -> Void)?
+
+    init(pickerOnly: Bool = false) {
+        state = NativeDesktopState(sharing: WindowSharing(pickerOnly: pickerOnly))
+    }
+
+    func preparePickerCapture(_ setup: PickerCaptureStartup) {
+        guard setup.enabled, !setup.windows.isEmpty, closePickerSetup == nil else { return }
+        if #available(macOS 15.2, *) {
+            let picker = PickerCaptureSetup(sharing: state.sharing)
+            closePickerSetup = { await picker.close() }
+            picker.begin(setup.windows)
+        } else {
+            diagnose(["kind": "picker_setup", "status": "failed", "reason": "exact window selection requires macOS 15.2"])
         }
     }
 
@@ -37,11 +44,13 @@ import CoreGraphics
         let operation = requests.cancel()
         // Decoration has no input cleanup responsibilities. Remove it as soon
         // as the connection ends, even while native input is still unwinding.
+        native.preview.stop()
         state.pointer.shutdown()
         Task { @MainActor in
             await operation?.value
-            native.shutdown()
-            await state.sharing.stop()
+            await closePickerSetup?()
+            closePickerSetup = nil
+            await native.shutdown()
             diagnose(["kind": "driver_shutdown", "time": ProcessInfo.processInfo.systemUptime, "code": code])
             exit(code)
         }
@@ -63,10 +72,15 @@ import CoreGraphics
 
     private func reply(_ id: Int64, observation: NativeObservationEncoding.Publication) {
         do {
-            if let line = NativeObservationLine.encode(observation, id: id, session: session, version: wireVersion) {
+            let line = NativeMetrics.measureDiagnostic(.observationLineEncoding) {
+                NativeObservationLine.encode(observation, id: id, session: session, version: wireVersion)
+            }
+            if let line {
                 try send(id, line, remember: true)
             } else {
-                reply(id, ["result": observation.record()], remember: true)
+                NativeMetrics.measureDiagnostic(.observationFallbackReply) {
+                    reply(id, ["result": observation.record()], remember: true)
+                }
             }
         } catch { shutdown(code: 1) }
     }
@@ -87,6 +101,12 @@ import CoreGraphics
             guard !data.starts(with: [0xef, 0xbb, 0xbf]), String(data: data, encoding: .utf8) != nil,
                 let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { throw DriverError("invalid UTF-8 or JSON object") }
+            if raw.keys.contains("preview") {
+                if handshaken, raw["session"] as? String == session, raw["version"] as? Int == wireVersion {
+                    native.preview.configure(raw["preview"], directory: native.directory, sharing: state.sharing)
+                }
+                return
+            }
             // Cancellation is a one-way control frame. The original request
             // receives its terminal reply only after input cleanup has unwound.
             if raw["cancel"] != nil {
@@ -99,9 +119,8 @@ import CoreGraphics
                     throw DriverError("invalid cancellation id")
                 }
                 if activeID == Int64(n) {
-                    cancellationCode = "cancelled"
+                    requests.cancelActive(.caller)
                     native.cancel()
-                    requests.cancelActive()
                 }
                 return
             }
@@ -136,31 +155,38 @@ import CoreGraphics
                         "result": [
                             "platform": "macos", "globalInputAllowed": globalInputAllowed, "maxTimeoutMs": 120_000,
                             "capabilities": [
+                                "nativeWindowPreviewV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
                                 "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
-                                "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeDirectory", "nativeApplicationPath",
+                                "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText",
-                                "nativeGlobalInput", "nativePointLocation",
-                                "nativeObservationPreparation", "nativeApplicationReopen",
+                                "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
+                                "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
+                                "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
+                                "nativeGlobalInput:key", "nativeGlobalInput:insert", "nativeGlobalInput:paste",
+                                "nativeWindowReadVisibility", "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
-                                "nativeQueryActionProfile", "nativeFocusedReadV1",
+                                "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
+                                "nativeResultRowSettling",
                                 "nativeRelations", "nativeNodePages", "nativeNodeDepthBudget", "nativeRelationPages",
                                 "nativeCapturedText", "nativeParameterizedText", "nativeRawNodeMetadata",
                                 "nativeAttributeCataloguePool",
                                 "nativeAXAttributeQueries", "nativeActionIntents", "nativeWindowScope",
+                                "nativeWindowCloseBinding", "nativeWindowCloseRecovery",
                                 "nativeKeyboardIntents", "nativeApplicationCommand", "nativeTextInput",
                                 "nativeActuators", "nativeTextReplacement",
                                 "nativeSelectedText", "nativeEditorPreparation", "nativePointer",
-                                "nativeElementPointer", "nativeElementScroll", "nativeSelectionBasis",
+                                "nativeElementPointer", "nativeElementScroll", "nativeScrollAnchor",
+                                "nativeScrollAncestorAnchor", "nativeSelectionBasis",
                                 "nativeControlParts", "nativeTableFacts", "nativeBusyFacts", "nativeVirtualFocus",
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
-                            ]
+                            ] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
                         ]
                     ])
                 return
@@ -222,9 +248,8 @@ import CoreGraphics
                 return
             }
             activeID = id
-            cancellationCode = nil
             let deadline = ProcessInfo.processInfo.systemUptime + timeout / 1000
-            _ = requests.start(timeoutMs: Int(timeout), onTimeout: { self.cancellationCode = "deadline_exceeded" }) {
+            _ = requests.start(timeoutMs: Int(timeout)) {
                 await self.perform(raw, id: id, deadline: deadline)
             }
         } catch {
@@ -246,7 +271,9 @@ import CoreGraphics
         await RequestDiagnostics.$id.withValue(id) {
             await RequestDiagnostics.$metrics.withValue(metrics) {
                 await RequestDiagnostics.$deadline.withValue(deadline) {
-                    await performWithinBudget(raw, id: id, deadline: deadline)
+                    await RequestDiagnostics.$lifetime.withValue(requests) {
+                        await performWithinBudget(raw, id: id, deadline: deadline)
+                    }
                 }
             }
         }
@@ -255,7 +282,6 @@ import CoreGraphics
     private func performWithinBudget(_ raw: [String: Any], id: Int64, deadline: TimeInterval) async {
         defer {
             activeID = nil
-            cancellationCode = nil
         }
         state.beginRequest()
         let method = raw["method"] as? String ?? "request"
@@ -290,21 +316,32 @@ import CoreGraphics
             // The connection may already be closed. Cleanup in the operation
             // must finish without writing another response or restarting work.
             guard !requests.stopping else { return }
-            let classified = error as? DriverError
-            let code = (error as? ClassifiedFailure)?.code ?? .executionFailed
-            let recovery = classified?.next ?? code.next
-            // A nested failure may know a text prefix was dispatched. Never let
-            // a later no-action validation erase earlier preparation or input.
-            let effect = (classified?.effect ?? .none).including(state.effectPossible ? .possible : .none)
             // Keep facts and recovery separate on the wire. Application labels
             // may contain arbitrary prose, including "Effect:" and "Next:".
-            let detail = String(describing: error)
+            let projected = Self.requestFailure(
+                error, cancellation: requests.cancellation, effectPossible: state.effectPossible, method: method)
             reply(
                 id,
                 failure(
-                    cancellationCode ?? (error is RequestDeadlineExceeded ? "deadline_exceeded" : code.rawValue),
-                    target: "native request", effect: effect.rawValue, detail: detail, next: recovery), remember: true)
+                    projected.code, target: "native request", effect: projected.effect.rawValue,
+                    detail: projected.detail, next: projected.next), remember: true)
         }
     }
 
+    static func requestFailure(
+        _ error: Error, cancellation: RequestLifetime.Cancellation?, effectPossible: Bool, method: String? = nil
+    ) -> (code: String, effect: FailureEffect, detail: String, next: String) {
+        let cause = cancellation?.reportedFailure(error) ?? error
+        let classified = cause as? DriverError
+        let captureRefused = cause is WindowCaptureRefused || classified?.captureAccessUnavailable == true
+        let code = (cause as? ClassifiedFailure)?.code ?? .executionFailed
+        // A later validation failure cannot erase earlier preparation or input.
+        let effect = (classified?.effect ?? .none).including(effectPossible ? .possible : .none)
+        let failureCode = switch (method, captureRefused) {
+        case ("capture", true): "capture_access_unavailable"
+        default: cause is RequestDeadlineExceeded ? "deadline_exceeded" : code.rawValue
+        }
+        return (cancellation?.wireCode ?? failureCode, effect, String(describing: cause),
+                classified?.next ?? code.next)
+    }
 }

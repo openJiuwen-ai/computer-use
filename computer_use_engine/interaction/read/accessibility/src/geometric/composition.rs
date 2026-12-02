@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    alignment::{self, LayoutItem}, block_key, field_text, ordered_ancestry, reading_scope, role, same_prefix,
-    scopes::{self, ScopePlan}, seq, synthetic_key, truth, Block, BlockId, GeometricContext, GeometricPlan, GeometryError, Result,
+    alignment::{self, LayoutItem}, block_key, evidence::ReadingScope, field_text, ordered_ancestry, reading_scope, role, same_prefix,
+    scopes, seq, synthetic_key, truth, Block, BlockId, GeometricContext, GeometricPlan, GeometryError, Result,
 };
 use crate::{
     numbering::NodeId, projection::{spatial::{atomic_rows, referenceable_caption}, ProjectionNode}, value::Value,
@@ -252,6 +252,31 @@ struct HeadingSection {
 struct OpenSection {
     level: i64,
     children: Vec<HeadingChild>,
+    location: HeadingLocation,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeadingLocation {
+    reading: Option<ReadingScope>,
+    lane: Option<usize>,
+}
+
+impl HeadingLocation {
+    fn separate(self, other: Self) -> bool {
+        self.reading.zip(other.reading).is_some_and(|(left, right)| left != right)
+            || self.lane.zip(other.lane).is_some_and(|(left, right)| left != right)
+    }
+
+    fn within(self, parent: Self) -> Self {
+        Self { reading: self.reading.or(parent.reading), lane: self.lane.or(parent.lane) }
+    }
+}
+
+struct HeadingUnit<'a> {
+    id: BlockId,
+    node: Option<&'a ProjectionNode>,
+    outside_scope: bool,
+    location: HeadingLocation,
 }
 
 fn close_section(stack: &mut Vec<OpenSection>, sections: &mut Vec<HeadingSection>) {
@@ -266,16 +291,21 @@ fn close_section(stack: &mut Vec<OpenSection>, sections: &mut Vec<HeadingSection
     }
 }
 
-fn heading_sections(children: &[(BlockId, Option<&ProjectionNode>)]) -> (Vec<HeadingChild>, Vec<HeadingSection>) {
-    let levels_known = children.iter().filter_map(|(_, node)| *node).filter(|node| role(node) == "heading")
+fn heading_sections(children: &[HeadingUnit<'_>]) -> (Vec<HeadingChild>, Vec<HeadingSection>) {
+    let levels_known = children.iter().filter_map(|unit| unit.node).filter(|node| role(node) == "heading")
         .all(|node| node.field("headingLevel").and_then(Value::as_i64).is_some_and(|level| level > 0));
-    let mut stack = vec![OpenSection { level: -1, children: Vec::new() }];
+    let mut stack = vec![OpenSection { level: -1, children: Vec::new(), location: HeadingLocation::default() }];
     let mut sections = Vec::new();
-    for &(id, node) in children {
+    for &HeadingUnit { id, node, outside_scope, location } in children {
+        while stack.len() > 1 && stack.last().is_some_and(|open| open.location.separate(location)) {
+            close_section(&mut stack, &mut sections);
+        }
         let node_role = node.map(role);
         let subrole = node.and_then(|node| field_text(node, "subrole"));
         let modal = node.and_then(|node| node.field("modal")).and_then(Value::as_bool) == Some(true);
-        if matches!(node_role, Some("toolbar" | "menuBar" | "closeButton" | "zoomButton" | "minimizeButton" | "window" | "sheet"))
+        if outside_scope
+            || matches!(node_role, Some("toolbar" | "menu" | "menuBar" | "scrollBar" | "splitter" | "separator"
+                | "navigation" | "closeButton" | "zoomButton" | "minimizeButton" | "window" | "sheet"))
             || node_role == Some("button") && matches!(subrole, Some("close" | "minimize" | "zoom" | "fullscreen"))
             || modal || matches!(subrole, Some("dialog" | "alert" | "systemDialog" | "popover"))
         {
@@ -290,7 +320,8 @@ fn heading_sections(children: &[(BlockId, Option<&ProjectionNode>)]) -> (Vec<Hea
             while stack.len() > 1 && stack.last().is_some_and(|open| open.level >= level) {
                 close_section(&mut stack, &mut sections);
             }
-            stack.push(OpenSection { level, children: vec![HeadingChild::Block(id)] });
+            let location = location.within(stack.last().expect("root section").location);
+            stack.push(OpenSection { level, children: vec![HeadingChild::Block(id)], location });
         } else {
             stack.last_mut().expect("root section").children.push(HeadingChild::Block(id));
         }
@@ -299,64 +330,116 @@ fn heading_sections(children: &[(BlockId, Option<&ProjectionNode>)]) -> (Vec<Hea
     (stack.pop().expect("root section").children, sections)
 }
 
-fn insert_section(plan: &mut GeometricPlan, heading: BlockId, owner_ref: &str, members: Vec<BlockId>) -> Result<BlockId> {
+fn insert_section(
+    plan: &mut GeometricPlan, heading: BlockId, owner_ref: &str, members: Vec<BlockId>, document_flow: bool,
+) -> Result<BlockId> {
     let keys = members.iter().map(|&id| plan.block(id).map(|block| block.key.as_str()).ok_or(GeometryError::MissingBlock(id)))
         .collect::<Result<Vec<_>>>()?;
     let key = synthetic_key("section", owner_ref, &keys);
     let mut block = Block::new(key, "region", None, members);
     block.label_ref = plan.block(heading).and_then(|heading| heading.primary_ref);
     block.region_role = Some("region");
+    if document_flow {
+        // Synthetic section ownership preserves the source document's
+        // sibling order. Independent panels inside it still have their own layout.
+        block.layout = "sequence";
+    }
     Ok(plan.insert(block))
 }
 
-fn materialize_sections(
-    plan: &mut GeometricPlan, context: &GeometricContext<'_>, roots: &[HeadingChild], sections: &[HeadingSection],
-    owner: &ProjectionNode, siblings: &[BlockId],
-) -> Result<Vec<BlockId>> {
-    struct Frame<'a> {
-        heading: Option<BlockId>,
-        children: std::slice::Iter<'a, HeadingChild>,
-        members: Vec<BlockId>,
-    }
-
-    let mut frames = vec![Frame { heading: None, children: roots.iter(), members: Vec::new() }];
-    while let Some(frame) = frames.last_mut() {
-        match frame.children.next() {
-            Some(HeadingChild::Block(id)) => frame.members.push(*id),
-            Some(HeadingChild::Section(index)) => {
-                let section = &sections[*index];
-                let mut pending = section.children.clone();
-                let mut descendants = HashSet::new();
-                let mut sources = vec![owner.id];
-                while let Some(next) = pending.pop() {
-                    match next {
-                        HeadingChild::Block(id) => {
-                            descendants.insert(id);
-                            sources.extend(plan.block_sources(id));
-                        }
-                        HeadingChild::Section(index) => pending.extend_from_slice(&sections[index].children),
-                    }
-                }
-                if plan.same_scope(&sources, context) {
-                    frames.push(Frame {
-                        heading: Some(section.heading), children: section.children.iter(), members: Vec::new(),
-                    });
-                } else {
-                    frame.members.extend(siblings.iter().copied().filter(|id| descendants.contains(id)));
-                }
-            }
-            None => {
-                let frame = frames.pop().expect("active heading section");
-                let Some(parent) = frames.last_mut() else { return Ok(frame.members); };
-                let heading = frame.heading.expect("nested section has heading");
-                parent.members.push(insert_section(plan, heading, &owner.reference, frame.members)?);
-            }
-        }
-    }
-    unreachable!("root heading section returns its members")
+fn section_blocks(children: &[HeadingChild], sections: &[BlockId]) -> Vec<BlockId> {
+    children.iter().map(|child| match child {
+        HeadingChild::Block(id) => *id,
+        HeadingChild::Section(index) => sections[*index],
+    }).collect()
 }
 
-pub(super) fn group_heading_sections(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+fn materialize_sections(
+    plan: &mut GeometricPlan, roots: &[HeadingChild], sections: &[HeadingSection], owner: &ProjectionNode,
+    document_flow: bool,
+) -> Result<Vec<BlockId>> {
+    // Sections are closed in postorder. Each child scope has already been
+    // checked at the heading boundary, so nested sections need no rescan.
+    let mut blocks = Vec::with_capacity(sections.len());
+    for section in sections {
+        let members = section_blocks(&section.children, &blocks);
+        blocks.push(insert_section(plan, section.heading, &owner.reference, members, document_flow)?);
+    }
+    Ok(section_blocks(roots, &blocks))
+}
+
+fn heading_lanes(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, scope: &scopes::ScopePlan,
+) -> HashMap<BlockId, usize> {
+    struct Lane<'a> {
+        items: Vec<&'a LayoutItem>,
+        right: f64,
+    }
+
+    let alignment = scope.alignment();
+    let mut items: Vec<_> = alignment.items.iter().collect();
+    items.sort_by(|a, b| alignment::cmp(a.bounds.x, b.bounds.x).then_with(|| a.key.cmp(&b.key)));
+    let mut lanes: Vec<Lane<'_>> = Vec::new();
+    let gutter = 1.25 * alignment.scale;
+    for item in items {
+        if let Some(lane) = lanes.last_mut().filter(|lane| item.bounds.x < lane.right + gutter) {
+            lane.right = lane.right.max(item.bounds.right());
+            lane.items.push(item);
+        } else {
+            lanes.push(Lane { items: vec![item], right: item.bounds.right() });
+        }
+    }
+    if lanes.len() < 2 { return HashMap::new(); }
+
+    let membership: HashMap<_, _> = lanes.iter().enumerate()
+        .flat_map(|(lane, items)| items.items.iter().map(move |item| (item.key, lane)))
+        .collect();
+    let mut linked = HashSet::new();
+    for group in &scope.keep_together {
+        let mut assigned = group.iter().filter_map(|id| membership.get(id).copied());
+        let Some(first) = assigned.next() else { continue };
+        for lane in assigned.filter(|&lane| lane != first) {
+            linked.extend([first, lane]);
+        }
+    }
+
+    let pane: HashSet<_> = scopes::pane_members(&scope.source_order, plan, context).into_iter().collect();
+    let mut supported = Vec::new();
+    for (id, lane) in lanes.iter().enumerate().filter(|(id, _)| !linked.contains(id)) {
+        let (mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut first_bottom, mut last_top) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut contains_pane = false;
+        for item in &lane.items {
+            if plan.block(item.key).and_then(|block| block.primary_ref)
+                .and_then(|source| context.projection.node(source)).is_some_and(|node| role(node) == "heading")
+            {
+                continue;
+            }
+            top = top.min(item.bounds.y);
+            bottom = bottom.max(item.bounds.bottom());
+            first_bottom = first_bottom.min(item.bounds.bottom());
+            last_top = last_top.max(item.bounds.y);
+            contains_pane |= pane.contains(&item.key);
+        }
+        if first_bottom <= last_top || contains_pane {
+            supported.push((id, top, bottom));
+        }
+    }
+    let mut independent = HashSet::new();
+    // Separation needs two independent vertical runs that share screen
+    // height. A horizontal gap by itself could be indentation or a form gap.
+    for pair in supported.windows(2) {
+        let [(left, top, bottom), (right, other_top, other_bottom)] = pair else { unreachable!() };
+        if bottom.min(*other_bottom) - top.max(*other_top) >= 0.6 * (bottom - top).min(other_bottom - other_top) {
+            independent.extend([*left, *right]);
+        }
+    }
+    membership.into_iter().filter(|(_, lane)| independent.contains(lane)).collect()
+}
+
+pub(super) fn group_heading_sections(
+    plan: &mut GeometricPlan, context: &GeometricContext<'_>, alignments: &HashMap<BlockId, scopes::ScopePlan>,
+) -> Result<()> {
     if !plan.enabled { return Ok(()); }
     for reference in plan.target_refs.clone() {
         let Some(owner) = context.projection.node(reference) else { continue; };
@@ -366,12 +449,26 @@ pub(super) fn group_heading_sections(plan: &mut GeometricPlan, context: &Geometr
         { continue; }
         let Some(parent) = plan.source_block(reference) else { continue; };
         let children = plan.block(parent).ok_or(GeometryError::MissingBlock(parent))?.children.clone();
+        let primary_node = |id| plan.block(id).and_then(|block| block.primary_ref)
+            .and_then(|reference| context.projection.node(reference));
+        if !children.iter().any(|&id| primary_node(id).is_some_and(|node| role(node) == "heading")) { continue; }
+        let lanes = alignments.get(&parent).filter(|scope| scope.source_order == children)
+            .map(|scope| heading_lanes(plan, context, scope)).unwrap_or_default();
         let source_children: Vec<_> = children.iter().map(|&id| {
-            (id, plan.block(id).and_then(|block| block.primary_ref).and_then(|ref_id| context.projection.node(ref_id)))
+            let block = plan.block(id);
+            let retained = block.is_some_and(|block| block.layout == "source-only");
+            let mut sources = plan.block_sources(id);
+            let node = primary_node(id);
+            let reading = node.map(|node| reading_scope(plan, context, node.id)).filter(|scope| scope.resolved());
+            sources.push(reference);
+            HeadingUnit {
+                id, node, outside_scope: retained || !plan.same_scope(&sources, context),
+                location: HeadingLocation { reading, lane: lanes.get(&id).copied() },
+            }
         }).collect();
-        if !source_children.iter().any(|(_, node)| node.is_some_and(|node| role(node) == "heading")) { continue; }
         let (roots, sections) = heading_sections(&source_children);
-        let replacement = materialize_sections(plan, context, &roots, &sections, owner, &children)?;
+        let document_flow = !sections.is_empty() && scopes::document_flow_scope(plan, context, parent);
+        let replacement = materialize_sections(plan, &roots, &sections, owner, document_flow)?;
         if replacement != children {
             plan.block_mut(parent).ok_or(GeometryError::MissingBlock(parent))?.children = replacement;
             plan.decisions.push(format!("heading-sections:{}", owner.reference));
@@ -481,11 +578,11 @@ struct FormBand {
     children: Vec<BlockId>,
 }
 
-fn form_bands(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: &Block, scope: Option<&ScopePlan>) -> Vec<FormBand> {
+fn form_bands(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: &Block) -> Vec<FormBand> {
     let Some(root) = parent.primary_ref.and_then(|id| context.projection.node(id)) else { return Vec::new(); };
-    if parent.layout != "tree" || !matches!(role(root), "window" | "sheet" | "group" | "splitGroup" | "tabPanel" | "scrollArea")
-        || ordered_ancestry(plan, context, root.id, true, true)
-        || plan.evidence.get(&root.id).is_none_or(|item| item.hidden || item.incomplete)
+    if parent.layout != "tree"
+        || !matches!(role(root), "window" | "sheet" | "group" | "splitGroup" | "tabPanel" | "scrollArea" | "webArea")
+        || plan.evidence.get(&root.id).is_none_or(|item| item.hidden)
     { return Vec::new(); }
     let primary = |id| plan.block(id).and_then(|block| block.primary_ref);
     let children = &parent.children;
@@ -493,22 +590,19 @@ fn form_bands(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: &Blo
         let label = plan.block(pair[0])?;
         let id = label.primary_ref?;
         let node = context.projection.node(id)?;
-        if !label.children.is_empty() || !referenceable_caption(node).ok()? { return None; }
+        if label.layout == "source-only" || !label.children.is_empty() || !referenceable_caption(node).ok()? { return None; }
         let (label, content) = (context.geometry.get(&id)?, context.geometry.get(&primary(pair[1])?)?);
         let gap = content.x - label.right();
         (label.comparable(content) && gap >= 0.0 && gap <= 2.0 * label.height
             && label.y - 0.5 * label.height <= content.y && content.y <= label.bottom() + label.height)
             .then_some((pair[0], index, label))
     }).collect();
-    let fallback;
-    let alignment = if let Some(scope) = scope {
-        Some(&scope.alignment)
-    } else {
-        let items: Vec<_> = candidates.iter().map(|(key, _, bounds)| LayoutItem { key: *key, bounds: (*bounds).clone() }).collect();
-        fallback = alignment::analyze(&items, plan);
-        fallback.as_ref()
-    };
-    let Some(alignment) = alignment else { return Vec::new(); };
+    // A viewport layout measures only its own units. Form ownership can
+    // extend beyond that viewport while the fields remain in the capture.
+    let items: Vec<_> = candidates.iter().map(|(key, _, bounds)| LayoutItem {
+        key: *key, bounds: (*bounds).clone(),
+    }).collect();
+    let Some(alignment) = alignment::analyze(&items) else { return Vec::new(); };
     let positions: HashMap<_, _> = candidates.iter().map(|(key, index, _)| (*key, *index)).collect();
     let rank = |kind| match kind { "left" => 0, "right" => 1, _ => 2 };
     let mut anchors: Vec<_> = alignment.anchors.iter().collect();
@@ -576,12 +670,12 @@ fn form_bands(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: &Blo
 }
 
 pub(super) fn group_form_bands(
-    plan: &mut GeometricPlan, context: &GeometricContext<'_>, alignment: &HashMap<BlockId, ScopePlan>,
+    plan: &mut GeometricPlan, context: &GeometricContext<'_>,
 ) -> Result<()> {
     if !plan.enabled { return Ok(()); }
     let bands: Vec<_> = plan.active_ids().filter_map(|parent| {
         let block = plan.block(parent)?;
-        let bands = form_bands(plan, context, block, alignment.get(&parent));
+        let bands = form_bands(plan, context, block);
         (!bands.is_empty()).then_some((parent, block.children.clone(), bands))
     }).collect();
     for (parent, siblings, bands) in bands {
@@ -647,11 +741,6 @@ fn adjacent_selector(
         .any(|caption| !caption.is_empty() && label.is_none_or(|label| label.reference != caption))
         || truth(node.field("incompleteLabelRelation"))
     { return None; }
-    let owners = scopes::owners(plan, &keys);
-    let edges = scopes::native_edges(&keys, &owners, &plan.relations)?;
-    if scopes::stable_order(&keys, &edges)?.as_slice() != keys || scopes::external_flow(&owners, &plan.relations) {
-        return None;
-    }
     let other_box = siblings.get(index + 2).and_then(|&id| selector(plan, context, id))
         .and_then(|id| context.geometry.get(&id));
     let competing = other_box.is_some_and(|other| {

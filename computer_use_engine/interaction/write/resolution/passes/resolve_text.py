@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Resolve text."""
@@ -9,19 +8,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.write.model import ResolutionFrame
-from computer_use.interaction.write.resolution.checks import parts, require_actuators
+from computer_use.interaction.write.resolution.checks import inspect_target, parts, require_actuators
 from computer_use.interaction.write.resolution.receiver import ReceiverQuery
 from computer_use.interaction.write.routes.policy import (
+    has_direct_keyboard_route,
     has_exact_keyboard_edit_route,
     has_independent_text_route,
     route_key,
-    validate_target,
 )
+from computer_use.interaction.write.routes.selection.admission import stage_admission
 from computer_use.native.contracts import Channel, Knowledge, UnitCommand
 from computer_use.pipeline import Contract, Effect, Pass
 
 if TYPE_CHECKING:
-    from typing import Awaitable, Callable
+    from collections.abc import Awaitable, Callable
 
     from computer_use.native.port import NativePort
     from computer_use.pipeline.core import Control
@@ -38,26 +38,9 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         """
         intent, target, operation, remaining = parts(frame)
         capabilities = getattr(native, "capabilities", ())
-        facts = await native.inspect(operation, target, remaining(), **frame.scope)
-        if not facts.binding.same_target(target):
-            raise ValueError("Native receiver inspection returned a different target")
-        validate_target(facts, native.policy)
+        facts = await inspect_target(native, frame, **frame.scope)
 
-        def ready_direct_unit(unit: str) -> bool:
-            return facts.actuator is None and facts.receiver is None and any(
-                primitive.unit == unit
-                and primitive.supported == Knowledge.YES
-                and primitive.readiness == Knowledge.YES
-                and not primitive.pending
-                and route_key(UnitCommand(primitive, target, intent)) not in frame.request.history.unavailable
-                for primitive in facts.primitives
-            )
-
-        if intent.kind in ("key", "focus") and ready_direct_unit(
-            "key_sequence" if intent.kind == "key" else "prepare_receiver"
-        ):
-            # Unrelated child-tree completeness is not a prerequisite for
-            # a key or focus contract already bound to the exact recipient.
+        if has_direct_keyboard_route(facts, intent, native.policy, frame.request.history):
             return replace(frame, facts=facts)
         # Native insertion may address the object and its own known selection
         # directly. Do not require an unrelated keyboard/editor tree for that
@@ -65,15 +48,23 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         if has_independent_text_route(facts, intent, frame.request.history) or has_exact_keyboard_edit_route(
             facts, intent, frame.request.history
         ):
-            return replace(frame, facts=facts)
-        exact_ready_keyboard = (
-            facts.platform == "windows"
-            and intent.kind in ("insert", "paste")
-            and facts.native_role == "ControlType.Text"
+            return replace(frame, facts=facts, needs_editing_evidence=True)
+        focused_routes = set()
+        if (
+            intent.kind in ("insert", "paste")
             and facts.input.focused_node == target.node
             and facts.input.keyboard_surface == target.surface
-            and ready_direct_unit("key_sequence" if intent.kind == "insert" else "clipboard_paste")
-        )
+        ):
+            text_unit = "key_sequence" if intent.kind == "insert" else "clipboard_paste"
+            for primitive in facts.primitives:
+                if primitive.unit != text_unit:
+                    continue
+                if primitive.readiness != Knowledge.YES or primitive.pending or primitive.supported != Knowledge.YES:
+                    continue
+                if route_key(UnitCommand(primitive, target, intent)) not in frame.request.history.unavailable:
+                    focused_routes.add(primitive.text_route)
+        if "focusedWritableRange" in focused_routes:
+            return replace(frame, facts=facts, needs_editing_evidence=True)
         query = ReceiverQuery(native, operation, target, remaining)
         receiver = await query.resolve(
             require_editable=intent.kind in ("insert", "paste"),
@@ -82,17 +73,16 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
             allow_internal="nativeActuators" in capabilities,
             keyboard_input=intent.kind in ("insert", "paste"),
             declared_cell_preparation=intent.kind == "insert"
-            and facts.platform == "macos"
-            and facts.native_role == "AXCell"
             and any(
-                primitive.unit == "prepare_receiver"
+                primitive.text_route == "prepareOriginalEditor"
+                and primitive.unit == "prepare_receiver"
                 and primitive.channel == Channel.EDITOR
                 and primitive.supported == Knowledge.YES
-                and primitive.background_preparation == Knowledge.YES
+                and "background" in stage_admission(primitive).preparation
                 and route_key(UnitCommand(primitive, target, intent)) not in frame.request.history.unavailable
                 for primitive in facts.primitives
             ),
-            exact_ready_keyboard=exact_ready_keyboard,
+            exact_ready_keyboard="legacyTextRange" in focused_routes,
         )
         frame = replace(frame, facts=facts, needs_editing_evidence=receiver.needs_editing_evidence)
         if receiver.actuator is not None:

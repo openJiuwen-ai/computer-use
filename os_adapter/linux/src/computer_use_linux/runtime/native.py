@@ -9,7 +9,7 @@ from functools import partial
 
 from computer_use_linux.capture.native_capture import NativeCapture
 from computer_use_linux.capture.pipeline import NativeCapturePipeline
-from computer_use_linux.contracts.protocol import Failure, fields, integer, require, string
+from computer_use_linux.contracts.protocol import Failure, fields, finite, integer, require, string
 from computer_use_linux.control.click.pipeline import NativeClickPipeline
 from computer_use_linux.control.input_context.model import ContextUnits, InputUnits
 from computer_use_linux.control.input_context.pipeline import NativeInputContextPipeline
@@ -17,6 +17,7 @@ from computer_use_linux.control.native_action import NativeAction, action_intent
 from computer_use_linux.control.native_current_receiver import NativeCurrentReceiver
 from computer_use_linux.control.native_desktop_input import NativeDesktopInput
 from computer_use_linux.control.native_element_pointer import NativeElementPointer
+from computer_use_linux.control.native_global_input import INTENT_DECODERS, NativeGlobalInput
 from computer_use_linux.control.native_keyboard import NativeKeyboard, keyboard_intent
 from computer_use_linux.control.native_launch import NativeLaunch
 from computer_use_linux.control.native_paste import NativePaste, paste_intent
@@ -61,11 +62,19 @@ CAPABILITIES = [
     "nativeActionIntents",
     "nativeLaunch",
     "nativeClickPipelineV1",
+    "nativeClickPipelineV3",
+    "nativeActionIntentOffersV1",
+    "nativeGlobalInputIntentsV1",
 ]
 BINDING_KEYS = ("session", "instance", "rootWindow", "surface", "node", "capture")
 
 
-def binding(value, session):
+def binding(value, session, *, allow_global=False):
+    if allow_global and isinstance(value, dict) and "global" in value:
+        fields(value, ("session", "global"))
+        require(value["global"] is True, "Invalid global desktop binding.")
+        require(value["session"] == session, "Global target belongs to another session.", "stale_target")
+        return dict(value)
     if isinstance(value, dict) and "application" in value:
         fields(value, ("session", "application"))
         string(value["session"])
@@ -189,11 +198,17 @@ class NativeExecution:
         self.paste = NativePaste(backend, self.store, self.directory, recipients=self.keyboard_recipients)
         self.pointer = NativePointer(backend, self.store, self.directory, self.captures)
         self.launch = NativeLaunch(backend, self.directory)
+        self.global_input = NativeGlobalInput(backend)
         self.capabilities = CAPABILITIES + (
             ["nativeCapture", "nativeCaptureKinds"] if getattr(backend.desktop, "can_capture", False) else []
         )
+        if getattr(backend.desktop, "session_type", None) == "x11":
+            self.capabilities.append("nativeFocusIntentV1")
         if getattr(backend.desktop, "can_input", False):
             self.capabilities += [
+                "nativeGlobalInput",
+                "nativePointLocation",
+                *("nativeGlobalInput:" + kind for kind in INTENT_DECODERS),
                 "nativeKeyboardIntents",
                 "nativeElementPointer",
                 "nativeControlParts",
@@ -252,9 +267,9 @@ class NativeExecution:
             session=session,
             current=self.resources.current_view,
             finished=self.resources.finished,
-            units=InputUnits(**vars(units), launch=self.launch),
+            units=InputUnits(**vars(units), launch=self.launch, global_input=self.global_input),
             expire=self.resources.expire,
-            decode_binding=binding,
+            decode_binding=partial(binding, allow_global=True),
             click=NativeClickPipeline(self.action, self.pointer, self.element_pointer),
         )
 
@@ -272,6 +287,42 @@ class NativeExecution:
     def expire(self):
         self.resources.expire()
 
+    def locate_point(self, params, ctx):
+        """Convert the original captured pixel or live element frame to root-window pixels once."""
+        fields(params, ("target", "point"))
+        target = binding(params["target"], self.session)
+        require("application" not in target, "Point location requires a retained element or capture.")
+        ctx.check()
+        if target["capture"] is not None:
+            point = fields(params["point"], ("x", "y"))
+            image = self.captures.input(target)
+            x, y = self.b.desktop.point(image.capture, finite(point["x"]), finite(point["y"]))
+        else:
+            require(
+                params["point"] is None and target["node"] is not None,
+                "Element location requires an element binding only.",
+            )
+            self.b.ax.begin(ctx)
+            self.directory.validate(target, ctx)
+            obj = self.store.get(target["node"], target["surface"]).obj
+            rect = self.b.ax.rect(obj)
+            require(rect is not None, "The original element has no usable bounds.", "observation_incomplete")
+            x, y = rect[0] + rect[2] // 2, rect[1] + rect[3] // 2
+        ctx.check()
+        return {"point": {"x": x, "y": y}}
+
+    def begin_operation(self, target, intent, writable, ctx, click_contract=None, *, action_intent_offers=False):
+        self.expire()
+        require(self.current is None, "Another native operation is active.")
+        if target.get("surface") is not None:
+            if target["capture"] is None:
+                self.b.ax.begin(ctx)
+            self.directory.validate(target, ctx)
+        ctx.check()
+        return self.resources.acquire(
+            target, intent, writable, ctx, click_contract, action_intent_offers=action_intent_offers
+        )
+
     def perform(self, method, params, ctx):
         # Validate the entire frame before touching a provider or taking a
         # scope. The whole session uses v6, including unsupported operations.
@@ -279,19 +330,36 @@ class NativeExecution:
             fields(params, ("operation",))
             string(params["operation"])
             return self.finish(params["operation"])
+        if method == "locatePoint":
+            return self.locate_point(params, ctx)
         if method == "begin":
-            fields(params, ("mode", "target", "intent"), ("clickContract",))
+            fields(params, ("mode", "target", "intent"), ("clickContract", "actionIntentOffers"))
+            target = binding(params["target"], self.session, allow_global=True)
+            if target.get("global"):
+                require(
+                    params["mode"] == "write" and "clickContract" not in params and "actionIntentOffers" not in params,
+                    "Invalid global write scope.",
+                )
+                intent = self.global_input.begin(params["intent"])
+                return self.begin_operation(target, intent, True, ctx)
             intent = fields(params["intent"], ("kind", "parameters"))
             require(params["mode"] in ("read", "write"), "Invalid operation mode.")
             writable = params["mode"] == "write"
             click_contract = params.get("clickContract")
+            action_intent_offers = "actionIntentOffers" in params
+            if action_intent_offers:
+                require(
+                    params["actionIntentOffers"] == "v1" and writable and (
+                        intent["kind"] == "openMenu" or intent["kind"] == "click" and click_contract == "v3"
+                    ),
+                    "Action intent offers require an object click v3 or an open-menu operation.",
+                )
             if "clickContract" in params:
                 require(
-                    click_contract == "v1" and writable and intent["kind"] == "click",
-                    "Only a write click accepts clickContract v1.",
+                    click_contract in ("v1", "v3") and writable and intent["kind"] == "click",
+                    "Only a write click accepts the negotiated click contract.",
                     "invalid_request",
                 )
-            target = binding(params["target"], self.session)
             launch = "application" in target
             require(launch == (intent["kind"] == "launch"), "Launch intent requires only an installation binding.")
             if launch:
@@ -333,14 +401,9 @@ class NativeExecution:
             )
             if not launch and target["capture"] is not None:
                 self.captures.input(target)
-            self.expire()
-            require(self.current is None, "Another native operation is active.")
-            if not launch and target["surface"] is not None:
-                if target["capture"] is None:
-                    self.b.ax.begin(ctx)
-                self.directory.validate(target, ctx)
-            ctx.check()
-            return self.resources.acquire(target, intent, writable, ctx, click_contract)
+            return self.begin_operation(
+                target, intent, writable, ctx, click_contract, action_intent_offers=action_intent_offers
+            )
         if method == "capture":
             return self.capture_pipeline.run(params, ctx)
         if method == "execute":
