@@ -556,6 +556,10 @@ impl NativeReadCapture {
         value_to_py(py, &Value::Map(evidence))
     }
 
+    fn sharing_control_signature(&self, root: &str) -> Option<(&str, &str)> {
+        menu::sharing_control_signature(&self.capture.snapshot, root)
+    }
+
     fn collection_issues(&self) -> Vec<(&str, Option<&str>)> {
         menu::collection_issues(&self.capture.snapshot)
     }

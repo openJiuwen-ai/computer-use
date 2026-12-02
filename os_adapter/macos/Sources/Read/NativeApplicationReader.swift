@@ -327,11 +327,28 @@ import ApplicationServices
         // AppKit attaches popovers to their anchor control, not necessarily to
         // AXWindows or a window's immediate children. Discover surface roots
         // through actual child edges; never infer ownership from screen overlap.
-        let surfaceDeadline = ProcessInfo.processInfo.systemUptime + 0.4
+        let surfaceDeadline = min(ProcessInfo.processInfo.systemUptime + 0.4,
+                                  RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
         var scanned = [AXUIElement]()
         var contentEdges = [(node: AXUIElement, children: [AXUIElement])] ()
         var contentRoles = [(node: AXUIElement, role: String)] ()
-        let surfaceRelations = AXRelationReader(api: timing?.relationAPI(query.relations) ?? query.relations)
+        let relationAPI = timing?.relationAPI(query.relations) ?? query.relations
+        // Catalogue relations have no tree collector's per-getter budget.
+        // Bound only these calls; retain existing tree/branch message ceilings.
+        let surfaceRelations = AXRelationReader(api: .init(
+            count: { element, property in
+                AXMessaging.optionalObservation(element, unavailable: (AXError.cannotComplete, 0)) {
+                    relationAPI.count(element, property)
+                }
+            }, range: { element, property, length in
+                AXMessaging.optionalObservation(element, unavailable: (AXError.cannotComplete, CFArray?.none)) {
+                    relationAPI.range(element, property, length)
+                }
+            }, single: { element, property in
+                AXMessaging.optionalObservation(element, unavailable: (AXError.cannotComplete, CFTypeRef?.none)) {
+                    relationAPI.single(element, property)
+                }
+            }))
         var surfaceIssues = Set<String>()
         let surfaceIssue: @MainActor (String) -> Void = { detail in
             if surfaceIssues.insert(detail).inserted { issue(detail, .descendants) }

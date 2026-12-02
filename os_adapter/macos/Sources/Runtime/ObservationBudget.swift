@@ -7,13 +7,16 @@ import Foundation
 struct ObservationBudget: Sendable {
     let collectionDeadline: TimeInterval
     let clock: @Sendable () -> TimeInterval
+    let boundsAXReads: Bool
 
     init(
         deadline: TimeInterval, startedAt: TimeInterval,
-        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        boundsAXReads: Bool = false
     ) {
         self.collectionDeadline = deadline - min(0.5, max(0, deadline - startedAt) * 0.1)
         self.clock = clock
+        self.boundsAXReads = boundsAXReads
     }
 
     func canCollect() -> Bool { clock() < collectionDeadline }

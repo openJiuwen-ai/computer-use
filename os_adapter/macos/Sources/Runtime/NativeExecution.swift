@@ -10,6 +10,7 @@ import ApplicationServices
     let state: NativeDesktopState
     let cancelActive: () -> Void
     let preview = WindowPreviewStream()
+    let drags = NativeDragSession()
     var current: NativeOperation?
     var pointerActivity: AgentPointer.Activity?
     var retained = [String: NativeOperation]()
@@ -59,6 +60,7 @@ import ApplicationServices
     }
 
     func cancel() {
+        drags.stop()
         current?.stop("cancelled")
         stopObservingClicks("cancelled")
     }
@@ -66,6 +68,7 @@ import ApplicationServices
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
+        await drags.finish()
         discardForegroundContinuation()
         state.pointer.stop()
         NativeWindowTrackingRegion.shared.stop()
@@ -95,7 +98,7 @@ import ApplicationServices
         NativeControlAccess(
             scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
             objects: state.applications, accessibilityActivation: state.accessibilityActivation,
-            sharing: state.sharing, contracts: self, recordEffect: state.recordEffect,
+            sharing: state.sharing, contracts: self, drags: drags, recordEffect: state.recordEffect,
             windowReads: state.applications.chromiumWindowReads)
     }
     var launchAccess: NativeLaunchAccess {
@@ -105,7 +108,7 @@ import ApplicationServices
     }
     var resourceAccess: NativeResourceAccess {
         NativeResourceAccess(
-            directory: directory, scopes: scopes, sharing: state.sharing, objects: state.applications,
+            directory: directory, scopes: scopes, sharing: state.sharing, objects: state.applications, drags: drags,
             blocksNewOperation: { [weak self] in self?.blocksNewOperation($0) ?? false },
             register: registerNativeResourceScope, cancelActive: cancelActive)
     }
@@ -138,9 +141,13 @@ import ApplicationServices
         let activity = mode == "write" && !op.request.isApplicationLifecycle ? state.pointer.begin() : nil
         pointerActivity = activity
         let use = op.activityUse
-        op.onClose = { success in
+        op.onClose = { [weak self] success in
             activity?.finish(success: success)
             if let use { SyntheticFocusCoordinator.shared.finish(use) }
+            // A normal per-method finish (including a screenshot read) does
+            // not end the gesture. Capture revocation does not revoke direct
+            // global input; operation expiry/cancellation still releases it.
+            self?.drags.operationClosed(success: success, reason: op.stopReason)
         }
         current = op
         retained[op.token] = op

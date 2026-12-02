@@ -753,6 +753,8 @@ class Runtime:
         if run is None or not run["active"] or run["phase"] != "code":
             return
         run["phase"] = "draining"
+        if run["cancellation"].cancelled.is_set():
+            await self.executor.drain(run["cancellation"])
         if run["pending"]:
             if error is None:
                 error: BaseException | None = RuntimeError(
@@ -960,6 +962,7 @@ class Runtime:
             deliveredObservations=[],
             cancellation=ExecutionCancellation() if cancellation is None else cancellation,
         )
+        run["cancellation"].track_executor(self.executor)
         scope = application_activity_scope.set(message.get("activityScope"))
         token = _runs.set(run)
         try:

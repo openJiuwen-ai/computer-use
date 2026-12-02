@@ -78,7 +78,9 @@ import Foundation
         return result
     }
 
-    private func finish() async {
+    /// A session-owned gesture may keep its pair between RPCs. Its owner must
+    /// call finish on release, cancellation, expiry and connection shutdown.
+    func finish() async {
         releasePending()
         // Event posting is asynchronous. Cancellation used to skip the normal
         // post-release interval and let shutdown discard a queued mouse-up.

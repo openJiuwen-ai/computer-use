@@ -280,7 +280,11 @@ unit_contracts = {
     "launch_application": ({"object"}, {"launch"}),
 }
 
-_intent = obj(dict(kind=enum("read", "reopen", *intent_kinds), parameters=unknown(), globalInput=boolean().optional()))
+held_drag_intents = ("drag_begin", "drag_move", "drag_end")
+_intent = obj(dict(
+    kind=enum("read", "reopen", *intent_kinds, *held_drag_intents),
+    parameters=unknown(), globalInput=boolean().optional(),
+))
 _begin = obj(
     dict(
         mode=enum("read", "write"),
@@ -335,12 +339,14 @@ def decode_begin(value):
         )
         if (
             not explicit_global_write
-            or intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key")
+            or intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
             or "clickContract" in result
         ):
             raise ValueError("protocol: global scope requires an explicit primitive input")
     if intent.get("globalInput") and result["target"].get("global") is not True:
         raise ValueError("protocol: explicit global input requires the global session scope")
+    if intent["kind"] in held_drag_intents and result["target"].get("global") is not True:
+        raise ValueError("protocol: held drags require explicit global input")
     if "intentEvidence" in result:
         if (
             mode != "write"

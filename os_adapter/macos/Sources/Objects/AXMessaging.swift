@@ -13,6 +13,23 @@ enum AXMessaging {
         AXUIElementSetMessagingTimeout(element, timeout)
     }
 
+    /// Only an explicitly optional read opts in. Root identity and directory
+    /// getters precede tree collection, so they must share the same allowance.
+    /// Expiry is missing evidence, never cancellation of the owning operation.
+    static func optionalObservation<T>(
+        _ element: AXUIElement, unavailable: T,
+        configureTimeout: (AXUIElement, Float) -> AXError = configure, _ request: () -> T
+    ) -> T {
+        guard let budget = RequestDiagnostics.observationBudget, budget.boundsAXReads else { return request() }
+        let remaining = budget.collectionDeadline - budget.clock()
+        guard remaining >= 0.001,
+              configureTimeout(element, Float(min(Double(timeoutSeconds), remaining))) == .success
+        else { return unavailable }
+        defer { _ = configureTimeout(element, timeoutSeconds) }
+        let result = request()
+        return budget.canCollect() ? result : unavailable
+    }
+
     /// Give one read on this exact proxy the remaining time, including reads
     /// on child proxies obtained from a previously budgeted application root.
     @MainActor static func read<T>(

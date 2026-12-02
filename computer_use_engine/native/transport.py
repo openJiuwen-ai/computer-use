@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Concrete NativePort over the same supervised JSONL connection as observation.
@@ -46,12 +45,12 @@ from computer_use.native.foreground_return import ForegroundReturnReceipt, curre
 from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.preview import follow_input_preview
-from computer_use.native.queries import NativeNodeQuery, preserve_window_refresh
+from computer_use.native.queries import NativeNodeQuery, preserve_window_refresh, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
-from computer_use.session.operations import application_activity_scope
 from computer_use.protocol.records import relation_end, relation_slots
 from computer_use.session.capture_options import visual_text_requested
+from computer_use.session.operations import application_activity_scope
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import Record
@@ -247,6 +246,12 @@ class ConnectionPort:
             raise RuntimeError("The native operation's connection ended; it cannot be resumed on another driver")
         return expected[1]
 
+    def _observation_options(self):
+        if "nativeOptionalObservationBudgetV1" not in self.capabilities:
+            return {}
+        budget = remaining_observation_budget_ms()
+        return {"observationBudgetMs": budget} if budget is not None else {}
+
     async def connect(self, timeout_ms):
         hello = await self.connection.connect(timeout_ms)
         return Binding(hello["session"], None, None, None)
@@ -276,7 +281,8 @@ class ConnectionPort:
         self._check(operation)
         result = await self.connection.request(
             "inspect",
-            dict(operation=operation, target=encode_fields(target, _BINDING), query=query),
+            {"operation": operation, "target": encode_fields(target, _BINDING), "query": query,
+             **(self._observation_options() if query["kind"] == "surfaces" else {})},
             dict(timeoutMs=timeout_ms),
         )
         invalid_result = (
@@ -839,7 +845,8 @@ class ConnectionPort:
                 )
         result = await self.connection.request(
             "inspect",
-            dict(operation=operation, target=encode_fields(target, _BINDING), query=query),
+            {"operation": operation, "target": encode_fields(target, _BINDING), "query": query,
+             **self._observation_options()},
             dict(timeoutMs=timeout_ms),
             **({"decode_response": decode_response} if decode_response is not None else {}),
         )
