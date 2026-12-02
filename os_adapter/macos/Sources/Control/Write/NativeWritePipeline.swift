@@ -33,8 +33,9 @@ import ApplicationServices
                     }
                     if kind == "global_input" {
                         do {
-                            try await NativeGlobalInputUnit.run(op, receipt: receipt, resolveWindow: access.scopes.globalClickTarget,
-                                                                onEffect: access.recordEffect)
+                            try await NativeGlobalInputUnit.run(
+                                op, receipt: receipt, drags: access.drags,
+                                resolveWindow: access.scopes.globalClickTarget, onEffect: access.recordEffect)
                         }
                         catch { receipt.recordFailure(error) }
                         AgentPointer.current?.recordOutcome(success: receipt.succeeded)

@@ -3,7 +3,7 @@
 
 """Computer Use SDK: public Python API and cross-platform desktop semantics."""
 
-from .client.computer import App, Computer, Element
+from .client.computer import App, Computer, DragGesture, Element
 from .client.targets import Target
 from .client.visual import VisualElement
 from .errors import ComputerUseError
@@ -46,6 +46,7 @@ __all__ = [
     "Computer",
     "ComputerUseError",
     "Direction",
+    "DragGesture",
     "Element",
     "ElementMatch",
     "ElementPath",

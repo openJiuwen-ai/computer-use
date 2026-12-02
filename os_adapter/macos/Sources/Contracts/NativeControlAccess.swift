@@ -13,6 +13,7 @@ import ApplicationServices
     let accessibilityActivation: AccessibilityActivation
     let sharing: WindowSharing
     let contracts: any NativeContractLookup
+    let drags: NativeDragSession
     let recordEffect: () -> Void
     var windowReads: NativeChromiumWindowRead? = nil
 

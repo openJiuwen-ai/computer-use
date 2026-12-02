@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import time
+from contextlib import nullcontext
 
 from computer_use.diagnostics import diagnostic
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import (
     adopt,
     refresh,
@@ -15,12 +17,73 @@ from computer_use.interaction.read.acquisition.components.support import Observa
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
+from computer_use.native.queries import optional_observation_budget, remaining_observation_budget_ms
 from computer_use.session.interfaces import WindowIdentity
 
+from .capture_companions import (
+    SHARING_CONTROL_BUDGET_MS,
+    SHARING_CONTROL_FIELDS,
+    CapturedSharingControl,
+    captured_parent,
+)
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
 from .initial_window import read_initial_window
 from .window_parts import CollectedWindowScope, WindowBatch, _collection_gap, merge_member_capture, remember
+
+
+def raise_unrecoverable_probe_error(controller, session, error):
+    """Only a local, effect-free observation failure may fall back to pixels."""
+    if controller.port.calls.retired or controller.transport.session != session:
+        raise error
+    if isinstance(error, ComputerUseError):
+        local = error.code in (
+            "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired",
+            "unsupported_operation",
+        )
+        if error.effect != "none" or not local:
+            raise error
+
+
+async def probe_capture_status(reader, ui, request, plan, directory, permitted, identity, parts):
+    """Use a short native budget for optional classification, preserving pixel fallback."""
+    controller = reader.controller
+    supports_budget = "nativeOptionalObservationBudgetV1" in controller.transport.capabilities
+    item = permitted[identity.window]
+    parent = captured_parent(item, directory, parts)
+    if parent is None:
+        return directory, permitted, None
+    session = directory["session"]
+    try:
+        with optional_observation_budget(SHARING_CONTROL_BUDGET_MS) if supports_budget else nullcontext():
+            if request.view == "image" and item.get("node") is None:
+                # A visual catalogue may omit AX. Enrichment and the exact
+                # child's probe consume one allowance, not two fresh budgets.
+                directory = await refresh(controller, ui, accessibility=True)
+                permitted = scoped_members(ui, request.related, directory)
+                plan.update(directory, permitted)
+                item = permitted.get(identity.window)
+                if item is None or WindowIdentity.of(item) != identity:
+                    return directory, permitted, None
+                parent = captured_parent(item, directory, parts) if identity.window != plan.principal else None
+            if parent is None or item.get("node") is None or item.get("accessibility") is not True:
+                return directory, permitted, None
+            remaining_observation_budget_ms()
+            probe = await reader.member(
+                ui, item, "tree", max_nodes=8, max_depth=2,
+                fields=None if request.full else list(SHARING_CONTROL_FIELDS),
+            )
+    except (ComputerUseError, TimeoutError) as error:
+        raise_unrecoverable_probe_error(controller, session, error)
+        return directory, permitted, None
+    matches_window = probe.tree is not None and probe.snapshots_numbered and probe.identity == identity
+    if matches_window and probe.target.session == session and probe.target.node == item["node"]:
+        signature = probe.tree.capture.sharing_control_signature(probe.target.node)
+        if signature is not None:
+            probe.capture_status = CapturedSharingControl(parent.identity, *signature)
+            plan.fold_capture_status(identity, item, directory)
+            return directory, permitted, probe
+    return directory, permitted, None
 
 
 async def collect_window_batch(reader, ui, request, directory, first, source, *, started):
@@ -214,6 +277,14 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                 diagnostic({"kind": "postwrite_change_window_branch", "window": identity.window,
                             "node": part.target.node})
                 recheck_pending = True
+                continue
+        companion_image = "image" in components(member_view) and key not in (window_anchor(ui), plan.principal)
+        if part is None and companion_image and identity != plan.menu_origin:
+            directory, permitted, part = await probe_capture_status(
+                reader, ui, request, plan, directory, permitted, identity, parts,
+            )
+            item = permitted.get(key)
+            if item is None or WindowIdentity.of(item) != identity:
                 continue
         if part is None:
             part = await reader.member(

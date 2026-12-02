@@ -8,4 +8,5 @@ import ApplicationServices
     let query: NativeInspectQuery
     let operation: NativeOperation
     let requested: [String: Any]
+    let observationBudgetMs: Int?
 }

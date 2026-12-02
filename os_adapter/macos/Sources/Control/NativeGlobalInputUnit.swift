@@ -7,7 +7,7 @@ import CoreGraphics
 /// click carries a destination to expose before the physical gesture.
 @MainActor enum NativeGlobalInputUnit {
     static func run(
-        _ operation: NativeOperation, receipt: NativeExecutionReceipt,
+        _ operation: NativeOperation, receipt: NativeExecutionReceipt, drags: NativeDragSession,
         resolveWindow: ((Any) throws -> NativeGlobalClickTarget)? = nil, onEffect: @escaping () -> Void = {}
     ) async throws {
         let check: @MainActor () throws -> Void = {
@@ -35,6 +35,33 @@ import CoreGraphics
         }
         try check()
         switch operation.request.kind {
+        case "drag_begin":
+            try await drags.begin(
+                parameters: operation.request.parameters, source: Input.source(),
+                takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
+                check: check, onDispatch: dispatched,
+                post: { event in
+                    AgentPointer.current?.move(to: event.location, window: nil, dragging: event.type != .leftMouseUp)
+                    let effect = NativeInputActivity.begin(
+                        device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
+                    event.post(tap: .cghidEventTap)
+                    effect?.returned()
+                }, postRelease: { event in event.post(tap: .cghidEventTap) },
+                onEnded: { [pointer = AgentPointer.current] point in
+                    pointer?.move(to: point, window: nil, dragging: false)
+                },
+                onPosted: posted)
+        case "drag_move":
+            try await drags.move(
+                parameters: operation.request.parameters, check: check, onDispatch: dispatched, onPosted: posted)
+        case "drag_end":
+            let sent = try await drags.end(
+                parameters: operation.request.parameters, onDispatch: dispatched, onPosted: posted)
+            if !sent {
+                receipt.detail = "Drag gesture already released; no input events were sent."
+                receipt.confirmation = "confirmed"
+                return
+            }
         case "click", "scroll", "drag":
             var parameters = operation.request.parameters
             var window: NativeGlobalClickTarget?

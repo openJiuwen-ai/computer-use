@@ -95,9 +95,11 @@ import ApplicationServices
     }
 
     static func readNativeWindowID(_ element: AXUIElement) -> (id: CGWindowID, status: Int32?) {
-        var id: CGWindowID = 0
-        let status = nativeWindow?(element, &id)
-        return (id, status)
+        AXMessaging.optionalObservation(element, unavailable: (id: CGWindowID(0), status: Int32?.none)) {
+            var id: CGWindowID = 0
+            let status = nativeWindow?(element, &id)
+            return (id, status)
+        }
     }
 
     static func accessibilityProcessID(_ element: AXUIElement) -> pid_t? {
