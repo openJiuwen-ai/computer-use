@@ -8,6 +8,7 @@ import pytest
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.engine import Engine
 from computer_use.native.contracts import (
+    Channel,
     Cleanup,
     Dispatch,
     HostPolicy,
@@ -189,3 +190,23 @@ def test_complete_wire_impact_cannot_hide_omitted_effects():
     )
     with pytest.raises(ValueError, match="omit effects"):
         decode_execution_result("execute", wire)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("kind", "change", "expected"), [
+    ("drag", {}, True),
+    ("drag", {"stage": "preparation"}, False),
+    ("drag", {"transport": "globalHID"}, False),
+    ("drag", {"state": "possible"}, False),
+    ("drag", {"mechanism": "another-process-route"}, False),
+    ("scroll", {}, False),
+])
+async def test_directed_drag_receipt_reports_session_button_state_only_for_recorded_post(kind, change, expected):
+    mouse = replace(KEYS, id="mouse", unit="pointer_sequence", channel=Channel.POINTER)
+    effect = replace(InputEffect("input", "mouse", "process", "CGEvent.postToPid", "invoked"), **change)
+    step = StepResult(TARGET, Dispatch.DISPATCHED, "posted", impact=replace(actual(), effects=(effect,)))
+    port = RecordingPort([observed(mouse)], [step])
+    result = action_result(await Engine(port).execute(Intent(kind), TARGET))
+    assert result.status == "dispatched"
+    assert ("session-wide button state" in result.detail) is expected
+    assert len(port.commands) == 1
