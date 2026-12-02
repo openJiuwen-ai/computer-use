@@ -133,6 +133,20 @@ import ApplicationServices
         return .init(id: id, pid: pid, frame: frame)
     }
 
+    static func sibling(
+        _ owner: AXUIElement, mapping: WindowGeometry.WindowMapping
+    ) -> NativeInputWindowHit.PublicWindow? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(owner, &pid) == .success, pid == mapping.pid,
+            AXAccess.read(owner, kAXRoleAttribute).value as? String == kAXWindowRole,
+            let id = BackgroundEvents.nativeWindowID(owner), id != mapping.id,
+            let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+            let sibling = rows.lazy.compactMap(Self.row).first(where: { $0.id == id }),
+            sibling.pid == pid
+        else { return nil }
+        return sibling
+    }
+
     static func row(_ raw: [String: Any]) -> NativeInputWindowHit.PublicWindow? {
         catalogueWindow(raw)?.mapping
     }

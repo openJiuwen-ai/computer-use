@@ -39,6 +39,7 @@ pub(crate) struct ReadableNode {
     pub(crate) toggle_slot: Option<&'static str>,
     pub(crate) glyph: Option<&'static str>,
     pub(crate) notes_only: bool,
+    pub(crate) zero_width_space: bool,
     pub(crate) visual_row: Vec<NodeId>,
 }
 
@@ -53,6 +54,8 @@ pub(crate) struct ReadableHeading {
 
 #[derive(Debug, Default)]
 pub(crate) struct ReadablePlan {
+    pub(crate) window_frame_close: Option<NodeId>,
+    pub(crate) application_menu_bar: bool,
     pub(crate) nodes: Vec<(NodeId, ReadableNode)>,
     pub(crate) headings: Vec<(BlockId, ReadableHeading)>,
     style_index: HashMap<NodeId, usize>,
@@ -88,7 +91,7 @@ fn identifier(value: &Value) -> bool {
 }
 
 fn glyph(role: &str, value: &Value) -> Option<&'static str> {
-    if !matches!(role, "checkBox" | "radioButton") { return None; }
+    if !matches!(role, "checkBox" | "switch" | "radioButton") { return None; }
     if role == "checkBox" && value.as_str() == Some("mixed") { return Some("[-]"); }
     let enabled = match value {
         Value::Bool(value) => *value,
@@ -139,6 +142,50 @@ fn form_refs(projection: &Projection, interface: &GeometricPlan) -> Result<HashS
     Ok(refs)
 }
 
+fn zero_width_space(atom: &Atom, node: &ProjectionNode) -> bool {
+    let [slot] = atom.slots.as_slice() else { return false };
+    role(node) == "staticText" && node.children.is_empty() && atom.states.is_empty()
+        && !atom.actions_unavailable && !atom.coverage.partial() && !atom.coverage.unexpanded_menu
+        && atom.declarations.is_empty() && slot.placement != Placement::Block && !slot.has_preview()
+        && matches!(slot.key.as_str(), "name" | "value") && slot.value.as_str() == Some("\u{200b}")
+}
+
+/// Describe only the objects the current AX view lists. This observation does
+/// not decide whether the application is finished loading or needs another read.
+fn window_frame_close(projection: &Projection, listed: &[NodeId]) -> Option<NodeId> {
+    let [root_id] = projection.roots.as_slice() else { return None };
+    let root = projection.node(*root_id)?;
+    if !matches!(role(root), "window" | "sheet" | "dialog") || crate::geometric::truth(root.field("blockedBy")) {
+        return None;
+    }
+    let mut close = None;
+    for &id in listed {
+        if id == *root_id {
+            continue;
+        }
+        let member = projection.node(id)?;
+        if member.parent != Some(*root_id) {
+            return None;
+        }
+        match (role(member), member.field("subrole").and_then(Value::as_str)) {
+            ("button", Some("close")) => {
+                if close.is_some()
+                    || member.field("enabled").and_then(Value::as_bool) != Some(true)
+                    || crate::geometric::truth(member.field("blockedBy"))
+                    || member.field("capabilities")?.get("click")?.as_str() != Some("available")
+                {
+                    return None;
+                }
+                close = Some(id);
+            }
+            ("button", Some("minimize" | "zoom" | "fullscreen")) => {}
+            ("staticText", _) if root.field("titleRef").and_then(Value::as_str) == Some(member.reference.as_str()) => {}
+            _ => return None,
+        }
+    }
+    close
+}
+
 fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomPlan) -> Result<ReadablePlan> {
     let form = form_refs(projection, interface)?;
     let mut output = ReadablePlan::default();
@@ -146,7 +193,7 @@ fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomP
         let atom = atom(atoms, *reference)?;
         let node = node(projection, *reference)?;
         let role = role(node);
-        let glyph = atom.slots.iter().find(|slot| slot.key == "value").and_then(|slot| glyph(role, &slot.value));
+        let glyph = atom.slots.iter().find(|slot| slot.key == "value").and_then(|slot| glyph(crate::render::lines::value_role(node), &slot.value));
         let mut note_slots: Vec<_> = atom.slots.iter().filter(|slot| form.contains(reference)
             && matches!(slot.key.as_str(), "name" | "value") && matches!(role, "staticText" | "image")
             && identifier(&slot.value)).map(|slot| slot.key.clone()).collect();
@@ -161,11 +208,13 @@ fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomP
             && action.source == *reference
             && matches!(action.record.get("kind").and_then(Value::as_str), Some("raise" | "increment" | "decrement")))
             .map(|action| action.catalogue_index).collect();
-        if note_slots.is_empty() && block_slots.is_empty() && note_actions.is_empty() && glyph.is_none() { continue; }
+        let zero_width_space = atoms.focused != Some(*reference) && zero_width_space(atom, node);
+        if note_slots.is_empty() && block_slots.is_empty() && note_actions.is_empty() && glyph.is_none()
+            && !zero_width_space { continue; }
         let notes_only = captions && passive(atom, node, &note_slots);
         *output.style(*reference) = ReadableNode {
             note_slots, block_slots, note_actions, toggle_slot: glyph.map(|_| "value"),
-            glyph, notes_only, visual_row: Vec::new(),
+            glyph, notes_only, zero_width_space, visual_row: Vec::new(),
         };
     }
     Ok(output)
@@ -286,6 +335,7 @@ pub(crate) fn plan(
 ) -> Result<ReadablePlan> {
     require_source(projection, interface, atoms)?;
     let mut output = node_styles(projection, interface, atoms)?;
+    output.window_frame_close = window_frame_close(projection, &interface.target_refs);
     headings(projection, interface, sharing, &mut output)?;
     explanations(projection, interface, atoms, sharing, &mut output)?;
     Ok(output)

@@ -4,10 +4,11 @@
 
 use std::{collections::{HashMap, HashSet}, sync::Arc};
 
-use super::value::Value;
+use super::{compact::ViewportNote, value::Value};
 
 #[path = "diff/signature.rs"]
 mod signature;
+pub(crate) mod visible;
 
 #[path = "diff/prepared.rs"]
 mod prepared;
@@ -18,6 +19,7 @@ pub(crate) use signature::{python_is_printable, python_str_repr, sha256, Signatu
 pub(crate) type Scope = Vec<Option<String>>;
 pub(crate) type RootContexts = HashMap<String, Vec<(String, String)>>;
 pub(crate) type Bindings = HashMap<String, String>;
+pub(crate) type LayoutOrders = HashMap<String, Vec<String>>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ComparisonNode {
@@ -26,6 +28,8 @@ pub(crate) struct ComparisonNode {
     pub depth: i64,
     pub signature: String,
     pub content: String,
+    pub coverage: Option<String>,
+    pub action_catalogue_complete: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,6 +46,12 @@ pub(crate) struct ComparisonTree {
     pub options: DisplayOptions,
     pub root_contexts: RootContexts,
     pub versions: HashMap<String, Option<String>>,
+    pub layout_orders: LayoutOrders,
+    pub viewport_columns: HashMap<String, String>,
+    pub viewport_notes: HashMap<String, Vec<ViewportNote>>,
+    pub reading_predecessors: HashMap<String, Option<String>>,
+    pub model_notes: Arc<Vec<(String, String)>>,
+    pub visible_lines: Option<Vec<String>>,
     pub failed: bool,
 }
 
@@ -52,7 +62,6 @@ pub(crate) struct ComparisonDocument {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ContextNode {
-    pub partial: bool,
     pub anonymous_group_or_cell: bool,
     pub static_text_or_heading: bool,
     pub label_targets: Vec<String>,
@@ -74,11 +83,7 @@ impl ContextNode {
             items.iter().map(|value| value.as_str().map(str::to_owned).ok_or(InvalidContext(name))).collect()
         };
         let role = get("role").and_then(Value::as_str);
-        let partial = get("partialReason").is_some_and(|value| !matches!(value, Value::Null))
-            || truth(get("childOmissions")) || get("nextChildOffset").is_some()
-            || child_count_less(get("childrenRead"), get("childCount"))?;
         Ok(Self {
-            partial,
             anonymous_group_or_cell: matches!(role, Some("group" | "cell"))
                 && !truth(get("name")) && !truth(get("description")),
             static_text_or_heading: matches!(role, Some("staticText" | "heading")),
@@ -103,35 +108,6 @@ fn truth(value: Option<&Value>) -> bool {
     }
 }
 
-fn child_count_less(left: Option<&Value>, right: Option<&Value>) -> Result<bool, InvalidContext> {
-    fn integer<'a>(value: Option<&'a Value>, name: &'static str) -> Result<std::borrow::Cow<'a, str>, InvalidContext> {
-        use std::borrow::Cow::{Borrowed, Owned};
-        match value {
-            None | Some(Value::Bool(false)) => Ok(Borrowed("0")),
-            Some(Value::Bool(true)) => Ok(Borrowed("1")),
-            Some(Value::Int(value)) => Ok(Owned(value.to_string())),
-            Some(Value::BigInt(value)) => Ok(Borrowed(value)),
-            _ => Err(InvalidContext(name)),
-        }
-    }
-    if let (Some(Value::Int(left)), Some(Value::Int(right))) = (left, right) {
-        return Ok(left < right);
-    }
-    let left = integer(left, "childrenRead")?;
-    let right = integer(right, "childCount")?;
-    let left_abs = left.trim_start_matches('-');
-    let right_abs = right.trim_start_matches('-');
-    let left_negative = left.len() != left_abs.len();
-    let right_negative = right.len() != right_abs.len();
-    let magnitude = left_abs.len().cmp(&right_abs.len()).then_with(|| left_abs.cmp(right_abs));
-    Ok(match (left_negative, right_negative) {
-        (true, false) => true,
-        (false, true) => false,
-        (true, true) => magnitude.is_gt(),
-        (false, false) => magnitude.is_lt(),
-    })
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct DisplayRoot {
     pub reference: String,
@@ -140,6 +116,8 @@ pub(crate) struct DisplayRoot {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CurrentTree {
+    /// Currently captured notes omitted by the document-wide excerpt budget.
+    pub hidden_notes: HashSet<String>,
     pub comparison: Arc<ComparisonTree>,
     /// One context row per comparison node, in the same display order.
     pub context: Vec<ContextNode>,
@@ -234,12 +212,82 @@ impl Change {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LayoutOrderChange {
+    pub owner: String,
+    pub removed: Vec<String>,
+    /// Each run is placed after a retained anchor, or at the start of the scope.
+    pub placements: Vec<(Option<String>, Vec<String>)>,
+}
+
+impl LayoutOrderChange {
+    fn between(owner: &str, before: &[String], after: &[String]) -> Self {
+        let ranks: HashMap<_, _> = before.iter().enumerate().map(|(index, reference)| (reference, index)).collect();
+        let mut parents = vec![None; after.len()];
+        let mut tails = Vec::<(usize, usize)>::new();
+        for (index, reference) in after.iter().enumerate() {
+            let Some(&rank) = ranks.get(reference) else { continue };
+            let length = tails.partition_point(|(tail, _)| *tail < rank);
+            parents[index] = length.checked_sub(1).map(|previous| tails[previous].1);
+            if length == tails.len() {
+                tails.push((rank, index));
+            } else {
+                tails[length] = (rank, index);
+            }
+        }
+        // A longest subsequence retains as many stable anchors as possible.
+        // Moving the remaining runs after those anchors reconstructs the scope.
+        let mut retained = vec![false; after.len()];
+        let mut tail = tails.last().map(|(_, index)| *index);
+        while let Some(index) = tail {
+            retained[index] = true;
+            tail = parents[index];
+        }
+        let mut begin = 0;
+        let mut placements = Vec::new();
+        for end in (0..after.len()).filter(|&index| retained[index]).chain([after.len()]) {
+            if begin < end {
+                let anchor = begin.checked_sub(1).map(|index| after[index].clone());
+                placements.push((anchor, after[begin..end].to_vec()));
+            }
+            begin = end + 1;
+        }
+        let current: HashSet<_> = after.iter().collect();
+        let removed = before.iter().filter(|reference| !current.contains(reference)).cloned().collect();
+        Self { owner: owner.to_owned(), removed, placements }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TreeDelta {
     changes: Vec<(String, Change)>,
     by_ref: HashMap<String, Change>,
+    pub hunks: Option<Vec<visible::Hunk>>,
+    pub renumbered: Vec<(String, String)>,
     pub missing: Vec<String>,
     pub context: HashSet<String>,
     pub expanded: HashSet<String>,
+    pub coverage_changed: HashSet<String>,
+    pub layout_changed: Vec<LayoutOrderChange>,
+    pub viewport_columns_changed: Vec<(String, Option<String>)>,
+    pub viewport_notes: HashMap<String, Vec<ViewportChange>>,
+    pub reading_changed: HashSet<String>,
+    pub note_changes: Vec<String>,
+    pub action_catalogue_completed: HashSet<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ViewportChange {
+    Updated(ViewportNote),
+    Removed(ViewportNote),
+}
+
+impl ViewportChange {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Updated(note) => note.text(),
+            Self::Removed(note) => note.removed_text(),
+        }
+    }
 }
 
 impl TreeDelta {
@@ -250,7 +298,7 @@ impl TreeDelta {
         expanded: HashSet<String>,
     ) -> Self {
         let by_ref = changes.iter().cloned().collect();
-        Self { changes, by_ref, missing, context, expanded }
+        Self { changes, by_ref, missing, context, expanded, ..Self::default() }
     }
 
     pub(crate) fn changes(&self) -> &[(String, Change)] {
@@ -361,29 +409,91 @@ struct WorkingDelta<'a> {
     display: &'a CurrentTree,
     new: NodeIndex<'a>,
     changes: OrderedChanges<'a>,
+    hunks: Option<Vec<visible::Hunk>>,
+    renumbered: Vec<(String, String)>,
     missing: Vec<&'a str>,
     context: HashSet<&'a str>,
     expanded: HashSet<&'a str>,
+    coverage_changed: HashSet<&'a str>,
+    layout_changed: Vec<LayoutOrderChange>,
+    viewport_columns_changed: Vec<(String, Option<String>)>,
+    viewport_notes: HashMap<String, Vec<ViewportChange>>,
+    reading_changed: HashSet<String>,
+    note_changes: Vec<String>,
+    action_catalogue_completed: HashSet<&'a str>,
 }
 
 impl WorkingDelta<'_> {
     fn has_changes(&self) -> bool {
-        !self.changes.entries.is_empty() || !self.missing.is_empty()
+        self.hunks.as_ref().is_some_and(|h| !h.is_empty()) || !self.renumbered.is_empty() || !self.changes.entries.is_empty() || !self.missing.is_empty() ||
+            !self.layout_changed.is_empty() || !self.viewport_columns_changed.is_empty() || !self.viewport_notes.is_empty() || !self.note_changes.is_empty() || !self.reading_changed.is_empty()
     }
 
     fn finish(self) -> TreeDelta {
-        TreeDelta::new(
+        let mut delta = TreeDelta::new(
             self.changes.entries.into_iter().map(|(reference, change)| (reference.to_owned(), change)).collect(),
             self.missing.into_iter().map(str::to_owned).collect(),
             self.context.into_iter().map(str::to_owned).collect(),
             self.expanded.into_iter().map(str::to_owned).collect(),
-        )
+        );
+        delta.coverage_changed = self.coverage_changed.into_iter().map(str::to_owned).collect();
+        delta.hunks = self.hunks;
+        delta.renumbered = self.renumbered;
+        delta.layout_changed = self.layout_changed;
+        delta.viewport_columns_changed = self.viewport_columns_changed;
+        delta.viewport_notes = self.viewport_notes;
+        delta.note_changes = self.note_changes;
+        delta.reading_changed = self.reading_changed;
+        delta.action_catalogue_completed = self.action_catalogue_completed.into_iter().map(str::to_owned).collect();
+        delta
     }
 }
 
 #[cfg(test)]
 #[path = "diff/tests.rs"]
 mod tests;
+
+fn compare_model_notes(before: &[(String, String)], display: &CurrentTree) -> Vec<String> {
+    let after = display.comparison.model_notes.as_slice();
+    if before == after { return Vec::new(); }
+    let previous: HashMap<_, _> = before.iter().map(|(key, text)| (key, text)).collect();
+    let current: HashSet<_> = after.iter().map(|(key, _)| key).collect();
+    let changed = after.iter()
+        .filter(|(key, text)| previous.get(key) != Some(&text))
+        .map(|(_, text)| text.clone());
+    let removed = before.iter()
+        .filter(|(key, _)| {
+            key != crate::render::OVERFLOW_NOTE && !current.contains(key) && !display.hidden_notes.contains(key)
+        })
+        .map(|(key, _)| format!("{key}: no longer reported."));
+    changed.chain(removed).collect()
+}
+
+fn compare_viewport_notes(
+    before: &ComparisonTree, after: &ComparisonTree, visible: &NodeIndex<'_>,
+) -> HashMap<String, Vec<ViewportChange>> {
+    let mut changes = HashMap::new();
+    for (root, current) in &after.viewport_notes {
+        let previous = before.viewport_notes.get(root).map_or(&[][..], Vec::as_slice);
+        if previous == current {
+            continue;
+        }
+        let previous_by_owner: HashMap<_, _> = previous.iter().map(|note| (note.owner.as_str(), note)).collect();
+        let current_owners: HashSet<_> = current.iter().map(|note| note.owner.as_str()).collect();
+        let updates: Vec<_> = current.iter()
+            .filter(|note| previous_by_owner.get(note.owner.as_str()).copied() != Some(note))
+            .cloned().map(ViewportChange::Updated)
+            .chain(previous.iter().filter(|note| {
+                let owner = note.owner.as_str();
+                visible.contains_key(owner) && !current_owners.contains(owner)
+            }).cloned().map(ViewportChange::Removed))
+            .collect();
+        if !updates.is_empty() {
+            changes.insert(root.clone(), updates);
+        }
+    }
+    changes
+}
 
 fn compare<'a>(
     before: &'a ComparisonTree,
@@ -392,15 +502,41 @@ fn compare<'a>(
     new: NodeIndex<'a>,
 ) -> WorkingDelta<'a> {
     let after = &display.comparison;
+    let viewport_notes = compare_viewport_notes(before, after, &new);
     let mut changes = OrderedChanges::new();
     let mut context = HashSet::new();
     let mut expanded = HashSet::new();
+    let mut coverage_changed = HashSet::new();
+    let mut layout_changed = Vec::new();
+    let mut viewport_columns_changed = Vec::new();
+    let mut action_catalogue_completed = HashSet::new();
     let kind = |reference: &str| {
         if old.contains_key(reference) { Change::Modified } else { Change::Added }
     };
     for node in &after.nodes {
-        if old.get(node.reference.as_str()).map(|index| &before.nodes[*index]) != Some(node) {
+        let previous = old.get(node.reference.as_str()).map(|index| &before.nodes[*index]);
+        if previous != Some(node) {
             changes.insert(&node.reference, kind(&node.reference));
+            if previous.is_some_and(|previous| previous.coverage != node.coverage) {
+                coverage_changed.insert(node.reference.as_str());
+            }
+            if node.action_catalogue_complete == Some(true)
+                && previous.is_some_and(|previous| previous.action_catalogue_complete == Some(false))
+            {
+                action_catalogue_completed.insert(node.reference.as_str());
+            }
+        }
+        if previous.is_some() {
+            let reference = node.reference.as_str();
+            let previous_order = before.layout_orders.get(reference).map(Vec::as_slice).unwrap_or_default();
+            let current_order = after.layout_orders.get(reference).map(Vec::as_slice).unwrap_or_default();
+            if previous_order != current_order {
+                layout_changed.push(LayoutOrderChange::between(reference, previous_order, current_order));
+            }
+            let current_columns = after.viewport_columns.get(reference);
+            if before.viewport_columns.get(reference) != current_columns {
+                viewport_columns_changed.push((reference.to_owned(), current_columns.cloned()));
+            }
         }
     }
     let missing: Vec<_> = before.nodes.iter().map(|node| node.reference.as_str())
@@ -440,12 +576,9 @@ fn compare<'a>(
     }
 
     let mut children: Vec<Vec<&str>> = vec![Vec::new(); after.nodes.len()];
-    for (node, facts) in after.nodes.iter().zip(&display.context) {
+    for node in &after.nodes {
         if let Some(parent) = &node.parent {
             children[new[parent.as_str()]].push(&node.reference);
-        }
-        if facts.partial {
-            context.insert(&node.reference);
         }
     }
     let mut pending = Vec::new();
@@ -479,7 +612,87 @@ fn compare<'a>(
             parent = before.nodes[old[reference]].parent.as_deref();
         }
     }
-    WorkingDelta { display, new, changes, missing, context, expanded }
+    WorkingDelta {
+        display, new, changes, missing, context, expanded, coverage_changed, layout_changed,
+        hunks: None, renumbered: Vec::new(),
+        viewport_columns_changed, viewport_notes, action_catalogue_completed,
+        reading_changed: before.reading_predecessors.keys().chain(after.reading_predecessors.keys())
+            .filter(|id| before.reading_predecessors.get(*id) != after.reading_predecessors.get(*id))
+            .cloned().collect(),
+        note_changes: compare_model_notes(&before.model_notes, display),
+    }
+}
+
+fn unique_binding_owners(bindings: &Bindings) -> HashMap<&str, Option<&str>> {
+    let mut owners = HashMap::new();
+    for (id, target) in bindings {
+        if !target.is_empty() {
+            owners.entry(target.as_str()).and_modify(|owner| *owner = None).or_insert(Some(id.as_str()));
+        }
+    }
+    owners
+}
+
+// Physical rows own presentation. Object evidence only supplements information
+// that text cannot convey (binding lifetime and collection coverage).
+fn compare_visible<'a>(
+    before: &'a ComparisonTree, display: &'a CurrentTree, old: NodeIndex<'a>, new: NodeIndex<'a>,
+    lines: (&[String], &[String]), refs: (&Bindings, &Bindings),
+) -> WorkingDelta<'a> {
+    let after = &display.comparison;
+    let mut changes = OrderedChanges::new();
+    let mut coverage_changed = HashSet::new();
+    let mut action_catalogue_completed = HashSet::new();
+    let (previous_refs, current_refs) = refs;
+    // A display alias belongs to a native binding for the session. Match only
+    // unique bindings in this scope, including after restoring a detached baseline.
+    let mut originals = None;
+    let mut renumbered = Vec::new();
+    let mut paired = HashSet::new();
+    for node in &after.nodes {
+        let id = node.reference.as_str();
+        if let Some(index) = old.get(id) {
+            let prior = &before.nodes[*index];
+            if prior.coverage != node.coverage {
+                changes.insert(id, Change::Modified);
+                coverage_changed.insert(id);
+            }
+            if prior.action_catalogue_complete == Some(false) && node.action_catalogue_complete == Some(true) {
+                changes.insert(id, Change::Modified);
+                action_catalogue_completed.insert(id);
+            }
+        } else if !previous_refs.contains_key(id) {
+            let (prior, current) = originals.get_or_insert_with(|| {
+                (unique_binding_owners(previous_refs), unique_binding_owners(current_refs))
+            });
+            let target = current_refs[id].as_str();
+            if let Some(Some(previous)) = prior.get(target) {
+                if current.get(target) == Some(&Some(id)) && old.contains_key(previous)
+                    && !current_refs.contains_key(*previous)
+                {
+                    paired.insert(*previous);
+                    renumbered.push(((*previous).to_owned(), id.to_owned()));
+                }
+            }
+        }
+    }
+    let missing: Vec<_> = before.nodes.iter().map(|n| n.reference.as_str())
+        .filter(|id| !new.contains_key(id) && !paired.contains(id)).collect();
+    let mut context = HashSet::new();
+    for id in &missing {
+        let mut parent = before.nodes[old[id]].parent.as_deref();
+        while let Some(p) = parent {
+            if new.contains_key(p) { context.insert(p); break; }
+            parent = before.nodes[old[p]].parent.as_deref();
+        }
+    }
+    WorkingDelta {
+        display, viewport_notes: compare_viewport_notes(before, after, &new), new, changes, missing,
+        context, expanded: Default::default(), coverage_changed, action_catalogue_completed,
+        hunks: Some(visible::between(lines.0, lines.1)), renumbered, reading_changed: Default::default(),
+        note_changes: compare_model_notes(&before.model_notes, display),
+        layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
+    }
 }
 
 fn relationships<'a>(tree: &WorkingDelta<'a>) -> Vec<Vec<&'a str>> {
@@ -523,6 +736,7 @@ fn related_context<'a>(deltas: &mut [Option<WorkingDelta<'a>>]) {
             edges.push(Vec::new());
             continue;
         };
+        if delta.hunks.is_some() { edges.push(Vec::new()); continue; }
         for reference in delta.new.keys() {
             locations.entry(reference).and_modify(|value| *value = None).or_insert(Some(index));
         }
@@ -629,10 +843,19 @@ pub(crate) fn plan_document_diff_trees(
             deltas.push(None);
             continue;
         }
-        if comparison.nodes.len() != display.context.len() {
+        if comparison.visible_lines.is_none() && comparison.nodes.len() != display.context.len() {
             return Err(ContextRowMismatch { tree, nodes: comparison.nodes.len(), rows: display.context.len() });
         }
-        deltas.push(Some(compare(old, display, previous, current)));
+        match (&old.visible_lines, &comparison.visible_lines) {
+            (Some(left), Some(right)) if old.options == comparison.options && !old.nodes.first()
+                .zip(comparison.nodes.first()).is_some_and(|(a, b)| a.depth != b.depth) => {
+                deltas.push(Some(compare_visible(
+                    old, display, previous, current, (left, right), (previous_refs, current_refs),
+                )));
+            }
+            (None, None) => deltas.push(Some(compare(old, display, previous, current))),
+            _ => deltas.push(None),
+        }
     }
     if deltas.iter().all(Option::is_none) {
         return Ok(DeltaPlan::full(Reason::NewOrReplacedNativeScope));

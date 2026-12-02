@@ -66,9 +66,9 @@ fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     assert_eq!(declaration.fields.len(), 1);
     assert_eq!(declaration.fields[0].refs, [NodeId(1), NodeId(2)]);
     assert_eq!(declaration.fields[0].source_slots[1].1.facts[0].key.source, NodeId(2));
-    assert_eq!(declaration.actions.len(), 1);
-    assert_eq!(declaration.actions[0].refs, [NodeId(1), NodeId(2)]);
-    assert_eq!(result.omitted_actions[&NodeId(2)], HashSet::from([0]));
+    assert!(declaration.actions.is_empty());
+    assert!(result.omitted_actions.is_empty());
+    assert_eq!(atoms.atoms[&NodeId(1)].actions[0].source, NodeId(1));
     assert_eq!(atoms.atoms[&NodeId(2)].actions[0].source, NodeId(2));
 
     *snapshot.observation.get_mut("issues").unwrap() = json(r#"[

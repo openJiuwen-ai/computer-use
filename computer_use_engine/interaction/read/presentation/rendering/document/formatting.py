@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Generate full or incremental text at the final presentation boundary."""
@@ -45,7 +44,7 @@ def format_document(
         public_api: Whether continuation hints use Python API call syntax.
 
     Returns:
-        Full text or a contextual diff with all current summaries and continuation hints.
+        Full text or a contextual diff with bounded compact notes and continuation hints.
     """
     full_parts: list[str] = []
     diff_parts: list[str] = []
@@ -63,6 +62,7 @@ def format_document(
                 directories.append(directory)
                 payloads.append(rendered["capturedContentPayload"])
     tree_index = 0
+    used_note_lines = 0
     for position, part in enumerate(document.parts):
         if not isinstance(part, DisplayTree):
             retained, roots = separate_details(part, snapshots)
@@ -77,7 +77,9 @@ def format_document(
         if incremental and not isinstance(plan, RustDeltaPlan):
             raise ValueError("Accessibility tree requires its structured delivery plan")
         handle = plan.handle if isinstance(plan, RustDeltaPlan) else None
-        output, part_refreshed = rendered.handle.part(part.indent, part.details, handle, tree_index)
+        output, part_refreshed, used_note_lines = rendered.handle.part(
+            part.indent, part.details, handle, tree_index, used_note_lines
+        )
         (diff_parts if incremental else full_parts).append(output)
         refreshed |= part_refreshed
         tree_index += 1

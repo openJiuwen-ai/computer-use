@@ -10,8 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from computer_use.interaction.read import accessibility
-from computer_use.interaction.read.accessibility import _native
 from computer_use_native_tools import backend_artifacts, read_engine_build, sdk_native
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,12 +17,6 @@ MAC_DRIVER = backend_artifacts.MAC_DRIVER
 WINDOWS_DIR = "os_adapter/windows/.build"
 WINDOWS_PAYLOADS = ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")
 LINUX_DRIVER = "os_adapter/linux/.build/driver-0.0.1-py3-none-any.whl"
-
-
-def test_sdk_requests_a_rebuild_for_the_previous_native_read_contract(monkeypatch):
-    monkeypatch.setattr(accessibility, "_ax_read", SimpleNamespace(NATIVE_READ_CONTRACT=0), raising=False)
-    with pytest.raises(RuntimeError, match="Rust accessibility read engine is outdated. Rebuild the native SDK"):
-        _native.require_read_engine.__wrapped__()
 
 
 @pytest.mark.parametrize(

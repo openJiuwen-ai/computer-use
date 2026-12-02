@@ -22,7 +22,7 @@ from computer_use.session.operations import OperationDeadlineExceeded
 from .menus import remember_menu
 from .publication import capture_header, publish, related_focus_summary, tree_document
 from .related import window_lifecycle
-from .window_parts import WindowPart, _collection_gap, _gap_line
+from .window_parts import WindowPart, _collection_gap, _gap_line, _part_gap_lines
 
 
 def displayed_members(batch):
@@ -66,7 +66,7 @@ class RenderedWindowTrees:
 
 def render_members(controller, ui, request, batch, displayed_parts, pixels, launch, render, presentation_control):
     instance = instance_state(ui)
-    related, view = request.related, request.view
+    related = request.related
     window_family_only = related is not None and related.window_family_only
     directory, plan = batch.scope.directory, batch.plan
     collection_gaps, supplemental = batch.gaps, batch.supplemental
@@ -85,13 +85,8 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
         {id(part) for _, part in displayed_parts if part.identity not in current_identities}
         if has_current_capture else set()
     )
-    delivered_gaps = tuple(
-        (part.source.directory, part.gaps)
-        for _, part in displayed_parts
-        if view != "image" and part.tree is not None and part.source is not None
-    )
     header = capture_header(
-        controller, ui, directory, parts=displayed_parts, delivered_gaps=delivered_gaps,
+        controller, ui, directory, parts=displayed_parts,
         image_windows=included_images,
     )
     lines.insert(0, DisplayText("interface_header", (header,)))
@@ -112,6 +107,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
     else:
         lines.append("Tree: not requested")
     recovery_prefix = 0
+    reported_directory_reasons = set(header.directory_gaps)
     capture_statuses = []
     for key, part in displayed_parts:
         ref = controller.interfaces.windows.reference(
@@ -251,7 +247,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                         "presentation", "observation_incomplete",
                         f"Window {ref}: its captured menu tree was not prepared within the original budget.",
                     ))
-        lines += [_gap_line(gap, concise=True) for gap in part.gaps]
+        lines.extend(_part_gap_lines(part, directory, reported_directory_reasons, window_ref=ref))
         if part.image is not None:
             from computer_use.protocol.captures import capture_metadata
 

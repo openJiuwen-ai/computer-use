@@ -157,7 +157,6 @@ pub(crate) struct CompressionEvidence {
     pub(crate) complete_text: HashSet<FactKey>,
     pub(crate) complete_descriptions: HashSet<FactKey>,
     pub(crate) provider_wrappers: HashSet<NodeId>,
-    pub(crate) coincident_groups: HashSet<NodeId>,
     pub(crate) unlabelled_groups: HashSet<NodeId>,
     pub(crate) complete_children: HashMap<NodeId, Vec<NodeId>>,
     pub(crate) incomplete_children: HashSet<NodeId>,
@@ -229,6 +228,35 @@ pub(crate) struct FieldDeclaration {
 }
 
 impl ProjectionNode {
+    pub(crate) fn disclosure_state(&self) -> Option<&'static str> {
+        if let Some(label) = self.field("expandCollapseState").and_then(Value::as_str) {
+            return match label {
+                "expanded" => Some("expanded"),
+                "collapsed" => Some("collapsed"),
+                "partial" => Some("partially expanded"),
+                "leaf" => Some("leaf"),
+                _ => None,
+            };
+        }
+        let label = |open| if open { "expanded" } else { "collapsed" };
+        let role = self.field("role").and_then(Value::as_str);
+        let expandable = self.field("expandable").and_then(Value::as_bool) == Some(true);
+        let row = matches!(role, Some("row" | "disclosureTriangle"));
+        if let Some(reported) = self.field("expanded") {
+            let expanded = reported.as_bool()?;
+            if expanded || expandable || row || matches!(role, Some("menuButton" | "popUpButton" | "comboBox")) {
+                return Some(label(expanded));
+            }
+            let menu_action = self.field("actions").and_then(Value::as_seq).is_some_and(|actions| {
+                actions.iter().any(|action| action.get("kind").and_then(Value::as_str) == Some("show_menu")
+                    && action.get("target").and_then(Value::as_seq).is_none_or(|path| path.is_empty()))
+            });
+            return menu_action.then_some(label(expanded));
+        }
+        let disclosing = self.field("disclosing").and_then(Value::as_bool);
+        disclosing.filter(|open| expandable || row && *open).map(label)
+    }
+
     pub(crate) fn field(&self, name: &str) -> Option<&Value> {
         field(&self.fields, name)
     }

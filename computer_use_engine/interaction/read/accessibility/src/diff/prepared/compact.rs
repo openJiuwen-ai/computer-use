@@ -5,12 +5,13 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    compare_rows, covers_selection, pair, sequence, ComparisonEvidence, ComparisonRoot, CurrentTree, Digest,
-    DisplayOptions, InvalidPreparedComparison, Projection, Result, Scope, Signatures, Value,
+    anchored_region, compare_rows, covers_selection, pair, sequence, ComparisonEvidence, ComparisonRoot, CurrentTree, Digest,
+    DisplayOptions, InvalidPreparedComparison, LayoutOrders, Projection, Result, Scope, Signatures, Value,
 };
 use crate::{
     accounting::inactive_selection_intervals,
     capture::PreparedCapture,
+    collections::CollectionDocument,
     compact::{CompactBranch, CompactRoot},
     content::MemberMode,
     delivery_budget::DeliveryBudget,
@@ -52,17 +53,17 @@ fn keys(interface: &GeometricPlan, ids: &[BlockId]) -> Result<Value> {
     Ok(Value::Seq(ids.iter().map(|id| block_key(interface, *id).map(string)).collect::<Result<_>>()?))
 }
 
-fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, budget: &mut DeliveryBudget<'_>) -> Result<()> {
-    enum Visit { Enter(BlockId), Exit(BlockId) }
+fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, orders: &mut LayoutOrders, budget: &mut DeliveryBudget<'_>) -> Result<()> {
+    enum Visit { Enter(BlockId, Option<NodeId>), Exit(BlockId) }
     let interface = &root.interface;
     let projection = &root.projection;
     let patterns: HashMap<_, _> = interface.geometric_patterns.iter().map(|pattern| (pattern.owner, pattern)).collect();
     let mut path = Vec::new();
     let mut active = HashSet::new();
-    let mut pending: Vec<_> = interface.roots.iter().rev().copied().map(Visit::Enter).collect();
+    let mut pending: Vec<_> = interface.roots.iter().rev().map(|id| Visit::Enter(*id, None)).collect();
     while let Some(visit) = pending.pop() {
-        let id = match visit {
-            Visit::Enter(id) => id,
+        let (id, owner) = match visit {
+            Visit::Enter(id, owner) => (id, owner),
             Visit::Exit(id) => {
                 path.pop();
                 active.remove(&id);
@@ -70,18 +71,31 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, budge
             }
         };
         budget.step()?;
-        if !active.insert(id) { return Err(InvalidPreparedComparison::Evidence("cyclic comparison layout")); }
         let block = interface.block(id).ok_or(InvalidPreparedComparison::Evidence("comparison layout block"))?;
+        if block.primary_ref.is_some_and(|id| root.represented_by_outline_row(id)) {
+            pending.extend(block.children.iter().rev().map(|&child| Visit::Enter(child, owner)));
+            continue;
+        }
+        if !active.insert(id) { return Err(InvalidPreparedComparison::Evidence("cyclic comparison layout")); }
+        // Order is a local layout fact. Inheriting sibling lists in every
+        // descendant's signature would invalidate unrelated records.
+        if let (Some(owner), Some(child)) = (owner, block.primary_ref) {
+            orders.entry(reference(projection, owner)?.to_owned()).or_default()
+                .push(reference(projection, child)?.to_owned());
+        }
+        let synthetic = block.primary_ref.is_none();
+        let anchored = anchored_region(block.kind, synthetic, block.position.as_deref(), block.label_ref.is_some());
+        let logical_records = block.layout == "logical-records";
         let member_roles = block.member_roles.iter().map(|(id, role)| Ok(Value::Seq(vec![
             string(reference(projection, *id)?), string(role),
         ]))).collect::<Result<_>>()?;
         let mut parts = vec![
-            pair("key", string(&block.key)),
+            pair("key", if anchored { Value::Null } else { string(&block.key) }),
             pair("kind", string(block.kind)),
             pair("layout", string(block.layout)),
             pair("primary_ref", optional_reference(projection, block.primary_ref)?),
             pair("source_refs", references(projection, &block.source_refs)?),
-            pair("children", if block.primary_ref.is_none() { keys(interface, &block.children)? } else { Value::Seq(Vec::new()) }),
+            pair("children", if synthetic && !anchored && !logical_records { keys(interface, &block.children)? } else { Value::Seq(Vec::new()) }),
             pair("origin", string(block.origin)),
             pair("position", block.position.as_deref().map_or(Value::Null, string)),
             pair("label_ref", optional_reference(projection, block.label_ref)?),
@@ -95,18 +109,24 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, budge
             pair("visual_unit", if block.visual_unit { string("control") } else { Value::Null }),
             pair("column_slots", Value::Seq(block.column_slots.iter().map(|slot| slot.map_or(Value::Null, number)).collect())),
             pair("column_alignments", Value::Seq(block.column_alignments.iter().map(|alignment| string(alignment)).collect())),
+            pair("record_entry_ref", optional_reference(projection, block.record_entry_ref)?),
         ];
+        if !block.column_spans.is_empty() { parts.push(pair("column_spans", crate::geometric::columns::span_value(&block.column_spans))); }
         if let Some(pattern) = patterns.get(&id) {
-            let rows = pattern.rows.iter().map(|row| Ok(Value::Seq(vec![
-                string(&row.key), optional_reference(projection, row.reference)?, keys(interface, &row.members)?,
-                Value::Seq(row.slots.iter().copied().map(number).collect()),
-            ]))).collect::<Result<_>>()?;
             parts.extend([
                 pair("pattern_kind", string(pattern.kind)),
                 pair("pattern_columns", number(pattern.column_count)),
-                pair("pattern_rows", Value::Seq(rows)),
-                pair("pattern_remaining", keys(interface, &pattern.remaining_keys)?),
             ]);
+            if pattern.kind != "logical-cells" {
+                let rows = pattern.rows.iter().map(|row| Ok(Value::Seq(vec![
+                    string(&row.key), optional_reference(projection, row.reference)?, keys(interface, &row.members)?,
+                    Value::Seq(row.slots.iter().map(|slot| slot.map_or(Value::Null, number)).collect()),
+                ]))).collect::<Result<_>>()?;
+                parts.extend([
+                    pair("pattern_rows", Value::Seq(rows)),
+                    pair("pattern_remaining", keys(interface, &pattern.remaining_keys)?),
+                ]);
+            }
         }
         path.push(Signatures::default().value(&Value::Seq(parts)));
         let digest = sequence(&path);
@@ -114,7 +134,65 @@ fn block_signatures(root: &CompactRoot, out: &mut HashMap<String, Digest>, budge
             out.insert(reference(projection, *id)?.to_owned(), digest);
         }
         pending.push(Visit::Exit(id));
-        pending.extend(block.children.iter().rev().copied().map(Visit::Enter));
+        let owner = block.primary_ref.or(owner);
+        pending.extend(block.children.iter().rev().map(|child| Visit::Enter(*child, owner)));
+    }
+    Ok(())
+}
+
+fn viewport_table_layouts(
+    projection: &Projection, collections: &CollectionDocument, evidence: &mut ComparisonEvidence,
+) -> Result<()> {
+    let mut add = |source: NodeId, placement: Value| -> Result<()> {
+        let digest = Signatures::default().value(&placement);
+        evidence.layouts.entry(reference(projection, source)?.to_owned())
+            .and_modify(|previous| *previous = sequence(&[*previous, digest])).or_insert(digest);
+        Ok(())
+    };
+    for table in collections.tables.values().filter(|table| table.layout == "viewport-table") {
+        let owner = reference(projection, table.reference)?;
+        let headings = table.headings.iter().enumerate().map(|(i,heading)| match heading {
+            Some(h) => h.caption(projection).ok_or(InvalidPreparedComparison::Evidence("viewport table heading source")),
+            None => Ok(format!("Column {}", i+1)),
+        }).collect::<Result<Vec<_>>>()?;
+        evidence.viewport_columns.insert(owner.to_owned(), headings.join(" | "));
+        let members = table.rows.iter().map(|row| row.reference).chain(table.remaining_refs.iter().copied())
+            .map(|id| reference(projection, id).map(str::to_owned)).collect::<Result<Vec<_>>>()?;
+        evidence.layout_orders.insert(owner.to_owned(), members);
+        for row in &table.rows {
+            add(row.reference, Value::Seq(vec![string("viewport-table-row"), string(owner)]))?;
+            for cell in &row.cells {
+                add(cell.reference, Value::Seq(vec![
+                    string("viewport-table-cell"), string(owner), string(reference(projection, row.reference)?),
+                    number(cell.column), number(cell.column_span), number(cell.row_span),
+                ]))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collection_fields(root: &CompactRoot, evidence: &mut ComparisonEvidence) -> Result<()> {
+    for table in root.collections.tables.values() {
+        for detail in &table.detail_fields {
+            evidence.collection_details.entry(detail.reference).or_default().insert(detail.slot.key.clone());
+        }
+        for row in &table.rows {
+            if let Some(cell) = &row.represented_cell {
+                let fields = cell.fields.iter().map(|slot| (slot.key.clone(), slot.value.clone())).collect();
+                evidence.row_cell_fields.insert(row.reference, Value::Map(fields));
+            }
+        }
+        for run in &table.outline_level_runs {
+            let rows = &table.rows[run.rows.clone()];
+            let heading = Value::Seq(vec![
+                string(reference(&root.projection, table.reference)?),
+                number(run.level),
+            ]);
+            for row in rows {
+                evidence.outline_levels.insert(row.reference, heading.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -241,15 +319,19 @@ pub(crate) fn prepare_compact_comparison(
         let projected = root.projected();
         comparison_roots.push(ComparisonRoot {
             reference: reference_id, members, projection: projected.map(|root| root.projection.as_ref()),
+            compact: projected,
         });
-        let version = projected.map(|_| "geometric-2".to_owned());
+        let version = projected.map(|_| "geometric-4".to_owned());
         evidence.versions.insert(reference_id.to_owned(), version);
         let Some(root) = projected else { continue };
         let projection = &root.projection;
-        block_signatures(root, &mut evidence.layouts, budget)?;
+        block_signatures(root, &mut evidence.layouts, &mut evidence.layout_orders, budget)?;
+        viewport_table_layouts(projection, &root.collections, &mut evidence)?;
+        collection_fields(root, &mut evidence)?;
         readable_signatures(root, &mut evidence.readable_layouts, budget)?;
         group_signatures(root, &mut evidence.group_layouts, budget)?;
         field_signatures(root, &mut evidence.field_layouts, budget)?;
+        evidence.viewport_notes.insert(reference_id.to_owned(), root.viewport_notes.clone());
         for &id in &root.outside_window_fields {
             evidence.outside.insert(reference(projection, id)?.to_owned());
         }
@@ -309,7 +391,7 @@ mod tests {
         let mut from_records = HashMap::new();
         super::super::layout_signatures(&interface, &mut from_records).unwrap();
         let mut from_typed = HashMap::new();
-        block_signatures(root, &mut from_typed, &mut Default::default()).unwrap();
+        block_signatures(root, &mut from_typed, &mut LayoutOrders::new(), &mut Default::default()).unwrap();
         assert_eq!(from_typed, from_records);
 
         let options = DisplayOptions { compact: true, public_api: true, details: false };
@@ -317,11 +399,7 @@ mod tests {
         assert_eq!(current.comparison.nodes.len(), 1);
         assert_eq!(current.comparison.nodes[0].depth, 2);
         assert_eq!(current.roots[0].members, ["0"]);
-        let mut fields = root.projection.node(root.projection.root).unwrap().fields.clone();
-        fields.extend([
-            ("sourceRefs".to_owned(), Value::Seq(vec![string("0")])),
-            ("textSources".to_owned(), decode_json(br#"[{"sourceRef":"0","attribute":"name","field":"name","text":"Comparison fixture"}]"#).unwrap()),
-        ]);
+        let fields = root.projection.node(root.projection.root).unwrap().fields.clone();
         let expected = Signatures::default().capture_with_layout(&fields, from_records.get("0").copied());
         assert_eq!(current.comparison.nodes[0].signature, expected.0);
         assert_eq!(current.comparison.nodes[0].content, expected.1);

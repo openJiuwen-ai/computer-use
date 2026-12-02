@@ -33,3 +33,33 @@ fn overlapping_collection_issues_cannot_prove_exact_cell_placement() {
         assert_eq!(document.rejected[0].reason, reason);
     }
 }
+
+#[test]
+fn viewport_header_inference_distinguishes_unknown_and_declared_membership() {
+    for (edge, expect_table) in [
+        (None, true),
+        (Some(r#"{"kind":"column_headers","targets":[],"evidence":"candidate"}"#), true),
+        (Some(r#"{"kind":"column_headers","targets":[],"positions":[],"total":0,"evidence":"reported"}"#), false),
+        (Some(r#"{"kind":"column_headers","targets":["other"],"positions":[0],"total":1,"evidence":"reported"}"#), false),
+    ] {
+        let (projection, mut facts, geometry) = viewport_fixture(false);
+        let relations = facts.observation.get_mut("nodes").unwrap().get_mut("node1").unwrap().get_mut("relations").unwrap();
+        let Value::Map(entries) = relations else { panic!("expected table relations") };
+        entries.retain(|(key, _)| key != "column_headers");
+        if let Some(edge) = edge { entries.push(("column_headers".into(), decode(edge))); }
+        let table = &run_with_geometry(&projection, &facts, &geometry).tables[&NodeId(1)];
+        assert_eq!(table.layout == "viewport-table", expect_table);
+        if expect_table {
+            let headers: Vec<_> = table.headings.iter().flatten().map(|h| (h.reference, h.label.as_str())).collect();
+            assert_eq!(headers, [(NodeId(2), "Name"), (NodeId(4), "Size")]);
+            let mut floating = geometry.clone();
+            for id in [NodeId(2), NodeId(4)] { floating.get_mut(&id).unwrap().y = 51.; }
+            assert_eq!(run_with_geometry(&projection, &facts, &floating).tables[&NodeId(1)].layout, "table");
+            for id in ["node2", "node4"] {
+                *facts.observation.get_mut("nodes").unwrap().get_mut(id).unwrap().get_mut("role").unwrap()
+                    = Value::Text("text_field".into());
+            }
+            assert_eq!(run_with_geometry(&projection, &facts, &geometry).tables[&NodeId(1)].layout, "table");
+        }
+    }
+}

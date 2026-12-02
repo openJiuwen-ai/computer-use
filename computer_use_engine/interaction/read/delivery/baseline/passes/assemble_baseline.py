@@ -28,7 +28,9 @@ def assemble_baseline(value: BaselineInput, control: Control) -> BaselineDraft:
     observation = value.observation
     document = observation.get("document")
     if isinstance(document, DisplayDocument):
-        document = ComparisonDocument.capture(document, checkpoint=control.remaining)
+        document = ComparisonDocument.capture(
+            document, checkpoint=control.remaining, used_note_lines=observation.get("usedNoteLines", 0)
+        )
     text = observation["state"]["text"] if document is None else None
     measurement = DocumentSize(checkpoint=control.remaining)
     if isinstance(document, ComparisonDocument):

@@ -347,6 +347,10 @@ fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
     let mut result = Vec::new();
     for action in actions {
         let kind = rules::action_kind(action)?;
+        if action.get("available").and_then(Value::as_bool) == Some(false)
+            || action.get("target").and_then(Value::as_seq).is_some_and(|path| !path.is_empty()) {
+            continue;
+        }
         let invoke = kind == "invoke" && !selectable && if caps.is_some() {
             rules::click_available(node)
         } else {
@@ -355,8 +359,8 @@ fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
         let select = kind == "select" && !selectable && caps.is_none() && menu_item;
         let show_menu = kind == "show_menu" && !selectable && rules::truth(node, "pressable")
             && matches!(role, "popUpButton" | "menuButton" | "comboBox")
-            && (caps.is_none() || rules::click_available(node)
-                && !actions.iter().map(rules::action_kind).collect::<Result<Vec<_>>>()?.contains(&"invoke"));
+            && (caps.is_none() || rules::click_available(node))
+            && !actions.iter().map(rules::action_kind).collect::<Result<Vec<_>>>()?.contains(&"invoke");
         let disclose = matches!(kind, "expand" | "collapse") && rules::truth(node, "expandable") && caps.is_none();
         if invoke || select || show_menu || disclose {
             result.push(action.get("name").expect("validated action name").clone());

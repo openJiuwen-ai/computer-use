@@ -21,10 +21,17 @@ pub(super) fn python_float_repr(value: f64) -> String {
     super::super::value::decimal::float(value, true)
 }
 
-const STATE_FIELDS: [&str; 11] = [
-    "enabled", "selected", "focused", "busy", "toggleState", "expanded", "disclosing", "visible", "showing",
+const STATE_FIELDS: &[&str] = &[
+    "enabled", "selected", "focused", "busy", "toggleState", "expandCollapseState", "expanded", "disclosing", "visible", "showing",
     "modal", "_boundsOutsideWindow",
 ];
+
+const COVERAGE_FIELDS: &[&str] = &[
+    "childCount", "childrenRead", "childrenStart", "childrenEnd", "nextChildOffset", "partialReason",
+    "childOmissions", "_relationCoverage",
+];
+
+pub(super) fn is_coverage_field(key: &str) -> bool { COVERAGE_FIELDS.contains(&key) }
 
 pub(super) type Digest = [u8; 32];
 
@@ -45,7 +52,7 @@ pub(crate) fn sha256(value: &[u8]) -> Digest {
     Sha256::digest(value).into()
 }
 
-fn hex(value: Digest) -> String {
+pub(super) fn hex(value: Digest) -> String {
     let mut text = String::with_capacity(64);
     for byte in value {
         write!(text, "{byte:02x}").expect("write to string");
@@ -167,34 +174,39 @@ impl<'a> Signatures<'a> {
         }
     }
 
-    pub(crate) fn capture(&mut self, fields: &'a [(String, Value)]) -> (String, String) {
+    pub(crate) fn capture(&mut self, fields: &'a [(String, Value)]) -> (String, String, Option<String>) {
         self.capture_with_layout(fields, None)
     }
-
     pub(super) fn capture_with_layout(
         &mut self, fields: &'a [(String, Value)], layout: Option<Digest>,
-    ) -> (String, String) {
+    ) -> (String, String, Option<String>) {
         let mut pairs = Vec::with_capacity(fields.len() + usize::from(layout.is_some()));
         let mut content_count = 0;
+        let mut coverage_count = 0;
         for (key, value) in fields {
             if key == "preserveGroup" || key == "_interfaceLayout" && layout.is_some() {
                 continue;
             }
-            let content = !STATE_FIELDS.contains(&key.as_str());
-            pairs.push(((self.string(key), self.value(value)), content));
+            let coverage = COVERAGE_FIELDS.contains(&key.as_str());
+            let content = !coverage && !STATE_FIELDS.contains(&key.as_str());
+            pairs.push(((self.string(key), self.value(value)), content, coverage));
             content_count += usize::from(content);
+            coverage_count += usize::from(coverage);
         }
         if let Some(layout) = layout {
-            pairs.push(((self.string("_interfaceLayout"), layout), true));
+            pairs.push(((self.string("_interfaceLayout"), layout), true, false));
             content_count += 1;
         }
         pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let full = mapping(pairs.iter().map(|pair| pair.0), pairs.len());
+        let coverage = (coverage_count > 0).then(|| hex(mapping(
+            pairs.iter().filter_map(|(pair, _, coverage)| coverage.then_some(*pair)), coverage_count,
+        )));
         let content = if pairs.len() == content_count {
             full
         } else {
-            mapping(pairs.into_iter().filter_map(|(pair, content)| content.then_some(pair)), content_count)
+            mapping(pairs.into_iter().filter_map(|(pair, content, _)| content.then_some(pair)), content_count)
         };
-        (hex(full), hex(content))
+        (hex(full), hex(content), coverage)
     }
 }

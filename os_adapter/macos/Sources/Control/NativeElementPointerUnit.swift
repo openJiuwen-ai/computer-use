@@ -205,6 +205,7 @@ enum NativeAnchoredWheelHit {
     var member: AXUIElement? = nil
     var kind: NativePointerIntent.Kind = .click
     var singleLeftClick = false
+    var requiresPassiveCellMember = false
     var directChildDragDestination: CGPoint?
     var logicalWindow: AXUIElement? = nil
     var qtComboChoice: NativeQtComboChoice? = nil
@@ -524,24 +525,25 @@ enum NativeAnchoredWheelHit {
     }
 
     private func relatedControlHit(
-        _ hit: AXUIElement, mapping: WindowGeometry.WindowMapping, frame: CGRect, until deadline: TimeInterval
+        _ hit: AXUIElement, mapping: WindowGeometry.WindowMapping, frame: CGRect, until deadline: TimeInterval,
+        checkingCellMember: Bool = false
     ) throws -> Bool {
-        guard member == nil, logicalWindow == nil, qtComboChoice == nil, frozenGeometry == nil else { return false }
+        guard member == nil || checkingCellMember, logicalWindow == nil, qtComboChoice == nil, frozenGeometry == nil else { return false }
         func check() throws -> Bool {
             try RequestDiagnostics.checkCancellation()
             return ProcessInfo.processInfo.systemUptime < deadline
         }
         return try NativeOwnedElementHit.matches(
-            element, hit: hit, frame: frame, same: CFEqual,
+            element, hit: hit, frame: frame, allowsCellContent: singleLeftClick && kind == .click, same: CFEqual,
             role: { try check() ? AXAccess.read($0, kAXRoleAttribute).value as? String : nil },
             parent: { try check() ? AXAccess.element($0, kAXParentAttribute) : nil },
             inWindow: { try check() && inOriginalWindow($0, pid: mapping.pid) },
-            passive: { object, role in
+            passive: { object, part in
                 var names: CFArray?
                 guard try check(), AXUIElementCopyActionNames(object, &names) == .success,
                     let actions = names as? [String] else { return false }
                 // A cell may expose row focus or a writable value without owning the press.
-                if role == kAXCellRole { return !NativeRowClickReceiver.ownsPress(actions) }
+                if part == .directRowCell { return !NativeRowClickReceiver.ownsPress(actions) }
                 guard actions.allSatisfy({ [kAXShowMenuAction, "AXScrollToVisible"].contains($0) }) else { return false }
                 return try [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute].allSatisfy { key in
                     guard try check() else { return false }
@@ -586,20 +588,6 @@ enum NativeAnchoredWheelHit {
                 else { return nil }
                 return try probe(node) { AXAccess.element(node, kAXParentAttribute) }
             }, isContentRoot: { CFEqual($0, contentRoot) })
-    }
-
-    private func exactSiblingWindow(
-        _ owner: AXUIElement, mapping: WindowGeometry.WindowMapping
-    ) -> NativeInputWindowHit.PublicWindow? {
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(owner, &pid) == .success, pid == mapping.pid,
-            AXAccess.read(owner, kAXRoleAttribute).value as? String == kAXWindowRole,
-            let id = BackgroundEvents.nativeWindowID(owner), id != mapping.id,
-            let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
-            let sibling = rows.lazy.compactMap(NativeInputWindowQuery.row).first(where: { $0.id == id }),
-            sibling.pid == pid
-        else { return nil }
-        return sibling
     }
 
     private func sampleAnchoredWheel(_ viewport: NativeElementViewport, frozen: Geometry?) throws -> Sample {
@@ -895,7 +883,7 @@ enum NativeAnchoredWheelHit {
                 return cached.result.flatMap { $0.frame.contains(point) ? $0 : nil }
             }
             guard siblingWindows.count < NativeElementHitSelection.maximumSiblingCovers else { return nil }
-            let result = exactSiblingWindow(owner, mapping: mapping)
+            let result = NativeInputWindowQuery.sibling(owner, mapping: mapping)
             siblingWindows.append((owner, result))
             try RequestDiagnostics.checkCancellation()
             return result.flatMap { $0.frame.contains(point) ? $0 : nil }
@@ -1169,6 +1157,14 @@ enum NativeAnchoredWheelHit {
         }
         guard let selected else {
             throw DriverError("the selected element has no usable pointer point", code: .inputUnavailable)
+        }
+        if requiresPassiveCellMember {
+            // Apply the same ownership proof while inspecting and when rechecking
+            // the frozen point. A formerly passive member can become an editor.
+            guard singleLeftClick, selected.basis == .exactHit, let member, let hit = selected.observation.hit,
+                CFEqual(member, hit), AXAccess.read(element, kAXRoleAttribute).value as? String == kAXCellRole,
+                try relatedControlHit(hit, mapping: mapping, frame: frame, until: deadline, checkingCellMember: true)
+            else { throw DriverError("the live hit is not passive content of the original cell", code: .inputUnavailable) }
         }
         let coveredUIKitActivation = try selected.basis == .exactHit && selected.candidate.point != activation
             && confirmActivationBlocker()

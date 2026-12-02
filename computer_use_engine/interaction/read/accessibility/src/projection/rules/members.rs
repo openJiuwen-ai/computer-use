@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 use super::{
-    capabilities, disclosure, explicit_false, incomplete, layout, ordinary_control, role, same_blocking,
+    capabilities, explicit_false, incomplete, layout, ordinary_control, role, same_blocking,
     short_value, text_sources, truth, NodeId, Projection, ProjectionNode, Result, TextSource, Value, TABLE_FIELDS,
 };
 use crate::projection::remove;
@@ -235,7 +235,7 @@ impl Projection {
             || ["labelTargets", "incompleteLabelRelation", "preserveGroup", "subrole", "modal"].iter().any(|name| truth(node, name))
             || (node.field("selected").is_some() && !same_field("selected"))
             || (explicit_false(node, "enabled") && !explicit_false(owner, "enabled"))
-            || truth(node, "expandable") || truth(node, "submenu") || disclosure(node)
+            || truth(node, "expandable") || truth(node, "submenu") || node.disclosure_state().is_some()
             || ["shortcut", "menuMark", "toggleState"].iter().any(|name| node.field(name).is_some())
             || TABLE_FIELDS.iter().any(|name| node.field(name).is_some())
             || (Some(id) == self.options.focused && explicit_false(node, "focused"))

@@ -3,14 +3,32 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    alignment::{cmp, compare_keys, coordinate, Alignment, Anchor},
+    alignment::{cmp, coordinate, Alignment, Anchor},
     BlockId, Box, GeometricPlan,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ColumnSpan {
+    pub member: usize,
+    pub first: usize,
+    pub last: usize,
+}
+
+pub(crate) fn span_value(spans: &[ColumnSpan]) -> crate::value::Value {
+    use crate::value::Value;
+    Value::Seq(
+        spans
+            .iter()
+            .map(|s| Value::Seq([s.member, s.first, s.last].map(|i| Value::Int(i as i64)).into()))
+            .collect(),
+    )
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnRow {
     pub(crate) members: Vec<BlockId>,
     pub(crate) slots: Vec<Option<usize>>,
+    pub(crate) spans: Vec<ColumnSpan>,
 }
 
 #[derive(Clone, Debug)]
@@ -19,60 +37,83 @@ pub(crate) struct ColumnProjection {
     pub(crate) rows: Vec<ColumnRow>,
 }
 
-fn select_anchors(analysis: &Alignment, plan: &GeometricPlan) -> Vec<Anchor> {
+fn select_anchors(analysis: &Alignment) -> Vec<Anchor> {
+    use super::decision::{frontier, residual, Evidence};
+    let boxes: HashMap<_, _> = analysis.items.iter().map(|i| (i.key, &i.bounds)).collect();
     let available: HashSet<_> = analysis
         .rows
         .iter()
         .flat_map(|row| row.members.iter().copied())
         .collect();
-    let mut selected = Vec::new();
-    let mut claimed = HashSet::new();
     let rank = |kind| match kind {
         "left" => 0,
         "right" => 1,
         _ => 2,
     };
-    loop {
-        let choice = analysis
-            .anchors
-            .iter()
-            .filter_map(|anchor| {
-                if !anchor.members.iter().all(|key| available.contains(key)) {
-                    return None;
-                }
-                let (members, rows): (Vec<_>, Vec<_>) = anchor
-                    .members
-                    .iter()
-                    .copied()
-                    .zip(anchor.rows.iter().copied())
-                    .filter(|(key, _)| !claimed.contains(key))
-                    .unzip();
-                if members.len() < 2 || rows.iter().copied().collect::<HashSet<_>>().len() != rows.len() {
-                    return None;
-                }
-                Some(Anchor {
-                    kind: anchor.kind,
-                    position: anchor.position,
-                    members,
-                    rows,
-                })
-            })
-            .min_by(|a, b| {
-                b.members
-                    .len()
-                    .cmp(&a.members.len())
-                    .then_with(|| rank(a.kind).cmp(&rank(b.kind)))
-                    .then_with(|| cmp(a.position, b.position))
-                    .then_with(|| compare_keys(plan, &a.members, &b.members))
-            });
-        let Some(choice) = choice else { break };
-        claimed.extend(choice.members.iter().copied());
-        selected.push(choice);
+    let mut candidates = Vec::<Anchor>::new();
+    let mut evidence = Vec::<Evidence>::new();
+    let mut equivalent = HashMap::<Vec<BlockId>, usize>::new();
+    for anchor in &analysis.anchors {
+        if anchor.members.len() < 2
+            || !anchor.members.iter().all(|key| available.contains(key))
+            || anchor.rows.iter().copied().collect::<HashSet<_>>().len() != anchor.members.len()
+        {
+            continue;
+        }
+        let error = super::alignment::median(
+            anchor
+                .members
+                .iter()
+                .filter_map(|k| boxes.get(k))
+                .map(|b| (coordinate(b, anchor.kind) - anchor.position).abs() / b.height),
+        );
+        let quality = Evidence {
+            support: anchor.rows.len(),
+            broken: 0,
+            missing: 0,
+            residual: residual(error),
+        };
+        if let Some(&i) = equivalent.get(&anchor.members) {
+            if (quality.residual, rank(anchor.kind)) < (evidence[i].residual, rank(candidates[i].kind)) {
+                candidates[i] = anchor.clone();
+                evidence[i] = quality;
+            }
+        } else {
+            equivalent.insert(anchor.members.clone(), candidates.len());
+            candidates.push(anchor.clone());
+            evidence.push(quality);
+        }
     }
+    let mut proposals = HashMap::<BlockId, Vec<usize>>::new();
+    for (i, candidate) in candidates.iter().enumerate() {
+        for &k in &candidate.members {
+            proposals.entry(k).or_default().push(i);
+        }
+    }
+    let mut winners = HashMap::new();
+    for (&k, choices) in &proposals {
+        let mut best = frontier(choices, &evidence);
+        if let Some(i) = best.next().filter(|_| best.next().is_none()) {
+            winners.insert(k, i);
+        }
+    }
+    let mut selected: Vec<_> = candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut anchor)| {
+            let pairs = anchor
+                .members
+                .into_iter()
+                .zip(anchor.rows)
+                .filter(|(k, _)| winners.get(k) == Some(&i));
+            (anchor.members, anchor.rows) = pairs.unzip();
+            (anchor.rows.len() >= 2).then_some(anchor)
+        })
+        .collect();
     selected.sort_by(|a, b| {
         cmp(a.position, b.position)
             .then_with(|| a.kind.cmp(b.kind))
-            .then_with(|| compare_keys(plan, &a.members, &b.members))
+            .then_with(|| a.members.cmp(&b.members))
     });
     selected
 }
@@ -200,11 +241,84 @@ fn refine_floating(
     result
 }
 
-pub(crate) fn project_columns(analysis: &Alignment, plan: &GeometricPlan) -> Option<ColumnProjection> {
+/// A visual span needs at least two other rows that show these columns as
+/// separate cells. It refers back to one member even across several bands.
+fn infer_spans(rows: &mut [ColumnRow], columns: usize, analysis: &Alignment) {
+    let boxes: HashMap<_, _> = analysis.items.iter().map(|item| (item.key, &item.bounds)).collect();
+    let witnesses: Vec<HashSet<_>> = rows
+        .iter()
+        .map(|r| r.slots.iter().flatten().copied().collect())
+        .collect();
+    let mut intervals = vec![Vec::new(); columns];
+    for row in rows.iter().filter(|r| r.slots.iter().flatten().count() >= 2) {
+        for (&member, slot) in row.members.iter().zip(&row.slots) {
+            if let Some(i) = *slot {
+                intervals[i].push(boxes[&member]);
+            }
+        }
+    }
+    let bands: Vec<_> = intervals
+        .iter()
+        .map(|items| {
+            (items.len() >= 2).then(|| {
+                (
+                    super::alignment::median(items.iter().map(|b| b.x)),
+                    super::alignment::median(items.iter().map(|b| b.right())),
+                )
+            })
+        })
+        .collect();
+    for (row_index, row) in rows.iter_mut().enumerate() {
+        for (i, key) in row.members.iter().enumerate() {
+            let b = boxes[key];
+            let covered: Vec<_> = bands
+                .iter()
+                .enumerate()
+                .filter_map(|(j, band)| {
+                    let (l, r) = (*band)?;
+                    (r > l && (r.min(b.right()) - l.max(b.x)) >= 0.85 * (r - l)).then_some(j)
+                })
+                .collect();
+            let (Some(&first), Some(&last)) = (covered.first(), covered.last()) else {
+                continue;
+            };
+            if first == last
+                || last - first + 1 != covered.len()
+                || witnesses
+                    .iter()
+                    .enumerate()
+                    .filter(|(r, s)| *r != row_index && covered.iter().all(|j| s.contains(j)))
+                    .take(2)
+                    .count()
+                    < 2
+                || covered
+                    .windows(2)
+                    .any(|w| bands[w[0]].unwrap().1 > bands[w[1]].unwrap().0)
+                || row
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .any(|(j, s)| j != i && s.is_some_and(|s| (first..=last).contains(&s)))
+                || row
+                    .members
+                    .iter()
+                    .enumerate()
+                    .any(|(j, k)| j != i && b.horizontal_overlap(boxes[k]) > 0.0)
+                || row.slots[i].is_some_and(|s| !(first..=last).contains(&s))
+            {
+                continue;
+            }
+            row.slots[i] = Some(first);
+            row.spans.push(ColumnSpan { member: i, first, last });
+        }
+    }
+}
+
+pub(crate) fn project_columns(analysis: &Alignment) -> Option<ColumnProjection> {
     if analysis.rows.len() < 2 {
         return None;
     }
-    let selected = select_anchors(analysis, plan);
+    let selected = select_anchors(analysis);
     if selected.len() < 2 {
         return None;
     }
@@ -225,6 +339,7 @@ pub(crate) fn project_columns(analysis: &Alignment, plan: &GeometricPlan) -> Opt
         rows.push(ColumnRow {
             members: row.members.clone(),
             slots,
+            spans: Vec::new(),
         });
     }
     let retained: Vec<_> = (0..selected.len())
@@ -243,7 +358,8 @@ pub(crate) fn project_columns(analysis: &Alignment, plan: &GeometricPlan) -> Opt
         return None;
     }
     let anchors: Vec<_> = retained.iter().map(|&column| &selected[column]).collect();
-    let rows = refine_floating(analysis, &anchors, &rows, &column_for, &conflicting);
+    let mut rows = refine_floating(analysis, &anchors, &rows, &column_for, &conflicting);
+    infer_spans(&mut rows, anchors.len(), analysis);
     Some(ColumnProjection {
         alignments: anchors.iter().map(|anchor| anchor.kind).collect(),
         rows,
@@ -253,9 +369,9 @@ pub(crate) fn project_columns(analysis: &Alignment, plan: &GeometricPlan) -> Opt
 use super::{
     alignment::{analyze, LayoutItem},
     block_key, role,
-    rows::row_unit,
+    rows::{row_unit, RowUnit},
     same_prefix,
-    scopes::{comparable_members, external_flow, native_edges, stable_order},
+    scopes::comparable_members,
     Block, GeometricContext, GeometryError, NodeId, Result,
 };
 
@@ -283,6 +399,69 @@ fn control_role(role: &str) -> bool {
             | "minimizeButton"
             | "zoomButton"
     )
+}
+
+/// Repeated row tops and column left edges can establish a grid even
+/// when reported vertical extents overlap. This does not infer heights
+/// or change the original geometry used for viewport and input.
+fn columns_from_positions(
+    rows: &[&Block],
+    units: &HashMap<BlockId, RowUnit>,
+) -> Option<ColumnProjection> {
+    let exemplar = rows.iter().max_by_key(|row| row.children.len())?;
+    if exemplar.children.len() < 2 {
+        return None;
+    }
+    let anchors: Vec<_> = exemplar.children.iter()
+        .map(|key| &units[key].bounds).collect();
+    if anchors.windows(2).any(|pair| pair[0].right() > pair[1].x) {
+        return None;
+    }
+    let mut output = Vec::new();
+    let mut column_support = vec![0; anchors.len()];
+    let mut previous = None::<(f64, f64)>;
+    let mut overlap = false;
+    let mut paired_rows = 0;
+    for row in rows {
+        let bounds = &units[row.children.first()?].bounds;
+        let top = bounds.y;
+        let tolerance_y = bounds.width * 0.02;
+        if previous.is_some_and(|(last, _)| top - last <= tolerance_y) {
+            return None;
+        }
+        overlap |= previous.is_some_and(|(_, bottom)| bottom > top);
+        let mut bottom = top;
+        let mut slots = Vec::with_capacity(row.children.len());
+        for key in &row.children {
+            let rect = &units[key].bounds;
+            if (rect.y - top).abs() > tolerance_y {
+                return None;
+            }
+            let mut matching = anchors.iter().enumerate().filter(|(_, anchor)| {
+                (anchor.x - rect.x).abs() <= 0.1 * anchor.width.min(rect.width)
+            });
+            let (slot, _) = matching.next()?;
+            if matching.next().is_some() || slots.last().is_some_and(|&prev| prev >= Some(slot)) {
+                return None;
+            }
+            if let Some(index) = slots.len().checked_sub(1) {
+                let neighbour = &units[&row.children[index]].bounds;
+                if neighbour.right() > rect.x {
+                    return None;
+                }
+            }
+            slots.push(Some(slot));
+            column_support[slot] += 1;
+            bottom = bottom.max(rect.bottom());
+        }
+        paired_rows += usize::from(slots.len() >= 2);
+        output.push(ColumnRow { members: row.children.clone(), slots, spans: Vec::new() });
+        previous = Some((top, bottom));
+    }
+    if !overlap || paired_rows < 2 || column_support.iter().any(|&count| count < 2) {
+        return None;
+    }
+    Some(ColumnProjection { alignments: vec!["left"; anchors.len()], rows: output })
 }
 
 fn project_run(
@@ -321,17 +500,13 @@ fn project_run(
             bounds: units[&key].bounds.clone(),
         })
         .collect();
-    let Some(projected) = analyze(&items, plan).and_then(|analysis| project_columns(&analysis, plan)) else {
+    let projected = analyze(&items)
+        .and_then(|analysis| project_columns(&analysis))
+        .filter(|columns| columns.rows.iter().map(|row| &row.members).eq(rows.iter().map(|row| &row.children)))
+        .or_else(|| columns_from_positions(&rows, &units));
+    let Some(projected) = projected else {
         return Ok(None);
     };
-    if !projected
-        .rows
-        .iter()
-        .map(|row| &row.members)
-        .eq(rows.iter().map(|row| &row.children))
-    {
-        return Ok(None);
-    }
     let roles: Vec<_> = projected
         .rows
         .iter()
@@ -346,7 +521,7 @@ fn project_run(
         plan.block(key)
             .is_some_and(|block| block.primary_ref.is_some() && block.children.is_empty())
     });
-    let mut record = atomic
+    let mut record = atomic && projected.rows.iter().all(|r| r.spans.is_empty())
         && (parent.layout == "records"
             || roles.iter().any(|role| matches!(*role, "staticText" | "heading"))
                 && roles
@@ -361,16 +536,6 @@ fn project_run(
             .iter()
             .all(|row| row.slots.len() == projected.alignments.len() && !row.slots.contains(&None))
     {
-        return Ok(None);
-    }
-    let owners: HashMap<_, _> = keys
-        .iter()
-        .flat_map(|&key| units[&key].sources.iter().map(move |&id| (id, key)))
-        .collect();
-    let Some(edges) = native_edges(&keys, &owners, &plan.relations) else {
-        return Ok(None);
-    };
-    if stable_order(&keys, &edges).as_ref() != Some(&keys) || external_flow(&owners, &plan.relations) {
         return Ok(None);
     }
     let mut columns = Vec::<Vec<NodeId>>::new();
@@ -422,6 +587,7 @@ fn project_run(
         block.layout = if record { "inline" } else { "visual-row" };
         block.shared_prefix_ref = None;
         block.column_slots = row.slots;
+        block.column_spans = row.spans;
     }
     let kind = if record { "geometric-columns" } else { "geometric-grid" };
     let key = if parent.layout == "records" {

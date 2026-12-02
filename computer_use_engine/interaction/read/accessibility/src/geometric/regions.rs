@@ -1,87 +1,84 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-use std::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::{HashMap, HashSet}};
 
 use super::{
-    alignment::{cmp, key_name, LayoutItem},
-    partition::{partition, paths, Axis, Region},
+    alignment::{cmp, LayoutItem},
+    evidence::{original_parent, original_role},
+    partition::{leaf_memberships, partition, Axis, Region},
     scopes::{pane_columns, pane_members, scope_plan, stable_order, ScopePlan},
-    synthetic_key, Block, BlockId, GeometricContext, GeometricPlan, GeometryError, Result,
+    role, synthetic_key, truth, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, NodeId,
+    ParentReport, Result, Value,
 };
 
-#[derive(Debug)]
-pub(crate) struct ScopeRelations {
-    pub(crate) source_order: Vec<BlockId>,
-    pub(crate) before: Vec<(BlockId, BlockId)>,
-    pub(crate) keep_together: Vec<Vec<BlockId>>,
-    pub(crate) segments: Vec<Vec<BlockId>>,
-    pub(crate) rows: Vec<Vec<BlockId>>,
-    pub(crate) anchors: Vec<Vec<BlockId>>,
+/// A source can participate in several nested region partitions. Store only
+/// its memberships so a local check need not scan unrelated partitions.
+#[derive(Debug, Default)]
+pub(super) struct RegionMembership {
+    owners: HashSet<BlockId>,
+    by_source: HashMap<NodeId, Vec<(BlockId, usize)>>,
+}
+
+impl RegionMembership {
+    pub(super) fn rooted_at(&self, owner: BlockId) -> bool {
+        self.owners.contains(&owner)
+    }
+
+    pub(super) fn record(&mut self, owner: BlockId, leaves: HashMap<NodeId, usize>) {
+        assert!(self.owners.insert(owner), "one partition per owner");
+        for (source, leaf) in leaves {
+            self.by_source.entry(source).or_default().push((owner, leaf));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RegionRun {
+    paths: HashMap<BlockId, usize>,
+    conflict: bool,
+}
+
+impl RegionRun {
+    pub(super) fn extend(&mut self, regions: &RegionMembership, sources: &[NodeId]) -> bool {
+        if !self.conflict {
+            self.conflict = sources.iter().filter_map(|source| regions.by_source.get(source))
+                .flatten().any(|&(owner, path)| *self.paths.entry(owner).or_insert(path) != path);
+        }
+        !self.conflict
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.paths.clear();
+        self.conflict = false;
+    }
 }
 
 pub(super) fn alignments(plan: &GeometricPlan, context: &GeometricContext<'_>) -> HashMap<BlockId, ScopePlan> {
     plan.active_ids()
-        .filter_map(|key| scope_plan(plan, context, key).map(|scope| (key, scope)))
+        .filter_map(|key| scope_plan(plan, context, key, None).map(|scope| (key, scope)))
         .collect()
-}
-
-pub(super) fn capture_relations(alignment: &HashMap<BlockId, ScopePlan>) -> HashMap<BlockId, ScopeRelations> {
-    alignment
-        .iter()
-        .map(|(&key, plan)| {
-            let mut seen = HashSet::new();
-            let anchors = plan
-                .alignment
-                .anchors
-                .iter()
-                .filter_map(|anchor| {
-                    (anchor.members.len() > 1 && seen.insert(&anchor.members)).then_some(anchor.members.clone())
-                })
-                .collect();
-            (
-                key,
-                ScopeRelations {
-                    source_order: plan.source_order.clone(),
-                    before: plan.before.clone(),
-                    keep_together: plan.keep_together.clone(),
-                    segments: plan.segments.clone(),
-                    rows: plan.alignment.rows.iter().map(|row| row.members.clone()).collect(),
-                    anchors,
-                },
-            )
-        })
-        .collect()
-}
-
-fn active_relations(scope: &mut ScopePlan, graph: &HashMap<BlockId, ScopeRelations>, key: BlockId) {
-    if let Some(graph) = graph.get(&key).filter(|graph| graph.source_order == scope.source_order) {
-        scope.before.clone_from(&graph.before);
-        scope.keep_together.clone_from(&graph.keep_together);
-        scope.segments.clone_from(&graph.segments);
-    }
 }
 
 pub(super) fn canonicalize(
     plan: &mut GeometricPlan,
     context: &GeometricContext<'_>,
     alignment: &HashMap<BlockId, ScopePlan>,
-    graph: &HashMap<BlockId, ScopeRelations>,
 ) -> Result<()> {
     for owner in plan.active_ids().collect::<Vec<_>>() {
         let parent = plan.block(owner).ok_or(GeometryError::MissingBlock(owner))?;
-        let cached = alignment
-            .get(&owner)
-            .filter(|scope| scope.source_order == parent.children);
-        let Some(mut scope) = cached.cloned().or_else(|| scope_plan(plan, context, owner)) else {
-            continue;
+        let prior = alignment.get(&owner);
+        let scope = if let Some(scope) = prior.filter(|scope| scope.source_order == parent.children) {
+            Cow::Borrowed(scope)
+        } else {
+            let Some(scope) = scope_plan(plan, context, owner, prior) else { continue };
+            Cow::Owned(scope)
         };
-        active_relations(&mut scope, graph, owner);
         let mut ordered = parent.children.clone();
         let positions: HashMap<_, _> = parent.children.iter().enumerate().map(|(i, &key)| (key, i)).collect();
         for segment in &scope.segments {
             let set: HashSet<_> = segment.iter().copied().collect();
             let candidates: Vec<_> = scope
-                .alignment
+                .alignment()
                 .rows
                 .iter()
                 .flat_map(|row| row.members.iter().copied())
@@ -93,6 +90,8 @@ pub(super) fn canonicalize(
                 }
             }
         }
+        if !scope.before.is_empty() { ordered = stable_order(&ordered,&scope.before)
+            .ok_or(GeometryError::Invalid("cyclic local precedence after condensation"))?; }
         if ordered != parent.children {
             let decision = format!("geometric-source-order:{}", parent.key);
             plan.block_mut(owner).unwrap().children = ordered;
@@ -130,16 +129,18 @@ fn materialize(
     physical.sort_by(|&a, &b| cmp(left(&region.children[a]), left(&region.children[b])));
     let mut children = Vec::new();
     for (index, child) in region.children.iter().enumerate() {
-        let keys = child.keys.iter().map(|&key| key_name(plan, key)).collect::<Vec<_>>();
+        let keys = child.keys.iter().map(|&key| plan.block(key).expect("measured block").key.as_str()).collect::<Vec<_>>();
         let key = synthetic_key("geometric-region", owner, &keys);
         let members = materialize(plan, child, &key, measurements);
-        let position = if physical.first() == Some(&index) {
-            "left"
-        } else if physical.last() == Some(&index) {
-            "right"
-        } else {
-            "middle"
-        };
+        let position = if physical.first() == Some(&index) { "left" }
+            else if physical.last() == Some(&index) { "right" }
+            else { "middle" };
+        if let [only] = members.as_slice() {
+            if plan.block(*only).is_some_and(|block| block.kind == "region" && block.position.as_deref() == Some(position)) {
+                children.push(*only);
+                continue;
+            }
+        }
         let mut block = Block::new(key, "region", None, members);
         block.origin = "visual";
         block.position = Some(position.to_owned());
@@ -152,31 +153,38 @@ fn materialize(
 pub(super) fn arrange(
     plan: &mut GeometricPlan,
     context: &GeometricContext<'_>,
-    graph: &HashMap<BlockId, ScopeRelations>,
+    alignments: &HashMap<BlockId, ScopePlan>,
 ) -> Result<()> {
+    identify_sibling_panes(plan, context)?;
     for key in plan.active_ids().collect::<Vec<_>>() {
         let parent = plan.block(key).ok_or(GeometryError::MissingBlock(key))?.clone();
-        if parent.kind == "field" || plan.regions.iter().any(|(id, _)| *id == key) {
+        if parent.kind == "field" || plan.regions.rooted_at(key) {
             continue;
         }
-        let Some(mut scope) = scope_plan(plan, context, key) else {
+        let prior = alignments.get(&key);
+        let Some(scope) = scope_plan(plan, context, key, prior) else {
             continue;
         };
-        active_relations(&mut scope, graph, key);
-        let measured: HashMap<_, _> = scope.items.iter().map(|item| (item.key, item)).collect();
-        let unit_sources: HashMap<_, _> = parent
-            .children
-            .iter()
-            .map(|&child| (child, plan.block_sources(child)))
-            .collect();
+        // Respect the original region segmentation when its membership,
+        // order and measured geometry are still valid.
+        let relations = prior.filter(|prior| {
+            prior.source_order == scope.source_order
+                && prior.sources == scope.sources
+                && prior.same_geometry(&scope)
+                && prior.before == scope.before
+                && prior.keep_together == scope.keep_together
+        }).unwrap_or(&scope);
+        let alignment = scope.alignment();
+        let measured: HashMap<_, _> = alignment.items.iter().map(|item| (item.key, item)).collect();
+        let unit_sources = &scope.sources;
         let mut replacements = HashMap::new();
         let mut consumed = HashSet::new();
         let mut trees = HashMap::new();
         let mut segment_members = HashSet::new();
-        for segment in &scope.segments {
+        for segment in &relations.segments {
             let set: HashSet<_> = segment.iter().copied().collect();
             segment_members.extend(set.iter().copied());
-            if scope
+            if relations
                 .keep_together
                 .iter()
                 .any(|group| group.iter().any(|id| set.contains(id)) && !group.iter().all(|id| set.contains(id)))
@@ -185,51 +193,59 @@ pub(super) fn arrange(
                 continue;
             }
             let items: Vec<_> = segment.iter().map(|id| measured[id].clone()).collect();
-            let groups: Vec<_> = scope
+            let groups: Vec<_> = relations
                 .keep_together
                 .iter()
                 .filter(|group| group.iter().all(|id| set.contains(id)))
                 .cloned()
                 .collect();
-            let edges: Vec<_> = scope
+            let edges: Vec<_> = relations
                 .before
                 .iter()
                 .filter(|(a, b)| set.contains(a) && set.contains(b))
                 .copied()
                 .collect();
             let pane_ids = pane_members(segment, plan, context);
-            let alignment = (items.len() == scope.items.len()).then_some(&scope.alignment);
-            let region = partition(plan, &items, &groups, &edges, alignment, &pane_ids)?;
+            let reusable = (items.len() == alignment.items.len()).then_some(alignment);
+            let region = partition(&items, &groups, &edges, reusable, &pane_ids)?;
             replacements.insert(segment[0], materialize(plan, &region, &parent.key, &measured));
             trees.insert(segment[0], region);
             consumed.extend(set);
         }
-        let forest: Vec<_> = parent
-            .children
-            .iter()
-            .filter_map(|id| {
-                trees
-                    .remove(id)
-                    .or_else(|| (!segment_members.contains(id)).then(|| Region::leaf(vec![*id])))
-            })
-            .collect();
-        let paths = paths(&forest)?;
-        if paths.len() != parent.children.len() || paths.iter().any(|(id, _)| !unit_sources.contains_key(id)) {
+        let mut forest = Vec::new();
+        let mut unplaced = Vec::new();
+        for id in &parent.children {
+            if let Some(region) = trees.remove(id) {
+                if !unplaced.is_empty() {
+                    forest.push(Region::leaf(std::mem::take(&mut unplaced)));
+                }
+                forest.push(region);
+            } else if !segment_members.contains(id) {
+                // Adjacent unresolved units share a local fallback scope.
+                // Unknown bounds establish no partition between them.
+                unplaced.push(*id);
+            }
+        }
+        if !unplaced.is_empty() {
+            forest.push(Region::leaf(unplaced));
+        }
+        let memberships = leaf_memberships(&forest)?;
+        if memberships.len() != parent.children.len() || memberships.iter().any(|(id, _)| !unit_sources.contains_key(id)) {
             return Err(GeometryError::Invalid(
                 "geometric region forest lost an original reading unit",
             ));
         }
-        let mut source_paths = HashMap::new();
-        for (child, path) in paths {
+        let mut leaves = HashMap::new();
+        for (child, leaf) in memberships {
             for &source in &unit_sources[&child] {
-                if source_paths.insert(source, path.clone()).is_some() {
+                if leaves.insert(source, leaf).is_some() {
                     return Err(GeometryError::Invalid(
                         "geometric region source appears in multiple units",
                     ));
                 }
             }
         }
-        plan.regions.push((key, source_paths));
+        plan.regions.record(key, leaves);
         let mut children = Vec::new();
         for &child in &parent.children {
             if let Some(units) = replacements.remove(&child) {
@@ -243,7 +259,280 @@ pub(super) fn arrange(
             plan.decisions.push(format!("geometric-regions:{}", parent.key));
         }
     }
-    describe_panes(plan, context)
+    describe_panes(plan, context)?;
+    restore_elided_panes(plan, context)
+}
+
+fn confirmed_parent(plan: &GeometricPlan, source: NodeId) -> Option<NodeId> {
+    match plan.parent_reports.get(&source)? {
+        ParentReport::Confirmed(parent) => Some(*parent),
+        _ => None,
+    }
+}
+
+fn pane_role(role: &str) -> bool {
+    matches!(role, "group" | "splitGroup" | "scrollArea" | "webArea" | "document")
+}
+
+fn enclosing_pane_frame(frame: &Box, scene: Option<&Box>) -> bool {
+    !scene.is_some_and(|scene| scene.comparable(frame)
+        && (frame.width < scene.width * 0.5 || frame.height < scene.height * 0.45))
+}
+
+fn pane_frame(frame: &Box, bounds: &Box) -> bool {
+    frame.contains(bounds) && bounds.height >= frame.height * 0.9
+        && bounds.width >= frame.width * 0.02
+}
+
+fn native_pane_candidate(
+    context: &GeometricContext<'_>, nodes: &[(String, Value)], source: NodeId, parent: NodeId,
+) -> bool {
+    let (Some(frame), Some(bounds)) = (context.geometry.get(&parent), context.geometry.get(&source)) else {
+        return false;
+    };
+    let Some((_, node)) = nodes.get(source.0) else { return false; };
+    pane_frame(frame, bounds) && bounds.width <= frame.width * 0.98
+        && original_role(context, source).is_some_and(|role| pane_role(&role))
+        && !truth(node.get("states").and_then(|states| states.get("modal")))
+}
+
+fn projected_pane_owner(
+    plan: &GeometricPlan, mut source: NodeId, known: &mut HashMap<NodeId, Option<(NodeId, BlockId)>>,
+) -> Option<(NodeId, BlockId)> {
+    let mut path = Vec::new();
+    let owner = loop {
+        if let Some(&owner) = known.get(&source) { break owner; }
+        known.insert(source, None);
+        path.push(source);
+        if let Some((id, block)) = plan.source_block(source).and_then(|id| Some((id, plan.block(id)?))) {
+            if block.layout != "source-only" {
+                break (block.layout == "tree").then_some((source, id));
+            }
+        }
+        let Some(parent) = confirmed_parent(plan, source) else { break None; };
+        source = parent;
+    };
+    for source in path {
+        known.insert(source, owner);
+    }
+    owner
+}
+
+fn native_pane_member(
+    plan: &GeometricPlan, owner: NodeId, parents: &HashSet<NodeId>, source: NodeId,
+    known: &mut HashMap<NodeId, Option<(NodeId, NodeId)>>,
+) -> Option<(NodeId, NodeId)> {
+    let mut path = Vec::new();
+    let mut cursor = source;
+    let pane = loop {
+        if cursor == owner { break None; }
+        if let Some(&pane) = known.get(&cursor) { break pane; }
+        // Mark the path while walking so cycles also resolve to unknown.
+        known.insert(cursor, None);
+        path.push(cursor);
+        let Some(parent) = confirmed_parent(plan, cursor) else { break None; };
+        if parents.contains(&parent) { break Some((parent, cursor)); }
+        cursor = parent;
+    };
+    for source in path {
+        known.insert(source, pane);
+    }
+    pane
+}
+
+fn restore_elided_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+    let Some(nodes) = context.facts.and_then(|facts| facts.observation.get("nodes")).and_then(Value::as_map) else {
+        return Ok(());
+    };
+    let mut native_owners = HashSet::new();
+    let mut owner_cache = HashMap::new();
+    let mut projected_owners = HashMap::<(NodeId, BlockId), HashSet<NodeId>>::new();
+    for elision in &context.projection.elisions {
+        let source = elision.source;
+        let Some(parent) = confirmed_parent(plan, source).filter(|parent| !native_owners.contains(parent)) else {
+            continue;
+        };
+        if !native_pane_candidate(context, nodes, source, parent) {
+            continue;
+        }
+        native_owners.insert(parent);
+        let Some((source, owner)) = projected_pane_owner(plan, parent, &mut owner_cache) else { continue };
+        let Some(frame) = context.geometry.get(&source) else { continue };
+        let Some(node) = context.projection.node(source) else { continue };
+        if plan.block(owner).is_none_or(|block| block.children.len() < 2)
+            || !(role(node) == "window" || pane_role(role(node)))
+            || !frame.contains(&context.geometry[&parent])
+            || !enclosing_pane_frame(&context.geometry[&parent], context.geometry.get(&plan.evidence[&source].scope))
+        {
+            continue;
+        }
+        projected_owners.entry((source, owner)).or_default().insert(parent);
+    }
+    let mut owners: Vec<_> = projected_owners.into_iter().collect();
+    owners.sort_by_key(|((source, _), _)| source.0);
+    for ((source, owner), native_parents) in owners {
+        let children = plan.block(owner).ok_or(GeometryError::MissingBlock(owner))?.children.clone();
+        let mut known = HashMap::new();
+        let mut pane_cache = HashMap::new();
+        let mut families = HashMap::<NodeId, HashSet<NodeId>>::new();
+        let mut backing_sources = HashMap::new();
+        let mut members = Vec::with_capacity(children.len());
+        for &child in &children {
+            let member = (|| {
+                let block = plan.block(child)?;
+                let target = block.primary_ref?;
+                if block.layout == "source-only" || !plan.same_scope(&[source, target], context) {
+                    return None;
+                }
+                let (parent, pane) = native_pane_member(plan, source, &native_parents, target, &mut known)?;
+                let (Some(pane_bounds), Some(target_bounds)) = (context.geometry.get(&pane), context.geometry.get(&target)) else {
+                    return None;
+                };
+                if !pane_bounds.contains(target_bounds)
+                    || !*pane_cache.entry(pane).or_insert_with(|| native_pane_candidate(context, nodes, pane, parent))
+                {
+                    return None;
+                }
+                let sources = plan.block_sources(child);
+                let same_pane = plan.same_scope(&sources, context) && sources.iter().all(|&source_ref| {
+                    native_pane_member(plan, source, &native_parents, source_ref, &mut known) == Some((parent, pane))
+                });
+                backing_sources.insert(child, sources);
+                if !same_pane {
+                    return None;
+                }
+                families.entry(parent).or_default().insert(pane);
+                Some(pane)
+            })();
+            members.push(member);
+        }
+        let mut positions = HashMap::new();
+        for (parent, panes) in families {
+            let frame = &context.geometry[&parent];
+            let mut panes: Vec<_> = panes.into_iter().collect();
+            panes.sort_by(|left, right| cmp(context.geometry[left].x, context.geometry[right].x));
+            if panes.len() < 2
+                || panes.iter().map(|pane| context.geometry[pane].width).sum::<f64>() < frame.width * 0.85
+                || panes.windows(2).any(|pair| context.geometry[&pair[0]].right() > context.geometry[&pair[1]].x)
+            {
+                continue;
+            }
+            for (index, &pane) in panes.iter().enumerate() {
+                positions.insert(pane, pane_position(index, panes.len()));
+            }
+        }
+        if positions.is_empty() { continue; }
+        let owner_key = plan.block(owner).unwrap().key.clone();
+        let mut output = Vec::new();
+        let mut leaves = HashMap::new();
+        let mut used = HashSet::new();
+        let mut wrapped = false;
+        let mut offset = 0;
+        for group in members.chunk_by(|left, right| left.is_some() && left == right) {
+            let run = &children[offset..offset + group.len()];
+            offset += group.len();
+            let pane = group[0].and_then(|pane| positions.get(&pane).map(|&position| (pane, position)));
+            let sources: Vec<_> = run.iter().flat_map(|&child| {
+                backing_sources.remove(&child).unwrap_or_else(|| plan.block_sources(child))
+            }).collect();
+            leaves.extend(sources.into_iter().map(|source| (source, offset)));
+            let Some((pane, position)) = pane.filter(|(pane, _)| used.insert(*pane)) else {
+                output.extend_from_slice(run);
+                continue;
+            };
+            // Preserve established subregions when their complete blocks are
+            // consecutive in the same confirmed native pane.
+            wrapped = true;
+            if let [only] = *run {
+                let block = plan.block_mut(only).ok_or(GeometryError::MissingBlock(only))?;
+                if block.primary_ref == Some(pane) {
+                    block.kind = "region";
+                    block.position = Some(position.to_owned());
+                    block.region_role.get_or_insert("region");
+                    output.push(only);
+                    continue;
+                }
+            }
+            let key = synthetic_key("native-pane", &owner_key, &[nodes[pane.0].0.as_str()]);
+            let mut region = Block::new(key, "region", None, run.to_vec());
+            region.origin = "visual";
+            region.layout = "regions";
+            region.position = Some(position.to_owned());
+            region.region_role = Some("region");
+            output.push(plan.insert(region));
+        }
+        if wrapped {
+            plan.block_mut(owner).unwrap().children = output;
+            if !plan.regions.rooted_at(owner) {
+                plan.regions.record(owner, leaves);
+            }
+            plan.decisions.push(format!("geometric-elided-panes:{owner_key}"));
+        }
+    }
+    Ok(())
+}
+
+fn pane_position(index: usize, count: usize) -> &'static str {
+    if index == 0 { "left" } else if index + 1 == count { "right" } else { "middle" }
+}
+
+fn identify_sibling_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+    let mut layouts = Vec::new();
+    for owner in plan.active_ids() {
+        let parent = plan.block(owner).ok_or(GeometryError::MissingBlock(owner))?;
+        let Some(source) = parent.primary_ref else { continue };
+        let Some(node) = context.projection.node(source) else { continue };
+        let Some(frame) = context.geometry.get(&source) else { continue };
+        let scene = context.geometry.get(&plan.evidence[&source].scope);
+        // Require pane-sized branches when the enclosing window was measured.
+        if parent.children.len() < 2
+            || !matches!(role(node), "window" | "group" | "webArea" | "document" | "splitGroup" | "scrollArea")
+            || !enclosing_pane_frame(frame, scene)
+        {
+            continue;
+        }
+        let mut columns: Vec<_> = parent.children.iter().filter_map(|&id| {
+            let pane = plan.block(id)?;
+            let ref_ = pane.primary_ref?;
+            let pane_node = context.projection.node(ref_)?;
+            let bounds = context.geometry.get(&ref_)?;
+            if pane.layout != "tree" || pane.children.is_empty()
+                || !pane_role(role(pane_node))
+                || truth(pane_node.field("modal"))
+                || plan.evidence[&ref_].hidden
+                || original_parent(plan, ref_) != (Some(source), true)
+                || !pane_frame(frame, bounds)
+            {
+                return None;
+            }
+            Some((id, ref_, bounds))
+        }).collect();
+        if columns.len() < 2
+            || !columns.iter().any(|(id, _, _)| plan.block(*id).is_some_and(|block| block.kind == "tree"))
+            || columns.iter().map(|(_, _, bounds)| bounds.width).sum::<f64>() < frame.width * 0.85
+        {
+            continue;
+        }
+        columns.sort_by(|a, b| cmp(a.2.x, b.2.x));
+        if columns.windows(2).any(|pair| pair[0].2.right() > pair[1].2.x)
+            || !plan.same_scope(&columns.iter().map(|(_, id, _)| *id).collect::<Vec<_>>(), context)
+        {
+            continue;
+        }
+        layouts.push(columns.into_iter().map(|(id, _, _)| id).collect::<Vec<_>>());
+    }
+    for panes in layouts {
+        for (index, &id) in panes.iter().enumerate() {
+            let position = pane_position(index, panes.len());
+            let block = plan.block_mut(id).ok_or(GeometryError::MissingBlock(id))?;
+            block.kind = "region";
+            block.position = Some(position.to_owned());
+            block.region_role.get_or_insert("region");
+            let decision = format!("geometric-native-pane:{}:{position}", block.key);
+            plan.decisions.push(decision);
+        }
+    }
+    Ok(())
 }
 
 fn describe_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {

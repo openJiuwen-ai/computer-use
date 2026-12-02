@@ -23,6 +23,16 @@ fn native_range<'a>(node: &'a ProjectionNode, key: &str) -> Option<(&'a Value, &
         .then_some((start, length))
 }
 
+pub(super) fn cell_extent(node: &ProjectionNode, key: &str) -> Option<(usize, usize)> {
+    let (start, span) = native_range(node, key)?;
+    let index = |value: &Value| match value {
+        Value::Int(index) => usize::try_from(*index).ok(),
+        Value::BigInt(index) => index.parse().ok(),
+        _ => None,
+    };
+    Some((index(start)?, index(span).filter(|length| *length > 0)?))
+}
+
 fn original_edge(plan: &GeometricPlan, context: &GeometricContext<'_>, parent: NodeId, child: NodeId) -> bool {
     plan.projected_parents.get(&child) == Some(&parent)
         && context.projection.node(child).is_some_and(|node| node.parent == Some(parent))
@@ -41,7 +51,7 @@ pub(super) fn wrapper_chain(
         let Some(reference) = block.primary_ref else { break };
         let [child] = block.children.as_slice() else { break };
         if block.source_refs != [reference]
-            || !matches!(block.layout, "tree" | "record-path" | "chain")
+            || !matches!(block.layout, "tree" | "record-path")
             || !context.projection.node(reference).is_some_and(|node| matches!(role(node), "group" | "row" | "cell"))
             || !plan.evidence.get(&reference).is_some_and(|evidence| !evidence.incomplete)
         {
@@ -187,8 +197,6 @@ mod tests {
             declarations: false,
             partial: false,
             focused: false,
-            unexpanded_menu: false,
-            action_cost: 0,
             slots: vec![AtomSlot {
                 key: "name".to_owned(),
                 format: "text".to_owned(),

@@ -21,7 +21,7 @@ from .collection import CollectionPlan
 from .related import RelatedRead
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
@@ -72,6 +72,33 @@ def _gap_line(gap: ObservationGap, *, concise: bool = False) -> DisplayText:
     if concise and gap.component == "directory" and gap.code == "observation_incomplete":
         return template("Directory incomplete: {0}.", gap.detail)
     return template("{0}: {1}: {2}", gap.component, gap.code, gap.detail)
+
+
+_SELECTED_ITEM_GAP = ObservationGap(
+    "tree", "observation_incomplete", "Selected item observed. Other window content was not expanded.",
+)
+
+
+def _part_gap_lines(
+    part: WindowPart, directory: NativeDirectory, reported: set[str], *, window_ref: int | None = None,
+) -> Iterator[DisplayText]:
+    """Describe the captured scope and refer to the already published window alias."""
+    original = part.source.directory if part.source is not None else None
+    same_application = original is not None and (
+        original["session"], original["application"]
+    ) == (directory["session"], directory["application"])
+    for gap in part.gaps:
+        if gap == _SELECTED_ITEM_GAP and window_ref is not None:
+            yield template(
+                "AX scope: selected item only. For current content elsewhere in this window, use app.read(window={0}).",
+                window_ref,
+            )
+            continue
+        if same_application and gap.component == "directory" and gap.code == "observation_incomplete":
+            if gap.detail in reported:
+                continue
+            reported.add(gap.detail)
+        yield _gap_line(gap, concise=True)
 
 
 def _collection_gap(component: str, error: Exception) -> ObservationGap:

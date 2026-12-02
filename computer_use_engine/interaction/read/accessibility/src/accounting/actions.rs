@@ -33,11 +33,13 @@ fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
             "invoke" if !selectable => if capabilities.is_some() { click } else { ordinary || menu },
             "select" if !selectable => capabilities.is_none() && menu,
             "show_menu" if !selectable && pressable && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
-                capabilities.is_none() || click && !invoke,
+                (capabilities.is_none() || click) && !invoke,
             "expand" | "collapse" => truthy(get(fields, "expandable")) && capabilities.is_none(),
             _ => false,
         };
-        (!primary).then_some((name, kind))
+        (!primary || action.get("available").and_then(Value::as_bool) == Some(false)
+            || action.get("target").and_then(Value::as_seq).is_some_and(|p| !p.is_empty()))
+            .then_some((name, kind))
     }).collect()
 }
 

@@ -304,7 +304,12 @@ fn mark_visual_chains(projection: &mut Projection, geometry: &Geometry) -> Resul
 
 pub(super) fn organize(projection: &mut Projection, geometry: &Geometry, evidence: &CompressionEvidence) -> Result<()> {
     projection.run_rule("associate_spatial_labels", |projection| association::associate_labels(projection, geometry, evidence))?;
-    projection.run_rule("group_spatial_rows", |projection| rows::group_rows(projection, geometry))?;
+    if !projection.options.defer_visual_composition {
+        projection.run_rule("group_spatial_rows", |projection| rows::group_rows(projection, geometry))?;
+    }
     projection.run_rule("describe_spatial_regions", |projection| describe_regions(projection, geometry, false))?;
-    projection.run_rule("mark_visual_chains", |projection| mark_visual_chains(projection, geometry))
+    if !projection.options.defer_visual_composition {
+        projection.run_rule("mark_visual_chains", |projection| mark_visual_chains(projection, geometry))?;
+    }
+    Ok(())
 }

@@ -40,6 +40,7 @@ struct NativeClickContract: Equatable {
     var qtComboChoice: NativeQtComboChoice? = nil
     var coordinateMenuPress: NativeCoordinateMenuPress? = nil
     var clippedLeaf: NativeClickClippedLeaf? = nil
+    var coveringSibling: CGWindowID? = nil
     var actionRequirement: ActionRequirement? = nil
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var textGroupPoint: NativeTextGroupPoint? = nil
@@ -53,13 +54,18 @@ struct NativeClickContract: Equatable {
     /// Opaque row contents qualify by an exact original hit, independently
     /// of whether their retained window is foreground.
     var requiresExactElementHit = false
+    var requiresPassiveCellMember = false
 
     /// The retained native offer, never an execute field, owns this requirement.
     /// A qualified popup or member keeps its separate existing admission proof.
     func permitsElementPointer(hasActuator: Bool) -> Bool {
         guard popupPointer == nil else { return false }
+        if requiresPassiveCellMember && !(hasActuator && delivery == .windowDirected && pointerRequirement == .contentReceiver) {
+            return false
+        }
         guard textGroupPoint == nil || delivery == .windowDirected && !hasActuator && pointerRequirement == .addressedWindow else { return false }
         guard clippedLeaf == nil || delivery == .windowDirected && !hasActuator else { return false }
+        guard coveringSibling == nil || requiresExactElementHit && pointerRequirement == .addressedWindow else { return false }
         guard !requiresExactElementHit || delivery == .windowDirected && !hasActuator else { return false }
         guard !requiresForegroundGeometry || delivery == .windowDirected && !hasActuator else { return false }
         return pointerRequirement == .contentReceiver || delivery == .windowDirected && !hasActuator
@@ -85,6 +91,7 @@ struct NativeClickContract: Equatable {
         default: coordinateMatches = false
         }
         return coordinateMatches && comboMatches && popupMatches && lhs.clippedLeaf == rhs.clippedLeaf
+            && lhs.coveringSibling == rhs.coveringSibling
             && lhs.actionRequirement == rhs.actionRequirement
             && lhs.routeFamily == rhs.routeFamily && lhs.delivery == rhs.delivery
             && lhs.admission == rhs.admission && lhs.reason == rhs.reason
@@ -97,6 +104,7 @@ struct NativeClickContract: Equatable {
             && lhs.prefersReadyWindowDirected == rhs.prefersReadyWindowDirected
             && lhs.requiresForegroundGeometry == rhs.requiresForegroundGeometry
             && lhs.requiresExactElementHit == rhs.requiresExactElementHit
+            && lhs.requiresPassiveCellMember == rhs.requiresPassiveCellMember
     }
 
     var wire: [String: Any] {

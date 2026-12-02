@@ -151,7 +151,6 @@ pub(super) struct LayoutOutput {
     pub(super) role_label_replacements: Vec<RoleLabelReplacement>,
     pub(super) input_fields_replacements: Vec<InputFieldsReplacement>,
     pub(super) table_entries_replacements: Vec<TableEntriesReplacement>,
-    pub(super) published_table_columns: Vec<super::value::Value>,
     pub(super) local_field_suffix_replacements: Vec<LocalFieldSuffixReplacement>,
     pub(super) shared_description_replacements: Vec<SharedDescriptionReplacement>,
 }
@@ -637,8 +636,10 @@ pub(super) fn pack(mut frame: LayoutFrame<'_>) -> Result<LayoutOutput, InvalidRe
     match frame.mode {
         LayoutMode::Unpacked => {}
         LayoutMode::Full => {
-            let lines = compact_tree_chains(&frame.lines, &layout_nodes(frame.roots), false);
-            apply_stage(&mut frame, &mut records, "join_container_chains", lines);
+            if !frame.public_api {
+                let lines = compact_tree_chains(&frame.lines, &layout_nodes(frame.roots), false);
+                apply_stage(&mut frame, &mut records, "join_container_chains", lines);
+            }
             let lines = join_text_parts(&frame.lines, frame.text_parts);
             apply_stage(&mut frame, &mut records, "join_text_parts", lines);
         }
@@ -676,7 +677,6 @@ pub(super) fn pack(mut frame: LayoutFrame<'_>) -> Result<LayoutOutput, InvalidRe
                 lines
             });
             apply_stage(&mut frame, &mut records, "group_field_prefixes", lines);
-            apply_stage(&mut frame, &mut records, "publish_table_containment", None);
             let lines = group_role_labels(&frame).map(|(lines, replacements)| {
                 role_label_replacements = replacements;
                 lines
@@ -715,30 +715,10 @@ pub(super) fn pack(mut frame: LayoutFrame<'_>) -> Result<LayoutOutput, InvalidRe
             apply_stage(&mut frame, &mut records, "group_field_descriptions", lines);
         }
     }
-    let entries_expanded = if input_fields.is_some() || !frame.native_tables.is_empty() {
+    let entries_expanded = if input_fields.is_some() {
         Some(expand_table_entries(&frame.lines))
     } else {
         None
-    };
-    let published_table_columns = if frame.native_tables.is_empty() {
-        Vec::new()
-    } else {
-        entries_expanded
-            .as_deref()
-            .and_then(expand_input_fields)
-            .and_then(|lines| expand_role_labels(&lines))
-            .and_then(|lines| expand_field_prefixes(&lines))
-            .map_or_else(Vec::new, |restored| {
-                published_table_columns(
-                    &frame,
-                    frame.table_evidence,
-                    frame.native_tables,
-                    &restored,
-                )
-                .into_iter()
-                .map(PublishedTableColumn::to_record)
-                .collect()
-            })
     };
     let table_entries_replacements = entries
         .filter(|layout| layout.lines == frame.lines)
@@ -755,7 +735,6 @@ pub(super) fn pack(mut frame: LayoutFrame<'_>) -> Result<LayoutOutput, InvalidRe
         role_label_replacements,
         input_fields_replacements,
         table_entries_replacements,
-        published_table_columns,
         local_field_suffix_replacements,
         shared_description_replacements,
     })
@@ -4386,285 +4365,23 @@ pub(super) fn pack_table_entries(
 type TableValue = super::value::Value;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct TableCellEvidence {
+pub(super) struct TableRowEvidence {
     pub(super) reference: String,
-    pub(super) row: u64,
-    pub(super) column: u64,
+    pub(super) cells: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct TableRowEvidence {
+pub(super) struct NativeTableColumn {
     pub(super) reference: String,
-    pub(super) cells: Vec<TableCellEvidence>,
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) struct PublishedTableColumn {
-    pub(super) reference: String,
-    pub(super) source: String,
-    pub(super) table: String,
     pub(super) column: u64,
     pub(super) targets: Vec<String>,
-    pub(super) scope: [String; 3],
-    pub(super) property: String,
-    pub(super) relation: TableValue,
 }
 
-impl PublishedTableColumn {
-    /// Keep the detached native relation with the same field order as the observation model.
-    pub(super) fn to_record(&self) -> TableValue {
-        let as_text = |value: &String| TableValue::Text(value.clone());
-        let mut relation = Vec::new();
-        for name in [
-            "kind",
-            "targets",
-            "view",
-            "positions",
-            "total",
-            "enumeration",
-            "evidence",
-            "offset",
-            "inspected_count",
-            "unavailable_positions",
-        ] {
-            let value = self
-                .relation
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| match name {
-                    "enumeration" => TableValue::Text("enumerated".into()),
-                    "evidence" => TableValue::Text("reported".into()),
-                    "unavailable_positions" => TableValue::Seq(Vec::new()),
-                    _ => TableValue::Null,
-                });
-            relation.push((name.to_owned(), value));
-        }
-        TableValue::Map(vec![
-            ("ref".into(), as_text(&self.reference)),
-            ("source".into(), as_text(&self.source)),
-            ("table".into(), as_text(&self.table)),
-            (
-                "column".into(),
-                i64::try_from(self.column).map_or_else(
-                    |_| TableValue::BigInt(self.column.to_string()),
-                    TableValue::Int,
-                ),
-            ),
-            (
-                "targets".into(),
-                TableValue::Seq(self.targets.iter().map(as_text).collect()),
-            ),
-            (
-                "scope".into(),
-                TableValue::Seq(self.scope.iter().map(as_text).collect()),
-            ),
-            ("property".into(), as_text(&self.property)),
-            ("relation".into(), TableValue::Map(relation)),
-        ])
-    }
-}
-
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct NativeTableGrid {
     pub(super) reference: String,
-    pub(super) scope: [String; 3],
     pub(super) rows: Vec<TableRowEvidence>,
-    pub(super) columns: Vec<PublishedTableColumn>,
-}
-
-struct TablePublic<'a> {
-    nodes: HashMap<&'a str, (&'a LayoutNode, Option<&'a str>)>,
-    occurrences: HashMap<&'a str, usize>,
-    records: HashMap<&'a str, &'a RenderedNode>,
-    counts: HashMap<&'a str, usize>,
-    displayed: HashMap<&'a str, Vec<(usize, &'a str)>>,
-}
-
-impl<'a> TablePublic<'a> {
-    fn new(root: &'a LayoutNode, records: &'a [RenderedNode], lines: &'a [String]) -> Self {
-        let mut result = Self {
-            nodes: HashMap::new(),
-            occurrences: HashMap::new(),
-            records: HashMap::new(),
-            counts: HashMap::new(),
-            displayed: HashMap::new(),
-        };
-        let mut pending = vec![(root, None)];
-        while let Some((node, parent)) = pending.pop() {
-            let reference = node.reference.as_str();
-            result.nodes.insert(reference, (node, parent));
-            *result.occurrences.entry(reference).or_insert(0) += 1;
-            pending.extend(
-                node.children
-                    .iter()
-                    .rev()
-                    .map(|child| (child, Some(reference))),
-            );
-        }
-        for record in records {
-            result.records.insert(record.reference.as_str(), record);
-            *result.counts.entry(record.reference.as_str()).or_insert(0) += 1;
-        }
-        for (index, line) in lines.iter().enumerate() {
-            if let Some(entry) = node_line(line) {
-                result
-                    .displayed
-                    .entry(entry.reference)
-                    .or_default()
-                    .push((index, line));
-            }
-        }
-        result
-    }
-
-    fn displayed(
-        &self,
-        reference: &str,
-        parent: Option<&str>,
-        layout: &[(String, String)],
-    ) -> Option<(usize, &'a str)> {
-        let record = self.records.get(reference)?;
-        let (_, display_parent) = self.nodes.get(reference)?;
-        let [entry] = self.displayed.get(reference)?.as_slice() else {
-            return None;
-        };
-        if self.counts.get(reference) != Some(&1)
-            || self.occurrences.get(reference) != Some(&1)
-            || record.parent.as_deref() != parent
-            || *display_parent != parent
-            || record.layout != layout
-            || record.partial
-            || !record.hints.is_empty()
-            || !record.related.is_empty()
-            || record.text.contains('\n')
-            || entry.1.trim_start_matches('\t') != record.text.trim_start_matches('\t')
-        {
-            return None;
-        }
-        Some(*entry)
-    }
-}
-
-fn table_coordinates_present(line: &str, row: u64, column: u64) -> bool {
-    let coordinates = format!("Row: {row}, Column: {column}");
-    line.match_indices(&coordinates).any(|(start, matched)| {
-        line[..start].ends_with(' ')
-            && (start + matched.len() == line.len()
-                || line[start + matched.len()..].starts_with(", "))
-    })
-}
-
-/// Verify table evidence against the actual finalized text. `restored_lines`
-/// is the final packed text after Entries, input, role and field-prefix inverses.
-/// Failure of a preceding inverse leaves the caller without publication evidence.
-pub(super) fn published_table_columns<'a>(
-    frame: &LayoutFrame<'_>,
-    evidence: &TableEvidence,
-    grids: &'a [NativeTableGrid],
-    restored_lines: &[String],
-) -> Vec<&'a PublishedTableColumn> {
-    let [root] = frame.roots else {
-        return Vec::new();
-    };
-    if frame.mode != LayoutMode::Compact
-        || grids.is_empty()
-        || matches!(root.role.as_str(), "menu" | "menuBar" | "menuBarItem")
-    {
-        return Vec::new();
-    }
-    let expanded = expand_leaf_headers(&expand_multi_column_records(restored_lines));
-    if expanded == expand_leaf_headers(restored_lines) {
-        return Vec::new();
-    }
-    let public = TablePublic::new(root, frame.rendered_nodes, &expanded);
-    let originals: HashSet<_> = restored_lines.iter().map(String::as_str).collect();
-    let mut published = Vec::new();
-    'tables: for grid in grids {
-        let reference = grid.reference.as_str();
-        let (Some(&(table, _)), Some(&record)) =
-            (public.nodes.get(reference), public.records.get(reference))
-        else {
-            continue;
-        };
-        if !matches!(table.role.as_str(), "table" | "outline") || grid.scope[2] != root.reference {
-            continue;
-        }
-        let Some((mut previous, line)) =
-            public.displayed(reference, record.parent.as_deref(), &record.layout)
-        else {
-            continue;
-        };
-        let indent = line.bytes().take_while(|&byte| byte == b'\t').count();
-        let row_refs = table
-            .children
-            .iter()
-            .filter(|child| child.role == "row")
-            .map(|child| child.reference.as_str());
-        if !row_refs.eq(grid.rows.iter().map(|row| row.reference.as_str())) {
-            continue;
-        }
-        let mut packed_rows = 0;
-        for row in &grid.rows {
-            let row_ref = row.reference.as_str();
-            let Some((row_index, row_line)) =
-                public.displayed(row_ref, Some(reference), &record.layout)
-            else {
-                continue 'tables;
-            };
-            let (node, _) = public.nodes[row_ref];
-            if node.role != "row"
-                || row_index <= previous
-                || row_line.bytes().take_while(|&byte| byte == b'\t').count() != indent + 1
-                || !node
-                    .children
-                    .iter()
-                    .map(|child| child.reference.as_str())
-                    .eq(row.cells.iter().map(|cell| cell.reference.as_str()))
-            {
-                continue 'tables;
-            }
-            packed_rows += usize::from(!originals.contains(row_line));
-            previous = row_index;
-            for cell in &row.cells {
-                let cell_ref = cell.reference.as_str();
-                let Some((cell_index, cell_line)) =
-                    public.displayed(cell_ref, Some(row_ref), &record.layout)
-                else {
-                    continue 'tables;
-                };
-                let (child, _) = public.nodes[cell_ref];
-                let Some(facts) = evidence.facts.get(cell_ref) else {
-                    continue 'tables;
-                };
-                if !matches!(child.role.as_str(), "cell" | "columnHeader")
-                    || cell_index <= previous
-                    || cell_line.bytes().take_while(|&byte| byte == b'\t').count() != indent + 2
-                    || facts.row != Some(cell.row)
-                    || facts.column != Some(cell.column)
-                    || !table_coordinates_present(cell_line, cell.row, cell.column)
-                {
-                    continue 'tables;
-                }
-                previous = cell_index;
-            }
-        }
-        if packed_rows < 3 {
-            continue;
-        }
-        for column in &grid.columns {
-            let column_ref = column.reference.as_str();
-            let Some((_, line)) = public.displayed(column_ref, Some(reference), &record.layout)
-            else {
-                continue;
-            };
-            if public.nodes[column_ref].0.role == "column"
-                && line.bytes().take_while(|&byte| byte == b'\t').count() == indent + 1
-            {
-                published.push(column);
-            }
-        }
-    }
-    published
+    pub(super) columns: Vec<NativeTableColumn>,
 }
 
 const ROLE_DECLARATION: &str = "Role labels (exact display labels): ";
@@ -5521,7 +5238,7 @@ impl<'a> DescriptionEvidence<'a> {
                 result.table_members.insert(row.reference.as_str());
                 result
                     .table_members
-                    .extend(row.cells.iter().map(|cell| cell.reference.as_str()));
+                    .extend(row.cells.iter().map(String::as_str));
             }
             let mut pending = result
                 .nodes
@@ -6072,11 +5789,7 @@ impl<'a> TableCapture<'a> {
                 return None;
             }
         }
-        Some(NativeTableRelation {
-            property: key,
-            value,
-            targets,
-        })
+        Some(NativeTableRelation { targets })
     }
 
     fn role(&self, token: &str) -> Option<&'a str> {
@@ -6112,8 +5825,6 @@ impl<'a> TableCapture<'a> {
 }
 
 struct NativeTableRelation<'a> {
-    property: &'a str,
-    value: &'a TableValue,
     targets: &'a [TableValue],
 }
 
@@ -6129,7 +5840,7 @@ impl NativeTableRelation<'_> {
 }
 
 /// Original native `tree` rows and row children used to qualify a public outline.
-/// Unlike table-column publication, a collection-wide issue overlaps this proof.
+/// A collection-wide issue overlaps this proof.
 pub(super) fn capture_row_collections(
     observation: &TableValue,
     refs: &HashMap<String, String>,
@@ -6217,11 +5928,7 @@ fn native_grid_rows(
             {
                 return None;
             }
-            cells.push(TableCellEvidence {
-                reference: capture.aliases[cell].to_owned(),
-                row: row_index + 1,
-                column: position as u64 + 1,
-            });
+            cells.push(capture.aliases[cell].to_owned());
         }
         if native_rows
             .first()
@@ -6238,7 +5945,7 @@ fn native_grid_rows(
     Some(native_rows)
 }
 
-/// Capture native column edges independently of unrelated collection partiality.
+/// Identify native table members for local field packing.
 pub(super) fn capture_table_grids(
     observation: &TableValue,
     refs: &HashMap<String, String>,
@@ -6247,12 +5954,9 @@ pub(super) fn capture_table_grids(
     let Some(capture) = TableCapture::new(observation, refs) else {
         return Vec::new();
     };
-    let Some(session) = observation.get("session").and_then(TableValue::as_str) else {
+    if ["session", "id"].iter().any(|key| observation.get(key).and_then(TableValue::as_str).is_none()) {
         return Vec::new();
-    };
-    let Some(identity) = observation.get("id").and_then(TableValue::as_str) else {
-        return Vec::new();
-    };
+    }
     if capture
         .issues
         .iter()
@@ -6298,11 +6002,6 @@ pub(super) fn capture_table_grids(
             continue;
         };
         let mut columns = Vec::new();
-        let scope = [
-            session.to_owned(),
-            identity.to_owned(),
-            table_scope.to_owned(),
-        ];
         let count = native_rows[0].cells.len();
         for column in children.targets {
             let column = column.as_str().expect("validated child identity");
@@ -6329,25 +6028,19 @@ pub(super) fn capture_table_grids(
             let targets = members.references(&capture);
             if !targets
                 .iter()
-                .eq(native_rows.iter().map(|row| &row.cells[index].reference))
+                .eq(native_rows.iter().map(|row| &row.cells[index]))
             {
                 continue;
             }
-            columns.push(PublishedTableColumn {
+            columns.push(NativeTableColumn {
                 reference: capture.aliases[column].to_owned(),
-                source: column.to_owned(),
-                table: reference.to_owned(),
                 column: index as u64 + 1,
                 targets,
-                scope: scope.clone(),
-                property: members.property.to_owned(),
-                relation: members.value.clone(),
             });
         }
         if !columns.is_empty() {
             result.push(NativeTableGrid {
                 reference: reference.to_owned(),
-                scope,
                 rows: native_rows,
                 columns,
             });
@@ -6574,17 +6267,11 @@ mod table_publication_tests {
         let [grid] = grids.as_slice() else {
             panic!("expected one exact native column grid")
         };
-        assert_eq!(grid.scope, ["session", "capture", "0"]);
-        assert_eq!(grid.rows[0].cells[0].reference, "2");
-        assert_eq!(grid.columns[0].targets, ["2"]);
-        assert_eq!(
-            grid.columns[0]
-                .to_record()
-                .get("relation")
-                .unwrap()
-                .get("view"),
-            Some(&TableValue::Null)
-        );
+        assert_eq!(grid.reference, "0");
+        assert_eq!(grid.rows[0].cells, ["2"]);
+        assert_eq!(grid.columns, [NativeTableColumn {
+            reference: "3".to_owned(), column: 1, targets: vec!["2".to_owned()],
+        }]);
         let partial_cell = observation(&[&["nodes", "cell", "structure", "row_index"]]);
         assert!(capture_table_grids(&partial_cell, &refs, &scopes).is_empty());
     }
@@ -7022,7 +6709,6 @@ mod tests {
             names(LayoutMode::Full),
             [
                 "group_empty_values",
-                "join_container_chains",
                 "join_text_parts"
             ]
         );
@@ -7040,7 +6726,6 @@ mod tests {
                 "share_exact_text_slices",
                 "group_identifier_prefix",
                 "group_field_prefixes",
-                "publish_table_containment",
                 "group_role_labels",
                 "group_input_fields",
                 "share_table_entries",

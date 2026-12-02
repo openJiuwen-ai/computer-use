@@ -58,6 +58,7 @@ _node = obj(
         "selectionRange": obj(dict(location=count, length=count)).optional(),
         "actions": array(obj(dict(name=string(min=1), description=string().optional()))).optional(),
         "actionsUnavailable": boolean().optional(),
+        "expandCollapseState": enum("expanded", "collapsed", "partial", "leaf").optional(),
         "disclosureLevel": count.optional(),
         "disclosedBy": ref.optional(),
         "incompleteDisclosureRelation": boolean().optional(),

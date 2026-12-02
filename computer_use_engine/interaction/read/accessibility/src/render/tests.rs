@@ -49,11 +49,9 @@ fn preserves_full_and_incremental_rendering_boundaries() {
                 ..RenderedSection::default()
             }),
             RenderedPart::Text("\n\n".to_owned()),
-            RenderedPart::Literal {
-                full: "Full note".to_owned(),
-                incremental: "Diff note".to_owned(),
-            },
+            RenderedPart::Text("Observation note".to_owned()),
         ],
+        model_notes: Default::default(),
         details: "entire detail".to_owned(),
         detail_supplement: Some("detail supplement".to_owned()),
         content_directory: Some(("Directory".to_owned(), "Payload".to_owned())),
@@ -82,7 +80,7 @@ fn preserves_full_and_incremental_rendering_boundaries() {
     ];
     assert_eq!(
         document(&parts, &snapshots, None).unwrap(),
-        "Directory\n\nPayload\n\nApp: B\nTree: full\nWindow\n0 pane\n1 first\n2 second\n3 third\n\nFull note\n\tdetail supplement\nCaptured details available."
+        "Directory\n\nPayload\n\nApp: B\nTree: full\nWindow\n0 pane\n1 first\n2 second\n3 third\n\nObservation note\n\tdetail supplement\nCaptured details available."
     );
 
     let delta = TreeDelta::new(
@@ -100,7 +98,7 @@ fn preserves_full_and_incremental_rendering_boundaries() {
     };
     assert_eq!(
         document(&parts, &snapshots, Some(&plan)).unwrap(),
-        "App: A\nTree: diff\nWindow\nRemoved element IDs: 7\nNot observed in this read: 8, 9\n 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nDiff note\nFull tree for this scope:\n\tdetail supplement\nCaptured details available."
+        "App: A\nTree: diff\nWindow\nRemoved element IDs: 7\nNot observed in this read: 8, 9\n 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nObservation note\nFull tree for this scope:\n\tdetail supplement\nCaptured details available."
     );
 }
 

@@ -12,12 +12,13 @@ use pyo3::{
 
 use super::{compact_error, value_from_py, value_to_py};
 use crate::{
-    compact::CompactSnapshot,
+    compact::{CompactSnapshot, ViewportNote},
     delivery_budget::DeliveryBudget,
     diff::{
         self, Bindings, ComparisonNode, ComparisonTree, ContextNode, Coverage, CurrentTree, DeltaPlan, DisplayOptions,
         DisplayRoot, Mode,
     },
+    geometry::ViewportKind,
     legacy::LegacySnapshot,
     publication::view::title_evidence,
     render::{self, text::{json, JsonFormat}, RenderedPart, RenderedSnapshot},
@@ -35,28 +36,37 @@ struct NativeBaseline(Arc<ComparisonTree>);
 struct NativeDelta(DeltaPlan);
 
 #[pyclass(frozen, module = "computer_use.interaction.read.accessibility._ax_read")]
+#[derive(Clone)]
 pub(super) struct NativeRendered {
-    body: RenderedSnapshot,
+    body: Arc<RenderedSnapshot>,
     title: Option<(String, String, String)>,
 }
 
 pub(super) fn comparison(
-    compact: &CompactSnapshot, scope: Vec<Option<String>>, indent: i64, details: bool, quiet_windows_context: bool,
-    budget: &mut DeliveryBudget<'_>,
+    compact: &CompactSnapshot, scope: Vec<Option<String>>, indent: i64, details: bool, budget: &mut DeliveryBudget<'_>,
 ) -> PyResult<NativeCurrent> {
     let options = DisplayOptions { compact: true, public_api: true, details };
-    comparison_result(compact.comparison(scope, options, indent, budget).map(|mut current| {
-        // Signatures and coverage stay complete. Only an unchanged partial node
-        // stops forcing all its ancestors back into each Windows window delta.
-        if quiet_windows_context && !details {
-            for node in &mut current.context { node.partial = false; }
-        }
-        current
-    }))
+    comparison_result(compact.comparison(scope, options, indent, budget))
+}
+
+pub(super) fn public_comparison(compact: &CompactSnapshot, scope: diff::Scope, indent: i64,
+    rendered: &NativeRendered, used_note_lines: usize, budget: &mut DeliveryBudget<'_>) -> PyResult<NativeCurrent> {
+    comparison_result(compact.delivered_comparison(scope, indent, &rendered.body, used_note_lines, budget))
 }
 
 fn comparison_result(result: Result<CurrentTree, diff::InvalidPreparedComparison>) -> PyResult<NativeCurrent> {
     result.map(NativeCurrent).map_err(|error| PyValueError::new_err(format!("Native read comparison: {error:?}")))
+}
+
+pub(super) fn legacy_model_comparison(
+    snapshot: &LegacySnapshot, scope: diff::Scope, indent: i64, rendered: &NativeRendered,
+    used_note_lines: usize, budget: &mut DeliveryBudget<'_>,
+) -> PyResult<NativeCurrent> {
+    if rendered.body.parts.iter().any(|p| matches!(p, RenderedPart::Section(s) if s.refresh)) {
+        let options = DisplayOptions { compact: snapshot.options().compact, public_api: snapshot.options().public_api, details: false };
+        return legacy_comparison(snapshot, scope, indent, options, budget);
+    }
+    comparison_result(diff::visible::prepare(snapshot.prepared_capture(), scope, indent, &rendered.body, used_note_lines, budget))
 }
 
 pub(super) fn legacy_comparison(
@@ -68,7 +78,7 @@ pub(super) fn legacy_comparison(
 
 pub(super) fn legacy_render(snapshot: &LegacySnapshot, details: bool, budget: &mut DeliveryBudget<'_>) -> PyResult<NativeRendered> {
     let body = snapshot.render(details, budget).map_err(legacy_error)?;
-    Ok(NativeRendered { body, title: None })
+    Ok(NativeRendered { body: body.into(), title: None })
 }
 
 pub(super) fn legacy_inline_child_refs(snapshot: &LegacySnapshot) -> PyResult<Vec<&str>> {
@@ -90,7 +100,7 @@ pub(super) fn render(compact: &CompactSnapshot, details: bool, budget: &mut Deli
         ) => branch.projected().and_then(|root| title_evidence(compact.prepared_capture(), root, &presentation.body)),
         _ => None,
     }.map(|(reference, token, name)| (reference.to_owned(), token.to_owned(), name.to_owned()));
-    Ok(NativeRendered { body: presentation.body, title })
+    Ok(NativeRendered { body: presentation.body.into(), title })
 }
 
 pub(super) fn inline_child_refs(compact: &CompactSnapshot) -> PyResult<Vec<&str>> {
@@ -120,6 +130,10 @@ pub(super) fn inline_child_refs(compact: &CompactSnapshot) -> PyResult<Vec<&str>
 
 #[pymethods]
 impl NativeCurrent {
+    fn note_lines(&self) -> usize {
+        if self.0.comparison.visible_lines.is_some() { self.0.comparison.model_notes.len() } else { 0 }
+    }
+
     fn baseline(&self) -> NativeBaseline {
         NativeBaseline(Arc::clone(&self.0.comparison))
     }
@@ -131,14 +145,32 @@ fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
+fn viewport_note_parts(note: &ViewportNote) -> impl Iterator<Item = &str> {
+    let kind = match note.kind {
+        ViewportKind::Window => "window",
+        ViewportKind::ScrollArea => "scroll_area",
+    };
+    [note.owner.as_str(), kind, &note.outside, &note.intersecting_edge, &note.unknown].into_iter()
+        .chain((!note.page_text.is_empty()).then_some(note.page_text.as_str()))
+}
+
 fn tree_data(tree: &ComparisonTree) -> Value {
-    let nodes = tree.nodes.iter().map(|node| map([
-        ("ref", text(&node.reference)),
-        ("parent", optional(&node.parent)),
-        ("depth", Value::Int(node.depth)),
-        ("signature", text(&node.signature)),
-        ("content", text(&node.content)),
-    ])).collect();
+    let nodes = tree.nodes.iter().map(|node| {
+        let mut fields = vec![
+            ("ref".to_owned(), text(&node.reference)),
+            ("parent".to_owned(), optional(&node.parent)),
+            ("depth".to_owned(), Value::Int(node.depth)),
+            ("signature".to_owned(), text(&node.signature)),
+            ("content".to_owned(), text(&node.content)),
+        ];
+        if let Some(coverage) = &node.coverage {
+            fields.push(("coverage".to_owned(), text(coverage)));
+        }
+        if let Some(complete) = node.action_catalogue_complete {
+            fields.push(("action_catalogue_complete".to_owned(), Value::Bool(complete)));
+        }
+        Value::Map(fields)
+    }).collect();
     let mut contexts: Vec<_> = tree.root_contexts.iter().collect();
     contexts.sort_unstable_by_key(|(key, _)| *key);
     let contexts = contexts.into_iter().map(|(key, rows)| Value::Seq(vec![
@@ -147,6 +179,24 @@ fn tree_data(tree: &ComparisonTree) -> Value {
     let mut versions: Vec<_> = tree.versions.iter().collect();
     versions.sort_unstable_by_key(|(key, _)| *key);
     let versions = versions.into_iter().map(|(key, version)| Value::Seq(vec![text(key), optional(version)])).collect();
+    let mut reading_predecessors: Vec<_> = tree.reading_predecessors.iter().collect();
+    reading_predecessors.sort_unstable_by_key(|(key, _)| *key);
+    let reading_predecessors = reading_predecessors.into_iter().map(|(key, version)| Value::Seq(vec![text(key), optional(version)])).collect();
+    let mut orders: Vec<_> = tree.layout_orders.iter().collect();
+    orders.sort_unstable_by_key(|(owner, _)| *owner);
+    let orders = orders.into_iter().map(|(owner, refs)| Value::Seq(vec![
+        text(owner), Value::Seq(refs.iter().map(|reference| text(reference)).collect()),
+    ])).collect();
+    let mut columns: Vec<_> = tree.viewport_columns.iter().collect();
+    columns.sort_unstable_by_key(|(owner, _)| *owner);
+    let columns = columns.into_iter().map(|(owner, detail)| Value::Seq(vec![text(owner), text(detail)])).collect();
+    let mut notes: Vec<_> = tree.viewport_notes.iter().collect();
+    notes.sort_unstable_by_key(|(root, _)| *root);
+    let notes = notes.into_iter().map(|(root, notes)| Value::Seq(vec![
+        text(root), Value::Seq(notes.iter().map(|note| {
+            Value::Seq(viewport_note_parts(note).map(text).collect())
+        }).collect()),
+    ])).collect();
     map([
         ("scope", Value::Seq(tree.scope.iter().map(optional).collect())),
         ("nodes", Value::Seq(nodes)),
@@ -155,6 +205,12 @@ fn tree_data(tree: &ComparisonTree) -> Value {
         ("public_api", Value::Bool(tree.options.public_api)),
         ("root_contexts", Value::Seq(contexts)),
         ("versions", Value::Seq(versions)),
+        ("layout_orders", Value::Seq(orders)),
+        ("reading_predecessors", Value::Seq(reading_predecessors)),
+        ("viewport_columns", Value::Seq(columns)),
+        ("viewport_notes", Value::Seq(notes)),
+        ("model_notes", Value::Seq(tree.model_notes.iter().map(|(key, line)| Value::Seq(vec![text(key), text(line)])).collect())),
+        ("visible_lines", tree.visible_lines.as_ref().map_or(Value::Null, |lines| Value::Seq(lines.iter().map(|s| text(s)).collect()))),
         ("failed", Value::Bool(tree.failed)),
     ])
 }
@@ -179,6 +235,10 @@ fn tree_size(tree: &ComparisonTree) -> usize {
         r#"{"ref":,"parent":,"depth":,"signature":,"content":}"#.len()
             + string_size(&node.reference) + optional_size(&node.parent) + node.depth.to_string().len()
             + string_size(&node.signature) + string_size(&node.content)
+            + node.coverage.as_deref().map_or(0, |coverage| r#","coverage":"#.len() + string_size(coverage))
+            + node.action_catalogue_complete.map_or(0, |complete| {
+                r#","action_catalogue_complete":"#.len() + if complete { 4 } else { 5 }
+            })
     }));
     let contexts = sequence_size(tree.root_contexts.len(), tree.root_contexts.iter().map(|(key, rows)| {
         3 + string_size(key) + sequence_size(rows.len(), rows.iter().map(|(owner, kind)| {
@@ -188,8 +248,24 @@ fn tree_size(tree: &ComparisonTree) -> usize {
     let versions = sequence_size(tree.versions.len(), tree.versions.iter().map(|(key, version)| {
         3 + string_size(key) + optional_size(version)
     }));
-    r#"{"scope":,"nodes":,"details":,"compact":,"public_api":,"root_contexts":,"versions":,"failed":}"#.len()
-        + scope + nodes + contexts + versions
+    let reading_predecessors = sequence_size(tree.reading_predecessors.len(), tree.reading_predecessors.iter().map(|(key, version)| {
+        3 + string_size(key) + optional_size(version)
+    }));
+    let orders = sequence_size(tree.layout_orders.len(), tree.layout_orders.iter().map(|(owner, refs)| {
+        3 + string_size(owner) + sequence_size(refs.len(), refs.iter().map(|reference| string_size(reference)))
+    }));
+    let columns = sequence_size(tree.viewport_columns.len(), tree.viewport_columns.iter().map(|(owner, detail)| {
+        3 + string_size(owner) + string_size(detail)
+    }));
+    let notes = sequence_size(tree.viewport_notes.len(), tree.viewport_notes.iter().map(|(root, notes)| {
+        3 + string_size(root) + sequence_size(notes.len(), notes.iter().map(|note| {
+            sequence_size(5 + usize::from(!note.page_text.is_empty()), viewport_note_parts(note).map(string_size))
+        }))
+    }));
+    r#"{"scope":,"nodes":,"details":,"compact":,"public_api":,"root_contexts":,"versions":,"layout_orders":,"reading_predecessors":,"viewport_columns":,"viewport_notes":,"model_notes":,"visible_lines":,"failed":}"#.len()
+        + tree.visible_lines.as_ref().map_or(4, |lines| sequence_size(lines.len(), lines.iter().map(|s| string_size(s))))
+        + scope + nodes + contexts + versions + orders + reading_predecessors + columns + notes
+        + sequence_size(tree.model_notes.len(), tree.model_notes.iter().map(|(key, line)| 3 + string_size(key) + string_size(line)))
         + [tree.options.details, tree.options.compact, tree.options.public_api, tree.failed].iter()
             .map(|flag| if *flag { 4 } else { 5 }).sum::<usize>()
 }
@@ -244,6 +320,26 @@ fn pair(value: &Value) -> BaselineResult<(&Value, &Value)> {
     }
 }
 
+fn viewport_note(value: &Value) -> BaselineResult<ViewportNote> {
+    let [owner, kind, outside, intersecting_edge, unknown, tail @ ..] = sequence(value)? else {
+        return Err("viewport note");
+    };
+    let page_text = match tail {
+        [] => String::new(),
+        [entry] => string(entry)?,
+        _ => return Err("viewport note"),
+    };
+    let kind = match kind.as_str() {
+        Some("window") => ViewportKind::Window,
+        Some("scroll_area") => ViewportKind::ScrollArea,
+        _ => return Err("viewport kind"),
+    };
+    Ok(ViewportNote {
+        owner: string(owner)?, kind, outside: string(outside)?,
+        intersecting_edge: string(intersecting_edge)?, unknown: string(unknown)?, page_text,
+    })
+}
+
 fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
     let nodes = sequence(field(record, "nodes")?)?.iter().map(|row| {
         Ok(ComparisonNode {
@@ -252,6 +348,9 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
             depth: field(row, "depth")?.as_i64().ok_or("depth")?,
             signature: string(field(row, "signature")?)?,
             content: string(field(row, "content")?)?,
+            coverage: row.get("coverage").map(optional_string).transpose()?.flatten(),
+            action_catalogue_complete: row.get("action_catalogue_complete")
+                .map(|value| value.as_bool().ok_or("action_catalogue_complete")).transpose()?,
         })
     }).collect::<BaselineResult<_>>()?;
     let root_contexts = sequence(field(record, "root_contexts")?)?.iter().map(|row| {
@@ -266,6 +365,23 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
         let (reference, version) = pair(row)?;
         Ok((string(reference)?, optional_string(version)?))
     }).collect::<BaselineResult<_>>()?;
+    let layout_orders = record.get("layout_orders").map(sequence).transpose()?.unwrap_or_default()
+        .iter().map(|row| {
+            let (owner, refs) = pair(row)?;
+            let refs = sequence(refs)?.iter().map(string).collect::<BaselineResult<_>>()?;
+            Ok((string(owner)?, refs))
+        }).collect::<BaselineResult<_>>()?;
+    let viewport_columns = record.get("viewport_columns").map(sequence).transpose()?.unwrap_or_default()
+        .iter().map(|row| {
+            let (owner, detail) = pair(row)?;
+            Ok((string(owner)?, string(detail)?))
+        }).collect::<BaselineResult<_>>()?;
+    let viewport_notes = record.get("viewport_notes").map(sequence).transpose()?.unwrap_or_default()
+        .iter().map(|row| {
+            let (root, notes) = pair(row)?;
+            let notes = sequence(notes)?.iter().map(viewport_note).collect::<BaselineResult<_>>()?;
+            Ok((string(root)?, notes))
+        }).collect::<BaselineResult<_>>()?;
     let flag = |name| field(record, name)?.as_bool().ok_or(name);
     Ok(ComparisonTree {
         scope: sequence(field(record, "scope")?)?.iter().map(optional_string).collect::<BaselineResult<_>>()?,
@@ -276,7 +392,20 @@ fn tree_from_value(record: &Value) -> BaselineResult<ComparisonTree> {
             details: flag("details")?,
         },
         root_contexts,
+        reading_predecessors: record.get("reading_predecessors").map(sequence).transpose()?.unwrap_or_default()
+            .iter().map(|row| {
+                let (reference, previous) = pair(row)?;
+                Ok((string(reference)?, optional_string(previous)?))
+            }).collect::<BaselineResult<_>>()?,
         versions,
+        layout_orders,
+        viewport_columns,
+        viewport_notes,
+        model_notes: Arc::new(record.get("model_notes").map(sequence).transpose()?.unwrap_or_default().iter().map(|row| {
+            let (key, line) = pair(row)?;
+            Ok((string(key)?, string(line)?))
+        }).collect::<BaselineResult<_>>()?),
+        visible_lines: match record.get("visible_lines") { None | Some(Value::Null) => None, Some(lines) => Some(sequence(lines)?.iter().map(string).collect::<BaselineResult<_>>()?) },
         failed: flag("failed")?,
     })
 }
@@ -301,15 +430,15 @@ fn read_tree(record: &Bound<'_, PyDict>) -> PyResult<ComparisonTree> {
 fn read_current(record: &Bound<'_, PyDict>) -> PyResult<CurrentTree> {
     let comparison = read_tree(required(record, "comparison")?.cast::<PyDict>()?)?;
     let context = required(record, "context")?.try_iter()?.map(|row| {
-        let (partial, anonymous_group_or_cell, static_text_or_heading, label_targets, context_refs, related) =
-            row?.extract()?;
-        Ok(ContextNode { partial, anonymous_group_or_cell, static_text_or_heading, label_targets, context_refs, related })
+        let (_partial, anonymous_group_or_cell, static_text_or_heading, label_targets, context_refs, related) =
+            row?.extract::<(bool, bool, bool, Vec<String>, Vec<String>, Vec<String>)>()?;
+        Ok(ContextNode { anonymous_group_or_cell, static_text_or_heading, label_targets, context_refs, related })
     }).collect::<PyResult<_>>()?;
     let roots = required(record, "roots")?.try_iter()?.map(|row| {
         let (reference, members) = row?.extract()?;
         Ok(DisplayRoot { reference, members })
     }).collect::<PyResult<_>>()?;
-    Ok(CurrentTree { comparison: comparison.into(), context, roots })
+    Ok(CurrentTree { comparison: comparison.into(), context, roots, ..Default::default() })
 }
 
 enum ComparisonInput<'py> {
@@ -427,7 +556,11 @@ impl NativeDelta {
 
     fn summaries(&self) -> Vec<Option<(usize, usize, usize)>> {
         self.0.trees.iter().map(|tree| tree.as_ref().map(|tree| {
-            (tree.changes().len(), tree.missing.len(), tree.context.len())
+            let changed = if let Some(hunks) = &tree.hunks {
+                hunks.iter().map(|h| h.current.len().max(h.previous.len())).sum::<usize>()
+                    + tree.renumbered.len() + tree.note_changes.len() + tree.changes().len()
+            } else { tree.changes().len() };
+            (changed, tree.missing.len(), tree.context.len())
         })).collect()
     }
 
@@ -458,11 +591,15 @@ impl NativeRendered {
         self.title.as_ref().map(|(reference, token, name)| (reference.as_str(), token.as_str(), name.as_str()))
     }
 
-    #[pyo3(signature = (indent, details, plan, tree_index))]
+    #[pyo3(signature = (indent, details, plan, tree_index, used_note_lines))]
     fn part(
-        &self, py: Python<'_>, indent: usize, details: bool, plan: Option<&NativeDelta>, tree_index: usize,
-    ) -> (String, bool) {
-        py.detach(|| render::tree_part(&self.body, indent, details, plan.map(|plan| &plan.0), tree_index))
+        &self, py: Python<'_>, indent: usize, details: bool, plan: Option<&NativeDelta>, tree_index: usize, used_note_lines: usize,
+    ) -> (String, bool, usize) {
+        py.detach(|| {
+            let mut budget = render::NoteBudget(used_note_lines);
+            let (text, refreshed) = render::tree_part_with_budget(&self.body, indent, details, plan.map(|plan| &plan.0), tree_index, &mut budget);
+            (text, refreshed, budget.0)
+        })
     }
 }
 
@@ -489,9 +626,19 @@ mod tests {
                 nodes: vec![ComparisonNode {
                     reference: "0".to_owned(), parent: None, depth: 2,
                     signature: "signature".to_owned(), content: "content".to_owned(),
+                    coverage: Some("child coverage".to_owned()),
+                    action_catalogue_complete: Some(!failed),
                 }],
                 root_contexts: HashMap::from([("0".to_owned(), vec![("1".to_owned(), "related".to_owned())])]),
                 versions: HashMap::from([("0".to_owned(), Some("4".to_owned()))]),
+                layout_orders: HashMap::from([("0".to_owned(), vec!["8".to_owned(), "4".to_owned()])]),
+                viewport_columns: HashMap::from([("0".to_owned(), "Name [element 8] | Size [element 4]".to_owned())]),
+                viewport_notes: HashMap::from([("0".to_owned(), vec![ViewportNote {
+                    owner: "4".to_owned(), kind: ViewportKind::ScrollArea,
+                    outside: "8–12".to_owned(), intersecting_edge: "13".to_owned(), unknown: String::new(), page_text: "page element 2".to_owned(),
+                }]), ("9".to_owned(), Vec::new())]),
+                reading_predecessors: HashMap::from([("8".to_owned(), Some("4".to_owned()))]),
+                model_notes: Arc::new(vec![("Selection [1]".into(), "Selection [1]: 文".into())]),
                 failed,
                 ..Default::default()
             };
