@@ -9,6 +9,28 @@ from itertools import pairwise
 
 _HISTORY = "computer_use_observations"
 _OMITTED = "[An identical full tree is retained in a later tool reply.]"
+_OMITTED_IMAGE = (
+    "[Screenshot dropped from history: only the most recent captures are kept in "
+    "context. Capture the surface again if this one matters.]"
+)
+_OMITTED_TEXT = (
+    "[... {size} characters of this earlier observation were dropped from the model's "
+    "history. Read the window again if you still need it.]"
+)
+# Full accessibility trees are the other unbounded payload.  A text-only run
+# (actual_budget) carried 493,882 tool characters by call 93 -- 158k estimated
+# tokens with only three images, so the image cap alone would not have saved it.
+# The budget is spent newest-first: what the model is acting on stays whole, and
+# only observations it has already moved past are cut down to their opening.
+MAX_TOOL_CHARS = 150_000
+TOOL_TEXT_HEAD = 800
+# Scope-based dedup only collapses repeats of the same window.  A task that
+# walks through many windows keeps one image per scope, so history grows without
+# bound: run 174447 carried 66 images (105k estimated tokens of 200,766) and the
+# gateway answered 413 Payload Too Large after 32 minutes of work.  This cap is
+# independent of any scope evidence, so it still applies when the engine sends
+# none.
+MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
@@ -120,3 +142,69 @@ def compact_screenshots(messages, image_scopes):
             blocks[position] = {"type": "text", "text": note}
         messages[index] = message.model_copy(update={"content": blocks})
     return retained, bool(changes)
+
+
+def trim_screenshots(messages, keep=MAX_IMAGES):
+    """Keep only the most recent ``keep`` images anywhere in the history.
+
+    Scope matching cannot bound the history on its own: it needs engine scope
+    evidence, and even then it only folds repeats of one window.  This walks
+    every message block and replaces all but the newest captures with a text
+    placeholder, which keeps the surface order the model saw and stays correct
+    whether the images arrived in a tool reply or in the following user message.
+    """
+    positions = []
+    for index, message in enumerate(messages):
+        if not isinstance(message.content, list):
+            continue
+        for position, block in enumerate(message.content):
+            if isinstance(block, dict) and block.get("type") == "image_url":
+                positions.append((index, position))
+    if len(positions) <= keep:
+        return False
+    by_message = defaultdict(list)
+    for index, position in positions[:-keep] if keep else positions:
+        by_message[index].append(position)
+    for index, blocks in by_message.items():
+        message = messages[index]
+        content = list(message.content)
+        for position in blocks:
+            # The "Image <id>" label travels as its own text block right before
+            # the image, so it stays readable without repeating it here.
+            content[position] = {"type": "text", "text": _OMITTED_IMAGE}
+        messages[index] = message.model_copy(update={"content": content})
+    return True
+
+
+def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
+    """Bound the total characters carried by tool replies.
+
+    Screenshots are capped separately, but a window's accessibility tree is
+    also large (often 40–60k characters) and a long run keeps every one of
+    them.  Spending the budget newest-first keeps the observation the model is
+    acting on intact and reduces older ones to their opening lines, where the
+    window/app header still identifies the surface.  The model can always
+    re-read a surface instead of carrying it.
+    """
+    indexes = [
+        index
+        for index, message in enumerate(messages)
+        if getattr(message, "role", "") == "tool" and isinstance(getattr(message, "content", None), str)
+    ]
+    if not indexes or sum(len(messages[index].content) for index in indexes) <= budget:
+        return False
+    kept = 0
+    latest = indexes[-1]
+    changed = False
+    for index in reversed(indexes):
+        content = messages[index].content
+        if index == latest or kept + len(content) <= budget:
+            kept += len(content)
+            continue
+        note = _OMITTED_TEXT.format(size=len(content) - head)
+        messages[index] = messages[index].model_copy(
+            update={"content": content[:head] + note}
+        )
+        kept += head + len(note)
+        changed = True
+    return changed

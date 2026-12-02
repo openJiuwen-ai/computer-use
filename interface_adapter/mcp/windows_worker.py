@@ -207,7 +207,13 @@ async def start_windows_worker(
     timeout=15,
 ) -> WorkerResources:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + min(15, timeout)
+    # Starting a fresh interpreter on a busy desktop VM can take well over 15s;
+    # the cap is configurable so a slow guest does not fail every code call.
+    try:
+        start_cap = int(os.environ.get("COMPUTER_USE_WORKER_START_TIMEOUT", "15"))
+    except ValueError:
+        start_cap = 15
+    deadline = loop.time() + min(start_cap, timeout)
     connected = loop.create_future()
     token = secrets.token_hex(32).encode("ascii")
     candidates = set()

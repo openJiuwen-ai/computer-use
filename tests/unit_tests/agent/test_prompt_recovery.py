@@ -1,0 +1,82 @@
+# coding: utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Recovery rules drawn from runs that passed, but barely.
+
+Each block below comes from an attempt whose log shows the cost, so the rule is
+not a guess about what might go wrong. The assertions pin the behaviour; the run
+that paid for it stays in the docstring, not in the prompt.
+"""
+
+import pytest
+
+from computer_use_agent.prompt import INSTRUCTIONS
+
+
+def test_read_a_rejection_as_the_specification():
+    """13 attempts sent an illegal key while the error listed the legal ones."""
+    assert "Read a rejection as the specification" in INSTRUCTIONS
+    for value in ("accepted values, and that list is what to retry with",
+                  "a spelling to correct",
+                  "dodge it by switching routes"):
+        assert value in INSTRUCTIONS
+
+
+def test_launch_before_diagnosing_not_instead_of_it():
+    """Two attempts spent 15 and 27 actions restarting one application."""
+    assert "Launch once and observe before launching again" in INSTRUCTIONS
+    for value in ("second instance", "desktop icon", "Run dialog"):
+        assert value in INSTRUCTIONS
+
+
+def test_never_leave_a_form_to_find_its_button():
+    """A filled note was lost reaching for Publish: 25 actions for one button."""
+    assert "Never leave a form you are filling" in INSTRUCTIONS
+    for value in ("sidebar navigation", "back button", "holds unsaved input",
+                  "only what is actually empty"):
+        assert value in INSTRUCTIONS
+
+
+def test_facts_come_from_the_task_or_the_app_not_its_files():
+    """Seven task families searched the app's own storage for accounts."""
+    assert "never from the" in INSTRUCTIONS and "stored files" in INSTRUCTIONS
+    for value in ("seed data", "localStorage", "leveldb", "sqlite", "crack a password"):
+        assert value in INSTRUCTIONS
+    assert "never patch those files" in INSTRUCTIONS
+
+
+def test_a_private_endpoint_is_not_a_route():
+    """One run deleted a ticket over the app's own API with a scraped token."""
+    for value in ("app's own HTTP API", "bearer token",
+                  "driving it with curl", "the state that is scored"):
+        assert value in INSTRUCTIONS
+
+
+def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():
+    """Repeated submits cost a duplicate payment; a stale record cost a task."""
+    for value in ("read the list, detail or control it writes to",
+                  "a blind retry duplicates the record",
+                  "remove or correct\nit from the app's own screen",
+                  "blanking is not removing"):
+        assert value in INSTRUCTIONS
+
+
+def test_no_effect_is_a_result():
+    """A retry on ``Effect: none`` stacked a second write on a dead session."""
+    for value in ("effect was none", "session was retired", "observation is invalid",
+                  "the same user", "surface the task names"):
+        assert value in INSTRUCTIONS
+
+
+@pytest.mark.parametrize("rule", [
+    "Read a rejection as the specification.",
+    "Launch once and observe before launching again",
+    "Never leave a form you are filling",
+    "Take required facts from the request",
+    "Treat every mutating action as final",
+])
+def test_rule_opens_the_line_carrying_its_cases(rule):
+    # A rule that starts mid-sentence is the shape that gets skimmed; each of
+    # these opens the line that carries its cases.
+    lines = INSTRUCTIONS.splitlines()
+    assert any(line.startswith(rule) for line in lines)

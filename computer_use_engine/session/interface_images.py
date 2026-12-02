@@ -155,6 +155,20 @@ class InterfaceImage:
             return self
         return replace(self, pieces=pieces, membership=membership, source_canvas=self.source_canvas or self)
 
+    def _outside_frame(self, point: Point) -> str:
+        """Place the refused point against the region this window owns in the frame."""
+        x, y = math.floor(point[0]), math.floor(point[1])
+        if not self.pieces:
+            return f"({x}, {y}) is not on this frame"
+        left = min(piece.box[0] for piece in self.pieces)
+        top = min(piece.box[1] for piece in self.pieces)
+        right = max(piece.box[0] + piece.box[2] for piece in self.pieces)
+        bottom = max(piece.box[1] + piece.box[3] for piece in self.pieces)
+        return (
+            f"({x}, {y}) lies outside the ({left}, {top})-({right}, {bottom}) region this window "
+            "owns in that frame, so the pixel belongs to another window composed into it"
+        )
+
     def point_mappings(self, point: Point) -> tuple[Point, tuple[ImagePiece, ...]]:
         """Locate a delivered point geometrically, retaining each in-scope mapping at that point."""
         if self.delivered_coordinates is not None:
@@ -171,9 +185,24 @@ class InterfaceImage:
                     0 <= x < pixels.width and 0 <= y < pixels.height
                     and pixels.getpixel((math.floor(x), math.floor(y)))[3] != 0
                 ):
-                    raise local_failure("the point is outside the selected window's captured scope")
+                    # The frame is older than the window.  Say what to do about
+                    # it: this raises inside the model's own python, so the text
+                    # is the only chance to keep it from abandoning the window
+                    # for desktop coordinates (GIMP export and Calc's conditional
+                    # formatting both fell into 100+ global clicks from here).
+                    # Name the region the window does own: a frame that composes
+                    # several windows has pixels that belong to a neighbour, and
+                    # a point outside this box is the model addressing the wrong
+                    # member of the composite, which "read it again" cannot fix.
+                    raise local_failure(
+                        "the point is outside the selected window's captured scope — "
+                        f"{self._outside_frame(point)}. Read the window again "
+                        "and take the point from the new frame; the same point against the same "
+                        "frame cannot land.")
         raise local_failure(
-            "the point is in a gap outside the captured windows",
+            "the point is in a gap outside the captured windows — no captured window covers "
+            "it, so no window can receive it. Capture the window that owns the point and click "
+            "on that frame.",
         )
 
     def hit(
@@ -197,13 +226,22 @@ class InterfaceImage:
         if visible is None:
             if release is not None:
                 return release, release.native_point(point)
-            raise local_failure("this point is outside confirmed visible window pixels")
+            raise local_failure(
+                "this point is outside confirmed visible window pixels — another window "
+                "covers it, or this frame predates the window coming to the front. Read the "
+                "window that is in front now and take the point from that frame.")
         if not visible.scope_confirmed:
-            raise local_failure("the captured window's current scope is unconfirmed", "observation_incomplete")
+            raise local_failure(
+                "the captured window's current scope is unconfirmed — the frame no longer "
+                "matches the window's size or position. Read the window again before clicking "
+                "in it.", "observation_incomplete")
         if release is not None and visible is not release and visible is not covering[0]:
             raise local_failure("the release is outside confirmed visible window pixels of the pressed window")
         if not any(visible is piece for piece in local):
-            raise local_failure("the point is outside the selected window's captured scope")
+            raise local_failure(
+                "the point is outside the selected window's captured scope — the pixel belongs "
+                "to a window this frame was not scoped to. Read the window that owns it and "
+                "take the point from that frame.")
         return visible, visible.native_point(point)
 
 
