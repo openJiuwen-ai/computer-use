@@ -12,6 +12,7 @@ import re
 import symtable
 from dataclasses import asdict, dataclass
 from functools import partial
+from io import TextIOWrapper
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -19,14 +20,15 @@ from time import monotonic
 from computer_use.client.execution import session_executor
 from computer_use.errors import ComputerUseError
 
-from . import locators, source_evidence
+from . import locators, source_evidence, workbook
 from .artifact import Artifact, canonical, fingerprint
 from .model import Check, Selection, conclude
 from .pipeline import ProgramContext, execute
 
 ACCEPTANCE = "desktop-function-result"
 SCOPE = "_workflow"
-_READS = {"read", "read_text", "read_file", "list_apps", "list_windows"}
+_FILE_READS = {"read_file", "read_workbook"}
+_READS = {"read", "read_text", "list_apps", "list_windows"} | _FILE_READS
 _HANDLES = {"app", "element"}
 _WRITES = {
     "click",
@@ -48,6 +50,7 @@ _METADATA = "\n\n# Compile metadata and execution entry point.\nCOMPILED_FUNCTIO
 def revision(metadata=None):
     path = Path(__file__)
     digest = hashlib.sha256(path.read_bytes())
+    digest.update(path.with_name("workbook.py").read_bytes())
     if metadata and _calculator_method(metadata):
         digest.update(path.with_name("calculator.py").read_bytes())
     return digest.hexdigest()
@@ -288,9 +291,16 @@ def verification(metadata, inputs):
     if not isinstance(step, dict) or step.get("op") not in _READS:
         raise ValueError("Verification must independently read the requested outcome")
     op = step["op"]
+    if op == "read_workbook":
+        return workbook.verification(step)
     fields = {"op", "contains", "absent", "equals", "return_as", "mode"}
     if "return_as" in step and step["return_as"] not in {"text", "integer"}:
         raise ValueError("Unknown return value projection")
+    if op == "read" and "window" in step and "element" not in step and "integer_after" in step:
+        fields.add("integer_after")
+        _text(step["integer_after"], "observed integer label", 128)
+        if step.get("return_as", "integer") != "integer":
+            raise ValueError("A labeled integer returns an integer")
     field_read = op == "read" and "element" in step and "field" in step
     if field_read:
         fields.add("field")
@@ -313,6 +323,8 @@ def verification(metadata, inputs):
         locators.named_path(step.get("element"))
     if op == "read_file":
         fields.add("path")
+        if step.get("field") == "last_line":
+            fields.add("field")
         _text(step.get("path"), "verification path", 4096)
         if not Path(step["path"]).is_absolute():
             raise ValueError("File verification needs an absolute path")
@@ -340,11 +352,100 @@ def _has_check(step):
 
 
 def _observed(step, text):
+    if step.get("op") == "read_workbook":
+        return text == canonical(step["cells"])
     return (
         all(marker in text for marker in step.get("contains", []))
         and all(marker not in text for marker in step.get("absent", []))
         and ("equals" not in step or text == step["equals"])
+        and ("integer_after" not in step or _labeled_integer(text, step["integer_after"]) is not None)
     )
+
+
+def _labeled_integer(text, label):
+    # The label and integer belong on the same line, and the observation must identify one value.
+    if text.count(label) != 1:
+        return None
+    match = re.match(r"[ \t]*([+-]?[0-9]+)(?!\w|[.,][0-9])", text.partition(label)[2])
+    return int(match[1]) if match and len(match[1]) <= 32 else None
+
+
+def _last_line(text):
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return normalized.removesuffix("\n").rsplit("\n", 1)[-1]
+
+
+def _printed_file_lines(code, text, path):
+    """Read complete file values actually printed by the source, including a labeled repr."""
+    names = {}
+
+    def from_file(node):
+        if isinstance(node, ast.Name):
+            return names.get(node.id) is True
+        if not isinstance(node, ast.Call):
+            return False
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "open" and node.args:
+            return path_value(node.args[0]) == path
+        if isinstance(func, ast.Attribute):
+            if func.attr == "read_text":
+                return path_value(func.value) == path
+            if func.attr in {"read", "decode"} and not (func.attr == "read" and (node.args or node.keywords)):
+                return from_file(func.value)
+        return False
+
+    def path_value(node):
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            return names.get(node.id)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Path" and node.args:
+            return path_value(node.args[0])
+        return None
+
+    try:
+        nodes = sorted(ast.walk(ast.parse(code)), key=lambda node: getattr(node, "lineno", 0))
+    except (SyntaxError, RecursionError):
+        return
+    for node in nodes:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            names[node.targets[0].id] = True if from_file(node.value) else path_value(node.value)
+        if isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    names[item.optional_vars.id] = from_file(item.context_expr)
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name) or node.func.id != "print":
+            continue
+        if not node.args or node.keywords or not all(isinstance(arg, ast.Constant) for arg in node.args[:-1]):
+            continue
+        arg = node.args[-1]
+        prefix = "".join(str(arg.value) + " " for arg in node.args[:-1])
+        if (
+            isinstance(arg, ast.Call)
+            and isinstance(arg.func, ast.Name)
+            and arg.func.id == "repr"
+            and len(arg.args) == 1
+        ):
+            if from_file(arg.args[0]):
+                for line in text.splitlines():
+                    candidate = line.removeprefix(prefix)
+                    if not line.startswith(prefix) or not candidate.startswith(("b'", 'b"', "'", '"')):
+                        continue
+                    try:
+                        value = ast.literal_eval(candidate)
+                        if isinstance(value, bytes):
+                            value = value.decode("utf-8")
+                    except (SyntaxError, ValueError):
+                        continue
+                    if isinstance(value, str):
+                        yield _last_line(value)
+        elif (
+            from_file(arg)
+            and sum(isinstance(n, ast.Name) and n.id == "print" for n in nodes) == 1
+            and text.startswith(prefix)
+        ):
+            # Only a single print can delimit an unquoted multiline file value in stdout.
+            yield _last_line(text[len(prefix) :].removesuffix("\n"))
 
 
 def had_input(call):
@@ -396,6 +497,8 @@ def check_history(metadata, examples, evidence, execution_ids):
 
 def _recorded_observation(step, call):
     text, code, op = call["content"], call["code"], step["op"]
+    if op == "read_workbook":
+        return workbook.recorded(step, code, text)
     if op == "read_file":
         if step["path"] not in code and step["path"] not in text:
             return False
@@ -406,6 +509,10 @@ def _recorded_observation(step, call):
         )
     if not observed_call:
         return False
+    if op == "read_file" and step.get("field") == "last_line":
+        return "\n…\n" not in text and any(
+            _observed(step, line) for line in _printed_file_lines(code, text, step["path"])
+        )
     if "\n…\n" in text and ("equals" in step or step.get("absent")):
         return False
     if "equals" in step:
@@ -430,7 +537,7 @@ class _Desktop:
             raise ValueError("Address the control through a named semantic element path")
         if self._root and name in _WRITES:
             raise ValueError("Address the application window or a named semantic element path for input")
-        if name not in _HANDLES | _READS | _WRITES or name == "read_file":
+        if name not in _HANDLES | _READS | _WRITES or name in _FILE_READS:
             raise AttributeError(name)
         operation = getattr(self._target, name)
         read_only_app_lookup = self._root and name == "app" and self._read_only
@@ -495,6 +602,7 @@ def _application(computer, name):
 class _Readback:
     value: str | list[str]
     complete: bool = True
+    verified_file_text: str | None = None
 
     @property
     def text(self):
@@ -508,13 +616,18 @@ class _Readback:
             return False
         if "equals" in step and not step["equals"].startswith(text):
             return False
-        if step.get("absent") or "equals" in step or not _observed(step, text):
+        if step.get("absent") or "equals" in step or "integer_after" in step or not _observed(step, text):
             raise ValueError("The observation is incomplete; the outcome condition could not be decided")
         return True
 
     def returned_value(self, step):
         if not self.complete:
             raise ValueError("The observation is incomplete; the returned value could not be verified")
+        if "integer_after" in step:
+            value = _labeled_integer(self.text, step["integer_after"])
+            if value is None:
+                raise ValueError("The observation did not report a unique labeled integer")
+            return value
         projection = step.get("return_as")
         if projection == "integer":
             if not re.fullmatch(r"[+-]?[0-9]+", self.text.strip()):
@@ -523,9 +636,43 @@ class _Readback:
         return self.text if projection == "text" else self.value
 
 
-def _read(computer, step):
+def _saved_last_line(path, returned_text):
+    # Seek near EOF for the common setter. Verify a full document return against the same open file.
+    with path.open("rb") as stream:
+        start = max(0, stream.seek(0, 2) - 48006)
+        stream.seek(start)
+        tail = stream.read()
+        normalized = tail.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        _, boundary, line = normalized.removesuffix(b"\n").rpartition(b"\n")
+        if start and not boundary:
+            return _Readback("", False)
+        value = line.decode("utf-8")
+        verified = None
+        if isinstance(returned_text, str) and returned_text != value:
+            if not start:
+                if normalized.decode("utf-8") == returned_text:
+                    verified = returned_text
+            else:
+                stream.seek(0)
+                offset = 0
+                with TextIOWrapper(stream, encoding="utf-8") as reader:
+                    for chunk in iter(lambda: reader.read(65536), ""):
+                        if not returned_text.startswith(chunk, offset):
+                            break
+                        offset += len(chunk)
+                    else:
+                        if offset == len(returned_text):
+                            verified = returned_text
+        return _Readback(value[:12000], len(value) <= 12000, verified)
+
+
+def _read(computer, step, *, returned_text=None):
     op = step["op"]
+    if op == "read_workbook":
+        return _Readback(workbook.read(step))
     if op == "read_file":
+        if step.get("field") == "last_line":
+            return _saved_last_line(Path(step["path"]), returned_text)
         with Path(step["path"]).open(encoding="utf-8") as stream:
             text = stream.read(12001)
         return _Readback(text[:12000], len(text) <= 12000)
@@ -599,6 +746,8 @@ def confirmed(artifact, parameters, reply):
 
 
 def _matches_return(metadata, verify, observed, value):
+    if observed.verified_file_text is not None and value == observed.verified_file_text:
+        return True
     if canonical(value) == canonical(observed.returned_value(verify)):
         return True
     # Older choice setters declare a single input marker and return the displayed scalar.
@@ -635,6 +784,14 @@ def _accept_output(metadata, parameters, verify, observed, returned, writes):
     return ("TRUE" if observed.matches(verify) else "FALSE"), observed.text[:4000]
 
 
+def _execution_timeout(verify):
+    # Window selection, per-cell GUI input and saving share one absolute deadline.
+    # The MCP host separately detects lack of native command progress.
+    if verify["op"] == "read_workbook":
+        return min(240, 40 + 8 * len(verify["cells"]))
+    return 40
+
+
 async def _run(computer, artifact, parameters, metadata):
     verify = verification(metadata, parameters)
     writes = []
@@ -655,7 +812,7 @@ async def _run(computer, artifact, parameters, metadata):
         select=lambda definition: Selection(
             definition == artifact.definition, "Agent-selected revision", "selected", fingerprint(definition)
         ),
-        timeout_s=40,
+        timeout_s=_execution_timeout(verify),
     )
     detail = (result.failure or {}).get("detail", "")
     if result.status == "awaiting_acceptance":
@@ -670,7 +827,9 @@ async def _run(computer, artifact, parameters, metadata):
                 getattr(computer, "_executor", None),
             )
             async with asyncio.timeout_at(result.deadline_at_s):
-                observed = await verifier.step(verify["op"], partial(_read, computer, verify))
+                observed = await verifier.step(
+                    verify["op"], partial(_read, computer, verify, returned_text=returned.get("value"))
+                )
             value, detail = _accept_output(metadata, parameters, verify, observed, returned, writes)
         except Exception as error:  # noqa: BLE001 - the outcome can still be uncertain after successful dispatch
             value, detail = "UNKNOWN", str(error)

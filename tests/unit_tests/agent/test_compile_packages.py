@@ -228,3 +228,11 @@ def test_discovery_omits_incompatible_cached_drafts_and_current_methods(tmp_path
     for identity in original:
         reply = asyncio.run(compiler.run(identity, {}))
         assert reply["status"] == "refused" and reply["effect"] == "none"
+
+
+def test_discovery_reports_the_verifier_used_by_the_published_method(tmp_path, desktop):
+    compiler = Compiler(tmp_path, None, lambda *_: None)
+    artifact, checks = _ready(compiler.library, desktop, "list_running")
+    compiler.library.publish(artifact, checks)
+    [entry] = compiler.catalog(query="list running apps")
+    assert entry["verifies"] == {"op": "list_apps"}

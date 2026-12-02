@@ -125,8 +125,19 @@ class ComputerUseRail(AgentRail):
             source = self._toolkit.compiler.turn.get()
             offered = []
             for tool in ctx.inputs.tools:
-                if tool.name == "compile_task" and (source is None or not source.can_compile):
-                    continue
+                if tool.name == "compile_task":
+                    if source is None or not source.can_compile:
+                        continue
+                    properties = dict(tool.parameters["properties"])
+                    if source.offered:
+                        properties["program_id"] = {
+                            "type": "string",
+                            "enum": [entry["program_id"] for entry in source.offered],
+                            "description": "Select an existing method only when the user asks to revise it.",
+                        }
+                    else:
+                        properties.pop("program_id", None)
+                    tool = tool.model_copy(update={"parameters": {**tool.parameters, "properties": properties}})
                 if tool.name == "run_compiled":
                     if source is None or not source.offered:
                         continue
@@ -134,9 +145,11 @@ class ComputerUseRail(AgentRail):
                         update={
                             "description": (
                                 "These methods operate the application GUI through the desktop SDK and verify "
-                                "their results. Prefer a matching method for a requested GUI action over scripting "
-                                "the same steps again. Respect requests for a specific procedure. Bind the current "
-                                "arguments. For part of a task, choose scope=subtask and continue the remaining work. "
+                                "their results. When the requested task matches and the arguments are given, call "
+                                "the method first. It resolves the target window and independently checks the outcome "
+                                "described by verifies. Use scope=whole_task when its action and verified result "
+                                "cover the request. Use scope=subtask for additional requested work or information. "
+                                "Respect specific procedure requests, and use the current arguments. "
                                 "For drafts that change the desktop, run only for a "
                                 "new requested action. A request to validate alone does not repeat an earlier write. "
                                 "Invoke methods through this tool to preserve their version and verification.\n"

@@ -31,6 +31,8 @@ def receipt_evidence(receipt):
     """Structured receipt for tool-result metadata: identity fields plus impact diagnostics."""
     evidence = receipt_summary(receipt)
     evidence["impact"] = plain(receipt.get("impact"))
+    if receipt.get("selector"):
+        evidence["selector"] = plain(receipt["selector"])
     return evidence
 
 

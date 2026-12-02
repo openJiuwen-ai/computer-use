@@ -272,3 +272,17 @@ def test_computer_use_result_meta_carries_receipts_key(tmp_path):
         assert isinstance(meta.get("receipts"), list)
     finally:
         asyncio.run(toolkit.close())
+
+
+def test_gui_fallback_keeps_the_matching_compiled_method_available(tmp_path):
+    toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path), compile_dir=str(tmp_path / "library")))
+    source = toolkit.compiler.begin(None, "chat", "Filter the open capture")
+    source.offered = [{"program_id": "viewer.filter"}]
+    token = toolkit.compiler.turn.set(source)
+    try:
+        output = asyncio.run(toolkit.route_task({"task": source.query, "choose": GUI_FALLBACK_ID}))
+        assert output.data["route"]["chosen"] == GUI_FALLBACK_ID
+        assert "run_compiled" in output.data["content"] and "viewer.filter" in output.data["content"]
+    finally:
+        toolkit.compiler.turn.reset(token)
+        asyncio.run(toolkit.close())

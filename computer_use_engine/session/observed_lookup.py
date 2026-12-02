@@ -16,6 +16,46 @@ def scope_key(target):
     return target.session, target.instance, target.root_window, target.surface, target.node
 
 
+def captured_element_selector(instance, snapshot):
+    """Return identity fields of this numbered snapshot without a live lookup."""
+    if snapshot is None:
+        return None
+    node = snapshot["binding"].node
+    for scope in getattr(instance, "lookup_captures", ()):
+        if scope.facts is not None and scope.snapshots.get(node) is snapshot:
+            fields = ("role", "name", "identifier")
+            try:
+                facts = scope.facts.capture.node_view(node, fields) or {}
+                selector = {
+                    key: value
+                    for key in fields
+                    if isinstance(value := facts.get(key), str) and value.strip() and len(value) <= 256
+                }
+                if not selector.get("identifier") and selector.get("role") in {"text_area", "text_field", "combo_box"}:
+                    parent = _captured_parent_identifier(scope, node)
+                    if parent:
+                        selector["parent"] = parent
+            except (ValueError, RuntimeError):
+                # Optional receipt metadata must never prevent dispatch to the already bound element.
+                return None
+            if selector.get("identifier") or selector.get("name") or selector.get("parent"):
+                return selector
+    return None
+
+
+def _captured_parent_identifier(scope, node):
+    capture = scope.facts.capture
+    view = capture.node_view(node, ("relations",)) or {}
+    parents = view.get("relations", {}).get("parent", {}).get("targets", ())
+    if len(parents) == 1 and (parent := scope.snapshots.get(parents[0])):
+        identity = capture.node_view(parents[0], ("role", "identifier")) or {}
+        identifier = identity.get("identifier")
+        ref = parent.get("source", {}).get("ref")
+        if ref and isinstance(identifier, str) and 0 < len(identifier.strip()) <= 256:
+            return {"ref": ref, **identity}
+    return None
+
+
 def _path_key(path):
     # The original matcher evaluates conditions by their meaning, not the
     # caller's dictionary insertion order. Positive and invalidation indexes

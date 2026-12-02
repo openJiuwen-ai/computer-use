@@ -238,3 +238,131 @@ def test_named_element_read_inherits_its_scope_and_verifies_only_its_own_row():
     for last in (read("Standard"), read("Express", session="new")):
         with pytest.raises(ValueError, match="do not establish"):
             workflow.check_history(metadata, {}, {"calls": [before, click, last]}, [2, 3])
+
+
+def test_native_action_identity_reaches_the_compiler_only_for_its_recorded_receiver():
+    from computer_use_mcp.receipts import receipt_evidence
+
+    native = {"role": "text_area", "identifier": "First Text View"}
+    view = _call(1, _read("0 window Workbook\n\t2 文本输入区 (text-input) Value: other"))
+    raw = receipt_evidence({**_receipt(1, 2), "detail": "Sent", "selector": native})
+    meta = observation_metadata({"_meta": {"computer-use": {"receipts": [raw]}}})
+    [hint] = _hints(view, {**_call(2, "", "app.element(2).click()"), **meta})
+    assert hint["path"] == [{"role": "textArea", "identifier": "First Text View"}]
+    raw["target"] = "Window 8 / Element 2"
+    assert not _hints(
+        view,
+        {
+            **_call(2, "", "app.element(2).click()"),
+            **observation_metadata({"_meta": {"computer-use": {"receipts": [raw]}}}),
+        },
+    )
+
+
+def test_partial_tree_offers_a_rooted_path_through_a_control_with_a_changing_title():
+    tree = _read(
+        "0 standard window Workbook\n\t19 combo box last-filter, Value: <unavailable>\n"
+        "\t\t72 text field Filter\n\tRegion: 29 split group\n\t\tChildren: 2/3 read; partial; unavailable native slots"
+    )
+    [hint] = _hints(_call(1, tree), _call(2, "", receipts=[_receipt(1)]))
+    assert hint["rooted_path"] == [{"role": "window"}, {"role": "comboBox"}, {"role": "textField", "name": "Filter"}]
+
+
+def test_editor_accessory_buttons_are_not_parameterized_picker_options():
+    view = _read(
+        "0 window Document\n\t8 combo box old query\n\t\t9 text field Filter\n"
+        "\t\t\t70 button Clear filter\n\t\t\t72 button Apply filter"
+    )
+    [hint] = _hints(_call(1, view), _call(2, "", receipts=[_receipt(1)]))
+    assert hint["path"] == [{"role": "button", "name": "Apply filter"}]
+    assert "choice" not in hint
+
+
+def test_receipt_does_not_replace_a_named_action_with_a_shared_widget_identifier():
+    view = _read("0 window Document\n\t7 text field Filter\n\t\t70 button Clear\n\t\t72 button Apply")
+    receipt = {**_receipt(1), "selector": {"role": "button", "identifier": "Editor.ToolButton"}}
+    [hint] = _hints(_call(1, view), _call(2, "", receipts=[receipt]))
+    assert hint["path"] == [{"role": "button", "name": "Apply"}]
+
+
+def test_editable_control_named_after_its_value_uses_the_named_toolbar_and_stable_roles():
+    def selector(value):
+        view = _read(
+            "0 window Workbook\n\tToolbar: 169 toolbar (focusable) Formula Tool Bar\n"
+            "\t\t170 container (clickable) Minimum: 0, Maximum: 1\n"
+            f"\t\t\t172 combo box (text-input, collapsed) {value}, Value: {value}\n"
+            f"\t\t\t\t173 text entry area (text-input, collapsed) {value}, Value: {value}\n"
+            "\t\t\t171 container Name Box"
+        )
+        [hint] = _hints(_call(1, view), _call(2, "", receipts=[_receipt(1, 173)]))
+        return hint["path"]
+
+    assert (
+        selector("A1")
+        == selector("D8")
+        == [
+            {"role": "toolbar", "name": "Formula Tool Bar"},
+            {"role": "group"},
+            {"role": "comboBox"},
+            {"role": "textArea"},
+        ]
+    )
+
+
+def test_captured_parent_identifier_supplies_a_short_path_for_a_changing_editor_name():
+    view = _read("0 window Workbook\n\t8 combo box A1, Value: A1\n\t\t72 text entry area A1, Value: A1")
+    receipt = {
+        **_receipt(1),
+        "selector": {
+            "role": "text_area",
+            "name": "A1",
+            "parent": {"ref": "8", "role": "combo_box", "identifier": "position"},
+        },
+    }
+    [hint] = _hints(_call(1, view), _call(2, "", receipts=[receipt]))
+    assert hint["path"] == [{"role": "comboBox", "identifier": "position"}, {"role": "textArea"}]
+
+
+def test_sparse_diff_context_does_not_graft_a_known_group_onto_the_previous_toolbar():
+    full = _read(
+        "0 window Document\n\t8 toolbar Standard\n\t\t9 group Tools\n\t\t\t10 button Open\n"
+        "\t20 toolbar Position\n\t\t22 group\n\t\t\t72 text entry area A1, Value: A1"
+    )
+    diff = _read(
+        " \t8 toolbar Standard\n~\t\t9 group Tools\n \t\t22 group\n~\t\t\t72 text entry area B3, Value: B3",
+        mode="diff",
+    )
+    [hint] = _hints(_call(1, full), _call(2, diff), _call(3, "", receipts=[_receipt(1)]))
+    assert hint["path"][0] == {"role": "toolbar", "name": "Position"}
+
+
+def test_rooted_hint_checks_the_ambiguous_middle_step_even_when_the_leaf_is_unique():
+    tree = _read(
+        "0 window Workbook\n\t1 group\n\t\t2 toolbar Format\n\t\t\t72 text field Filter\n"
+        "\t3 group\n\t\t4 toolbar Search\n\t\tChildren: 1/2 read; partial; unavailable native slots"
+    )
+    [hint] = _hints(_call(1, tree), _call(2, "", receipts=[_receipt(1)]))
+    assert hint["path"] == [{"role": "textField", "name": "Filter"}]
+    assert "rooted_path" not in hint
+
+
+def test_an_ambiguous_wrapper_does_not_hide_a_shorter_identified_parent_when_available():
+    tree = _read(
+        "0 window Workbook\n\t4 toolbar Format\n\t\t5 group\n\t\t\t8 combo box A1, Value: A1\n"
+        "\t\t\t\t72 text entry area A1, Value: A1\n\t\t6 group\n\t\t\t7 text entry area Value: formula"
+    )
+    action = _receipt(1)
+    assert not _hints(_call(1, tree), _call(2, "", receipts=[action]))
+    action["selector"] = {"role": "text_area", "parent": {"ref": "8", "role": "combo_box", "identifier": "position"}}
+    [hint] = _hints(_call(1, tree), _call(2, "", receipts=[action]))
+    assert hint["path"] == [{"role": "comboBox", "identifier": "position"}, {"role": "textArea"}]
+
+
+def test_untitled_dialog_hint_uses_its_observed_parent_and_button_identity():
+    view = _read(
+        '0 window Workbook\nWindow 8: "" (current, reports input, parent=3); window=8\n10 window\n\t72 button Confirm'
+    )
+    [hint] = _hints(_call(1, view), _call(2, "", receipts=[_receipt(1, 72, 8)]))
+    assert hint["window_title"] is None
+    assert hint["parent_window"] == {"title": "Workbook"}
+    assert hint["path"] == [{"role": "button", "name": "Confirm"}]

@@ -5,6 +5,7 @@
 import ast
 
 from computer_use.protocol.element_path import element_path
+from computer_use.protocol.validation import validate_text
 
 _UNKNOWN = object()
 _COMPUTER = object()
@@ -46,6 +47,22 @@ def named_path(path):
     if not any("name" in segment or "identifier" in segment for segment in segments):
         raise ValueError("Anchor the semantic element path with a control name or stable identifier")
     return segments
+
+
+def _check_typed_literals(node):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        _check_typed_literals(node.left)
+        _check_typed_literals(node.right)
+    elif isinstance(node, ast.JoinedStr):
+        for item in node.values:
+            _check_typed_literals(item)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            validate_text(node.value)
+        except ValueError as error:
+            raise ValueError(
+                "type_text requires single-line text; use press_key for a newline or paste for a block"
+            ) from error
 
 
 def _frozen_choice(segments, recorded):
@@ -97,6 +114,10 @@ def validate_program(tree, method, inputs, *, choices=()):
                 raise ValueError("Address the control through a named semantic element path")
             if name == "read" and any(kw.arg == "element" for kw in node.keywords):
                 raise ValueError("Read the control via app.element(path, fresh=True).read()")
+            if name == "type_text":
+                _check_typed_literals(
+                    node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "text"), None)
+                )
             if name == "element":
                 arg = (
                     node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "target"), None)

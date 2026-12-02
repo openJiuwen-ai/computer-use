@@ -161,7 +161,11 @@ class Library:
                 "parameters": calc.PARAMETERS,
             }
         metadata = workflow.function_from(artifact)
-        return {key: metadata[key] for key in ("package", "method", "title", "intent", "parameters") if key in metadata}
+        fields = ("package", "method", "title", "intent", "parameters")
+        entry = {key: metadata[key] for key in fields if key in metadata}
+        verify = metadata["verify"]
+        entry["verifies"] = {key: verify[key] for key in ("op", "field", "integer_after") if key in verify}
+        return entry
 
     def draft(self, source_task_id: str, parameters: dict) -> Artifact:
         version = uuid4().hex

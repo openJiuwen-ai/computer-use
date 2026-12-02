@@ -222,3 +222,29 @@ def test_gui_request_offers_matching_method_first_without_changing_normal_prompt
     description = preferred["description"]
     assert all(term in description for term in (program_id, "GUI", "SDK", "scope=subtask"))
     assert matched["messages"][0] == other["messages"][0]
+
+
+def test_compile_tool_exposes_only_existing_method_ids_to_revise(tmp_path):
+    from types import SimpleNamespace
+
+    from openjiuwen.core.foundation.tool.schema import ToolInfo
+
+    from computer_use_agent.rails import ComputerUseRail
+
+    compiler = Compiler(tmp_path, None, lambda *_: None)
+    source = compiler.begin(None, "conversation", "Compile the last task")
+    source.can_compile = True
+    compiler.turn.set(source)
+    rail = ComputerUseRail(SimpleNamespace(compiler=compiler))
+    tool = ToolInfo(
+        name="compile_task", parameters={"type": "object", "properties": {"program_id": {"type": "string"}}}
+    )
+    for catalog in ([], [{"program_id": "editor.append"}]):
+        source.offered = catalog
+        ctx = SimpleNamespace(context=None, inputs=SimpleNamespace(tools=[tool]))
+        asyncio.run(rail.before_model_call(ctx))
+        properties = ctx.inputs.tools[0].parameters["properties"]
+        if catalog:
+            assert properties["program_id"]["enum"] == ["editor.append"]
+        else:
+            assert "program_id" not in properties
