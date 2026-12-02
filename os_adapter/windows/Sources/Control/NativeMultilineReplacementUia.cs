@@ -25,8 +25,8 @@ namespace ComputerUse.Windows
                 !Native.Inside(window.Native.Handle, hwnd) || !Native.GenerationTrackingAvailable)
                 return null;
             long generation = Native.Generation(hwnd);
-            var classes = NativeCharacterWin32.ClassEvidence(hwnd);
-            if (!classes.Unicode || NativeSelectionInsertMechanism.NativeFramework(classes.NativeClass, classes.RealClass) == null)
+            var classes = NativeCharacterWin32.ClassEvidence(hwnd, r);
+            if (!classes.Unicode || !classes.Edit)
                 return null;
             long? style = NativeSelectionInsertWin32.ObserveStyle(hwnd);
             if (!style.HasValue || (style.Value & 4) == 0)
@@ -36,30 +36,18 @@ namespace ComputerUse.Windows
             // EN_CHANGE or enabling Submit. Virtual elements retain their route.
             var sequence = NativeObjectValueObservation.Property(() =>
             {
-                var framework = NativeUiaBoundary.Property(element, AutomationElement.FrameworkIdProperty, r) as string;
-                var uiaClass = NativeUiaBoundary.Property(element, AutomationElement.ClassNameProperty, r) as string;
-                var mechanism = NativeSelectionInsertMechanism.ResolveReplacement(classes.NativeClass, classes.RealClass,
-                                                                                    framework, classes.Unicode, style.Value, uiaClass);
+                var mechanism = NativeSelectionInsertMechanism.Resolve(classes, style.Value, true);
                 if (mechanism == null ||
-                    !HasReplacementRole(element, r) ||
                     NativeUiaBoundary.Property(element, AutomationElement.IsPasswordProperty, r) as bool? != false ||
                     !hasWritableValue && !HasWritableTextRange(element, r))
                     return null;
                 var candidate = new MultilineReplacement(boundary, target, within, node, window, hwnd, thread, generation,
-                                                         mechanism, uiaClass);
+                                                         mechanism);
                 candidate.ValidateLifetime(r);
                 return MatchesNativeEdit(element, node.Runtime, hwnd, r) ? candidate : null;
             }, r) as MultilineReplacement;
             return sequence == null ? null : new NativeSelectionInsertOffer(sequence,
-                new NativeSelectionInsertState { Role = "ControlType.Edit" });
-        }
-
-        // The same WinForms HWND can report Edit/Value before focus and
-        // Document/Text after focus. The native class and identity own the route.
-        static bool HasReplacementRole(UiaElement element, Request r)
-        {
-            return NativeSelectionInsertMechanism.IsReplacementRole(
-                NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r) as ControlType);
+                new NativeSelectionInsertState());
         }
 
         static bool HasWritableTextRange(UiaElement element, Request r)
@@ -89,11 +77,10 @@ namespace ComputerUse.Windows
             readonly uint thread;
             readonly long generation;
             readonly NativeSelectionInsertMechanism mechanism;
-            readonly string uiaClass;
 
             internal MultilineReplacement(NativeUiaBoundary boundary, Dictionary<string, object> target, string[] within,
                                           NativeNodeRecord node, NativeWindowRecord window, IntPtr hwnd, uint thread,
-                                          long generation, NativeSelectionInsertMechanism mechanism, string uiaClass)
+                                          long generation, NativeSelectionInsertMechanism mechanism)
             {
                 this.boundary = boundary;
                 this.target = new Dictionary<string, object>(target);
@@ -105,14 +92,12 @@ namespace ComputerUse.Windows
                 this.thread = thread;
                 this.generation = generation;
                 this.mechanism = mechanism;
-                this.uiaClass = uiaClass;
             }
 
             public void ValidateSelectionTarget(Request r)
             {
                 object value;
-                if (!HasReplacementRole(element, r) ||
-                    NativeUiaBoundary.Property(element, AutomationElement.NativeWindowHandleProperty, r) as int? != hwnd.ToInt32() ||
+                if (NativeUiaBoundary.Property(element, AutomationElement.NativeWindowHandleProperty, r) as int? != hwnd.ToInt32() ||
                     NativeUiaBoundary.Property(element, AutomationElement.IsEnabledProperty, r) as bool? != true ||
                     NativeUiaBoundary.Property(element, AutomationElement.IsPasswordProperty, r) as bool? != false)
                     throw new Failure("input_unavailable", "the original multiline Edit is no longer confirmed writable");
@@ -143,11 +128,11 @@ namespace ComputerUse.Windows
             void ValidateNative(Request r)
             {
                 ValidateLifetime(r);
-                var classes = NativeCharacterWin32.ClassEvidence(hwnd);
+                var classes = NativeCharacterWin32.ClassEvidence(hwnd, r);
+                ValidateLifetime(r); // WM_GETOBJECT can enter the addressed window procedure.
                 long style = NativeSelectionInsertWin32.Style(hwnd);
                 if (!Native.IsWindowEnabled(hwnd) || !Native.IsWindowEnabled(window.Native.Handle) ||
-                    !mechanism.Same(NativeSelectionInsertMechanism.ResolveReplacement(classes.NativeClass, classes.RealClass,
-                                                                                      mechanism.Framework, classes.Unicode, style, uiaClass)))
+                    !mechanism.Same(NativeSelectionInsertMechanism.Resolve(classes, style, true)))
                     throw new Failure("input_unavailable", "the original multiline Edit is disabled or its native mechanism changed");
                 r.Check();
             }
@@ -158,7 +143,7 @@ namespace ComputerUse.Windows
                 // These queries enter the target window procedure. Stop before
                 // the second query if the first ended the retained lifetime.
                 ValidateLifetime(r);
-                return new NativeSelectionInsertState { Role = "ControlType.Edit", Enabled = true, Writable = true,
+                return new NativeSelectionInsertState { Enabled = true, Writable = true,
                     Eligible = true, Ready = true, TextLength = length,
                     Selection = NativeSelectionInsertWin32.Selection(hwnd, r) };
             }
@@ -175,7 +160,7 @@ namespace ComputerUse.Windows
                 if (!NativeSelectionInsertPipeline.CoversText(ReadSelection(r)))
                     throw new Failure("input_unavailable", "the original edit no longer has the complete selection");
                 if (!Native.Interactive())
-                    throw new Failure("desktop_unavailable", "the original input desktop changed during selection validation");
+                    throw Failure.DesktopUnavailable("the original input desktop changed during selection validation");
                 ValidateNative(r);
             }
 

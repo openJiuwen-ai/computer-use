@@ -21,10 +21,11 @@ class NativeResourceScope:
     def current_view(self):
         return self.current
 
-    def acquire(self, target, intent, writable, ctx, click_contract=None):
+    def acquire(self, target, intent, writable, ctx, click_contract=None, *, action_intent_offers=False):
         operation = create_native_operation(
             target, intent, writable, ctx, lambda: self.selection_factory(self.current_view), click_contract
         )
+        operation.action_intent_offers = action_intent_offers
         acquire_native_resources(operation, ctx, self.coordinate)
         return publish_native_operation(operation, target, ctx, self, self.store)
 

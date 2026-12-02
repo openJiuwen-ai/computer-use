@@ -5,10 +5,11 @@ import ApplicationServices
 
 @MainActor enum NativeClickTarget {
     case action(node: String, name: String, description: String?)
-    case selection(node: String, contract: NativeRowSelection.Contract)
+    case selection(node: String, contract: NativeSelectionContract)
     case menu(NativeMenuUnit, node: String, name: String, description: String?)
     case menuPointer(NativeMenuUnit)
     case captured(NativePointerUnit)
+    case capturedCell(NativeVCLGridCell)
     case coordinateMenuPress(NativeCoordinateMenuPress)
     case element(NativeElementPointerUnit)
     case popupPointer(any NativePopupPointerInput)
@@ -36,4 +37,6 @@ import ApplicationServices
     let needed: Bool
     var kind: NativePointerIntent.Kind = .click
     var elementGeometry: NativeElementPointerUnit.Geometry? = nil
+    var preparedClick: NativePointerRecipient.PreparedClick?
+    var prepareFirstPress: (@MainActor () async throws -> Void)?
 }

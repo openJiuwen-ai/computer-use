@@ -123,13 +123,18 @@ def test_changed_native_identity_is_retired_without_retargeting(field):
 
 
 @pytest.mark.parametrize("cleanup", [Cleanup.UNKNOWN, Cleanup.FAILED])
-@pytest.mark.parametrize("dispatch", [Dispatch.DISPATCHED, Dispatch.PARTIAL, Dispatch.UNKNOWN])
+@pytest.mark.parametrize("dispatch", [Dispatch.NOT_DISPATCHED, Dispatch.DISPATCHED, Dispatch.PARTIAL, Dispatch.UNKNOWN])
 def test_cleanup_failure_cannot_erase_dispatch_or_trigger_another_route(cleanup, dispatch):
     unit, state = scenario(), WriteRunState()
     step = StepResult(unit.command.target, dispatch, "cleanup not complete", cleanup=cleanup)
     native = port(return_value=step)
-    with pytest.raises(ValueError, match="cleanup was not confirmed"):
+    with pytest.raises(ComputerUseError, match="cleanup was not confirmed") as caught:
         asyncio.run(chain(native, state).arun(unit))
+    assert caught.value.code == ("execution_failed" if dispatch == Dispatch.NOT_DISPATCHED else "execution_unknown")
+    assert caught.value.effect == {
+        Dispatch.NOT_DISPATCHED: "none", Dispatch.DISPATCHED: "possible",
+        Dispatch.PARTIAL: "partial", Dispatch.UNKNOWN: "possible",
+    }[dispatch]
     assert native.calls.retired and state.dispatched == dispatch
     assert state.steps == [RecordedStep(unit.command, step)]
     native.execute.assert_awaited_once()

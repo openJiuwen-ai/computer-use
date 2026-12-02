@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import ApplicationServices
 import Foundation
 
 enum FailureCode: String {
@@ -11,6 +12,7 @@ enum FailureCode: String {
         "execution_failed"
     case executionUnknown = "execution_unknown"
     case permissionRequired = "permission_required"
+    case windowCloseControlReplaced = "window_close_control_replaced"
 
     var next: String {
         switch self {
@@ -21,7 +23,8 @@ enum FailureCode: String {
                 inspect the relevant subtree or screenshot; narrow the path instead of assuming the target \
                 is absent or unique
                 """
-        case .staleTarget: return "read the intended window again and choose a current target"
+        case .staleTarget, .windowCloseControlReplaced:
+            return "read the intended window again and choose a current target"
         case .snapshotExpired: return "read the element again to capture a new text snapshot"
         case .ambiguousTarget:
             return "inspect the listed candidates and select the intended application, window or element"
@@ -57,7 +60,13 @@ protocol ClassifiedFailure: Error { var code: FailureCode { get } }
 /// failures must not grant permission to activate another receiver or replay.
 struct NativePreparationUnavailable: ClassifiedFailure, CustomStringConvertible {
     let description: String
+    let windowActivationNotificationOnly: Bool
     var code: FailureCode { .inputUnavailable }
+
+    init(description: String, windowActivationNotificationOnly: Bool = false) {
+        self.description = description
+        self.windowActivationNotificationOnly = windowActivationNotificationOnly
+    }
 }
 
 /// Positive qualification evidence rules out the selected mechanism itself,
@@ -74,16 +83,23 @@ struct DriverError: ClassifiedFailure, CustomStringConvertible, LocalizedError {
     let code: FailureCode
     let effect: FailureEffect?
     let next: String
+    let captureAccessUnavailable: Bool
+    let nativeMenuOpenStatus: AXError?
 
     // Observation gaps sometimes pass through Foundation's Error bridge.
     // Preserve the same classified cause instead of a generic NSError message.
     var errorDescription: String? { description }
 
-    init(_ message: String, code: FailureCode = .executionFailed, effect: FailureEffect? = nil, next: String? = nil) {
+    init(
+        _ message: String, code: FailureCode = .executionFailed, effect: FailureEffect? = nil, next: String? = nil,
+        captureAccessUnavailable: Bool = false, nativeMenuOpenStatus: AXError? = nil
+    ) {
         description = message
         self.code = code
         self.effect = effect
         self.next = next ?? code.next
+        self.captureAccessUnavailable = captureAccessUnavailable
+        self.nativeMenuOpenStatus = nativeMenuOpenStatus
     }
 
 }

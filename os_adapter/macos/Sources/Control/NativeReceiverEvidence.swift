@@ -3,6 +3,8 @@
 /// Native window-focus evidence for process-addressed keyboard events. A
 /// window number in a posted event is not itself proof of the receiving window.
 enum NativeReceiverEvidence {
+    static let maximumFocusParentHops = 40
+
     /// Input-context references are optional observations, not proof that the
     /// application's focused object is absent. A provider can return an expired
     /// focus proxy while the requested control itself remains valid. Do not let

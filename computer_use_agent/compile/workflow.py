@@ -10,7 +10,7 @@ import json
 import keyword
 import re
 import symtable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,8 +18,8 @@ from time import monotonic
 
 from computer_use.client.execution import session_executor
 from computer_use.errors import ComputerUseError
-from computer_use.protocol.element_path import element_path
 
+from . import locators, source_evidence
 from .artifact import Artifact, canonical, fingerprint
 from .model import Check, Selection, conclude
 from .pipeline import ProgramContext, execute
@@ -45,8 +45,12 @@ _BLOCKED = {"__import__", "__builtins__", "eval", "exec", "compile", "open", "gl
 _METADATA = "\n\n# Compile metadata and execution entry point.\nCOMPILED_FUNCTION = "
 
 
-def revision():
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+def revision(metadata=None):
+    path = Path(__file__)
+    digest = hashlib.sha256(path.read_bytes())
+    if metadata and _calculator_method(metadata):
+        digest.update(path.with_name("calculator.py").read_bytes())
+    return digest.hexdigest()
 
 
 def _text(value, field, limit=2048):
@@ -56,7 +60,18 @@ def _text(value, field, limit=2048):
         raise ValueError(f"{field} has {len(value)} characters, maximum {limit}")
 
 
-def _validate_code(code, method, parameters):
+def _check_entry_returns(entry):
+    pending = list(entry.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue  # Local helpers can use arbitrary intermediate values.
+        if isinstance(node, ast.Return) and isinstance(node.value, (ast.Dict, ast.DictComp)):
+            raise TypeError("The entry must return the independently observed value directly. Raise on failure.")
+        pending.extend(ast.iter_child_nodes(node))
+
+
+def _validate_code(code, method, parameters, *, choices=()):
     """Adapt the original Compile's static initialization and name checks to synchronous SDK code."""
     _text(code, "Python function module", 32000)
     tree = ast.parse(code, filename="program.py")
@@ -101,6 +116,7 @@ def _validate_code(code, method, parameters):
     has_variadic = args.vararg is not None or args.kwarg is not None
     if (positional, keyword_only) != (["computer"], set(parameters)) or has_defaults or has_variadic:
         raise ValueError(f"{method} must take computer and exactly the declared keyword-only inputs")
+    _check_entry_returns(entry)
 
     postponed = any(isinstance(node, ast.ImportFrom) and node.module == "__future__" for node in tree.body)
     for node in ast.walk(tree):
@@ -124,18 +140,6 @@ def _validate_code(code, method, parameters):
         uses_numeric_app_or_close = node.func.attr in {"app", "close_window"} and _is_numeric_reference(argument)
         if uses_numeric_app_or_close or _is_numeric_reference(window):
             raise ValueError("Resolve application and window references from the current desktop")
-        if node.func.attr == "element":
-            selector = (
-                argument
-                if argument is not None
-                else next((arg.value for arg in node.keywords if arg.arg == "target"), None)
-            )
-            if selector is not None:
-                try:
-                    value = ast.literal_eval(selector)
-                except (ValueError, TypeError, SyntaxError):
-                    continue  # Computed selectors are checked by the SDK facade at invocation.
-                _require_element_path(value)
     globals_allowed = declared | set(dir(builtins)) | {"__name__", "__doc__"}
     scopes = [symtable.symtable(code, "program.py", "exec")]
     while scopes:
@@ -144,6 +148,7 @@ def _validate_code(code, method, parameters):
             if symbol.is_referenced() and symbol.is_global() and symbol.get_name() not in globals_allowed:
                 raise ValueError(f"{symbol.get_name()} is undeclared in the function module")
         scopes.extend(scope.get_children())
+    locators.validate_program(tree, method, parameters, choices=choices)
     compile(code, "program.py", "exec")
 
 
@@ -158,16 +163,9 @@ def _literal(node, purpose):
         raise ValueError(f"{purpose} must be literal data") from error
 
 
-def _require_element_path(value):
-    try:
-        element_path(value)
-    except ValueError as error:
-        raise ValueError(f"Compile requires a semantic element path. {error}") from error
-
-
-def prepare(proposal, *, read_only):
+def prepare(proposal, *, read_only, choice_paths=()):
     required = {"method", "title", "intent", "inputs", "code", "verify", "source_execution_ids"}
-    if not isinstance(proposal, dict) or set(proposal) != required:
+    if not isinstance(proposal, dict) or set(proposal) - {"package"} != required:
         raise ValueError("Expected a named Python function, inputs, verification and source execution IDs")
     method = proposal["method"]
     if not isinstance(method, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", method) or keyword.iskeyword(method):
@@ -189,7 +187,12 @@ def prepare(proposal, *, read_only):
         if kind is None:
             raise ValueError("Function inputs must be scalar values")
         examples[name], parameters[name] = value, {"type": kind, "description": spec["meaning"]}
-    _validate_code(proposal["code"], method, parameters)
+    _validate_code(
+        proposal["code"],
+        method,
+        parameters,
+        choices=[path for path in choice_paths if path[-1].get("name") in examples.values()],
+    )
     metadata = {
         "method": method,
         "title": proposal["title"],
@@ -198,14 +201,33 @@ def prepare(proposal, *, read_only):
         "verify": proposal["verify"],
         "read_only": read_only,
     }
+    if "package" in proposal:
+        package = proposal["package"]
+        if (
+            not isinstance(package, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", package)
+            or keyword.iskeyword(package)
+        ):
+            raise ValueError("Use a snake_case Python package name")
+        metadata["package"] = package
+        if _calculator_method(metadata):
+            metadata["read_only"] = method == "read_display"
     return metadata, examples
+
+
+def _calculator_method(metadata):
+    return metadata.get("package") == "calculator" and metadata["method"] in {"calculate", "read_display"}
 
 
 def program(code, metadata):
     method = metadata["method"]
     kwargs = "".join(f", {name}=parameters[{name!r}]" for name in sorted(metadata["parameters"]))
+    before = ""
+    if not metadata["read_only"] and not _calculator_method(metadata):
+        before = "    if await ctx.step('observe initial outcome', ctx.observe_environment):\n        return\n"
     entry = (
         "\n\nasync def run(ctx, computer, parameters):\n"
+        f"{before}"
         f"    value = await ctx.step({method!r}, lambda: {method}(computer{kwargs}))\n"
         "    ctx.event('function_return', value=value)\n"
     )
@@ -214,9 +236,11 @@ def program(code, metadata):
 
 def function_from(artifact):
     code, separator, tail = artifact.source.decode().rpartition(_METADATA)
-    if not separator or artifact.manifest["constraints"] != revision():
-        raise ValueError("The desktop function runtime has changed. Compile the task again.")
+    if not separator:
+        raise ValueError("The desktop function metadata is missing")
     metadata = json.loads(ast.literal_eval(tail.splitlines()[0]))
+    if artifact.manifest["constraints"] != revision(metadata):
+        raise ValueError("The desktop function runtime has changed. Compile the task again.")
     if program(code, metadata) != artifact.source:
         raise ValueError("Invalid desktop function entry point")
     return metadata
@@ -227,12 +251,18 @@ def readme(metadata):
     parameters = "".join(
         f"- `{name}` ({spec['type']}) — {spec['description']}\n" for name, spec in metadata["parameters"].items()
     )
-    return (
-        f"# {metadata['title']}\n\n{metadata['intent']}\n\n"
-        f"Import `program.py` and call `{metadata['method']}(computer{args})` "
-        "with the current Computer session. In Agent, use the library entry with the same named inputs.\n\n"
-        f"{parameters}"
-    )
+    if package := metadata.get("package"):
+        class_name = "".join(part.capitalize() for part in package.split("_"))
+        usage = (
+            "Add the Compile library root to PYTHONPATH, then bind the published class to the current Computer session.\n\n"
+            f"```python\nfrom compiled_apps.{package} import {class_name}\n\n"
+            f"{class_name}(computer).{metadata['method']}({args.removeprefix(', ')})\n```"
+        )
+    else:
+        usage = (
+            f"Import `program.py` and call `{metadata['method']}(computer{args})` with the current Computer session."
+        )
+    return f"# {metadata['title']}\n\n{metadata['intent']}\n\n{usage}\n\n{parameters}"
 
 
 def _resolve(value, inputs):
@@ -249,11 +279,28 @@ def _resolve(value, inputs):
 
 
 def verification(metadata, inputs):
-    step = _resolve(metadata["verify"], inputs)
+    if _calculator_method(metadata):
+        from .calculator import verify_step
+
+        step = verify_step(metadata, inputs)
+    else:
+        step = _resolve(metadata["verify"], inputs)
     if not isinstance(step, dict) or step.get("op") not in _READS:
         raise ValueError("Verification must independently read the requested outcome")
     op = step["op"]
-    fields = {"op", "contains", "absent", "equals"}
+    fields = {"op", "contains", "absent", "equals", "return_as", "mode"}
+    if "return_as" in step and step["return_as"] not in {"text", "integer"}:
+        raise ValueError("Unknown return value projection")
+    field_read = op == "read" and "element" in step and "field" in step
+    if field_read:
+        fields.add("field")
+        if step["field"] not in source_evidence.CONTROL_FIELDS:
+            raise ValueError("Read a named control's value, document_text or description")
+    supports_ensure = (
+        not metadata["read_only"] and (op in {"read_text", "read_file"} or field_read) and "equals" in step
+    )
+    if "mode" in step and (step["mode"] != "ensure" or not supports_ensure):
+        raise ValueError("Ensure requires an exact target element or file value on a write method")
     if op in {"read", "read_text", "list_windows"}:
         _text(step.get("app"), "verification application")
         fields.add("app")
@@ -261,9 +308,9 @@ def verification(metadata, inputs):
         fields.add("window")
         if "window" in step:
             _text(step["window"], "verification window title")
-    if op == "read_text":
+    if op == "read_text" or (op == "read" and "element" in step):
         fields.add("element")
-        _require_element_path(step.get("element"))
+        locators.named_path(step.get("element"))
     if op == "read_file":
         fields.add("path")
         _text(step.get("path"), "verification path", 4096)
@@ -283,7 +330,7 @@ def verification(metadata, inputs):
         raise ValueError("Exact verification needs at most 12000 characters")
     if set(step) - fields:
         raise ValueError(f"Unknown verification fields for {op}")
-    if not metadata["read_only"] and not _has_check(step):
+    if not metadata["read_only"] and not _has_check(step) and not _calculator_method(metadata):
         raise ValueError("A function that changes the desktop needs an observable result check")
     return step
 
@@ -325,7 +372,23 @@ def check_history(metadata, examples, evidence, execution_ids):
     if not metadata["read_only"] and not any(had_input(call) for call in calls):
         raise ValueError("The selected source executions do not show the desktop action")
     start = max((index for index, call in enumerate(calls) if had_input(call)), default=0)
+    if step["op"] == "read" and "element" in step:
+        eligible = {call["progress"]["executionId"] for call in calls[start:]}
+        rows = source_evidence.recorded_controls(evidence["calls"], step, eligible)
+        values = (source_evidence.control_value(row, step["field"]) for row in rows) if "field" in step else rows
+        if any(value is not None and _observed(step, value) for value in values):
+            return
+        raise ValueError(
+            f"The selected source executions do not establish the read outcome on {step['element']} in {step['app']!r}"
+        )
     for call in calls[start:]:
+        if _calculator_method(metadata):
+            from .calculator import recorded_value, verify_result
+
+            value = recorded_value(step, call)
+            if value is not None and verify_result(metadata, examples, str(value), value):
+                return
+            continue
         if _recorded_observation(step, call):
             return
     raise ValueError(f"The selected source executions do not establish the {step['op']} outcome")
@@ -343,6 +406,8 @@ def _recorded_observation(step, call):
         )
     if not observed_call:
         return False
+    if "\n…\n" in text and ("equals" in step or step.get("absent")):
+        return False
     if "equals" in step:
         expected = step["equals"]
         if any(line.strip() in {repr(expected), repr(expected.encode())} for line in text.splitlines()):
@@ -353,14 +418,19 @@ def _recorded_observation(step, call):
 class _Desktop:
     """Record actual SDK input attempts in a single invocation, including partial effects."""
 
-    def __init__(self, target, writes, *, read_only=False, root=False):
+    def __init__(self, target, writes, *, read_only=False, root=False, element=False):
         self._target, self._writes, self._read_only, self._root = target, writes, read_only, root
+        self._element = element
         self._executor = getattr(target, "_executor", None)
 
     def __getattr__(self, name):
-        if name == "target" and not self._root:
-            return self._target.target
-        if name not in _HANDLES | _READS | _WRITES | {"point"} or name == "read_file":
+        if name in {"target", "point", "drag"} or (
+            name in {"click", "scroll", "focus", "perform_action", "open_menu"} and not self._element
+        ):
+            raise ValueError("Address the control through a named semantic element path")
+        if self._root and name in _WRITES:
+            raise ValueError("Address the application window or a named semantic element path for input")
+        if name not in _HANDLES | _READS | _WRITES or name == "read_file":
             raise AttributeError(name)
         operation = getattr(self._target, name)
         read_only_app_lookup = self._root and name == "app" and self._read_only
@@ -369,7 +439,7 @@ class _Desktop:
         def invoke(*args, **kwargs):
             if name in _HANDLES:
                 if name == "element":
-                    _require_element_path(args[0] if args else kwargs.get("target"))
+                    locators.named_path(args[0] if args else kwargs.get("target"))
                 if read_only_app_lookup and (args or "selector" in kwargs):
                     selector = args[0] if args else kwargs.pop("selector")
                     matches = [
@@ -380,7 +450,9 @@ class _Desktop:
                     if len(matches) != 1:
                         raise ValueError("No unique running application for the verification")
                     args = (matches[0].id,)
-                return _Desktop(operation(*args, **kwargs), self._writes, read_only=self._read_only)
+                return _Desktop(
+                    operation(*args, **kwargs), self._writes, read_only=self._read_only, element=name == "element"
+                )
             if name not in _WRITES:
                 try:
                     value = operation(*args, **kwargs)
@@ -406,42 +478,113 @@ class _Desktop:
         return invoke
 
 
+class _MissingTarget(ValueError):
+    """The verifier's specific target is absent from its current scope."""
+
+
 def _application(computer, name):
     matches = [row for row in computer.list_apps() if row.display_name == name and row.is_running]
+    if not matches:
+        raise _MissingTarget(f"No running application named {name}")
     if len(matches) != 1:
         raise ValueError(f"No unique running application named {name}")
     return computer.app(matches[0].id)
+
+
+@dataclass(frozen=True)
+class _Readback:
+    value: str | list[str]
+    complete: bool = True
+
+    @property
+    def text(self):
+        return "\n".join(self.value) if isinstance(self.value, list) else self.value
+
+    def matches(self, step):
+        text = self.text
+        if self.complete:
+            return _observed(step, text)
+        if any(marker in text for marker in step.get("absent", [])):
+            return False
+        if "equals" in step and not step["equals"].startswith(text):
+            return False
+        if step.get("absent") or "equals" in step or not _observed(step, text):
+            raise ValueError("The observation is incomplete; the outcome condition could not be decided")
+        return True
+
+    def returned_value(self, step):
+        if not self.complete:
+            raise ValueError("The observation is incomplete; the returned value could not be verified")
+        projection = step.get("return_as")
+        if projection == "integer":
+            if not re.fullmatch(r"[+-]?[0-9]+", self.text.strip()):
+                raise ValueError("The observed text is not an integer")
+            return int(self.text)
+        return self.text if projection == "text" else self.value
 
 
 def _read(computer, step):
     op = step["op"]
     if op == "read_file":
         with Path(step["path"]).open(encoding="utf-8") as stream:
-            return stream.read(12001)
+            text = stream.read(12001)
+        return _Readback(text[:12000], len(text) <= 12000)
     if op == "list_apps":
-        return "\n".join(
-            row.display_name for row in computer.list_apps() if row.is_running or not step.get("running_only")
+        return _Readback(
+            [row.display_name for row in computer.list_apps() if row.is_running or not step.get("running_only")]
         )
     name = step["app"]
     if op == "list_windows" or "window" in step:
-        windows = computer.list_windows(app_name=name).windows
+        catalogue = computer.list_windows(app_name=name)
+        windows = catalogue.windows
+        complete = not getattr(catalogue, "stop_reasons", ())
         if op == "list_windows":
-            return "\n".join(window.title or "" for window in windows)
+            return _Readback([window.title or "" for window in windows], complete)
         matches = [window for window in windows if window.title == step["window"]]
+        if not matches and complete:
+            raise _MissingTarget(f"No window {step['window']!r} for {name}")
         if len(matches) != 1:
             raise ValueError(f"No unique current window {step['window']!r} for {name}")
         app, scope = computer.app(matches[0].app_id), {"window": matches[0].window_ref}
     else:
         app, scope = _application(computer, name), {}
     if op == "read_text":
-        return app.element(step["element"], fresh=True, **scope).read_text(length=12000).text
-    return app.read(full=True, **scope).text
+        page = app.element(step["element"], fresh=True, **scope).read_text(length=12000)
+        return _Readback(page.text, getattr(page, "next", None) is None)
+    if "element" in step:
+        if not scope:
+            app.read()  # Establish the current application lookup scope for this new handle.
+        row = source_evidence.element_row(app.element(step["element"], fresh=True, **scope).read().text)
+        if "field" in step:
+            value = source_evidence.control_value(row, step["field"])
+            if value is None:
+                raise _MissingTarget(f"The named control did not report its {step['field']}")
+            return _Readback(value)
+        return _Readback(row)
+    return _Readback(app.read(full=True, **scope).text)
+
+
+def _already_satisfied(computer, step):
+    """Decide whether this command's declared business outcome predates its input."""
+    try:
+        before = _read(computer, step)
+    except (FileNotFoundError, _MissingTarget):
+        return False
+    if not before.matches(step):
+        return False
+    if step.get("mode") == "ensure":
+        return True
+    raise ValueError("The requested outcome already matched before input; this check cannot distinguish a new change")
 
 
 def confirmed(artifact, parameters, reply):
     acceptance = reply.get("acceptance") or {}
     evidence = acceptance.get("evidence") or {}
     scope, expected = artifact.expectation(parameters)
+    if artifact.definition["acceptance"] == ACCEPTANCE and evidence.get("return_sha256") != fingerprint(
+        reply.get("value")
+    ):
+        return False
     return (
         reply.get("status") == "succeeded"
         and reply.get("definition") == artifact.definition
@@ -455,6 +598,43 @@ def confirmed(artifact, parameters, reply):
     )
 
 
+def _matches_return(metadata, verify, observed, value):
+    if canonical(value) == canonical(observed.returned_value(verify)):
+        return True
+    # Older choice setters declare a single input marker and return the displayed scalar.
+    # The complete value must be present on the fixed control, even when its children list every option.
+    markers = metadata["verify"].get("contains", [])
+    return (
+        not metadata["read_only"]
+        and verify["op"] == "read"
+        and "element" in verify
+        and "field" not in verify
+        and "return_as" not in verify
+        and len(markers) == 1
+        and isinstance(markers[0], dict)
+        and set(markers[0]) == {"input"}
+        and verify["contains"] == [value]
+        and source_evidence.control_value(observed.text) == value
+    )
+
+
+def _accept_output(metadata, parameters, verify, observed, returned, writes):
+    if _calculator_method(metadata):
+        from .calculator import verify_result
+
+        if not observed.complete:
+            raise ValueError("Incomplete Calculator display")
+        if metadata["method"] == "calculate" and not any(w.get("status") in {"dispatched", "verified"} for w in writes):
+            return "FALSE", "No Calculator input was dispatched."
+        if not verify_result(metadata, parameters, observed.text, returned.get("value")):
+            return "FALSE", "The returned or expected value disagrees with the independently read Calculator result."
+    elif (metadata["read_only"] or returned) and (
+        "value" not in returned or not _matches_return(metadata, verify, observed, returned["value"])
+    ):
+        return "FALSE", "The function return does not match the independently observed value."
+    return ("TRUE" if observed.matches(verify) else "FALSE"), observed.text[:4000]
+
+
 async def _run(computer, artifact, parameters, metadata):
     verify = verification(metadata, parameters)
     writes = []
@@ -463,18 +643,13 @@ async def _run(computer, artifact, parameters, metadata):
 
     def capture(event):
         if event["kind"] == "function_return" and event["value"] is not None:
-            try:
-                encoded = canonical(event["value"])
-            except (TypeError, ValueError):
-                return
-            if len(encoded) <= 4000:
-                returned["value"] = json.loads(encoded)
+            returned["value"] = json.loads(canonical(event["value"]))
 
     result = await execute(
         artifact.path,
         desktop,
         parameters,
-        None,
+        partial(_already_satisfied, computer, verify),
         emit=capture,
         checkpoint=lambda: None,
         select=lambda definition: Selection(
@@ -496,8 +671,7 @@ async def _run(computer, artifact, parameters, metadata):
             )
             async with asyncio.timeout_at(result.deadline_at_s):
                 observed = await verifier.step(verify["op"], partial(_read, computer, verify))
-            value = "TRUE" if _observed(verify, observed) else "FALSE"
-            detail = observed[:4000]
+            value, detail = _accept_output(metadata, parameters, verify, observed, returned, writes)
         except Exception as error:  # noqa: BLE001 - the outcome can still be uncertain after successful dispatch
             value, detail = "UNKNOWN", str(error)
         result = conclude(
@@ -506,7 +680,11 @@ async def _run(computer, artifact, parameters, metadata):
                 result.acceptance_condition,
                 value,
                 result.scope,
-                {"expected_sha256": result.expected_sha256, "execution_id": result.execution_id},
+                {
+                    "expected_sha256": result.expected_sha256,
+                    "execution_id": result.execution_id,
+                    "return_sha256": fingerprint(returned.get("value")),
+                },
                 monotonic(),
             ),
         )
@@ -546,7 +724,8 @@ async def _dispatch(computer, bundle, parameters):
 
 
 def run_worker(computer, bundle, parameters):
-    return session_executor().run(lambda: _dispatch(computer, bundle, parameters))
+    executor = getattr(computer, "_executor", None) or session_executor()
+    return executor.run(lambda: _dispatch(computer, bundle, parameters))
 
 
 def script(artifact, parameters):

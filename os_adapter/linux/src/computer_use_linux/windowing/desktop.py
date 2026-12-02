@@ -189,9 +189,12 @@ class AccessibilityDesktop:
             raise Failure("Working window was closed.", "stale_target")
         try:
             current = self.info(instance.window.accessible)
-        except (Failure, self.ax.glib.Error) as error:
-            self.retire(instance.window.key)
-            raise Failure("The bound accessible window no longer exists.", "stale_target") from error
+        except Failure as error:
+            if error.code == "stale_target":
+                self.retire(instance.window.key)
+            raise
+        except self.ax.glib.Error as error:
+            raise Failure("The bound window could not be queried.", "observation_incomplete") from error
         if (current.key, current.pid, current.process_start) != (
             instance.window.key,
             instance.window.pid,

@@ -8,9 +8,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.write.model import ResolutionFrame
-from computer_use.interaction.write.resolution.checks import parts
+from computer_use.interaction.write.resolution.checks import inspect_target, parts
 from computer_use.interaction.write.resolution.menu import MenuContextQuery
-from computer_use.interaction.write.routes.policy import validate_target
 from computer_use.native.contracts import Knowledge
 from computer_use.pipeline import Contract, Effect, Pass
 
@@ -35,7 +34,9 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         menu_route = (
             "nativeMenuActions" in getattr(native, "capabilities", ())
             and facts.platform == "macos"
-            and facts.native_role in ("AXMenuBarItem", "AXMenuItem", "AXMenu")
+            and not (facts.action_intent_offers and facts.application_menu is False)
+            and (facts.action_intent_offers and facts.application_menu is True
+                 or facts.native_role in ("AXMenuBarItem", "AXMenuItem", "AXMenu"))
             and any(
                 p.supported == Knowledge.YES
                 and (p.unit == "native_action" or facts.application_menu is True and p.unit == "pointer_sequence")
@@ -48,16 +49,18 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
                 if facts.application_menu is False:
                     within, has_submenu = (
                         memory.within,
-                        await query.has_submenu() if intent.kind == "openMenu" else False,
+                        await query.has_submenu()
+                        if intent.kind == "openMenu" and not facts.action_intent_offers
+                        else False,
                     )
                 else:
-                    within, has_submenu = await query.resolve(memory.within, inspect_submenu=intent.kind == "openMenu")
+                    within, has_submenu = await query.resolve(
+                        memory.within, inspect_submenu=intent.kind == "openMenu" and not facts.action_intent_offers
+                    )
                 memory = replace(memory, within=within, menu_context=(within, has_submenu))
-                facts = await native.inspect(operation, target, remaining(), within=within)
+                facts = await inspect_target(native, frame, within=within)
                 scope = {"within": within}
-                if not facts.binding.same_target(target):
-                    raise ValueError("Native menu inspection returned a different target")
-                validate_target(facts, native.policy)
+
             facts = replace(facts, has_submenu=memory.menu_context[1])
         return replace(frame, facts=facts, scope=scope, request=replace(frame.request, memory=memory))
 

@@ -10,22 +10,19 @@ namespace ComputerUse.Windows
     {
         const int ReceiverObservationMs = 400;
         readonly INativeKeyboardProvider provider;
-        readonly INativeKeyboardTextProvider textProvider;
         readonly Func<NativeInputContract, Request, bool, NativeKeyboardState> guard;
         internal NativePreparePipeline(INativeKeyboardProvider provider, Func<NativeInputContract, Request, bool, NativeKeyboardState> guard)
         {
             this.provider = provider;
-            this.textProvider = provider as INativeKeyboardTextProvider;
             this.guard = guard;
         }
 
-        internal bool Run(NativeInputContract contract, bool foreground, Request r, List<string> preparation, string replacementText, NativeWriteOperation operation)
+        internal bool Run(NativeInputContract contract, bool foreground, Request r, List<string> preparation, NativeWriteOperation operation)
         {
             // NativePreparePipeline. Each selected stage retains the original
             // state queries and limits. A failed stage returns before dispatch;
             // no stage selects a fallback or restores the previous foreground.
             var state = InspectPreparedTargetPass.Run(contract, r, guard);
-            InspectReplacementPass.Run(contract, state, replacementText, r, textProvider);
             if (NativeKeyboard.Ready(state, contract.Replacement))
                 return true;
 

@@ -21,6 +21,33 @@ import ApplicationServices
         // membership, ownership, or modality. Keep it with this identity.
         var queryHint: QueryHint? = nil
         var contentHost: String? = nil
+        var declaredCaptureWindowID: CGWindowID? = nil
+        var presentedMenuObservation: PresentedMenuObservation? = nil
+
+        struct PresentedMenuObservation {
+            let menu: AXUIElement
+            var document: MenuDocument? = nil
+        }
+
+        struct MenuDocument {
+            let element: AXUIElement
+            let process: NativeProcessIdentity
+            let window: CGWindowID
+        }
+
+        func retainsPhysicalPopup(_ prior: Self?) -> Bool {
+            guard let prior, prior.owner.isEqual(owner), prior.window == window,
+                let previousNative = prior.native, let native, native.process == previousNative.process,
+                native.mapping.id == previousNative.mapping.id,
+                native.level == Int(CGWindowLevelForKey(.popUpMenuWindow)), native.level == previousNative.level
+            else { return false }
+            return true
+        }
+
+        var menuDocumentAtObservation: MenuDocument? {
+            guard let observed = presentedMenuObservation, let element, CFEqual(element, observed.menu) else { return nil }
+            return observed.document
+        }
     }
     private let state: NativeDesktopState
     private let session: String
@@ -133,27 +160,45 @@ import ApplicationServices
         guard let instance = binding["instance"] as? String else { return nil }
         let owner = try state.appSelections.entry(instance).owner
         guard let application = state.discovery.selector(for: owner) else { return nil }
-        return try changeStatus(owner, application: application).stamp
+        let stamp = try changeStatus(owner, application: application).stamp
+        if let stamp, let scope = binding["surface"] as? String, let window = binding["rootWindow"] as? String,
+            let root = surfaces[scope], root.window == window, root.owner.isEqual(owner),
+            let element = root.element, let native = root.native
+        {
+            state.appObserver.trackWindowLayout(
+                stamp, process: native.process,
+                scope: .init(instance: instance, surface: scope, window: window, id: native.mapping.id),
+                root: element)
+        }
+        return stamp
     }
 
     func latestAppChange(_ armed: NativeAppObserver.Stamp) -> NativeAppObserver.Stamp? {
         state.appObserver.latest(armed)
     }
 
+    func waitResultRows(_ stamp: NativeAppObserver.Stamp, timeoutMs: Int) async throws -> NativeAppObserver.Stamp? {
+        guard stamp.session == session else { return nil }
+        let owner = try runningOwner(stamp.application)
+        return try await state.appObserver.wait(
+            owner: owner, application: stamp.application, session: session, after: stamp.token,
+            timeoutMs: timeoutMs).stamp
+    }
+
     func windowScopeEpoch(_ owner: NSRunningApplication) -> (incarnation: String, epoch: UInt64)? {
         state.appObserver.windowScopeEpoch(owner: owner, session: session)
     }
 
-    private func changeOwner(_ application: String) throws -> NSRunningApplication {
+    func runningOwner(_ application: String) throws -> NSRunningApplication {
         guard ApplicationInstances<NSRunningApplication>.isInstanceSelector(application),
             case .running(let owner) = try state.discovery.locate(application) else {
-            throw DriverError("App change queries require an observed running-application id", code: .invalidRequest)
+            throw DriverError("an observed running-application id is required", code: .invalidRequest)
         }
         return owner
     }
 
     func appChanges(_ application: String) throws -> [String: Any] {
-        let status = try changeStatus(changeOwner(application), application: application)
+        let status = try changeStatus(runningOwner(application), application: application)
         return ["kind": "appChanges", "session": session, "application": application,
             "incarnation": status.stamp?.incarnation as Any? ?? NSNull(),
             "token": status.stamp?.token as Any? ?? NSNull(), "available": status.available,
@@ -161,7 +206,7 @@ import ApplicationServices
     }
 
     func waitAppChange(_ application: String, after: String, timeoutMs: Int) async throws -> [String: Any] {
-        let owner = try changeOwner(application)
+        let owner = try runningOwner(application)
         let status = try changeStatus(owner, application: application)
         let change: NativeAppObserver.Change
         if status.available {
@@ -180,7 +225,7 @@ import ApplicationServices
     /// caller has selected a document, keep that binding and its lifetime; a
     /// read of a global root cannot revive a closed working window.
     func applicationRootScope(
-        instance: String, root: String?, surface: String, containing: AXUIElement? = nil
+        instance: String, root: String?, surface: String, containing: AXUIElement? = nil, forInput: Bool = false
     ) throws -> ApplicationRoot? {
         guard let selected = applicationRoots[surface] else { return nil }
         let entry = try state.appSelections.entry(instance)
@@ -205,7 +250,7 @@ import ApplicationServices
                 throw DriverError("the observed application content root changed", code: .staleTarget)
             }
             guard let containing else { return selected }
-            switch try applicationContent(app, owner: selected.owner, containing: containing) {
+            switch try applicationContent(app, owner: selected.owner, containing: containing, excludeMenuBranches: forInput) {
             case .confirmed: break
             case .absent:
                 throw DriverError("the application content scope is no longer present", code: .staleTarget)
@@ -217,7 +262,7 @@ import ApplicationServices
     }
 
     private func applicationContent(
-        _ application: AXUIElement, owner: NSRunningApplication, containing: AXUIElement? = nil
+        _ application: AXUIElement, owner: NSRunningApplication, containing: AXUIElement? = nil, excludeMenuBranches: Bool = false
     ) throws -> NativeApplicationContent.Evidence {
         let deadline = min(ProcessInfo.processInfo.systemUptime + 0.2, RequestDiagnostics.deadline ?? .infinity)
         func withinBudget() throws -> Bool {
@@ -233,7 +278,7 @@ import ApplicationServices
             return try query()
         }
         return try NativeApplicationContent.evidence(
-            application, pid: owner.processIdentifier, containing: containing,
+            application, pid: owner.processIdentifier, containing: containing, excludeMenuBranches: excludeMenuBranches,
             role: { element in
                 withBoundedTimeout(element, fallback: nil) {
                     AXAccess.read(element, kAXRoleAttribute).value as? String
@@ -381,6 +426,45 @@ import ApplicationServices
         }
     }
 
+    /// An explicit visual read can use the old scope without broadening the
+    /// application directory. A raw offscreen buffer can survive closure, so
+    /// the omitted window requires positive current evidence for each capture.
+    func requireCurrentCaptureWindow(_ surface: Surface) throws {
+        try RequestDiagnostics.checkCancellation()
+        guard let window = surface.native,
+            let info = windowServices.info(window.mapping.id),
+            (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window.mapping.id,
+            (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.process.pid
+        else { throw Self.currentCaptureUnconfirmed }
+        if (info[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true { return }
+        let root = AXUIElementCreateApplication(window.process.pid)
+        AXUIElementSetMessagingTimeout(root, 0.05)
+        try Self.confirmCaptureDeclaration(
+            window.mapping.id, target: surface.declaredCaptureWindowID == window.mapping.id ? surface.element : nil,
+            readWindows: { AXAccess.read(root, kAXWindowsAttribute) })
+    }
+
+    private static var currentCaptureUnconfirmed: DriverError {
+        DriverError("the retained window is not currently confirmed for capture", code: .observationIncomplete)
+    }
+
+    static func confirmCaptureDeclaration(
+        _ id: CGWindowID, target: AXUIElement?, readWindows: () -> AXRead<CFTypeRef>,
+        nativeID: @MainActor (AXUIElement) -> CGWindowID? = BackgroundEvents.nativeWindowID
+    ) throws {
+        guard case .value(let raw) = readWindows(),
+            let declared = NativeWindowDeclarationCapture.completeElements(raw)
+        else { throw currentCaptureUnconfirmed }
+        if let target, declared.contains(where: { CFEqual($0, target) }) { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.05
+        for element in declared {
+            try RequestDiagnostics.checkCancellation()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { break }
+            if nativeID(element) == id { return }
+        }
+        throw currentCaptureUnconfirmed
+    }
+
     /// Visual input keeps native window identity independent of AX content.
     /// Re-read known modal/containment relations; an old capture's parent edge
     /// cannot by itself authorize input into a formerly attached child.
@@ -417,7 +501,7 @@ import ApplicationServices
             return (selected, [])
         }
         let windows = boundary.windows
-        let inputWindows = windows.map { AppSelection.Window(ref: $0.ref, parent: $0.parent, modal: $0.modal == true) }
+        let inputWindows = NativeWindowBoundary.inputWindows(windows, native: native)
             + nativeInputAttachments(boundary, native: native)
         let unknownParents = Set(windows.filter(\.parentUnknown).map(\.ref))
         if selected.native == nil {
@@ -609,13 +693,26 @@ import ApplicationServices
 
     func remember(_ observed: Surface) {
         var surface = observed
+        let previous = surfaces[surface.scope]
+        if surface.retainsPhysicalPopup(previous), let observed = previous?.presentedMenuObservation {
+            surface.presentedMenuObservation = observed
+        }
+        if surface.declaredCaptureWindowID == nil, let previous, previous.owner.isEqual(surface.owner),
+            previous.window == surface.window, let previousID = previous.declaredCaptureWindowID,
+            let physical = surface.native, physical.mapping.id == previousID, physical.process == previous.native?.process,
+            let before = previous.element, let exact = surface.element, CFEqual(before, exact)
+        {
+            // A native-only catalogue must not erase evidence for the same AX
+            // object and process lifetime. It still proves nothing current.
+            surface.declaredCaptureWindowID = previousID
+        }
         if case .observedModal(let isSheet)? = surface.queryHint {
             // A positive ordinary-modal observation replaces an older sheet
             // qualification, even if the native object itself is unchanged.
             surface.queryHint = .retainedModal(.init(
                 window: surface.window, element: surface.element,
                 native: surface.native.map { .init(id: $0.mapping.id, process: $0.process) }, isSheet: isSheet))
-        } else if surface.queryHint == nil, let previous = surfaces[surface.scope],
+        } else if surface.queryHint == nil, let previous,
             previous.owner.isEqual(surface.owner), previous.window == surface.window
         {
             // Missing/new AX details do not erase the prior positive identity.
@@ -781,11 +878,13 @@ import ApplicationServices
             rootDiscoveryComplete = false
         }
         var entries = [[String: Any]](), known = Set<String>(), entryLimited = false
+        var newlyPresentedMenus: [String] = []
         func append(
             window: String, title: String, kind: String, parent: String?, parentUnknown: Bool = false,
             applicationParent: Bool = false, modal: Bool?,
             element: AXUIElement?, contentKind: String = "unknown", contentHost: String? = nil,
-            contentEvidence: String = "unclassified", contentHostNode: String? = nil, nativeID: CGWindowID? = nil
+            contentEvidence: String = "unclassified", contentHostNode: String? = nil, nativeID: CGWindowID? = nil,
+            applicationDeclared: Bool = false
         ) throws {
             guard known.insert(window).inserted else { return }
             guard entries.count < 512 else { entryLimited = true; return }
@@ -846,6 +945,8 @@ import ApplicationServices
                 matching[0].process == oldNative.process
             { retainedElement = previous.element }
             else { retainedElement = element }
+            let declaredCaptureWindowID = applicationDeclared && retainedNative?.mapping.id == nativeID
+                && retainedNative?.process.pid == app.processIdentifier ? nativeID : nil
             let hint: Surface.QueryHint? = modal == true || (kind == "sheet" && modal != false)
                 ? .observedModal(isSheet: kind == "sheet") : nil
             if hint != nil {
@@ -854,18 +955,38 @@ import ApplicationServices
                      "surfaceKind": kind, "parent": parent as Any? ?? NSNull(), "parentUnknown": parentUnknown]
                 })
             }
-            remember(
-                Surface(
-                    owner: app, window: window, scope: scope, parent: parent, element: retainedElement,
-                    native: retainedNative,
-                    queryHint: hint, contentHost: contentHost ?? (profile == .visual ? previous?.contentHost : nil)))
-            entries.append([
+            var observed = Surface(
+                owner: app, window: window, scope: scope, parent: parent, element: retainedElement,
+                native: retainedNative,
+                queryHint: hint, contentHost: contentHost ?? (profile == .visual ? previous?.contentHost : nil),
+                declaredCaptureWindowID: declaredCaptureWindowID)
+            if profile != .visual, let menu = retainedElement, let retainedNative,
+                retainedNative.process.pid == app.processIdentifier, retainedNative.menuHost == nil,
+                retainedNative.level == Int(CGWindowLevelForKey(.popUpMenuWindow)),
+                !(observed.retainsPhysicalPopup(previous) && previous?.presentedMenuObservation != nil),
+                retainedNative.menu.map({ CFEqual($0, menu) }) == true
+            {
+                observed.presentedMenuObservation = .init(menu: menu)
+                newlyPresentedMenus.append(scope)
+            }
+            remember(observed)
+            var row: [String: Any] = [
                 "window": window, "instance": instance.id, "surface": scope, "node": node as Any? ?? NSNull(),
                 "title": title, "kind": kind, "parent": parent as Any? ?? NSNull(), "parentState": parentState,
                 "modal": modal as Any? ?? NSNull(), "nativeWindow": matching.count == 1, "accessibility": node != nil,
                 "content": ["kind": contentKind, "host": contentHost as Any? ?? NSNull(),
                             "evidence": contentEvidence, "hostNode": contentHostNode as Any? ?? NSNull()]
-            ])
+            ]
+            if let appChange, kind == "window", node != nil, let element, matching.count == 1,
+                let native = matching.first, native.mapping.id == nativeID,
+                let layout = state.appObserver.windowLayoutToken(
+                    appChange, process: native.process,
+                    scope: .init(instance: instance.id, surface: scope, window: window, id: native.mapping.id),
+                    root: element)
+            {
+                row["windowLayoutToken"] = layout
+            }
+            entries.append(row)
         }
         for item in ax {
             let hostNode: String?
@@ -878,7 +999,8 @@ import ApplicationServices
                 parentUnknown: item.parentUnknown, applicationParent: item.applicationParent,
                 modal: item.modal, element: item.element,
                 contentKind: item.contentKind, contentHost: item.contentHost,
-                contentEvidence: item.contentEvidence, contentHostNode: hostNode, nativeID: item.nativeID)
+                contentEvidence: item.contentEvidence, contentHostNode: hostNode, nativeID: item.nativeID,
+                applicationDeclared: item.applicationDeclared)
         }
         for item in native ?? [] {
             let ref = state.applications.windowReference(item)
@@ -920,7 +1042,26 @@ import ApplicationServices
                     else { return nil }
                     return item["window"] as? String
                 }
-                if matches.count == 1 { focusedWindow = matches[0] }
+                if matches.count == 1 {
+                    focusedWindow = matches[0]
+                    // A menu command can be delivered to the active document
+                    // even when its source window is the outer File popup.
+                    // Bind this only while the exact physical menu is first
+                    // acquired. Later catalogue refreshes cannot rebind it.
+                    if !newlyPresentedMenus.isEmpty,
+                        let row = entries.first(where: { $0["window"] as? String == matches[0] }),
+                        row["kind"] as? String == "window", row["modal"] as? Bool != true,
+                        let scope = row["surface"] as? String, let native = surfaces[scope]?.native,
+                        native.process.pid == app.processIdentifier,
+                        native.level == Int(CGWindowLevelForKey(.normalWindow)),
+                        windowServices.role(focused) == kAXWindowRole
+                    {
+                        for scope in newlyPresentedMenus where surfaces[scope]?.native?.process == native.process {
+                            surfaces[scope]?.presentedMenuObservation?.document = .init(
+                                element: focused, process: native.process, window: native.mapping.id)
+                        }
+                    }
+                }
             }
         }
         if entryLimited {

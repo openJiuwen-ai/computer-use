@@ -7,10 +7,7 @@ from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.presentation.formatting import json_string, number_string
 
-IMAGE_COORDINATE_SPACE = (
-    "Coordinate space: displayed image pixels. Origin: top-left; x increases right; y increases down."
-)
-IMAGE_POINT_GUIDANCE = "Use (x, y) as shown. The SDK handles resizing and screen/window offsets."
+IMAGE_COORDINATE_SPACE = "Displayed pixels from top-left (x right, y down)."
 
 if TYPE_CHECKING:
     from typing import Any, Mapping
@@ -42,7 +39,6 @@ def window_state_summary(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
 def render_image_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
     return (
         _base_caption(width, height, facts)
-        + ("\nCapture: " + json_string(facts["capture"]) if facts.get("capture") else "")
         + "".join("\n" + note for note in facts.get("captureState", ()))
         + "".join("\nImage note: " + json_string(reason) for reason in facts.get("stopReasons", ()))
         + _visual_text(facts.get("visualText"))
@@ -50,13 +46,16 @@ def render_image_caption(width: int, height: int, facts: Mapping[str, Any]) -> s
 
 
 def _visual_text(visual: Mapping[str, Any] | None) -> str:
-    "Format Windows OCR text and image-pixel rectangles as visual observation hints."
+    "Format provider OCR text and image-pixel rectangles as visual observation hints."
     if visual is None:
         return ""
+    source = {"windowsOCR": "Windows OCR", "macOSVision": "macOS Vision"}.get(
+        str(visual.get("source", "")), str(visual.get("source", "OCR"))
+    )
     if visual["status"] == "unavailable":
-        return "\nVisual text (Windows OCR): unavailable. " + visual.get("reason", "")
+        return f"\nVisual text ({source}): unavailable. " + visual.get("reason", "")
     lines = [
-        "\nVisual text (Windows OCR, " + str(visual["language"]) + "): recognized text and image-pixel rectangles "
+        f"\nVisual text ({source}, " + str(visual["language"]) + "): recognized text and image-pixel rectangles "
         "(x, y, width, height)."
     ]
     lines.extend(
@@ -80,7 +79,7 @@ def _base_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
         return f"Image: {size} px; source unknown; coordinate mapping=unavailable.\n" + IMAGE_COORDINATE_SPACE
     if kind == "desktop":
         return (
-            f"Image: desktop {size} px; origin=top-left\n"
+            f"Image: desktop {size} px\n"
             + IMAGE_COORDINATE_SPACE
             + ("\nCoordinate mapping: stale." if facts.get("stale") else "")
         )
@@ -99,7 +98,7 @@ def _base_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
         else ""
     )
     return (
-        f"Image: window {size} px; origin=top-left\n{facts['identity']}"
+        f"Image: window {size} px\n{facts['identity']}"
         + ("" if facts.get("omitContext") else "\n" + facts["context"])
         + "\n"
         + IMAGE_COORDINATE_SPACE

@@ -7,49 +7,51 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from computer_use.errors import ComputerUseError
+from computer_use.diagnostics import local_failure
 from computer_use.interaction.write.model import ResolutionFrame
+from computer_use.interaction.write.resolution.current_receiver import CurrentReceiverQuery
 from computer_use.pipeline import Contract, Effect, Pass
 
 if TYPE_CHECKING:
-    from typing import Any
+    from collections.abc import Awaitable, Callable
 
+    from computer_use.native.port import NativePort
     from computer_use.pipeline.core import Control
 
 
-def validate_current_receiver(frame: ResolutionFrame, _: object) -> ResolutionFrame:
-    """Validate the receiver selected for container input forwarding.
+def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaitable[ResolutionFrame]]:
+    async def validate(frame: ResolutionFrame, _: Control) -> ResolutionFrame:
+        """Confirm that the original container still forwards to the pinned receiver."""
+        bound, facts = frame.request.bound, frame.facts
+        spec = bound.spec
+        if spec.forward_scope is None:
+            return frame
 
-    Compare current focus and its ancestors with the resolved target or actuator.
-    Return the frame when that receiver still owns input, and report an unavailable
-    route when focus moved elsewhere.
-    """
-    spec, facts = frame.request.bound.spec, frame.facts
-    if spec.forward_scope is None:
-        return frame
-    focused = facts.input.focused_node
-    accepted = {spec.target.node}
-    if facts.actuator is not None:
-        accepted.add(facts.actuator.node)
-    if focused not in accepted and not accepted.intersection(facts.input.focus_ancestors):
-        raise ComputerUseError(
-            dict(
-                code="input_unavailable",
-                effect="none",
-                target=facts.target_label,
-                detail="The current receiver changed after the container input target was resolved.",
-            )
+        accepted = {spec.target.node}
+        if facts.actuator is not None:
+            accepted.add(facts.actuator.node)
+        focused = facts.input.focused_node
+        if focused in accepted or accepted.intersection(facts.input.focus_ancestors):
+            return frame
+        if focused is None:
+            # An optional focused-node token can be missing even when the native provider
+            # still knows the recipient. Ask the original container, keeping the pinned target.
+            query = CurrentReceiverQuery(native, bound.operation, spec.forward_scope, bound.remaining)
+            recipient, _ = await query.resolve(spec.intent)
+            if recipient.node in accepted:
+                return frame
+        raise local_failure(
+            "The current receiver changed after the container input target was resolved.",
+            "input_unavailable",
+            facts.target_label,
         )
-    return frame
+
+    return validate
 
 
-def execute(value: Any, control: Control) -> ResolutionFrame:
-    return validate_current_receiver(value, control)
-
-
-stage = Pass.define(
+stage = Pass.factory(
     name="ValidateCurrentReceiver",
-    function=validate_current_receiver,
+    factory=create,
     contract=Contract(
         ResolutionFrame,
         ResolutionFrame,

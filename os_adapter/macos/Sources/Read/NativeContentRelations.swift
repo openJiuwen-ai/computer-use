@@ -4,6 +4,13 @@
 /// container and its opener can expose the same list through different paths.
 /// This establishes a logical host, not a physical parent or input permission.
 enum NativeContentRelations {
+    static func menuContent<Node>(in root: Node, role: (Node) -> String?, children: (Node) -> [Node]?) -> Node? {
+        if ["AXMenu", "AXList"].contains(role(root)) { return root }
+        guard role(root) == "AXWindow", let items = children(root) else { return nil }
+        let menus = items.filter { ["AXMenu", "AXList"].contains(role($0)) }
+        return menus.count == 1 ? menus[0] : nil
+    }
+
     static func host<Node>(
         content: Node, excluding container: Node, roots: [Node], same: (Node, Node) -> Bool,
         role: (Node) -> String?, children: (Node) -> [Node]?

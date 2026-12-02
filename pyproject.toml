@@ -1,5 +1,11 @@
 [build-system]
-requires = ["setuptools>=68", "wheel>=0.41.2", "pillow>=12.3,<13", "pip>=23.1; sys_platform == 'linux'"]
+requires = [
+    "setuptools>=68",
+    "wheel>=0.41.2",
+    "pillow>=12.3,<13",
+    "regex>=2024.11.6",
+    "pip>=23.1; sys_platform == 'linux'",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -19,6 +25,8 @@ agent = [
     "anyio>=4.5",
     "mcp>=1.30,<2",
     "openjiuwen>=0.1.19.post3; python_version < '3.14'",
+    # DeepAgent imports the OTLP span encoder during startup, including with tracing disabled.
+    "opentelemetry-exporter-otlp-proto-common>=1.25.0; python_version < '3.14'",
     "prompt-toolkit>=3.0.51,<4",
     "rich>=13,<15",
 ]
@@ -54,6 +62,7 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 
 [tool.setuptools.package-data]
 computer_use = ["*.pyi", "py.typed"]
+"computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use_agent.cli" = ["config.example.json"]
 
 [tool.pytest.ini_options]

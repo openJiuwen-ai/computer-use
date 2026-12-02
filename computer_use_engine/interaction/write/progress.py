@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.model import AttemptOutcome, AttemptView, RecordedStep, ResolutionMemory
-from computer_use.interaction.write.routes.policy import Attempts, preparation_pair_available, route_key
+from computer_use.interaction.write.routes.policy import Attempts, ClickRefresh, preparation_pair_available, route_key
 from computer_use.native.contracts import Cleanup, ClickSelectionDecision, Confirmation, Dispatch, StepResult
 from computer_use.protocol.primitives import required_item
 
@@ -77,6 +77,7 @@ class ProgressView:
     last_route_failure: StepResult | None
     native_mutation_possible: bool = False
     requested_input_possible: bool = False
+    only_recoverable_preparation: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class WriteRunState:
             a.click_refresh,
             a.failed_steps,
             frozenset(a.preparation_pairs),
+            frozenset(a.refreshed_click_routes),
         )
         return ProgressView(
             history,
@@ -138,7 +140,44 @@ class WriteRunState:
             self.last_route_failure,
             self.native_mutation_possible,
             self.requested_input_possible,
+            self.only_recoverable_preparation,
         )
+
+    @property
+    def only_recoverable_preparation(self) -> bool:
+        """Account for every earlier effect before recovering from a transport permission refusal."""
+        labels: list[str] = []
+        has_focus = False
+        for record in self.steps:
+            step = record.receipt
+            if step is None or step.cleanup != Cleanup.COMPLETE or step.dispatch != Dispatch.NOT_DISPATCHED:
+                return False
+            impact = step.impact
+            if impact is None or impact.coverage != "complete" or impact.omitted_effects:
+                return False
+            if impact.clipboard_restoration != "notUsed" or impact.foreground_restoration in (
+                "failed",
+                "unknown",
+                "ownershipLost",
+            ):
+                return False
+            if not step.preparation and not _receipt_has_native_mutation(step):
+                continue
+            if step.local_activity_only and step.target == record.command.target:
+                labels.extend(step.preparation)
+                has_focus = True
+                continue
+            if not record.command.prepare or record.command.intent.kind not in ("insert", "paste"):
+                return False
+            invoked = [effect for effect in impact.effects if effect.state != "notInvoked"]
+            if not invoked or any(
+                effect.device != "focus" or effect.stage not in ("preparation", "cleanup") or effect.state != "invoked"
+                for effect in invoked
+            ):
+                return False
+            labels.extend(step.preparation)
+            has_focus = True
+        return has_focus and labels == self.preparation
 
     @property
     def native_mutation_possible(self) -> bool:
@@ -148,7 +187,9 @@ class WriteRunState:
     @property
     def requested_input_possible(self) -> bool:
         """Explicit requested-input evidence is distinct from context preparation."""
-        return any(step.receipt is not None and _receipt_has_requested_input(step.receipt) for step in self.steps)
+        return self.dispatched != Dispatch.NOT_DISPATCHED or any(
+            step.receipt is not None and _receipt_has_requested_input(step.receipt) for step in self.steps
+        )
 
     def reserve_preparation(self, command: UnitCommand, facts: Facts) -> None:
         """Consume one recipient allowance before its selected native preparation starts.
@@ -190,17 +231,23 @@ class WriteRunState:
                 self.attempts.failed_steps[route] = len(self.steps)
             if decision.action == "precondition_changed":
                 self.attempts.precondition_changes += 1
-                # The old attempt stays consumed. Only the explicit refresh
-                # below can reuse it; a later preparation failure cannot make
-                # that activation mode look like an untried route again.
-                self.attempts.unavailable.add(route)
-                self.attempts.click_refresh = route if step.click.continuation.kind == "sameCandidateRefresh" else None
-            elif decision.action in ("route_unavailable", "preparation_unavailable"):
+                self.attempts.refreshed_click_routes.add(route)
+                same_candidate = step.click.continuation.kind == "sameCandidateRefresh"
+                self.attempts.click_refresh = ClickRefresh(route, same_candidate)
+                if same_candidate:
+                    # Only this explicit refresh can reuse the consumed attempt.
+                    self.attempts.unavailable.add(route)
+            elif decision.action in ("route_unavailable", "preparation_unavailable", "refresh_exhausted"):
                 self.attempts.click_refresh = None
-                self.attempts.unavailable.add(route)
-                if decision.action == "preparation_unavailable" and not command.foreground:
+                background_preparation_failed = decision.action == "preparation_unavailable" and not command.foreground
+                if background_preparation_failed:
                     self.attempts.background_unavailable.add(route)
-                elif decision.action == "route_unavailable":
+                # Consuming a declared preparation leaves one ready dispatch
+                # eligible if inspection later confirms readiness. A refusal
+                # from that ready attempt consumes the dispatch mode as well.
+                if not background_preparation_failed or command.primitive.click.admission != "preparationRequired":
+                    self.attempts.unavailable.add(route)
+                if decision.action == "route_unavailable":
                     self.attempts.unavailable.add(route_key(replace(command, foreground=not command.foreground)))
             if decision.error is not None:
                 raise decision.error
@@ -242,16 +289,15 @@ def _receipt_has_native_mutation(step: StepResult) -> bool:
     )
 
 
-def _effect_free_route_refusal(step: StepResult, progress: ProgressView) -> bool:
-    """Late permission discovery has the stricter no-effects continuation contract."""
+def _permission_refusal_permits_reselection(step: StepResult, progress: ProgressView) -> bool:
+    """Continue past a local permission refusal only with known input and cleanup progress."""
     return (
         step.retry_reason == "routeUnavailable"
         and step.dispatch == progress.dispatched == Dispatch.NOT_DISPATCHED
         and step.cleanup == Cleanup.COMPLETE
-        and not step.preparation
-        and not progress.preparation
-        and not progress.native_mutation_possible
-        and not _receipt_has_native_mutation(step)
+        and (progress.only_recoverable_preparation or not (progress.preparation or progress.native_mutation_possible))
+        and not progress.requested_input_possible
+        and (step.local_activity_only or not (step.preparation or _receipt_has_native_mutation(step)))
     )
 
 
@@ -301,8 +347,13 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             and not _receipt_has_requested_input(step)
             and click.permits_replanning
         )
-        if can_replan and step.retry_reason == "preconditionChanged" and progress.history.precondition_changes < 1:
-            return WriteDecision("reinspect", action="precondition_changed")
+        if can_replan and step.retry_reason == "preconditionChanged":
+            if route_key(command) not in progress.history.refreshed_click_routes:
+                return WriteDecision("reinspect", action="precondition_changed")
+            if click.continuation.kind == "reselectWithinScope":
+                # The sampled precondition was unstable in this mode. A different
+                # explicitly offered preparation can still qualify the same mechanism.
+                return WriteDecision("next_route", action="refresh_exhausted")
         if can_replan and click.continuation.kind == "reselectWithinScope":
             if step.retry_reason == "preparationUnavailable":
                 return WriteDecision("next_route", action="preparation_unavailable")
@@ -322,9 +373,9 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             )
     if command.primitive.click is None and step.error_code == "permission_required":
         # A late transport qualification can discover HID in a previously
-        # unknown candidate. Only a completely effect-free native refusal can
-        # close that candidate and preserve an independent permitted route.
-        if _effect_free_route_refusal(step, progress):
+        # unknown candidate. Preserve an independent route only when every
+        # preparation effect is accounted for and no requested input was possible.
+        if _permission_refusal_permits_reselection(step, progress):
             return WriteDecision("next_route", action="route_unavailable")
         return WriteDecision(
             "stop",
@@ -353,6 +404,22 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
         and step.dispatch == Dispatch.NOT_DISPATCHED
         and step.retry_reason == "preconditionChanged"
     ):
+        if (
+            progress.dispatched != Dispatch.NOT_DISPATCHED
+            or progress.requested_input_possible
+            or _receipt_has_requested_input(step)
+        ):
+            return WriteDecision(
+                "stop",
+                error=failure(
+                    "execution_unknown",
+                    facts.target_label,
+                    "Native effects indicate requested input may already have started; no input was repeated.",
+                    progress.dispatched,
+                    progress.preparation,
+                    minimum_effect="possible",
+                ),
+            )
         if progress.history.precondition_changes < 1:
             return WriteDecision("reinspect", action="precondition_changed")
     if command.prepare:
@@ -389,8 +456,20 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             ),
         )
     if step.dispatch != Dispatch.DISPATCHED:
+        original_window_front = (
+            step.satisfied_intent == "windowAlreadyFront" and facts.platform == "macos"
+            and intent.kind == "action" and command.primitive.action == "AXRaise" and facts.native_role == "AXWindow"
+            and step.target == command.target
+        )
+        satisfied_without_input = (
+            (intent.kind == "openMenu" and step.satisfied_intent == intent.kind or original_window_front)
+            and command.primitive.unit == "native_action"
+            and progress.dispatched == Dispatch.NOT_DISPATCHED
+            and not progress.requested_input_possible
+            and not _receipt_has_requested_input(step)
+        )
         if not (
-            intent.kind in ("replace", "launch")
+            (intent.kind in ("replace", "launch") or satisfied_without_input)
             and step.dispatch == Dispatch.NOT_DISPATCHED
             and step.confirmation == Confirmation.CONFIRMED
         ):
@@ -402,6 +481,12 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     )
     if step.context is not None:
         receipt["context"] = dict(step.context)
+    reports_input_intent = step.observation_intent is not None and (not command.prepare)
+    if reports_input_intent and step.target == command.target and (step.dispatch == Dispatch.DISPATCHED):
+        receipt["observationIntent"] = step.observation_intent
+        receipt["observationTarget"] = step.target
+    if step.observe_window_layout:
+        receipt["observeWindowLayout"] = True
     if intent.kind == "launch":
         if step.application is None:
             return WriteDecision(

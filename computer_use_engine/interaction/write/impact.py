@@ -7,30 +7,33 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
-from computer_use.native.contracts import Dispatch, InputEffect
+from computer_use.native.contracts import Dispatch
 
 if TYPE_CHECKING:
     from computer_use.interaction.write.progress import WriteRunState
-    from computer_use.native.contracts import HostPolicy
+    from computer_use.native.contracts import HostPolicy, NativeImpact
     from computer_use.protocol.records import Record
 
 
-def invoked_ax_menu_target(state: WriteRunState):
+def invoked_menu_target(state: WriteRunState):
     """Use the receipt of the final native step, not an admission barrier."""
     if not state.steps:
         return None
     command, receipt = state.steps[-1].command, state.steps[-1].receipt
     if command.prepare or command.intent.kind != "openMenu":
         return None
-    if receipt is None or receipt.dispatch != Dispatch.UNKNOWN:
+    if receipt is None or receipt.dispatch == Dispatch.NOT_DISPATCHED:
         return None
-    actual = receipt.impact
-    expected = InputEffect("input", "element", "accessibility", "AXShowMenu", "invoked")
-    if actual is None or actual.coverage != "complete" or actual.omitted_effects != 0:
-        return None
-    if tuple(effect for effect in actual.effects if effect.stage == "input") == (expected,):
+    if receipt.observation_intent == "openMenu" and receipt.target == command.target:
         return receipt.target
     return None
+
+
+def actual_impact(impact: NativeImpact) -> Record:
+    actual = asdict(impact)
+    actual["foreground_changed"] = impact.foreground_changed.value
+    actual["effects"] = tuple(actual["effects"])
+    return actual
 
 
 def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
@@ -43,11 +46,7 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
     for recorded in state.steps:
         command, receipt = recorded.command, recorded.receipt
         primitive = command.primitive
-        actual = None
-        if receipt is not None and receipt.impact is not None:
-            actual = asdict(receipt.impact)
-            actual["foreground_changed"] = receipt.impact.foreground_changed.value
-            actual["effects"] = tuple(actual["effects"])
+        actual = actual_impact(receipt.impact) if receipt is not None and receipt.impact is not None else None
         potential = primitive.preparation_impact
         attempts.append(
             dict(

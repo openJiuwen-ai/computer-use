@@ -27,7 +27,7 @@ class NativeClickPipeline:
                 plan = resolve_click_plan(operation, command, self.action, self.pointer, self.element_pointer)
             ledger = ClickAttemptLedger(
                 expected_requests=(
-                    1 if plan.delivery == "object_action" else 1 + 2 * operation.intent["parameters"].get("count", 1)
+                    1 if plan.delivery == "object_action" else 2 * operation.intent["parameters"].get("count", 1)
                 )
             )
             operation.click_attempt = ledger
@@ -67,6 +67,10 @@ class NativeClickPipeline:
                             detail="The selected point is covered; no requested pointer input was sent.",
                         )
             except Exception as error:
+                if ledger.dispatch == "notDispatched" and isinstance(error, Failure) and error.code in (
+                    "input_unavailable", "unsupported_operation", "permission_required", "observation_incomplete",
+                ):
+                    result["retryReason"] = "routeUnavailable"
                 result.update(
                     detail=str(error),
                     errorCode=(

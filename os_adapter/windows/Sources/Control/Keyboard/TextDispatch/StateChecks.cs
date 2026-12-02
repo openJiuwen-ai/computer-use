@@ -10,8 +10,8 @@ namespace ComputerUse.Windows
     {
         internal static void Validate(NativeInputContract contract, NativeKeyboardState state, bool preparing = false)
         {
-            if (state.Role != contract.Role || state.Enabled != true)
-                throw new Failure("input_unavailable", "the original keyboard target role or enabled state changed");
+            if (state.Enabled != true)
+                throw new Failure("input_unavailable", "the original keyboard target no longer confirms an enabled state");
             if (contract.Text && contract.Target["node"] != null && state.TextWritable != true ||
                 contract.Replacement && !state.TextSelection && !(preparing && state.SelectionPreparable))
                 throw new Failure("input_unavailable",

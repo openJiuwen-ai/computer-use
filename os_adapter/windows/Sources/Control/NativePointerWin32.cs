@@ -36,11 +36,21 @@ namespace ComputerUse.Windows
     // legacy input strategy, clipboard or synthetic keyboard focus is involved.
     internal sealed partial class NativeWindowsPointer : INativePointerProvider,
                                                          INativeCapturedPointerProvider,
+                                                         INativeGlobalPointer,
                                                          INativeElementPointerProvider,
+                                                         INativeElementVisibilityProvider,
                                                          INativePointerClickTimingProvider
     {
         [DllImport("user32.dll")]
         static extern uint GetDoubleClickTime();
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", ExactSpelling = true)]
+        static extern bool WheelSystemParameter(uint action, uint parameter, out uint value, uint flags);
+
+        static uint? CurrentWheelRouting()
+        {
+            uint routing;
+            return WheelSystemParameter(0x201c, 0, out routing, 0) ? (uint?)routing : null;
+        }
         public NativePointerClickTiming ClickTiming()
         {
             var box = SystemInformation.DoubleClickSize;
@@ -71,6 +81,21 @@ namespace ComputerUse.Windows
             r.Check();
             return captures.Get(target);
         }
+
+        public NativeCaptureGeometry ScreenFor(NativePointerPoint[] points, Request r)
+        {
+            r.Check();
+            var layout = new NativePointerLayout();
+            foreach (var point in new[] { points[0], points[points.Length - 1] })
+                if (!layout.Displays.Any(display => NativePointerCapture.Contains(display, point)))
+                    throw new Failure("invalid_request", "global pointer location is outside the active displays");
+            NativeInputAccess.RequireForeground();
+            var queue = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            var receiver = Native.GetGUIThreadInfo(0, ref queue) && queue.Capture != IntPtr.Zero ? queue.Capture :
+                Native.WindowFromPoint(new Native.POINT { X = points[0].X, Y = points[0].Y });
+            NativeInputAccess.RequireWindow(receiver);
+            return layout.Canvas;
+        }
         public NativePointerState Read(Dictionary<string, object> target, NativePointerPoint point,
                                        NativePointerGestureIntent gesture, bool dragging, Request r)
         {
@@ -84,7 +109,7 @@ namespace ComputerUse.Windows
 
             r.Check();
             if (!Native.Interactive())
-                throw new Failure("desktop_unavailable", "pointer input requires the unlocked interactive desktop");
+                throw Failure.DesktopUnavailable("pointer input requires the unlocked interactive desktop");
             if (dragging)
                 foreach (int key in new[] { 2, 4, 16, 17, 18, 91, 92 }
 
@@ -118,9 +143,23 @@ namespace ComputerUse.Windows
             }
 
             IntPtr handle = window.Native.Handle;
-            if (!Native.IsWindowVisible(handle) || Native.IsIconic(handle) || !Native.IsWindowEnabled(handle))
-                throw new Failure("input_unavailable", "the selected window is hidden, minimized or disabled");
+            if (!Native.IsWindowVisible(handle) || !Native.IsWindowEnabled(handle))
+                throw new Failure("input_unavailable", "the selected window is hidden or disabled");
             windows.RequireNoKnownModal(window, r);
+            if (Native.IsIconic(handle))
+            {
+                if (kind != "click" || frozenWindow != null)
+                    throw new Failure("input_unavailable", "the original captured window is minimized");
+                // The minimized frame cannot project the captured pixels. A selected
+                // foreground preparation can restore this same HWND and recheck the mapping.
+                var queue = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+                bool blocked = Native.GetGUIThreadInfo(0, ref queue) && queue.Capture != IntPtr.Zero &&
+                               !Native.Inside(handle, queue.Capture);
+                return new NativePointerState {
+                    MinimizedCapture = true, CaptureBlocked = blocked, Foreground = Native.GetForegroundWindow() == handle,
+                    Native = new Target { Binding = new Dictionary<string, object>(target), Kind = kind }
+                };
+            }
             uint pid;
             var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
             uint targetThread = Native.GetWindowThreadProcessId(handle, out pid);
@@ -137,13 +176,20 @@ namespace ComputerUse.Windows
             bool foregroundKnown = Native.GetGUIThreadInfo(0, ref foreground);
             IntPtr hitWindow = Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
             bool hit = Native.Inside(handle, hitWindow);
-            bool noOtherGrab =
-                foregroundKnown && (foreground.Capture == IntPtr.Zero || Native.Inside(handle, foreground.Capture));
+            bool captureBlocked =
+                foregroundKnown && foreground.Capture != IntPtr.Zero && !Native.Inside(handle, foreground.Capture);
+            // A confirmed attached menu may consume one click outside itself
+            // to dismiss, just as with hand input. Do not activate or replay it.
+            bool menuCapture = captureBlocked && kind == "click" && gesture.Count == 1;
+            if (menuCapture)
+                menuCapture = windows.IsAttachedMenuCapture(window, foreground.Capture, r);
+            bool noOtherGrab = foregroundKnown && (!captureBlocked || menuCapture);
             bool route = noOtherGrab &&
                          (dragging && ownedGrab || hit && (!dragging || threadKnown && gui.Capture == IntPtr.Zero));
             IntPtr foregroundWindow = Native.GetForegroundWindow();
             bool active = foregroundWindow == handle;
-            bool foregroundReady = kind == "scroll" ? active : Native.PointerForeground(handle, foregroundWindow);
+            bool foregroundReady = menuCapture ||
+                (kind == "scroll" ? active : Native.PointerForeground(handle, foregroundWindow));
             bool physicalReady = route;
             // A hidden foreground can leave even an idle, reachable window
             // without the submitted click. Prepare the original HWND first.
@@ -169,6 +215,8 @@ namespace ComputerUse.Windows
             {
                 NativeInputAccess.RequireForeground();
                 NativeInputAccess.RequireWindow(handle);
+                if (menuCapture)
+                    NativeInputAccess.RequireWindow(foreground.Capture);
                 if (natural)
                     NativeInputAccess.RequireWindow(hitWindow);
             }
@@ -184,8 +232,7 @@ namespace ComputerUse.Windows
                 NaturalActivation = natural && route,
                 Foreground = active,
                 ForegroundReady = foregroundReady,
-                CaptureBlocked =
-                    foregroundKnown && foreground.Capture != IntPtr.Zero && !Native.Inside(handle, foreground.Capture),
+                CaptureBlocked = captureBlocked && !menuCapture,
                 Recipient = foregroundKnown && foreground.Capture != IntPtr.Zero ? foreground.Capture : hitWindow
             };
         }
@@ -224,6 +271,40 @@ namespace ComputerUse.Windows
             if (selected.Interaction != null)
                 NativeUiaBoundary.SameWindow(
                     window, new NativeUiaBoundary(windows).Validate(selected.Binding, selected.Within, r), r);
+        }
+
+        public bool CursorAt(NativePointerPoint requested)
+        {
+            Native.POINT current;
+            return Native.GetCursorPos(out current) && current.X == requested.X && current.Y == requested.Y;
+        }
+
+        public Action<Request> WheelMovePacing(NativePointerPoint requested)
+        {
+            Native.POINT before;
+            if (!Native.GetCursorPos(out before)) return null;
+            var destination = Native.WindowFromPoint(new Native.POINT { X = requested.X, Y = requested.Y });
+            if (!NativePointer.PaceWheelAcrossWindows(CurrentWheelRouting(), Native.WindowFromPoint(before), destination))
+                return null;
+            return r =>
+            {
+                // WM_NULL can establish that a previously busy GUI thread is responding again.
+                // A sent message can precede queued input, so allow the thread a scheduling turn
+                // afterwards. This is optional pacing, never a window-identity or delivery test.
+                while (true)
+                {
+                    r.Check();
+                    UIntPtr reply;
+                    uint slice = (uint)Math.Max(1, Math.Min(60, r.Deadline - Wire.Now));
+                    // A short, real remote timeout is retryable within the original request.
+                    // Omit SMTO_ABORTIFHUNG so a hung queue cannot repeatedly return early.
+                    Native.SetLastError(0);
+                    if (Native.SendMessageTimeoutRaw(destination, 0, IntPtr.Zero, IntPtr.Zero, 1 | 32,
+                                                     slice, out reply) != IntPtr.Zero) break;
+                    if (Marshal.GetLastWin32Error() != 1460) return;
+                }
+                r.Wait(16);
+            };
         }
 
         public int Send(NativePointerEvent[] events)

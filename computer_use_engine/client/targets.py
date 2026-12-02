@@ -7,6 +7,7 @@ from dataclasses import InitVar, dataclass, field, replace
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ActOnElement, UIPointer
+from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image
 from computer_use.native.contracts import Binding, Intent
@@ -38,8 +39,52 @@ class Target:
         kind = "point" if self._point is not None else "element"
         return f"Target({kind})"
 
+    def _window_ref_for(self, controller, instance):
+        """Reuse a retained image's window within its originating application."""
+        if self._image is None or self._controller is not controller:
+            return None
+        if self._owner is not None and instance_state(self._owner) is instance:
+            return getattr(self._owner, "_window_ref", None)
+        return None
+
+    def _app_endpoint(self, instance):
+        if self._snapshot is not None:
+            if instance_state(self._owner) is not instance:
+                raise local_failure("element target belongs to another App", "stale_target")
+            return self._snapshot, self._image
+        if self._image is None:
+            raise local_failure("a desktop point requires a Computer input method")
+        return self._point, self._image
+
+    def _release_point(self, first_image, first_binding, first_point):
+        last_image = self._image
+        same_binding = self._binding == first_binding
+        if first_image is None or last_image is None:
+            same_capture = first_image is last_image and same_binding
+        else:
+            # A composite can bind different members. Resolve the release from the original press.
+            same_capture = (
+                last_image.png is first_image.png
+                and last_image.delivered_coordinates == first_image.delivered_coordinates
+                and (same_binding or first_image.pieces == last_image.pieces)
+            )
+        if self._point is None or not same_capture:
+            raise local_failure("drag targets must use the same captured window or desktop image")
+        if self._point == first_point:
+            raise local_failure("drag start and end must differ")
+        return self._point
+
     def _request(self, controller, intent, parameters, *, global_input, owner, end):
         scope = self._owner if owner is None else owner
+        app_drag = intent == "drag" and owner is not None and not global_input
+        if app_drag and (self._snapshot is not None or _is_element_target(end)):
+            last = as_target(controller, end)
+            instance = instance_state(owner)
+            start, first_image = self._app_endpoint(instance)
+            # The second endpoint validates its own original binding.
+            # pylint: disable-next=protected-access
+            finish, last_image = last._app_endpoint(instance)
+            return UIPointer(scope, intent, (start, finish), parameters, image=first_image or last_image)
         if intent == "drag" and self._point is None:
             raise local_failure("drag requires two image point targets")
         if self._point is not None:
@@ -48,27 +93,9 @@ class Target:
             points = (self._point,)
             if end is not None:
                 last = as_target(controller, end)
-                # Compare two retained Targets using their immutable capture identity.
+                # The release target compares its immutable capture with this press.
                 # pylint: disable-next=protected-access
-                same_capture = last._point is not None and last._binding == self._binding
-                if same_capture and self._image is not None:
-                    # The peer Target owns the original delivered image, not a refreshed image.
-                    # pylint: disable-next=protected-access
-                    first_image, last_image = self._image, last._image
-                    same_capture = (
-                        last_image is not None
-                        and last_image.png is first_image.png
-                        and last_image.delivered_coordinates == first_image.delivered_coordinates
-                    )
-                if not same_capture:
-                    raise local_failure("drag targets must use the same captured window or desktop image")
-                # Compare peer Target coordinates only after establishing the same capture.
-                # pylint: disable-next=protected-access
-                if self._point == last._point:
-                    raise local_failure("drag start and end must differ")
-                # Use the validated peer Target endpoint without re-resolving it.
-                # pylint: disable-next=protected-access
-                points += (last._point,)
+                points += (last._release_point(self._image, self._binding, self._point),)
             if self._image is not None:
                 return UIPointer(scope, intent, points, parameters, global_input=global_input, image=self._image)
             if owner is not None:
@@ -80,8 +107,28 @@ class Target:
             )
             return ExecuteAction(None, Intent(intent, dict(parameters, **coordinates), global_input), self._binding)
         if owner is not None:
-            raise local_failure("at expects image coordinates or a Target obtained from point()")
+            if intent not in ("click", "scroll") or parameters.get("pointerOnly"):
+                raise local_failure("at expects image coordinates or a Target obtained from point()")
+            if instance_state(owner) is not instance_state(self._owner):
+                raise local_failure("element target belongs to another App", "stale_target")
         return ActOnElement(scope, self._snapshot, intent, parameters, global_input)
+
+
+def _is_element_target(value):
+    # Keep Target's storage internal to this module.
+    # pylint: disable-next=protected-access
+    return isinstance(value, Target) and value._snapshot is not None
+
+
+def retained_window_ref(target, end, intent, controller, app):
+    retained = target if isinstance(target, Target) else end
+    if not isinstance(retained, Target):
+        return None
+    if intent == "drag" and _is_element_target(retained) and isinstance(end, Target):
+        retained = end
+    # The Target verifies the originating controller and application before supplying its window.
+    # pylint: disable-next=protected-access
+    return retained._window_ref_for(controller, instance_state(app))
 
 
 def image_target(controller, owner, point):
@@ -99,13 +146,13 @@ def image_target(controller, owner, point):
         return target
     image = replace(input_image(controller, owner, current=False))
     try:
-        piece, _ = image.hit(point, scope_required=False)
+        _, mappings = image.point_mappings(point)
     except ComputerUseError as error:
         if error.code == "invalid_request":
             note_pending_point_image(controller, owner, error, after=image.generation)
         raise
-    target = Target(controller, owner, piece.image.target, _point=point, _image=image, _internal=True)
-    controller.interfaces.windows.retain_target_capture(target, piece.image.target.capture)
+    target = Target(controller, owner, mappings[0].image.target, _point=point, _image=image, _internal=True)
+    controller.interfaces.windows.retain_target_capture(target, *(piece.image.target.capture for piece in mappings))
     return target
 
 

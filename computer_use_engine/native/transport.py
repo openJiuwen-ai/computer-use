@@ -9,12 +9,14 @@ wire DTOs. Native errors keep their effect classification; input is never resent
 
 from __future__ import annotations
 
+import asyncio
 import json
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure, pipeline_diagnostic
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.read.accessibility._native import require_read_engine
+from computer_use.interaction.read.accessibility.frame import NativeReadCapture, NativeReadFrame
 from computer_use.native.contracts import (
     ApplicationBinding,
     Binding,
@@ -31,21 +33,25 @@ from computer_use.native.contracts import (
     Facts,
     GlobalTarget,
     HostPolicy,
-    InputEffect,
     InputContext,
+    InputEffect,
     Knowledge,
-    OpenedOperation,
     NativeImpact,
+    OpenedOperation,
     PreparationImpact,
     Primitive,
     StepResult,
 )
+from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
+from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
-from computer_use.native.queries import NativeNodeQuery
-from computer_use.native.semantics import control_capabilities, input_container
+from computer_use.native.preview import follow_input_preview
+from computer_use.native.queries import NativeNodeQuery, preserve_window_refresh
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
+from computer_use.session.operations import application_activity_scope
 from computer_use.protocol.records import relation_end, relation_slots
+from computer_use.session.capture_options import visual_text_requested
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import Record
@@ -114,19 +120,28 @@ def decode_context(value):
     return InputContext(**values)
 
 
-def decode_click_offer(value):
-    return (
-        None
-        if value is None
-        else ClickOffer(
-            value["routeFamily"],
-            value["interaction"],
-            value["delivery"],
-            value["admission"],
-            value["reason"],
-            tuple(value["preparationOptions"]),
-            value["preferenceProfile"],
-        )
+def decode_click_offer(value, version=None, platform=None, *, action_offers=False):
+    if value is None:
+        return None
+    equivalence = value.get("equivalence")
+    if version != "v3":
+        if equivalence is not None:
+            raise ValueError("A native click offered equivalence outside its negotiated version")
+        # These two legacy native contracts qualified the exact click before
+        # publication. Ordinary AXPress never made either guarantee.
+        if platform == "macos":
+            equivalence = {
+                "macos.coordinateMenuPress.v1": "capturedPointClick",
+                "macos.displayFieldPress.v1": "elementClick",
+            }.get(value["routeFamily"])
+        elif platform == "windows" and value["interaction"] == "semantic":
+            equivalence = "fallbackOnly"
+    elif not action_offers and platform == "windows":
+        if value["interaction"] == "semantic" and equivalence is None:
+            equivalence = "fallbackOnly"
+    return ClickOffer(
+        value["routeFamily"], value["interaction"], value["delivery"], value["admission"], value["reason"],
+        tuple(value["preparationOptions"]), value["preferenceProfile"], equivalence,
     )
 
 
@@ -171,13 +186,29 @@ def decode_native_impact(value):
     )
 
 
-def decode_step_result(value):
+def decode_step_result(value, *, platform=None):
+    impact = decode_native_impact(value.get("impact"))
+    # macOS marks a denied transport eligible for reselection only after its
+    # optional object-write notification returned. A window key-focus notification
+    # shares the device and transport but has a different preparation effect.
+    local_activity_only = (
+        platform == "macos" and value["retryReason"] == "routeUnavailable"
+        and value["errorCode"] == "permission_required" and value["dispatch"] == "notDispatched"
+        and value["cleanup"] == "complete" and impact is not None and impact.coverage == "complete"
+        and not impact.omitted_effects and impact.foreground_changed == Knowledge.NO
+        and impact.foreground_restoration in ("notUsed", "notNeeded", "restored")
+        and impact.clipboard_restoration == "notUsed"
+        and tuple(e for e in impact.effects if e.state != "notInvoked") == (
+            InputEffect("preparation", "focus", "process", "processApplicationActivationNotification", "invoked"),
+        )
+    )
     return StepResult(
         decode_binding(value["target"]), Dispatch(value["dispatch"]), value["detail"],
         tuple(value["preparation"]), Confirmation(value["confirmation"]), Cleanup(value["cleanup"]),
         value["errorCode"], value["retryReason"], value["context"], value.get("application"),
-        decode_click_receipt(value.get("click")), decode_native_impact(value.get("impact")),
-        value.get("appChangeInputBaseline"),
+        decode_click_receipt(value.get("click")), impact,
+        value.get("appChangeInputBaseline"), value.get("satisfiedIntent"), value.get("observeWindowLayout", False),
+        value.get("observationIntent"), local_activity_only,
     )
 
 
@@ -188,6 +219,9 @@ class ConnectionPort:
         self.connection, self.policy = connection, policy
         self._operations = {}
         self._continuations = {}
+        self._activity_scopes = {}
+        self._handed_off = {}
+        self._handoff_failures = {}
         self.capture_references: frozenset[str] = frozenset()
         self.calls = CallLifecycle(self)
 
@@ -203,6 +237,10 @@ class ConnectionPort:
     def capabilities(self):
         return self.connection.capabilities
 
+    @property
+    def activity_scopes(self):
+        return self._activity_scopes.keys()
+
     def _check(self, operation):
         expected = self._operations.get(operation)
         if expected is None or self.connection.session_identity != expected[0]:
@@ -216,6 +254,12 @@ class ConnectionPort:
     async def directory(self, operation, target, query, timeout_ms):
         if "nativeDirectory" not in self.capabilities:
             raise RuntimeError("This driver does not provide the native discovery contract")
+        if "launchSelector" in query and (
+            self.platform != "windows" or "nativeWindowsApplicationLookup" not in self.capabilities
+        ):
+            raise local_failure(
+                "Windows launch lookup requires a supporting Windows driver", "unsupported_operation"
+            )
         if "windowTitle" in query and (
             self.platform != "windows"
             or not {"nativeWindowTitleSelection", "nativeStrictWindowRead"} <= set(self.capabilities)
@@ -245,7 +289,7 @@ class ConnectionPort:
                 and result["application"] != query["application"]
                 or result["platform"] != self.platform
                 or query["kind"] == "applications" and (
-                    any(result.get(key) != query.get(key) for key in ("path", "installation"))
+                    any(result.get(key) != query.get(key) for key in ("path", "installation", "launchSelector"))
                     or ("endedApplications" in result) != (query.get("includeEnded") is True)
                 )
             )
@@ -260,6 +304,9 @@ class ConnectionPort:
             and [entry["application"] for entry in result["entries"]] != query["applications"]
         ):
             raise ValueError("Native discovery changed the requested application order or coverage")
+        viewer = getattr(self.connection, "preview_targets", None)
+        if viewer is not None:
+            viewer.remember(self.connection, result)
         return result
 
     async def begin(self, intent, target, timeout_ms):
@@ -267,39 +314,139 @@ class ConnectionPort:
 
     def _intent_payload(self, intent, target=None):
         value = dict(kind=intent.kind, parameters=dict(intent.parameters))
-        if self.platform == "macos" or (self.platform == "windows" and isinstance(target, GlobalTarget)):
+        if self.platform == "macos" or isinstance(target, GlobalTarget):
             value["globalInput"] = intent.global_input
         return value
 
-    async def begin_read(self, target, timeout_ms):
-        return await self._begin(dict(kind="read", parameters={}), "read", target, timeout_ms)
+    async def begin_read(self, target, timeout_ms, *, window_visibility=False):
+        parameters = {"windowVisibility": True} if window_visibility else {}
+        return await self._begin(dict(kind="read", parameters=parameters), "read", target, timeout_ms)
 
     async def _begin(self, intent, mode, target, timeout_ms):
         self.calls.check_begin(intent["kind"], mode, target)
         original = intent_key(intent)
         version = None
         if mode == "write" and intent["kind"] == "click" and not isinstance(target, GlobalTarget):
-            version = next(
-                (
-                    v
-                    for v, capability in (("v2", "nativeClickPipelineV2"), ("v1", "nativeClickPipelineV1"))
-                    if capability in self.capabilities
-                ),
-                None,
-            )
+            for candidate, capability in (
+                ("v3", "nativeClickPipelineV3"),
+                ("v2", "nativeClickPipelineV2"),
+                ("v1", "nativeClickPipelineV1"),
+            ):
+                if capability in self.capabilities:
+                    version = candidate
+                    break
         request = dict(intent=json.loads(original), mode=mode, target=encode_target(target))
+        scope = application_activity_scope.get()
+        if scope and mode == "write" and (intent["kind"] != "reopen"):
+            if (
+                self.platform == "macos"
+                and (not isinstance(target, GlobalTarget))
+                and ("nativeAppActivityScopesV1" in self.capabilities)
+            ):
+                request["activityScope"] = scope
+                self._activity_scopes.setdefault(scope, set()).add(self.connection.session_identity)
         if version is not None:
             request["clickContract"] = version
+        action_offers = (
+            mode == "write" and isinstance(target, Binding) and (version == "v3" or intent["kind"] == "openMenu")
+            and "nativeActionIntentOffersV1" in self.capabilities
+        )
+        if action_offers:
+            request["actionIntentOffers"] = "v1"
+        intent_evidence = (
+            mode == "write"
+            and isinstance(target, Binding)
+            and target.node is not None
+            and (
+                intent["kind"] in ("insert", "replace", "paste", "openMenu")
+                and "nativeIntentEvidenceV1" in self.capabilities
+                or (
+                    self.platform == "macos"
+                    and intent["kind"] == "action"
+                    and "nativeWindowRaiseEvidenceV1" in self.capabilities
+                )
+            )
+        )
+        if intent_evidence:
+            request["intentEvidence"] = "v1"
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
+        if value.get("actionIntentOffers") != request.get("actionIntentOffers"):
+            self.calls.retired = True
+            raise ValueError("Native begin did not acknowledge the requested action intent offers")
+        if value.get("intentEvidence") != request.get("intentEvidence"):
+            self.calls.retired = True
+            raise ValueError("Native begin did not acknowledge the requested intent evidence")
         if value.get("clickContract") != version:
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested click contract")
-        self._operations[value["operation"]] = (self.connection.session_identity, original, version)
+        bound = decode_binding(value["target"])
+        if mode == "write":
+            follow_input_preview(self.connection, target, bound, intent)
+        self._operations[value["operation"]] = (self.connection.session_identity, original, version, action_offers)
         while len(self._operations) > 8:
             self._operations.pop(next(iter(self._operations)))
         return OpenedOperation(
-            value["operation"], decode_binding(value["target"]), version, value.get("appChangeBaseline")
+            value["operation"], bound, version, value.get("appChangeBaseline"),
+            value.get("windowVisibilityPrepared"),
         )
+
+    async def compact_activity_scope(self, scope, covered_by):
+        session = self.connection.session_identity
+        key = (scope, session)
+        if ("nativeClosedActivityHandoffV1" not in self.capabilities
+                or session not in self._activity_scopes.get(scope, ()) or key in self._handoff_failures):
+            return (), False
+        try:
+            with self.connection.retain_session(session):
+                receipt = await self.connection.request(
+                    "compactActivityScope",
+                    {"activityScope": scope, "coveredBy": list(covered_by)},
+                    {"timeoutMs": 1000},
+                )
+        except (Exception, asyncio.CancelledError) as error:
+            if covered_by:
+                self._handoff_failures[key] = str(error) or type(error).__name__
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            return (), False
+        peers = receipt["heldByOtherDrivers"]
+        if peers:
+            self._handed_off[key] = self._handed_off.get(key, 0) + peers
+        return receipt["groups"], receipt["complete"]
+
+    async def end_activity_scope(self, scope):
+        # Consume the registrations before dispatch. A missing acknowledgement
+        # cannot authorize a retry, including after the connection is replaced.
+        reports = []
+        for session in sorted(self._activity_scopes.pop(scope, ())):
+            generation, identifier = session
+            report = {"driverGeneration": generation, "driverSession": identifier}
+            key = (scope, session)
+            if key in self._handoff_failures:
+                reports.append({**report, "cleanup": "unconfirmed", "reason": "activityHandoffUnconfirmed",
+                                "detail": self._handoff_failures.pop(key)})
+            if session != self.connection.session_identity:
+                report.update(cleanup="unconfirmed", reason="driverSessionEnded")
+            else:
+                try:
+                    with self.connection.retain_session(session):
+                        receipt = await self.connection.request(
+                            "endActivityScope", {"activityScope": scope}, {"timeoutMs": 2000}
+                        )
+                        report.update(receipt)
+                except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - keep cleanup evidence
+                    report.update(
+                        cleanup="unconfirmed", reason="cleanupRequestFailed", detail=str(error) or type(error).__name__
+                    )
+            peers = self._handed_off.pop(key, 0)
+            if peers:
+                report["heldByOtherDrivers"] = report.get("heldByOtherDrivers", 0) + peers
+                report["releasedApplications"] = report.get("releasedApplications", 0) + peers
+                reasons = report.setdefault("cleanupSkipped", [])
+                if "anotherDriver" not in reasons:
+                    reasons.append("anotherDriver")
+            reports.append(report)
+        return reports
 
     async def locate_point(self, target, point, timeout_ms):
         value = await self.connection.request(
@@ -408,6 +555,22 @@ class ConnectionPort:
                         "unsupported_operation",
                         "inspect",
                     )
+                if actuator.anchor is not None and "nativeScrollAnchor" not in self.capabilities:
+                    raise local_failure(
+                        "backend does not provide nativeScrollAnchor",
+                        "unsupported_operation",
+                        "inspect",
+                    )
+                if (
+                    actuator.anchor is not None
+                    and actuator.anchor != target.node
+                    and "nativeScrollAncestorAnchor" not in self.capabilities
+                ):
+                    raise local_failure(
+                        "backend does not provide nativeScrollAncestorAnchor",
+                        "unsupported_operation",
+                        "inspect",
+                    )
             query["actuator"] = actuator.wire()
         if receiver is not None:
             if target.node is None or target.capture is not None or not basis:
@@ -448,24 +611,46 @@ class ConnectionPort:
         if not launch and (value["input"].get("currentReceiver") is not None) != current_receiver:
             raise ValueError("Native inspection changed the requested current receiver observation")
         version = self._operations[operation][2]
-        if any(("click" in p) != (version in ("v1", "v2")) for p in value["primitives"]):
+        if any(("click" in p) != (version in ("v1", "v2", "v3")) for p in value["primitives"]):
             raise ValueError("Native primitive does not match the negotiated click contract")
-        if version != "v2" and any(p["unit"] == "native_selection" for p in value["primitives"]):
+        if version not in ("v2", "v3") and any(p["unit"] == "native_selection" for p in value["primitives"]):
             raise ValueError("Native selection requires the negotiated v2 click contract")
+        native_intent_evidence = "nativeIntentEvidenceV1" in self.capabilities
+        original_intent = json.loads(self._operations[operation][1])
+        action_offers = self._operations[operation][3]
+        if any("satisfiesIntent" in p for p in value["primitives"]) and (
+            not action_offers or original_intent["kind"] != "openMenu"
+        ):
+            raise ValueError("Unexpected native action intent evidence")
+        if any("textRoute" in p for p in value["primitives"]) and not (
+            native_intent_evidence and isinstance(target, Binding) and target.node is not None
+            and original_intent["kind"] in ("insert", "paste", "replace")
+        ):
+            raise ValueError("Native text evidence does not belong to this operation")
+        # The older macOS driver physically performs AXRaise even for a covered window.
+        legacy_window = (
+            self.platform == "macos" and "nativeWindowRaiseEvidenceV1" not in self.capabilities
+            and original_intent["kind"] == "action" and value.get("nativeRole") in (None, "", "AXUnknown", "AXWindow")
+        )
         primitives = tuple(
             Primitive(
                 p["id"],
                 p["unit"],
                 Channel(p["channel"]),
-                Knowledge(p["supported"]),
+                (Knowledge.NO if legacy_window and p.get("action", {}).get("name") == "AXRaise"
+                 else Knowledge(p["supported"])),
                 readiness=Knowledge(p["readiness"]),
                 pending=tuple(p["pending"]),
                 background_preparation=Knowledge(p["backgroundPreparation"]),
+                preparation_options=tuple(p["preparationOptions"]) if "preparationOptions" in p else None,
                 action=p.get("action", {}).get("name"),
                 action_description=p.get("action", {}).get("description"),
-                click=decode_click_offer(p.get("click")),
+                click=decode_click_offer(p.get("click"), version, self.platform, action_offers=action_offers),
                 global_input=Knowledge(p.get("globalInput", "unknown")),
                 keyboard_editing=p.get("keyboardEditing"),
+                satisfies_intent=p.get("satisfiesIntent"),
+                text_route=(p.get("textRoute") if native_intent_evidence
+                            else legacy_text_route(self.platform, original_intent, value, p)),
                 preparation_impact=(
                     PreparationImpact(**{key: Knowledge(item) for key, item in p["preparationImpact"].items()})
                     if "preparationImpact" in p
@@ -503,6 +688,7 @@ class ConnectionPort:
             receiver=receiver,
             application_menu=value.get("applicationMenu"),
             unavailable_reason=value.get("unavailableReason"),
+            action_intent_offers=action_offers,
         )
 
     # Match NativePort.nodes; the adapter collects these fields into NativeNodeQuery.
@@ -526,9 +712,9 @@ class ConnectionPort:
         text_content=None,
         focused_element=None,
         strict_window=False,
+        settle_result_rows_ms=None,
     ):
         """Collect unified observation facts with their separate query scope."""
-        from computer_use.protocol.observation.adapters import decode_driver_reply
 
         request = NativeNodeQuery(
             fields,
@@ -543,24 +729,12 @@ class ConnectionPort:
             text_content=text_content,
             focused_element=focused_element,
             strict_window=strict_window,
+            settle_result_rows_ms=settle_result_rows_ms,
         )
-        payload, facts = await self._nodes_payload(operation, target, request, timeout_ms)
-        reply = decode_driver_reply(payload)
-        from computer_use.native.query.observed import capture_lookup_facts
-
-        hints = {
-            node["node"]: control_capabilities(self.platform, node, self.capabilities, scope_kind=scope_kind)
-            for node in facts["nodes"]
-        }
-        return replace(
-            reply,
-            metadata=replace(
-                reply.metadata,
-                operation_capabilities=hints,
-                input_containers={node["node"]: input_container(self.platform, node) for node in facts["nodes"]},
-                lookup_facts=capture_lookup_facts(facts),
-            ),
+        payload, _ = await self._nodes_payload(
+            operation, target, request, timeout_ms, decode_response=require_read_engine().open_read_envelope,
         )
+        return NativeReadCapture(payload.capture(scope_kind, tuple(sorted(self.capabilities))))
 
     async def query_nodes(self, operation, target, fields, max_nodes, max_depth, timeout_ms, **options):
         """Read exact native selection evidence for one input-resolution operation."""
@@ -569,10 +743,17 @@ class ConnectionPort:
         return facts
 
     async def _nodes_payload(
-        self, operation: str, target: Binding, request: NativeNodeQuery, timeout_ms: int
-    ) -> tuple[Record, Record]:
+        self, operation: str, target: Binding, request: NativeNodeQuery, timeout_ms: int, *, decode_response=None
+    ) -> tuple[Record | NativeReadFrame, Record | None]:
         self._check(operation)
         query = dict(kind="nodes", fields=list(request.fields), maxNodes=request.max_nodes, maxDepth=request.max_depth)
+        if self.platform == "windows":
+            for capability, option in (
+                ("nativeReadMetadataPoolV1", "poolReadMetadata"),
+                ("nativePropertyPoolV1", "poolProperties"),
+            ):
+                if capability in self.capabilities:
+                    query[option] = True
         focused_element = request.focused_element
         if focused_element is not None:
             if self.platform != "macos" or "nativeFocusedReadV1" not in self.connection.capabilities:
@@ -580,12 +761,23 @@ class ConnectionPort:
             if focused_element is not True and focused_element is not False:
                 raise ValueError("focused_element must be a boolean")
             query["focusedElement"] = focused_element
+            if (
+                focused_element
+                and preserve_window_refresh.get()
+                and "nativePreservedWindowReadRefresh" in self.capabilities
+            ):
+                query["preserveWindowReadRefresh"] = True
         if request.strict_window:
             if self.platform != "windows" or "nativeStrictWindowRead" not in self.capabilities:
                 raise local_failure(
                     "strict window collection requires a supporting Windows driver", "unsupported_operation"
                 )
             query["strictWindow"] = True
+        if (
+            request.settle_result_rows_ms is not None and self.platform == "macos"
+            and "nativeResultRowSettling" in self.capabilities
+        ):
+            query["settleResultRowsMs"] = request.settle_result_rows_ms
         if request.action_detail is not None:
             if self.platform != "macos" or "nativeQueryActionProfile" not in self.connection.capabilities:
                 raise ValueError("This driver cannot select an action evidence profile")
@@ -649,8 +841,26 @@ class ConnectionPort:
             "inspect",
             dict(operation=operation, target=encode_fields(target, _BINDING), query=query),
             dict(timeoutMs=timeout_ms),
+            **({"decode_response": decode_response} if decode_response is not None else {}),
         )
         payload = result
+        if decode_response is not None:
+            if not isinstance(payload, NativeReadFrame):
+                raise ValueError("protocol: native read did not return an observation frame")
+            native_page = (
+                (property_name, int(page["limit"]), (page["cursor"], *expected[4:]) if expected else None)
+                if page is not None
+                else None
+            )
+            rows = payload.native.admit_nodes(
+                target.session, target.instance, target.root_window, target.surface, target.node,
+                self.platform, int(request.max_nodes), tuple(request.follow_relations or ()), native_page,
+            )
+            self._store_continuations(
+                (cursor, (session, surface, node, prop, offset, total))
+                for cursor, session, surface, node, prop, offset, total in rows
+            )
+            return payload, None
         from computer_use.protocol.observation.adapters import decode_query_facts
 
         result = decode_query_facts(payload)
@@ -769,6 +979,10 @@ class ConnectionPort:
             or result["application"] != application
         ):
             raise ValueError("Application change observation changed its session or application")
+        if self.platform == "macos" and result.get("reason") == "event":
+            events = result.get("events", ())
+            lifecycle_events = {"AXSheetCreated", "AXWindowCreated", "AXUIElementDestroyed"}
+            return {**result, "windowLifecycleChanged": not lifecycle_events.isdisjoint(events)}
         return result
 
     def _children_property(self):
@@ -777,25 +991,26 @@ class ConnectionPort:
         return next(key for key, meaning in RELATIONS[self.platform].items() if meaning == "children")
 
     def _remember_continuations(self, result, relations):
-        for relation in relations:
-            if "cursor" in relation:
-                self._continuations[relation["cursor"]] = (
+        self._store_continuations(
+            (
+                relation["cursor"],
+                (
                     result["session"],
                     result["surface"],
                     relation["source"],
                     relation["property"],
                     relation_end(relation),
                     relation["total"],
-                )
+                ),
+            )
+            for relation in relations
+            if "cursor" in relation
+        )
+
+    def _store_continuations(self, rows):
+        self._continuations.update(rows)
         while len(self._continuations) > 512:
             self._continuations.pop(next(iter(self._continuations)))
-
-    async def relation(self, operation, target, relation_property, cursor, limit, timeout_ms):
-        """Collect one normalized relation page and its original query selector."""
-        from computer_use.protocol.observation.adapters import decode_driver_reply
-
-        payload, _ = await self._relation_payload(operation, target, relation_property, cursor, limit, timeout_ms)
-        return decode_driver_reply(payload)
 
     async def query_relation(self, operation, target, relation_property, cursor, limit, timeout_ms):
         """Read exact native relation evidence for an operation's target lookup."""
@@ -867,18 +1082,29 @@ class ConnectionPort:
             raise ValueError("Native text page changed its requested range or budget")
         return page
 
+    async def reopen_application(self, operation, target, timeout_ms):
+        self._check(operation)
+        result = await self.connection.request(
+            "reopenApplication", {"operation": operation}, {"timeoutMs": timeout_ms},
+        )
+        if decode_binding(result["binding"]) != target:
+            raise ValueError("Application reopen returned a different running instance")
+        return result
+
     async def prepare_observation(self, operation, target, timeout_ms):
         self._check(operation)
         value = await self.connection.request(
             "prepareObservation",
-            dict(operation=operation, target=encode_fields(target, _BINDING)),
+            {"operation": operation, "target": encode_target(target)},
             dict(timeoutMs=timeout_ms),
         )
         if decode_binding(value["binding"]) != target:
-            raise ValueError("Observation preparation changed its original window")
+            raise ValueError("Observation preparation changed its original target")
         return value
 
-    async def capture(self, operation, target, max_dimension, timeout_ms, *, kind="window"):
+    async def capture(
+        self, operation, target, max_dimension, timeout_ms, *, kind="window", confirm_retained_window=False
+    ):
         self._check(operation)
         parameters = {
             "operation": operation,
@@ -886,8 +1112,14 @@ class ConnectionPort:
             "kind": kind,
             "maxDimension": max_dimension,
         }
+        if visual_text_requested() and "nativeVisualText" in self.capabilities:
+            # OCR evidence is collected only for a read that asked for it. A
+            # driver without this capability keeps its existing capture cost.
+            parameters["visualText"] = True
         if "nativeCaptureRetention" in self.capabilities:
             parameters["retainedCaptures"] = sorted(self.capture_references)
+        if confirm_retained_window:
+            parameters["confirmRetainedWindow"] = True
         value = await self.connection.request(
             "capture",
             parameters,
@@ -909,11 +1141,11 @@ class ConnectionPort:
     async def execute(self, operation, step, command, timeout_ms):
         original = self._check(operation)
         version = self._operations[operation][2]
-        if command.primitive.unit == "native_selection" and version != "v2":
+        if command.primitive.unit == "native_selection" and version not in ("v2", "v3"):
             raise ValueError("Native selection requires the negotiated v2 click contract")
         if (
-            (command.primitive.click is not None) != (version in ("v1", "v2"))
-            or version in ("v1", "v2")
+            (command.primitive.click is not None) != (version in ("v1", "v2", "v3"))
+            or version in ("v1", "v2", "v3")
             and command.prepare
         ):
             raise ValueError("Click execution must use the negotiated integrated native contract")
@@ -988,23 +1220,23 @@ class ConnectionPort:
         value = await self.connection.request(
             "execute", dict(operation=operation, step=step, command=wire), dict(timeoutMs=timeout_ms)
         )
-        if ("click" in value) != (version in ("v1", "v2")):
+        if ("click" in value) != (version in ("v1", "v2", "v3")):
             self.calls.retired = True
             raise ValueError("Native receipt does not match the negotiated click contract")
         if (
-            version in ("v1", "v2")
+            version in ("v1", "v2", "v3")
             and value["click"]["continuation"]["routeFamily"] != command.primitive.click.route_family
         ):
             self.calls.retired = True
             raise ValueError("Native click changed its selected delivery family")
-        if version in ("v1", "v2"):
+        if version in ("v1", "v2", "v3"):
             transport = value["click"]["transportEvidence"]["kind"]
             matches_transport = (
                 True
                 if (
                     (
                         transport == "nativeSelection"
-                        and (version != "v2" or command.primitive.unit != "native_selection")
+                        and (version not in ("v2", "v3") or command.primitive.unit != "native_selection")
                     )
                     or command.primitive.unit == "native_selection"
                     and transport not in ("none", "nativeSelection")
@@ -1014,9 +1246,86 @@ class ConnectionPort:
             if matches_transport:
                 self.calls.retired = True
                 raise ValueError("Native selection receipt changed its negotiated transport")
-        return decode_step_result(value)
+        if value.get("satisfiedIntent") == "windowAlreadyFront" and not (
+            self.platform == "macos" and "nativeWindowRaiseEvidenceV1" in self.capabilities
+            and command.intent.kind == "action" and command.primitive.unit == "native_action"
+            and command.primitive.action == "AXRaise" and not command.prepare
+            and value["target"] == encode_target(command.target) and value["dispatch"] == "notDispatched"
+            and value["confirmation"] == "confirmed" and value["errorCode"] is None
+        ):
+            self.calls.retired = True
+            raise ValueError("Window-order evidence does not match the original native action")
+        observation = value.get("observationIntent")
+        if observation is not None:
+            observed_menu = command.intent.kind == "openMenu" and observation == "openMenu"
+            observed_close = observation == "closeWindow" and command.intent.kind == "click"
+            matching_target = (
+                self._operations[operation][3]
+                and not command.prepare
+                and value["target"] == encode_target(command.target)
+            )
+            matching_intent = observed_menu or observed_close
+            if not matching_target or not matching_intent or value["dispatch"] == "notDispatched":
+                self.calls.retired = True
+                raise ValueError("Native observation evidence does not match the dispatched intent and target")
+        elif (self.platform == "macos" and not self._operations[operation][3]
+              and value["target"] == encode_target(command.target)):
+            legacy_intent = legacy_macos_observation_intent(command, value)
+            if legacy_intent is not None:
+                value = {**value, "observationIntent": legacy_intent}
+        # Earlier macOS drivers returned this zero-input confirmation exclusively
+        # from the retained application-menu Press contract.
+        legacy_menu = (
+            self.platform == "macos"
+            and "nativeIntentEvidenceV1" not in self.capabilities
+            and command.intent.kind == "openMenu"
+        )
+        if legacy_menu:
+            menu_press = (
+                command.primitive.unit == "native_action"
+                and command.primitive.action == "AXPress"
+                and not command.prepare
+            )
+            if menu_press:
+                match value:
+                    case {"dispatch": "notDispatched", "confirmation": "confirmed", "context": None, "errorCode": None}:
+                        value = {**value, "satisfiedIntent": "openMenu"}
+        legacy_click = self.platform == "macos" and version in ("v1", "v2") and (value["dispatch"] == "dispatched")
+        if legacy_click and any(
+            (
+                (effect["stage"], effect["transport"], effect["mechanism"], effect["state"])
+                == ("input", "accessibility", "AXPress", "invoked")
+                for effect in (value.get("impact") or {}).get("effects", ())
+            )
+        ):
+            value = {**value, "observeWindowLayout": True}
+        return decode_step_result(value, platform=self.platform)
 
     async def finish(self, operation):
         self._check(operation)
-        value = await self.connection.request("finish", dict(operation=operation), dict(timeoutMs=1000))
+        owner = current_return.get()
+        params = {"operation": operation}
+        # The click contract is present only on an addressed write. Ordinary
+        # reads and direct Computer calls retain their existing finish contract.
+        owned_click = owner is not None and owner.port is self and (self._operations[operation][2] is not None)
+        if owned_click and self.platform == "macos" and ("nativePostwriteForegroundReturn" in self.capabilities):
+            params["afterObservation"] = True
+        generation = self.connection.session_identity
+        value = await self.connection.request("finish", params, dict(timeoutMs=1000))
+        if "foregroundPending" in value:
+            if (
+                not params.get("afterObservation")
+                or value["foregroundPending"] is not True
+                or value["cleanup"] != "complete"
+            ):
+                raise ValueError("Unexpected native foreground return handoff")
+            owner.operation, owner.session = operation, generation
         return Cleanup(value["cleanup"])
+
+    async def finish_foreground_return(self, operation, timeout_ms):
+        value = await self.connection.request(
+            "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
+        )
+        return ForegroundReturnReceipt(
+            decode_native_impact(value["impact"]), tuple(value["preparation"]), Cleanup(value["cleanup"])
+        )

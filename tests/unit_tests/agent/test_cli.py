@@ -10,14 +10,29 @@ import subprocess
 import sys
 import time
 
+from rich.console import Console
+
 from computer_use_agent.cli.config import initialize, load
 from computer_use_agent.cli.input import MessageInput
 from computer_use_agent.cli.journal import Journal
 from computer_use_agent.cli.main import main
 from computer_use_agent.cli.terminal import Terminal
-from rich.console import Console
 
 from .conftest import answer, tool_call
+
+
+def _cli_command(config, *args):
+    # A pytest monkeypatch does not cross a process boundary. Invoke the CLI module
+    # normally under the same private home for journals, workspace and Compile.
+    script = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        "test_home = Path(sys.argv.pop(1))\n"
+        "with patch.object(Path, 'home', return_value=test_home):\n"
+        "    runpy.run_module('computer_use_agent.cli', run_name='__main__', alter_sys=True)\n"
+    )
+    return [sys.executable, "-c", script, str(config.parent), "--config", str(config), *args]
 
 
 def test_cli_configuration_and_overrides(tmp_path, monkeypatch):
@@ -57,6 +72,16 @@ def test_cli_startup_error_uses_stderr(tmp_path, capsys):
     output = capsys.readouterr()
     assert output.out == ""
     assert str(path) in output.err
+
+
+def test_interactive_cli_starts_with_default_agent_dependencies(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model": "startup-test", "api_base": "http://127.0.0.1/v1", "api_key": "unused"}))
+    result = subprocess.run(
+        _cli_command(config), input="/exit\n", text=True, capture_output=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "对话 ID" in result.stdout
 
 
 def test_journal_saves_images_and_redacts_secrets(tmp_path):
@@ -119,7 +144,6 @@ def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
             {"model": "test-model", "api_key": "test-only", "api_base": server.model().model_client_config.api_base}
         )
     )
-    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("API_BASE", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     assert asyncio.run(main(["--config", str(path), "--no-desktop-check", "Run the CLI test"])) == 0
@@ -149,7 +173,6 @@ def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server,
             }
         )
     )
-    monkeypatch.setenv("HOME", str(tmp_path))
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
         monkeypatch.delenv(key, raising=False)
     result = asyncio.run(main(["--config", str(path), "Execute a tool and report the result"]))
@@ -179,11 +202,10 @@ def test_interactive_commands_preserve_execution_session(model_server, tmp_path,
             }
         )
     )
-    monkeypatch.setenv("HOME", str(tmp_path))
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
         monkeypatch.delenv(key, raising=False)
     result = subprocess.run(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path)],
+        _cli_command(path),
         input="/compile\n/debug\nInitialize counter\n/normal\nIncrement counter\n/compact\n/new\n/exit\n",
         text=True,
         capture_output=True,
@@ -234,7 +256,10 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
 
     if os.name != "posix":
         pytest.skip("This test sends POSIX process signals.")
-    server = model_server([tool_call("await __import__('asyncio').sleep(60)")])
+    entered = tmp_path / "tool-entered"
+    server = model_server([
+        tool_call(f"import time\nfrom pathlib import Path\nPath({str(entered)!r}).touch()\ntime.sleep(3)")
+    ])
     path = tmp_path / "model.json"
     path.write_text(
         json.dumps(
@@ -246,11 +271,16 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
             }
         )
     )
-    monkeypatch.setenv("HOME", str(tmp_path))
-    for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
+    # The child interpreter needs its own fixture for the CLI journal directory.
+    (tmp_path / "sitecustomize.py").write_text(
+        f"from pathlib import Path\nPath.home = classmethod(lambda cls: cls({str(tmp_path)!r}))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
+    for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL", "MODEL_PROVIDER", "API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     process = subprocess.Popen(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path), "Wait until cancelled"],
+        _cli_command(path, "Wait until cancelled"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -260,11 +290,10 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
         records = []
         while time.monotonic() < deadline:
             records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
-            if records and '"kind": "tool_call"' in records[0].read_text():
+            if records and entered.is_file():
                 break
             time.sleep(0.05)
-        assert records
-        time.sleep(0.4)
+        assert records and entered.is_file()
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=20)
         assert process.returncode == 130, stdout + stderr

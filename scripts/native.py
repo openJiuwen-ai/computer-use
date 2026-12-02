@@ -15,7 +15,14 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from computer_use.json import loads as jsonLoads
-from computer_use.paths import LINUX_RUNTIME, linux_python, native_driver, repository_root
+from computer_use.paths import (
+    LINUX_RUNTIME,
+    MACOS_PARENT_DRIVER,
+    linux_python,
+    macos_parent_driver_enabled,
+    native_driver,
+    repository_root,
+)
 from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
 
 from .console import report
@@ -32,7 +39,7 @@ def run(command, args, cwd=None, capture=False):
     return result.stdout.strip() if capture else result
 
 
-def build_mac_os(root=None, *, configuration="release"):
+def build_mac_os(root=None, *, configuration="release", parent_process=False):
     if sys.platform != "darwin":
         raise RuntimeError("Only the macOS backend is implemented.")
     from .pointer import generate_pointer_assets
@@ -41,30 +48,83 @@ def build_mac_os(root=None, *, configuration="release"):
     generate_pointer_assets(root=root)
     native = root / "os_adapter/macos"
     run("swift", ["build", "-c", configuration], native)
-    binary = Path(run("swift", ["build", "-c", configuration, "--show-bin-path"], native, True))
-    bundle = native / ".build/ComputerUseDriver.app"
+    binary = Path(run("swift", ["build", "-c", configuration, "--show-bin-path"], native, True)) / "computer-use-driver"
+    if parent_process:
+        executable = root / MACOS_PARENT_DRIVER
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        # A rebuild must not replace the file under a running driver in place.
+        with TemporaryDirectory(dir=executable.parent) as temporary:
+            staged = Path(temporary) / executable.name
+            shutil.copy2(binary, staged)
+            staged.replace(executable)
+    else:
+        executable = _bundle_macos_driver(root, binary)
+    report(executable)
+    return executable
+
+
+class MacOSSigningError(RuntimeError):
+    """The configured identity could not sign the macOS driver."""
+
+
+def _bundle_macos_driver(root, binary):
+    import ctypes
+    import errno
+
+    from .macos_signing import sign_bundle
+
+    native = root / "os_adapter/macos"
+    bundle = native / ".build/Jiuwen CUA.app"
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=bundle.parent, prefix=".sign-") as temporary:
+        staged = Path(temporary) / bundle.name
+        _write_macos_bundle(staged, native, binary)
+        try:
+            sign_bundle(staged)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            raise MacOSSigningError(f"Could not sign Jiuwen CUA.app: {error}") from error
+        # Launch Services also observes the bundle's timestamp on in-place upgrades.
+        staged.touch()
+        try:
+            staged.rename(bundle)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            # macOS renamex_np(RENAME_SWAP) keeps a complete, signed app visible to running clients.
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renamex_np(os.fsencode(staged), os.fsencode(bundle), 0x00000002):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code), bundle) from error
+    return bundle / "Contents/MacOS/computer-use-driver"
+
+
+def _write_macos_bundle(bundle, native, binary):
     executable = bundle / "Contents/MacOS/computer-use-driver"
     executable.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(binary / "computer-use-driver", executable)
+    shutil.copy2(binary, executable)
+    resources = bundle / "Contents/Resources"
+    resources.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(native / "Resources/AppIcon.icns", resources)
     (bundle / "Contents/Info.plist").write_text(
         """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.computer-use.driver</string>
-<key>CFBundleName</key><string>Computer Use Driver</string>
+<key>CFBundleIdentifier</key><string>com.openjiuwen.cua</string>
+<key>CFBundleName</key><string>Jiuwen CUA</string>
+<key>CFBundleDisplayName</key><string>Jiuwen CUA</string>
 <key>CFBundleExecutable</key><string>computer-use-driver</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>0.0.1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
+<key>NSScreenCaptureUsageDescription</key>
+<string>Jiuwen CUA uses screen recording to show windows and the desktop to your agent.</string>
 </dict></plist>
 """,
         encoding="utf-8",
     )
-    run("codesign", ["--force", "--sign", "-", "--identifier", "local.computer-use.driver", bundle], native)
-    report(executable)
-    return executable
 
 
 def _protocol_version(version):
@@ -269,6 +329,8 @@ def build_native(root=None, *, protocol_version=NATIVE_PROTOCOL_VERSION):
             report(executable)
             return executable
     if sys.platform == "darwin":
+        if macos_parent_driver_enabled(root):
+            return build_mac_os(root, configuration="debug", parent_process=True)
         return build_mac_os(root)
     if sys.platform == "linux":
         if (root / LINUX_RUNTIME / "__main__.py").is_file():
@@ -290,6 +352,9 @@ def build_windows(root=None):
     compiler = framework / "csc.exe"
     if not compiler.is_file():
         raise RuntimeError("Windows x64 with .NET Framework 4.8 and its C# compiler is required.")
+    sources = sorted((native / "Sources").rglob("*.cs"))
+    if not sources:
+        raise RuntimeError("Windows backend sources are missing. Build and reinstall the wheel from a source checkout.")
     generate_pointer_assets(root=native.parents[1])
     output = native / ".build/computer-use-driver.exe"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -312,9 +377,6 @@ def build_windows(root=None):
         "WPF/UIAutomationClient.dll",
         "WPF/UIAutomationTypes.dll",
     )
-    sources = sorted((native / "Sources").rglob("*.cs"))
-    if not sources:
-        raise RuntimeError("Windows backend sources are missing; reinstall the toolkit.")
     arguments = [
         "/nologo",
         "/target:exe",
@@ -342,6 +404,7 @@ def build_windows(root=None):
         "System.Web.Extensions.dll",
         "System.Drawing.dll",
         "System.Runtime.WindowsRuntime.dll",
+        "System.Runtime.InteropServices.WindowsRuntime.dll",
         "System.Runtime.dll",
     )
     winmd = (
@@ -377,13 +440,26 @@ def build_windows(root=None):
 def read_permissions(request=False, root=None, timeout=None, *, protocol_version=NATIVE_PROTOCOL_VERSION):
     _protocol_version(protocol_version)
     native = native_driver(root=root)
+    executable = Path(native["command"])
+    if sys.platform == "darwin" and executable.match("*.app/Contents/MacOS/*"):
+        from computer_use.native.macos_app import open_permission_guide
+        from computer_use.native.macos_app import read_permissions as read_mac_permissions
+
+        if not executable.is_file():
+            raise RuntimeError("Jiuwen CUA 尚未构建，请先运行 computer-use-build。")
+        bundle = executable.parents[2]
+        status = read_mac_permissions(bundle, timeout=timeout)
+        if request and not permission_state(status, "darwin")[0]:
+            open_permission_guide(bundle, timeout=timeout)
+        return status
+
     version_args = ["--protocol-version", str(protocol_version)] if sys.platform == "linux" else []
     try:
         result = subprocess.run(
             [
                 native["command"],
                 *native["args"],
-                "--request-permissions" if request else "--check-permissions",
+                "--request-permissions" if request and sys.platform != "darwin" else "--check-permissions",
                 *version_args,
             ],
             stdout=subprocess.PIPE,
@@ -413,8 +489,7 @@ def permission_state(status, platform=None):
 
 def permissions(argv=None):
     parser = argparse.ArgumentParser(
-        description="检查目标桌面权限；--request 在 macOS 发起系统授权提示，Windows 和 Linux 报告状态。"
-        "请使用与 SDK 相同的终端或宿主连接。"
+        description="在目标电脑的图形桌面会话检查权限。--request 为 macOS 独立应用打开授权引导。"
     )
     parser.add_argument("--request", action="store_true")
     parser.add_argument(
@@ -449,21 +524,23 @@ def permissions(argv=None):
                     f"及显示环境。--request 不会更改 Linux 权限或桌面模式。"
                 )
             )
+        groups = []
+        if "accessibility" in missing or "input" in missing:
+            groups.append("辅助功能")
+        if "screenCapture" in missing:
+            groups.append("屏幕录制")
+        executable = Path(status["executable"])
+        if not executable.match("*.app/Contents/MacOS/*"):
+            _LOG.warning("请从已获%s权限的终端或开发宿主启动。", "、".join(groups))
+            return 1
         message = (
-            "已请求缺失权限；请在系统提示或「系统设置 → 隐私与安全」中授权，必要时重启启动终端，再运行 computer-use-permissions。"
+            "请在打开的系统设置中为 Jiuwen CUA 授权。"
             if args.request
-            else "可运行 computer-use-permissions --request 发起系统授权提示。"
+            else "运行 computer-use-permissions --request 打开授权引导。"
         )
-        _LOG.warning(
-            (
-                f"未就绪："
-                f"{', '.join(missing)}"
-                f"。"
-                f"{message}"
-                f"\n权限归属以系统显示的启动程序为准（驱动、终端或 SSH 服务，例如 sshd-keygen-wrapper）；请从与 SDK "
-                f"相同的终端或 SSH 连接复查。请求命令不会代替你批准授权。"
-            )
-        )
+        _LOG.warning("Jiuwen CUA 缺少%s权限。%s", "、".join(groups), message)
+        bundle = executable.parents[2]
+        _LOG.warning("列表里如果没有 Jiuwen CUA，请拖入应用，或点＋后按 ⇧⌘G 粘贴此路径。\n%s", bundle)
         return 1
     return 0
 
@@ -563,4 +640,8 @@ def linux_launcher_cli():
 
 if __name__ == "__main__":
     source_dir, resource_dir, wheel_platform = sys.argv[1:]
-    bundle_wheel_backend(Path(source_dir), Path(resource_dir), wheel_platform)
+    try:
+        bundle_wheel_backend(Path(source_dir), Path(resource_dir), wheel_platform)
+    except MacOSSigningError as error:
+        _LOG.error("%s", error)
+        sys.exit(os.EX_CONFIG)

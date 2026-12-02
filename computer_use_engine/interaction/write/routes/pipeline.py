@@ -58,25 +58,22 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
         try:
             command = super()._run(request, control)
         except ComputerUseError as unavailable:
-            matches_unavailable = (
-                True
+            last = view.last_route_failure
+            if last is not None and unavailable.code in ("input_unavailable", "permission_required"):
+                if spec.intent.kind == "click":
+                    detail = unavailable.detail
+                    if last.detail and last.detail not in detail:
+                        detail += f" Previous click attempt: {last.detail}"
+                    raise failure(
+                        unavailable.code, target.facts.target_label, detail, view.dispatched, view.preparation
+                    ) from unavailable
                 if (
-                    unavailable.code == "input_unavailable"
-                    and view.last_route_failure is not None
-                    and not target.needs_editing_evidence
+                    unavailable.code == "input_unavailable" and not target.needs_editing_evidence
                     and target.facts.enabled != Knowledge.NO
-                )
-                else False
-            )
-            if matches_unavailable:
-                last = view.last_route_failure
-                raise failure(
-                    last.error_code,
-                    target.facts.target_label,
-                    last.detail,
-                    view.dispatched,
-                    view.preparation,
-                ) from unavailable
+                ):
+                    raise failure(
+                        last.error_code, target.facts.target_label, last.detail, view.dispatched, view.preparation
+                    ) from unavailable
             raise
         return RoutePlan(resolved, command.primitive, command.prepare, command.foreground, command.click_selection)
 

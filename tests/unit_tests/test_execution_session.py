@@ -4,6 +4,7 @@
 """Execution admission and cleanup work without version-specific task APIs."""
 
 import asyncio
+import json
 
 import pytest
 
@@ -155,3 +156,20 @@ def test_execute_can_be_passed_to_asyncio_run():
     session = ExecutionSession()
     session._closed = True
     assert asyncio.run(session.execute("must not run"))["isError"]
+
+
+def test_structured_result_keeps_the_exact_json_inputs_used_for_verification(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPUTER_USE_LOG_DIR", str(tmp_path))
+    parameters = {"integer": 1, "number": 1.0, "offset": -0.0}
+
+    async def scenario():
+        session = ExecutionSession(allow_global_input=False)
+        try:
+            result = await session.execute(f"report_result({{'parameters': {parameters!r}}})")
+            assert not result.get("isError")
+            received = result["structuredContent"]["parameters"]
+            assert json.dumps(received, sort_keys=True) == json.dumps(parameters, sort_keys=True)
+        finally:
+            await session.close()
+
+    asyncio.run(scenario())

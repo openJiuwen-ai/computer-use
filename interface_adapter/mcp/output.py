@@ -14,8 +14,8 @@ from computer_use.interaction.read.delivery.baseline.model import BaselineInput
 from computer_use.interaction.read.delivery.baseline.passes.assemble_baseline import stage as assemble_baseline
 from computer_use.interaction.read.delivery.baseline.passes.publish_observation import stage as publish_observation
 from computer_use.interaction.read.delivery.baseline.pipeline import BaselinePublicationPipeline
-from computer_use.interaction.read.delivery.coverage import confirms_removal
-from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument
+from computer_use.interaction.read.delivery.coverage import has_unconfirmed_missing
+from computer_use.interaction.read.delivery.diff.baseline import ComparisonDocument, scoped_note_offsets
 from computer_use.interaction.read.delivery.diff.model import DeliverySelection
 from computer_use.interaction.read.delivery.diff.pipeline import DeliverySelectionPipeline
 from computer_use.interaction.read.presentation.document import DisplayDocument, DisplayTree
@@ -147,7 +147,7 @@ class ObservationPresenter:
             )
         checkpoint()
         baselines = []
-        for value in self.baseline_inputs(observation):
+        for value in self.baseline_inputs(observation, checkpoint=checkpoint):
             checkpoint()
             baselines.append(assemble_baseline().run(value, control))
         checkpoint()
@@ -195,18 +195,19 @@ class ObservationPresenter:
         for value in self.baseline_inputs(observation):
             BaselinePublicationPipeline(self).run(value)
 
-    def baseline_inputs(self, observation):
+    def baseline_inputs(self, observation, *, checkpoint=None):
         """Describe exact comparison scopes without committing any of them."""
         trees = self.trees(observation)
         if not trees:
             yield BaselineInput(self.key(observation), observation)
             return
-        for tree in trees:
+        for tree, offset in scoped_note_offsets(trees, checkpoint=checkpoint):
             refs = {ref: observation["refs"][ref] for ref in tree.prepared.snapshot.refs if ref in observation["refs"]}
             coverage = observation.get("coverage")
             component = dict(
                 observation,
                 document=DisplayDocument((tree,)),
+                usedNoteLines=offset,
                 refs=refs,
                 coverage={
                     "parents": {ref: parent for ref, parent in coverage["parents"].items() if ref in refs},
@@ -283,9 +284,7 @@ class ObservationOutput:
             for tree in trees:
                 if len(tree.scope) >= 4 and tuple(tree.scope[:4]) in ended:
                     ended_refs.update(tree.prepared.snapshot.refs)
-            if any(ref not in observation["refs"] and ref not in ended_refs and not confirms_removal(
-                previous.get("coverage"), observation.get("coverage"), ref,
-            ) for ref in previous["refs"]):
+            if has_unconfirmed_missing(previous, observation, ended_refs):
                 return False
         if trees:
             if not all(self.presenter.tree_key(previous, tree) in incoming

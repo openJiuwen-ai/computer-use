@@ -14,15 +14,13 @@ SDK operations run in order and return results directly, while available observa
 images and action receipts are presented automatically in the tool result.
 The preloaded print and print_image helpers display other values and custom PNG images.
 
-Reference signatures follow; use the existing objects rather than executing these
-declarations. Import ClickOption or ComputerUseError from computer_use when needed. Result classes
-show the fields used to choose subsequent actions; additional impact diagnostics
-record actual preparation, input and cleanup.
+Use the existing objects with the signatures below. Import ClickOption or ComputerUseError
+from computer_use when needed. Result classes show the fields used to choose the next action.
 
 ```python
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Literal, Mapping, TypedDict, overload
+from typing import Literal, TypedDict, overload
 
 Point = tuple[float, float]
 View = Literal["tree", "image", "both"]
@@ -40,7 +38,12 @@ class ElementMatch(TypedDict, total=False):
     identifier: str
 
 ElementPath = list[str | ElementMatch]  # Ancestor-to-descendant names or matching fields.
-ElementSelector = int | str | ElementPath
+
+@dataclass(frozen=True)
+class VisualRef:
+    ref: int  # vN from the observation's visual table
+
+ElementSelector = int | str | ElementPath | VisualRef
 
 class Target:
     # A retained locator from Element.target or Computer/App.point(); the calling method chooses the input route.
@@ -54,6 +57,8 @@ class Computer:
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
 
     # Select by application reference or name/path/bundle selector; first App.read may launch an installed app.
+    # Windows: list_apps covers running windows. A first App.read can look up and open a named
+    # Start menu app, an exact application ID, or an absolute .exe path. Confirm the resulting window.
     @overload
     def app(self, selector: int | str) -> App: ...
     # Windows: first read binds a unique, exact, case-sensitive visible title; retain the App after renames.
@@ -64,10 +69,10 @@ class Computer:
     # Retain a point in the desktop image actually delivered to this Computer.
     def point(self, at: Point) -> Target: ...
 
-    # macOS: direct global input, without activation/focus preparation or automatic observations.
-    # click/scroll require exactly one of at or target. An Element target locates its center, not its receiver.
-    # Bare macOS Point tuples are native screen coordinates; screenshot pixels must use point().
-    # Windows pointer input and Linux Computer input retain captured-desktop adapters.
+    # For click/scroll, pass either at or target. An Element supplies its center.
+    # On macOS and Windows, clicking an App image point or Element brings its window forward as needed in the same call.
+    # A desktop image point clicks what is on screen there. Use point() for screenshot pixels.
+    # Current macOS, Windows and X11/XTEST drivers take bare tuples in native screen coordinates.
     def click(
         self, options: ClickOption | None = None, *,
         at: Point | Target | None = None, target: Element | Target | None = None,
@@ -91,23 +96,30 @@ class App:
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # macOS/Windows: request normal close of this window; does not choose save/discard.
     def close_window(self, window: int) -> ActionResult: ...
+    # On macOS, request a window in the background for a running app that has none.
+    def reopen(self) -> ActionResult: ...
 
     # Element refs belong to this App and stay bound across reads.
     # Name/path lookup reuses returned observations, with live fallback.
-    # fresh=True queries current names/paths; it does not rebind saved Elements or numeric refs.
+    # If a bare name has no AX match, a current visual observation on the same
+    # window may resolve the exact OCR label; the returned VisualElement is pointer-only.
+    # fresh=True queries current names/paths; it does not use visual fallback.
     # timeout_ms: 0..10000.
     def element(
         self, target: ElementSelector, *, timeout_ms: int = 3000, window: int | None = None, fresh: bool = False
-    ) -> Element: ...
+    ) -> Element | VisualElement: ...
     # Read the app/window or an application menu path of exact titles.
-    # Windows allow_foreground=True permits restore/activation; title-bound Apps reject menu_path.
+    # macOS reads in the background. If the running app has no window, use app.reopen().
+    # allow_foreground=True permits foreground preparation on Windows and is deprecated on macOS.
+    # Title-bound Apps reject menu_path.
     def read(
         self, *, view: View = "tree", full: bool = False, menu_path: list[str] | None = None,
-        allow_foreground: bool = False, window: int | None = None
+        allow_foreground: bool = False, window: int | None = None,
+        visual: Literal["auto", "always", "never"] = "never",
     ) -> Observation: ...
 
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
-    # force_pointer=True requests the mouse sequence and still stays within non-global App input.
+    # force_pointer=True requests a window-directed mouse sequence on macOS.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
         window: int | None = None, force_pointer: bool = False
@@ -142,9 +154,26 @@ class Element:
     def press_key(self, key: str) -> ActionResult: ...
     # Explicit focus is available; ordinary input already performs necessary preparation.
     def focus(self) -> ActionResult: ...
+    # Use when the element's actions indicate it can show a menu.
     def open_menu(self) -> ActionResult: ...
     # Invoke a secondary action actually shown for this element, including window roots.
     def perform_action(self, action: str) -> ActionResult: ...
+
+class VisualElement:
+    # A pointer-addressable region from App.read(visual=...).
+    @property
+    def ref(self) -> int: ...
+    @property
+    def label(self) -> str: ...
+    @property
+    def rect(self) -> tuple[float, float, float, float]: ...
+    @property
+    def confidence(self) -> float: ...
+    @property
+    def target(self) -> Target: ...
+    def click(self, options: ClickOption | None = None) -> ActionResult: ...
+    def scroll(self, direction: Direction, *, pages: float = 1) -> ActionResult: ...
+    def read_text(self, *, length: int = 4096) -> TextPage: ...
 
 # Read-only result shapes, not objects to construct.
 class AppInfo:
@@ -171,38 +200,43 @@ class TextPage:
     total: int
     next: str | None
 
+class VisualElementInfo:
+    ref: int
+    label: str
+    rect: tuple[float, float, float, float]
+    source: str
+    confidence: float
+    frame_id: str
+    @property
+    def center(self) -> tuple[float, float]: ...
+
+class VisualIndex:
+    frame_id: str
+    elements: tuple[VisualElementInfo, ...]
+    truncated: bool
+    source: str
+    detail: str
+    def element(self, ref: int) -> VisualElementInfo | None: ...
+
 class Observation:
     text: str
     screenshot: bytearray | None
-    preparation: Mapping[str, object] | None
+    visual: VisualIndex | None
     # Captured details from this observation, not a new UI read. Omit element for all captured details.
     # Print the returned page; length is 1..16384 characters.
     def read_details(
         self, *, element: int | None = None, cursor: str | None = None, length: int = 4096
     ) -> TextPage: ...
 
-class ObservationError:
-    code: str
-    detail: str
-    session_usable: bool
-
 class ActionResult:
-    target: str
-    intent: str | None
     status: Literal["dispatched", "verified"]
-    detail: str
     observation: Observation | None
-    observation_status: Literal["available", "partial", "unavailable", "not_requested"]
-    observation_error: ObservationError | None
     window_lifecycle: Literal["observed", "closed", "unknown", "not_applicable"]
     choices: tuple[WindowInfo, ...]
 
 class ComputerUseError(Exception):
     code: str
     effect: Literal["none", "possible", "partial"]
-    target: str
-    detail: str
-    # Errors may also retain an action receipt, observation and execution-impact details.
 ```
 
 ## Workflow
@@ -230,20 +264,50 @@ is missing. Choose explicit Computer input when desktop routing is needed. These
 preferences, not required attempts; reuse established behavior for each target.
 Each window/page has its own accessibility coverage. Unknown or incomplete AX does
 not rule out image input, and a failed route does not rule out other methods.
+For "Blocked by: w", use window=w to address the blocking window.
 
-On macOS, App/Element operations may activate/focus their target but never inject
-global events, including preparation and recovery. Windows/Linux object operations
-may use global input. A host policy can forbid global input. For direct Computer input,
-use evidence about the actual screen point or keyboard receiver; inspect if unclear.
-macOS global input does not require a preceding read, AX lookup or window catalogue.
+On macOS, App and Element use background input. When a control needs foreground mouse
+input, reuse its App image point with computer.click(target=p). Direct keyboard input
+goes to the current OS focus. The host controls whether global input is available.
+Windows/Linux object operations may use global input.
+On Windows, ordinary clicks prefer eligible foreground mouse input when global input
+is allowed. The SDK can activate the target and scroll an offscreen element into view
+within the same call. Use the returned screenshot to continue; perform_action requests
+the specifically named native action instead of an ordinary click.
 
 ## Output and continuation
 
 Reads and action observations display automatically, as do receipts. A batch keeps
 every receipt and the latest automatic observation per scope; explicit reads remain
 in call order. Use print for other values and print_image(png_bytes) for custom PNGs.
-macOS direct input and Windows direct keyboard input return receipts without forced
-observations; read when the next decision needs evidence.
+Direct Computer input on current macOS, Windows and X11/XTEST drivers returns a receipt.
+Read when the next decision needs a new observation.
+Windows ordinary App/Element input includes fresh screenshots with its automatic
+observation, prioritizing new popups without rereading the original form's full
+accessibility tree or automatically requesting a popup tree. Existing Element
+bindings remain usable; read(view="tree") or read(view="both") supplies new element
+references when needed. Explicit native actions also collect tree changes. Use the
+returned image for the next step instead of immediately requesting another screenshot.
+Do not routinely batch a Windows click/type/scroll with read(view="both"): end the
+batch and inspect the automatic image first. Request a tree only when the next
+decision needs fresh element references or text. Slicing observation.text after a
+read does not reduce native collection or rendering work. Explicit both reads
+still collect both components. A clear observed result in the returned image can
+establish completion; merely returning an image or a dispatched receipt cannot.
+On Windows, report an already-set setting without toggling it. For future-entry
+or startup defaults, verify the setting's documented scope or its actual effect;
+state any unverified behavior instead of claiming it from the current on/off state.
+For a new Windows view, prefer read(view="image", window=ref) when the next decision
+is visual. Do not print observation.text again: the tool already displays it;
+filtering or slicing it does not suppress the automatically delivered tree.
+Use Observation.read_details(element=...) for details already captured, or an
+Element.read() for a needed live subtree. An incomplete tree is not a reason to
+repeat a whole-window read when the image already supports the next action.
+After a popup closes, ordinary App feedback can show its previously known owner's image.
+Without a known owner or unique current window, bounded feedback includes available
+App-window images with separate coordinate mappings and leaves the current window unknown.
+A title-bound App stays within its strict window scope. Old Elements are never rebound.
+Normal window close reports its lifecycle and current window choices.
 
 Tree diff compares the window's delivered baseline; unchanged describes collected
 content, not whether input occurred. read(full=True) restores the collected view,
@@ -253,17 +317,69 @@ tree continuation cursors go to Element.read.
 
 All screenshot coordinates use the displayed image's pixels. Use the constructor
 printed beside that image with (x, y) unchanged; the SDK handles scaling and offsets.
-Composite images use their whole canvas. Retain points across later reads and window
-translation; they preserve mappings, not frozen UI content. Follow superseded-image
+Windows multi-window tool results normally deliver each window image separately:
+use that image's own pixels and its caption's window reference. A new toast does not
+move the main window's image origin; coordinates from another window image do not
+apply. If a caption explicitly identifies a composite image, use its whole canvas;
+this also applies to composite images on other platforms. Retain points across
+later reads and window translation; they preserve mappings, not frozen UI content. Follow superseded-image
 captions when creating new points. Native detail geometry keeps its declared screen/AX
 space. Never pass screenshot pixel tuples directly to Computer input.
+
+The tool result "Execution stopped by the user (Esc)." means that the user
+explicitly asked you to stop operating the computer. End the current desktop
+task. Do not retry or make another desktop call, including to verify progress.
+Do not continue the task through another tool or agent. Report the stop and any
+confirmed progress to the caller. Resume only if the user explicitly asks.
 
 dispatched means sent; verified identifies only the stated local check. Determine task
 completion from observed results. On failure, use execution progress and any retained
 receipt/observation to identify completed and remaining work. Correct invalid arguments
 when input was not dispatched; later failures do not undo earlier effects.
-Timeout/cancellation clears Python state. The next call starts fresh; applications,
-files and completed effects persist.
+On Windows, a returned "User assistance required" message identifies a confirmed access
+barrier. Notify the user immediately, explain the blocked step and request the specific
+help described in the result. Pause that step instead of repeating it or trying other
+input methods under the same restriction. After the user helps, read the target again
+and check completed effects before continuing. Do not infer a permission problem from
+ordinary input failures or read timeouts.
+Timeout/cancellation clears Python state. If the task may continue, the next call
+starts fresh; applications, files and completed effects persist.
+
+## Visual references
+
+Use `visual="auto"` on a both/image read when the accessibility tree is empty, only exposes
+structural containers, or lacks a named control for visible text. It adds a visual reference
+table and marks the screenshot. These references are recognized OCR text regions, not icon
+detection; an icon without text must use an exposed accessibility element or explicit image
+coordinates. Auto is the normal route; `visual="always"` is a diagnostic override for a
+table that auto suppresses. If an app-scope
+read reports several windows and selects none, pass the chosen `window=ref` to the read; a
+visual table belongs to one delivered window. Visual references require Windows OCR or
+macOS Vision and are collected only for a read that requests them; on other platforms `auto`
+adds no table and `always` reports an empty table without requesting an extra image. Example:
+
+```text
+Visual elements (marked on the image; coordinates in image pixels):
+    v1 "Export" source=windowsOCR
+```
+
+Use `app.element(VisualRef(n))` for pointer actions. Import it explicitly:
+
+```python
+from computer_use import VisualRef
+
+obs = app.read(view="both", visual="auto")
+print([(item.ref, item.label) for item in obs.visual.elements])
+app.element(VisualRef(1)).click()
+```
+
+Visual references are frame-scoped: they have no accessibility identity or keyboard receiver,
+so `type_text`/`paste`/`press_key` remain unavailable until a real AX element supplies the
+receiver. Resolve a `VisualRef` before the next read and keep the returned `VisualElement`; a later
+read invalidates the old vN even though the resolved handle remains safe. The image must be
+delivered before its mapping can be used for input. A new read, scroll, resize, or
+display-scale change invalidates the old vN. Text already named by an AX row is not assigned a
+vN; prefer that AX reference.
 
 ## Using the API
 
@@ -274,6 +390,9 @@ window=row.window_ref. stop_reasons marks an incomplete catalogue; missing metad
 and unlisted hidden windows do not establish absence. On Windows, a title-bound App
 continues to read only its bound window; separate confirmation windows need their own
 task-authorized scope. window_lifecycle="closed" confirms closure.
+On Windows, do not call computer.list_windows: that catalogue API is macOS-only.
+Use the window references in App reads and action feedback; select window=ref
+when the App reports multiple windows without a unique current window.
 
 type_text accepts a single line. Use paste for multiline text, tabs, or literal text
 where paste behavior fits; it inserts at the current selection. Windows Computer.paste
@@ -282,9 +401,9 @@ Keys include 'super+a', 'Return', 'Escape'; modifiers are super, ctrl, alt, shif
 On macOS, '+' and '?' can be final keys, such as 'super++'. Click toggles only when the
 observed state differs from the requested state. Use app.read(menu_path=['Edit'], window=ref)
 with exact visible menu titles. Choose an enabled item and use
-app.element(item_ref).click() on the same App. If progress confirms the command did not
-run, a shortcut displayed for that enabled item can be sent with
-app.press_key(shown_shortcut, window=ref), after checking the item and receiver still apply.
+app.element(item_ref).click() on the same App. If the receipt confirms no command was
+dispatched and the displayed shortcut invokes that command in the window's current context,
+use app.press_key(shown_shortcut, window=ref).
 
 After observing the name field as element 12 and the Format menu as element 18,
 batch the known operations and inspect the returned menu:
@@ -297,7 +416,7 @@ For a point from an already delivered image, choose the input method for this ac
 ```python
 p = app.point((x, y), window=ref)  # Use the constructor and pixels shown beside the image.
 app.click(at=p)
-# When desktop routing is intended, choose computer.click(target=p) for that action.
+# For foreground mouse input on macOS, use computer.click(target=p) with the same point.
 ```
 """
 

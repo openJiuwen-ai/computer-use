@@ -17,7 +17,7 @@ using Windows.Storage.Streams;
 
 namespace ComputerUse.Windows
 {
-    internal static class CaptureWorker
+    internal static partial class CaptureWorker
     {
         [StructLayout(LayoutKind.Sequential)]
         struct Rect
@@ -59,6 +59,15 @@ namespace ComputerUse.Windows
         {
             IntPtr CreateForWindow(IntPtr window, ref Guid iid);
             IntPtr CreateForMonitor(IntPtr monitor, ref Guid iid);
+        }
+
+        static IDirect3DDevice device;
+
+        static IDirect3DDevice SharedDevice()
+        {
+            if (device == null)
+                device = Device();
+            return device;
         }
 
         static IDirect3DDevice Device()
@@ -115,7 +124,7 @@ namespace ComputerUse.Windows
             return r.Value;
         }
 
-        static Bitmap Compositor(IntPtr h, out Rectangle source)
+        static GraphicsCaptureItem WindowItem(IntPtr h)
         {
             var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
             var factory = (CaptureInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(GraphicsCaptureItem));
@@ -130,10 +139,114 @@ namespace ComputerUse.Windows
                 Marshal.Release(pointer);
             }
 
+            return item;
+        }
+
+        static Bitmap FrameBitmap(Direct3D11CaptureFrame frame, Stopwatch watch)
+        {
+            var size = frame.ContentSize;
+            var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied);
+            try
+            {
+                while (copy.Status == AsyncStatus.Started && watch.ElapsedMilliseconds < 2000)
+                    Thread.Sleep(10);
+                if (copy.Status != AsyncStatus.Completed)
+                {
+                    copy.Cancel();
+                    throw new TimeoutException("compositor readback unavailable or timed out");
+                }
+
+                using (var software = copy.GetResults())
+                {
+                    if (software.PixelWidth != size.Width || software.PixelHeight != size.Height)
+                        throw new InvalidOperationException("readback size mismatch");
+                    var buffer = new global::Windows.Storage.Streams.Buffer(checked((uint)(size.Width * size.Height * 4)));
+                    software.CopyToBuffer(buffer);
+                    var bytes = new byte[buffer.Length];
+                    using (var reader = DataReader.FromBuffer(buffer))
+                        reader.ReadBytes(bytes);
+                    var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+                    var data = bitmap.LockBits(new Rectangle(0, 0, size.Width, size.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+                    try
+                    {
+                        for (int row = 0; row < size.Height; row++)
+                            Marshal.Copy(bytes, row * size.Width * 4, IntPtr.Add(data.Scan0, row * data.Stride), size.Width * 4);
+                    }
+                    finally
+                    {
+                        bitmap.UnlockBits(data);
+                    }
+
+                    return bitmap;
+                }
+            }
+            finally
+            {
+                copy.Close();
+            }
+        }
+
+        static void WaitForPreview(IAsyncInfo work, Stopwatch watch)
+        {
+            while (work.Status == AsyncStatus.Started && watch.ElapsedMilliseconds < 2000)
+                Thread.Sleep(3);
+            if (work.Status == AsyncStatus.Started)
+            {
+                work.Cancel();
+                throw new TimeoutException("preview encoding timed out");
+            }
+        }
+
+        static T PreviewResult<T>(IAsyncOperation<T> work, Stopwatch watch)
+        {
+            try
+            {
+                WaitForPreview(work, watch);
+                return work.GetResults();
+            }
+            finally { work.Close(); }
+        }
+
+        // WIC scales the readback directly. Only the small encoded preview
+        // crosses into a managed array, including for full-size 4K windows.
+        static byte[] PreviewJpeg(Direct3D11CaptureFrame frame, NativeCaptureGeometry output)
+        {
+            var watch = Stopwatch.StartNew();
+            using (var pixels = PreviewResult(SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Ignore), watch))
+            using (var stream = new InMemoryRandomAccessStream())
+            {
+                if (pixels.PixelWidth != output.NativeWidth || pixels.PixelHeight != output.NativeHeight)
+                    throw new InvalidOperationException("preview readback size changed");
+                var encoder = PreviewResult(BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, stream), watch);
+                encoder.SetSoftwareBitmap(pixels);
+                encoder.BitmapTransform.ScaledWidth = (uint)output.Width;
+                encoder.BitmapTransform.ScaledHeight = (uint)output.Height;
+                var flush = encoder.FlushAsync();
+                try
+                {
+                    WaitForPreview(flush, watch);
+                    flush.GetResults();
+                }
+                finally { flush.Close(); }
+                uint length = checked((uint)stream.Size);
+                using (var input = stream.GetInputStreamAt(0))
+                using (var reader = new DataReader(input))
+                {
+                    if (PreviewResult<uint>(reader.LoadAsync(length), watch) != length)
+                        throw new EndOfStreamException("incomplete preview JPEG");
+                    var jpeg = new byte[length];
+                    reader.ReadBytes(jpeg);
+                    return jpeg;
+                }
+            }
+        }
+
+        static Bitmap Compositor(IntPtr h, out Rectangle source)
+        {
+            var item = WindowItem(h);
             var size = item.Size;
             new NativeCaptureGeometry(0, 0, size.Width, size.Height, 1);
-            using (var device = Device())
-            using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(device, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size))
+            using (var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(SharedDevice(), DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, size))
             using (var session = pool.CreateCaptureSession(item))
             {
                 // Keep the OS capture indicator. Reading never requests
@@ -162,45 +275,7 @@ namespace ComputerUse.Windows
                     source = frameBounds.Size == new System.Drawing.Size(size.Width, size.Height) ? frameBounds : nativeBounds;
                     if (source.Width != size.Width || source.Height != size.Height)
                         throw new InvalidOperationException("compositor pixel extent has no verified screen coordinate mapping");
-                    var copy = SoftwareBitmap.CreateCopyFromSurfaceAsync(frame.Surface, BitmapAlphaMode.Premultiplied);
-                    try
-                    {
-                        while (copy.Status == AsyncStatus.Started && watch.ElapsedMilliseconds < 2000)
-                            Thread.Sleep(10);
-                        if (copy.Status != AsyncStatus.Completed)
-                        {
-                            copy.Cancel();
-                            throw new TimeoutException("compositor readback unavailable or timed out");
-                        }
-
-                        using (var software = copy.GetResults())
-                        {
-                            if (software.PixelWidth != size.Width || software.PixelHeight != size.Height)
-                                throw new InvalidOperationException("readback size mismatch");
-                            var buffer = new global::Windows.Storage.Streams.Buffer(checked((uint)(size.Width * size.Height * 4)));
-                            software.CopyToBuffer(buffer);
-                            var bytes = new byte[buffer.Length];
-                            using (var reader = DataReader.FromBuffer(buffer))
-                                reader.ReadBytes(bytes);
-                            var bitmap = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-                            var data = bitmap.LockBits(new Rectangle(0, 0, size.Width, size.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
-                            try
-                            {
-                                for (int row = 0; row < size.Height; row++)
-                                    Marshal.Copy(bytes, row * size.Width * 4, IntPtr.Add(data.Scan0, row * data.Stride), size.Width * 4);
-                            }
-                            finally
-                            {
-                                bitmap.UnlockBits(data);
-                            }
-
-                            return bitmap;
-                        }
-                    }
-                    finally
-                    {
-                        copy.Close();
-                    }
+                    return FrameBitmap(frame, watch);
                 }
             }
         }
@@ -243,51 +318,76 @@ namespace ComputerUse.Windows
             }
         }
 
+        // The process and D3D device are warm resources; captured images,
+        // frame pools and sessions are strictly per request. No active capture
+        // survives publication of a response or the idle ReadLine below.
+        static object Capture(System.Collections.Generic.Dictionary<string, object> p)
+        {
+            var h = new IntPtr(Convert.ToInt64(p["handle"]));
+            uint pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (!IsWindow(h) || pid != Convert.ToUInt32(p["pid"]) || IsIconic(h))
+                throw new InvalidOperationException("window is unavailable or minimized; no activation performed");
+            using (var process = Process.GetProcessById((int)pid))
+                if (process.StartTime.ToUniversalTime().Ticks != Int64.Parse((string)p["started"]))
+                    throw new InvalidOperationException("window process changed");
+            var before = Bounds(h);
+            Rectangle source = before;
+            using (var bitmap = Equals(p["route"], "wgc") ? Compositor(h, out source) : Painted(h, before))
+            {
+                if (Bounds(h) != before || IsIconic(h))
+                    throw new InvalidOperationException("window geometry changed during capture");
+                var shape = new NativeCaptureGeometry(source.X, source.Y, source.Width, source.Height, Convert.ToInt32(p["maxDimension"]));
+                using (var scaled = new Bitmap(bitmap, shape.Width, shape.Height))
+                using (var stream = new MemoryStream())
+                {
+                    scaled.Save(stream, ImageFormat.Png);
+                    if (stream.Length > 32 * 1024 * 1024)
+                        throw new InvalidOperationException("capture exceeds image budget");
+                    var png = stream.ToArray();
+                    var output = Wire.Obj("png", Convert.ToBase64String(png), "width", shape.Width, "height", shape.Height, "rect", Wire.Obj("x", source.X, "y", source.Y, "width", source.Width, "height", source.Height));
+                    if (p.ContainsKey("visualText") && Convert.ToBoolean(p["visualText"]))
+                        output["visualText"] = CaptureOcr.Read(png, shape.Width, shape.Height);
+                    return output;
+                }
+            }
+        }
+
         [MTAThread]
-        static int Main()
+        static int Main(string[] args)
         {
             Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+            SetProcessDpiAwarenessContext(new IntPtr(-4));
             try
             {
-                string line = Console.ReadLine();
-                if (line == null)
-                    return 0;
-                SetProcessDpiAwarenessContext(new IntPtr(-4));
-                var p = Wire.Object(Wire.Serializer().DeserializeObject(line));
-                var h = new IntPtr(Convert.ToInt64(p["handle"]));
-                uint pid;
-                GetWindowThreadProcessId(h, out pid);
-                if (!IsWindow(h) || pid != Convert.ToUInt32(p["pid"]) || IsIconic(h))
-                    throw new InvalidOperationException("window is unavailable or minimized; no activation performed");
-                using (var process = Process.GetProcessById((int)pid))
-                    if (process.StartTime.ToUniversalTime().Ticks != Int64.Parse((string)p["started"]))
-                        throw new InvalidOperationException("window process changed");
-                var before = Bounds(h);
-                Rectangle source = before;
-                using (var bitmap = Equals(p["route"], "wgc") ? Compositor(h, out source) : Painted(h, before))
+                if (args.Length == 1 && args[0] == "--window-preview")
+                    return StreamPreview();
+                string line;
+                while ((line = Console.ReadLine()) != null)
                 {
-                    if (Bounds(h) != before || IsIconic(h))
-                        throw new InvalidOperationException("window geometry changed during capture");
-                    var shape = new NativeCaptureGeometry(source.X, source.Y, source.Width, source.Height, Convert.ToInt32(p["maxDimension"]));
-                    using (var scaled = new Bitmap(bitmap, shape.Width, shape.Height))
-                    using (var stream = new MemoryStream())
+                    object id = null;
+                    try
                     {
-                        scaled.Save(stream, ImageFormat.Png);
-                        if (stream.Length > 32 * 1024 * 1024)
-                            throw new InvalidOperationException("capture exceeds image budget");
-                        var png = stream.ToArray();
-                        var output = Wire.Obj("png", Convert.ToBase64String(png), "width", shape.Width, "height", shape.Height, "rect", Wire.Obj("x", source.X, "y", source.Y, "width", source.Width, "height", source.Height));
-                        output["visualText"] = CaptureOcr.Read(png, shape.Width, shape.Height);
+                        var parameters = Wire.Object(Wire.Serializer().DeserializeObject(line));
+                        id = (long)Wire.Num(parameters, "id", 1, 9007199254740991, true);
+                        var output = Wire.Object(Capture(parameters));
+                        output["id"] = id;
                         Console.WriteLine(Wire.Json(output));
+                        Console.Out.Flush();
+                    }
+                    catch (Exception error)
+                    {
+                        Console.WriteLine(Wire.Json(Wire.Obj("id", id, "error", error.GetType().Name + ": " + error.Message)));
+                        Console.Out.Flush();
+                        return 1;
                     }
                 }
-
                 return 0;
             }
-            catch (Exception e)
+            finally
             {
-                Console.WriteLine(Wire.Json(Wire.Obj("error", e.GetType().Name + ": " + e.Message)));
-                return 1;
+                if (device != null)
+                    device.Dispose();
             }
         }
     }

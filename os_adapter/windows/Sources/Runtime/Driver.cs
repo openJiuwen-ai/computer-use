@@ -86,7 +86,13 @@ namespace ComputerUse.Windows
                         response["pointerCheckpoint"] = pointerCheckpoint();
                 }
             }
-            string line = Wire.Json(response);
+            object result;
+            NativeObservationGraph.Publication observation = null;
+            if (response.TryGetValue("result", out result))
+                observation = result as NativeObservationGraph.Publication;
+            if (observation != null)
+                response["result"] = observation.Graph;
+            string line = observation == null ? Wire.Json(response) : observation.Reply(response);
 
             lock (gate)
             {
@@ -147,6 +153,16 @@ namespace ComputerUse.Windows
                 if (line.StartsWith("\uFEFF", StringComparison.Ordinal))
                     throw new FormatException("UTF-8 BOM is not allowed");
                 var p = Wire.Object(Wire.Serializer().DeserializeObject(line));
+                if (p.ContainsKey("preview"))
+                {
+                    var runtime = native as NativeIsolatedRuntime;
+                    object previewSession, previewVersion;
+                    if (hello && runtime != null && p.TryGetValue("session", out previewSession) &&
+                        Equals(previewSession, session) && p.TryGetValue("version", out previewVersion) &&
+                        Equals(previewVersion, version))
+                        runtime.ConfigurePreview(p["preview"]);
+                    return;
+                }
                 if (p.ContainsKey("cancel"))
                 {
                     Wire.Keys(p, "version,session,cancel");
@@ -274,7 +290,7 @@ namespace ComputerUse.Windows
             try
             {
                 r.Check();
-                if (!new[] { "begin", "inspect", "capture", "prepareObservation", "execute", "finish" }.Contains(method))
+                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish" }.Contains(method))
                     throw new Failure("invalid_request", "method '" + method + "' is not supported by protocol 6");
                 var result = native.Perform(method, p, r);
                 // Units journal cancellation after possible dispatch in their

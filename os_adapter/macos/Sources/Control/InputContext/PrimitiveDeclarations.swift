@@ -82,26 +82,25 @@ import ApplicationServices
         _ unit: NativeInputUnit, supported: Bool, enabled: Bool?, actionDocument: NativeActionDocumentContract? = nil,
         keyboardInsertion: NativeKeyboardTextEntry? = nil,
         geckoKeyboardInsertion: NativeGeckoTextProvider.Proof? = nil,
+        pasteFocus: NativeChromiumPasteFocus.Proof? = nil, opensMenu: Bool = false,
         readiness: (Bool) throws -> NativeReadiness
     ) rethrows {
         let prior = previous.first {
             $0.node == binding.node && $0.within == within && $0.actuator == actuator && $0.receiver == receiver
                 && $0.unit == unit && $0.keyboardInsertion == keyboardInsertion
                 && $0.geckoKeyboardInsertion == geckoKeyboardInsertion
+                && $0.pasteFocus == pasteFocus
                 && selection.equivalent($0.basis, basis, scope: scope)
         }
-        let contract = NativePrimitiveContract(
-            id: prior?.id ?? UUID().uuidString, node: binding.node, within: within, actuator: actuator,
-            receiver: receiver, basis: basis, unit: unit, actionDocument: actionDocument,
-            keyboardInsertion: keyboardInsertion, geckoKeyboardInsertion: geckoKeyboardInsertion)
-        current.append(contract)
-        let sampled = try readiness(op.preparationConfirmed(contract.id))
+        let id = prior?.id ?? UUID().uuidString
+        let sampled = try readiness(op.preparationConfirmed(id))
         let conditions: NativeReadiness
         if case .menuAction(let name, _) = unit {
             if name == kAXCancelAction {
                 conditions = NativeReadiness()
-            } else if binding.wire["rootWindow"] is String, !op.preparationConfirmed(contract.id) {
-                conditions = NativeReadiness([("receiver", "unknown")])
+            } else if binding.wire["rootWindow"] is String, !op.preparationConfirmed(id) {
+                conditions = NativeReadiness(
+                    [("receiver", "unknown")], preparationOptions: [.background])
             } else {
                 conditions = sampled
             }
@@ -119,7 +118,28 @@ import ApplicationServices
         } else {
             conditions = sampled.requiringEnabled(enabled)
         }
+        let contract = NativePrimitiveContract(
+            id: id, node: binding.node, within: within, actuator: actuator, receiver: receiver, basis: basis,
+            unit: unit, preparationOptions: supported ? conditions.preparationOptions : [],
+            actionDocument: actionDocument, keyboardInsertion: keyboardInsertion,
+            geckoKeyboardInsertion: geckoKeyboardInsertion, pasteFocus: pasteFocus)
+        current.append(contract)
         var wire = unit.declaration(id: contract.id, supported: supported, readiness: conditions)
+        if op.actionIntentOffers, opensMenu { wire["satisfiesIntent"] = "openMenu" }
+        if op.intentEvidence, supported, case .cellSelection = unit { wire["textRoute"] = "prepareOriginalEditor" }
+        if pasteFocus != nil, !conditions.ready, var impact = wire["preparationImpact"] as? [String: String] {
+            impact["mouse"] = "yes"
+            wire["preparationImpact"] = impact
+        }
+        if case .keyboard(.key, _, _) = unit, !conditions.ready, conditions.preparationOptions.contains(.background),
+            binding.node == nil, within.isEmpty, actuator == nil, receiver == nil,
+            NativeKeyboardIntent.usesWindowCommand(.key, key: op.request.parameters["key"] as? String),
+            var impact = wire["preparationImpact"] as? [String: String]
+        {
+            // The exact-window title must be confirmed during preparation.
+            impact["mouse"] = "unknown"
+            wire["preparationImpact"] = impact
+        }
         if case .keyboard(let kind, let replacement, _) = unit,
             keyboardInsertion != nil || replacement?.keyboardEntry != nil
         {
@@ -129,7 +149,8 @@ import ApplicationServices
     }
 
     func declareClick(
-        _ unit: NativeInputUnit, offer sampled: NativeClickContract, actionDocument: NativeActionDocumentContract? = nil
+        _ unit: NativeInputUnit, offer sampled: NativeClickContract, actionDocument: NativeActionDocumentContract? = nil,
+        ordinaryElementClick: Bool = false
     ) {
         func sameProof(_ old: NativePopupPointerQualification?, _ new: NativePopupPointerQualification?) -> Bool {
             switch (old, new) {
@@ -143,24 +164,44 @@ import ApplicationServices
                 && $0.unit == unit && $0.click?.routeFamily == sampled.routeFamily
                 && $0.click?.pointerRequirement == sampled.pointerRequirement
                 && $0.click?.requiresForegroundGeometry == sampled.requiresForegroundGeometry
+                && $0.click?.coveringSibling == sampled.coveringSibling
                 && sameProof($0.click?.popupPointer, sampled.popupPointer)
                 && ($0.click?.coordinateMenuPress == nil && sampled.coordinateMenuPress == nil
                     || $0.click?.coordinateMenuPress.flatMap { old in sampled.coordinateMenuPress.map(old.matches) } == true)
                 && selection.equivalent($0.basis, basis, scope: scope)
         }
         let offer = sampled
+        var equivalence: String?
+        if op.clickContract == "v3" {
+            if offer.coordinateMenuPress != nil {
+                equivalence = "capturedPointClick"
+            } else if case .selection(.aquaCell(let cell)) = unit, cell.pixels != nil {
+                equivalence = "capturedPointClick"
+            } else if offer.actionRequirement == .displayField {
+                equivalence = "elementClick"
+            } else if op.actionIntentOffers, binding.node != nil {
+                if case .selection = unit {
+                    equivalence = "elementClick"
+                } else if ordinaryElementClick || offer == .presentedPopupPress {
+                    equivalence = "elementClick"
+                }
+            }
+        }
         let contract = NativePrimitiveContract(
             id: prior?.id ?? UUID().uuidString, node: binding.node, within: within, actuator: actuator,
-            receiver: receiver, basis: basis, unit: unit, click: offer, actionDocument: actionDocument)
+            receiver: receiver, basis: basis, unit: unit, click: offer, clickEquivalence: equivalence, actionDocument: actionDocument)
         current.append(contract)
         let ready = offer.admission == .ready
         let supported = offer.admission == .ready || offer.admission == .preparationRequired
-        let condition = offer.preparationOptions == ["foreground"] ? "foreground" : "receiver"
+        let modes = offer.preparationOptions.compactMap(NativePreparationMode.init(rawValue:))
         var wire = unit.declaration(
             id: contract.id, supported: supported,
-            readiness: ready ? NativeReadiness() : NativeReadiness([(condition, "unknown")]))
+            readiness: ready ? NativeReadiness() : NativeReadiness([("receiver", "unknown")], preparationOptions: modes))
+        wire.removeValue(forKey: "preparationOptions")
         wire["backgroundPreparation"] = offer.preparationOptions.contains("background") ? "yes" : "no"
-        wire["click"] = offer.wire
+        var click = offer.wire
+        if let equivalence { click["equivalence"] = equivalence }
+        wire["click"] = click
         wire["globalInput"] = "no"
         primitives.append(wire)
     }

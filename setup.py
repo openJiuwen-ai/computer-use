@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Build one distribution from explicitly separated SDK and tool sources."""
@@ -17,7 +16,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from setuptools import find_packages, setup
+from setuptools import Extension, find_packages, setup
+from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 
 try:
@@ -28,15 +28,37 @@ except ModuleNotFoundError:
 ROOT = Path(__file__).resolve().parent
 _LOG = logging.getLogger(__name__)
 BACKENDS = runpy.run_path(str(ROOT / "scripts/backend_artifacts.py"))
-BACKEND_ARCHIVE = os.environ.get("COMPUTER_USE_BACKEND_ARCHIVE")
-BACKEND_DIR = os.environ.get("COMPUTER_USE_BACKEND_DIR")
+READ_ENGINE = runpy.run_path(str(ROOT / "scripts/read_engine_build.py"))
+READ_ENGINE_MODULE = "computer_use.interaction.read.accessibility._ax_read"
+PACKAGE_ONLY = os.environ.get("COMPUTER_USE_PACKAGE_ONLY") == "1"
+BACKEND_ARCHIVE = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_BACKEND_ARCHIVE")
+BACKEND_DIR = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_BACKEND_DIR")
 if BACKEND_ARCHIVE and BACKEND_DIR:
     raise ValueError("Select one backend archive or one prepared backend directory.")
+BACKEND_TARGET = None
 if BACKEND_DIR:
     CLOUD_BACKENDS = runpy.run_path(str(ROOT / "scripts/cloud_build/backend_artifact.py"))
     PREPARED_BACKEND = CLOUD_BACKENDS["inspect_directory"](BACKEND_DIR)
     if PREPARED_BACKEND["protocol"] != BACKENDS["protocol_version"](ROOT):
         raise ValueError("Prepared backend protocol does not match this checkout.")
+    BACKEND_TARGET = PREPARED_BACKEND["target"]
+elif BACKEND_ARCHIVE:
+    ARCHIVED_BACKEND = BACKENDS["inspect_archive"](BACKEND_ARCHIVE, root=ROOT)
+    BACKEND_TARGET = ARCHIVED_BACKEND["target"]
+
+ENGINE_ARCHIVE = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_SDK_NATIVE_ARCHIVE")
+if ENGINE_ARCHIVE:
+    SDK_NATIVE = runpy.run_path(str(ROOT / "scripts/sdk_native.py"))
+    ENGINE_MANIFEST = SDK_NATIVE["inspect_archive"](ROOT, ENGINE_ARCHIVE)
+    if ENGINE_MANIFEST["target"] != BACKEND_TARGET:
+        raise ValueError("The Rust read engine artifact requires a matching prepared driver.")
+    ENGINE_TAG, ENGINE_FILENAME = tuple(ENGINE_MANIFEST["wheel_tag"]), ENGINE_MANIFEST["filename"]
+else:
+    ENGINE_BUILD = None if PACKAGE_ONLY else READ_ENGINE["host_build"]()
+    if BACKEND_TARGET is not None and (ENGINE_BUILD is None or ENGINE_BUILD.backend_target != BACKEND_TARGET):
+        raise RuntimeError(READ_ENGINE["HOST_REQUIREMENT"] + " For cross-host wheel assembly, supply its SDK archive.")
+    ENGINE_TAG = ENGINE_BUILD.wheel_tag if ENGINE_BUILD else None
+    ENGINE_FILENAME = ENGINE_BUILD.filename if ENGINE_BUILD else None
 
 # Public imports retain stable, unambiguous package names while the checkout
 # groups code by responsibility. Never scan the repository or native sources as
@@ -82,11 +104,12 @@ DIRECTORIES = (
 )
 FILES = (
     "os_adapter/macos/Package.swift",
+    "os_adapter/macos/Resources/AppIcon.icns",
     "os_adapter/linux/pyproject.toml",
     "os_adapter/linux/requirements.lock",
 )
 
-RESOURCE_SUFFIXES = {".swift", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
+RESOURCE_SUFFIXES = {".swift", ".m", ".h", ".cs", ".py", ".svg", ".json", ".md", ".html", ".css", ".js", ".mjs"}
 
 
 def native_platform():
@@ -156,7 +179,12 @@ def install_source_backend(build_lib: Path, output: Path, platform_tag: str | No
                     check=True,
                 )
                 return publish_source_backend(staging, output, platform_tag)
-        except (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError):
+        except (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError) as error:
+            if platform_tag.startswith("macosx_") and (
+                "CUA_MACOS_RELEASE_TEAM_ID" in os.environ
+                or getattr(error, "returncode", None) == getattr(os, "EX_CONFIG", 78)
+            ):
+                raise
             (output / "backend.json").unlink(missing_ok=True)
             _LOG.debug("Could not assemble the source-built Computer Use driver.", exc_info=True)
             reason = "native_build_failed"
@@ -189,6 +217,21 @@ class BuildWithResources(build_py):
         if BACKEND_DIR:
             shutil.copytree(BACKEND_DIR, output, dirs_exist_ok=True)
             return
+        # Loose driver sources can exceed MAX_PATH in setuptools' wheel staging tree.
+        windows_wheel = BACKEND_TARGET == "windows-x86_64" or self.native_platform == "win_amd64"
+        manifest = {} if windows_wheel else self.copy_source_resources(output)
+        if BACKEND_ARCHIVE:
+            backend = BACKENDS["unpack_archive"](BACKEND_ARCHIVE, output, root=ROOT)
+            for name in ["backend.json", *backend["files"]]:
+                manifest[name] = hashlib.sha256((output / name).read_bytes()).hexdigest()
+        elif not PACKAGE_ONLY:
+            manifest.update(install_source_backend(resolved, output, self.native_platform))
+        (output / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+        )
+
+    @staticmethod
+    def copy_source_resources(output):
         resources = [ROOT / name for name in FILES]
         for directory in DIRECTORIES:
             base = ROOT / directory
@@ -213,22 +256,58 @@ class BuildWithResources(build_py):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(resource, target)
             manifest[relative.as_posix()] = hashlib.sha256(resource.read_bytes()).hexdigest()
-        if BACKEND_ARCHIVE:
-            backend = BACKENDS["unpack_archive"](BACKEND_ARCHIVE, output, root=ROOT)
-            for name in ["backend.json", *backend["files"]]:
-                manifest[name] = hashlib.sha256((output / name).read_bytes()).hexdigest()
+        return manifest
+
+
+class BuildReadEngine(build_ext):
+    def get_ext_filename(self, ext_name):
+        filename = Path(super().get_ext_filename(ext_name))
+        return str(filename.with_name(ENGINE_FILENAME) if ENGINE_FILENAME else filename)
+
+    def build_extension(self, extension):
+        output = Path(self.get_ext_fullpath(extension.name))
+        if ENGINE_ARCHIVE:
+            data, notice = SDK_NATIVE["read_payload"](ENGINE_ARCHIVE, ENGINE_MANIFEST)
+            destination = READ_ENGINE["notice_path"](output)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(notice)
+            output.write_bytes(data)
+            return
+        self.build_source_extension(output)
+
+    def build_source_extension(self, output):
+        if ENGINE_BUILD is None:
+            self.record_source_failure(output, "unsupported_platform")
+            return
+        try:
+            READ_ENGINE["build_read_engine"](ROOT, output)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
+            _LOG.debug("Could not build the Rust accessibility read engine.", exc_info=True)
+            self.record_source_failure(output, "native_build_failed")
         else:
-            manifest.update(install_source_backend(resolved, output, self.native_platform))
-        (output / "manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="utf-8"
+            output.with_name("_ax_read_status.json").unlink(missing_ok=True)
+
+    def record_source_failure(self, output, reason):
+        # Build outputs belong to this distribution, including partial extensions.
+        output.unlink(missing_ok=True)
+        READ_ENGINE["notice_path"](output).unlink(missing_ok=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.with_name("_ax_read_status.json").write_text(
+            json.dumps({"reason": reason}, separators=(",", ":")), encoding="utf-8",
         )
+        # Setuptools must not copy a missing binary during an editable install.
+        self.extensions = []
+        _LOG.warning("Rust accessibility engine unavailable (%s). Installing the Python SDK.", reason)
 
 
 class BackendWheel(bdist_wheel):
     def finalize_options(self):
-        self.native_platform = None if BACKEND_ARCHIVE or BACKEND_DIR else native_platform()
-        if self.native_platform is not None:
-            self.plat_name = self.native_platform
+        self.native_platform = None if PACKAGE_ONLY or BACKEND_TARGET else native_platform()
+        platform_tag = ENGINE_TAG[2] if ENGINE_TAG else self.native_platform
+        if platform_tag:
+            if self.plat_name not in (None, platform_tag):
+                raise ValueError(f"The native build requires wheel platform {platform_tag}.")
+            self.plat_name = platform_tag
         super().finalize_options()
 
     def run(self):
@@ -236,16 +315,25 @@ class BackendWheel(bdist_wheel):
         super().run()
 
     def get_tag(self):
-        if BACKEND_DIR:
-            return "py3", "none", CLOUD_BACKENDS["WHEEL_PLATFORMS"][PREPARED_BACKEND["target"]]
-        if BACKEND_ARCHIVE:
-            backend = BACKENDS["inspect_archive"](BACKEND_ARCHIVE, root=ROOT)
-            return "py3", "none", BACKENDS["TARGETS"][backend["target"]][2]
-        return super().get_tag()
+        if ENGINE_ARCHIVE:
+            return ENGINE_TAG
+        command = self.get_finalized_command("build_ext")
+        if ENGINE_TAG is None or not command.extensions:
+            driver_platform = BACKENDS["TARGETS"][BACKEND_TARGET][2] if BACKEND_TARGET else self.native_platform
+            return "py3", "none", driver_platform or "any"
+        tag = super().get_tag()
+        if tag != ENGINE_TAG:
+            raise ValueError(f"Wheel has tag {tag}, expected {ENGINE_TAG} for its Rust read engine.")
+        return tag
 
 
 setup(
     packages=discover_packages(),
     package_dir=PACKAGE_ROOTS,
-    cmdclass={"build_py": BuildWithResources, "bdist_wheel": BackendWheel},
+    ext_modules=[] if PACKAGE_ONLY else [Extension(READ_ENGINE_MODULE, sources=[], optional=not ENGINE_ARCHIVE)],
+    cmdclass={
+        "build_py": BuildWithResources,
+        "bdist_wheel": BackendWheel,
+        "build_ext": BuildReadEngine,
+    },
 )

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -22,10 +23,11 @@ from computer_use.interaction.write.request.passes.resolve_window_close import s
 from computer_use.interaction.write.request.passes.select_write_scope import stage as select_write_scope
 from computer_use.interaction.write.request.passes.validate_element_scope import stage as validate_element_scope
 from computer_use.interaction.write.request.passes.validate_write_binding import stage as validate_write_binding
+from computer_use.interaction.write.request.window_close import execute_window_close
 from computer_use.native.contracts import Binding
 from computer_use.pipeline import Contract, Effect, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
-from computer_use.session.events import observations_before_write
+from computer_use.session.events import observations_before_write, publish_cancelled_action
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -61,31 +63,39 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
         intent = plan.mechanism or request.intent
-        try:
-            options: Record = dict(path=request.path, query_timeout_ms=request.query_timeout_ms, _control=control)
-            if request.forward_current:
-                options["forward_current"] = True
+        options: Record = dict(path=request.path, query_timeout_ms=request.query_timeout_ms, _control=control)
+        if request.forward_current:
+            options["forward_current"] = True
+
+        async def dispatch(target):
             if self.borrowed:
-                receipt = await engine.execute_in_call(
-                    intent, cast("OperationTarget", plan.target), cast("Remaining", plan.remaining), **options
-                )
-            else:
-                receipt = await engine.execute(intent, cast("OperationTarget", plan.target), **options)
+                return await engine.execute_in_call(intent, target, cast("Remaining", plan.remaining), **options)
+            return await engine.execute(intent, target, **options)
+
+        try:
+            receipt = (
+                await execute_window_close(plan, self.controller.port, dispatch)
+                if plan.close_recovery_root is not None
+                else await dispatch(cast("OperationTarget", plan.target))
+            )
             receipt["intent"] = request.intent.kind
             if label:
                 receipt["target"] = label
             return receipt
-        except ComputerUseError as error:
-            # The execution boundary supplies the public-method name for error formatting.
-            # pylint: disable-next=protected-access
-            error._method = request.intent.kind
-            if label:
-                error.target = f"{label} / {error.target}"
-            if error.action_receipt is not None:
-                receipt = error.action_receipt
-                error.action_receipt = FrozenRecord(
-                    {**receipt, "intent": request.intent.kind, "target": label or receipt.target}
-                )
+        except (ComputerUseError, asyncio.CancelledError) as error:
+            if isinstance(error, ComputerUseError):
+                # The execution boundary supplies the public-method name for error formatting.
+                # pylint: disable-next=protected-access
+                error._method = request.intent.kind
+                if label:
+                    error.target = f"{label} / {error.target}"
+            receipt = getattr(error, "action_receipt", None)
+            if receipt is not None:
+                bound = FrozenRecord({**receipt, "intent": request.intent.kind, "target": label or receipt.target})
+                if isinstance(error, asyncio.CancelledError):
+                    publish_cancelled_action(error, bound)
+                else:
+                    error.action_receipt = bound
             raise
         finally:
             self.children = ()

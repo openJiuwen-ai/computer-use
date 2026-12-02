@@ -64,9 +64,9 @@ import ApplicationServices
     }
 
     /// Scope checks do not adopt new geometry for an already-started gesture.
-    func inputScope(_ binding: [String: Any]) throws -> (entry: Entry, blocked: [String]) {
+    func inputScope(_ binding: [String: Any], continuingDrag: Bool = false) throws -> (entry: Entry, blocked: [String]) {
         let current = try bindingScope(binding)
-        try current.entry.screen.validateInputScope()
+        try current.entry.screen.validateInputScope(continuingDrag: continuingDrag)
         return current
     }
 
@@ -77,13 +77,16 @@ import ApplicationServices
     }
 
     func capture(
-        binding: [String: Any], maxDimension: Int, retainedCaptures: Set<String>? = nil
+        binding: [String: Any], maxDimension: Int, retainedCaptures: Set<String>? = nil,
+        visualText: Bool = false,
+        confirmRetainedWindow: Bool = false, checkDelivery: @MainActor () throws -> Void
     ) async throws -> [String: Any] {
         let instance = try string(binding["instance"], label: "instance")
         let root = try string(binding["rootWindow"], label: "rootWindow")
         let scope = try string(binding["surface"], label: "surface")
         let interval = CaptureInterval()
         let selected = try directory.windowScope(instance: instance, root: root, surface: scope).surface
+        if confirmRetainedWindow { try directory.requireCurrentCaptureWindow(selected) }
         let scopeBefore = directory.windowScopeEpoch(selected.owner)
         let screen = WindowCapture(sharing: sharing)
         let native = selected.native
@@ -103,27 +106,41 @@ import ApplicationServices
         } else {
             mapping = nil
         }
+        func validateWindowScope() throws {
+            let current = try directory.windowScope(instance: instance, root: root, surface: scope).surface
+            if confirmRetainedWindow { try directory.requireCurrentCaptureWindow(current) }
+        }
+        var attributes: [String: AXRead<CFTypeRef>] = [:]
+        // An explicitly retained capture already needs a stronger current
+        // declaration for this same fixed scope during delivery validation.
+        let declaredWindowID = confirmRetainedWindow ? nil : selected.declaredCaptureWindowID
         let captured = try await screen.captureWindow(
             native?.application ?? selected.owner, target: selected.element, nativeTarget: mapping,
-            maxDimension: maxDimension)
-        // Capture can await the system. Revalidate lifetimes before publishing
-        // its pixels; a title/focus change is not a reason to change the target.
-        _ = try directory.windowScope(instance: instance, root: root, surface: scope)
-        try screen.validate(captured.window)
-        try RequestDiagnostics.checkCancellation()
+            maxDimension: maxDimension, declaredWindowID: declaredWindowID,
+            validateWindowScope: validateWindowScope,
+            validateDelivery: { window, validateOriginalWindow in
+                // Validate the exact window and operation while the sharing
+                // transaction can still roll back an unpublished frame.
+                try screen.validateDelivery(window, collectAttributes: {
+                    if let element = selected.element {
+                        attributes = [
+                            kAXRoleAttribute: AXAccess.read(element, kAXRoleAttribute),
+                            kAXSubroleAttribute: AXAccess.read(element, kAXSubroleAttribute)
+                        ]
+                    }
+                }, validateScope: validateWindowScope, validateOriginalWindow: validateOriginalWindow)
+                try RequestDiagnostics.checkCancellation()
+                try checkDelivery()
+            })
         var imageBinding = binding
         imageBinding["capture"] = captured.image.id
-        let attributes =
-            selected.element.map { element in
-                [
-                    kAXRoleAttribute: AXAccess.read(element, kAXRoleAttribute),
-                    kAXSubroleAttribute: AXAccess.read(element, kAXSubroleAttribute)
-                ]
-            } ?? [:]
-        try RequestDiagnostics.checkCancellation()
         entries[captured.image.id] = Entry(
             binding: imageBinding, surface: selected, screen: screen, mapping: captured.window,
             windowAttributes: attributes)
+        // Start observing this addressed document when its image is bound. A
+        // natural crossing between observation and the first gesture can then
+        // qualify the drag without an earlier SDK click.
+        NativeWindowTrackingRegion.shared.observeDocument(native?.application ?? selected.owner, window: captured.window)
         order.append(captured.image.id)
         if let retainedCaptures {
             // Only already-issued native references can hold mappings alive.
@@ -133,10 +150,16 @@ import ApplicationServices
         let retired = Self.retirements(order, retaining: retainedReferences)
         order.removeAll { retired.contains($0) }
         for id in retired { entries.removeValue(forKey: id) }
+        var image = captured.image.protocolValue(kind: .window, scope: scope)
+        if visualText {
+            image["visualText"] = await CaptureOCR.read(
+                base64: captured.image.png, width: captured.image.width, height: captured.image.height)
+            try RequestDiagnostics.checkCancellation()
+        }
         let frame = captured.window.frame
         var result: [String: Any] = [
             "kind": "capture", "binding": binding, "observed": interval.observation(),
-            "image": captured.image.protocolValue(kind: .window, scope: scope),
+            "image": image,
             "coordinates": [
                 "space": "window-pixels", "origin": "top-left", "nativeSpace": "screen-points",
                 "toNative": [

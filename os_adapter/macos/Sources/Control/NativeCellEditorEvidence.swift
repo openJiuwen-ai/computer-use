@@ -27,6 +27,7 @@ enum NativeCellEditorEvidence {
         let window: Element
         let pid: Int32
         let frame: CGRect
+        let windowOrigin: CGPoint?
         let siblings: [Element]
     }
 
@@ -65,6 +66,7 @@ enum NativeCellEditorEvidence {
 
     static func capture<Element>(
         owner: Node<Element>, table: Node<Element>, region: Node<Element>, window: Element, pid: Int32,
+        windowOrigin: CGPoint? = nil,
         same: (Element, Element) -> Bool
     ) -> Anchor<Element>? {
         guard owner.role == "AXTextField", owner.focused == true, owner.parent.map({ same($0, table.id) }) == true,
@@ -76,6 +78,7 @@ enum NativeCellEditorEvidence {
         else { return nil }
         return Anchor(
             owner: owner.id, table: table.id, region: region.id, window: window, pid: pid, frame: ownerFrame,
+            windowOrigin: windowOrigin,
             siblings: siblings)
     }
 
@@ -97,12 +100,12 @@ enum NativeCellEditorEvidence {
 
     static func prove<Element>(
         _ anchor: Anchor<Element>, owner: Node<Element>, table: Node<Element>, region: Node<Element>,
-        root: Node<Element>, editor: Node<Element>, retained: OwnedEditor<Element>? = nil,
+        root: Node<Element>, editor: Node<Element>, retained: OwnedEditor<Element>? = nil, windowOrigin: CGPoint? = nil,
         same: (Element, Element) -> Bool
     ) -> OwnedEditor<Element>? {
         guard owner.focused == true, table.focused == true, editor.focused == true else { return nil }
         return ownership(anchor, owner: owner, table: table, region: region, root: root, editor: editor,
-                         retained: retained, same: same)
+                         retained: retained, windowOrigin: windowOrigin, same: same)
     }
 
     /// A previously issued active proof can survive temporary loss of keyboard
@@ -118,7 +121,7 @@ enum NativeCellEditorEvidence {
 
     private static func ownership<Element>(
         _ anchor: Anchor<Element>, owner: Node<Element>, table: Node<Element>, region: Node<Element>,
-        root: Node<Element>, editor: Node<Element>, retained: OwnedEditor<Element>?,
+        root: Node<Element>, editor: Node<Element>, retained: OwnedEditor<Element>?, windowOrigin: CGPoint? = nil,
         same: (Element, Element) -> Bool
     ) -> OwnedEditor<Element>? {
         guard same(owner.id, anchor.owner), same(table.id, anchor.table), same(region.id, anchor.region),
@@ -149,7 +152,13 @@ enum NativeCellEditorEvidence {
                 ownerFrame.contains(editorOrigin)
             else { return nil }
         } else {
-            guard frame(owner.frame) == anchor.frame, let rootFrame = frame(root.frame),
+            // AX supplies screen coordinates. Preserve the original cell's position
+            // within its window when that whole window moves after the first down.
+            let translated = anchor.windowOrigin.flatMap { previous in
+                windowOrigin.map { anchor.frame.offsetBy(dx: $0.x - previous.x, dy: $0.y - previous.y) }
+            }
+            guard let ownerFrame = frame(owner.frame), ownerFrame == anchor.frame || ownerFrame == translated,
+                let rootFrame = frame(root.frame),
                 let editorFrame = frame(editor.frame),
                 // AX frames describe screen geometry, not parent clipping.
                 // An existing cell value can require a wider editing root at
@@ -157,7 +166,7 @@ enum NativeCellEditorEvidence {
                 // The complete new selected chain proves ownership. Both
                 // editing origins must still anchor in the original cell, and
                 // the editor must begin in that exact selected root.
-                anchor.frame.contains(rootFrame.origin), anchor.frame.contains(editorFrame.origin),
+                ownerFrame.contains(rootFrame.origin), ownerFrame.contains(editorFrame.origin),
                 rootFrame.contains(editorFrame.origin)
             else { return nil }
         }

@@ -5,7 +5,6 @@
 import json
 import logging
 
-from openjiuwen.core.runner.callback import AbortError
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
 from .history import compact_observations, compact_screenshots, remember_observations
@@ -25,26 +24,22 @@ class ComputerUseRail(AgentRail):
 
     async def before_invoke(self, ctx):
         self._failed_scripts.clear()
-        try:
-            await self._toolkit.check_desktop()
-        except Exception as error:
-            detail = str(error) or type(error).__name__
-            raise AbortError(
-                f"Desktop startup check failed. Check the native backend and desktop session. {detail}"
-            ) from error
+        await self._toolkit.check_desktop()
         compiler = self._toolkit.compiler
         query = ctx.inputs.query
         if compiler is not None and isinstance(query, str) and query.strip():
             source = compiler.begin(ctx.inputs.invocation_id, ctx.inputs.conversation_id, query)
+            preferred = None
             try:
-                request = query.casefold()
-                wants_draft = "草稿" in request or "draft" in request or (
-                    "编译" in request and "函数" in request or "compiled" in request and "function" in request
-                )
-                source.offered = compiler.catalog(include_drafts=wants_draft)
+                preferred = compiler.history.discussed(source.conversation_id)
+                source.can_compile = compiler.history.has_source(source.conversation_id)
+            except OSError:
+                logger.warning("Compile history is unavailable", exc_info=True)
+            try:
+                source.offered = compiler.catalog(query=query, include_drafts=True, preferred=preferred)
+                source.can_compile = source.can_compile or bool(source.offered)
             except (OSError, KeyError, TypeError, ValueError):
-                logger.warning("Published Compile revision is unavailable", exc_info=True)
-            source.can_compile = compiler.latest_source(conversation_id=source.conversation_id) is not None
+                logger.warning("Compile selection is unavailable", exc_info=True)
             ctx.extra["compile_turn_token"] = compiler.turn.set(source)
 
     async def after_invoke(self, ctx):
@@ -53,7 +48,10 @@ class ComputerUseRail(AgentRail):
             compiler = self._toolkit.compiler
             source = compiler.turn.get()
             compiler.turn.reset(token)
-            compiler.finish(source, ctx.inputs.result)
+            try:
+                compiler.finish(source, ctx.inputs.result)
+            except OSError:
+                logger.warning("Could not record this completed task for Compile", exc_info=True)
 
     async def after_tool_call(self, ctx):
         inputs = ctx.inputs
@@ -62,9 +60,6 @@ class ComputerUseRail(AgentRail):
         # Tool callbacks inherit the active turn from the outer DeepAgent.
         compiler = self._toolkit.compiler
         source = compiler.turn.get() if compiler is not None else None
-        if source is not None and inputs.tool_name in ("computer_use", "route_task", "run_compiled", "compile_task"):
-            source.offered = None
-            source.can_compile = False
         if source is not None and inputs.tool_name in ("compile_task", "run_compiled"):
             result = inputs.tool_result
             data = getattr(result, "data", None)
@@ -138,14 +133,19 @@ class ComputerUseRail(AgentRail):
                     tool = tool.model_copy(
                         update={
                             "description": (
-                                "Call this first when the entire request matches an entry in the catalog. "
-                                "Supply the current task's inputs. Set reply_language for the Calc profile. "
-                                "Use a ready_to_validate entry only when the user explicitly asks to run the "
-                                "draft on a new task. Never use it to re-run the original task as a test.\n"
+                                "These methods operate the application GUI through the desktop SDK and verify "
+                                "their results. Prefer a matching method for a requested GUI action over scripting "
+                                "the same steps again. Respect requests for a specific procedure. Bind the current "
+                                "arguments. For part of a task, choose scope=subtask and continue the remaining work. "
+                                "For drafts that change the desktop, run only for a "
+                                "new requested action. A request to validate alone does not repeat an earlier write. "
+                                "Invoke methods through this tool to preserve their version and verification.\n"
                                 + json.dumps(source.offered, ensure_ascii=False)
                             )
                         }
                     )
+                    offered.insert(0, tool)
+                    continue
                 offered.append(tool)
             ctx.inputs.tools = offered
         if ctx.context is None:

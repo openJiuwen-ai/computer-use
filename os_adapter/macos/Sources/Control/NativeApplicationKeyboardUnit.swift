@@ -128,7 +128,7 @@ import ApplicationServices
                 command.key, delivery: .process(recipient), validate: {
                     try context.boundary.checkConditions()
                     try unit.requireCurrent(command)
-                }, onDispatch: context.boundary.markDispatchInFlight, onPosted: context.receipt.recordAccepted,
+                }, onDispatch: context.boundary.markDispatchCheckingReceiver, onPosted: context.receipt.recordAccepted,
                 onCleanupUnknown: context.receipt.recordCleanupUnknown)
             context.receipt.detail = "Command keys dispatched to the original application; effect unconfirmed."
             return false

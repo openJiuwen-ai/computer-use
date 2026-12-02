@@ -14,24 +14,13 @@ namespace ComputerUse.Windows
             NativeKeyboardState CharacterWritable(Request r)
             {
                 var facts = new NativeKeyboardState();
-                var currentRole =
-                    NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r) as ControlType;
-                facts.Role = currentRole == null ? null : currentRole.ProgrammaticName;
                 facts.Enabled = NativeUiaBoundary.Property(element, AutomationElement.IsEnabledProperty, r) as bool ? ;
                 ReadTextCapability(element, facts, r, false);
-                if (facts.Role != "ControlType.Edit" || facts.Enabled != true || facts.TextWritable != true)
+                if (facts.Enabled != true || facts.TextWritable != true)
                     throw new Failure(
                         "input_unavailable",
                         "the actual native character recipient no longer declares an enabled writable Edit");
                 return facts;
-            }
-            NativeCharacterClassEvidence CharacterClassEvidence(Request r)
-            {
-                var evidence = NativeCharacterWin32.ClassEvidence(focus);
-                r.Check();
-                evidence.Framework =
-                    NativeUiaBoundary.Property(element, AutomationElement.FrameworkIdProperty, r) as string;
-                return evidence;
             }
             public NativeTextDelivery SelectTextDelivery(Request r)
             {
@@ -41,19 +30,18 @@ namespace ComputerUse.Windows
                 string reason = "receiver is virtual, composite, rich, or not an Edit";
                 try
                 {
-                    if (element != null && target.Editor == null && role == ControlType.Edit && !RichMultiline &&
-                        SupportsDispatchSampling)
+                    IntPtr raw = element == null || !SupportsDispatchSampling ? IntPtr.Zero : RawWindow(r);
+                    if (raw != IntPtr.Zero && raw == focus)
                     {
-                        var resolution = NativeCharacterClasses.Read(() => CharacterClassEvidence(r), r);
+                        var resolution = NativeCharacterClasses.Read(() => NativeCharacterWin32.ClassEvidence(focus, r), r);
                         if (resolution.Error is ElementNotAvailableException)
                             throw resolution.Error;
                         reason = resolution.Reason;
                         var family = resolution.Family;
                         if (family != null)
                         {
-                            IntPtr raw = RawWindow(r);
                             reason = "exact HWND, raw leaf or standalone root ancestry not confirmed";
-                            if (raw != IntPtr.Zero && raw == focus && IsLeaf(r) && StandaloneCharacterEdit(r))
+                            if (IsLeaf(r) && StandaloneCharacterEdit(r))
                             {
                                 NativeCharacterWin32.RequireWritable(focus, target.Window.Native.Handle, family);
                                 var writable = CharacterWritable(r);
@@ -69,7 +57,7 @@ namespace ComputerUse.Windows
                                     r.Check();
                                     directedCharacters =
                                         NativeCharacterEligibility.Eligible(new NativeCharacterEvidence {
-                                            Role = role.ProgrammaticName, Runtime = runtime, HwndRuntime = hwndRuntime,
+                                            Runtime = runtime, HwndRuntime = hwndRuntime,
                                             RawWindow = raw, NativeFocus = focus, Composite = false, SameElement = same,
                                             Leaf = true, Standalone = true, Unicode = true, KnownEditFamily = true,
                                             Enabled = writable.Enabled, Writable = writable.TextWritable,
@@ -100,13 +88,13 @@ namespace ComputerUse.Windows
                 }
                 characterSelected = true;
                 NativeTextDispatchTiming.CharacterStrategy(directedCharacters, reason,
-                                                           characterFamily == null ? null : characterFamily.Kind);
+                                                           characterFamily == null ? null : "nativeEdit");
                 return directedCharacters ? NativeTextDelivery.DirectedCharacters : NativeTextDelivery.KeyboardInput;
             }
             public void ValidateClassFamily(Request r)
             {
                 r.Check();
-                NativeCharacterClasses.RequireCurrent(characterFamily, CharacterClassEvidence(r));
+                NativeCharacterClasses.RequireCurrent(characterFamily, NativeCharacterWin32.ClassEvidence(focus, r));
                 r.Check();
             }
             bool StandaloneCharacterEdit(Request r)
@@ -137,15 +125,14 @@ namespace ComputerUse.Windows
                             return null;
                         string identity = NativeReadStore.Runtime(current);
                         r.Check();
-                        var ancestorRole = NativeUiaBoundary.Property(current, AutomationElement.ControlTypeProperty, r)
-                                               as ControlType;
                         bool rootMatch =
                             handle == target.Window.Native.Handle && identity == rootRuntime &&
                             UiaClient.Call(() => UiaClient.Current.CompareElements(current.Native, root.Native)) != 0;
                         r.Check();
                         return new NativeCharacterAncestor {
-                            Identity = identity, Role = ancestorRole == null ? null : ancestorRole.ProgrammaticName,
-                            Within = true, Root = rootMatch
+                            Identity = identity, Within = true, Root = rootMatch,
+                            Transparent = !rootMatch && Layout(current, NativeUiaBoundary.Property(
+                                current, AutomationElement.ControlTypeProperty, r) as ControlType, r)
                         };
                     },
                     r);

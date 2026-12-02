@@ -68,7 +68,7 @@ def _compiled_call(parameters):
     function = message["tool_calls"][0]["function"]
     function.update(
         name="run_compiled",
-        arguments=json.dumps({"program_id": calc.ID, "parameters": parameters, "reply_language": "en"}),
+        arguments=json.dumps({"program_id": calc.ID, "parameters": parameters, "reply_language": "en", "scope": "whole_task"}),
     )
     return message
 

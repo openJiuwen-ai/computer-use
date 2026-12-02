@@ -3,27 +3,52 @@
 import asyncio
 import hashlib
 import json
+import os
+import plistlib
 import runpy
 import subprocess
 import sys
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import pytest
 import setuptools
 from computer_use import paths
 from computer_use.errors import ComputerUseError
+from computer_use.native import desktop_probe
 from computer_use.native.connection import Connection
 from computer_use_native_tools import native
 
-MAC_DRIVER = "os_adapter/macos/.build/ComputerUseDriver.app/Contents/MacOS/computer-use-driver"
+MAC_DRIVER = "os_adapter/macos/.build/Jiuwen CUA.app/Contents/MacOS/computer-use-driver"
 MAC_TAG = "macosx_14_0_arm64"
 WINDOWS_DRIVER = "os_adapter/windows/.build/computer-use-driver.exe"
 LINUX_WHEEL = "os_adapter/linux/.build/openjiuwen_computeruse_linux-0.0.1-py3-none-any.whl"
 LINUX_LOCK = "os_adapter/linux/requirements.lock"
 ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "a" * 40
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Renders the bundle icon with macOS tools.")
+def test_macos_bundle_embeds_the_pointer_icon(tmp_path):
+    asset = Path("os_adapter/macos/Resources/AppIcon.icns")
+    (tmp_path / asset).parent.mkdir(parents=True)
+    (tmp_path / asset).write_bytes((ROOT / asset).read_bytes())
+    bundle = (tmp_path / MAC_DRIVER).parents[2]
+    (bundle / "Contents").mkdir(parents=True)
+    os.utime(bundle, (1, 1))
+    binary = tmp_path / "driver"
+    binary.write_bytes(Path("/usr/bin/true").read_bytes())
+    binary.chmod(0o755)
+
+    contents = native._bundle_macos_driver(tmp_path, binary).parents[1]
+    assert bundle.stat().st_mtime > 1
+    metadata = plistlib.loads((contents / "Info.plist").read_bytes())
+    icon = contents / "Resources" / metadata["CFBundleIconFile"]
+    assert metadata["CFBundleIdentifier"] == "com.openjiuwen.cua"
+    assert icon.read_bytes() == (ROOT / asset).read_bytes()
 
 
 @pytest.fixture
@@ -56,6 +81,107 @@ def test_platform_wheel_uses_cached_driver_without_compiling(installed, monkeypa
     assert cached.is_relative_to(home)
     assert cached.is_file()
     assert native.build_native() == cached
+
+
+def test_windows_frozen_app_uses_its_driver_when_user_cache_is_inaccessible(installed, monkeypatch):
+    resources, _ = installed
+    executable = resources / WINDOWS_DRIVER
+    executable.parent.mkdir(parents=True)
+    for name in (executable.name, "computer-use-capture.exe", "Interop.NativeUIA.dll"):
+        executable.with_name(name).touch()
+    app = resources.parents[2] / "app.exe"
+    monkeypatch.setattr(paths, "sys", SimpleNamespace(platform="win32", frozen=True, executable=str(app)))
+
+    def inaccessible_home(cls):
+        raise PermissionError("User runtime cache is inaccessible")
+
+    monkeypatch.setattr(Path, "home", classmethod(inaccessible_home))
+    assert paths.native_driver() == {"command": str(executable.resolve()), "args": []}
+
+
+@pytest.mark.parametrize(
+    ("inside_bundle", "resigned", "use_bundled"),
+    [
+        pytest.param(True, True, True, id="signed-extraction"),
+        pytest.param(False, True, False, id="changed-hash-outside-bundle"),
+        pytest.param(False, False, True, id="verified-outside-bundle"),
+    ],
+)
+def test_windows_frozen_long_cache_checks_bundle_directory(installed, monkeypatch, inside_bundle, resigned, use_bundled):
+    resources, home = installed
+    driver = resources / WINDOWS_DRIVER
+    driver.parent.mkdir(parents=True)
+    driver_files = ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")
+    manifest = {"format": 1, "target": "windows-x86_64", "protocol": native.NATIVE_PROTOCOL_VERSION, "files": {}}
+    for name in driver_files:
+        path = driver.with_name(name)
+        path.write_bytes(b"driver")
+        manifest["files"][path.relative_to(resources).as_posix()] = {"sha256": hashlib.sha256(b"driver").hexdigest()}
+    (resources / "backend.json").write_text(json.dumps(manifest), encoding="utf-8")
+    if resigned:
+        driver.write_bytes(b"signed driver")
+
+    unpacked = resources.parents[1] if inside_bundle else resources.parents[2] / "_MEI"
+    app = resources.parents[2] / "app" / "host.exe"
+    monkeypatch.setattr(
+        paths, "sys", SimpleNamespace(platform="win32", frozen=True, executable=str(app), _MEIPASS=str(unpacked)),
+    )
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home / ("long-profile-" * 17)))
+    cache = paths._installed_runtime_target(resources)
+    assert not paths._windows_executables_fit(cache / paths._WINDOWS_BUILD)
+    assert paths._windows_executables_fit(driver.parent)
+    resolve_cache = Mock(return_value=cache)
+    monkeypatch.setattr(paths, "repository_root", resolve_cache)
+
+    expected = driver.resolve() if use_bundled else cache / WINDOWS_DRIVER
+    assert paths.native_driver() == {"command": str(expected), "args": []}
+    assert resolve_cache.call_count == (0 if use_bundled else 1)
+
+
+@pytest.mark.parametrize(("prompt", "granted"), [(False, False), (True, False), (True, True)])
+def test_macos_permissions_open_the_same_apps_guide(tmp_path, monkeypatch, caplog, prompt, granted):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(paths, "repository_root", lambda: tmp_path)
+    executable = tmp_path / MAC_DRIVER
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    status = {"accessibility": True, "screenCapture": granted, "input": True, "executable": str(executable)}
+    actions = []
+
+    def launch(command, **kwargs):
+        assert command[0] == "/usr/bin/open"
+        assert Path(command[command.index("-a") + 1]) == executable.parents[2].resolve()
+        action = command[-1]
+        assert command[-2] == "--args"
+        if action == "--check-permissions":
+            assert "-W" in command
+            Path(command[command.index("--stdout") + 1]).write_text(json.dumps(status), encoding="utf-8")
+        else:
+            assert action == "--permission-guide"
+            assert "-W" not in command
+        actions.append(action)
+        return subprocess.CompletedProcess(command, 0, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    assert native.permissions(["--request"] if prompt else []) == (0 if granted else 1)
+    assert actions == ["--check-permissions"] + (["--permission-guide"] if prompt and not granted else [])
+    if not granted:
+        assert "⇧⌘G" in caplog.text
+        assert str(executable.parents[2]) in caplog.text
+
+
+def test_installed_wheel_reports_rust_source_failure(installed, monkeypatch):
+    resources, _ = installed
+    monkeypatch.setattr(sys, "platform", "darwin")
+    (resources / "backend.json").write_text("{}", encoding="utf-8")
+    driver = resources / MAC_DRIVER
+    driver.parent.mkdir(parents=True)
+    driver.touch()
+    status = resources.parent / "interaction/read/accessibility/_ax_read_status.json"
+    status.parent.mkdir(parents=True)
+    status.write_text('{"reason":"native_build_failed"}', encoding="utf-8")
+
+    assert paths.installed_backend_unavailable_reason() == "native_build_failed"
 
 
 def test_linux_platform_wheel_prepares_venv_outside_site_packages(installed, monkeypatch):
@@ -232,6 +358,54 @@ def test_source_build_includes_backend_or_status_in_manifest(tmp_path, monkeypat
         assert json.loads((resources / files[0]).read_bytes()) == {"reason": "unsupported_platform"}
 
 
+@pytest.mark.parametrize("driver_available", [True, False])
+def test_windows_source_wheel_only_bundles_runtime_files(
+    tmp_path, monkeypatch, source_builder, installed, driver_available,
+):
+    driver_files = (
+        WINDOWS_DRIVER,
+        "os_adapter/windows/.build/computer-use-capture.exe",
+        "os_adapter/windows/.build/Interop.NativeUIA.dll",
+    )
+    payload = {
+        "format": 1,
+        "target": "windows-x86_64",
+        "protocol": native.NATIVE_PROTOCOL_VERSION,
+        "files": {name: {"sha256": hashlib.sha256(b"driver").hexdigest(), "mode": 0o755} for name in driver_files},
+    }
+
+    def build(command, **_):
+        if not driver_available:
+            raise subprocess.CalledProcessError(1, command)
+        stage = Path(command[-2])
+        for name in driver_files:
+            path = stage / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"driver")
+        (stage / "backend.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    monkeypatch.setattr(subprocess, "run", build)
+    command = source_builder["BuildWithResources"](setuptools.Distribution({"packages": []}))
+    command.build_lib = str(tmp_path / "build")
+    command.native_platform = "win_amd64"
+    command.ensure_finalized()
+    command.run()
+
+    resources = Path(command.build_lib) / "computer_use/_resources"
+    expected = {"backend.json", *driver_files} if driver_available else {"backend-status.json"}
+    assert {path.relative_to(resources).as_posix() for path in resources.rglob("*") if path.is_file()} == (
+        expected | {"manifest.json"}
+    )
+    assert set(json.loads((resources / "manifest.json").read_bytes())) == expected
+    if driver_available:
+        _, home = installed
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(paths, "__file__", str(resources.parent / "paths.py"))
+        assert paths.repository_root() == resources.resolve()
+        assert paths.native_driver()["command"] == str((resources / WINDOWS_DRIVER).resolve())
+        assert not home.exists()
+
+
 @pytest.mark.parametrize(("reason", "detail", "code"), [
     ("native_build_failed", "could not be built during installation", "execution_failed"),
     ("unsupported_platform", "is unavailable on this operating system or architecture", "unsupported_operation"),
@@ -257,6 +431,7 @@ def test_unavailable_source_wheel_explains_startup_failure(installed, monkeypatc
 def test_installed_backend_check_requires_driver_resources(installed, monkeypatch, system, files):
     resources, home = installed
     monkeypatch.setattr(sys, "platform", system)
+    monkeypatch.setattr(paths, "_linux_desktop_unavailable_reason", lambda: None)
     (resources / "backend.json").write_text("{}", encoding="utf-8")
     assert paths.installed_backend_unavailable_reason() == "backend_missing"
     for name in files:
@@ -265,6 +440,88 @@ def test_installed_backend_check_requires_driver_resources(installed, monkeypatc
         path.touch()
     assert paths.installed_backend_unavailable_reason() is None
     assert not home.exists()
+
+
+def test_linux_installed_driver_reports_missing_desktop_without_preparing_runtime(installed, monkeypatch):
+    resources, home = installed
+    monkeypatch.setattr(sys, "platform", "linux")
+    for name in ("DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS"):
+        monkeypatch.delenv(name, raising=False)
+    (resources / "backend.json").write_text("{}", encoding="utf-8")
+    driver = resources / paths.LINUX_RUNTIME / "__main__.py"
+    driver.parent.mkdir(parents=True)
+    driver.touch()
+
+    assert paths.installed_backend_unavailable_reason() == "backend_missing"
+    assert driver.is_file()
+    assert not (resources / "backend-status.json").exists()
+    assert not home.exists()
+
+
+@pytest.mark.parametrize(("x11_available", "wayland_available"), [(True, False), (False, True), (False, False)])
+def test_linux_desktop_checks_both_displays(monkeypatch, x11_available, wayland_available):
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(desktop_probe, "_display_reachable", lambda *, wayland: (
+        wayland_available if wayland else x11_available
+    ))
+    monkeypatch.setattr(desktop_probe, "_accessibility_reachable", lambda: False)
+
+    assert desktop_probe.desktop_available() is (x11_available or wayland_available)
+
+
+def test_linux_display_with_missing_library_symbol_is_unavailable(monkeypatch):
+    library = SimpleNamespace(wl_display_connect=Mock(return_value=1), wl_display_disconnect=Mock())
+    monkeypatch.setattr(desktop_probe.ctypes, "CDLL", lambda _: library)
+
+    assert desktop_probe._display_reachable(wayland=True) is False
+    library.wl_display_connect.assert_not_called()
+
+
+@pytest.mark.parametrize(("editable", "probe_code", "reason", "diagnostic"), [
+    (True, "", None, ""),
+    (False, "", None, ""),
+    (False, "raise SystemExit(3)", "backend_missing", ""),
+    (False, "raise RuntimeError('probe crashed')", "backend_missing", "probe crashed"),
+])
+def test_linux_backend_distinguishes_desktop_absence_and_probe_failure(
+    installed, monkeypatch, caplog, editable, probe_code, reason, diagnostic,
+):
+    resources, home = installed
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("COMPUTER_USE_PYTHON", sys.executable)
+    probe = resources.parent / "native/desktop_probe.py"
+    probe.parent.mkdir()
+    probe.write_text(probe_code, encoding="utf-8")
+    if editable:
+        monkeypatch.setattr(paths, "checkout_root", lambda: resources.parent.parent)
+    else:
+        (resources / "backend.json").write_text("{}", encoding="utf-8")
+        driver = resources / paths.LINUX_RUNTIME / "__main__.py"
+        driver.parent.mkdir(parents=True)
+        driver.touch()
+
+    assert paths.installed_backend_unavailable_reason() == reason
+    if diagnostic:
+        assert diagnostic in caplog.text
+    else:
+        assert not caplog.records
+    assert not home.exists()
+
+
+def test_linux_desktop_probe_timeout_reports_unavailable(monkeypatch, caplog, tmp_path):
+    monkeypatch.setattr(paths, "checkout_root", lambda: tmp_path)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("COMPUTER_USE_PYTHON", sys.executable)
+
+    def expire(command, *, timeout, **_):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", expire)
+    assert paths.installed_backend_unavailable_reason() == "backend_missing"
+    assert "Linux desktop availability probe timed out" in caplog.text
 
 
 @pytest.fixture
@@ -325,19 +582,30 @@ def test_rejects_mismatched_backend(distribution, linux_backend, overrides, mess
 @pytest.mark.parametrize(
     ("tag", "message"),
     [
-        ("py3-none-any", "wrong platform tag"),
-        ("py3-none-linux_x86_64", "unexpected backend files"),
+        ("cp311-cp311-any", "wrong platform tag"),
+        ("cp311-cp311-linux_x86_64", "unexpected backend files"),
     ],
 )
 def test_assembly_rejects_invalid_built_wheel(distribution, linux_backend, tmp_path, monkeypatch, tag, message):
+    from computer_use_native_tools import sdk_native
+
     staging = tmp_path / "staging"
+    backend = linux_backend()
+    engine = sdk_native.BUILD["build_for"]("linux-x86_64", "cp311")
+    extension = tmp_path / engine.filename
+    extension.write_bytes(b"read engine fixture")
+    notice = sdk_native.BUILD["notice_path"](extension)
+    notice.parent.mkdir()
+    notice.write_bytes(b"generated third-party license fixture")
+    engine_archive = backend.with_name(sdk_native.artifact_name(ROOT, "linux-x86_64", "cp311") + ".zip")
+    sdk_native.write_archive(ROOT, engine, extension, engine_archive)
 
     def build(*_args, **_kwargs):
-        wheel = staging / "openjiuwen_computeruse-0.0.1-py3-none-linux_x86_64.whl"
+        wheel = staging / "openjiuwen_computeruse-0.0.1-cp311-cp311-linux_x86_64.whl"
         with ZipFile(wheel, "w") as archive:
             archive.writestr("openjiuwen_computeruse-0.0.1.dist-info/WHEEL", f"Tag: {tag}\n")
             archive.writestr("openjiuwen_computeruse-0.0.1.dist-info/METADATA", "Version: 0.0.1\n")
 
     monkeypatch.setattr(distribution.subprocess, "run", build)
     with pytest.raises(ValueError, match=message):
-        distribution._assemble_platform(ROOT, linux_backend(), staging, "linux-x86_64")
+        distribution._assemble_platform(ROOT, backend, staging, "linux-x86_64")

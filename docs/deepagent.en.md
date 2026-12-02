@@ -6,21 +6,7 @@ Integrate Computer Use DeepAgent into an application, or add its desktop tools t
 
 ## 1. Prepare the environment
 
-Install Python 3.11, 3.12 or 3.13 and `uv`. Build and run the desktop operation service on the computer whose desktop it will operate.
-
-Prepare the native dependencies on the computer whose desktop you will operate:
-
-| Platform | Requirements |
-| --- | --- |
-| macOS | macOS 14 or later, an Xcode toolchain with Swift 6, Accessibility and Screen Recording permissions. |
-| Windows | Windows x64 with .NET Framework 4.8 and its C# compiler; window capture requires Windows 10 1903 or later. |
-| Linux | A graphical desktop session with AT-SPI and PyGObject. Use X11 for screenshots and mouse input. |
-
-On Debian or Ubuntu, install the Linux system dependencies first:
-
-```bash
-sudo apt install python3-gi python3-venv gir1.2-atspi-2.0 libx11-6 libxkbcommon0
-```
+Follow the [source build guide](build-from-source.en.md) to set up Rust, the platform tools, and desktop permissions. DeepAgent uses Python 3.11–3.13; the commands below use 3.12.
 
 ## 2. Install from source and build the backend
 
@@ -35,11 +21,9 @@ The SDK, MCP and Agent code are installed in editable mode into the checkout's `
 Build or prepare the native backend, then check desktop access:
 
 ```bash
-uv run --no-dev --extra agent computer-use-build
-uv run --no-dev --extra agent computer-use-permissions
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
 ```
-
-On macOS, use `uv run --no-dev --extra agent computer-use-permissions --request` to request missing permissions. Approve them in **System Settings → Privacy & Security**, then run the check again. Run the commands from the same terminal or host connection that will launch the SDK or its MCP adapter.
 
 ## 3. Create a desktop agent
 
@@ -80,7 +64,7 @@ asyncio.run(main())
 Save the complete example above as `desktop_agent.py` and run it from the source checkout:
 
 ```bash
-uv run --no-dev --extra agent python desktop_agent.py
+uv run --python 3.12 --no-sync python desktop_agent.py
 ```
 
 First check application enumeration, then use the streaming call to inspect actual window text and screenshots. Enumeration only verifies local backend calls; desktop access also requires the relevant permissions and successful observations.
@@ -121,21 +105,21 @@ async def run(model):
 
 ## 5. Run directly with the CLI
 
-The same agent can also run from the CLI. First run `uv run --extra agent computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.json`. Start a conversation or pass a task to execute once:
+The same agent can also run from the CLI. First run `uv run --python 3.12 --no-sync computer-use-agent --init-config` and fill in `model`, `provider`, `api_base` and `api_key` in `~/.computer-use/agent/config.json`. Start a conversation or pass a task to execute once:
 
 ```bash
-uv run --extra agent computer-use-agent
-uv run --extra agent computer-use-agent "Open the meeting scheduling form and stop before submitting"
+uv run --python 3.12 --no-sync computer-use-agent
+uv run --python 3.12 --no-sync computer-use-agent "Open the meeting scheduling form and stop before submitting"
 ```
 
-Run `uv run --extra agent computer-use-agent --help` for CLI options.
+Run `uv run --python 3.12 --no-sync computer-use-agent --help` for CLI options.
 
 The model's history retains screenshots by observation scope. An identical screenshot reuses the existing image for
 that scope, preserving its pixels and coordinates. Text history folds identical full trees and retains distinct
 baselines, diffs, and action receipts.
 
-Before its first model request, the Agent lists applications once to check the MCP and native backend. For routing-only
-or headless use, pass `--no-desktop-check` or set `AgentConfig(check_desktop=False)`.
+The Agent discovers applications on demand. Pass `--desktop-check` or set `AgentConfig(check_desktop=True)` for an
+additional catalogue diagnostic before the first model request. Failures are reported and the Agent can continue.
 
 Pass `--pause-on-user-input` or set `AgentConfig(pause_on_user_input=True)` to hold desktop dispatch when recent mouse
 or keyboard activity is detected. After the desktop becomes idle, the Agent is prompted to observe again. The held
@@ -144,8 +128,42 @@ local session idle time on [macOS Core Graphics](https://developer.apple.com/doc
 [Windows GetLastInputInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo), and
 the [X11 Screen Saver Extension](https://www.x.org/releases/X11R7.7/doc/scrnsaverproto/saver.pdf).
 
-## 6. Update the source
+## 6. Compile an application method
 
-After changing Python source, restart the host application or recreate the Agent/Toolkit session. After dependency or entry-point changes, rerun `uv sync --no-dev --extra agent` in the checkout and update the host project dependencies. After native backend changes, run `uv run --no-dev --extra agent computer-use-build`, then restart the session.
+Run `uv run --extra agent --extra compile computer-use-agent` with a configured model and local desktop backend.
+On macOS, ask “Use Calculator to add 17 and 25 and report the display.” After the task, ask “Compile that operation.”
+Then request a different calculation, such as 83 + 19. A write method can remain a draft until a newly requested
+operation verifies it. Published methods are discoverable in later conversations. Use `--conversation-id <name>`
+to continue a Compile discussion across CLI restarts, or `/compile <task ID>` to select a recorded task.
+
+The library defaults to `~/.computer-use/agent/compile`. Set `compile_dir` to choose another location.
+Add that directory to `PYTHONPATH` to import published methods in a Python process with the SDK installed:
+
+```python
+from computer_use import Computer
+from compiled_apps.calculator import Calculator
+
+with Computer() as computer:
+    value = Calculator(computer).calculate(left=83, operator="+", right=19)
+```
+
+Each method resolves the current target and verifies the observed result for this invocation. Adding another
+method, such as `read_display()`, preserves existing methods. For LibreOffice Calc, ask to change the decimal
+format of a numeric range in an open local `.xlsx` file and save it. Supply the absolute path, exact worksheet
+name, range and precision. Compilation reads back the workbook and checks changed parameters and a missing sheet
+on disposable fixtures. The published `calc.format_number_range` method can also satisfy one part of a longer task.
+
+Run the paired benchmark with `uv run --extra agent --extra compile python -m scripts.evaluation.compile_benchmark
+--pairs 4 --output outputs/compile-benchmark` (one command). It measures compilation separately, alternates the
+baseline and compiled arms, and checks the saved workbook and the requested answer. The summary reports provider
+tokens, native commands, latency and break-even repeats. Disable the feature with `compile_enabled=false`.
+
+To measure a user who has already selected the cells, use `--pairs 2 --preselected --max-iterations 40` and a fresh
+`--output` directory. The benchmark verifies the selection in the Calc window before timing each arm. One pair
+requests formatting alone. The other also asks the agent to read a batch identifier.
+
+## 7. Update the source
+
+Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver. If the host project uses a separate environment, update its installation too. Then restart the application or recreate the Agent/Toolkit session.
 
 See the [MCP interface reference](mcp.en.md#4-interface-reference) for engine calls and observations, and the [packaging guide](../PACKAGING.md) for development packages.

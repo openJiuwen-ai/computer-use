@@ -10,7 +10,7 @@ persistent action identities. Resolve the exact declared name again at dispatch.
 from copy import deepcopy
 
 from computer_use_linux.contracts.protocol import Failure, fields, integer, require, string
-from computer_use_linux.control.action.support import action_matches
+from computer_use_linux.control.action.support import action_matches, equivalent_action
 from computer_use_linux.control.native_target import NativeTarget
 
 
@@ -64,6 +64,8 @@ class NativeAction:
         complete = catalogue["state"] == "complete"
         primitives = []
         if complete:
+            menu = operation.action_intent_offers and operation.intent["kind"] == "openMenu"
+            menu_name = equivalent_action("openMenu", role, [a["name"] for a in catalogue["items"]]) if menu else None
             for action in catalogue["items"]:
                 selected = dict(name=action["name"])
                 if "description" in action and "descriptionStatus" not in action:
@@ -79,6 +81,7 @@ class NativeAction:
                 )
                 usable = (
                     not pointer_only
+                    and (not menu or action["name"] == menu_name)
                     and (match_by != "description" or "description" in identity)
                     and len(action_matches(catalogue, identity, match_by=match_by)) == 1
                 )
@@ -92,6 +95,7 @@ class NativeAction:
                     usable=usable,
                     matchBy=match_by,
                     roleRequired=not explicit,
+                    menu=menu,
                 )
                 # Preserve ambiguous declarations as unsupported facts. Dropping
                 # them would falsely tell Python that a primary action is absent.
@@ -106,6 +110,7 @@ class NativeAction:
                         pending=[] if enabled else ["enabled"],
                         backgroundPreparation="no",
                         action=selected,
+                        **({"satisfiesIntent": "openMenu"} if menu and usable else {}),
                     )
                 )
         return self.target.context(target, within, primitives, enabled, role, actions_complete=complete)

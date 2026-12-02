@@ -1,0 +1,232 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Captured window content, read bounds and exact source bindings."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.content import prefer_earlier_budget_capture
+from computer_use.interaction.read.model import AppObservation
+from computer_use.interaction.read.presentation.content import DisplayText, template
+from computer_use.native.contracts import Binding
+from computer_use.native.scopes import window_binding
+from computer_use.session.interfaces import WindowIdentity
+
+from .collection import CollectionPlan
+from .related import RelatedRead
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from computer_use.interaction.controller import SessionController
+    from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
+    from computer_use.interaction.read.acquisition.images.capture import WindowImage
+    from computer_use.interaction.read.acquisition.menus.query import MenuRead
+    from computer_use.interaction.records import UIHandle
+    from computer_use.protocol.png import PNG
+    from computer_use.protocol.records import NativeDirectory, SurfaceInfo
+
+
+@dataclass
+class WindowPart:
+    """Facts, pixels, and menus collected for one member of an interface scope.
+
+    Attributes:
+        target: Original native acquisition and execution binding.
+        display_identity: Confirmed member identity when the native binding is anchored at its parent.
+        tree: Semantic snapshot with retained native facts and display-reference bindings.
+        image: Captured pixels and their original coordinate/identity metadata, when available.
+        menus: Menu snapshots collected for the same application scope.
+        gaps: Explicit collection failures or omissions retained in the observation.
+        source: Full application observation used to construct this window part, when available.
+        snapshots_numbered: Whether tree and menu refs may be registered and publicly presented.
+        local_detail: A bounded element capture whose query root remains the window.
+    """
+
+    target: Binding
+    tree: ReadSnapshot | None = None
+    image: WindowImage | None = None
+    menus: MenuRead | None = None
+    gaps: tuple[ObservationGap, ...] = ()
+    source: AppObservation | None = None
+    image_directory: NativeDirectory | None = None
+    snapshots_numbered: bool = True
+    display_identity: WindowIdentity | None = None
+    local_detail: bool = False
+
+    @property
+    def identity(self) -> WindowIdentity:
+        """The display member does not change the native binding."""
+        return self.display_identity or WindowIdentity(
+            self.target.root_window, self.target.surface, self.target.instance,
+        )
+
+
+def _gap_line(gap: ObservationGap, *, concise: bool = False) -> DisplayText:
+    """Present the component and its observed collection gap."""
+    if concise and gap.component == "directory" and gap.code == "observation_incomplete":
+        return template("Directory incomplete: {0}.", gap.detail)
+    return template("{0}: {1}: {2}", gap.component, gap.code, gap.detail)
+
+
+_SELECTED_ITEM_GAP = ObservationGap(
+    "tree", "observation_incomplete", "Selected item observed. Other window content was not expanded.",
+)
+
+
+def _part_gap_lines(
+    part: WindowPart, directory: NativeDirectory, reported: set[str], *, window_ref: int | None = None,
+) -> Iterator[DisplayText]:
+    """Describe the captured scope and refer to the already published window alias."""
+    original = part.source.directory if part.source is not None else None
+    same_application = original is not None and (
+        original["session"], original["application"]
+    ) == (directory["session"], directory["application"])
+    for gap in part.gaps:
+        if gap == _SELECTED_ITEM_GAP and window_ref is not None:
+            yield template(
+                "AX scope: selected item only. For current content elsewhere in this window, use app.read(window={0}).",
+                window_ref,
+            )
+            continue
+        if same_application and gap.component == "directory" and gap.code == "observation_incomplete":
+            if gap.detail in reported:
+                continue
+            reported.add(gap.detail)
+        yield _gap_line(gap, concise=True)
+
+
+def _collection_gap(component: str, error: Exception) -> ObservationGap:
+    return ObservationGap(
+        component,
+        error.code if isinstance(error, ComputerUseError) else "observation_incomplete",
+        error.detail if isinstance(error, ComputerUseError) else str(error) or type(error).__name__,
+    )
+
+
+def remember(controller: SessionController, ui: UIHandle, part: WindowPart) -> None:
+    """Retain snapshots and native bindings for the observed interface windows.
+
+    Args:
+        controller: Session service owner; this dependency does not create another execution
+            route.
+        ui: App or request scope whose instance and observation bounds constrain the operation.
+    """
+    # The pipeline shares retained bindings with their owning service.
+    # pylint: disable-next=protected-access
+    instance = ui._instance
+    identity = part.identity
+    window = identity.window
+    item = instance.members.get(window)
+    if item is None or WindowIdentity.of(item) != identity:
+        return
+    owner = instance.owners[window]
+    state = controller.state(owner)
+    previous = state.query_target
+    same_window = previous is not None and (
+        previous.session,
+        previous.instance,
+        previous.root_window,
+        previous.surface,
+    ) == (part.target.session, part.target.instance, part.target.root_window, part.target.surface)
+    # Visual directory collection deliberately omits AX roots. That absence
+    # does not invalidate an already observed query binding for this exact
+    # native window; lookup still validates its node when it is used.
+    if part.target.node is not None or not same_window:
+        state.query_target = member_target(instance, item) if part.local_detail else part.target
+    if part.tree is not None or not same_window:
+        state.query_snapshot = part.tree
+    state.query_scope_kind = "window"
+    # The interface branch reconciles membership itself; an old current-modal
+    # observation must not retarget a fixed member during a semantic lookup.
+    state.selection, state.observation = None, None
+    if part.tree is not None and part.snapshots_numbered:
+        # pylint: disable-next=protected-access
+        controller.remember_observation(state, part.target, part.tree)
+        for element_ref in part.tree.refs:
+            instance.refs[element_ref]["window_identity"] = identity
+    # An explicit bounded window read observes its identity even if AX and
+    # pixels are unavailable. Native keyboard routing still proves the current
+    # receiver at dispatch; image input separately requires delivered pixels.
+    instance.observed.add(window)
+
+
+@dataclass(frozen=True)
+class ViewRequest:
+    view: str
+    full: bool
+    preparation: dict | None
+    related: RelatedRead | None
+    on_observation: Callable | None
+    explicit_read: bool
+    explicit_window: bool
+
+
+@dataclass
+class CollectedWindowScope:
+    directory: NativeDirectory
+    members: dict[str, SurfaceInfo]
+    context_window: str | None
+    principal_error: Exception | None
+
+
+@dataclass
+class WindowBatch:
+    """Acquisition evidence needed by recovery and publication."""
+    scope: CollectedWindowScope
+    plan: CollectionPlan
+    parts: list[WindowPart]
+    gaps: list[ObservationGap]
+    supplemental: WindowPart | None
+
+
+def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
+    previous = next((old for old in parts if old.identity == part.identity), None)
+    if previous is None:
+        parts.append(part)
+        return part
+    retain_tree = (
+        recollecting and window_binding(previous.target) == window_binding(part.target)
+        and prefer_earlier_budget_capture(previous.tree, part.tree)
+    )
+    if retain_tree:
+        part.tree = None
+        part.gaps += (ObservationGap(
+            "tree", "observation_incomplete",
+            "The newer content refresh had insufficient collection budget; the earlier more complete "
+            "tree and its original capture interval are retained.",
+        ),)
+    # A late discovery may add image work to an already captured tree.
+    resolved = {name for name in ("tree", "image") if getattr(part, name) is not None}
+    upgraded_tree_attempt = not retain_tree and upgraded_tree
+    if upgraded_tree_attempt:
+        # A fresh-root attempt supersedes the old no-root failure
+        # even if its new failure is local (for example its budget).
+        # Keep the current reason alongside the retained pixels.
+        resolved.add("tree")
+    previous.gaps = tuple(gap for gap in previous.gaps if gap.component not in resolved)
+    if part.tree is not None or upgraded_tree_attempt:
+        # The replacement attempt uses the current root. Do not
+        # retain the old no-root target or its source observation's
+        # collection gaps as this new tree's source.
+        previous.target, previous.source = part.target, part.source
+        previous.snapshots_numbered = part.snapshots_numbered
+    previous.tree = part.tree if part.tree is not None else previous.tree
+    previous.image = part.image if part.image is not None else previous.image
+    if part.image is not None:
+        previous.image_directory = part.image_directory
+    previous.gaps += part.gaps
+    return previous
+
+
+@dataclass(frozen=True)
+class ViewImages:
+    screenshot: PNG | None
+    included_windows: tuple[str, ...]
+    notes: list
+    desktop: bool

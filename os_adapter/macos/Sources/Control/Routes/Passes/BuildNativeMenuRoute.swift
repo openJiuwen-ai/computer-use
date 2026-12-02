@@ -12,7 +12,6 @@ import ApplicationServices
         let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
-        let foreground = context.command.foreground
         let id = context.command.primitiveID
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
@@ -25,11 +24,8 @@ import ApplicationServices
         let unit = try context.access.units.menuUnit(bound, within: contract.within)
         if kind == "prepare_receiver" {
             return .prepare {
-                if foreground {
-                    try op.requireForegroundPreparation(id)
-                }
                 try await unit.prepare(
-                    foreground: foreground, check: checkBoundary, onPreparation: receipt.recordPreparation,
+                    check: checkBoundary, onPreparation: receipt.recordPreparation,
                     onCleanupUnknown: receipt.recordCleanupUnknown)
                 receipt.detail = "Selected document menu context prepared; no menu command was sent."
                 receipt.confirmation = "confirmed"
@@ -49,15 +45,35 @@ import ApplicationServices
                 facts = try context.access.objects.nativeActionFacts(node)
                 matches = NativeAction.matches(facts.actions, name: name, description: description)
             }
-            guard matches else {
+            guard matches, !op.actionIntentOffers || intentKind != "openMenu" || facts.openMenuAction == name else {
                 throw DriverError("the selected menu action declaration changed", code: .inputUnavailable)
             }
-            try await unit.perform(
-                action: name, opensMenu: intentKind == "openMenu", check: checkBoundary, onDispatch: beforeDispatch)
-            receipt.detail =
-                "Native menu action dispatched in the selected application context; command effect unconfirmed."
-            return false
+            guard facts.windowRaiseObservation == nil else {
+                throw DriverError("the original menu control became a window", code: .staleTarget)
+            }
+            let presented = try await unit.perform(
+                action: name, opensMenu: intentKind == "openMenu", check: checkBoundary, onDispatch: beforeDispatch,
+                originalActionCalled: {
+                    if op.actionIntentOffers, intentKind == "openMenu" { receipt.observationIntent = "openMenu" }
+                })
+            return completeDispatch(presented: presented, evidence: op.intentEvidence, receipt: receipt)
         }
 
+    }
+
+    static func completeDispatch(presented: Bool, evidence: Bool, receipt: NativeExecutionReceipt) -> Bool {
+        if presented {
+            receipt.confirmation = "confirmed"
+            receipt.detail = "The selected menu is presented in its original menu path."
+            // A live child can appear while the request opens an ancestor.
+            // Retain an ancestor input that already crossed the barrier.
+            if receipt.dispatch == "notDispatched" {
+                if evidence { receipt.satisfiedIntent = "openMenu" }
+                return true
+            }
+            return false
+        }
+        receipt.detail = "Native menu action dispatched in the selected application context; command effect unconfirmed."
+        return false
     }
 }

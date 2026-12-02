@@ -9,14 +9,16 @@ import re
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from .artifact import fingerprint
+from .artifact import fingerprint, validate_parameters
 
-ID = "calc-format-decimals"
+ID = "calc.format_number_range"
+LEGACY_ID = "calc-format-decimals"
 ACCEPTANCE = "xlsx-decimal-format-saved"
 DESCRIPTION = (
     "LibreOffice Calc on macOS. For an already-open local .xlsx, set the number display format "
     "of a numeric cell range on a named worksheet, preserving values, and save it. "
-    "Requires an absolute document path, exact sheet name, A1 range, and 1–10 decimal places."
+    "Requires an absolute document path, exact sheet name, A1 range, and 1–10 decimal places. "
+    "在 LibreOffice Calc 工作簿中设置工作表区域的小数位数，保留单元格原值，保存文件。"
 )
 PARAMETERS = {
     "document": {"type": "string", "min_length": 1, "max_length": 4096},
@@ -46,6 +48,16 @@ def revision():
 
 def number_format(parameters):
     return "0." + "0" * parameters["decimals"]
+
+
+def normalize_parameters(parameters):
+    if isinstance(parameters, dict) and isinstance(parameters.get("range"), str):
+        parameters = {**parameters, "range": parameters["range"].upper()}
+    values = validate_parameters(PARAMETERS, parameters)
+    document = Path(values["document"])
+    if not document.is_absolute() or document.suffix.lower() != ".xlsx":
+        raise ValueError("The program requires an absolute path to a local .xlsx")
+    return values
 
 
 def workbook_target(parameters):
@@ -119,6 +131,19 @@ def document_matches(text, path):
     return False
 
 
+def selected_cells(text):
+    pattern = r"(?:^|\|)\s*\d+ text field \(([^\n)]+)\) ([A-Z]+\d+)(?=[:, \n|]|$)"
+    cells = [(address, flags.split(", ")) for flags, address in re.findall(pattern, text, re.MULTILINE)]
+    selected = {address for address, flags in cells if "selected" in flags}
+    if selected:
+        return selected
+    # Calc reports a lone active cell as focused, even after selecting it through the Name Box.
+    # A focused cell can also anchor a range. Require the Name Box to show exactly that same single cell.
+    box = re.search(r"\bcontainer Name Box > \d+ combo box(?: \([^\n)]+\))? ([A-Z]+\d+), Value: \1(?=\s|$)", text)
+    focused = {address for address, flags in cells if "reports focus" in flags}
+    return focused if box and focused == {box[1]} else set()
+
+
 async def format_decimals(ctx, computer, parameters):
     """Resolve every reference from the current workbook or its attached dialog."""
     environment = await ctx.observe_environment()
@@ -156,9 +181,7 @@ async def format_decimals(ctx, computer, parameters):
     await ctx.step("confirm range", lambda: app.press_key("Return", window=window), write=True)
     text = await read(window, "read selected cells")
     ctx.check("selected worksheet", "TRUE" if re.search(table, text, re.MULTILINE) else "UNKNOWN")
-    cell_pattern = r"(?:^|\|)\s*\d+ text field \(([^\n)]+)\) ([A-Z]+\d+)(?=[:, \n|]|$)"
-    reported_cells = re.findall(cell_pattern, text, re.MULTILINE)
-    selected = {address for flags, address in reported_cells if "selected" in flags.split(", ")}
+    selected = selected_cells(text)
     ctx.check("selected range", "TRUE" if cells == selected else "UNKNOWN", selected=sorted(selected))
 
     await ctx.step("open Format Cells", lambda: app.press_key("super+1", window=window), write=True)

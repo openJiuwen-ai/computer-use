@@ -61,7 +61,9 @@ def test_compile_a_regular_task_from_the_conversation(model_server, tmp_path):
             )
             agent._compile_model = SimpleNamespace(invoke=compile_model)
             await agent.invoke({"query": "List running apps", "conversation_id": "same"})
-            assert not library_path.exists()
+            assert not (library_path / "published").exists()
+            assert not (library_path / "drafts").exists()
+            assert not (library_path / "compiled_apps").exists()
             count = sum(kind == "tool_call" and data["name"] == "computer_use" for kind, data in events)
             reply = await agent.invoke({"query": "Compile the task you just did", "conversation_id": "same"})
             assert reply["output"].startswith("Published workflow-")
@@ -140,7 +142,7 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
             "        raise ValueError('Expected one matching document')\n"
             "    window = matches[0]\n"
             "    app = computer.app(window.app_id)\n"
-            "    editor = app.element([{'role': 'textArea'}], fresh=True, window=window.window_ref)\n"
+            "    editor = app.element([{'role': 'textArea', 'name': 'Body'}], fresh=True, window=window.window_ref)\n"
             "    editor.type_text(text, replace=True)\n"
         ),
         "verify": {"op": "read_file", "path": {"input": "path"}, "equals": {"input": "text"}},
@@ -148,7 +150,7 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
     }
     if state == "numeric_selector":
         proposal["code"] = proposal["code"].replace(
-            "    editor = app.element([{'role': 'textArea'}], fresh=True, window=window.window_ref)\n",
+            "    editor = app.element([{'role': 'textArea', 'name': 'Body'}], fresh=True, window=window.window_ref)\n",
             "    element_ref = int(app.read(window=window.window_ref).text.split()[0])\n"
             "    editor = app.element(target=element_ref, window=window.window_ref)\n",
         )
@@ -157,7 +159,7 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
     compiler = Compiler(library_path, ordinary_run, lambda *_: None)
     source = compiler.begin("recorded-turn", "first-conversation", "Replace and save the document")
     calls = [
-        ("app.read()", "Document Original\n41 text area", []),
+        ("app.read()", "Document Original\n41 text area Body", []),
         (
             "app.element(41).type_text('First result', replace=True)",
             "Input dispatched",
@@ -195,12 +197,12 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
 
         def read(self, *, window):
             assert window == 77
-            return SimpleNamespace(text=f"{self.element_ref} text area")
+            return SimpleNamespace(text=f"{self.element_ref} text area Body")
 
         def element(self, target, *, window, fresh=False):
             assert window == 77
             self.lookups.append(target)
-            assert target == self.element_ref or (fresh and target == [{"role": "textArea"}])
+            assert target == self.element_ref or (fresh and target == [{"role": "textArea", "name": "Body"}])
             resolved_ref = self.element_ref
 
             def type_text(text, *, replace):
@@ -220,6 +222,11 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
             invoke=AsyncMock(return_value=SimpleNamespace(content=json.dumps({"function": proposal})))
         )
         result = await compiler.compile_task(model, source.id)
+        if state == "numeric_selector":
+            assert result["status"] == "draft" and "path" in result["detail"]
+            ordinary_run.assert_not_called()
+            assert not compiler.catalog(include_drafts=True)
+            return
         assert result["status"] == "ready_to_validate"
         ordinary_run.assert_not_called()
         assert compiler.catalog() is None
@@ -244,11 +251,6 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
             assert target_path.read_text(encoding="utf-8") == "Second result"
             assert restarted.library.lookup(artifact.definition["id"]).source == artifact.source
             assert restarted.catalog()[0]["function"] == "replace_note_text"
-        elif state == "numeric_selector":
-            assert (reply["status"], reply["effect"]) == ("stopped", "none")
-            assert "semantic element path" in reply["detail"]
-            assert not desktop.lookups and not desktop.writes
-            assert reply["fallback_allowed"] and restarted.catalog() is None
         elif state == "wrong_window":
             assert (reply["status"], reply["effect"], desktop.writes) == ("stopped", "none", [])
             assert reply["fallback_allowed"] and restarted.catalog() is None
@@ -257,3 +259,63 @@ def test_function_draft_rebinds_and_only_publishes_after_a_verified_repeat(tmp_p
             assert not reply["fallback_allowed"] and restarted.catalog() is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "app.click(at=app.point((10, 20), window=window))",
+        "computer.click()",
+        "app.element([{'role': 'staticText', 'description': target}]).click()",
+        "app.element([{'role': 'button'}]).click()",
+        "ref = int(app.read().text.split()[0])\n    app.element(ref).click()",
+    ],
+)
+def test_new_control_references_require_named_paths_before_input(body):
+    proposal = {
+        "method": "choose",
+        "title": "Choose",
+        "intent": "Choose a service",
+        "inputs": {"target": {"value": "Express", "meaning": "delivery service"}},
+        "code": f"def choose(computer, *, target):\n    app = computer.app('Demo')\n    window = None\n    {body}\n",
+        "verify": {"op": "read", "app": "Demo", "contains": [{"input": "target"}]},
+        "source_execution_ids": [1],
+    }
+    with pytest.raises(ValueError, match="path"):
+        workflow.prepare(proposal, read_only=False)
+
+
+def test_option_path_in_a_helper_binds_to_the_current_input():
+    proposal = {
+        "method": "choose",
+        "title": "Choose",
+        "intent": "Set delivery service",
+        "inputs": {"service": {"value": "Express", "meaning": "Selected service"}},
+        "source_execution_ids": [1],
+        "verify": {"op": "read", "app": "Shop", "element": ["Delivery"], "contains": [{"input": "service"}]},
+        "code": "def _pick(app, path):\n    app.element(path, fresh=True).click()\n"
+        "def choose(computer, *, service):\n    option = [{'name': service}]\n    _pick(computer.app('Shop'), option)",
+    }
+    workflow.prepare(proposal, read_only=False, choice_paths=[[{"role": "menuItem", "name": "Express"}]])
+    # A fixed button may share its name with the example option.
+    workflow.prepare(
+        {
+            **proposal,
+            "code": proposal["code"]
+            + "\n    computer.app('Shop').element([{'role':'button','name':'Express'}]).read()",
+        },
+        read_only=False,
+        choice_paths=[[{"role": "menuItem", "name": "Express"}]],
+    )
+    with pytest.raises(ValueError, match="current input"):
+        workflow.prepare(
+            {**proposal, "code": proposal["code"].replace("'name': service", "'name': 'Express'")},
+            read_only=False,
+            choice_paths=[[{"role": "menuItem", "name": "Express"}]],
+        )
+    with pytest.raises(ValueError, match=r"element\(path"):
+        workflow.prepare(
+            {**proposal, "code": proposal["code"] + "\n    computer.app('Shop').read(element=['Delivery'])"},
+            read_only=False,
+            choice_paths=[[{"role": "menuItem", "name": "Express"}]],
+        )

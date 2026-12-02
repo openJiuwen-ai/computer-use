@@ -11,15 +11,19 @@ import ApplicationServices
     let discovery = ApplicationDiscovery()
     let appSelections: AppSelections
     let applications: NativeApplicationAccess
-    let sharing = WindowSharing()
+    let sharing: WindowSharing
     let appObserver = NativeAppObserver()
     let pointer = AgentPointer()
     private(set) lazy var desktop = DesktopCapture(applications: discovery)
     let accessibilityActivation = AccessibilityActivation()
 
-    init(applications: NativeApplicationAccess = NativeApplicationAccess(), appSelections: AppSelections = AppSelections()) {
+    init(
+        applications: NativeApplicationAccess = NativeApplicationAccess(), appSelections: AppSelections = AppSelections(),
+        sharing: WindowSharing = WindowSharing()
+    ) {
         self.applications = applications
         self.appSelections = appSelections
+        self.sharing = sharing
     }
 
     func beginRequest() { effectPossible = false }

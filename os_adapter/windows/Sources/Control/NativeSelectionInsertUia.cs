@@ -42,7 +42,7 @@ namespace ComputerUse.Windows
             var state = Read(binding, within, request, true);
             request.Check();
             var target = (Target)state.Native;
-            if (target.Node == null || target.Editor != null || state.Role != "ControlType.Edit" || !state.Ready ||
+            if (target.Node == null || target.Editor != null || !state.Ready ||
                 state.TextWritable != true)
                 return null;
             var sequence = new Sequence(this, target, request);
@@ -56,13 +56,10 @@ namespace ComputerUse.Windows
             NativeSelectionInsertMechanism selectionMechanism;
             NativeSelectionInsertMechanism SelectionMechanism(Request request)
             {
-                var classes = CharacterClassEvidence(request);
-                string uiaClass = NativeUiaBoundary.Property(target.Node == null ? element : target.Node.Element,
-                                                             AutomationElement.ClassNameProperty, request) as string;
+                var classes = NativeCharacterWin32.ClassEvidence(focus, request);
                 long style = NativeSelectionInsertWin32.Style(focus);
                 request.Check();
-                return NativeSelectionInsertMechanism.Resolve(classes.NativeClass, classes.RealClass, classes.Framework,
-                                                              classes.Unicode, style, uiaClass);
+                return NativeSelectionInsertMechanism.Resolve(classes, style, false);
             }
             NativeSelectionInsertState INativeSelectionInsertSequence.Read(Request request)
             {
@@ -73,36 +70,34 @@ namespace ComputerUse.Windows
             {
                 owner.ValidateTarget(target, request);
                 NativeRoute(request);
-                var sample =
-                    target.Node == null
-                        ? ReadPinnedInsertProperties(request)
-                        : owner.ReadTextDispatchState(target, new NativeInputContract { Replacement = false }, request);
-                if (sample == null)
-                    return new NativeSelectionInsertState();
-                var state = new NativeSelectionInsertState { Role = sample.Role, Enabled = sample.Enabled,
-                                                             Writable = sample.TextWritable };
-                if (target.Editor != null || role != ControlType.Edit || multiline ||
+                var state = new NativeSelectionInsertState();
+                if (element == null || target.Editor != null || multiline ||
                     target.Node == null && pid != target.Window.Native.Pid)
                     return state;
-                bool? password = NativeUiaBoundary.Property(target.Node == null ? element : target.Node.Element,
-                                                            AutomationElement.IsPasswordProperty, request) as bool
-                    ? ;
-                var mechanism = SelectionMechanism(request);
-                bool leaf = IsLeaf(request), standalone = StandaloneCharacterEdit(request);
-                IntPtr raw = RawWindow(request);
-                bool sameHwndElement = true;
-                if (target.Node == null && mechanism != null && raw == focus && leaf && standalone)
+                int? raw = NativeUiaBoundary.Property(element, AutomationElement.NativeWindowHandleProperty, request) as int?;
+                var mechanism = raw.HasValue && raw != 0 && new IntPtr(raw.Value) == focus ? SelectionMechanism(request) : null;
+                if (mechanism == null)
+                {
+                    if (selectionMechanism != null)
+                        throw new Failure("input_unavailable", "the retained selection editor lost its native mechanism");
+                    return state;
+                }
+                var sample = target.Node == null ? ReadPinnedInsertProperties(request, true) :
+                    owner.ReadTextDispatchState(target, new NativeInputContract { Replacement = false }, request);
+                state.Role = sample.Role;
+                state.Enabled = sample.Enabled;
+                state.Writable = sample.TextWritable;
+                if ((selectionMechanism == null || selectionMechanism.Same(mechanism)) &&
+                    IsLeaf(request) && StandaloneCharacterEdit(request) &&
+                    NativeUiaBoundary.Property(element, AutomationElement.IsPasswordProperty, request) as bool? == false)
                 {
                     request.Check();
                     var native = UiaElement.FromHandle(focus);
                     request.Check();
-                    sameHwndElement =
-                        native != null && NativeReadStore.Runtime(native) == runtime &&
+                    state.Eligible = native != null && NativeReadStore.Runtime(native) == runtime &&
                         UiaClient.Call(() => UiaClient.Current.CompareElements(element.Native, native.Native)) != 0;
                     request.Check();
                 }
-                state.Eligible = password == false && mechanism != null && raw == focus && leaf && standalone &&
-                                 sameHwndElement && (selectionMechanism == null || selectionMechanism.Same(mechanism));
                 if (!state.Eligible)
                 {
                     if (target.Node == null && selectionMechanism != null)
@@ -116,7 +111,7 @@ namespace ComputerUse.Windows
                 // this requirement to App's legacy fallback. Virtual/unknown
                 // mechanisms keep their old keyboard capability and same pin.
                 if (target.Node == null &&
-                    (sample.Role != "ControlType.Edit" || sample.Enabled != true || sample.TextWritable != true))
+                    (sample.Enabled != true || sample.TextWritable != true))
                     throw new Failure("input_unavailable",
                                       "the confirmed native App editor has no fresh enabled writable text declaration");
                 state.Selection = NativeSelectionInsertWin32.Selection(focus, request);
@@ -146,14 +141,14 @@ namespace ComputerUse.Windows
                 ValidateDispatchReceiver(request);
                 var writable =
                     target.Node == null
-                        ? ReadPinnedInsertProperties(request)
+                        ? ReadPinnedInsertProperties(request, true)
                         : owner.ReadTextDispatchState(target, new NativeInputContract { Replacement = false }, request);
-                if (writable.Role != state.Role || writable.Enabled != true || writable.TextWritable != true)
+                if (writable.Enabled != true || writable.TextWritable != true)
                     throw new Failure(
                         "input_unavailable",
                         "the original selected edit no longer declares enabled writable text; no edit sent");
                 // All retained-provider callbacks (including password and
-                // class/framework evidence) precede the fresh focus sample.
+                // edit mechanism evidence) precede the fresh focus sample.
                 bool? password = NativeUiaBoundary.Property(target.Node == null ? element : target.Node.Element,
                                                             AutomationElement.IsPasswordProperty, request) as bool
                     ? ;
@@ -169,7 +164,7 @@ namespace ComputerUse.Windows
                 // Recheck native readonly/enabled/class, lifetime/queue last.
                 NativeInputAccess.RequireWindow(target.Window.Native.Handle);
                 NativeInputAccess.RequireWindow(focus);
-                var classes = NativeCharacterWin32.ClassEvidence(focus);
+                var classes = NativeCharacterWin32.ClassIdentity(focus);
                 long style = NativeSelectionInsertWin32.Style(focus);
                 request.Check();
                 if (selectionMechanism == null || classes.NativeClass != selectionMechanism.NativeClass ||

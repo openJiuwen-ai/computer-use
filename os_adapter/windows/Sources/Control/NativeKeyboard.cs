@@ -201,6 +201,45 @@ namespace ComputerUse.Windows
             string globalInput = inputKind == "insert" ? "unknown"
                                  : inputKind == "focus" ? (Ready(state, false) ? "no" : "unknown")
                                  : "yes";
+            bool ready = supported && Ready(state, replacement);
+            bool canFocusHere = state.Foreground && (state.Focusable == true || editorPreparable);
+            string[] preparations = !supported || state.Enabled != true ? new string[0]
+                : ready ? (inputKind == "focus" ? new[] { "background" } : new string[0])
+                : !state.Foreground ? new[] { "foreground" }
+                : canFocusHere ? new[] { "background" } : new string[0];
+            var primitive = Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "keyboard", "globalInput", globalInput, "supported",
+                                 supported ? "yes" : "no", "readiness",
+                                 ready ? "yes" : "no", "pending", pending, "preparationOptions", preparations,
+                                 "backgroundPreparation", canFocusHere ? "yes" : "no");
+            if (operation.IntentEvidence && supported && target["node"] != null)
+            {
+                if (!replacement && (inputKind == "insert" || inputKind == "paste") &&
+                    state.WritableTextRange && state.Ready && state.EditorNode == null &&
+                    state.FocusedNode == (string)target["node"])
+                    primitive["textRoute"] = "focusedWritableRange";
+                if (replacement && ((state.EditorNode != null && state.EditorOwner == (string)target["node"]) ||
+                                    editorPreparable))
+                    primitive["textRoute"] = "contextualReplacement";
+                else if (replacement && state.TextSelection)
+                {
+                    var segmented = provider as INativeKeyboardReplacementProvider;
+                    if (segmented != null)
+                    {
+                        try
+                        {
+                            string literal = Wire.Str(Wire.Object(operation.Intent["parameters"]), "text", true);
+                            if (segmented.Replacement(state, literal, r) != null)
+                                primitive["textRoute"] = "contextualReplacement";
+                        }
+                        catch (Failure error)
+                        {
+                            if (error.Code != "input_unavailable")
+                                throw;
+                            r.Check();
+                        }
+                    }
+                }
+            }
             return Wire.Obj(
                 "kind", "inputContext", "binding", new Dictionary<string, object>(target), "observed",
                 "observation:" + Guid.NewGuid().ToString("N"), "targetLabel",
@@ -211,11 +250,7 @@ namespace ComputerUse.Windows
                                          : "unknown",
                 "blockedBy", new string[0], "nativeRole", state.Role, "actionsComplete", false, "within", within,
                 "primitives",
-                new[] { Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "keyboard", "globalInput", globalInput, "supported",
-                                 supported ? "yes" : "no", "readiness",
-                                 supported && Ready(state, replacement) ? "yes" : "no", "pending", pending,
-                                 "backgroundPreparation",
-                                 state.Foreground && (state.Focusable == true || editorPreparable) ? "yes" : "no") },
+                new[] { primitive },
                 "input",
                 Wire.Obj("foregroundSurface", state.Foreground ? target["surface"] : null, "keyboardSurface",
                          state.WindowRoute ? target["surface"] : null, "focusedNode",
@@ -355,10 +390,7 @@ namespace ComputerUse.Windows
                     // Focus and text may use object/message routes instead.
                     if (contract.Unit == "clipboard_paste" || !contract.Text && contract.Unit == "key_sequence")
                         RequireGlobalInput();
-                    if (preparationPipeline.Run(
-                            contract, (bool)command["foreground"], r, preparation,
-                            contract.Replacement ? (string)Wire.Object(operation.Intent["parameters"])["text"] : null,
-                            operation))
+                    if (preparationPipeline.Run(contract, (bool)command["foreground"], r, preparation, operation))
                     {
                         result["confirmation"] = "confirmed";
                         result["detail"] = "The selected receiver is ready for keyboard input.";
@@ -388,7 +420,8 @@ namespace ComputerUse.Windows
                         NativeTypedText.Send(this, textProvider, operation, contract, r, result, preparation);
                     else
                     {
-                        var events = NativeKeys.Chord((string)Wire.Object(operation.Intent["parameters"])["key"]);
+                        string key = (string)Wire.Object(operation.Intent["parameters"])["key"];
+                        var events = NativeKeys.Chord(key);
                         SendBatch(operation, events, r, result,
                                   () =>
                                   {
@@ -398,6 +431,7 @@ namespace ComputerUse.Windows
                                               "the selected control or working window is not the keyboard receiver");
                                   });
                         result["detail"] = "Key sequence sent; read to verify its effect.";
+
                     }
 
                     r.Check(); // Return/Escape may have legitimately closed the target.

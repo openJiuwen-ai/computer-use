@@ -1,11 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace ComputerUse.Windows
 {
@@ -19,10 +17,9 @@ namespace ComputerUse.Windows
             internal IntPtr Handle;
             internal uint Pid, Thread, Session;
             internal long Started, Generation;
-            internal string Image;
             internal bool Same(Surface other)
             {
-                return other != null && Handle == other.Handle && Pid == other.Pid && Thread == other.Thread && Started == other.Started && Generation == other.Generation && Session == other.Session && String.Equals(Image, other.Image, StringComparison.OrdinalIgnoreCase);
+                return other != null && Handle == other.Handle && Pid == other.Pid && Thread == other.Thread && Started == other.Started && Generation == other.Generation && Session == other.Session;
             }
         }
 
@@ -37,7 +34,7 @@ namespace ComputerUse.Windows
             internal abstract bool Idle(Surface surface, bool requireFocus);
             internal abstract Surface Shell();
             internal abstract bool TrustedMenu(Surface surface);
-            internal abstract bool ExistingMenu();
+            internal abstract bool CanOpenMenu(Surface shell);
             internal abstract bool Open(Surface shell, int timeout);
             internal abstract uint Escape(Surface menu);
             internal abstract void ReleaseEscape();
@@ -65,7 +62,7 @@ namespace ComputerUse.Windows
                 host.Guard(deep);
             };
             var shell = host.Shell();
-            if (shell == null || host.ExistingMenu())
+            if (shell == null || !host.CanOpenMenu(shell))
                 return false;
             guard(true);
             if (!before.Same(host.Foreground()) || host.Visibility(before) != 0 || !host.Idle(before, false))
@@ -237,21 +234,6 @@ namespace ComputerUse.Windows
             return Try(r, new Live(target, r, validate));
         }
 
-        internal static bool PreferShell(Surface foreground)
-        {
-            return foreground != null && foreground.Session == UInt32.MaxValue && foreground.Started == 0 && foreground.Image == null;
-        }
-
-        internal static bool RestoreBeforeFocus(Window target, Request r, Action validate)
-        {
-            var host = new Live(target, r, validate);
-            // UIA SetFocus took two seconds in this measured refusal, even
-            // with TransactionTimeout=250. The hidden foreground is never an
-            // input recipient. Only the independently verified shell/menu can
-            // receive preparation, under the same request/identity guards.
-            return PreferShell(host.Foreground()) && Try(r, host);
-        }
-
         sealed class Live : Host
         {
             [DllImport("user32.dll")]
@@ -260,20 +242,18 @@ namespace ComputerUse.Windows
             static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
             [DllImport("kernel32.dll")]
             static extern bool CloseHandle(IntPtr process);
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-            static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder image, ref uint size);
             [DllImport("kernel32.dll")]
             static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
             [DllImport("kernel32.dll")]
             static extern bool ProcessIdToSessionId(uint pid, out uint session);
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-            static extern uint GetSystemWindowsDirectory(StringBuilder path, uint size);
+            [DllImport("user32.dll")]
+            static extern IntPtr GetLastActivePopup(IntPtr handle);
             readonly Window target;
             readonly Request request;
             readonly Action validate;
             readonly uint session;
-            readonly string windows;
-            readonly HashSet<IntPtr> visibleBefore = new HashSet<IntPtr>();
+            Surface openedWith;
+            Surface expectedPopup;
             internal Live(Window target, Request request, Action validate)
             {
                 this.target = target;
@@ -281,9 +261,6 @@ namespace ComputerUse.Windows
                 this.validate = validate;
                 using (var own = Process.GetCurrentProcess())
                     session = (uint)own.SessionId;
-                var path = new StringBuilder(32768);
-                uint length = GetSystemWindowsDirectory(path, (uint)path.Capacity);
-                windows = length > 0 && length < path.Capacity ? path.ToString() : null;
             }
 
             internal override double Now
@@ -302,7 +279,7 @@ namespace ComputerUse.Windows
                 // activation. This owned shell transition still needs the
                 // same unlocked input desktop, not a continuously nonzero HWND.
                 if (!Native.Interactive(false))
-                    throw new Failure("desktop_unavailable", "system-menu preparation lost the interactive desktop; no requested input sent");
+                    throw Failure.DesktopUnavailable("system-menu preparation lost the interactive desktop; no requested input sent");
                 NativeDesktopState.RequireInput();
                 Native.Released();
                 if (Native.NoActivate(target.Handle) || !Native.IsWindowVisible(target.Handle) || Native.IsIconic(target.Handle) || !Native.IsWindowEnabled(target.Handle))
@@ -319,10 +296,7 @@ namespace ComputerUse.Windows
                 uint thread = Native.GetWindowThreadProcessId(handle, out pid);
                 if (thread == 0)
                     return null;
-                // The blocking foreground may deny process queries (measured
-                // with GameInput). HWND/thread lifetime still identifies that
-                // hidden window. Unknown session/image never establishes trust
-                // for the Explorer shell or the recipient of Escape.
+                // An inaccessible process does not invalidate the observed HWND/thread lifetime.
                 if (!ProcessIdToSessionId(pid, out processSession))
                     processSession = UInt32.MaxValue;
                 var result = new Surface
@@ -338,13 +312,8 @@ namespace ComputerUse.Windows
                     try
                     {
                         long created, exited, kernel, user;
-                        var image = new StringBuilder(32768);
-                        uint size = (uint)image.Capacity;
-                        if (GetProcessTimes(process, out created, out exited, out kernel, out user) && QueryFullProcessImageName(process, 0, image, ref size))
-                        {
+                        if (GetProcessTimes(process, out created, out exited, out kernel, out user))
                             result.Started = created;
-                            result.Image = image.ToString();
-                        }
                     }
                     finally
                     {
@@ -389,73 +358,43 @@ namespace ComputerUse.Windows
                 return !requireFocus || queue.Active == surface.Handle && queue.Focus != IntPtr.Zero && Native.Inside(surface.Handle, queue.Focus);
             }
 
-            bool Image(Surface surface, string relative)
-            {
-                return windows != null && surface != null && surface.Session == session && surface.Started != 0 && String.Equals(surface.Image, Path.Combine(windows, relative), StringComparison.OrdinalIgnoreCase);
-            }
-
             internal override Surface Shell()
             {
                 var shell = Read(GetShellWindow());
-                return Image(shell, "explorer.exe") && shell.Same(Read(GetShellWindow())) ? shell : null;
-            }
-
-            bool SystemMenu(Surface surface)
-            {
-                return Image(surface, @"SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe") || Image(surface, @"SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe") || Image(surface, @"SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe");
+                return shell != null && shell.Session == session && shell.Same(Read(GetShellWindow())) ? shell : null;
             }
 
             internal override bool TrustedMenu(Surface surface)
             {
-                return SystemMenu(surface) && !visibleBefore.Contains(surface.Handle);
+                if (surface == null || surface.Session != session || openedWith == null ||
+                    !openedWith.Same(Shell()) || expectedPopup == null || !expectedPopup.Same(surface))
+                    return false;
+                bool? visible = NativeStartMenu.Visible();
+                request.Check();
+                return NativeStartMenu.OwnsNewPopup(openedWith.Handle, surface.Handle,
+                    Native.GetAncestor(surface.Handle, 3), GetLastActivePopup(openedWith.Handle), visible);
             }
 
-            internal override bool ExistingMenu()
+            internal override bool CanOpenMenu(Surface shell)
             {
-                var seen = new HashSet<IntPtr>();
-                int count = 0;
-                bool present = false;
-                Exception failed = null;
-                Native.EnumWindows((handle, unused) =>
-                {
-                    try
-                    {
-                        request.Check();
-                        if (++count > 1024)
-                        {
-                            present = true;
-                            return false;
-                        }
-
-                        if (!Native.IsWindowVisible(handle) || !seen.Add(handle))
-                            return true;
-                        int cloaked;
-                        if (Native.DwmGetWindowAttribute(handle, 14, out cloaked, 4) != 0 || cloaked == 0)
-                            visibleBefore.Add(handle);
-                        var surface = Read(handle);
-                        if (surface != null && SystemMenu(surface) && Visibility(surface) != 0)
-                        {
-                            present = true;
-                            return false;
-                        }
-
-                        return true;
-                    }
-                    catch (Exception error)
-                    {
-                        failed = error;
-                        return false;
-                    }
-                }, IntPtr.Zero);
-                if (failed != null)
-                    throw failed;
-                return present;
+                // Do not open a launcher if its eventual Escape recipient cannot already
+                // be bound. A detached shell surface may have no discoverable owner.
+                if (NativeStartMenu.Visible() != false)
+                    return false;
+                var candidate = Read(GetLastActivePopup(shell.Handle));
+                if (candidate == null || candidate.Handle == shell.Handle || candidate.Session != session ||
+                    Native.GetAncestor(candidate.Handle, 3) != shell.Handle || Visibility(candidate) != 0)
+                    return false;
+                expectedPopup = candidate;
+                return shell.Same(Shell());
             }
 
             internal override bool Open(Surface shell, int timeout)
             {
-                if (!shell.Same(Read(GetShellWindow())))
+                if (!shell.Same(Shell()) || expectedPopup == null || !expectedPopup.Same(Read(GetLastActivePopup(shell.Handle))) ||
+                    Visibility(expectedPopup) != 0)
                     throw Unavailable("the system shell changed before preparation");
+                openedWith = shell;
                 UIntPtr reply;
                 return Native.SendMessageTimeoutRaw(shell.Handle, 0x112, new IntPtr(0xf130), IntPtr.Zero, 0x23, (uint)timeout, out reply) != IntPtr.Zero;
             }
@@ -464,7 +403,7 @@ namespace ComputerUse.Windows
             {
                 Guard(false);
                 NativeInputAccess.RequireWindow(menu.Handle, "system-menu preparation recipient");
-                if (!menu.Same(Foreground()) || Visibility(menu) != 1 || !Idle(menu, true))
+                if (!TrustedMenu(menu) || !menu.Same(Foreground()) || Visibility(menu) != 1 || !Idle(menu, true))
                     throw Unavailable("the verified system-menu recipient changed before Escape");
                 var events = new[]
                 {

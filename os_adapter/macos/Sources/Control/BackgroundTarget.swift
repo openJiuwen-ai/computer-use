@@ -44,38 +44,24 @@ import ApplicationServices
     var capturedProcessIdentity: NativeProcessIdentity? { nativeIdentity }
 
     static func validateDesktop(input: Bool = false) throws {
-        let foreground = NSWorkspace.shared.frontmostApplication
-        let systemUI = foreground?.bundleIdentifier == "com.apple.loginwindow"
-        guard systemUI || (input && foreground == nil) else { return }
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
-        if systemUI && permitsLoginWindowInterface(session) { return }
-
-        func state(_ key: String) -> String { session[key].map { String(describing: $0) } ?? "unknown" }
-        diagnose(
-            """
-            desktop unavailable: foreground=\(foreground?.bundleIdentifier ?? "none") \
-            pid=\(foreground?.processIdentifier ?? 0), \
-            displayAsleep=\(CGDisplayIsAsleep(CGMainDisplayID())), \
-            loginDone=\(state(kCGSessionLoginDoneKey)), onConsole=\(state(kCGSessionOnConsoleKey)), \
-            screenLocked=\(state("CGSSessionScreenIsLocked"))
-            """)
-        let reason = systemUI ? "login window is in the foreground and session availability is unconfirmed"
-            : "foreground application unavailable"
-        throw DriverError("desktop unavailable: \(reason)", code: .desktopUnavailable)
+        try validateSession(CGSessionCopyCurrentDictionary() as? [String: Any], input: input)
     }
 
-    /// loginwindow can own ordinary system dialogs in an active user session.
-    /// The private lock flag is normally absent in that case. Only use this
-    /// convention with affirmative, typed public login and console facts.
-    static func permitsLoginWindowInterface(_ session: [String: Any]) -> Bool {
-        func matches(_ value: Any?, _ expected: Bool) -> Bool {
-            guard let value, CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return false }
-            return value as? Bool == expected
+    static func validateSession(_ session: [String: Any]?, input: Bool) throws {
+        // A missing dictionary means this process has no Quartz GUI session.
+        // The lock key is optional. Foreground ownership can change independently
+        // of the session, including while a regular system dialog is open.
+        guard let session else { throw DriverError("Quartz GUI session unavailable", code: .desktopUnavailable) }
+        func flag(_ key: String) -> Bool? {
+            guard let value = session[key], CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
+            return value as? Bool
         }
-        guard matches(session[kCGSessionLoginDoneKey], true), matches(session[kCGSessionOnConsoleKey], true)
-        else { return false }
-        let locked = session["CGSSessionScreenIsLocked"]
-        return locked == nil || matches(locked, false)
+        if flag("CGSSessionScreenIsLocked") == true || flag(kCGSessionLoginDoneKey) == false {
+            throw DriverError("desktop session is locked or not logged in", code: .desktopUnavailable)
+        }
+        if input && flag(kCGSessionOnConsoleKey) == false {
+            throw DriverError("desktop input session is not active on the console", code: .desktopUnavailable)
+        }
     }
 
     enum MenuRecipient { case window(AXUIElement), application }

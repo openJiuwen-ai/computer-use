@@ -14,23 +14,26 @@ from typing import TYPE_CHECKING, cast
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
-from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope
+from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope, retained_window_node
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
     allowed,
     display_selection,
+    member_target,
     refresh,
     retain_fixed_failure,
     validate_session,
 )
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.presentation.ir import freeze
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, member_target
+from computer_use.identity import freeze
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import publish, strict_public_directory
+from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction, FindElement
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
 from computer_use.native.contracts import Binding, Intent, Knowledge
+from computer_use.native.preview import follow_window_preview
 from computer_use.native.scopes import (
     FixedWindowInvalidated,
     FixedWindowUnconfirmed,
@@ -61,6 +64,7 @@ from .requests import (
     ObserveElement,
     ObserveText,
     ObserveUI,
+    ReopenApplication,
     ResolveElement,
     UIKeyboard,
     UIPointer,
@@ -140,16 +144,18 @@ class AgentInterfacePipeline:
             if ref is not None:
                 app_entry = ApplicationEntry(catalogue["session"], item["selector"], app_name, True)
                 app_id = self.references.publish(app_entry)
-                windows.append(FrozenRecord(dict(
-                    app_id=app_id,
-                    window_ref=ref,
-                    title=item["window"]["title"] or None,
-                    app_is_foreground=item["appIsForeground"],
-                )))
+                title = item["window"]["title"] or None
+                foreground = item["appIsForeground"]
+                state = {True: "foreground app", False: "background app", None: "app foreground unknown"}[foreground]
+                windows.append(FrozenRecord(
+                    {"app_id": app_id, "window_ref": ref, "title": title, "app_is_foreground": foreground},
+                    display=f"app={app_id} window={ref} {repr(title) if title else '<untitled>'} ({state})",
+                ))
         reasons = tuple(catalogue["stopReasons"])
         if len(windows) != len(items):
             reasons += ("Some matching windows no longer have a usable reference.",)
-        return FrozenRecord(dict(windows=tuple(windows), stop_reasons=reasons))
+        rows = [str(window) for window in windows] or [f"No visible windows observed for {app_name!r}."]
+        return FrozenRecord({"windows": tuple(windows), "stop_reasons": reasons}, display="\n".join((*rows, *reasons)))
 
     def _publish_window_catalogue(self, items, observed, *, app_name=None):
         # Both desktop pixels and metadata-only discovery publish the same
@@ -201,11 +207,13 @@ class AgentInterfacePipeline:
         *,
         related=None,
         explicit_read: bool = False,
+        explicit_window: bool = False,
     ) -> Observation:
         try:
             return await self.read_pipeline.run(
                 ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
                 on_observation=explicit_observation_completed if explicit_read else None,
+                explicit_read=explicit_read, explicit_window=explicit_window,
             )
         except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
             # A principal read performs its own later directory collection;
@@ -286,8 +294,8 @@ class AgentInterfacePipeline:
         Args:
             ui: App/window view constraining the element's allowed membership.
             snapshot: Element identity and the scope recorded when it was observed.
-            allow_unknown: Permit reference retention before a fresh directory
-                query, never native observation or input authorization.
+            allow_unknown: Retain the original reference before discovery, or pass an
+                exactly bound window/node to the native operation for final validation.
         """
         validate_session(self.controller, ui)
         target = snapshot["binding"]
@@ -299,7 +307,13 @@ class AgentInterfacePipeline:
             raise local_failure("this element is outside the exact titled window", "stale_target")
         identity = snapshot.get("window_identity")
         # pylint: disable-next=protected-access
-        evidence = ui._instance.surface_evidence(target.surface, identity)
+        if identity is None and snapshot.get("scope_kind") == "window":
+            # A numbered reference may be used for the first time after the old
+            # physical slot has been reused. Prefer its bound generation to the current surface.
+            direct = WindowIdentity(target.root_window, target.surface, target.instance)
+            if direct in instance_state(ui).evidence:
+                identity = direct
+        evidence = instance_state(ui).surface_evidence(target.surface, identity)
         invalid_identity = (
             True
             if (identity is not None and evidence is None)
@@ -312,7 +326,7 @@ class AgentInterfacePipeline:
                 "stale_target",
             )
         if in_scope(ui, target.surface) and (evidence is None or evidence.membership is Knowledge.YES):
-            if evidence is not None and identity is None:
+            if evidence is not None and "window_identity" not in snapshot:
                 snapshot["window_identity"] = evidence.identity
             return
         # pylint: disable-next=protected-access
@@ -543,7 +557,8 @@ class AgentInterfacePipeline:
             if cached is not None:
                 self.validate_snapshot(ui, cached)
                 return cached
-        from computer_use.session.observed_lookup import invalidate_lookup_result
+        from computer_use.native.query.graph import UnavailableRelationSlots
+        from computer_use.session.observed_lookup import describe_published_name_candidates, invalidate_lookup_result
 
         matched = {}
         end = monotonic() + timeout_ms / 1000
@@ -577,6 +592,8 @@ class AgentInterfacePipeline:
                 except ComputerUseError as error:
                     if error.code == "element_not_found":
                         continue
+                    if isinstance(error, UnavailableRelationSlots):
+                        describe_published_name_candidates(instance, error)
                     raise
                 binding = snapshot["binding"]
                 matched[(binding.session, binding.surface, binding.node)] = snapshot
@@ -818,7 +835,7 @@ class AgentInterfacePipeline:
         )
 
     async def pointer(
-        self, ui: UIHandle, intent: str, points: tuple[Point, ...], options: Record, control: Control,
+        self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None,
     ) -> ActionResult:
         if intent == "click" and "pointerOnly" in options and self.controller.transport.platform != "macos":
@@ -833,6 +850,7 @@ class AgentInterfacePipeline:
         from computer_use.interaction.read.element.agent import AgentElementReadPipeline
 
         self.validate_snapshot(ui, snapshot, allow_unknown=True)
+        follow_window_preview(self.controller.transport, snapshot["binding"].surface)
         if self._snapshot_needs_refresh(ui, snapshot):
             await refresh(self.controller, ui)
         return await AgentElementReadPipeline(self.controller).run(ui, snapshot, cursor)
@@ -841,6 +859,7 @@ class AgentInterfacePipeline:
         from computer_use.interaction.read.text.agent import AgentTextReadPipeline
 
         self.validate_snapshot(ui, snapshot, allow_unknown=True)
+        follow_window_preview(self.controller.transport, snapshot["binding"].surface)
         if self._snapshot_needs_refresh(ui, snapshot):
             await refresh(self.controller, ui)
         return await AgentTextReadPipeline(self.controller, self.text_cursors).run(ui, snapshot, cursor, length)
@@ -895,7 +914,8 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
         api = self.interfaces
         if isinstance(request, ObserveUI):
             return await api.read(
-                owner, request.view, request.full, request.menu_path, request.allow_foreground, explicit_read=True,
+                owner, request.view, request.full, request.menu_path, request.allow_foreground,
+                explicit_read=True, explicit_window=request.window is not None,
             )
         if isinstance(request, ObserveDesktop):
             return await api.read_desktop(request.view, request.full)
@@ -909,14 +929,30 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             return await api.list_windows(request.app_name)
         if isinstance(request, ResolveElement):
             snapshot = await api.element(owner, request.target, request.timeout_ms, control, fresh=request.fresh)
-            if (request.window is not None or getattr(owner, "_strict_window", False)) and type(request.target) is int:
-                api.validate_snapshot(owner, snapshot, allow_unknown=True)
+            if type(request.target) is int:
+                if getattr(owner, "_strict_window", False):
+                    api.validate_snapshot(owner, snapshot, allow_unknown=True)
+                elif request.window is not None:
+                    # The returned Element keeps its exact node and its App owner.
+                    # Confirm the requested window here, before handing it off.
+                    try:
+                        api.validate_snapshot(owner, snapshot, allow_unknown=retained_window_node(owner, snapshot))
+                    except ComputerUseError as error:
+                        if error.code != "observation_incomplete":
+                            raise
+                        await refresh(api.controller, owner)
+                        api.validate_snapshot(owner, snapshot)
+            follow_window_preview(api.controller.transport, snapshot["binding"].surface)
             return snapshot
         if isinstance(request, ActOnElement):
             return await api.act_element(
                 owner, request.snapshot, request.intent, request.parameters, control,
                 global_input=request.global_input,
             )
+        if isinstance(request, ReopenApplication):
+            from computer_use.interaction.application_reopen import reopen_application
+
+            return await reopen_application(api.controller, owner, api.read_pipeline.collect_resolved)
         if isinstance(request, CloseWindow):
             # pylint: disable-next=protected-access
             return await api.write.arun(ExecuteAction(owner, Intent("closeWindow"), owner._window_identity), control)

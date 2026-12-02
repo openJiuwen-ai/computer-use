@@ -10,6 +10,7 @@ from weakref import ReferenceType
 
 from computer_use.interaction.query.instances.membership import ancestor
 from computer_use.native.contracts import Binding
+from computer_use.native.query.directory import complete_surface_directory
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_kind
 
@@ -38,6 +39,8 @@ class RelatedRead:
     window_family_application: str | None = None
     selection_target: Binding | None = None
     seek_editor: bool = False
+    close_dispatched: bool = False
+    close_document_observed: bool = False
 
     @property
     def window_family_only(self) -> bool:
@@ -147,7 +150,7 @@ def window_lifecycle(identity: WindowIdentity, directory) -> str:
         return "observed" if WindowIdentity.of(item) == identity else "closed"
     return (
         "closed"
-        if not directory["stopReasons"] and directory.get("platform") == "linux"
+        if complete_surface_directory(directory) and directory.get("platform") == "linux"
         else "unknown"
     )
 

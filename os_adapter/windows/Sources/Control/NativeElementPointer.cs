@@ -11,52 +11,94 @@ namespace ComputerUse.Windows
 {
     internal sealed partial class NativeWindowsPointer
     {
+        // A single HWND often hosts several independent scroll areas. A hover wheel must hit the
+        // addressed UIA object. Under focus or hybrid routing, both possible recipients must agree.
+        static bool WheelAtOriginal(NativeNodeRecord node, NativePointerPoint point, IntPtr destination, Request r)
+        {
+            if (CurrentWheelRouting() == 2) return true;
+            var focus = UiaElement.FocusedElement;
+            if (focus == null || NativeReadStore.Runtime(focus) != node.Runtime) return false;
+            r.Check();
+            var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            return Native.GetGUIThreadInfo(0, ref gui) && gui.Focus == destination &&
+                   destination == Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
+        }
+
+        public NativePointerPoint Locate(Dictionary<string, object> target, object pixel, Request r)
+        {
+            if (target["capture"] != null)
+            {
+                if (pixel == null || target["node"] != null)
+                    throw new Failure("invalid_request", "a captured point needs image coordinates and no element");
+                var xy = Wire.Object(pixel);
+                Wire.Keys(xy, "x,y");
+                var image = captures.Get(target);
+                var point = image.Point(Wire.Num(xy, "x", 0, 4096), Wire.Num(xy, "y", 0, 4096));
+                if (new NativePointerLayout().Signature != image.Layout)
+                    throw new Failure("snapshot_expired", "display layout changed since the image was captured");
+                if (target["surface"] == null)
+                    return point;
+                var window = windows.Validate(target, r);
+                var frame = Native.Bounds(window.Native.Handle);
+                return NativeCapturedPointerFrame.Project(image,
+                    new NativeCapturedWindowFrame(frame.X, frame.Y, frame.Width, frame.Height), point);
+            }
+            if (target["node"] == null || pixel != null)
+                throw new Failure("invalid_request", "an element location needs an element and no image coordinates");
+            var identity = windows.ValidateInputTarget(target, r);
+            object bounds = NativeUiaBoundary.Property(identity.Node.Element, AutomationElement.BoundingRectangleProperty, r);
+            if (!(bounds is Rect) || ((Rect)bounds).IsEmpty || ((Rect)bounds).Width <= 0 || ((Rect)bounds).Height <= 0)
+                throw new Failure("observation_incomplete", "element has no usable bounds");
+            var box = (Rect)bounds;
+            double x = box.X + box.Width / 2, y = box.Y + box.Height / 2;
+            if (Double.IsNaN(x) || Double.IsNaN(y) || x < Int32.MinValue || x > Int32.MaxValue ||
+                y < Int32.MinValue || y > Int32.MaxValue)
+                throw new Failure("observation_incomplete", "element center exceeds the Windows coordinate range");
+            return new NativePointerPoint((int)Math.Floor(x), (int)Math.Floor(y));
+        }
+
         static bool SameBox(NativeCaptureGeometry a, NativeCaptureGeometry b)
         {
             return a.X == b.X && a.Y == b.Y && a.NativeWidth == b.NativeWidth && a.NativeHeight == b.NativeHeight;
         }
-        void ElementEnabled(NativeNodeRecord node, Request r)
+        bool RequiresEnabledHit(NativeNodeRecord node, Request r)
         {
-
-            bool? enabled = NativeUiaBoundary.Property(node.Element, AutomationElement.IsEnabledProperty, r) as bool ? ;
-            if (enabled != true)
-                throw new Failure("input_unavailable",
-                                  enabled == false ? "the selected element is disabled"
-                                                   : "the selected element's enabled state could not be confirmed");
+            return NativePointerClickAdmission.RequiresEnabledHit(NativePointerProperty.Read(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.IsEnabledProperty, r), r));
         }
+
+        object Offscreen(NativeNodeRecord node, Request r)
+        {
+            return NativePointerProperty.Read(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.IsOffscreenProperty, r), r);
+        }
+
         NativeCaptureGeometry ElementBounds(NativeNodeRecord node, Request r)
         {
-            ElementEnabled(node, r);
-            bool? offscreen =
-                NativeUiaBoundary.Property(node.Element, AutomationElement.IsOffscreenProperty, r) as bool ? ;
-            if (offscreen != false)
-                throw new Failure("input_unavailable",
-                                  offscreen == true
-                                      ? "the selected element is off screen"
-                                      : "the selected element's on-screen location could not be confirmed");
-            object value = NativeUiaBoundary.Property(node.Element, AutomationElement.BoundingRectangleProperty, r);
+            object value = NativePointerProperty.Read(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.BoundingRectangleProperty, r), r);
             if (!(value is Rect))
-                throw new Failure("input_unavailable", "the selected element has no current visible bounds");
+                return null;
             var box = (Rect)value;
             if (box.IsEmpty || Double.IsNaN(box.X) || Double.IsNaN(box.Y) || Double.IsInfinity(box.X) ||
                 Double.IsInfinity(box.Y) || Double.IsNaN(box.Width) || Double.IsNaN(box.Height) ||
                 Double.IsInfinity(box.Width) || Double.IsInfinity(box.Height) || box.Width < 1 || box.Height < 1 ||
                 box.Width > 32768 || box.Height > 32768 || Math.Abs(box.X) > 100000 || Math.Abs(box.Y) > 100000)
-                throw new Failure("input_unavailable", "the selected element has no finite visible bounds");
+                return null;
             return new NativeCaptureGeometry((int)Math.Ceiling(box.X), (int)Math.Ceiling(box.Y),
                                              (int)Math.Floor(box.Width), (int)Math.Floor(box.Height), 1);
         }
 
-        public NativeElementPointerTarget Element(Dictionary<string, object> target, string[] within, Request r)
+        public NativeElementPointerTarget Element(Dictionary<string, object> target, string[] within, Request r, bool exactHit = false)
         {
             var window = new NativeUiaBoundary(windows).Validate(target, within, r);
             var node = windows.Node((string)target["node"], (string)target["surface"], r);
+            bool needsEnabledHit = RequiresEnabledHit(node, r);
             if (Native.IsWindowVisible(window.Native.Handle) && Native.IsIconic(window.Native.Handle))
             {
                 // A query advertises a pending physical route without restoring
                 // anything. Only selected foreground preparation may restore;
                 // that phase must resolve this same retained element anew.
-                ElementEnabled(node, r);
                 NativeUiaBoundary.SameWindow(window, new NativeUiaBoundary(windows).Validate(target, within, r), r);
                 return new NativeElementPointerTarget { Native = window, GeometryDeferred = true };
             }
@@ -65,56 +107,59 @@ namespace ComputerUse.Windows
             var windowBounds =
                 new NativeCaptureGeometry(rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height, 1);
             var layout = new NativePointerLayout();
-            // UIA clickable points are physical screen pixels. A provider may
-            // decline one; the visible intersection's center remains a candidate
-            // only after native routing and the live element boundary checks.
-            NativePointerPoint point;
+            var viewport = ScrollViewport(node, windowBounds, r);
+            var visible = bounds == null ? new NativeCaptureGeometry[0] :
+                layout.Displays.Select(d => RectangleIntersection(bounds, viewport, d)).Where(box => box != null).ToArray();
+            var offscreen = Offscreen(node, r);
+            if (Equals(offscreen, true) || bounds != null && visible.Length == 0)
+            {
+                // A query never reveals the element. Only the selected route may restore the same retained item.
+                return new NativeElementPointerTarget {
+                    Native = window, GeometryDeferred = true, VisibilityDeferred = true,
+                    Bounds = bounds, WindowBounds = windowBounds, Canvas = layout.Canvas, Layout = layout.Signature
+                };
+            }
+
+            NativePointerPoint? clickable = null;
             try
             {
+                NativePointerPoint provided;
                 r.Check();
-                if (!node.Element.TryClickablePoint(out point))
-                    point = new NativePointerPoint(-100001, -100001);
+                if (node.Element.TryClickablePoint(out provided))
+                    clickable = provided;
             }
-            catch (COMException)
-            {
-                r.Check();
-                point = new NativePointerPoint(-100001, -100001);
-            }
-
-            if (!NativePointerCapture.Contains(bounds, point) || !NativePointerCapture.Contains(windowBounds, point) ||
-                !layout.Displays.Any(d => NativePointerCapture.Contains(d, point)))
-            {
-                var visible = layout.Displays.Select(d => RectangleIntersection(bounds, windowBounds, d))
-                                  .FirstOrDefault(b => b != null);
-                if (visible == null)
-                    throw new Failure(
-                        "input_unavailable",
-                        "the selected element has no visible point inside its working window and displays");
-                point =
-                    new NativePointerPoint(visible.X + visible.NativeWidth / 2, visible.Y + visible.NativeHeight / 2);
-            }
-
-            // Resolve a covered provider point before the gesture freezes it.
-            // Unknown/coarse hits retain the original candidate; only a known
-            // conflict triggers bounded read-only alternatives with exact hits.
+            catch (COMException) { r.Check(); } // The optional point can fail while the independent bounds still work.
+            var point = NativePointerClickAdmission.VisiblePoint(clickable, bounds, visible, viewport, layout.Displays);
+            if (!point.HasValue)
+                throw new Failure("input_unavailable", "the selected element supplies no usable clickable point or bounds");
+            // A provider point without bounds, missing enablement/visibility, and natural activation all need
+            // a positive hit. Probe an exposed part when the first hit is too coarse for that permit.
+            bool needsConfirmed = bounds == null || needsEnabledHit || NativePointerClickAdmission.RequiresVisibleHit(offscreen);
+            bool active = Native.PointerForeground(window.Native.Handle, Native.GetForegroundWindow());
             double until = Math.Min(r.Deadline, Wire.Now + 150);
-            var choice = NativeElementHit.SelectPoint(
-                point,
-                NativeElementHit.Alternatives(
-                    point, layout.Displays.Select(d => RectangleIntersection(bounds, windowBounds, d))),
-                candidate => ElementHit(node, candidate, r),
-                () =>
-                {
-                    r.Check();
-                    return Wire.Now < until;
-                });
+            var choice = NativeElementHit.SelectPoint(point.Value, NativeElementHit.Alternatives(point.Value, visible),
+                candidate => ElementHit(node, candidate, r), () => Wire.Now < until, needsConfirmed || !active, exactHit);
             NativeUiaBoundary.SameWindow(window, new NativeUiaBoundary(windows).Validate(target, within, r), r);
             return new NativeElementPointerTarget {
-                Native = window,        Point = choice.Point,
-                Hit = choice.Hit,       RequiresConfirmedHit = choice.RequiresConfirmed,
+                Native = window, Point = choice.Point,
+                Hit = choice.Hit, RequiresConfirmedHit = choice.RequiresConfirmed || needsConfirmed,
                 Bounds = bounds,        WindowBounds = windowBounds,
                 Canvas = layout.Canvas, Layout = layout.Signature
             };
+        }
+
+        // With no published rectangle the provider point survives only an exact live hit. If a rectangle
+        // becomes available between samples it must contain that point.
+        bool GeometryMatches(NativeNodeRecord node, NativeElementPointerTarget selected, Request r)
+        {
+            var current = ElementBounds(node, r);
+            if (current == null)
+            {
+                selected.RequiresConfirmedHit = true;
+                return true;
+            }
+            return selected.Bounds == null ? NativePointerCapture.Contains(current, selected.Point)
+                                           : SameBox(selected.Bounds, current);
         }
 
         static NativeCaptureGeometry RectangleIntersection(NativeCaptureGeometry a, NativeCaptureGeometry b,
@@ -127,6 +172,31 @@ namespace ComputerUse.Windows
                                                   : new NativeCaptureGeometry(left, top, right - left, bottom - top, 1);
         }
 
+        // Only separate HWNDs can adjudicate two conflicting UIA controls. A
+        // provider-wide host shared by both controls carries no such evidence.
+        IntPtr DistinctTargetWindow(NativeNodeRecord node, UiaElement competing, Request r)
+        {
+            try
+            {
+                int handle = node.Element.Current.NativeWindowHandle;
+                if (handle == 0)
+                    return IntPtr.Zero;
+                var target = new IntPtr(handle);
+                var nativeElement = UiaElement.FromHandle(target);
+                r.Check();
+                if (nativeElement == null || NativeReadStore.Runtime(nativeElement) != node.Runtime)
+                    return IntPtr.Zero;
+                var other = windows.NativeHandle(competing, r);
+                if (other == IntPtr.Zero || Native.Inside(target, other) || Native.Inside(other, target))
+                    return IntPtr.Zero;
+                return target;
+            }
+            catch (ElementNotAvailableException) { r.Check(); return IntPtr.Zero; }
+            catch (COMException) { r.Check(); return IntPtr.Zero; }
+        }
+
+        static readonly int[] hitActionProperties = NativeUiaActions.ActivationProperties.Select(property => property.Id).ToArray();
+
         NativeElementHit ElementHit(NativeNodeRecord node, NativePointerPoint point, Request r)
         {
             try
@@ -136,11 +206,15 @@ namespace ComputerUse.Windows
                     UiaClient.Parent, value => windows.Within(value, node.Window, r),
                     value =>
                     {
-                        var role =
-                            NativeUiaBoundary.Property(value, AutomationElement.ControlTypeProperty, r) as ControlType;
-                        return role != null && NativeElementHit.IndependentControl(role.ProgrammaticName);
+                        var role = NativeUiaBoundary.Property(value, AutomationElement.ControlTypeProperty, r) as ControlType;
+                        return NativeElementHit.IndependentControl(role == null ? null : role.ProgrammaticName, () =>
+                        {
+                            var current = value.Snapshot(UiaClient.Cache(hitActionProperties));
+                            r.Check();
+                            return NativeUiaActions.HasCachedActivationPattern(current);
+                        });
                     },
-                    r.Check);
+                    r.Check, competing => DistinctTargetWindow(node, competing, r));
             }
             catch (ElementNotAvailableException error)
             {
@@ -197,12 +271,20 @@ namespace ComputerUse.Windows
             return IntPtr.Zero;
         }
         NativePointerState NativeRoute(NativeNodeRecord node, NativeWindowRecord interaction, NativePointerPoint point,
-                                       NativePointerGestureIntent gesture, bool allowNatural, Request r)
+                                       NativePointerGestureIntent gesture, Request r, Action validateScope = null)
         {
 
             IntPtr main = interaction.Native.Handle;
             IntPtr destination = Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
             IntPtr recipient = PointerWindow(node, interaction, destination, point, r);
+            if (validateScope != null)
+            {
+                // Owner and UIA checks can run provider code. Revalidate the
+                // explicit ancestors and then sample the physical point again.
+                validateScope();
+                if (Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y }) != destination)
+                    recipient = IntPtr.Zero;
+            }
             IntPtr foreground = Native.GetForegroundWindow();
             bool active = foreground == main || recipient != IntPtr.Zero && foreground == recipient;
             bool foregroundReady = active || Native.PointerForeground(main, foreground);
@@ -217,7 +299,7 @@ namespace ComputerUse.Windows
             bool natural = false;
             // Ordinary routes keep their original query order. Additional
             // root/target-queue evidence belongs only to this selected permit.
-            if (allowNatural && !foregroundReady && gesture.CanActivateWindow && physicalReady &&
+            if (!foregroundReady && gesture.CanActivateWindow && physicalReady &&
                 recipient == main)
             {
                 bool originalRootHit = Native.Inside(main, destination);
@@ -247,7 +329,7 @@ namespace ComputerUse.Windows
                 ForegroundReady = foregroundReady,
                 Recipient = destination,
                 CaptureBlocked = known && gui.Capture != IntPtr.Zero && (!belongs || sibling),
-                Occlusion = allowNatural && gesture.CanActivateWindow
+                Occlusion = gesture.CanActivateWindow
                                 ? ReadOcclusion(interaction.Native, point, known, gui, physicalReady, r)
                                 : null
             };
@@ -263,7 +345,7 @@ namespace ComputerUse.Windows
             var node = windows.Node((string)target["node"], (string)target["surface"], r);
             if (selected.GeometryDeferred)
             {
-                ElementEnabled(node, r);
+                RequiresEnabledHit(node, r);
                 IntPtr host = windows.NativeHandle(node.Element, r);
                 var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
                 bool captured =
@@ -274,13 +356,13 @@ namespace ComputerUse.Windows
                 windows.Node(node.Id, node.Surface, r);
                 return new NativePointerState { Native = new Target { Binding = new Dictionary<string, object>(target),
                                                                       Within = (string[])within.Clone(),
-                                                                      Interaction = window, Kind = "click" },
+                                                                      Interaction = window, Kind = gesture.Kind },
                                                 Ready = false, ForegroundReady = false,
                                                 Foreground = Native.GetForegroundWindow() == window.Native.Handle,
                                                 CaptureBlocked = captured };
             }
             var rectangle = Native.Bounds(window.Native.Handle);
-            if (!SameBox(ElementBounds(node, r), selected.Bounds) ||
+            if (!GeometryMatches(node, selected, r) ||
                 !SameBox(new NativeCaptureGeometry(rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height, 1),
                          selected.WindowBounds) ||
                 new NativePointerLayout().Signature != selected.Layout)
@@ -288,22 +370,18 @@ namespace ComputerUse.Windows
                     "input_unavailable",
                     "the selected element or window moved during pointer preparation; no remaining click was sent");
             IntPtr handle = window.Native.Handle;
-            var route = NativeRoute(node, window, selected.Point, gesture,
-                                    NativePointerClickAdmission.ElementScopeAllowsNatural(within), r);
+            var route = NativeRoute(node, window, selected.Point, gesture, r);
+            selected.RequiresConfirmedHit |= RequiresEnabledHit(node, r) |
+                NativePointerClickAdmission.RequiresVisibleHit(Offscreen(node, r)) | selected.Hit.Disputed;
             selected.Hit = route.Ready || route.NaturalActivation
                                ? ElementHit(node, selected.Point, r)
                                : new NativeElementHit(NativeElementHitKind.NotSampled);
-            // Some providers hit-test the underlying page instead of their
-            // same-HWND floating controls. Physical clicks use the live visible
-            // geometry and native window route; an incomplete UIA hit is kept
-            // as uncertainty in the receipt. A foreign HWND still requires the
-            // explicit popup relation checks in PointerWindow, never PID alone.
-            // A confirmed same-window conflict is not missing provider data.
             bool ready = NativePointerClickAdmission.ElementReady(route, selected.Hit, selected.RequiresConfirmedHit);
-            NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, r), r);
             windows.Node(node.Id, node.Surface, r);
+            selected.RequiresConfirmedHit |= RequiresEnabledHit(node, r) |
+                NativePointerClickAdmission.RequiresVisibleHit(Offscreen(node, r));
             rectangle = Native.Bounds(handle);
-            if (!SameBox(ElementBounds(node, r), selected.Bounds) ||
+            if (!GeometryMatches(node, selected, r) ||
                 !SameBox(new NativeCaptureGeometry(rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height, 1),
                          selected.WindowBounds))
                 throw new Failure(
@@ -313,11 +391,18 @@ namespace ComputerUse.Windows
             // UIA hit query. Verify native routing last, immediately before SendInput.
             // Refresh foreground readiness independently even when an earlier
             // hit was blocked; it decides whether activation could help.
-            route = NativeRoute(node, window, selected.Point, gesture,
-                                NativePointerClickAdmission.ElementScopeAllowsNatural(within), r);
+            if (gesture.Kind == "scroll")
+                ready = ready && selected.Hit.Kind == NativeElementHitKind.Target &&
+                        WheelAtOriginal(node, selected.Point, (IntPtr)route.Recipient, r);
+            var checkedRecipient = route.Recipient;
+            route = NativeRoute(node, window, selected.Point, gesture, r,
+                                () => NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, r), r));
+            if (gesture.Kind == "scroll")
+                ready = ready && Equals(checkedRecipient, route.Recipient);
             ready = ready &&
                     NativePointerClickAdmission.ElementReady(route, selected.Hit, selected.RequiresConfirmedHit) &&
-                    Native.IsWindowVisible(handle) && !Native.IsIconic(handle);
+                    Native.IsWindowVisible(handle) && !Native.IsIconic(handle) && Native.IsWindowEnabled(handle) &&
+                    Native.IsWindowEnabled((IntPtr)route.Recipient);
             if (ready)
             {
                 NativeInputAccess.RequireForeground();
@@ -331,7 +416,7 @@ namespace ComputerUse.Windows
             route.NaturalActivation = ready && route.NaturalActivation;
             route.Native =
                 new Target { Binding = new Dictionary<string, object>(target), Within = (string[])within.Clone(),
-                             Interaction = window, Point = selected.Point, Kind = "click" };
+                             Interaction = window, Point = selected.Point, Kind = gesture.Kind };
             return route;
         }
     }

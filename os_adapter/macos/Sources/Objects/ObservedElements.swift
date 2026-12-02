@@ -124,7 +124,7 @@ final class ObservedElements<Key: Hashable, Evidence: Equatable, Value> {
         retire(Set(targets.compactMap { predicate($0.value.value) ? $0.key : nil }))
     }
 
-    private func retire(_ id: String) { retire([id]) }
+    func retire(_ id: String) { retire([id]) }
 
     private func retire(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }

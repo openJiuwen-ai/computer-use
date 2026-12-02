@@ -1,10 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Explicit Computer input: optional geometric location, then one global primitive.
-
-There is no object qualification, focus preparation, replay, or automatic read
-here. Native operation lifetime and recorded dispatch remain session-owned.
-"""
+"""Explicit Computer input, with window-bound click preparation owned by the native write."""
 
 from __future__ import annotations
 
@@ -13,34 +9,68 @@ from dataclasses import asdict
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.identity import freeze_result
 from computer_use.interaction.requests import ComputerInput
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Cleanup, Confirmation, Dispatch, GlobalTarget, Intent
+from computer_use.native.transport import encode_target
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
-from computer_use.session.events import action_completed, observations_before_write
+from computer_use.session.events import action_completed, observations_before_write, publish_cancelled_action
 
 
-async def locate_point(port, target, remaining):
-    """Convert an explicit locator; raw tuples are already native screen points."""
-    if isinstance(target, tuple):
-        return target
-    # The global locator consumes the retained Target binding and capture as one internal contract.
-    # pylint: disable-next=protected-access
-    if target._point is None and target._snapshot is None:
-        raise local_failure("a global pointer target requires an Element or an image point")
-    # The global locator consumes the retained Target binding and capture as one internal contract.
-    # pylint: disable-next=protected-access
+def point_locator(target):
+    """Keep the selected image piece and its pixel in the same coordinate space."""
+    # pylint: disable=protected-access
     binding, point = target._binding, target._point
-    # The global locator consumes the retained Target capture without object routing.
-    # pylint: disable-next=protected-access
+    if point is None and target._snapshot is None:
+        raise local_failure("a global pointer target requires an Element or an image point")
     if target._image is not None:
-        # The global locator consumes the retained Target capture without object routing.
-        # pylint: disable-next=protected-access
         piece, point = target._image.hit(point, scope_required=False)
         binding = piece.image.target
-    return await port.locate_point(binding, point, remaining())
+    return binding, point
+
+
+def uses_global_primitive(port, request):
+    """Choose the native transport while the caller's destination is still intact."""
+    kind = request.intent.kind
+    if port.platform == "windows" and kind == "click":
+        point, = request.points
+        # The Windows window-bound SendInput route can expose and recheck the original receiver.
+        # pylint: disable-next=protected-access
+        if not isinstance(point, tuple) and not point._binding.is_desktop:
+            return False
+    if "nativeGlobalInputIntentsV1" in port.capabilities:
+        if f"nativeGlobalInput:{kind}" not in port.capabilities:
+            raise local_failure(
+                f"The current desktop does not support global {kind}.", "unsupported_operation", "Computer"
+            )
+        return True
+    # These are the raw operations supported by drivers predating per-intent negotiation.
+    return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
+
+
+async def global_parameters(port, request, remaining):
+    points = []
+    for target in request.points:
+        if isinstance(target, tuple):
+            points.append(target)
+            continue
+        binding, point = point_locator(target)
+        if port.platform == "macos" and request.intent.kind == "click" and binding.surface is not None:
+            if "nativeGlobalWindowClickV1" not in port.capabilities:
+                raise local_failure(
+                    "Update the macOS driver to click a window target in the foreground.",
+                    "unsupported_operation",
+                    "Computer",
+                )
+            locator = {
+                "target": encode_target(binding), "point": None if point is None else {"x": point[0], "y": point[1]},
+            }
+            return {**request.intent.parameters, "windowPoint": locator}
+        points.append(await port.locate_point(binding, point, remaining()))
+    return input_parameters(request, points)
 
 
 def input_parameters(request, points):
@@ -54,7 +84,7 @@ def input_parameters(request, points):
     return parameters
 
 
-def global_impact(port, step=None, error=None, *, entered=False):
+def global_impact(port, step=None, error=None, *, entered=False, window_click=False):
     """Keep actual native effects and uncertainty without inventing a selected route."""
     actual = asdict(step.impact) if step is not None and step.impact is not None else None
     if actual is not None:
@@ -76,11 +106,11 @@ def global_impact(port, step=None, error=None, *, entered=False):
                 "route": "global_input",
                 "declared_global_input": "yes",
                 "preparation_potential": None,
-                "foreground_requested": False,
+                "foreground_requested": window_click,
                 "preparation_only": False,
                 "preparation": step.preparation if step is not None else None,
                 "dispatch": dispatch,
-                "cleanup": step.cleanup.value if step is not None and not port.calls.retired else "unknown",
+                "cleanup": step.cleanup.value if step is not None else "unknown",
                 "actual": actual,
             },
         )
@@ -90,7 +120,7 @@ def global_impact(port, step=None, error=None, *, entered=False):
 
 
 class GlobalInput(Node):
-    """Dispatch raw primitives where supported, otherwise use captured coordinates."""
+    """Dispatch a screen primitive or use the original window, element, or capture binding."""
 
     def __init__(self, controller):
         self.controller, self.children = controller, ()
@@ -103,24 +133,23 @@ class GlobalInput(Node):
         observations_before_write(controller)
         with port.calls.claim(30000) as remaining:
             session = await port.connect(remaining())
-            if port.platform == "macos" or (
-                port.platform == "windows" and request.intent.kind in ("key", "insert", "paste")
-            ):
+            if uses_global_primitive(port, request):
                 return await self._primitive(request, GlobalTarget(session.session), remaining)
         return await self._captured_input(request)
 
     async def _primitive(self, request, scope, remaining):
         port = self.controller.port
-        points = tuple([await locate_point(port, point, remaining) for point in request.points])
-        intent = Intent(request.intent.kind, input_parameters(request, points), global_input=True)
+        parameters = await global_parameters(port, request, remaining)
+        window_click = "windowPoint" in parameters
+        intent = Intent(request.intent.kind, parameters, global_input=True)
         step, entered = None, False
+        receipt = None
         try:
             async with port.calls.operation(scope, remaining, intent=intent) as operation:
                 entered = True
                 step = await port.execute_global(operation.token, scope, intent, remaining())
                 empty_text = (
-                    port.platform == "windows"
-                    and intent.kind in ("insert", "paste")
+                    intent.kind in ("insert", "paste")
                     and intent.parameters["text"] == ""
                     and step.dispatch == Dispatch.NOT_DISPATCHED
                     and step.confirmation == Confirmation.CONFIRMED
@@ -134,8 +163,17 @@ class GlobalInput(Node):
                         step.dispatch,
                         step.preparation,
                     )
+                receipt = {
+                    "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
+                    "detail": step.detail,
+                    "target": "Computer",
+                    "intent": intent.kind,
+                    "impact": global_impact(port, step, entered=True, window_click=window_click),
+                }
         except asyncio.CancelledError as caught:
-            caught.impact = global_impact(port, step, caught, entered=entered)
+            caught.impact = global_impact(port, step, caught, entered=entered, window_click=window_click)
+            if receipt is not None:
+                publish_cancelled_action(caught, freeze_result(receipt))
             raise
         except BaseException as caught:
             # Never replay: a lost or partial receipt may already have changed
@@ -154,20 +192,17 @@ class GlobalInput(Node):
                     step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
                     step.preparation if step is not None else (),
                 )
-            error.impact = global_impact(port, step, error, entered=entered)
+            error.impact = global_impact(port, step, error, entered=entered, window_click=window_click)
+            if receipt is not None and port.calls.retired:
+                # Finish can fail independently of the completed native unit.
+                error.action_receipt = freeze_result(receipt)
+                error.scope_cleanup = "unknown"
             # The execution boundary supplies the public-method name for error formatting.
             # pylint: disable-next=protected-access
             error._method = intent.kind
             if error is caught:
-                raise caught
+                raise
             raise error from caught
-        receipt = {
-            "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
-            "detail": step.detail,
-            "target": "Computer",
-            "intent": intent.kind,
-            "impact": global_impact(port, step, entered=True),
-        }
         action_completed(receipt)
         # The global route uses the session-owned result constructor without object routing.
         # pylint: disable-next=protected-access
@@ -177,7 +212,7 @@ class GlobalInput(Node):
         )
 
     async def _captured_input(self, request):
-        # Windows pointer and Linux desktop input still use captured coordinates/scope.
+        """Execute with the original binding, or with captured coordinates on older drivers."""
         from computer_use.client.targets import Target, target_request
 
         points, intent = request.points, request.intent

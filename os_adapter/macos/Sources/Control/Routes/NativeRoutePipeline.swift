@@ -14,10 +14,14 @@ import ApplicationServices
         case .launch: throw DriverError("installation contract cannot send control input", code: .invalidRequest)
         case .selection:
             throw DriverError("native selection requires the negotiated click pipeline", code: .invalidRequest)
-        case .action(let name, let description):
+        case .action(let name, let description), .menuAction(let name, let description):
+            if let observed = try NativeObjectActionPipeline.windowRaise(context, name: name, description: description) {
+                return observed
+            }
+            if case .menuAction = resolved.contract.unit {
+                return try BuildNativeMenuRoutePass.run(context, name: name, description: description)
+            }
             return try NativeObjectActionPipeline.select(context, name: name, description: description)
-        case .menuAction(let name, let description):
-            return try BuildNativeMenuRoutePass.run(context, name: name, description: description)
         case .textValue(let valueContract):
             return try BuildNativeTextValueRoutePass.run(context, valueContract: valueContract)
         case .cellSelection(let selection):
@@ -31,6 +35,8 @@ import ApplicationServices
         case .keyboard(let expected, let replacement, let textPolicy):
             return try BuildNativeKeyboardRoutePass.run(
                 context, expected: expected, replacement: replacement, textPolicy: textPolicy)
+        case .presentedMenuKey(let proof):
+            return try NativePresentedMenuKey.route(context, proof: proof)
         case .applicationCommand(let command):
             return try NativeApplicationKeyboardUnit.route(context, command: command)
         case .pointer(let expected): return try BuildNativePointerRoutePass.run(context, expected: expected)

@@ -6,10 +6,12 @@ This source cannot query the desktop. Missing evidence is a local cache miss;
 the caller retains the ordinary fresh query and its original wait semantics.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 
+from computer_use.errors import ComputerUseError
 from computer_use.native.query.path import TargetQuery
+from computer_use.native.scopes import QueryRootUnavailable
 from computer_use.native.semantics import PROPERTIES
 
 
@@ -39,6 +41,13 @@ class CapturedLookupFacts:
     edge_sources: object
 
 
+def lookup_fields(platform):
+    properties = PROPERTIES[platform]
+    return frozenset(
+        properties[key] for key in (*TargetQuery.fields_for_path, "windowContentScope") if key in properties
+    )
+
+
 def capture_lookup_facts(facts):
     """Retain narrow immutable query inputs, without another full fact graph.
 
@@ -46,10 +55,7 @@ def capture_lookup_facts(facts):
     labels, merged display names or inferred relationship completeness enter
     this source. Strings/scalars are shared; only these small records detach.
     """
-    properties = PROPERTIES[facts["platform"]]
-    selected = frozenset(
-        properties[key] for key in (*TargetQuery.fields_for_path, "windowContentScope") if key in properties
-    )
+    selected = lookup_fields(facts["platform"])
     nodes = {}
     for row in facts["nodes"]:
         nodes[row["node"]] = MappingProxyType(
@@ -108,3 +114,23 @@ class ObservedTargetQuery(TargetQuery):
 
     async def _collect_nodes(self, *args, **kwargs):
         raise LookupFactsUnavailable()
+
+
+async def resolve_captured_target(snapshot, target, path, capabilities, remaining):
+    """Resolve native capture facts using the provider that produced them."""
+    steps = [dict(step) for step in path]
+    if snapshot.backend != "macos":
+        query = ObservedTargetQuery(snapshot.lookup_facts, target, remaining, capabilities)
+        return await query.resolve(steps)
+
+    binding = (target.session, target.instance, target.root_window, target.surface, target.node)
+    status, value, detail = snapshot.capture.resolve_observed(binding, steps, capabilities, remaining)
+    if status == "matched":
+        return replace(target, node=value)
+    if status == "unavailable":
+        raise LookupFactsUnavailable()
+    if status == "root_unavailable":
+        raise QueryRootUnavailable(target, native_domain="AXError", native_code=-25202)
+    if status == "failed":
+        raise ComputerUseError({"code": value, "effect": "none", "target": "element path", "detail": detail})
+    raise ValueError("Invalid native observed lookup outcome")

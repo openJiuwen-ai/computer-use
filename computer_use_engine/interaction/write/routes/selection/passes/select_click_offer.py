@@ -1,9 +1,10 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Select one fixed delivery using route-local evidence and background-first policy."""
+"""Select one eligible click delivery using the platform's input policy."""
 
 from dataclasses import replace
+from typing import NamedTuple
 
 from computer_use.interaction.write.diagnostics import record_click_selection
 from computer_use.interaction.write.routes.policy import preparation_pair_available, refuse, route_key
@@ -19,16 +20,35 @@ from computer_use.pipeline import Contract, Pass
 from computer_use.pipeline.core import Control
 
 
-def execute(value: CandidateSet, control: Control) -> UnitCommand:
-    """Prefer addressed delivery and preparation before occupying the global mouse.
+class ClickOptions(NamedTuple):
+    choices: list[UnitCommand]
+    exclusions: list[ClickSelectionExclusion]
+    refinable_pointer: bool
 
-    This is the only click selector. Native execution receives a single offer;
-    preparation and gesture dispatch are performed in the same native boundary.
-    """
+
+def preferred_clicks(platform, groups):
+    """Rank only admitted routes, after permissions and prior attempts have been applied."""
+    if platform == "windows":
+        # UIA Invoke can raise Click without delivering either mouse button event.
+        for group in groups:
+            mouse = [command for command in group if command.primitive.click.delivery == "desktop_pointer"]
+            if mouse:
+                return mouse
+    primary = [
+        [command for command in group if command.primitive.click.equivalence != "fallbackOnly"] for group in groups
+    ]
+    return least_disruptive_group(*primary) or least_disruptive_group(*groups)
+
+
+def click_options(value: CandidateSet) -> ClickOptions:
+    """Evaluate current offers once, including whether an owned hit could qualify a remaining pointer."""
     request = value.request
     facts, intent, history = request.facts, request.intent, request.history
     exclusions, ready, background, foreground = [], [], [], []
+    refinable_pointer = False
     selected_ids = {p.id for p in value.primitives}
+    click_refresh = history.click_refresh
+    refresh = click_refresh.route if click_refresh is not None and click_refresh.same_candidate else None
     for primitive in facts.primitives:
         offer = primitive.click
         if offer is None:
@@ -36,10 +56,8 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
         command = UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver)
         admission = stage_admission(primitive)
         key = route_key(command)
-        refresh = history.click_refresh
         # Foreground preparation may make the retained target ready. The same
-        # family can consume its single refresh without reacquiring foreground;
-        # this permission never upgrades a background attempt to activation.
+        # family can consume its single refresh without reacquiring foreground.
         refreshed_ready = (
             offer.admission == "ready"
             and refresh is not None
@@ -49,10 +67,17 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
         reason = None
         if primitive.id not in selected_ids:
             reason = "semanticOrPreferenceExclusion"
-        elif refresh is not None and key != refresh:
-            if route_key(replace(command, foreground=True)) != refresh:
-                reason = "continuationScope"
+        elif refresh is not None and key != refresh and route_key(replace(command, foreground=True)) != refresh:
+            reason = "continuationScope"
         if reason is None and not admission.available:
+            incomplete_pointer = (
+                offer.admission == "insufficientEvidence"
+                and primitive.unit == "pointer_sequence"
+                and ("enabled" not in primitive.pending)
+            )
+            if incomplete_pointer and (key not in history.unavailable or key == refresh):
+                if not global_input_denied(command, request.policy, facts.platform):
+                    refinable_pointer = True
             reason = offer.admission + (": " + offer.reason if offer.reason else "")
         if reason is None and not admission.ready and not preparation_pair_available(command, history):
             reason = "receiverPreparationAllowance"
@@ -66,10 +91,8 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
             exclusions.append(ClickSelectionExclusion(offer.route_family, reason, facts.observed))
             continue
         matches_refreshed_ready = (
-            True
-            if (key not in history.unavailable or key == refresh or refreshed_ready)
+            (key not in history.unavailable or key == refresh or refreshed_ready)
             and (refresh is None or key == refresh or refreshed_ready)
-            else False
         )
         if matches_refreshed_ready:
             if admission.ready:
@@ -78,20 +101,13 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
                 background.append(command)
         foreground_command = replace(command, foreground=True)
         fgkey = route_key(foreground_command)
-        matches_offer = (
-            True
-            if (
-                "foreground" in admission.preparation
-                and (fgkey not in history.unavailable or fgkey == refresh)
-                and (history.click_refresh is None or fgkey == history.click_refresh)
-            )
-            else False
-        )
-        if matches_offer:
+        can_prepare_foreground = facts.platform != "macos" and "foreground" in admission.preparation
+        available_foreground = fgkey == refresh or (refresh is None and fgkey not in history.unavailable)
+        if can_prepare_foreground and available_foreground:
             foreground.append(foreground_command)
         reason = (
             "priorFailure"
-            if key in history.unavailable or key in history.background_unavailable
+            if key in history.unavailable or (not admission.ready and key in history.background_unavailable)
             else "noBackgroundPreparation"
             if offer.admission != "ready" and "background" not in offer.preparation_options
             else "eligibleBackground"
@@ -99,13 +115,25 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
         exclusions.append(
             ClickSelectionExclusion(offer.route_family, reason, facts.observed, history.failed_steps.get(key))
         )
-    # Activation and global pointer use are independent effects. A ready HID
-    # click cannot preempt a valid addressed route just because it is ready.
-    order = {p.id: index for index, p in enumerate(value.primitives)}
-    choices = least_disruptive_group(ready, background, foreground)
+    choices = preferred_clicks(facts.platform, (ready, background, foreground))
+    if click_refresh is not None and not click_refresh.same_candidate:
+        # Within this impact tier give each qualified route a first attempt
+        # before spending another one's pre-dispatch refresh.
+        untried = [command for command in choices if route_key(command) not in history.failed_steps]
+        alternatives = [command for command in choices if route_key(command) != click_refresh.route]
+        choices = untried or alternatives or choices
+    return ClickOptions(choices, exclusions, refinable_pointer)
+
+
+def execute(value: CandidateSet, control: Control) -> UnitCommand:
+    """Select one permitted click delivery and publish its decision."""
+    request, facts = value.request, value.request.facts
+    choices, exclusions, _ = click_options(value)
     if not choices:
         record_click_selection(control, request, tuple(exclusions), None)
-        if any(item.reason in ("globalInputPermissionRequired", "explicitGlobalInputRequired") for item in exclusions):
+        blockers = {item.reason for item in exclusions if item.reason != "semanticOrPreferenceExclusion"}
+        permission = {"globalInputPermissionRequired", "explicitGlobalInputRequired"}
+        if blockers and blockers <= permission:
             code, detail = global_input_failure(request.policy, facts.platform)
             refuse(code, facts, detail)
         detail = (
@@ -116,13 +144,16 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
             for p in value.primitives
             if p.click.admission in ("unavailable", "insufficientEvidence") and p.click.reason
         )
-        if reasons:
-            detail += " " + " ".join(reason for reason in reasons if reason not in detail)
-        refuse(
-            "input_unavailable",
-            facts,
-            detail,
-        )
+        if blockers & permission:
+            _, detail_permission = global_input_failure(request.policy, facts.platform)
+            reasons[detail_permission] = None
+        if "continuationScope" in blockers:
+            reasons["The previous attempt only permitted refreshing its original click route."] = None
+        for reason in reasons:
+            if reason not in detail:
+                detail += " " + reason
+        refuse("input_unavailable", facts, detail)
+    order = {p.id: index for index, p in enumerate(value.primitives)}
     command = min(choices, key=lambda c: order[c.primitive.id])
     decision = ClickSelectionDecision(
         command.primitive.click.route_family,

@@ -11,13 +11,14 @@ from typing import TYPE_CHECKING
 from computer_use.interaction.write.model import ResolutionFrame
 from computer_use.interaction.write.resolution.checks import parts
 from computer_use.interaction.write.resolution.scroll import PageRouteUnavailable, ScrollPointerQuery, ScrollQuery
+from computer_use.native.contracts import ScrollActuator
 from computer_use.pipeline import Contract, Effect, Pass
 
 if TYPE_CHECKING:
     from typing import Awaitable, Callable
 
     from computer_use.native.port import NativePort
-    from computer_use.pipeline.core import Control
+from computer_use.pipeline.core import Control
 
 
 def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaitable[ResolutionFrame]]:
@@ -31,9 +32,10 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
         intent, target, operation, remaining = parts(frame)
         capabilities = getattr(native, "capabilities", ())
         selected = None
-        if not intent.global_input and "nativeScroll" in capabilities and (
-            not any((route.unit == "native_scroll" for route in frame.request.history.unavailable))
-        ):
+        failed_page = next(
+            (route for route in frame.request.history.unavailable if route.unit == "native_scroll"), None
+        )
+        if not intent.global_input and "nativeScroll" in capabilities and failed_page is None:
             query: ScrollQuery | ScrollPointerQuery = ScrollQuery(native, operation, target, remaining)
             try:
                 selected = await query.resolve(intent.parameters)
@@ -42,7 +44,9 @@ def create(*, native: NativePort) -> Callable[[ResolutionFrame, Control], Awaita
                     raise
         if selected is None and "nativeElementScroll" in capabilities:
             query = ScrollPointerQuery(native, operation, target, remaining)
-            selected = await query.resolve(frame.request.memory.scroll_member)
+            failed_actuator = failed_page.actuator if failed_page is not None and failed_page.target == target else None
+            expected_region = failed_actuator.region if isinstance(failed_actuator, ScrollActuator) else None
+            selected = await query.resolve(frame.request.memory.scroll_member, expected_region=expected_region)
         return (
             replace(frame, scope={**frame.scope, "actuator": selected, "basis": query.basis})
             if selected is not None

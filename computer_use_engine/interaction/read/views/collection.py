@@ -15,11 +15,13 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.membership import interaction_contains
 from computer_use.interaction.query.instances.scope import allowed
 from computer_use.interaction.read.acquisition.loading import window_content_unexposed
+from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.native.query.directory import select_surface
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_host, transient_content
 
 from .related import RelatedRead, window_lifecycle
+from .source import observation_source
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
@@ -58,38 +60,14 @@ def component_view(requested: frozenset[str]) -> str:
 
 def complete_content(snapshot, root):
     """An exact shared subtree can cover content; a label or root alone cannot."""
-    pending, seen = [root], set()
-    while pending:
-        key = pending.pop()
-        if key in seen:
-            continue
-        seen.add(key)
-        node = snapshot.native.nodes.get(key)
-        if node is None:
-            return False
-        relations = [item for item in snapshot.facts["relations"]
-                     if item["source"] == key and item["kind"] == "children"]
-        if not relations:
-            if node.role in ("list", "menu", "window", "group", "tree", "table"):
-                return False
-            continue
-        if len(relations) != 1:
-            return False
-        children = relations[0]
-        if children["state"] != "complete" or children["certainty"] != "confirmed":
-            return False
-        count = len(children["targets"])
-        if children.get("total", count) != count or children.get("offset", 0) != 0:
-            return False
-        pending.extend(children["targets"])
-    return True
+    return snapshot.capture.complete_content(root)
 
 
 @dataclass
 class CollectionPlan:
     """Reconcile known local work without requiring a complete app catalogue."""
 
-    anchor: str
+    anchor: str | None
     view: str
     related: RelatedRead | None = None
     limit: int = 6
@@ -105,11 +83,11 @@ class CollectionPlan:
     order: tuple[WindowIdentity, ...] = ()
     principal: str | None = None
     selection_error: ComputerUseError | None = None
-    capture_status: set[WindowIdentity] = field(default_factory=set)
     reused_content: dict[WindowIdentity, dict] = field(default_factory=dict)
     reused_images: dict[WindowIdentity, dict] = field(default_factory=dict)
     menu_origin: WindowIdentity | None = None
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
+    capture_access_unavailable: bool = False
 
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
         anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor
@@ -137,7 +115,18 @@ class CollectionPlan:
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]
-        keys = dict.fromkeys((self.principal, *attached, *newly_seen, *presented))
+        preserve_images = self.related is not None and observation_source(directory["platform"]).preserve_visual_view(
+            self.view
+        )
+        keys = dict.fromkeys(
+            (*(newly_seen if preserve_images else ()), self.principal, *attached, *newly_seen, *presented)
+        )
+        can_reselect = (
+            preserve_images and not self.related.window_family_only and not self.strict_window
+        )
+        if can_reselect and self.principal not in permitted:
+            keys.update(dict.fromkeys(permitted))
+            self.principal, self.selection_error = None, None
         if self.focused_editor is not None:
             host, editor = self.focused_editor
             if self.principal == host.window and host.window in permitted and editor.window in permitted:
@@ -171,35 +160,36 @@ class CollectionPlan:
                 root is not None and identity in self.attempted_tree_roots
                 and self.attempted_tree_roots[identity] is None
             )
+            needs_tree_upgrade = first_ax_root and not preserve_images
             if (
-                first_ax_root and "tree" not in self.captured_components.get(identity, ())
+                needs_tree_upgrade and "tree" not in self.captured_components.get(identity, ())
                 and identity not in self.tree_upgrades
             ):
                 self.tree_upgrades.add(identity)
                 self.pending_upgrades.add(identity)
             requested = components(self.view)
-            if self.view != "tree" and self.related is not None:
+            if self.view != "tree" and self.related is not None and not preserve_images:
                 needs_both = identity not in self.related.known_windows or (
                     item["modal"] is True and identity.window == self.principal
                     and identity != self.related.original_window
                 )
                 if needs_both:
                     requested = components("both")
-            if identity in self.capture_status:
-                requested = components("tree")
             if identity == self.menu_origin:
                 requested = requested | {"tree"} if identity.window in keys else frozenset({"tree"})
             self.requested[identity] = self.requested.get(identity, frozenset()) | requested
 
-    def next(self) -> tuple[WindowIdentity, str] | None:
+    def next(self) -> tuple[WindowIdentity, str, bool] | None:
         for identity in self.order:
             attempted = self.attempted.get(identity, frozenset())
             if identity not in self.attempted and len(self.attempted) >= self.limit:
                 continue
             missing = self.requested[identity] - attempted
-            missing |= self.changed_components.pop(identity, frozenset())
+            changed = self.changed_components.pop(identity, frozenset())
+            missing |= changed
             if identity in self.pending_upgrades and "tree" in self.requested[identity]:
                 missing |= {"tree"}
+            missing = self.available_components(missing)
             if missing:
                 if identity == self.menu_origin and "tree" in missing:
                     missing = frozenset({"tree"})
@@ -207,8 +197,12 @@ class CollectionPlan:
                 if "tree" in missing:
                     self.attempted_tree_roots[identity] = self.tree_roots.get(identity)
                     self.pending_upgrades.discard(identity)
-                return identity, component_view(missing)
+                return identity, component_view(missing), bool(missing & changed)
         return None
+
+    def available_components(self, requested: frozenset[str]) -> frozenset[str]:
+        """Stop new pixel requests within this read after authority refuses access."""
+        return requested - {"image"} if self.capture_access_unavailable else requested
 
     def reuse_attached_content(self, parts, members) -> None:
         """Avoid rereading a menu that is fully present in the same host capture."""
@@ -239,7 +233,7 @@ class CollectionPlan:
             self.reused_content[identity] = {
                 "window": host, "surface": source.target.surface, "instance": source.target.instance,
                 "node": node,
-                "observation": source.tree.native.id,
+                "observation": captured_metadata(source.tree).id,
             }
             self.attempted[identity] = self.attempted.get(identity, frozenset()) | {"tree"}
             self.captured_components[identity] = self.captured_components.get(identity, frozenset()) | {"tree"}
@@ -249,19 +243,10 @@ class CollectionPlan:
         if identity in self.order:
             self.changed_components[identity] = self.requested[identity] & requested
 
-    def fold_capture_status(self, identity: WindowIdentity) -> None:
-        """A positively classified automatic status companion needs its tree summary.
-
-        Its Window entry and explicit read capabilities remain intact. The
-        planner had scheduled both components before the small source probe;
-        no image was attempted, and accounting must not claim otherwise.
-        """
-        self.requested[identity] = frozenset({"tree"})
-        self.capture_status.add(identity)
-        self.attempted[identity] = self.attempted.get(identity, frozenset()) & {"tree"}
-
     def captured(self, item, part) -> None:
         """An inner collector may already have captured the newly selected modal."""
+        if any(gap.capture_access_unavailable for gap in part.gaps):
+            self.capture_access_unavailable = True
         identity = WindowIdentity.of(item)
         captured = frozenset(name for name in ("tree", "image") if getattr(part, name) is not None)
         self.attempted[identity] = self.attempted.get(identity, frozenset()) | captured
@@ -320,12 +305,20 @@ class CollectionPlan:
                     }} if reused is not None or shared_image is not None else {}),
                     **({
                         "treeCollection": {
-                            "session": part.tree.native.session,
-                            "observation": part.tree.native.id,
-                            "intervalNs": part.tree.native.interval_ns,
+                            "session": captured_metadata(part.tree).session,
+                            "observation": captured_metadata(part.tree).id,
+                            "intervalNs": captured_metadata(part.tree).interval_ns,
                         },
                     } if part is not None and part.tree is not None and "tree" not in included else {}),
                     **({"historical": included} if identity not in current and included else {}),
                 }
             )
         return tuple(records)
+
+
+def scoped_members(ui, related, directory):
+    if getattr(ui, "_strict_window", False):
+        return allowed(ui)
+    if related is not None and related.window_family_only:
+        return related.content_members(directory, allowed(ui))
+    return observation_members(ui, related)

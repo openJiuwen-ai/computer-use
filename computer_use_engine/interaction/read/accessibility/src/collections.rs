@@ -1,0 +1,1173 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+//! Logical table and outline plans backed by the original captured membership.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::{
+    facts::FactSnapshot,
+    geometric::{role, GeometricPlan},
+    geometry::Geometry,
+    line_layout::{
+        capture_row_collections, capture_table_grids, NativeTableGrid, TableRowCollection,
+    },
+    numbering::NodeId,
+    projection::{Projection, ProjectionNode},
+    render::atoms::{Atom, AtomFact, AtomPlan, DispositionKind, Format, Slot},
+    value::Value,
+};
+
+mod presentation;
+mod representation;
+pub(crate) use representation::prioritize_visible_records;
+mod viewport;
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct CollectionError(pub(crate) &'static str);
+
+type Result<T> = std::result::Result<T, CollectionError>;
+type Selection<T> = std::result::Result<T, &'static str>;
+
+#[derive(Debug)]
+pub(crate) struct TableCellPlan {
+    pub(crate) reference: NodeId,
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) row_span: usize,
+    pub(crate) column_span: usize,
+    pub(crate) children: Vec<NodeId>,
+    pub(crate) descendant_refs: Vec<NodeId>,
+    pub(crate) action_refs: Vec<NodeId>,
+    pub(crate) partial: bool,
+    pub(crate) inline_chain: Vec<NodeId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TableRowPlan {
+    pub(crate) reference: NodeId,
+    pub(crate) index: Option<usize>,
+    pub(crate) outline_level: Option<usize>,
+    pub(crate) cells: Vec<TableCellPlan>,
+    pub(crate) action_refs: Vec<NodeId>,
+    pub(crate) partial: bool,
+    pub(crate) viewport_group: Option<representation::RecordVisibility>,
+    pub(crate) record_caption: Option<(NodeId, Slot)>,
+    pub(crate) represented_cell: Option<OutlineCellPresentation>,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutlineCellPresentation {
+    pub(crate) reference: NodeId,
+    pub(crate) folded_wrappers: Vec<NodeId>,
+    pub(crate) fields: Vec<Slot>,
+}
+
+#[derive(Debug)]
+pub(crate) struct TableColumnPlan {
+    pub(crate) reference: NodeId,
+    pub(crate) index: usize,
+    pub(crate) cell_refs: Vec<NodeId>,
+    pub(crate) action_refs: Vec<NodeId>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CollectionMemberPrefix {
+    pub(crate) reference: NodeId,
+    pub(crate) state_indices: Vec<usize>,
+    pub(crate) slot_keys: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CollectionPrefixPlan {
+    pub(crate) member_refs: Vec<NodeId>,
+    pub(crate) role: String,
+    pub(crate) role_facts: Vec<AtomFact>,
+    pub(crate) source_description: bool,
+    pub(crate) states: Vec<String>,
+    pub(crate) state_facts: Vec<Vec<AtomFact>>,
+    pub(crate) slots: Vec<Slot>,
+    pub(crate) members: Vec<CollectionMemberPrefix>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CollectionDetailField {
+    pub(crate) reference: NodeId,
+    pub(crate) slot: Slot,
+}
+
+#[derive(Debug)]
+pub(crate) struct OutlineLevelRun {
+    pub(crate) rows: std::ops::Range<usize>,
+    pub(crate) level: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct TableHeading {
+    pub(crate) reference: NodeId,
+    pub(crate) label_source: NodeId,
+    pub(crate) label: String,
+}
+
+impl TableHeading {
+    pub(crate) fn caption(&self, projection: &Projection) -> Option<String> {
+        let reference = &projection.node(self.reference)?.reference;
+        let label_source = &projection.node(self.label_source)?.reference;
+        if self.label.is_empty() { return Some(format!("[element {reference}]")); }
+        let label = crate::render::atoms::caption_field(&self.label);
+        Some(if reference == label_source {
+            format!("{label} [element {reference}]")
+        } else {
+            format!("{label} [element {reference}, label {label_source}]")
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TablePlan {
+    pub(crate) reference: NodeId,
+    pub(crate) kind: &'static str,
+    pub(crate) scope: [String; 3],
+    pub(crate) rows: Vec<TableRowPlan>,
+    pub(crate) columns: Vec<TableColumnPlan>,
+    pub(crate) remaining_refs: Vec<NodeId>,
+    pub(crate) unread_row_indices: HashMap<NodeId, (u64, u64, &'static str)>,
+    pub(crate) consumed_refs: Vec<NodeId>,
+    pub(crate) action_refs: Vec<NodeId>,
+    pub(crate) row_count: Option<usize>,
+    pub(crate) column_count: Option<usize>,
+    pub(crate) partial: bool,
+    pub(crate) layout: &'static str,
+    pub(crate) column_indices: Vec<usize>,
+    pub(crate) column_labels: Vec<Option<String>>,
+    pub(crate) headings: Vec<Option<TableHeading>>,
+    pub(crate) row_prefix: Option<CollectionPrefixPlan>,
+    pub(crate) column_prefixes: Vec<Option<CollectionPrefixPlan>>,
+    pub(crate) detail_fields: Vec<CollectionDetailField>,
+    pub(crate) outline_level_runs: Vec<OutlineLevelRun>,
+}
+
+impl TablePlan {
+    // When the provider did not finish the table, only use the implicit row
+    // coordinates of a complete, contiguous prefix of single-cell records.
+    fn has_complete_outline_records(&self) -> bool {
+        !self.partial || self.rows.iter().any(|row| row.cells.iter().any(|cell| !cell.children.is_empty()))
+            && self.rows.iter().enumerate().all(|(i, row)| !row.partial && row.index == Some(i)
+                && matches!(row.cells.as_slice(), [cell] if cell.row == i && cell.column == 0
+                    && cell.row_span == 1 && cell.column_span == 1))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct CollectionRejection {
+    pub(crate) reference: NodeId,
+    pub(crate) reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct CollectionDocument {
+    pub(crate) tables: HashMap<NodeId, TablePlan>,
+    pub(crate) order: Vec<NodeId>,
+    pub(crate) rejected: Vec<CollectionRejection>,
+}
+
+impl CollectionDocument {
+    pub(crate) fn folded_outline_members(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tables.values().flat_map(|table| {
+            table.rows.iter().filter_map(|row| row.represented_cell.as_ref())
+                .flat_map(|cell| std::iter::once(cell.reference).chain(cell.folded_wrappers.iter().copied()))
+        })
+    }
+
+    pub(crate) fn retain_unclaimed_representatives(&mut self, claimed: impl Fn(NodeId) -> bool) {
+        for table in self.tables.values_mut() {
+            let table_claimed = claimed(table.reference);
+            for row in &mut table.rows {
+                if row.represented_cell.as_ref().is_some_and(|cell| {
+                    table_claimed || claimed(row.reference) || claimed(cell.reference)
+                        || cell.folded_wrappers.iter().copied().any(&claimed)
+                }) {
+                    row.represented_cell = None;
+                }
+            }
+        }
+    }
+}
+
+fn items(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_seq).unwrap_or_default()
+}
+
+fn text<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    value.get(name).and_then(Value::as_str)
+}
+
+fn nonnegative(value: Option<&Value>) -> Option<usize> {
+    match value? {
+        Value::Int(value) => usize::try_from(*value).ok(),
+        Value::BigInt(value) => value.parse().ok(),
+        _ => None,
+    }
+}
+
+fn number_equal(value: Option<&Value>, expected: usize) -> bool {
+    match value {
+        Some(Value::Bool(value)) => usize::from(*value) == expected,
+        Some(Value::Float(value)) => *value == expected as f64,
+        _ => nonnegative(value) == Some(expected),
+    }
+}
+
+fn path_equal(left: &[Value], right: &[&str]) -> bool {
+    left.len() == right.len() && path_prefix(left, right)
+}
+
+fn path_prefix(left: &[Value], right: &[&str]) -> bool {
+    left.iter()
+        .zip(right)
+        .all(|(item, name)| item.as_str() == Some(name))
+}
+
+struct Source<'a> {
+    interface: &'a GeometricPlan,
+    projection: &'a Projection,
+    atoms: &'a AtomPlan,
+    native: &'a Value,
+    nodes: &'a [(String, Value)],
+    aliases: HashMap<&'a str, NodeId>,
+    original_tokens: HashMap<NodeId, &'a str>,
+    global_issues: Vec<&'a Value>,
+    issues_by_node: HashMap<&'a str, Vec<&'a Value>>,
+}
+
+impl<'a> Source<'a> {
+    fn new(
+        interface: &'a GeometricPlan,
+        projection: &'a Projection,
+        atoms: &'a AtomPlan,
+        native: &'a FactSnapshot,
+    ) -> Self {
+        let native = &native.observation;
+        let nodes = native
+            .get("nodes")
+            .and_then(Value::as_map)
+            .unwrap_or_default();
+        let mut aliases = HashMap::new();
+        let mut original_tokens = HashMap::new();
+        for (&id, reference) in &atoms.source_references {
+            if !projection
+                .by_reference(reference)
+                .is_some_and(|node| node.id == id)
+            {
+                continue;
+            }
+            if let Some((token, _)) = nodes.get(id.0) {
+                aliases.insert(token.as_str(), id);
+                original_tokens.insert(id, token.as_str());
+            }
+        }
+        let mut global_issues = Vec::new();
+        let mut issues_by_node: HashMap<&str, Vec<&Value>> = HashMap::new();
+        for issue in items(native.get("issues")) {
+            match items(issue.get("path")) {
+                [] => global_issues.push(issue),
+                [node] if node.as_str() == Some("nodes") => global_issues.push(issue),
+                [node, token, ..] if node.as_str() == Some("nodes") => {
+                    if let Some(token) = token.as_str() {
+                        issues_by_node.entry(token).or_default().push(issue);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            interface,
+            projection,
+            atoms,
+            native,
+            nodes,
+            aliases,
+            original_tokens,
+            global_issues,
+            issues_by_node,
+        }
+    }
+
+    fn node(&self, reference: NodeId) -> Option<&'a ProjectionNode> {
+        self.projection.node(reference)
+    }
+
+    fn atom(&self, reference: NodeId) -> Option<&'a Atom> {
+        self.atoms.atoms.get(&reference)
+    }
+
+    fn native_node(&self, reference: NodeId) -> Option<&'a Value> {
+        let (token, node) = self.nodes.get(reference.0)?;
+        (self.aliases.get(token.as_str()) == Some(&reference)).then_some(node)
+    }
+
+    fn scope(&self, reference: NodeId) -> Option<NodeId> {
+        self.interface
+            .evidence
+            .get(&reference)
+            .map(|item| item.scope)
+    }
+
+    fn overlapping(&self, reference: NodeId, field: &[&str], allow_prefix: bool) -> bool {
+        let Some(&token) = self.original_tokens.get(&reference) else {
+            return true;
+        };
+        self.overlapping_token(token, field, allow_prefix)
+    }
+
+    fn overlapping_token(&self, token: &str, field: &[&str], allow_prefix: bool) -> bool {
+        let mut path = vec!["nodes", token];
+        path.extend_from_slice(field);
+        self.global_issues
+            .iter()
+            .copied()
+            .chain(
+                self.issues_by_node
+                    .get(token)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .any(|issue| {
+                let issue_path = items(issue.get("path"));
+                let partial = text(issue, "state") == Some("partial");
+                path_prefix(issue_path, &path)
+                    && !(partial
+                        && (path_equal(issue_path, &["nodes"])
+                            || allow_prefix && path_equal(issue_path, &path)))
+            })
+    }
+
+    fn clean(&self, reference: NodeId, field: &[&str]) -> bool {
+        !self.overlapping(reference, field, false)
+    }
+
+    fn relation_targets(&self, reference: NodeId, kind: &str, allow_prefix: bool) -> Option<&'a [Value]> {
+        let native = self.native_node(reference)?;
+        let mut matches = native
+            .get("relations")?
+            .as_map()?
+            .iter()
+            .filter(|(_, relation)| text(relation, "kind") == Some(kind));
+        let (key, edge) = matches.next()?;
+        let targets = edge.get("targets")?.as_seq()?;
+        let total = nonnegative(edge.get("total"))?;
+        let positions = edge.get("positions")?.as_seq()?;
+        if matches.next().is_some()
+            || self.overlapping(reference, &["relations", key], allow_prefix)
+            || !matches!(
+                text(edge, "evidence").unwrap_or("reported"),
+                "reported" | "verified"
+            )
+            || text(edge, "enumeration").unwrap_or("enumerated") != "enumerated"
+            || edge
+                .get("offset")
+                .is_some_and(|offset| *offset != Value::Null && !number_equal(Some(offset), 0))
+            || if allow_prefix {
+                total < targets.len()
+            } else {
+                total != targets.len()
+            }
+            || positions.len() != targets.len()
+            || !positions
+                .iter()
+                .enumerate()
+                .all(|(index, item)| number_equal(Some(item), index))
+        {
+            return None;
+        }
+        Some(targets)
+    }
+
+    fn relation(&self, reference: NodeId, kind: &str, allow_prefix: bool) -> Option<Vec<NodeId>> {
+        let targets = self.relation_targets(reference, kind, allow_prefix)?;
+        let mut unique = HashSet::new();
+        targets
+            .iter()
+            .map(|target| {
+                let id = *self.aliases.get(target.as_str()?)?;
+                unique.insert(id).then_some(id)
+            })
+            .collect()
+    }
+
+    fn children_match(&self, reference: NodeId, allow_prefix: bool) -> bool {
+        self.node(reference).is_some_and(|node| {
+            self.relation(reference, "children", allow_prefix)
+                .as_deref()
+                == Some(&node.children)
+        })
+    }
+
+    fn corroborated_outline_rows(&self, table: NodeId, rows: &[NodeId]) -> bool {
+        let Some(native) = self.native_node(table) else { return false };
+        let Some(relations) = native.get("relations").and_then(Value::as_map) else { return false };
+        let mut candidates = relations.iter().map(|(_, edge)| edge).filter(|edge| text(edge, "kind") == Some("rows"));
+        let Some(edge) = candidates.next() else { return false };
+        // An inconclusive rows query cannot establish membership on its own. Use the
+        // complete ordered children and reported row count as independent evidence.
+        candidates.next().is_none()
+            && text(edge, "evidence") == Some("candidate")
+            && edge.get("total").is_none_or(|value| *value == Value::Null || number_equal(Some(value), rows.len()))
+            && self.children_match(table, false)
+            && self.clean(table, &["structure", "row_count"])
+            && number_equal(native.get("structure").and_then(|s| s.get("row_count")), rows.len())
+            && edge.get("targets").and_then(Value::as_seq).is_some_and(|targets| {
+                targets.iter().map(|t| t.as_str().and_then(|s| self.aliases.get(s))).eq(rows.iter().map(Some))
+            })
+    }
+
+    fn actions(&self, references: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+        let mut seen = HashSet::new();
+        references
+            .into_iter()
+            .filter_map(|id| self.atom(id))
+            .flat_map(|atom| atom.actions.iter().map(|action| action.source))
+            .filter(|reference| seen.insert(*reference))
+            .collect()
+    }
+
+    fn descendants(&self, reference: NodeId) -> Option<Vec<NodeId>> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::from([reference]);
+        let mut pending: Vec<_> = self
+            .node(reference)?
+            .children
+            .iter()
+            .rev()
+            .map(|&child| (child, reference))
+            .collect();
+        while let Some((child, parent)) = pending.pop() {
+            if !seen.insert(child)
+                || self.atom(child)?.parent != Some(parent)
+                || self.scope(child) != self.scope(reference)
+                || self.interface.projected_parents.get(&child) != Some(&parent)
+            {
+                return None;
+            }
+            result.push(child);
+            pending.extend(
+                self.node(child)?
+                    .children
+                    .iter()
+                    .rev()
+                    .map(|&member| (member, child)),
+            );
+        }
+        Some(result)
+    }
+
+    fn unread_index(&self, id: NodeId) -> Option<(u64, u64, &'static str)> {
+        let node = self.node(id)?;
+        let atom = self.atom(id)?;
+        let [slot] = atom.slots.as_slice() else { return None };
+        if role(node) != "row" || !node.children.is_empty() || slot.key != "index"
+            || !atom.states.is_empty() || !atom.actions.is_empty() || atom.actions_unavailable
+            || atom.coverage.partial() || atom.coverage.unexpanded_menu || !atom.declarations.is_empty()
+        {
+            return None;
+        }
+        let token = self.original_tokens.get(&id)?;
+        let mut failures = self.issues_by_node.get(token)?.iter().filter(|issue| {
+            path_equal(items(issue.get("path")), &["nodes", token, "relations", "children"])
+        });
+        let reason = match text(failures.next()?, "state")? {
+            "timeout" => "timeout",
+            "not_read" => "not read",
+            _ => return None,
+        };
+        if failures.next().is_some() { return None; }
+        Some((atom.reference.parse().ok()?, u64::try_from(slot.value.as_i128()?).ok()?, reason))
+    }
+
+    fn unread_structure(&self, reference: NodeId) -> bool {
+        let mut pending = vec![reference];
+        let mut seen = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) || self.atom(current).is_none() {
+                continue;
+            }
+            if let Some(node) = self.node(current) {
+                pending.extend(&node.children);
+            }
+            let Some(token) = self.original_tokens.get(&current) else {
+                continue;
+            };
+            if self.issues_by_node.get(token).is_some_and(|issues| {
+                issues.iter().any(|issue| {
+                    matches!(text(issue, "state"), Some("timeout" | "not_read"))
+                        && match items(issue.get("path")) {
+                            [_, _] => true,
+                            [_, _, field, ..] => {
+                                matches!(field.as_str(), Some("role" | "structure" | "relations"))
+                            }
+                            _ => false,
+                        }
+                })
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn cell(source: &Source<'_>, reference: NodeId, row_ref: NodeId) -> Option<TableCellPlan> {
+    let native = source.native_node(reference)?;
+    if !matches!(text(native, "role"), Some("cell" | "column_header"))
+        || !source.clean(reference, &["role"])
+    {
+        return None;
+    }
+    let structure = native.get("structure")?;
+    let atom = source.atom(reference)?;
+    if atom.parent != Some(row_ref) || source.scope(reference) != source.scope(row_ref) {
+        return None;
+    }
+    if ["row_index", "column_index", "row_span", "column_span"]
+        .into_iter()
+        .any(|field| !source.clean(reference, &["structure", field]))
+    {
+        return None;
+    }
+    let row = nonnegative(structure.get("row_index"))?;
+    let column = nonnegative(structure.get("column_index"))?;
+    let row_span = nonnegative(structure.get("row_span")).filter(|&span| span > 0)?;
+    let column_span = nonnegative(structure.get("column_span")).filter(|&span| span > 0)?;
+    let node = source.node(reference)?;
+    for (key, position, span) in [
+        ("rowRange", row, row_span),
+        ("columnRange", column, column_span),
+    ] {
+        let value = node.field(key)?;
+        if !number_equal(value.get("location"), position)
+            || !number_equal(value.get("length"), span)
+        {
+            return None;
+        }
+    }
+    let descendants = source.descendants(reference)?;
+    let members = std::iter::once(reference).chain(descendants.iter().copied());
+    let action_refs = source.actions(members.clone());
+    let partial = members
+        .filter_map(|id| source.atom(id))
+        .any(|atom| atom.coverage.partial());
+    let inline_chain = presentation::passive_cell_chain(source, reference, &descendants);
+    Some(TableCellPlan {
+        reference,
+        row,
+        column,
+        row_span,
+        column_span,
+        children: node.children.clone(),
+        descendant_refs: descendants,
+        action_refs,
+        partial,
+        inline_chain,
+    })
+}
+
+fn row(source: &Source<'_>, reference: NodeId, table: NodeId) -> Option<TableRowPlan> {
+    let native = source.native_node(reference)?;
+    if text(native, "role") != Some("row") || !source.clean(reference, &["role"]) {
+        return None;
+    }
+    let atom = source.atom(reference)?;
+    if atom.parent != Some(table)
+        || source.scope(reference) != source.scope(table)
+        || !source.children_match(reference, false)
+    {
+        return None;
+    }
+    let children = &source.node(reference)?.children;
+    let cells = children
+        .iter()
+        .map(|&child| cell(source, child, reference))
+        .collect::<Option<Vec<_>>>()?;
+    let first = cells.first()?;
+    if cells.iter().any(|cell| cell.row != first.row)
+        || cells.windows(2).any(|pair| pair[0].column > pair[1].column)
+    {
+        return None;
+    }
+    let position = |field| {
+        source
+            .clean(reference, &["structure", field])
+            .then(|| native.get("structure")?.get(field))
+            .flatten()
+            .and_then(|value| nonnegative(Some(value)))
+    };
+    let partial = atom.coverage.partial() || cells.iter().any(|cell| cell.partial);
+    Some(TableRowPlan {
+        reference,
+        index: position("index"),
+        outline_level: position("level"),
+        cells,
+        action_refs: source.actions([reference]),
+        partial,
+        viewport_group: None,
+        record_caption: None,
+        represented_cell: None,
+    })
+}
+
+fn aligned(rows: &[TableRowPlan]) -> bool {
+    let columns = || rows[0].cells.iter().map(|cell| cell.column);
+    rows.iter().all(|row| {
+        row.cells.iter().map(|cell| cell.column).eq(columns())
+            && row
+                .cells
+                .iter()
+                .all(|cell| cell.row_span == 1 && cell.column_span == 1)
+    })
+}
+
+fn compact_cells(source: &Source<'_>, rows: &[TableRowPlan]) -> bool {
+    if !aligned(rows) {
+        return false;
+    }
+    for row in rows {
+        let mut total = 0usize;
+        for cell in &row.cells {
+            if cell.partial || cell.descendant_refs.len() > 6 {
+                return false;
+            }
+            let mut size = 0usize;
+            for reference in
+                std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
+            {
+                let Some(atom) = source.atom(reference) else {
+                    return false;
+                };
+                for slot in &atom.slots {
+                    if let Some(value) = slot.value.as_str() {
+                        if value.contains(['\r', '\n']) {
+                            return false;
+                        }
+                        size += value.chars().count();
+                    }
+                }
+                size += atom.actions.len() * 24 + atom.states.len() * 12 + 12;
+            }
+            if size > 320 {
+                return false;
+            }
+            total += size;
+        }
+        if total > 640 {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_names(source: &Source<'_>, ids: &[NodeId], names: &[String]) -> bool {
+    ids.iter()
+        .map(|&id| source.node(id).map(|node| node.reference.as_str()))
+        .eq(names.iter().map(|name| Some(name.as_str())))
+}
+
+fn extent(position: usize, length: usize) -> u128 {
+    position as u128 + length as u128
+}
+
+fn overlaps(left: &TableCellPlan, right: &TableCellPlan) -> bool {
+    (left.row as u128) < extent(right.row, right.row_span)
+        && (right.row as u128) < extent(left.row, left.row_span)
+        && (left.column as u128) < extent(right.column, right.column_span)
+        && (right.column as u128) < extent(left.column, left.column_span)
+}
+
+fn columns(
+    source: &Source<'_>,
+    name: &str,
+    rows: &[NodeId],
+    grids: &[NativeTableGrid],
+) -> Vec<TableColumnPlan> {
+    let mut matching = grids.iter().filter(|grid| grid.reference == name);
+    let Some(grid) = matching.next() else {
+        return Vec::new();
+    };
+    if matching.next().is_some()
+        || !rows
+            .iter()
+            .map(|&id| source.node(id).map(|node| node.reference.as_str()))
+            .eq(grid.rows.iter().map(|row| Some(row.reference.as_str())))
+    {
+        return Vec::new();
+    }
+    grid.columns
+        .iter()
+        .filter_map(|column| {
+            let reference = source.projection.by_reference(&column.reference)?.id;
+            source.atom(reference)?;
+            let index = usize::try_from(column.column.checked_sub(1)?).ok()?;
+            let cell_refs = column
+                .targets
+                .iter()
+                .map(|name| source.projection.by_reference(name).map(|node| node.id))
+                .collect::<Option<_>>()?;
+            Some(TableColumnPlan {
+                reference,
+                index,
+                cell_refs,
+                action_refs: source.actions([reference]),
+            })
+        })
+        .collect()
+}
+
+fn table(
+    source: &Source<'_>,
+    reference: NodeId,
+    outlines: &HashMap<String, TableRowCollection>,
+    grids: &[NativeTableGrid],
+) -> Selection<TablePlan> {
+    const IDENTITY: &str = "logical table identity or source scope is unavailable";
+    let native = source.native_node(reference).ok_or(IDENTITY)?;
+    let role_name = text(native, "role")
+        .filter(|role| matches!(*role, "table" | "tree"))
+        .ok_or(IDENTITY)?;
+    let scope = source
+        .scope(reference)
+        .and_then(|id| source.node(id))
+        .ok_or(IDENTITY)?;
+    let node = source.node(reference).ok_or(IDENTITY)?;
+    if !source.clean(reference, &["role"]) {
+        return Err(IDENTITY);
+    }
+    if !source.children_match(reference, true) {
+        return Err("captured native children differ from the projected table");
+    }
+    let children = &node.children;
+    let row_refs: Vec<_> = children
+        .iter()
+        .copied()
+        .filter(|&child| source.node(child).is_some_and(|node| role(node) == "row"))
+        .collect();
+    if row_refs.is_empty() {
+        return Err("no captured native rows");
+    }
+    if role_name == "tree" {
+        let valid = if let Some(proof) = outlines.get(&node.reference) {
+            matches_names(source, &row_refs, &proof.rows)
+                && matches_names(source, children, &proof.children)
+        } else {
+            (source.relation(reference, "rows", true).as_deref() == Some(row_refs.as_slice())
+                || source.corroborated_outline_rows(reference, &row_refs))
+                && children
+                    .iter()
+                    .copied()
+                    .filter(|&child| {
+                        source
+                            .native_node(child)
+                            .and_then(|node| text(node, "role"))
+                            == Some("row")
+                    })
+                    .eq(row_refs.iter().copied())
+        };
+        if !valid {
+            return Err("outline row membership is unconfirmed");
+        }
+    }
+    let mut rows: Vec<TableRowPlan> = Vec::new();
+    for &row_ref in &row_refs {
+        let Some(row) = row(source, row_ref, reference) else {
+            if !source.unread_structure(row_ref) {
+                return Err("a captured row has conflicting or unavailable cell structure");
+            }
+            break;
+        };
+        if row.partial && rows.first().is_some_and(|row| !row.partial) {
+            break;
+        }
+        rows.push(row);
+    }
+    if rows.is_empty() {
+        return Err("no complete initial row has available cell structure");
+    }
+    let planned: Vec<_> = rows.iter().map(|row| row.reference).collect();
+    if rows
+        .iter()
+        .map(|row| row.cells[0].row)
+        .collect::<HashSet<_>>()
+        .len()
+        != rows.len()
+    {
+        return Err("multiple original rows claim the same logical row");
+    }
+    let consumed: Vec<_> = rows
+        .iter()
+        .flat_map(|row| {
+            std::iter::once(row.reference).chain(row.cells.iter().flat_map(|cell| {
+                std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
+            }))
+        })
+        .collect();
+    if consumed.iter().collect::<HashSet<_>>().len() != consumed.len() {
+        return Err("row content has repeated projected identities");
+    }
+    let cells: Vec<_> = rows.iter().flat_map(|row| &row.cells).collect();
+    if cells
+        .iter()
+        .enumerate()
+        .any(|(index, left)| cells[index + 1..].iter().any(|right| overlaps(left, right)))
+    {
+        return Err("reported logical cell extents overlap");
+    }
+    let columns = columns(source, &node.reference, &planned, grids);
+    let count = |field| {
+        source
+            .clean(reference, &["structure", field])
+            .then(|| native.get("structure")?.get(field))
+            .flatten()
+            .and_then(|value| nonnegative(Some(value)))
+    };
+    let row_count = count("row_count");
+    let column_count = count("column_count");
+    if cells.iter().any(|cell| {
+        row_count.is_some_and(|count| extent(cell.row, cell.row_span) > count as u128)
+            || column_count
+                .is_some_and(|count| extent(cell.column, cell.column_span) > count as u128)
+    }) {
+        return Err("cell extents exceed the reported logical table size");
+    }
+    let atom = source.atom(reference).ok_or(IDENTITY)?;
+    let partial = atom.coverage.partial()
+        || rows.len() < row_refs.len()
+        || rows.iter().any(|row| row.partial)
+        || row_count.is_some_and(|count| rows.len() < count);
+    let layout = if !rows.iter().any(|row| row.partial) && compact_cells(source, &rows) {
+        "table"
+    } else {
+        "rows"
+    };
+    let action_refs = source.actions(std::iter::once(reference).chain(consumed.iter().copied()));
+    let mut plan = TablePlan {
+        reference,
+        kind: if role_name == "tree" {
+            "outline"
+        } else {
+            "table"
+        },
+        scope: [
+            text(source.native, "session").ok_or(IDENTITY)?.to_owned(),
+            text(source.native, "id").ok_or(IDENTITY)?.to_owned(),
+            scope.reference.clone(),
+        ],
+        rows,
+        columns,
+        unread_row_indices: row_refs.iter().skip(planned.len()).filter_map(|&id| Some((id, source.unread_index(id)?))).collect(),
+        remaining_refs: children
+            .iter()
+            .copied()
+            .filter(|id| !planned.contains(id))
+            .collect(),
+        consumed_refs: consumed,
+        action_refs,
+        row_count,
+        column_count,
+        partial,
+        layout,
+        column_indices: Vec::new(),
+        column_labels: Vec::new(),
+        headings: Vec::new(),
+        row_prefix: None,
+        column_prefixes: Vec::new(),
+        detail_fields: Vec::new(),
+        outline_level_runs: Vec::new(),
+    };
+    presentation::share_prefixes(&mut plan, source);
+    presentation::select_outline_layout(&mut plan, source.atoms);
+    if plan.layout == "table" {
+        presentation::defer_matching_row_extents(&mut plan, source.atoms);
+    }
+    Ok(plan)
+}
+
+pub(crate) fn prepare(
+    interface: &GeometricPlan,
+    projection: &Projection,
+    atoms: &AtomPlan,
+    native: &FactSnapshot,
+    geometry: &Geometry,
+) -> Result<CollectionDocument> {
+    let source = Source::new(interface, projection, atoms, native);
+    let refs: HashMap<_, _> = source
+        .original_tokens
+        .iter()
+        .filter_map(|(&id, &token)| {
+            projection
+                .node(id)
+                .map(|node| (node.reference.clone(), token.to_owned()))
+        })
+        .collect();
+    let scopes: HashMap<_, _> = projection
+        .source_order
+        .iter()
+        .filter_map(|&id| {
+            let node = projection.node(id)?;
+            let scope = projection.node(node.scope)?;
+            Some((node.reference.clone(), scope.reference.clone()))
+        })
+        .collect();
+    let outlines = capture_row_collections(&native.observation, &refs);
+    let grids = capture_table_grids(&native.observation, &refs, &scopes);
+    let structured: HashSet<_> = interface
+        .geometric_patterns
+        .iter()
+        .filter(|plan| matches!(plan.kind, "grid" | "cards" | "logical-cells"))
+        .map(|plan| plan.owner_ref)
+        .collect();
+    let mut document = CollectionDocument::default();
+    for &reference in &interface.target_refs {
+        if structured.contains(&reference)
+            || source.atom(reference).is_none()
+            || !source
+                .node(reference)
+                .is_some_and(|node| matches!(role(node), "table" | "outline"))
+        {
+            continue;
+        }
+        match viewport::prepare(&source, reference, geometry)
+            .map_or_else(|| table(&source, reference, &outlines, &grids), Ok)
+        {
+            Ok(mut plan) => {
+                representation::select_row_representatives(&mut plan, &source, geometry);
+                document.order.push(reference);
+                document.tables.insert(reference, plan);
+            }
+            Err(reason) => document
+                .rejected
+                .push(CollectionRejection { reference, reason }),
+        }
+    }
+    validate(&document)?;
+    Ok(document)
+}
+
+fn column_refs(plan: &TablePlan, index: usize, single_span: bool) -> Vec<NodeId> {
+    plan.rows
+        .iter()
+        .flat_map(|row| &row.cells)
+        .filter(|cell| cell.column == index && (!single_span || cell.column_span == 1))
+        .map(|cell| cell.reference)
+        .collect()
+}
+
+fn validate_prefix(prefix: Option<&CollectionPrefixPlan>, references: &[NodeId]) -> Result<()> {
+    let Some(prefix) = prefix else {
+        return Ok(());
+    };
+    if prefix.member_refs != references
+        || !prefix
+            .members
+            .iter()
+            .map(|member| member.reference)
+            .eq(references.iter().copied())
+    {
+        return Err(CollectionError(
+            "A collection prefix changed its original member sequence",
+        ));
+    }
+    let keys: Vec<_> = prefix.slots.iter().map(|slot| slot.key.as_str()).collect();
+    if references.len() < 2
+        || references.iter().collect::<HashSet<_>>().len() != references.len()
+        || keys.iter().collect::<HashSet<_>>().len() != keys.len()
+    {
+        return Err(CollectionError(
+            "A collection prefix lacks distinct members or fields",
+        ));
+    }
+    for member in &prefix.members {
+        if member.state_indices.len() != prefix.states.len()
+            || member.state_indices.iter().collect::<HashSet<_>>().len()
+                != member.state_indices.len()
+            || !member
+                .slot_keys
+                .iter()
+                .map(String::as_str)
+                .eq(keys.iter().copied())
+        {
+            return Err(CollectionError(
+                "A collection prefix has inconsistent member field destinations",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate(document: &CollectionDocument) -> Result<()> {
+    const DETAIL: CollectionError =
+        CollectionError("An outline detail field lacks its original structural source");
+    for &reference in &document.order {
+        let plan = document.tables.get(&reference).ok_or(CollectionError(
+            "A table plan lacks its original identity or rows",
+        ))?;
+        if plan.reference != reference || plan.rows.is_empty() {
+            return Err(CollectionError(
+                "A table plan lacks its original identity or rows",
+            ));
+        }
+        if matches!(plan.layout, "table" | "outline" | "viewport-table") && !aligned(&plan.rows) {
+            return Err(CollectionError(
+                "A compact collection requires aligned unmerged rows",
+            ));
+        }
+        let mut members = Vec::new();
+        for row in &plan.rows {
+            if row.represented_cell.as_ref().is_some_and(|represented| {
+                plan.layout != "outline" || !matches!(row.cells.as_slice(), [cell] if cell.reference == represented.reference)
+            }) {
+                return Err(CollectionError("A represented cell must be the only cell of its outline row"));
+            }
+            if row
+                .cells
+                .first()
+                .is_none_or(|first| row.cells.iter().any(|cell| cell.row != first.row))
+            {
+                return Err(CollectionError(
+                    "A logical row has inconsistent cell coordinates",
+                ));
+            }
+            members.push(row.reference);
+            for cell in &row.cells {
+                if cell.row_span == 0 || cell.column_span == 0 {
+                    return Err(CollectionError(
+                        "A cell lacks a valid original logical extent",
+                    ));
+                }
+                if cell
+                    .children
+                    .iter()
+                    .any(|child| !cell.descendant_refs.contains(child))
+                {
+                    return Err(CollectionError(
+                        "A cell lost one of its original content branches",
+                    ));
+                }
+                let original =
+                    std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied());
+                if !cell.inline_chain.is_empty()
+                    && !cell.inline_chain.iter().copied().eq(original.clone())
+                {
+                    return Err(CollectionError(
+                        "An inline cell chain changed its original member sequence",
+                    ));
+                }
+                members.extend(original);
+            }
+        }
+        let member_set: HashSet<_> = members.iter().copied().collect();
+        if members != plan.consumed_refs || member_set.len() != members.len() {
+            return Err(CollectionError(
+                "A table layout lost or duplicated an original member",
+            ));
+        }
+        if member_set.contains(&plan.reference)
+            || plan
+                .remaining_refs
+                .iter()
+                .any(|reference| member_set.contains(reference))
+        {
+            return Err(CollectionError(
+                "A table layout consumed an unrelated or parent object",
+            ));
+        }
+        let mut seen_details = HashSet::new();
+        let record_extents = matches!(plan.layout, "viewport-table" | "table");
+        if !plan.detail_fields.is_empty() && !record_extents
+            && (plan.layout != "outline"
+                || plan.kind != "outline"
+                || plan.column_indices != [0]
+                || !plan.has_complete_outline_records())
+        {
+            return Err(DETAIL);
+        }
+        for field in &plan.detail_fields {
+            let key = field.slot.key.as_str();
+            if !seen_details.insert((field.reference, key))
+                || !member_set.contains(&field.reference)
+                || record_extents && key != "rowRange"
+                || !matches!(
+                    key,
+                    "index" | "disclosureLevel" | "rowRange" | "columnRange"
+                )
+                || field.slot.facts.is_empty()
+                || field.slot.facts.iter().any(|fact| {
+                    fact.key.source != field.reference
+                        || fact.key.attribute != key
+                        || !presentation::typed_equal(&fact.value, &field.slot.value)
+                })
+            {
+                return Err(DETAIL);
+            }
+        }
+        let mut previous_end = 0;
+        for run in &plan.outline_level_runs {
+            if plan.layout != "outline"
+                || run.rows.start < previous_end
+                || run.rows.len() < 2
+                || !plan.rows.get(run.rows.clone()).is_some_and(|rows| {
+                    rows.iter().all(|row| {
+                        row.outline_level == Some(run.level)
+                            && seen_details.contains(&(row.reference, "disclosureLevel"))
+                    })
+                })
+            {
+                return Err(DETAIL);
+            }
+            previous_end = run.rows.end;
+        }
+        let indices: BTreeSet<_> = plan
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.column))
+            .collect();
+        if plan.column_indices.len() != plan.column_labels.len()
+            || plan.column_indices.len() != plan.column_prefixes.len()
+            || !plan.column_indices.iter().copied().eq(indices)
+        {
+            return Err(CollectionError(
+                "A table has inconsistent column prefix slots",
+            ));
+        }
+        if (plan.layout == "viewport-table" && plan.headings.len() != plan.column_indices.len())
+            || plan.headings.iter().flatten().any(|heading| {
+                (heading.label.is_empty() && heading.label_source != heading.reference)
+                    || member_set.contains(&heading.reference)
+                    || member_set.contains(&heading.label_source)
+            })
+        {
+            return Err(CollectionError("A viewport table lacks its captured heading sources"));
+        }
+        validate_prefix(
+            plan.row_prefix.as_ref(),
+            &plan
+                .rows
+                .iter()
+                .map(|row| row.reference)
+                .collect::<Vec<_>>(),
+        )?;
+        for (&index, prefix) in plan.column_indices.iter().zip(&plan.column_prefixes) {
+            validate_prefix(prefix.as_ref(), &column_refs(plan, index, false))?;
+        }
+        for column in &plan.columns {
+            if column_refs(plan, column.index, true) != column.cell_refs
+                || !plan.remaining_refs.contains(&column.reference)
+            {
+                return Err(CollectionError(
+                    "A native column no longer matches its captured cell sequence",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

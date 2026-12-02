@@ -17,6 +17,55 @@ struct NativePointerIntent {
     let pages: Double?
     /// Only the explicit Computer route supplies raw screen coordinates.
     let screen: Bool
+    let addressedDrag: AddressedDrag?
+
+    func bindsDragToWindow(hasCapture: Bool) -> Bool {
+        kind == .drag && (hasCapture || addressedDrag != nil)
+    }
+
+    struct AddressedDrag {
+        enum Endpoint {
+            case element(NativeTarget)
+            case pixel(CGPoint)
+
+            var target: NativeTarget? {
+                if case .element(let target) = self { return target }
+                return nil
+            }
+
+            init(_ raw: Any?) throws {
+                if let fields = raw as? [String: Any], fields["element"] != nil {
+                    let value = try object(raw, keys: ["element"])
+                    let target = try NativeTarget(value["element"])
+                    guard target.instance != nil, target.surface != nil, target.node != nil, target.capture == nil else {
+                        throw DriverError("a drag element endpoint requires its original element binding", code: .invalidRequest)
+                    }
+                    self = .element(target)
+                } else {
+                    let value = try object(raw, keys: ["x", "y"])
+                    let x = try number(value["x"], label: "x"), y = try number(value["y"], label: "y")
+                    guard x.isFinite, y.isFinite, x >= 0, y >= 0 else {
+                        throw DriverError("drag image coordinates must be finite and nonnegative", code: .invalidRequest)
+                    }
+                    self = .pixel(CGPoint(x: x, y: y))
+                }
+            }
+        }
+
+        let from: Endpoint
+        let to: Endpoint
+
+        var usesImage: Bool { from.target == nil || to.target == nil }
+
+        init(_ raw: Any?) throws {
+            let value = try object(raw, keys: ["from", "to"])
+            from = try Endpoint(value["from"])
+            to = try Endpoint(value["to"])
+            guard from.target != nil || to.target != nil else {
+                throw DriverError("an element drag needs at least one element endpoint", code: .invalidRequest)
+            }
+        }
+    }
 
     init(unit: String, kind: String, parameters: Any?, foreground: Bool, element: Bool = false, screen: Bool = false) throws {
         guard let kind = Kind(rawValue: kind), ["prepare_receiver", "pointer_sequence"].contains(unit),
@@ -24,6 +73,21 @@ struct NativePointerIntent {
         else { throw DriverError("invalid pointer unit", code: .invalidRequest) }
         self.kind = kind
         self.screen = screen
+        let fields = parameters as? [String: Any]
+        if kind == .drag, fields?["from"] != nil || fields?["to"] != nil {
+            guard !screen, !foreground, unit == "pointer_sequence" else {
+                throw DriverError("element drag requires a scoped directed pointer sequence", code: .invalidRequest)
+            }
+            addressedDrag = try AddressedDrag(parameters)
+            start = nil
+            end = nil
+            button = "left"
+            count = 1
+            direction = nil
+            pages = nil
+            return
+        }
+        addressedDrag = nil
         guard !element || kind == .click || kind == .scroll else {
             throw DriverError("element pointer input supports click and scroll", code: .invalidRequest)
         }

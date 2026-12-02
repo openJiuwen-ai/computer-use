@@ -8,7 +8,8 @@ from types import MappingProxyType
 
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
-from computer_use.native.query.observed import LookupFactsUnavailable, ObservedTargetQuery
+from computer_use.native.query.observed import LookupFactsUnavailable, resolve_captured_target
+from computer_use.session.interfaces import WindowIdentity
 
 
 def scope_key(target):
@@ -29,6 +30,7 @@ class ObservedLookupScope:
     snapshots: object
     generation: int
     capabilities: tuple
+    displayed_refs: tuple[str, ...] = ()
     # Successful results only; absence never suppresses a future live query.
     matches: OrderedDict = field(default_factory=OrderedDict, repr=False)
     invalidated: set = field(default_factory=set, repr=False)
@@ -38,6 +40,7 @@ class ObservedLookupScope:
         """End a captured cache lifetime without changing numbered bindings."""
         self.facts = None
         self.snapshots = MappingProxyType({})
+        self.displayed_refs = ()
         self.matches.clear()
         self.invalidated.clear()
         self.released = True
@@ -52,8 +55,7 @@ class ObservedLookupScope:
         if key in self.matches:
             self.matches.move_to_end(key)
             return self.matches[key]
-        query = ObservedTargetQuery(self.facts, self.target, remaining, self.capabilities)
-        target = await query.resolve([dict(step) for step in path])
+        target = await resolve_captured_target(self.facts, self.target, path, self.capabilities, remaining)
         snapshot = self.snapshots.get(target.node)
         if snapshot is None or snapshot["binding"] != target:
             raise LookupFactsUnavailable()
@@ -63,11 +65,26 @@ class ObservedLookupScope:
         return snapshot
 
 
-def captured_lookup_scopes(instance, trees, shown, generation, capabilities, window_coverage=()):
+def captured_lookup_scopes(
+    instance, trees, shown, generation, capabilities, window_coverage=(), *,
+    live_name_windows: set[WindowIdentity] | frozenset[WindowIdentity] = frozenset(),
+    displayed_refs=None,
+):
     """Retain original numbered snapshots only from returned semantic trees."""
     scopes = []
     for target, tree in trees:
-        if not any(source is tree.native for source in shown):
+        if not shown:
+            continue
+        identity = tree.capture
+        if not any(source is identity for source in shown):
+            continue
+        if (
+            live_name_windows
+            and WindowIdentity(target.root_window, target.surface, target.instance) in live_name_windows
+        ):
+            # Separate captures cannot prove that a name is still unique across the window.
+            # The newer unavailable scope retires old name matches without changing numbered references.
+            scopes.append(ObservedLookupScope(target, None, MappingProxyType({}), generation, tuple(capabilities)))
             continue
         snapshots = {}
         for element_ref, token in tree.refs.items():
@@ -77,10 +94,11 @@ def captured_lookup_scopes(instance, trees, shown, generation, capabilities, win
         scopes.append(
             ObservedLookupScope(
                 target,
-                getattr(tree.collection, "lookup_facts", None),
+                tree,
                 MappingProxyType(snapshots),
                 generation,
                 tuple(capabilities),
+                (displayed_refs or {}).get(id(identity), ()),
             )
         )
     for record in window_coverage:
@@ -139,6 +157,39 @@ def _sources(instance, continuation):
     if continuation is None:
         return instance.lookup_observations
     return merge_lookup_scopes(instance.lookup_observations, continuation.sources.values())
+
+
+def describe_published_name_candidates(instance, error):
+    """Report only explicitly numbered objects from the same delivered window tree."""
+    root = error.query_root
+    source = instance.lookup_observations.get(scope_key(root))
+    if not error.named_nodes or not root.root_window:
+        return
+    if source is None or source.facts is None:
+        return
+    matched = set(error.named_nodes).intersection(source.snapshots)
+    if not matched:
+        return
+    references = []
+    for ref in source.displayed_refs:
+        node = source.facts.refs.get(ref)
+        if node not in matched:
+            continue
+        snapshot = instance.refs.get(ref)
+        binding = source.snapshots[node]["binding"]
+        if snapshot and snapshot["binding"] == binding and not snapshot.get("native_window_outside"):
+            references.append(int(ref))
+    if references:
+        references.sort()
+        shown = ", ".join(map(str, references[:8]))
+        if len(references) > 8:
+            shown += f" (+{len(references) - 8} more)"
+        window = next((ref for ref, key in instance.windows.items() if key == root.root_window), None)
+        location = f"Window {window}" if window is not None else "This window"
+        error.detail += (
+            f" {location}'s delivered observation has matching numbered elements: {shown}. "
+            "If the intended element is among them, use its number in the same window."
+        )
 
 
 def _result_key(controller, owners, path, sources):

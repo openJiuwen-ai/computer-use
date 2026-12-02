@@ -9,6 +9,16 @@ struct NativeIntent {
     let kind: String
     let parameters: [String: Any]
     let globalInput: Bool
+    let windowVisibility: Bool
+    let windowCloseControl: Bool
+    let windowCloseControlRecovery: Bool
+
+    var isApplicationLifecycle: Bool { kind == "launch" || kind == "reopen" }
+
+    var isPlainAddressedClick: Bool {
+        kind == "click" && !globalInput && parameters.keys.allSatisfy { $0 == "button" || $0 == "count" }
+            && (parameters["button"] as? String ?? "left") == "left" && (parameters["count"] as? Int ?? 1) == 1
+    }
 
     init(_ raw: Any?, mode: String) throws {
         let hasGlobalInput = (raw as? [String: Any])?["globalInput"] != nil
@@ -17,15 +27,40 @@ struct NativeIntent {
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
         guard !globalInput || mode == "write" && ["click", "scroll", "drag", "insert", "paste", "key"].contains(kind)
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }
-        guard let parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
+        guard var parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
             (mode == "read" && kind == "read")
                 || (mode == "write"
                     && [
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
-                        "launch"
+                        "launch", "reopen"
                     ].contains(kind)),
-            !["read", "launch", "focus"].contains(kind) || parameters.isEmpty
+            !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
+        if kind == "read", !parameters.isEmpty {
+            guard Set(parameters.keys) == ["windowVisibility"],
+                try boolean(parameters["windowVisibility"], label: "windowVisibility")
+            else { throw DriverError("invalid read preparation", code: .invalidRequest) }
+            windowVisibility = true
+        } else {
+            windowVisibility = false
+        }
+        let recovery = parameters.removeValue(forKey: "windowCloseControlRecovery")
+        if let marker = parameters.removeValue(forKey: "windowCloseControl") {
+            guard mode == "write", kind == "click", !globalInput, parameters.isEmpty,
+                try boolean(marker, label: "windowCloseControl")
+            else { throw DriverError("window close requires an addressed primary click", code: .invalidRequest) }
+            windowCloseControl = true
+        } else {
+            windowCloseControl = false
+        }
+        if let recovery {
+            guard windowCloseControl, try boolean(recovery, label: "windowCloseControlRecovery") else {
+                throw DriverError("window close recovery requires a bound close control", code: .invalidRequest)
+            }
+            windowCloseControlRecovery = true
+        } else {
+            windowCloseControlRecovery = false
+        }
         self.parameters = parameters
     }
 }
@@ -35,19 +70,53 @@ struct NativeBeginRequest {
     let mode: String
     let intent: NativeIntent
     let clickContract: String?
+    let intentEvidence: Bool
+    let actionIntentOffers: Bool
+    let activityScope: String?
 
     init(_ raw: Any?) throws {
         let rawKeys = (raw as? [String: Any])?.keys
         let extended = rawKeys?.contains("clickContract") == true
-        value = try object(raw, keys: Set(["mode", "target", "intent"] + (extended ? ["clickContract"] : [])))
+        actionIntentOffers = rawKeys?.contains("actionIntentOffers") == true
+        intentEvidence = rawKeys?.contains("intentEvidence") == true
+        value = try object(raw, keys: Set(["mode", "target", "intent"] + (extended ? ["clickContract"] : [])
+            + (actionIntentOffers ? ["actionIntentOffers"] : []) + (intentEvidence ? ["intentEvidence"] : []) + (rawKeys?.contains("activityScope") == true ? ["activityScope"] : [])))
+        activityScope = try value["activityScope"].map { try NativeApplicationUse.scopeID($0) }
         mode = try string(value["mode"], label: "mode")
         intent = try NativeIntent(value["intent"], mode: mode)
         clickContract = extended ? try string(value["clickContract"], label: "clickContract") : nil
         guard
-            clickContract == nil || (["v1", "v2"].contains(clickContract!) && mode == "write" && intent.kind == "click")
+            clickContract == nil || (["v1", "v2", "v3"].contains(clickContract!) && mode == "write" && intent.kind == "click")
         else { throw DriverError("unsupported click contract for this operation", code: .invalidRequest) }
-        _ = try nativeOperationTarget(value["target"], installation: intent.kind == "launch")
+        _ = try nativeOperationTarget(value["target"], application: intent.isApplicationLifecycle)
+        if intentEvidence {
+            let bound = try NativeTarget(value["target"])
+            guard value["intentEvidence"] as? String == "v1", mode == "write", bound.node != nil,
+                  ["insert", "replace", "paste", "openMenu", "action"].contains(intent.kind) else {
+                throw DriverError("intent evidence requires an addressed element edit, menu or action", code: .invalidRequest)
+            }
+        }
         let globalScope = NativeGlobalTarget.isGlobal(value["target"])
+        if actionIntentOffers {
+            guard value["actionIntentOffers"] as? String == "v1", mode == "write", !globalScope,
+                  intent.kind == "openMenu" || intent.kind == "click" && clickContract == "v3"
+            else { throw DriverError("action intent offers require an object menu or v3 click", code: .invalidRequest) }
+        }
+        guard activityScope == nil || mode == "write" && !globalScope else {
+            throw DriverError("application activity requires a directed write", code: .invalidRequest)
+        }
+        if intent.windowVisibility {
+            let target = try NativeTarget(value["target"])
+            guard target.instance != nil, target.rootWindow != nil, target.surface != nil,
+                target.node == nil, target.capture == nil
+            else { throw DriverError("visibility preparation requires an exact window read", code: .invalidRequest) }
+        }
+        if intent.windowCloseControl {
+            let target = try NativeTarget(value["target"])
+            guard clickContract != nil, target.instance != nil, target.rootWindow != nil, target.surface != nil,
+                target.node != nil, target.capture == nil
+            else { throw DriverError("window close requires the original window and its control", code: .invalidRequest) }
+        }
         guard !intent.globalInput || globalScope,
             !globalScope || mode == "write" && intent.globalInput && clickContract == nil
                 && ["click", "scroll", "drag", "insert", "key", "paste"].contains(intent.kind)
@@ -55,9 +124,9 @@ struct NativeBeginRequest {
     }
 }
 
-func nativeOperationTarget(_ raw: Any?, installation: Bool) throws -> [String: Any] {
+func nativeOperationTarget(_ raw: Any?, application: Bool) throws -> [String: Any] {
     if NativeGlobalTarget.isGlobal(raw) { return try NativeGlobalTarget(raw).wire }
-    guard installation else { return try NativeTarget(raw).wire }
+    guard application else { return try NativeTarget(raw).wire }
     let target = try object(raw, keys: ["session", "application"])
     _ = try string(target["session"], label: "session")
     _ = try string(target["application"], label: "application")

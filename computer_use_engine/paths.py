@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -12,8 +13,13 @@ from functools import lru_cache
 from pathlib import Path
 from time import sleep
 
+from .native.desktop_probe import DESKTOP_UNAVAILABLE
+
+_LOG = logging.getLogger(__name__)
+
 LINUX_RUNTIME = Path("os_adapter/linux/.build/runtime")
-_MACOS_DRIVER = Path("os_adapter/macos/.build/ComputerUseDriver.app/Contents/MacOS/computer-use-driver")
+_MACOS_DRIVER = Path("os_adapter/macos/.build/Jiuwen CUA.app/Contents/MacOS/computer-use-driver")
+MACOS_PARENT_DRIVER = Path("os_adapter/macos/.build/parent/computer-use-driver")
 _WINDOWS_BUILD = Path("os_adapter/windows/.build")
 _WINDOWS_DRIVER = "computer-use-driver.exe"
 _WINDOWS_CAPTURE = "computer-use-capture.exe"
@@ -47,10 +53,54 @@ def checkout_root():
     return root if (root / "pyproject.toml").is_file() and (root / "os_adapter").is_dir() else None
 
 
-def installed_backend_unavailable_reason() -> str | None:
-    """Check wheel resources without preparing a runtime or launching a driver."""
-    if checkout_root() is not None:
+def installed_read_engine_unavailable_reason() -> str | None:
+    """Read the optional source build's recorded Rust installation outcome."""
+    status = Path(__file__).parent / "interaction/read/accessibility/_ax_read_status.json"
+    try:
+        reason = json.loads(status.read_bytes()).get("reason")
+    except FileNotFoundError:
         return None
+    except (AttributeError, OSError, ValueError):
+        return "native_build_failed"
+    return reason if reason in ("native_build_failed", "unsupported_platform") else "native_build_failed"
+
+
+def _linux_desktop_unavailable_reason() -> str | None:
+    if sys.platform != "linux":
+        return None
+    session_variables = ("DISPLAY", "WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS")
+    if os.environ.get("XDG_SESSION_TYPE") != "wayland" and not any(map(os.getenv, session_variables)):
+        return "backend_missing"
+    probe = Path(__file__).with_name("native") / "desktop_probe.py"
+    try:
+        result = subprocess.run(
+            [linux_python(), "-I", str(probe)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        _LOG.warning("Linux desktop availability probe timed out")
+    except OSError as error:
+        _LOG.warning("Could not launch Linux desktop availability probe: %s", error)
+    else:
+        if result.returncode == 0:
+            return None
+        if result.returncode != DESKTOP_UNAVAILABLE:
+            _LOG.warning(
+                "Linux desktop availability probe exited with %d: %s", result.returncode, result.stderr.strip(),
+            )
+    return "backend_missing"
+
+
+def installed_backend_unavailable_reason() -> str | None:
+    """Check wheel resources and the Linux session without launching a driver."""
+    if checkout_root() is not None:
+        return _linux_desktop_unavailable_reason()
     assets = Path(__file__).parent / "_resources"
     status_file = assets / "backend-status.json"
     try:
@@ -69,7 +119,9 @@ def installed_backend_unavailable_reason() -> str | None:
             )
         else:
             return "unsupported_platform"
-        return None if available else "backend_missing"
+        if not available:
+            return "backend_missing"
+        return installed_read_engine_unavailable_reason() or _linux_desktop_unavailable_reason()
     except (AttributeError, OSError, ValueError):
         return "backend_missing"
 
@@ -108,17 +160,26 @@ def _windows_executables_fit(directory):
     return True
 
 
-def _short_windows_bundled_driver(assets):
-    """Use only the installed, co-located, manifest-verified release bundle."""
-    from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
-
+def _windows_bundled_driver(assets, *, app_directory=None):
+    """Resolve a co-located driver in a frozen app or a verified wheel."""
     try:
         root = assets.resolve(strict=True)
         directory = (root / _WINDOWS_BUILD).resolve(strict=True)
         if root.parent != assets.parent.resolve() or not directory.is_relative_to(root):
             return None
+        if app_directory is not None and not directory.is_relative_to(app_directory.resolve()):
+            return None
         if not _windows_executables_fit(directory):
             return None
+        expected = {(_WINDOWS_BUILD / name).as_posix(): directory / name for name in _WINDOWS_FILES}
+        if any(path.resolve(strict=True) != path or not path.is_file() for path in expected.values()):
+            return None
+        if app_directory is not None:
+            # Installer signing can change the PE hashes recorded by the SDK wheel.
+            return directory / _WINDOWS_DRIVER
+
+        from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
+
         manifest_path = root / "backend.json"
         if manifest_path.resolve(strict=True) != manifest_path:
             return None
@@ -128,12 +189,9 @@ def _short_windows_bundled_driver(assets):
         ) != (1, "windows-x86_64", NATIVE_PROTOCOL_VERSION):
             return None
         files = manifest.get("files")
-        expected = {(_WINDOWS_BUILD / name).as_posix(): directory / name for name in _WINDOWS_FILES}
         if not isinstance(files, dict) or files.keys() != expected.keys():
             return None
         for name, path in expected.items():
-            if path.resolve(strict=True) != path:
-                return None
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != files[name]["sha256"]:
                     return None
@@ -147,9 +205,15 @@ def repository_root():
     root = checkout_root()
     if root is not None:
         return root
-    # Wheels carry build inputs and optionally a matching prebuilt backend.
-    # Materialize them into a versioned user-owned runtime directory.
     assets = Path(__file__).parent / "_resources"
+    # A complete Windows wheel already has the driver and its companion files together.
+    if (
+        sys.platform == "win32"
+        and not getattr(sys, "frozen", False)
+        and _windows_bundled_driver(assets) is not None
+    ):
+        return assets.resolve()
+    # Materialize resources that need a writable or shorter runtime path.
     target = _installed_runtime_target(assets)
     if target.is_dir():
         return target
@@ -182,17 +246,37 @@ def repository_root():
                 primary_error.add_note(f"Could not remove staged runtime {temporary}: {cleanup_error}")
 
 
+def macos_parent_driver_enabled(root: Path) -> bool:
+    """Opt in to the direct executable from a macOS source checkout."""
+    return (
+        os.environ.get("COMPUTER_USE_MACOS_DRIVER") == "parent"
+        and (root / "pyproject.toml").is_file()
+        and (root / "os_adapter/macos/Package.swift").is_file()
+        and not (root / "backend.json").is_file()
+    )
+
+
 def native_driver(platform=None, root=None):
     platform = platform or sys.platform
-    if root is None and platform == sys.platform == "win32" and checkout_root() is None:
+    check_frozen_windows_bundle = root is None and platform == sys.platform == "win32" and getattr(sys, "frozen", False)
+    if check_frozen_windows_bundle and checkout_root() is None:
         assets = Path(__file__).parent / "_resources"
+        bundled = _windows_bundled_driver(assets, app_directory=Path(sys.executable).parent)
+        if bundled is not None:
+            return {"command": str(bundled), "args": []}
         if not _windows_executables_fit(_installed_runtime_target(assets) / _WINDOWS_BUILD):
-            bundled = _short_windows_bundled_driver(assets)
+            # PyInstaller one-file bundles extract resources outside the executable directory.
+            bundle_directory = getattr(sys, "_MEIPASS", None)
+            if bundle_directory:
+                bundled = _windows_bundled_driver(assets, app_directory=Path(bundle_directory))
+            if bundled is None:
+                bundled = _windows_bundled_driver(assets)
             if bundled is not None:
                 return {"command": str(bundled), "args": []}
     root = Path(root) if root is not None else repository_root()
     if platform == "darwin":
-        return dict(command=str(root / _MACOS_DRIVER), args=[])
+        driver = MACOS_PARENT_DRIVER if macos_parent_driver_enabled(root) else _MACOS_DRIVER
+        return {"command": str(root / driver), "args": []}
     if platform == "linux":
         if (root / LINUX_RUNTIME / "__main__.py").is_file():
             # CPython adds the entry directory itself to the import path, including with -I.

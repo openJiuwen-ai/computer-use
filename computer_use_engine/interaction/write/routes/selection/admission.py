@@ -40,13 +40,21 @@ def stage_admission(primitive: Primitive) -> StageAdmission:
         return StageAdmission(False, blockers=(offer.reason or offer.admission,))
     if primitive.supported != Knowledge.YES:
         return StageAdmission(False, blockers=("support",))
+    if primitive.readiness == Knowledge.YES and primitive.unit != "prepare_receiver":
+        return StageAdmission(True)
+    if primitive.preparation_options is not None:
+        # Readiness and preparation answer different questions. In particular
+        # a preparation may supply information absent from current readiness.
+        return StageAdmission(
+            False, primitive.preparation_options, () if primitive.preparation_options else primitive.pending
+        )
+    # Older drivers do not distinguish a missing declaration from an available
+    # preparation. Preserve their behavior while the paired backend migrates.
     blockers = tuple(condition for condition in primitive.pending if condition in ("enabled", "geometry"))
     if blockers:
         return StageAdmission(False, blockers=blockers)
     if primitive.readiness == Knowledge.YES and primitive.unit == "prepare_receiver":
         return StageAdmission(False, ("background",))  # Confirm current context without requiring activation.
-    if primitive.readiness == Knowledge.YES and primitive.unit != "prepare_receiver":
-        return StageAdmission(True)
     if primitive.channel == Channel.OBJECT and primitive.unit in ("native_text_edit", "native_value_replace"):
         # Addressed text mutations have no receiver-preparation endpoint. Missing
         # selection must be established by a separately declared editor/keyboard

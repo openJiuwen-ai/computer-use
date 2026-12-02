@@ -12,10 +12,13 @@ struct NativePrimitiveContract {
     let basis: [NativeInspectQuery.Dependency]
     let unit: NativeInputUnit
     var click: NativeClickContract? = nil
+    var clickEquivalence: String? = nil
+    var preparationOptions: [NativePreparationMode] = []
     /// Once another document is known, a later unavailable focus read cannot
     /// erase the original window's responder-context requirement.
     var actionDocument: NativeActionDocumentContract? = nil
     /// A keyboard-only insertion recipe on this contract's exact node.
     var keyboardInsertion: NativeKeyboardTextEntry? = nil
     var geckoKeyboardInsertion: NativeGeckoTextProvider.Proof? = nil
+    var pasteFocus: NativeChromiumPasteFocus.Proof? = nil
 }

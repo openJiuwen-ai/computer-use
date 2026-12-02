@@ -8,6 +8,7 @@ import asyncio
 import logging
 import signal
 import sys
+from uuid import UUID
 
 from computer_use.diagnostics import SDK_VERSION
 from computer_use.native.preview import latest_preview_sink
@@ -20,7 +21,11 @@ from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
 from .instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .preview import PreviewStream
+from .preview.resources import UI_MIME, UI_URI
+from .preview.resources import register as register_preview
 from .session import ExecutionSession
+from .windows_banner import DEFAULT_AGENT_DISPLAY_NAME, WindowsExecutionBanner
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -32,8 +37,10 @@ def capabilities():
     platform = "macos" if sys.platform == "darwin" else "windows" if sys.platform == "win32" else sys.platform
     return types.ServerCapabilities(
         tools=types.ToolsCapability(),
+        resources=types.ResourcesCapability(),
         experimental={
             "computer-use-host": dict(version=1, platform=platform),
+            **({"computer-use-activity-scope": {"version": 1}} if platform == "macos" else {}),
             "computer-use-preview": dict(version=2),
             "computer-use-demo-foreground": dict(version=1),
         },
@@ -46,18 +53,30 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True):
+    def __init__(self, *, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
+        self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
+        self._closing = None
+        self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
+        register_preview(self.server, self.preview)
 
         @self.server.list_tools()
         async def list_tools():
+            try:
+                client = self.server.request_context.session.client_params
+            except LookupError:
+                client = None
+            extensions = getattr(client.capabilities, "extensions", {}) if client else {}
+            ui = extensions.get("io.modelcontextprotocol/ui", {}) if isinstance(extensions, dict) else {}
+            supports_ui = isinstance(ui, dict) and UI_MIME in (ui.get("mimeTypes") or ())
             return [
                 types.Tool(
                     name="computer_use",
+                    _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
                     description=DESCRIPTION,
                     inputSchema=dict(
                         type="object",
@@ -111,6 +130,19 @@ class ComputerUseServer:
                 return types.CallToolResult.model_validate(result)
             if name != "computer_use":
                 raise ValueError("Unknown tool: " + name)
+            context = self.server.request_context
+            metadata = context.meta.model_dump() if context.meta is not None else {}
+            activity = metadata.get("computer-use-activity-scope")
+            scope = None
+            if activity is not None:
+                if not isinstance(activity, dict) or activity.keys() not in ({"id"}, {"id", "end"}):
+                    raise ValueError("Invalid host activity scope")
+                scope = str(UUID(activity["id"]))
+                if "end" in activity:
+                    if activity["end"] is not True or arguments:
+                        raise ValueError("Ending host activity accepts no code")
+                    result = await self._execution_session(context).end_activity_scope(scope)
+                    return types.CallToolResult.model_validate(result)
             # Validate UTF-16 lengths consistently with the existing protocol;
             # the SDK's JSON Schema validation uses Python character counts.
             arguments = dict(arguments)
@@ -119,25 +151,7 @@ class ComputerUseServer:
             args = _input.parse(arguments)
             if not trim(args["code"]):
                 raise ValueError("code must not be blank")
-            context = self.server.request_context
-            client = context.session.client_params
-            experimental = client.capabilities.experimental or {} if client is not None else {}
-            if self.session is None:
-
-                async def preview(event):
-                    notice = types.ServerNotification.model_construct(
-                        root=types.Notification(method="notifications/computer-use/preview", params=event)
-                    )
-                    await context.session.send_notification(notice)
-
-                self.session = ExecutionSession(
-                    45000,
-                    latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
-                    _supports(experimental, "computer-use-demo-foreground", 1)
-                    and experimental["computer-use-demo-foreground"].get("enabled") is True,
-                    allow_global_input=self.allow_global_input,
-                )
-            metadata = context.meta.model_dump() if context.meta is not None else {}
+            session = self._execution_session(context)
             progress_token = metadata.get("progressToken")
             progress = 0
 
@@ -151,16 +165,53 @@ class ComputerUseServer:
                 except Exception:
                     _LOG.debug("Progress notification could not be delivered.", exc_info=True)
 
-            result = await self.session.execute(
+            result = await session.execute(
                 args["code"],
                 title=args.get("title"),
+                **({"activity_scope": scope} if scope is not None else {}),
                 on_progress=report_progress if progress_token is not None else None,
             )
             return types.CallToolResult.model_validate(result)
 
+    def _execution_session(self, context):
+        if self.session is None:
+            if self._closing is not None:
+                raise ValueError("Execution session is closed.")
+            client = context.session.client_params
+            experimental = client.capabilities.experimental or {} if client is not None else {}
+
+            async def preview(event):
+                notice = types.ServerNotification.model_construct(
+                    root=types.Notification(method="notifications/computer-use/preview", params=event)
+                )
+                await context.session.send_notification(notice)
+
+            self.session = ExecutionSession(
+                45000,
+                latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
+                _supports(experimental, "computer-use-demo-foreground", 1)
+                and experimental["computer-use-demo-foreground"].get("enabled") is True,
+                allow_global_input=self.allow_global_input,
+                banner=self._banner,
+            )
+            self.session.preview_stream = self.preview
+        return self.session
+
     async def close(self):
-        if self.session is not None:
-            await asyncio.shield(self.session.close())
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close())
+        await asyncio.shield(self._closing)
+
+    async def _close(self):
+        try:
+            if self.session is not None:
+                await self.session.close()
+        finally:
+            try:
+                await self.preview.close()
+            finally:
+                if self._banner is not None:
+                    await self._banner.close()
 
     async def run(self):
         try:
@@ -176,8 +227,8 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True):
-    host = ComputerUseServer(allow_global_input=allow_global_input)
+async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
+    host = ComputerUseServer(allow_global_input=allow_global_input, agent_display_name=agent_display_name)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -199,8 +250,13 @@ def cli(argv=None):
         default=True,
         help="Allow global mouse and keyboard input (default: enabled); qualified low-impact routes remain preferred",
     )
+    display = parser.add_argument_group("optional display settings")
+    display.add_argument(
+        "--agent-display-name", default=DEFAULT_AGENT_DISPLAY_NAME,
+        help="Name shown in the Windows activity banner (default: %(default)s)",
+    )
     args = parser.parse_args(argv)
-    asyncio.run(main(allow_global_input=args.allow_global_input))
+    asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name))
 
 
 if __name__ == "__main__":

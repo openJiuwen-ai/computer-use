@@ -21,27 +21,26 @@ _application = obj(
         windows=array(obj(dict(selector=identity, window=identity)), max=512).optional(),
     )
 )
-surface_schema = obj(
-    dict(
-        window=identity,
-        instance=identity,
-        surface=identity,
-        node=identity.nullable(),
-        title=string(),
-        kind=identity,
-        parent=identity.nullable(),
-        parentState=enum("known", "none", "unknown"),
-        modal=boolean().nullable(),
-        nativeWindow=boolean(),
-        accessibility=boolean(),
-        content=obj({
-            "kind": enum("window", "menu", "popup", "application", "unknown"),
-            "host": identity.nullable(),
-            "evidence": identity,
-            "hostNode": identity.nullable().optional(),
-        }).optional(),
-    )
-)
+_surface_fields = {
+    "window": identity,
+    "instance": identity,
+    "surface": identity,
+    "node": identity.nullable(),
+    "title": string(),
+    "kind": identity,
+    "parent": identity.nullable(),
+    "parentState": enum("known", "none", "unknown"),
+    "modal": boolean().nullable(),
+    "nativeWindow": boolean(),
+    "accessibility": boolean(),
+    "content": obj({
+        "kind": enum("window", "menu", "popup", "application", "unknown"),
+        "host": identity.nullable(),
+        "evidence": identity,
+        "hostNode": identity.nullable().optional(),
+    }).optional(),
+}
+surface_schema = obj(_surface_fields)
 _common = dict(
     session=identity, platform=enum("macos", "windows", "linux"), observed=_stamp, stopReasons=array(identity, max=128)
 )
@@ -72,6 +71,7 @@ _schemas = {
             scope=enum("runningWindows").optional(),
             path=identity.optional(),
             installation=identity.optional(),
+            launchSelector=identity.optional(),
             endedApplications=array(identity, max=4096).optional(),
             nativeProcessNames=array(obj({"application": identity, "name": identity}), max=512).optional(),
             windowTitle=obj({"title": identity, "complete": boolean()}).optional(),
@@ -83,7 +83,7 @@ _schemas = {
             kind=enum("surfaces"),
             application=identity,
             appChange=app_change.nullable().optional(),
-            surfaces=array(surface_schema, max=512),
+            surfaces=array(obj({**_surface_fields, "windowLayoutToken": unknown().optional()}), max=512),
             rootDiscoveryComplete=boolean(),
             endedWindows=array(
                 obj({"window": identity, "instance": identity, "surface": identity}), max=4096
@@ -105,6 +105,19 @@ _schemas = {
         )
     ),
 }
+
+
+def app_change_epoch(stamp, token):
+    """Read a native UInt64 epoch only within the supplied observer incarnation."""
+    if stamp is None or not isinstance(token, str):
+        return None
+    incarnation, separator, epoch = token.rpartition(":")
+    if not separator or incarnation != stamp.get("incarnation"):
+        return None
+    if not 1 <= len(epoch) <= 20 or not epoch.isascii() or (not epoch.isdecimal()):
+        return None
+    value = int(epoch)
+    return value if value < 1 << 64 else None
 
 
 def validate_surface(value):
@@ -166,7 +179,19 @@ def decode_directory(value):
             if not native_metadata or item["selector"] in foreground and item["appIsForeground"] is not True:
                 raise ValueError("protocol: window catalogue requires native metadata for the exact instance")
     elif result["kind"] == "applications":
-        if "path" in result or "installation" in result:
+        if "launchSelector" in result:
+            mixed_scope = any(key in result for key in ("path", "installation", "scope", "windowTitle"))
+            invalid_candidate = any(
+                item["isRunning"] or not (item["identifier"] or item["path"]) for item in result["applications"]
+            )
+            if result["platform"] != "windows" or mixed_scope or invalid_candidate:
+                raise ValueError("protocol: invalid Windows launch candidate scope")
+        elif result["platform"] == "windows" and "installation" in result:
+            if any(key in result for key in ("path", "scope", "windowTitle")) or any(
+                not item["isRunning"] for item in result["applications"]
+            ):
+                raise ValueError("protocol: invalid Windows launch recovery scope")
+        elif "path" in result or "installation" in result:
             paths = {item["path"] for item in result["applications"]}
             scope_error = "protocol: invalid exact application scope"
             if result["platform"] != "macos" or "scope" in result:
@@ -228,8 +253,16 @@ def decode_directory(value):
             values = [item[key] for item in entries]
             if len(set(values)) != len(values):
                 raise ValueError("protocol: duplicate surface identity")
+        sample_epoch = (
+            app_change_epoch(change, change["token"])
+            if result["platform"] == "macos" and change is not None else None
+        )
         for item in entries:
             validate_surface(item)
+            if "windowLayoutToken" in item:
+                epoch = app_change_epoch(change, item["windowLayoutToken"])
+                if epoch is None or sample_epoch is None or not 0 < epoch <= sample_epoch:
+                    item.pop("windowLayoutToken")
         ended = result.get("endedWindows", ())
         ended_keys = [(item["window"], item["surface"], item["instance"]) for item in ended]
         live_keys = {(item["window"], item["surface"], item["instance"]) for item in entries}

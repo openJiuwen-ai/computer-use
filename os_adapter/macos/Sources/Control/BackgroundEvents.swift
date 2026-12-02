@@ -6,22 +6,32 @@ import ApplicationServices
 /// Window-scoped input. Optional SPI capabilities belong to their own routes;
 /// a missing background transport does not disable ordinary foreground input.
 @MainActor enum BackgroundEvents {
-    private typealias SetLocation = @convention(c) (CGEvent, Double, Double) -> Void
+    private typealias SetLocation = @convention(c) (CGEvent, CGPoint) -> Void
     private typealias SetField = @convention(c) (CGEvent, UInt32, Int64) -> Void
     private typealias MainConnection = @convention(c) () -> UInt32
-    private typealias WindowOwner = @convention(c) (UInt32, UInt32, UnsafeMutablePointer<UInt32>) -> Int32
-    private typealias ConnectionPSN = @convention(c) (UInt32, UnsafeMutableRawPointer) -> Int32
     private static let library = dlopen(
         "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL)
     private static func symbol<T>(_ name: String, as type: T.Type) -> T? {
         guard let library, let pointer = dlsym(library, name) else { return nil }
         return unsafeBitCast(pointer, to: type)
     }
-    private static let setLocation = symbol("CGEventSetWindowLocation", as: SetLocation.self)
+    // The tested window-location entry point is exported by CoreGraphics. Its
+    // presence is independent of the SkyLight features used for focus and hit testing.
+    private static let setLocation = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation")
+        .map { unsafeBitCast($0, to: SetLocation.self) }
     private static let setField = symbol("SLEventSetIntegerValueField", as: SetField.self)
     private static let mainConnection = symbol("CGSMainConnectionID", as: MainConnection.self)
-    private static let windowOwner = symbol("SLSGetWindowOwner", as: WindowOwner.self)
-    private static let connectionPSN = symbol("SLSGetConnectionPSN", as: ConnectionPSN.self)
+
+    private typealias ReadEventMask = @convention(c) (UInt32, CGWindowID, UnsafeMutablePointer<UInt32>) -> Int32
+    private static let readEventMask = symbol("SLSGetWindowEventMask", as: ReadEventMask.self)
+
+    static func receivesMouseMoves(_ window: CGWindowID) -> Bool? {
+        var mask: UInt32 = 0
+        guard let mainConnection, let readEventMask, readEventMask(mainConnection(), window, &mask) == 0 else {
+            return nil
+        }
+        return mask & (1 << CGEventType.mouseMoved.rawValue) != 0
+    }
 
     // WindowServer's input hit respects pass-through/transparent surfaces;
     // front-to-back CGWindow rectangles alone do not. The independent public
@@ -32,7 +42,7 @@ import ApplicationServices
             UnsafeMutablePointer<UInt32>, UnsafeMutablePointer<UInt32>
         ) -> Int32
     private static let findWindow = symbol("SLSFindWindowAndOwner", as: FindWindow.self)
-    private static func windowServerHit(at point: CGPoint) -> NativeInputWindowHit.WindowServer {
+    static func windowServerHit(at point: CGPoint) -> NativeInputWindowHit.WindowServer {
         guard let mainConnection, let findWindow else { return .unavailable }
         var point = point, local = CGPoint.zero, window: UInt32 = 0, owner: UInt32 = 0
         let status = findWindow(mainConnection(), 0, 1, 0, &point, &local, &window, &owner)
@@ -57,34 +67,10 @@ import ApplicationServices
 
     static func inputWindow(at point: CGPoint) -> CGWindowID? { inputWindowHit(at: point).windowID }
 
-    private typealias SetFront = @convention(c) (UnsafeRawPointer, UInt32, UInt32) -> Int32
-    private static let setFront = symbol("SLPSSetFrontProcessWithOptions", as: SetFront.self)
-
     static var capabilities: NativePointerCapabilities {
         .init(
-            windowDirectedTransport: setLocation != nil && setField != nil,
-            syntheticFocusNotifications: setField != nil, windowServerHit: mainConnection != nil && findWindow != nil,
-            foregroundWindowPreparation: setFront != nil && mainConnection != nil && windowOwner != nil
-                && connectionPSN != nil)
-    }
-
-    /// Request foreground selection of the exact window without a mouse primer.
-    /// This changes real desktop focus and requires the caller's authorization.
-    /// Returning does not prove native key-window state or input consumption.
-    @MainActor static func selectForegroundWindow(_ id: CGWindowID) throws {
-        guard let setFront, let mainConnection, let windowOwner, let connectionPSN else {
-            throw DriverError("native foreground window preparation is unavailable", code: .inputUnavailable)
-        }
-        var owner: UInt32 = 0, psn: UInt64 = 0
-        guard windowOwner(mainConnection(), id, &owner) == 0, connectionPSN(owner, &psn) == 0 else {
-            throw DriverError("foreground window owner is unavailable", code: .staleTarget)
-        }
-        let activity = NativeInputActivity.begin(
-            device: .focus, transport: .windowServer, mechanism: "selectForegroundWindow", window: id,
-            stage: .preparation)
-        let status = setFront(&psn, id, 0x200)
-        activity?.returned(status: Int(status))
-        guard status == 0 else { throw DriverError("native foreground activation failed", code: .inputUnavailable) }
+            windowDirectedTransport: SyntheticFocusEvents.compatibilityEnabled && setLocation != nil,
+            windowServerHit: mainConnection != nil && findWindow != nil)
     }
 
     private typealias ActualPID = @convention(c) (AXUIElement, UnsafeMutablePointer<pid_t>) -> Int32
@@ -104,8 +90,14 @@ import ApplicationServices
     typealias KeyboardRecipient = NativeKeyboardRecipient
 
     static func nativeWindowID(_ element: AXUIElement) -> CGWindowID? {
+        let (id, status) = readNativeWindowID(element)
+        return status == 0 && id != 0 ? id : nil
+    }
+
+    static func readNativeWindowID(_ element: AXUIElement) -> (id: CGWindowID, status: Int32?) {
         var id: CGWindowID = 0
-        return nativeWindow?(element, &id) == 0 && id != 0 ? id : nil
+        let status = nativeWindow?(element, &id)
+        return (id, status)
     }
 
     static func accessibilityProcessID(_ element: AXUIElement) -> pid_t? {
@@ -175,16 +167,7 @@ import ApplicationServices
         try requireWindowOwner(window)
     }
 
-    /// Focus notifications need integer-field addressing, not mouse location or
-    /// physical-hit SPI. Their availability does not establish a key responder.
-    static func requireSyntheticFocusRoute(window: WindowGeometry.WindowMapping) throws {
-        guard capabilities.syntheticFocusNotifications else {
-            throw NativePreparationUnavailable(description: "process-addressed focus notifications are unavailable")
-        }
-        try requireWindowOwner(window)
-    }
-
-    private static func requireWindowOwner(_ window: WindowGeometry.WindowMapping) throws {
+    static func requireWindowOwner(_ window: WindowGeometry.WindowMapping) throws {
         guard let info = WindowServerInfo.window(window.id),
             (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.pid
         else { throw DriverError("input window disappeared or changed owner", code: .staleTarget) }
@@ -206,26 +189,38 @@ import ApplicationServices
         CGPoint(x: point.x - window.frame.minX, y: point.y - window.frame.minY)
     }
 
-    @MainActor static func post(
-        _ event: CGEvent, window: WindowGeometry.WindowMapping, point: CGPoint? = nil, clickGroup: Int64 = 0,
-        presenterPID: pid_t? = nil
-    ) {
-        // prepare() resolves routing functions even when foreground targets skip activation.
-        setField!(event, 40, Int64(window.pid))
-        setField!(event, 51, Int64(window.id))  // NSEvent windowNumber
+    static func addressPointerEvent(_ event: CGEvent, window: WindowGeometry.WindowMapping, point: CGPoint?) {
+        // The standard integer-field setter can stamp even the private NSEvent window-number
+        // field. Only the local-position stamp requires an optional exported function.
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(window.pid))
+        event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(window.id))
         if let point {
-            setField!(event, 91, Int64(window.id))
-            setField!(event, 92, Int64(window.id))
-            setField!(event, 7, 3)  // window-routed mouse subtype
-            setField!(event, 58, clickGroup)
+            event.location = point
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
             let local = pointerLocation(point, window: window)
-            setLocation!(event, local.x, local.y)
+            setLocation!(event, local)
         }
+    }
+
+    @MainActor static func post(
+        _ event: CGEvent, window: WindowGeometry.WindowMapping, point: CGPoint? = nil,
+        presenterPID: pid_t? = nil, presenterWindow: CGWindowID? = nil, sourceTime: CGEventTimestamp? = nil
+    ) {
+        event.timestamp = sourceTime ?? DispatchTime.now().uptimeNanoseconds
+        addressPointerEvent(event, window: window, point: point)
         // One delivery, never duplicate through a second route after an uncertain result.
+        let order: NativeInputActivity.WindowOrderScope =
+            if let presenterWindow, let presenterPID, presenterWindow != window.id || presenterPID != window.pid {
+                .hostedPointer(presenterWindow: presenterWindow)
+            } else { .addressedWindow }
         let activity = NativeInputActivity.begin(
             device: .mouse, transport: .process, mechanism: "CGEvent.postToPid", pid: window.pid, window: window.id,
-            event: event, presenterPID: presenterPID)
+            event: event, presenterPID: presenterPID, windowOrderScope: order)
+        let timed = activity != nil && NativeInputActivity.windowOrderDetailsEnabled
+        let invokedAt = timed ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : nil
         event.postToPid(window.pid)
-        activity?.returned()
+        let returnedAt = timed ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : nil
+        activity?.returned(nativeInvokedAtNs: invokedAt, nativeReturnedAtNs: returnedAt)
     }
 }

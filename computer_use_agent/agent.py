@@ -21,7 +21,7 @@ from .toolkit import ComputerUseToolkit
 class ComputerUseAgent(DeepAgent):
     """A DeepAgent with a conversation-scoped Computer Use toolkit.
 
-    invoke, stream and Runner integration are inherited from DeepAgent.
+    Each invocation owns background application use until its native cleanup boundary.
     Use an async context manager or call close when the conversation ends.
     """
 
@@ -74,6 +74,23 @@ class ComputerUseAgent(DeepAgent):
         }
         apply_deep_agent_parts(self, resolve_deep_agent_parts(model, **options))
 
+    async def invoke(self, inputs, session=None):
+        async with self.toolkit.connection.activity_turn() as turn:
+            return await turn.run(super().invoke(inputs, session))
+
+    async def stream(self, inputs, session=None, stream_modes=None):
+        exhausted = object()
+        async with self.toolkit.connection.activity_turn() as turn:
+            chunks = super().stream(inputs, session, stream_modes)
+            try:
+                while True:
+                    chunk = await turn.run(anext(chunks, exhausted))
+                    if chunk is exhausted:
+                        break
+                    yield chunk
+            finally:
+                await turn.run(chunks.aclose())
+
     async def compact(self, session=None, *, conversation_id: str | None = None):
         await self.ensure_initialized()
         return await self.react_agent.context_engine.compress_context(session=session, session_id=conversation_id)
@@ -83,13 +100,22 @@ class ComputerUseAgent(DeepAgent):
         compiler = self.toolkit.compiler
         return compiler.last_task_id if compiler is not None else None
 
-    async def compile_task(self, task_id=None, *, conversation_id=None, parameters=None):
+    async def compile_task(
+        self, task_id=None, *, conversation_id=None, parameters=None, program_id=None, instruction=None
+    ):
         compiler = self.toolkit.compiler
         if compiler is None:
             raise RuntimeError("Compile is disabled")
-        return await compiler.compile_task(
-            self._compile_model, task_id, conversation_id=conversation_id, parameters=parameters
+        result = await compiler.compile_task(
+            self._compile_model,
+            task_id,
+            conversation_id=conversation_id,
+            parameters=parameters,
+            program_id=program_id,
+            instruction=instruction,
         )
+        compiler.history.discuss(conversation_id, result.get("draft_id") or result.get("id"), result.get("version"))
+        return result
 
     async def run_program(self, program_id, parameters, *, version=None):
         return await self.toolkit.run_program(program_id, parameters, version=version)

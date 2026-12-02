@@ -69,6 +69,9 @@ class SessionExecutor:
         self._closing = False
         self._tasks = set()
         self._resources = {}
+        self.preview_targets = None
+        self._resource_cleanup = asyncio.Lock()
+        self._early_activity_reports = {}
         _executors.add(self)
 
     @property
@@ -105,8 +108,10 @@ class SessionExecutor:
         cancellation = _cancellation.get()
         if cancellation is not None and cancellation.cancelled.is_set():
             raise asyncio.CancelledError()
+        cancellation_error: asyncio.CancelledError | None = None
 
         async def invoke():
+            nonlocal cancellation_error
             if self._closed or self._closing:
                 raise RuntimeError("Computer session is closed")
             if cancellation is not None and cancellation.cancelled.is_set():
@@ -117,6 +122,11 @@ class SessionExecutor:
                 cancellation.track_task(task)
             try:
                 return await factory()
+            except asyncio.CancelledError as error:
+                # Future.result() reports a generic cancellation. Preserve any
+                # progress the coroutine attached before marking itself cancelled.
+                cancellation_error = error
+                raise
             finally:
                 self._tasks.discard(task)
                 if cancellation is not None:
@@ -126,6 +136,8 @@ class SessionExecutor:
         try:
             return future.result()
         except concurrent.futures.CancelledError:
+            if cancellation_error is not None:
+                raise cancellation_error from None
             raise asyncio.CancelledError() from None
         except KeyboardInterrupt:
             future.cancel()
@@ -152,20 +164,111 @@ class SessionExecutor:
     def register(self, controller):
         if self._closed or self._closing:
             raise RuntimeError("Computer session is closed")
+        transport = getattr(controller, "transport", None)
+        if self.preview_targets is not None and hasattr(transport, "configure_preview"):
+            transport.preview_targets = self.preview_targets
         self._resources[id(controller)] = controller
 
-    async def _close_resource(self, controller):
-        if id(controller) not in self._resources:
-            return
-        # The executor owns controller shutdown; decorators consume this closure marker.
+    @staticmethod
+    def _mark_client_closed(controller):
+        # SDK handles share this shutdown marker with their session executor.
         # pylint: disable-next=protected-access
         controller._sdk_closed = True
-        transport = controller.transport
+
+    async def _close_resource(self, controller, *, retain_host_use=False):
+        if id(controller) not in self._resources:
+            return
+        self._mark_client_closed(controller)
+        if retain_host_use and getattr(getattr(controller, "port", None), "activity_scopes", ()):
+            # The script released its handle. The shared host executor still owns
+            # the native uses and closes this transport after their last receipt.
+            return
+        transport = getattr(controller, "transport", None)
         if hasattr(transport, "close"):
             transport.close()
         if hasattr(transport, "wait_closed"):
             await transport.wait_closed()
         self._resources.pop(id(controller), None)
+
+    async def _handoff_closed_activity(self, controller):
+        port = getattr(controller, "port", None)
+        if not getattr(port, "activity_scopes", ()) or not hasattr(port, "compact_activity_scope"):
+            return False
+        others = [
+            item for item in self._resources.values() if item is not controller and getattr(item, "_sdk_closed", False)
+        ]
+        closed = False
+        for scope in tuple(port.activity_scopes):
+            groups, complete = await port.compact_activity_scope(scope, ())
+            finished = []
+            if complete:
+                finished.append(controller)
+            for other in others:
+                previous = getattr(other, "port", None)
+                if (
+                    not groups
+                    or scope not in getattr(previous, "activity_scopes", ())
+                    or not hasattr(previous, "compact_activity_scope")
+                ):
+                    continue
+                _, complete = await previous.compact_activity_scope(scope, groups)
+                if complete:
+                    finished.append(other)
+            for owner in finished:
+                receipts = self._early_activity_reports.setdefault(scope, [])
+                receipts.extend(await owner.port.end_activity_scope(scope))
+                if not owner.port.activity_scopes:
+                    await self._close_ended_client(owner, receipts)
+                    if owner is controller:
+                        closed = True
+        return closed
+
+    def has_activity_scope(self, scope):
+        return scope in self._early_activity_reports or any(
+            scope in getattr(getattr(owner, "port", None), "activity_scopes", ())
+            for owner in self._resources.values()
+        )
+
+    def take_activity_reports(self):
+        completed, self._early_activity_reports = self._early_activity_reports, {}
+        return {
+            scope: {"reports": reports, "retained": self.has_activity_scope(scope)}
+            for scope, reports in completed.items()
+        }
+
+    async def end_activity_scope(self, scope):
+        async with self._resource_cleanup:
+            return await self._end_activity_scope(scope)
+
+    async def _end_activity_scope(self, scope):
+        calls = []
+        for controller in tuple(self._resources.values()):
+            end = getattr(getattr(controller, "port", None), "end_activity_scope", None)
+            if end is not None:
+                calls.append(end(scope))
+        results = await asyncio.gather(*calls, return_exceptions=True)
+        reports = self._early_activity_reports.pop(scope, [])
+        for result in results:
+            if isinstance(result, (Exception, asyncio.CancelledError)):
+                reports.append({"cleanup": "unconfirmed", "reason": "cleanupRequestFailed", "detail": str(result)})
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                reports.extend(result)
+        for controller in tuple(self._resources.values()):
+            if getattr(controller, "_sdk_closed", False):
+                await self._close_ended_client(controller, reports)
+        return reports
+
+    async def _close_ended_client(self, controller, reports):
+        identity = getattr(getattr(controller, "transport", None), "session_identity", None)
+        try:
+            await self._close_resource(controller, retain_host_use=True)
+        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - keep other drivers' cleanup receipts
+            failure = {"cleanup": "unconfirmed", "reason": "driverCloseUnconfirmed", "detail": str(error)}
+            if identity is not None:
+                failure.update(driverGeneration=identity[0], driverSession=identity[1])
+            reports.append(failure)
 
     async def drain(self, cancellation):
         await cancellation.drain()
@@ -182,8 +285,16 @@ class SessionExecutor:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         try:
-            for controller in tuple(self._resources.values()):
-                await self._close_resource(controller)
+            async with self._resource_cleanup:
+                failure = None
+                for controller in tuple(self._resources.values()):
+                    try:
+                        await self._close_resource(controller)
+                    except Exception as error:  # noqa: BLE001 - join the remaining shutdown barriers before reporting
+                        if failure is None:
+                            failure = error
+                if failure is not None:
+                    raise failure
             self._closed = True
         finally:
             self._closing = False
@@ -192,8 +303,17 @@ class SessionExecutor:
         """Close one controller, and shut down the loop if this client owns it."""
         if self._closed:
             return
+
+        async def release():
+            async with self._resource_cleanup:
+                if self._external and not getattr(controller, "_sdk_closed", False):
+                    self._mark_client_closed(controller)
+                    if await self._handoff_closed_activity(controller):
+                        return
+                await self._close_resource(controller, retain_host_use=self._external)
+
         try:
-            self.run(lambda: self._close_resource(controller))
+            self.run(release)
         finally:
             self.close_if_owned()
 

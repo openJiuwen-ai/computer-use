@@ -6,28 +6,14 @@
 
 ## 1. 准备环境
 
-安装 Python 3.11 或更高版本及 `uv`。构建和 MCP 服务均在被操作桌面的电脑上运行。
-
-在需要操作桌面的目标电脑上准备原生依赖：
-
-| 平台 | 环境要求 |
-| --- | --- |
-| macOS | macOS 14 或更高版本、包含 Swift 6 的 Xcode 工具链，以及辅助功能和屏幕录制权限。 |
-| Windows | Windows x64、.NET Framework 4.8 及其 C# 编译器；窗口截图需要 Windows 10 1903 或更高版本。 |
-| Linux | 包含 AT-SPI 和 PyGObject 的图形桌面会话；截图和鼠标输入使用 X11。 |
-
-Debian 或 Ubuntu 需要先安装 Linux 系统依赖：
-
-```bash
-sudo apt install python3-gi python3-venv gir1.2-atspi-2.0 libx11-6 libxkbcommon0
-```
+按[源码构建指南](build-from-source.md)准备 Rust、系统工具链和桌面权限。构建和 MCP 服务均在被操作桌面的电脑上运行。
 
 ## 2. 安装源码并构建后端
 
 ```bash
 git clone https://gitcode.com/openJiuwen/computer-use.git
 cd computer-use
-uv sync --no-dev --extra mcp
+uv sync --python 3.12 --no-dev --extra mcp
 ```
 
 SDK 和 MCP 服务以 editable 方式安装到仓库的 `.venv`，不安装模型依赖。以下命令均在仓库根目录执行。
@@ -35,11 +21,9 @@ SDK 和 MCP 服务以 editable 方式安装到仓库的 `.venv`，不安装模�
 构建或准备原生后端，并检查桌面访问条件：
 
 ```bash
-uv run --no-dev --extra mcp computer-use-build
-uv run --no-dev --extra mcp computer-use-permissions
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
 ```
-
-macOS 可运行 `uv run --no-dev --extra mcp computer-use-permissions --request` 请求缺失权限，在**系统设置 → 隐私与安全**中批准后重新检查。请使用与启动 SDK 或其 MCP 接入层相同的终端或宿主连接执行这些命令。
 
 ## 3. 接入自己的 Agent
 
@@ -68,14 +52,18 @@ Agent 需支持 MCP 工具调用；要使用截图，还需客户端和模型支
 Windows 对应路径为 `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe`。
 `PYTHONSAFEPATH=1` 用于避免宿主工作目录中的同名文件夹遮蔽 SDK 包。
 
+Windows 上，脚本开始操作桌面后，屏幕顶部会显示「Jiuwen 正在使用你的电脑…」。
+集成方可在 MCP 启动配置的 `args` 中选填 `["--agent-display-name", "我的助手"]`，替换提示条上的名称。
+按 `Esc` 停止当前工具调用。调用会直接返回用户终止信息和已经产生的输出，进度中的 `stopReason` 为 `user_stopped`。
+
 如果客户端提供连接器表单（例如 WorkSwarm），选择 **stdio** 类型，名称填写 `computer-use`，
-命令填写上述可执行文件路径，参数留空，并添加环境变量 `PYTHONSAFEPATH=1`。
+命令填写上述可执行文件路径，按需填写参数，并添加环境变量 `PYTHONSAFEPATH=1`。
 其配置存储位置和启用方式由客户端管理。
 
 需要手动启动服务调试时，也可在仓库根目录运行：
 
 ```bash
-uv run --no-dev --extra mcp computer-use-mcp
+uv run --python 3.12 --no-sync computer-use-mcp
 ```
 
 通过 wheel 安装时，为同一个 wheel 选择 `mcp` extra，例如
@@ -99,9 +87,7 @@ print(computer.list_apps())
 随后可选择一个有窗口的应用，执行下文的 `app.read(view="both")`，核对界面文字与截图，
 并按前述说明授予所需平台权限。`computer_use_reset` 可用于清空当前 Python 执行会话。
 
-**3. 更新源码后重新加载。** 修改 Python 源码后，重启 MCP 连接以加载新代码；
-修改依赖或启动入口后，先重新运行 `uv sync --no-dev --extra mcp`。
-修改原生后端后，先运行 `uv run --no-dev --extra mcp computer-use-build`，再重启 MCP 连接。
+**3. 更新源码后重新加载。** 按[源码构建指南](build-from-source.md#本地开发)更新 Python、Rust 或驱动，再重启 MCP 连接。
 
 macOS 的 App 和 Element 操作使用对象或定向输入。需要全局输入时，显式使用 Computer 的直接输入方法。
 在连接器的 `args` 加上 `--no-allow-global-input` 可限制全局输入。系统权限仍需在目标电脑授权。
@@ -118,7 +104,7 @@ SDK 方法同步返回结果。通过 `computer.app(id)` 选应用，用 `app.re
 
 ### Python SDK
 
-将以下示例保存为 `list_apps.py`，通过 `uv run --no-dev python list_apps.py` 运行。
+将以下示例保存为 `list_apps.py`，通过 `uv run --python 3.12 --no-sync python list_apps.py` 运行。
 
 ```python
 from computer_use import Computer
@@ -141,12 +127,16 @@ macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名�
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
 macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。
 
+**Windows 应用启动。** 首次显式调用 `app.read()` 时，SDK 先查找正在运行的窗口。需要启动时，可用当前用户
+开始菜单中的准确显示名、应用 ID（包括 AUMID）或绝对 `.exe` 路径指定应用。若名称匹配多个启动项，
+错误中会提供可选应用 ID。SDK 确认匹配窗口后继续读取界面。`computer.list_apps()` 仍列出有可观察窗口的运行应用。
+
 **截图坐标。** 使用实际展示图片的像素，原点在左上角。按图片旁的示例创建定位值，由 SDK 换算缩放和位置。
 
 ```python
 p = app.point((120, 80), window=ref)  # 取自已收到的应用截图。
 app.click(at=p)
-computer.click(target=p)             # 显式全局点击同一位置。
+# 若观察确认控件仍需前台鼠标输入，可复用该点执行 computer.click(target=p)。
 
 p = computer.point((120, 80))         # 取自已收到的桌面截图。
 computer.click(target=p)
@@ -155,10 +145,43 @@ computer.click(target=p)
 macOS 的 App 单左键坐标点击精确命中已展开菜单的可选项时，可以使用该项的 Press。
 需要实际鼠标事件时用 `app.click(at=p, force_pointer=True)`。
 
-**前台与全局输入。** macOS 和 Windows 的普通读取使用窗口当前状态。可显式传入
-`app.read(window=ref, allow_foreground=True)` 允许为观察准备目标窗口，结果包含 `preparation`。
-macOS 的 Computer 直接输入使用系统当前桌面和键盘焦点。裸坐标是系统屏幕 point，可以包含副屏负坐标。
-显式全局输入可以直接派发，需核对界面时另行读取。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
+**前台与全局输入。** macOS 的 `app.read()` 直接观察运行中的应用，旧参数 `allow_foreground=True`
+在此平台已弃用。若应用正在运行且没有窗口，使用 `app.reopen()` 在后台请求打开窗口；
+回执区分请求已派发与已确认的窗口状态。Windows 可显式传入
+`app.read(window=ref, allow_foreground=True)` 为观察准备目标窗口，结果包含 `preparation`。
+显式 `computer.click(at=(x, y))` 使用平台的屏幕坐标。当前 macOS、Windows 和提供 XTEST 的 X11 驱动均支持直接传入坐标，无需先截图。
+macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 交付的截图，可用 `app.point()` 或 `computer.point()` 保留图像到屏幕的换算关系。
+macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
+全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。
 开发出包见[打包说明](../PACKAGING.md)。
+
+### 在 MCP Apps 宿主中显示窗口预览
+
+支持 MCP Apps 的客户端在初始化时声明 `io.modelcontextprotocol/ui` 和 MIME 类型
+`text/html;profile=mcp-app`，即可使用 `computer_use` 工具关联的内嵌视图。
+宿主需支持视图通过 `serverResources` 读取服务端资源。要看到第一次操作，请在工具调用开始时挂载视图。
+画面跟随 Agent 最近操作的应用或窗口，空闲和读取桌面目录时继续显示。macOS 有屏幕录制权限时，
+预览按桌面层序合成该应用实例的可见窗口。点击预览中的放大按钮可请求宿主切换到画中画或全屏模式。
+重置或结束会话会清空预览，关闭视图可释放采集资源。普通 stdio 连接通过宿主资源桥观看，
+适用于客户端与桌面位于不同电脑的情况。浏览器和桌面明确
+在同一台电脑时，可以给 MCP 服务设置环境变量 `COMPUTER_USE_PREVIEW_LOCAL_MEDIA=1`，
+通过只读回环地址连续播放，连接不可用时组件自动使用资源桥。
+
+有自定义 Web 或 Electron 界面的宿主可以直接挂载播放器。组件源码随项目放在
+`interface_adapter/mcp/preview/`，在前端项目中用 `npm install /绝对路径/interface_adapter/mcp/preview`
+安装。以下的 `client` 是已连接的 MCP 客户端。
+
+```js
+import { ComputerUsePreview, mcpPreview } from "@openjiuwen/computer-use-preview";
+
+const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
+// 宿主销毁侧栏时调用 view.dispose()。
+```
+
+嵌入 Python SDK 的宿主可用 `async with window_preview(computer) as preview`
+（从 `computer_use_mcp.preview` 导入）。在首次读写前进入该上下文，将
+`await preview.local_url()` 交给同机前端的 `mediaPreview(url)`，或从 `preview.frames()`
+异步读取最新帧，通过宿主自己的已授权连接交付给远端用户。观看地址在该上下文存续期间有效。
+macOS 使用系统窗口选择器授权时，预览只显示获准共享的窗口。Windows 使用 WGC 采集所选窗口。

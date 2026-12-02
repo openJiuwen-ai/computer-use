@@ -20,7 +20,8 @@ from .pipeline import execute
 
 def run_worker(computer, operation: str, bundle: dict, parameters: dict):
     """Synchronous entry point used by the normal MCP Python executor."""
-    return session_executor().run(lambda: _dispatch(computer, operation, bundle, parameters))
+    executor = getattr(computer, "_executor", None) or session_executor()
+    return executor.run(lambda: _dispatch(computer, operation, bundle, parameters))
 
 
 async def _dispatch(computer, operation, bundle, parameters):
@@ -30,7 +31,7 @@ async def _dispatch(computer, operation, bundle, parameters):
         (path / "program.py").write_text(bundle["source"], encoding="utf-8")
         artifact = Artifact.read(path)
         definition = artifact.definition
-        matching_bundle = definition == bundle["definition"] and definition["id"] == calc.ID
+        matching_bundle = definition == bundle["definition"] and definition["id"] in (calc.ID, calc.LEGACY_ID)
         matching_implementation = (artifact.manifest["constraints"], artifact.source) == (
             calc.revision(),
             calc.PROGRAM.encode(),
@@ -125,7 +126,7 @@ async def _verify_saved(parameters, environment, before, deadline):
         await asyncio.sleep(0.2)
 
 
-def make_fixture(path, sheet, cells, *, start_on_control=False):
+def make_fixture(path, sheet, cells, *, start_on_control=False, reference_value=None):
     """Create known numeric inputs and unchanged neighboring cells for the verifier."""
     from openpyxl import Workbook
 
@@ -134,6 +135,10 @@ def make_fixture(path, sheet, cells, *, start_on_control=False):
     tab.title = sheet
     for index, cell in enumerate(sorted(cells), 1):
         tab[cell] = index + 0.234567
+    if reference_value is not None:
+        tab["A1"] = reference_value
+        tab["A2"] = 970.125
+        tab["A2"].number_format = "0.0000"
     keep = book.create_sheet("Control")
     keep["A1"] = "untouched"
     keep["B1"] = 20.125
@@ -242,7 +247,7 @@ async def _check(computer, artifact, parameters):
         root = Path(directory).resolve()
         for name, sheet, cells, decimals in (
             ("positive", "Samples", "B2:B3", parameters["decimals"]),
-            ("different_parameters", "Other Samples", "D3:E3", 2 if parameters["decimals"] == 3 else 3),
+            ("different_parameters", "Other Samples", "D3", 2 if parameters["decimals"] == 3 else 3),
             ("missing_sheet", "Absent", "B2:B3", parameters["decimals"]),
         ):
             try:

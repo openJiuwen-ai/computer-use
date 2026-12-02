@@ -14,24 +14,51 @@ enum NativeForegroundResult {
     }
     enum Decision: String { case persistentResult, noTransientResult, transientResult, unknownResult }
 
-    /// Inspect the exact opener/recipient, not its role as a prediction of an
-    /// action's success. Static application menu commands are not open menus.
-    @MainActor static func presentation(_ element: AXUIElement?, pid: pid_t) throws -> Presentation {
-        guard let element else { return .unknown }
+    @MainActor static func serviceRole(
+        initial: AXRead<CFTypeRef>, retry: () throws -> AXRead<CFTypeRef>?
+    ) rethrows -> AXRead<CFTypeRef> {
+        guard case .unavailable(.cannotComplete) = initial else { return initial }
+        return try retry() ?? initial
+    }
+
+    /// Inspect the exact opener/recipient. Static application menu commands
+    /// can exist even when their menus are closed.
+    @MainActor static func presentation(_ element: AXUIElement?, pid: pid_t, preparedService: Bool = false) throws -> Presentation {
+        func unknown(_ reason: String, depth: Int, read: AXRead<CFTypeRef>? = nil) -> Presentation {
+            if NativeInputActivity.windowOrderDetailsEnabled {
+                var fields: [String: Any] = ["kind": "foreground_presentation_unknown", "reason": reason,
+                                             "targetPID": pid, "depth": depth]
+                if case .unavailable(let status) = read { fields["status"] = status.rawValue }
+                diagnose(fields)
+            }
+            return .unknown
+        }
+        guard let element else { return unknown("missingElement", depth: 0) }
         var pending: AXUIElement? = element, seen = [AXUIElement]()
         while let node = pending, seen.count < 12, !seen.contains(where: { CFEqual($0, node) }) {
             try RequestDiagnostics.checkCancellation()
             seen.append(node)
             AXUIElementSetMessagingTimeout(node, 0.05)
-            let value = AXAccess.read(node, kAXRoleAttribute)
+            var value = AXAccess.read(node, kAXRoleAttribute)
+            if preparedService, seen.count == 1 {
+                value = try serviceRole(initial: value) {
+                    // The service can still be handling the up. Only this
+                    // original proxy's first role read gets another chance.
+                    let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.18)
+                    defer { _ = AXUIElementSetMessagingTimeout(node, 0.05) }
+                    return try AXMessaging.read(node, until: deadline) { AXAccess.read(node, kAXRoleAttribute) }
+                }
+            }
             if case .invalid = value { return .absent }
-            guard let role = value.value as? String else { return .unknown }
+            guard let role = value.value as? String else { return unknown("role", depth: seen.count, read: value) }
             if let expanded = AXAccess.read(node, kAXExpandedAttribute).value as? Bool {
                 return expanded ? .present : .absent
             }
             if role == kAXMenuRole { return NativeMenuSurfaces.isPresentedPopup(node, pid: pid) ? .present : .absent }
             if [kAXMenuButtonRole, kAXPopUpButtonRole, kAXComboBoxRole, kAXMenuBarItemRole].contains(role) {
-                guard let children = AXAccess.elements(node, kAXChildrenAttribute, limit: 64) else { return .unknown }
+                guard let children = AXAccess.elements(node, kAXChildrenAttribute, limit: 64) else {
+                    return unknown("menuChildren", depth: seen.count)
+                }
                 for child in children {
                     try RequestDiagnostics.checkCancellation()
                     let childRole = AXAccess.read(child, kAXRoleAttribute).value as? String
@@ -41,9 +68,13 @@ enum NativeForegroundResult {
                 return .absent
             }
             if [kAXWindowRole, kAXSheetRole, kAXApplicationRole].contains(role) { return .absent }
-            pending = AXAccess.element(node, kAXParentAttribute)
+            let parent = AXAccess.read(node, kAXParentAttribute)
+            guard let value = parent.value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+                return unknown("parent", depth: seen.count, read: parent)
+            }
+            pending = unsafeDowncast(value, to: AXUIElement.self)
         }
-        return .unknown
+        return unknown("traversalBound", depth: seen.count)
     }
 
     static func persistentWindow(role: String?, subrole: String?, modal: Bool?) -> Bool {

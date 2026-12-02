@@ -8,10 +8,9 @@ import ApplicationServices
 /// Only that exact forward popup membership authorizes addressed mouse input.
 /// In Qt's Cocoa bridge TableCell.toggle is advertised as AXPress, but AXPress
 /// maps back to press for a ListItem; QAccessibleTableCell handles only toggle.
-/// That declaration cannot implement an ordinary choice click. Custom QWidget
-/// choices have separate action semantics and do not inherit this exclusion.
+/// A qualified list-model row therefore prefers the actual popup pointer when
+/// available. Independent declared actions and direct item children stay usable.
 struct NativeQtComboChoice {
-    enum Kind: Equatable { case tableCell, widget }
     /// The original delivered capture fixes the point's coordinate space. This
     /// does not turn a coordinate intent into an element click or move its point.
     struct CapturedPoint: Equatable {
@@ -30,26 +29,7 @@ struct NativeQtComboChoice {
     let ownerID: CGWindowID
     let observedWindowID: CGWindowID
     let ownerStamp: NativePopupOwnerStamp<AXUIElement, NativeProcessIdentity>?
-    let kind: Kind
     var capturedPoint: CapturedPoint? = nil
-
-    nonisolated static func kind(
-        role: String?, identifier: String?, listIdentifier: String?, rowIdentifier: String?, hasRow: Bool
-    ) -> Kind? {
-        guard role == kAXStaticTextRole, let identifier, let listIdentifier,
-            NativeQtAccessibilityIdentifier.isWidgetPath(listIdentifier)
-        else { return nil }
-        let parts = listIdentifier.split(separator: ".")
-        if parts.last == "QComboBoxListView", hasRow, identifier == listIdentifier, rowIdentifier == listIdentifier {
-            return .tableCell
-        }
-        if role == kAXStaticTextRole, !hasRow, parts.last == "QListWidget", parts.contains("QComboBoxPrivateContainer"),
-            identifier.hasPrefix(listIdentifier + ".")
-        {
-            return .widget
-        }
-        return nil
-    }
 
     /// Ordinary AXWindow descendants intentionally have no generic nested
     /// interaction-surface anchor. This mechanism separately needs its original
@@ -100,7 +80,7 @@ struct NativeQtComboChoice {
         element: Node, list: Node, row: Node?, popupChildren: [Node]?, listChildren: [Node]?, rowChildren: [Node]?,
         same: (Node, Node) -> Bool
     ) -> Bool {
-        guard let popupChildren, popupChildren.count == 1, same(popupChildren[0], list),
+        guard NativePopupAttachment.containsList(list, in: popupChildren, same: same),
             listChildren?.filter({ same($0, row ?? element) }).count == 1
         else { return false }
         guard let row, !same(row, element) else { return true }
@@ -111,36 +91,31 @@ struct NativeQtComboChoice {
         element: AXUIElement, role: String?, observedWindow: AXUIElement?, ancestors: [AXUIElement], pid: pid_t,
         capturedPoint: CapturedPoint? = nil
     ) throws -> Self? {
-        guard role == kAXStaticTextRole,
-            let identifier = AXAccess.read(element, kAXIdentifierAttribute).value as? String,
-            NativeQtAccessibilityIdentifier.isWidgetPath(identifier),
-            let parent = AXAccess.element(element, kAXParentAttribute)
+        guard role == kAXStaticTextRole, let parent = AXAccess.element(element, kAXParentAttribute)
         else { return nil }
         let row: AXUIElement?
         let list: AXUIElement
-        if AXAccess.read(parent, kAXRoleAttribute).value as? String == kAXRowRole {
+        let parentRole = AXAccess.read(parent, kAXRoleAttribute).value as? String
+        if parentRole == kAXRowRole {
             row = parent
-            guard let owner = AXAccess.element(parent, kAXParentAttribute) else { return nil }
+            guard let owner = AXAccess.element(parent, kAXParentAttribute),
+                AXAccess.read(owner, kAXRoleAttribute).value as? String == kAXListRole else { return nil }
             list = owner
         } else {
+            guard parentRole == kAXListRole else { return nil }
             row = nil
             list = parent
         }
-        guard AXAccess.read(list, kAXRoleAttribute).value as? String == kAXListRole,
-            let kind = kind(
-                role: role, identifier: identifier,
-                listIdentifier: AXAccess.read(list, kAXIdentifierAttribute).value as? String,
-                rowIdentifier: row.flatMap { AXAccess.read($0, kAXIdentifierAttribute).value as? String },
-                hasRow: row != nil),
-            let observedWindow = observationAnchor(
+        guard let observedWindow = observationAnchor(
                 logicalSurface: observedWindow, ancestors: ancestors,
                 role: { AXAccess.read($0, kAXRoleAttribute).value as? String }),
-            let observedWindowID = BackgroundEvents.nativeWindowID(observedWindow)
+            let observedWindowID = BackgroundEvents.nativeWindowID(observedWindow),
+            let process = NativeProcessIdentity.read(pid), NativeMappedInputProvider.qtCocoa.isLoaded(in: process)
         else { return nil }
         try RequestDiagnostics.checkCancellation()
         // Start with the actual parent surface when available. Qt's standard
         // QComboBox instead reverses through the combo; its popup is discoverable
-        // through AXWindows and must publish this exact list as its only child.
+        // through AXWindows and must directly publish this exact list.
         var candidates = [AXUIElement]()
         if capturedPoint != nil {
             // A captured popup already identifies its exact physical window.
@@ -164,13 +139,13 @@ struct NativeQtComboChoice {
             var proof = Self(
                 element: element, list: list, row: row, popup: popup, observedWindow: observedWindow,
                 ancestors: ancestors, pid: pid, popupID: popupID, ownerID: ownerID,
-                observedWindowID: observedWindowID, ownerStamp: ownerStamp, kind: kind)
+                observedWindowID: observedWindowID, ownerStamp: ownerStamp)
             proof.capturedPoint = capturedPoint
             let confirmed = try proof.confirms()
             diagnose([
                 "kind": "qt_combo_choice_receiver", "pid": pid, "popupWindow": popupID, "ownerWindow": ownerID,
                 "observedWindow": observedWindowID,
-                "choiceKind": kind == .tableCell ? "tableCell" : "widget", "confirmed": confirmed
+                "choiceHasRow": row != nil, "confirmed": confirmed
             ])
             if confirmed { matches.append(proof) }
         }
@@ -282,18 +257,34 @@ struct NativeQtComboChoice {
         }
         return capturedPoint == other.capturedPoint && sameOwner && sameRow && pid == other.pid
             && popupID == other.popupID && ownerID == other.ownerID
-            && observedWindowID == other.observedWindowID && kind == other.kind
+            && observedWindowID == other.observedWindowID
             && CFEqual(element, other.element) && CFEqual(list, other.list) && CFEqual(popup, other.popup)
             && CFEqual(observedWindow, other.observedWindow) && ancestors.count == other.ancestors.count
             && zip(ancestors, other.ancestors).allSatisfy { CFEqual($0.0, $0.1) }
     }
 
-    static func actionOffer(_ original: NativeClickContract, action: String, kind: Kind?) -> NativeClickContract {
-        guard kind == .tableCell, action == kAXPressAction else { return original }
-        return .init(
-            routeFamily: original.routeFamily, delivery: original.delivery, admission: .insufficientEvidence,
-            reason:
-                "Qt list-cell AXPress maps to a non-activation action; clicking this choice requires its pointer receiver.",
-            preparationOptions: [])
+    static func isModelCell<Node>(
+        row: Node, rows: [Node]?, leafChildren: [Node]?, focus: AXRead<CFTypeRef>, same: (Node, Node) -> Bool
+    ) -> Bool {
+        guard leafChildren?.isEmpty == true, case .unavailable(.noValue) = focus else { return false }
+        return rows?.contains(where: { same($0, row) }) == true
+    }
+
+    /// A list-model row shared with the popup and its opener has a concrete
+    /// mouse receiver. The Cocoa bridge exposes its cell's toggle as AXPress.
+    /// Retain an actual AppKit button or a custom action as an independent action.
+    @MainActor var prefersRowPointer: Bool {
+        guard let row, Self.isModelCell(
+            row: row, rows: AXAccess.elements(list, kAXRowsAttribute, limit: 2048),
+            leafChildren: Self.children(element), focus: AXAccess.read(element, "AXFocusableAncestor"),
+            same: { CFEqual($0, $1) }),
+            let opener = AXAccess.element(list, kAXParentAttribute),
+            let openerRole = AXAccess.read(opener, kAXRoleAttribute).value as? String,
+            NativeQtPopupOpener.roles.contains(openerRole),
+            Self.children(opener)?.contains(where: { CFEqual($0, list) }) == true
+        else { return false }
+        var names: CFArray?
+        return AXUIElementCopyActionNames(opener, &names) == .success
+            && (names as? [String])?.contains(kAXShowMenuAction) == true
     }
 }

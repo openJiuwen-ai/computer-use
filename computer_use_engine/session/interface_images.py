@@ -60,6 +60,28 @@ class ImagePiece:
     box: ImageBox
     scope_confirmed: bool = True
 
+    def contains(self, point: Point) -> bool:
+        x, y, width, height = self.box
+        return x <= point[0] < x + width and y <= point[1] < y + height
+
+    def native_point(self, point: Point) -> Point:
+        x, y, width, height = self.box
+        metadata = capture_metadata(self.image.image)
+        return (point[0] - x) * metadata["width"] / width, (point[1] - y) * metadata["height"] / height
+
+    def draws_at(self, point: Point) -> bool:
+        """Sample the alpha drawn by the compositor in this canvas pixel."""
+        x, y, width, height = self.box
+        col, row = math.floor(point[0] - x), math.floor(point[1] - y)
+        with Image.open(BytesIO(self.image.image)) as pixels:
+            if pixels.size == (width, height):
+                return pixels.convert("RGBA").getpixel((col, row))[3] != 0
+            # Resample only the output pixel, using the same filter and source footprint as composition.
+            sx, sy = pixels.width / width, pixels.height / height
+            region = (col * sx, row * sy, (col + 1) * sx, (row + 1) * sy)
+            alpha = pixels.convert("RGBA").getchannel("A")
+            return alpha.resize((1, 1), Image.Resampling.LANCZOS, box=region).getpixel((0, 0)) != 0
+
 
 @dataclass
 class InterfaceImage:
@@ -96,6 +118,7 @@ class InterfaceImage:
     content_hosts: tuple[tuple[str, str], ...] = ()
     shared_pixels: tuple[tuple[str, str], ...] = ()
     identities: tuple[WindowIdentity, ...] = ()
+    independent_images: tuple[InterfaceImage, ...] = field(default=(), repr=False)
 
     def for_window(self, window: str) -> InterfaceImage | None:
         """Keep this displayed canvas, restricted to one fixed window's scope.
@@ -132,27 +155,13 @@ class InterfaceImage:
             return self
         return replace(self, pieces=pieces, membership=membership, source_canvas=self.source_canvas or self)
 
-    def hit(self, point: Point, *, scope_required: bool = True) -> tuple[ImagePiece, Point]:
-        """Map delivered pixels; global locators need geometry, not object eligibility."""
-        if scope_required and self.unavailable_mapping:
-            raise local_failure(
-                "the partial image has no confirmed overall window mapping",
-                "snapshot_expired",
-            )
+    def point_mappings(self, point: Point) -> tuple[Point, tuple[ImagePiece, ...]]:
+        """Locate a delivered point geometrically, retaining each in-scope mapping at that point."""
         if self.delivered_coordinates is not None:
             point = self.delivered_coordinates.source_point(point)
-        for piece in reversed(self.pieces):
-            x, y, width, height = piece.box
-            if x <= point[0] < x + width and y <= point[1] < y + height:
-                if scope_required and not piece.scope_confirmed:
-                    raise local_failure("the captured window's current scope is unconfirmed", "observation_incomplete")
-                metadata = capture_metadata(piece.image.image)
-                mapped = ((point[0] - x) * metadata["width"] / width, (point[1] - y) * metadata["height"] / height)
-                if scope_required:
-                    with Image.open(BytesIO(piece.image.image)) as pixels:
-                        if pixels.convert("RGBA").getpixel((math.floor(mapped[0]), math.floor(mapped[1])))[3] == 0:
-                            raise local_failure("this point is outside confirmed visible window pixels")
-                return piece, mapped
+        pieces = tuple(piece for piece in reversed(self.pieces) if piece.contains(point))
+        if pieces:
+            return point, pieces
         if self.source_canvas is not None and len(self.pieces) < len(self.source_canvas.pieces):
             # A fixed view retains the original RGBA composite. Visible
             # pixels outside its retained pieces still have no input authority.
@@ -166,6 +175,36 @@ class InterfaceImage:
         raise local_failure(
             "the point is in a gap outside the captured windows",
         )
+
+    def hit(
+        self, point: Point, *, scope_required: bool = True, drag_source: ImagePiece | None = None,
+    ) -> tuple[ImagePiece, Point]:
+        """Resolve an object input from the ordered pixels that produced the delivered view."""
+        if scope_required and self.unavailable_mapping:
+            raise local_failure("the partial image has no confirmed overall window mapping", "snapshot_expired")
+        point, local = self.point_mappings(point)
+        if not scope_required:
+            return local[0], local[0].native_point(point)
+
+        # A fixed view may show contributions from outside its input scope.
+        covering = local if self.source_canvas is None else tuple(
+            piece for piece in reversed(self.source_canvas.pieces) if piece.contains(point)
+        )
+        release = drag_source if drag_source is not None and drag_source.contains(point) else None
+        if release is not None and len(covering) == 1:
+            return release, release.native_point(point)
+        visible = next((piece for piece in covering if piece.draws_at(point)), None)
+        if visible is None:
+            if release is not None:
+                return release, release.native_point(point)
+            raise local_failure("this point is outside confirmed visible window pixels")
+        if not visible.scope_confirmed:
+            raise local_failure("the captured window's current scope is unconfirmed", "observation_incomplete")
+        if release is not None and visible is not release and visible is not covering[0]:
+            raise local_failure("the release is outside confirmed visible window pixels of the pressed window")
+        if not any(visible is piece for piece in local):
+            raise local_failure("the point is outside the selected window's captured scope")
+        return visible, visible.native_point(point)
 
 
 def signature(members: Mapping[str, Mapping[str, Any]]) -> Membership:

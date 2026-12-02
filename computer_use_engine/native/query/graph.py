@@ -21,7 +21,20 @@ from computer_use.native.semantics import (
     normalize_control_values,
 )
 
-__all__ = ["UNKNOWN", "NativeGraph"]
+__all__ = ["UNKNOWN", "NativeGraph", "UnavailableRelationSlots"]
+
+
+class UnavailableRelationSlots(ComputerUseError):
+    """Missing members prevent uniqueness; known members can still identify suggestions."""
+
+    def __init__(self, root, target, relation):
+        detail = "Required native relation contains unavailable object slots."
+        note = relation.get("detail")
+        if note:
+            detail += " " + note.rstrip(".") + "."
+        super().__init__({"code": "observation_incomplete", "effect": "none", "target": target, "detail": detail})
+        self.query_root = root
+        self.named_nodes = ()
 
 
 class NativeGraph:
@@ -337,7 +350,7 @@ class NativeGraph:
             ):
                 self.fail("observation_incomplete", "Required native relation is incomplete: " + kind)
             if relation.get("unavailablePositions"):
-                self.fail("observation_incomplete", "Required native relation contains unavailable object slots.")
+                raise UnavailableRelationSlots(self.root, self.failure_target, relation)
             result = list(relation["targets"])
             seen = set()
             while relation.get("cursor") is not None or (
@@ -366,10 +379,12 @@ class NativeGraph:
                 )
                 if matches_token:
                     self.fail("observation_incomplete", "Relation changed while resolving the target.")
-                if next_relation.get("unavailablePositions"):
-                    self.fail("observation_incomplete", "Required native relation contains unavailable object slots.")
                 if batch is not None:
                     self._remember_nodes(batch)
+                if next_relation.get("unavailablePositions"):
+                    # The missing slot prevents uniqueness, but this same page
+                    # already collected real peers that can supply numbered hints.
+                    raise UnavailableRelationSlots(self.root, self.failure_target, next_relation)
                 self.edge_sources[cache_key].append(page["observed"]["id"])
                 result.extend(next_relation["targets"])
                 relation = next_relation

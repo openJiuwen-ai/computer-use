@@ -121,10 +121,9 @@ class NativeAccessibility:
         clear = getattr(self._a.Accessible, "clear_cache_single", None)
         if clear is not None:
             clear(obj)
-        else:
-            # Older libraries have only recursive clear_cache, which can
-            # invalidate descendants. Disable caching for this object instead.
-            self._a.Accessible.set_cache_mask(obj, self._a.Cache.NONE)
+        # The driver pumps GLib directly and leaves libatspi's application
+        # cache policy at its default. Older libraries query mutable properties
+        # in this mode. set_cache_mask changes the whole application's policy.
 
     def event(self, event, *_):
         if self._state != "ready":
@@ -188,13 +187,15 @@ class NativeAccessibility:
         try:
             self.refresh(obj)
             states = self.call(self.atspi.Accessible.get_state_set, obj)
-            if states is None or states.contains(self.atspi.StateType.DEFUNCT):
-                raise Failure("Native accessible is defunct or unavailable.", "stale_target")
+            if states is None:
+                raise Failure("The native accessibility state was not available.", "observation_incomplete")
+            if states.contains(self.atspi.StateType.DEFUNCT):
+                raise Failure("Native accessible is defunct.", "stale_target")
             if self.call(self.atspi.Accessible.get_role, obj) == self.atspi.Role.INVALID:
                 raise Failure("Native accessible no longer exists.", "stale_target")
             return states
         except self.glib.Error as error:
-            raise Failure("Cannot confirm native target: " + str(error), "stale_target") from error
+            raise Failure("Cannot query the native target: " + str(error), "observation_incomplete") from error
 
     def children(self, obj, limit, notes):
         total = self.call(self.atspi.Accessible.get_child_count, obj)
@@ -250,9 +251,13 @@ class NativeAccessibility:
         return (rect.x, rect.y, rect.width, rect.height) if rect.width > 0 and rect.height > 0 else None
 
     def matching_window(self, window, candidates):
+        # Equal titles and bounds on different buses identify a window only
+        # after establishing its owning process. X11 coordinates remain usable.
+        if window.pid <= 0:
+            return None
         matches = []
         for obj, pid, _ in candidates:
-            if window.pid and pid != window.pid:
+            if pid != window.pid:
                 continue
             try:
                 rect = self.rect(obj)

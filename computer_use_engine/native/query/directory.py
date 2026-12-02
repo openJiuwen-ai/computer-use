@@ -12,6 +12,28 @@ from enum import Enum
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
 
+WINDOWS_APPLICATION_LOOKUP = "nativeWindowsApplicationLookup"
+
+
+class _WindowsLaunchLookupRequired(ComputerUseError):
+    """A partial running catalogue calls for a targeted Windows lookup."""
+
+
+def select_or_query_application(directory, selector, capabilities, *, lookup_installed):
+    """Select from the catalogue or supply the provider's precise follow-up query."""
+    can_lookup = (
+        lookup_installed and WINDOWS_APPLICATION_LOOKUP in capabilities
+        and directory.get("platform") == "windows" and directory.get("scope") == "runningWindows"
+    )
+    try:
+        return select_application(directory, selector, allow_catalogue_lookup=can_lookup), None
+    except ComputerUseError as error:
+        if not can_lookup or error.effect != "none":
+            raise
+        if error.code != "element_not_found" and (not isinstance(error, _WindowsLaunchLookupRequired)):
+            raise
+        return None, {"kind": "applications", "launchSelector": selector}
+
 
 def _refuse(code, detail, target="working window"):
     raise ComputerUseError(
@@ -60,11 +82,29 @@ def _running_match(directory, installation):
     return dict(running[0])
 
 
-def select_application(directory, selector):
+def select_application(directory, selector, *, allow_catalogue_lookup=False):
     """Resolve observed facts in Python; selection never starts an application."""
     if not isinstance(selector, str) or not selector.strip():
         raise ValueError("A nonempty application selector is required")
     entries = directory["applications"]
+    if "launchSelector" in directory:
+        if not allow_catalogue_lookup or directory["launchSelector"] != selector:
+            _refuse(
+                "invalid_request", "Windows launch candidates require an explicit lookup for this selector.",
+                "application",
+            )
+        if directory["stopReasons"]:
+            _refuse("observation_incomplete", directory["stopReasons"][0], "application")
+        if len(entries) == 1:
+            return dict(entries[0])
+        if not entries:
+            _refuse("element_not_found", f"No Windows launch entry matches {selector}.", "application")
+        choices = ", ".join(f"{item['displayName']} ({item['identifier'] or item['path']})" for item in entries)
+        _refuse(
+            "ambiguous_target",
+            f"Several Windows apps match {selector}. Choose an application ID: {choices}.",
+            "application",
+        )
     exact = [item for item in entries if item["id"] == selector]
     if exact:
         return _running_match(directory, exact[0])
@@ -87,16 +127,31 @@ def select_application(directory, selector):
     active = [item for item in matches if item["isRunning"]]
     matches = active or matches
     if directory["stopReasons"]:
+        if allow_catalogue_lookup and not matches:
+            raise _WindowsLaunchLookupRequired(
+                {
+                    "code": "observation_incomplete",
+                    "effect": "none",
+                    "target": "application",
+                    "detail": "Application discovery is partial; the Windows selector requires a targeted lookup.",
+                }
+            )
+        native_processes = directory.get("nativeProcessNames")
         exact_windows_process = (
             directory.get("platform") == "windows"
             and directory.get("scope") == "runningWindows"
             and len(matches) == 1
             and matches[0]["isRunning"]
             and [
-                row["application"] for row in directory.get("nativeProcessNames", ()) if row["name"].casefold() == name
+                row["application"] for row in native_processes or () if row["name"].casefold() == name
             ] == [matches[0]["id"]]
         )
-        if not exact_windows_process:
+        # An exact ID observed by Win32 stands independently of desktop UIA enrichment.
+        exact_id = len(matches) == 1 and matches[0]["identifier"] == selector
+        complete_win32_lookup = allow_catalogue_lookup and exact_id and any(
+            row["application"] == matches[0]["id"] for row in native_processes or ()
+        )
+        if not (exact_windows_process or complete_win32_lookup):
             _refuse(
                 "observation_incomplete",
                 "Application discovery is partial; application identity is unresolved.",
@@ -104,6 +159,8 @@ def select_application(directory, selector):
             )
     if len(matches) != 1:
         if not matches and directory.get("scope") == "runningWindows":
+            if allow_catalogue_lookup:
+                _refuse("element_not_found", f"No observed running window matches {selector}.", "application")
             _refuse(
                 "element_not_found",
                 "No observed running window matches "
@@ -124,11 +181,11 @@ def select_application(directory, selector):
 def applications_query(selector=None, *, installation=None, capabilities=()):
     """Resolve exact paths or retained installations on the driver host."""
     query = dict(kind="applications")
-    if "nativeApplicationPath" in capabilities:
-        if installation is not None:
+    if installation is not None:
+        if "nativeApplicationPath" in capabilities or WINDOWS_APPLICATION_LOOKUP in capabilities:
             query["installation"] = installation
-        elif selector is not None and selector.startswith("/"):
-            query["path"] = selector
+    elif "nativeApplicationPath" in capabilities and selector is not None and selector.startswith("/"):
+        query["path"] = selector
     return query
 
 
@@ -187,6 +244,11 @@ def select_surface(directory, window=None, *, follow_modal=True):
             visited.add(view)
     selected = entries[view]
     return Binding(directory["session"], entries[root]["instance"], root, selected["surface"], selected["node"])
+
+
+def complete_surface_directory(directory):
+    """Only a complete enumeration can supply negative window-lifetime evidence."""
+    return not directory.get("stopReasons") and directory.get("rootDiscoveryComplete", True)
 
 
 class SurfaceReadProfile(Enum):

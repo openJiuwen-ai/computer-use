@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from computer_use.interaction.records import ElementPath as LookupPath
-    from computer_use.interaction.write.routes.policy import ReceiverPair, RouteKey
+    from computer_use.interaction.write.routes.policy import ClickRefresh, ReceiverPair, RouteKey
     from computer_use.native.contracts import Binding
 
 
@@ -159,9 +159,10 @@ class AttemptView:
     background_unavailable: frozenset[RouteKey] = frozenset()
     prepared: frozenset[tuple[RouteKey, bool]] = frozenset()
     precondition_changes: int = 0
-    click_refresh: RouteKey | None = None
+    click_refresh: ClickRefresh | None = None
     failed_steps: Mapping[RouteKey, int] = field(default_factory=dict)
     preparation_pairs: frozenset[ReceiverPair] = frozenset()
+    refreshed_click_routes: frozenset[RouteKey] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "failed_steps", MappingProxyType(dict(self.failed_steps)))

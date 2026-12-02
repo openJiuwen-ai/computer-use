@@ -32,11 +32,13 @@ enum NativeInspectQuery {
         let relation: String
         let region: String?
         let bar: String?
-        var references: [String] { [node] + (region.map { [$0] } ?? []) + (bar.map { [$0] } ?? []) }
+        let anchor: String?
+        var references: [String] { [node] + [region, bar, anchor].compactMap { $0 } }
         var wire: [String: Any] {
             var value: [String: Any] = ["node": node, "relation": relation]
             if let region { value["region"] = region }
             if let bar { value["bar"] = bar }
+            if let anchor { value["anchor"] = anchor }
             return value
         }
 
@@ -45,16 +47,21 @@ enum NativeInspectQuery {
             guard ["containedEditor", "scrollPage", "scrollPointer", "controlPart"].contains(relation) else {
                 throw DriverError("unsupported actuator relation", code: .invalidRequest)
             }
-            let keys: Set<String> =
+            var keys: Set<String> =
                 relation == "scrollPage"
                 ? ["node", "relation", "region", "bar"]
                 : relation == "scrollPointer" ? ["node", "relation", "region"] : ["node", "relation"]
+            if relation == "scrollPointer", (raw as? [String: Any])?["anchor"] != nil { keys.insert("anchor") }
             let p = try object(raw, keys: keys)
             node = try string(p["node"], label: "actuator.node")
             region =
                 ["scrollPage", "scrollPointer"].contains(relation)
                 ? try string(p["region"], label: "actuator.region") : nil
             bar = relation == "scrollPage" ? try string(p["bar"], label: "actuator.bar") : nil
+            anchor = try p["anchor"].map { try string($0, label: "actuator.anchor") }
+            if let anchor, anchor == region {
+                throw DriverError("a wheel anchor must be separate from its native scroll area", code: .invalidRequest)
+            }
             if relation == "scrollPage", node == region || node == bar {
                 throw DriverError("a page button must be distinct from its scroll area and bar", code: .invalidRequest)
             }
@@ -132,7 +139,8 @@ enum NativeInspectQuery {
     case nodes(
         fields: [String], maxNodes: Int, maxDepth: Int, childrenPage: ChildrenPage?, relationPage: RelationPage?,
         advertisedFields: [String], followRelations: [String], textContent: Bool, actionDetail: NativeActionDetail,
-        focusedElement: Bool, shareAttributeCatalogues: Bool)
+        focusedElement: Bool, shareAttributeCatalogues: Bool, preserveWindowReadRefresh: Bool,
+        settleResultRowsMs: Int?)
     case relation(property: String, cursor: String?, limit: Int)
     case capturedText(ref: String, offset: Int, length: Int)
 
@@ -247,6 +255,8 @@ enum NativeInspectQuery {
             let hasActions = (raw as? [String: Any])?.keys.contains("actionDetail") == true
             let hasFocus = (raw as? [String: Any])?.keys.contains("focusedElement") == true
             let sharesCatalogues = (raw as? [String: Any])?.keys.contains("shareAttributeCatalogues") == true
+            let hasPreserveRefresh = (raw as? [String: Any])?.keys.contains("preserveWindowReadRefresh") == true
+            let hasResultRowBudget = (raw as? [String: Any])?.keys.contains("settleResultRowsMs") == true
             var keys: Set<String> = ["kind", "fields", "maxNodes", "maxDepth"]
             if hasPage { keys.insert("childrenPage") }
             if hasAdvertised { keys.insert("advertisedFields") }
@@ -256,6 +266,8 @@ enum NativeInspectQuery {
             if hasActions { keys.insert("actionDetail") }
             if hasFocus { keys.insert("focusedElement") }
             if sharesCatalogues { keys.insert("shareAttributeCatalogues") }
+            if hasPreserveRefresh { keys.insert("preserveWindowReadRefresh") }
+            if hasResultRowBudget { keys.insert("settleResultRowsMs") }
             let p = try object(raw, keys: keys)
             if sharesCatalogues, try !boolean(p["shareAttributeCatalogues"], label: "shareAttributeCatalogues") {
                 throw DriverError("shareAttributeCatalogues must be true when requested", code: .invalidRequest)
@@ -291,7 +303,12 @@ enum NativeInspectQuery {
                 textContent: hasText ? try boolean(p["textContent"], label: "textContent") : false,
                 actionDetail: actionDetail,
                 focusedElement: hasFocus ? try boolean(p["focusedElement"], label: "focusedElement") : false,
-                shareAttributeCatalogues: sharesCatalogues)
+                shareAttributeCatalogues: sharesCatalogues,
+                preserveWindowReadRefresh: hasPreserveRefresh
+                    ? try boolean(p["preserveWindowReadRefresh"], label: "preserveWindowReadRefresh") : false,
+                settleResultRowsMs: try p["settleResultRowsMs"].map {
+                    try Self.integer($0, label: "settleResultRowsMs", range: 1...1850)
+                })
         case "relation":
             let p = try object(raw, keys: ["kind", "property", "cursor", "limit"])
             self = .relation(

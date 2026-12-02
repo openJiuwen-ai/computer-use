@@ -27,7 +27,7 @@ class ObserveUI:
         view: Requested tree, image, or combined observation.
         full: Request a complete tree rather than an eligible diff.
         menu_path: Menu hierarchy to inspect, or None for the current window.
-        allow_foreground: Explicit permission to raise the original window before observing.
+        allow_foreground: Permit foreground preparation on Windows. macOS reads remain in the background.
     """
 
     owner: UIHandle
@@ -134,6 +134,13 @@ class ActOnElement:
 
 
 @dataclass(frozen=True)
+class ReopenApplication:
+    """Ask a running, windowless application for a window without activation."""
+
+    owner: UIHandle
+
+
+@dataclass(frozen=True)
 class CloseWindow:
     """Request normal close of one published window, without deciding any confirmation."""
 
@@ -166,13 +173,13 @@ class UIPointer:
     Attributes:
         owner: App/window handle that owns the delivered image.
         intent: Pointer operation, such as click, drag, or scroll.
-        points: Target/path points in delivered-image pixels.
+        points: Delivered-image pixels or retained element endpoints for an addressed drag.
         options: Button, modifiers, or other options for the pointer operation.
     """
 
     owner: UIHandle
     intent: str
-    points: tuple[Point, ...]
+    points: tuple[Point | ElementSnapshot, ...]
     options: Record
     window: int | None = None
     global_input: bool = False
@@ -181,7 +188,7 @@ class UIPointer:
 
 READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText)
 QUERY_REQUESTS = (DiscoverApps, DiscoverWindows, ResolveElement)
-WRITE_REQUESTS = (ActOnElement, CloseWindow, UIKeyboard, UIPointer)
+WRITE_REQUESTS = (ActOnElement, ReopenApplication, CloseWindow, UIKeyboard, UIPointer)
 INTERFACE_REQUESTS = READ_REQUESTS + QUERY_REQUESTS + WRITE_REQUESTS
 
 if TYPE_CHECKING:
@@ -196,6 +203,7 @@ if TYPE_CHECKING:
         | DiscoverWindows
         | ResolveElement
         | ActOnElement
+        | ReopenApplication
         | CloseWindow
         | UIKeyboard
         | UIPointer

@@ -51,7 +51,11 @@ from computer_use.interaction.read.app_read.passes.validate_explicit_startup imp
 )
 from computer_use.interaction.read.app_read.startup.pipeline import StartupServiceNode
 from computer_use.native.contracts import ApplicationBinding, Dispatch, Intent
-from computer_use.native.query.directory import applications_query, surfaces_query
+from computer_use.native.query.directory import (
+    applications_query,
+    select_or_query_application,
+    surfaces_query,
+)
 from computer_use.native.scopes import PendingApplicationLaunch
 from computer_use.pipeline import Contract, Effect, Pipeline, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
@@ -128,7 +132,13 @@ class DirectorySelectionPipeline(Pipeline["ReadCall", "ApplicationSelection"]):
                         )
                     elif applications["session"] != read.target.session:
                         raise failure("stale_target", "The selected installation belongs to a previous driver session.")
-                    application = select_application(applications, selector)
+                    application, lookup = select_or_query_application(
+                        applications, selector, services.port.connection.capabilities,
+                        lookup_installed=window is None and request.allow_launch,
+                    )
+                    if lookup is not None:
+                        applications = await services.directory.collect(read, lookup, _control=control)
+                        application = select_application(applications, selector, allow_catalogue_lookup=True)
                     if not application["isRunning"]:
                         pending = services.pending_launches.get(application["id"])
                 if pending is not None:
@@ -220,10 +230,10 @@ class _LaunchDispatch(Node["ApplicationSelection", "ApplicationSelection"]):
                 if pipeline.state.dispatched != Dispatch.NOT_DISPATCHED or (
                     isinstance(error, ComputerUseError) and error.effect in ("possible", "partial")
                 ):
-                    selectors = tuple(
-                        selector for selector in (value.request.selector, value.application.get("path"))
-                        if isinstance(selector, str)
-                    )
+                    candidates = (value.request.selector, value.application.get("path"))
+                    if value.applications.get("platform") == "windows":
+                        candidates += (value.application.get("identifier"),)
+                    selectors = tuple(selector for selector in candidates if isinstance(selector, str))
                     self.services.pending_launches[installation] = PendingApplicationLaunch(
                         session, installation, selectors
                     )

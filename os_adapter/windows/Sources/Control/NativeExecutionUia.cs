@@ -12,6 +12,16 @@ namespace ComputerUse.Windows
 {
     internal static class NativeUiaActions
     {
+        internal static readonly AutomationProperty[] ActivationProperties = {
+            AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsTogglePatternAvailableProperty,
+            AutomationElement.IsSelectionItemPatternAvailableProperty, AutomationElement.IsExpandCollapsePatternAvailableProperty
+        };
+
+        internal static bool HasCachedActivationPattern(UiaElement element)
+        {
+            return ActivationProperties.Any(property => element.GetCachedPropertyValue(property, true) as bool? == true);
+        }
+
         internal static readonly Dictionary<string, AutomationPattern> Patterns =
             new Dictionary<string, AutomationPattern> {
                 { "Invoke.Invoke", InvokePattern.Pattern },
@@ -244,7 +254,7 @@ namespace ComputerUse.Windows
         {
             r.Check();
             if (!Native.Interactive())
-                throw new Failure("desktop_unavailable",
+                throw Failure.DesktopUnavailable(
                                   "native input requires the current unlocked interactive desktop");
             var identity = store.ValidateInputTarget(target, r);
             var window = identity.Window;

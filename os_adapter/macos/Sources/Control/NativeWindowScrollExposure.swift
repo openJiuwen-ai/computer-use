@@ -11,6 +11,7 @@ import ApplicationServices
     struct Candidate {
         let viewport: CGRect
         let point: CGPoint
+        let receiverBounds: CGRect
         let direction: String
         let pages: Double
         let distance: Double
@@ -40,7 +41,7 @@ import ApplicationServices
             vertical == ["up", "down"].contains(movement.direction)
         else { return nil }
         return Candidate(
-            viewport: viewport, point: CGPoint(x: visible.midX, y: visible.midY),
+            viewport: viewport, point: CGPoint(x: visible.midX, y: visible.midY), receiverBounds: visible,
             direction: movement.direction, pages: min(1, movement.pages), distance: movement.distance)
     }
 
@@ -85,7 +86,7 @@ import ApplicationServices
         return .init(
             mapping: mapping, region: bar, viewport: candidate.viewport, frame: frame,
             direction: candidate.direction, pages: candidate.pages, distance: candidate.distance,
-            inputPoint: candidate.point)
+            inputPoint: candidate.point, receiverBounds: candidate.receiverBounds)
     }
 
     nonisolated static func probePoints(frame: CGRect, viewport: CGRect) -> [CGPoint] {

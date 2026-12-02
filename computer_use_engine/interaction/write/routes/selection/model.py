@@ -5,7 +5,7 @@ from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from typing import Protocol
 
-from computer_use.interaction.write.routes.policy import ReceiverPair, RouteKey
+from computer_use.interaction.write.routes.policy import ClickRefresh, ReceiverPair, RouteKey
 from computer_use.native.contracts import Facts, HostPolicy, Intent, Primitive, UnitCommand
 
 
@@ -36,7 +36,7 @@ class RouteHistory(Protocol):
         pass
 
     @property
-    def click_refresh(self) -> RouteKey | None:
+    def click_refresh(self) -> ClickRefresh | None:
         pass
 
     @property

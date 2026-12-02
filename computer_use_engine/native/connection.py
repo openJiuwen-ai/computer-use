@@ -21,17 +21,22 @@ from pathlib import Path
 from computer_use.diagnostics import SDK_VERSION, diagnostic, local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.native import driver_exec
+from computer_use.interaction.read.accessibility.frame import NativeReadFrame
 from computer_use.native.preview import get_preview_handler, read_previews
 from computer_use.paths import installed_backend_unavailable_reason, native_driver
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.execution import (
+    REQUEST_EFFECTS,
     decode_begin,
     decode_capture_request,
     decode_execution_result,
+    decode_finish_request,
     decode_inspect_query,
     decode_observation_preparation_request,
+    decode_operation_token,
     decode_point_location_request,
     decode_unit_command,
+    lost_reply_effects,
 )
 from computer_use.protocol.primitives import finite, record, safe_integer, trim
 from computer_use.protocol.session import (
@@ -43,6 +48,13 @@ from computer_use.protocol.session import (
 from computer_use.runtime_provenance import startup_provenance
 
 requestCleanupGraceMs, driverTerminationGraceMs = 750, 1000
+_MAX_FRAME_BYTES = 64 * 1024 * 1024
+_OPERATION_DECODERS = {
+    "prepareObservation": decode_observation_preparation_request,
+    "reopenApplication": decode_operation_token,
+    "finish": decode_finish_request,
+    "finishForegroundReturn": decode_operation_token,
+}
 
 _LOG = logging.getLogger(__name__)
 
@@ -58,6 +70,28 @@ def _json(value):
 
 def _now():
     return asyncio.get_running_loop().time() * 1000
+
+
+def _decode_json_line(line):
+    def invalid_constant(value):
+        raise ValueError("protocol: invalid JSON constant " + value)
+
+    return json.loads(line.decode("utf-8", errors="strict"), parse_constant=invalid_constant)
+
+
+def _open_native_envelope(line, decode_response):
+    try:
+        envelope = decode_response(bytes(line), _MAX_FRAME_BYTES)
+    except ValueError:
+        # Preserve the JSON decoder's error for malformed wire syntax.
+        _decode_json_line(line)
+        raise
+    if envelope is None:
+        # Let the usual envelope checks report a nonobject or missing fields.
+        return _decode_json_line(line)
+    if "result" in envelope:
+        envelope["result"] = NativeReadFrame(envelope["result"])
+    return envelope
 
 
 class Connection:
@@ -77,9 +111,12 @@ class Connection:
         self._next_id, self._generation = 1, 0
         self._diagnostic = ""
         self._traces, self._readers = {}, set()
+        self._stderr_reader = None
         self._preview_transport = None
         self._child_uses_eof = False
         self._retained_session = ContextVar("computer_use_retained_native_session", default=None)
+        self._picker_windows = None
+        self._picker_setup = None
 
     @property
     def session(self):
@@ -135,7 +172,17 @@ class Connection:
         task.add_done_callback(self._readers.discard)
         return task
 
-    async def _connect(self):
+    preview_targets = None
+
+    def configure_preview(self, output):
+        """One-way display control, independent of the pending input request."""
+        if self._child is not None and "nativeWindowPreviewV1" in self.capabilities:
+            try:
+                self._write({"version": self.protocol_version, "session": self.session, "preview": output})
+            except (OSError, RuntimeError):
+                _LOG.debug("Preview producer is unavailable.", exc_info=True)
+
+    async def _connect(self, deadline=None):
         self._check_retained_session()
         if self._child is not None:
             return
@@ -147,7 +194,8 @@ class Connection:
             )
         driver = self.driver if self.driver is not None else native_driver()
         command = driver["command"]
-        if self.driver is None and not Path(command).exists():
+        default_path = Path(command) if self.driver is None else None
+        if default_path is not None and not default_path.exists():
             reason = installed_backend_unavailable_reason()
             if reason == "unsupported_platform":
                 raise local_failure(
@@ -167,12 +215,36 @@ class Connection:
             )
         self._buffer, self._diagnostic, self._next_id = bytearray(), "", 1
         self._traces = {}
+        lifetime = 4 if os.environ.get("COMPUTER_USE_LIFETIME_FD") == "4" else -1
+        bundle = sys.platform == "darwin" and default_path is not None and default_path.match("*.app/Contents/MacOS/*")
+        picker_windows = self._picker_windows
+        if picker_windows is not None and not bundle:
+            raise local_failure(
+                "Window picker setup requires the macOS app bundle.", "unsupported_operation", "connection"
+            )
+        if bundle:
+            from computer_use.native.macos_app import start_app
+
+            provenance = startup_provenance(command)
+            if picker_windows is not None:
+                # A reconnect has neither this process's filter nor consent to show the picker again.
+                self._picker_windows = ()
+            try:
+                async with asyncio.timeout_at(deadline / 1000 if deadline is not None else None):
+                    self._child = await start_app(
+                        default_path.parents[2], lifetime_fd=lifetime, picker_windows=picker_windows,
+                    )
+            except TimeoutError as error:
+                raise local_failure("Jiuwen CUA launch timed out", "execution_failed", "connection") from error
+            self._child_uses_eof = True
+            self._track_child(self._child, command, provenance)
+            return
+
         windows = sys.platform == "win32"
         # Windows uses native stdio handles. The POSIX 3/4 descriptor bridge
         # and preview pipe are not part of its driver's transport contract.
         preview = get_preview_handler() if not windows else None
         read_fd = write_fd = -1
-        lifetime = 4 if os.environ.get("COMPUTER_USE_LIFETIME_FD") == "4" else -1
         if preview is not None:
             read_fd, write_fd = os.pipe()
         provenance = startup_provenance(command)
@@ -218,6 +290,9 @@ class Connection:
             )
             self._preview_transport = transport
             self._track(read_previews(reader, preview))
+        self._track_child(child, command, provenance)
+
+    def _track_child(self, child, command, provenance):
         diagnostic(
             dict(
                 kind="connection",
@@ -231,14 +306,13 @@ class Connection:
         )
         atexit.register(self._on_exit)
         self._track(self._read_stdout(child))
-        self._track(self._read_stderr(child, self._traces))
+        self._stderr_reader = self._track(self._read_stderr(child, self._traces))
         self._track(self._watch(child))
 
     def _on_exit(self):
         child = self._child
         if child is not None and child.returncode is None:
-            # TerminateProcess cannot run the driver's finally blocks. EOF
-            # lets its reader cancel native work and release paired input.
+            # EOF lets drivers owned by Windows or Launch Services unwind input.
             try:
                 if self._child_uses_eof:
                     child.stdin.close()
@@ -279,6 +353,11 @@ class Connection:
             envelope = value if isinstance(value, dict) else {}
             request_id = envelope.get("requestId")
             event = dict(kind="backend_diagnostic", pid=child.pid, value=envelope.get("message", value))
+            setup, message = self._picker_setup, event["value"]
+            pending_setup = not partial and self._child is child and setup is not None
+            if pending_setup and not setup.done() and isinstance(message, dict):
+                if message.get("kind") == "picker_setup" and message.get("status") in ("ready", "failed"):
+                    setup.set_result(message)
             if partial:
                 event["partial"] = True
             if finite(request_id):
@@ -317,18 +396,50 @@ class Connection:
                 RuntimeError(f"driver exited ({code})" + (": " + trim(self._diagnostic) if self._diagnostic else ""))
             )
 
-    async def request(self, method, params, options=None):
+    async def request(self, method, params, options=None, *, decode_response=None):
         if self._requesting:
             raise local_failure("another system call is in progress")
         self._requesting = True
         try:
-            return await self._request(method, params, options.get("timeoutMs") if options is not None else None)
+            return await self._request(
+                method, params, options.get("timeoutMs") if options is not None else None,
+                decode_response=decode_response,
+            )
         finally:
             self._requesting = False
 
     async def connect(self, timeout_ms=30000):
         "Negotiate a session without sending a UI command or inventing a binding."
         return await self.request(None, {}, dict(timeoutMs=timeout_ms))
+
+    async def _prepare_picker(self, windows, timeout):
+        connection_started = self._child is not None or self._generation
+        if connection_started or self._requesting or self._picker_windows is not None:
+            raise local_failure("Prepare window sharing on a fresh Computer before its first request.")
+        self._picker_windows = windows
+        setup = self._picker_setup = asyncio.get_running_loop().create_future()
+        self._requesting = True
+        try:
+            async with asyncio.timeout(timeout):
+                await self._request(None, {}, 30000)
+                receipt = await setup
+                confirmed = receipt.get("windows")
+                exact = [{"windowID": window, "pid": pid} for window, pid in windows]
+                count = receipt.get("count")
+                ready = receipt.get("status") == "ready" and type(count) is int and count == len(windows)
+                confirmed_windows = ready and self._child is not None and confirmed == exact
+                if not confirmed_windows or any(
+                    (type(item[key]) is not int for item in confirmed for key in ("windowID", "pid"))
+                ):
+                    reason = receipt.get("reason") or "The driver did not confirm every requested window."
+                    raise local_failure(str(reason), "execution_failed", "connection")
+        except BaseException:
+            if self._child is not None:
+                self.close()
+            raise
+        finally:
+            self._picker_setup = None
+            self._requesting = False
 
     def _write(self, value):
         if self._child is None or self._child.stdin.is_closing():
@@ -356,10 +467,8 @@ class Connection:
         # connection; only driver retirement is independent cleanup work.
         await future
 
-    async def _request(self, method, params, budget):
-        if method not in (
-            None, "begin", "inspect", "execute", "finish", "capture", "prepareObservation", "locatePoint"
-        ):
+    async def _request(self, method, params, budget, *, decode_response=None):
+        if method is not None and method not in REQUEST_EFFECTS:
             raise local_failure("unsupported native protocol-6 method", "invalid_request", method)
         if self._pending is not None or self._waiting_for_exit:
             raise local_failure("another system call is in progress")
@@ -378,9 +487,9 @@ class Connection:
                 params = decode_capture_request(params)
             except (TypeError, ValueError) as error:
                 raise local_failure(str(error), "invalid_request", method) from error
-        if method == "prepareObservation":
+        if method in _OPERATION_DECODERS:
             try:
-                params = decode_observation_preparation_request(params)
+                params = _OPERATION_DECODERS[method](params)
             except (TypeError, ValueError) as error:
                 raise local_failure(str(error), "invalid_request", method) from error
         if method == "locatePoint":
@@ -438,7 +547,7 @@ class Connection:
         self._check_retained_session()
         try:
             remaining()
-            await self._connect()
+            await self._connect(deadline)
             await self._negotiate(remaining())
         except asyncio.CancelledError:
             self.close(RuntimeError("connection request cancelled before dispatch"))
@@ -469,7 +578,13 @@ class Connection:
             self.close(error)
             raise error
         capability = (
-            "nativePointLocation"
+            "nativePostwriteForegroundReturn"
+            if method == "finishForegroundReturn" or method == "finish" and "afterObservation" in params
+            else "nativeClosedActivityHandoffV1"
+            if method == "compactActivityScope"
+            else "nativeAppActivityScopesV1"
+            if method == "endActivityScope" or method == "begin" and "activityScope" in params
+            else "nativePointLocation"
             if method == "locatePoint"
             else "nativeGlobalInput"
             if method == "begin" and params.get("target", {}).get("global") is True
@@ -487,6 +602,8 @@ class Connection:
             if method == "inspect" and params.get("query", {}).get("kind") == "relation"
             else "nativeCapture"
             if method == "capture"
+            else "nativeBackgroundApplicationReopen"
+            if method == "reopenApplication"
             else "nativeObservationPreparation"
             if method == "prepareObservation"
             else "nativeOperations"
@@ -587,10 +704,19 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        keyboard_intent = method == "begin" and params.get("intent", {}).get("kind") in ("focus", "key")
-        if keyboard_intent and "nativeKeyboardIntents" not in self._hello["capabilities"] and not raw_global:
+        keyboard_intent = params["intent"]["kind"] if method == "begin" else None
+        requires_keyboard_contract = (
+            keyboard_intent in ("focus", "key")
+            and (not raw_global)
+            and ("nativeKeyboardIntents" not in self.capabilities)
+        )
+        if requires_keyboard_contract and (
+            not (keyboard_intent == "focus" and "nativeFocusIntentV1" in self.capabilities)
+        ):
             raise local_failure(
-                "backend does not provide nativeKeyboardIntents",
+                "backend does not provide nativeKeyboardIntents"
+                if keyboard_intent == "key"
+                else "backend does not provide nativeFocusIntentV1 or nativeKeyboardIntents",
                 "unsupported_operation",
                 method,
             )
@@ -684,6 +810,16 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
+        if (
+            method == "inspect"
+            and params.get("query", {}).get("actuator", {}).get("anchor")
+            and "nativeScrollAnchor" not in self._hello["capabilities"]
+        ):
+            raise local_failure(
+                "backend does not provide nativeScrollAnchor",
+                "unsupported_operation",
+                method,
+            )
         if method == "begin" and params.get("mode") == "write" and params.get("target", {}).get("capture") is not None:
             capability = "nativeDesktopInput" if params["target"].get("surface") is None else "nativePointer"
             if capability not in self._hello["capabilities"]:
@@ -714,13 +850,6 @@ class Connection:
         )
         loop = asyncio.get_running_loop()
         future = loop.create_future()
-        # These queries can leave an admitted lease unconfirmed without
-        # sending input. The write pipeline retains earlier effects.
-        pure = method in ("capture", "locatePoint") or (
-            method == "inspect" and params["query"]["kind"] in ("capturedText", "inputContext", "surfaces")
-        )
-        # macOS begin may acquire resources, but the requested action needs the returned token.
-        write_admission = method == "begin" and params["mode"] == "write" and self.platform == "macos"
         pending = dict(
             id=id__value,
             method=method,
@@ -729,8 +858,8 @@ class Connection:
             future=future,
             cancelSent=False,
             startedAt=_now(),
-            pure=pure,
-            writeAdmission=write_admission,
+            lostReply=lost_reply_effects(method, params),
+            decodeResponse=decode_response,
         )
 
         def timeout():
@@ -786,7 +915,7 @@ class Connection:
     def _receive(self, data: bytes) -> None:
         try:
             self._buffer.extend(data)
-            if len(self._buffer) > 64 * 1024 * 1024:
+            if len(self._buffer) > _MAX_FRAME_BYTES:
                 raise ValueError("protocol: response frame too large")
             # Earlier chunks contain no terminator. Inspect only the new bytes
             # until a complete line arrives, then decode the retained frame once.
@@ -799,11 +928,14 @@ class Connection:
                 if line.startswith(b"\xef\xbb\xbf"):
                     raise ValueError("protocol: BOM is not allowed")
 
-                def invalid_constant(value):
-                    raise ValueError("protocol: invalid JSON constant " + value)
-
                 json_started = _now()
-                value = json.loads(line.decode("utf-8", errors="strict"), parse_constant=invalid_constant)
+                pending = self._pending
+                decode_response = pending.get("decodeResponse") if pending is not None else None
+                value = (
+                    _open_native_envelope(line, decode_response)
+                    if decode_response is not None and self._handshake is None
+                    else _decode_json_line(line)
+                )
                 json_decoded = _now()
                 if not isinstance(value, dict):
                     raise ValueError("protocol: expected response object")
@@ -848,6 +980,11 @@ class Connection:
                 if "error" in response:
                     failure = decode_failure(response["error"])
                     error = failure_error(pending["method"], failure)
+                elif decode_response is not None:
+                    result = response["result"]
+                    if not isinstance(result, NativeReadFrame):
+                        raise ValueError("protocol: native read did not return an observation frame")
+                    result.native.initialize()
                 else:
                     result = decode_execution_result(pending["method"], response["result"], retain_observation=True)
                 protocol_decoded = _now()
@@ -869,22 +1006,23 @@ class Connection:
                 elif pending["method"] == "capture" and result is not None:
                     summary = {**result, "image": dict(source="window", **(capture_metadata(result["image"]) or {}))}
                 diagnostic_started = _now()
-                diagnostic(
-                    dict(
-                        kind="command_end",
-                        traceId=pending["traceId"],
-                        id=pending["id"],
-                        method=pending["method"],
-                        durationMs=_now() - pending["startedAt"],
-                        target=pending["target"],
-                        status="error" if error is not None else "ok",
-                        **(
-                            dict(error=str(error), failure=failure, stage="backend")
-                            if error is not None
-                            else dict(result=summary)
-                        ),
-                    )
+                event = dict(
+                    kind="command_end",
+                    traceId=pending["traceId"],
+                    id=pending["id"],
+                    method=pending["method"],
+                    durationMs=_now() - pending["startedAt"],
+                    target=pending["target"],
+                    status="error" if error is not None else "ok",
                 )
+                if error is not None:
+                    event.update(error=str(error), failure=failure, stage="backend")
+                elif not isinstance(result, NativeReadFrame):
+                    event["result"] = summary
+                if isinstance(result, NativeReadFrame):
+                    diagnostic(event, _native_observation=result)
+                else:
+                    diagnostic(event)
                 diagnostic_elapsed = _now() - diagnostic_started
                 diagnostic(
                     dict(
@@ -926,9 +1064,15 @@ class Connection:
             _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
 
     def close(self, error=None):
+        if self.preview_targets is not None:
+            self.preview_targets.retired(self)
         error = error if error is not None else RuntimeError("connection closed")
+        if self._picker_setup is not None and not self._picker_setup.done():
+            self._picker_setup.set_result({"status": "failed", "reason": str(error)})
         self._generation += 1
         child_value, pending_value, uses_eof = self._child, self._pending, self._child_uses_eof
+        stderr_reader = self._stderr_reader if self._picker_windows is not None else None
+        self._stderr_reader = None
         if pending_value is not None:
             self._cancel_pending(pending_value)
         self._child = self._hello = None
@@ -952,24 +1096,18 @@ class Connection:
                 handshake["future"].set_exception(failure)
         self._pending = None
         if pending_value is not None:
-            pure, target = pending_value["pure"], pending_value["target"] or {}
-            write_admission = pending_value["writeAdmission"]
-            no_action = pure or write_admission
-            if write_admission:
-                reason = "requested action was not dispatched; native operation admission unconfirmed"
-            else:
-                reason = "read-only request failed" if pure else "command may have partially executed"
+            lost_reply, target = pending_value["lostReply"], pending_value["target"] or {}
             failure = ComputerUseError(
                 dict(
-                    code="execution_failed" if no_action else "execution_unknown",
-                    effect="none" if no_action else "possible",
+                    code="execution_unknown" if lost_reply.possible_effect else "execution_failed",
+                    effect="possible" if lost_reply.possible_effect else "none",
                     target=target.get("selector", target.get("screen", pending_value["method"])),
-                    detail=f"{error}; {reason}; current observation invalidated",
+                    detail=f"{error}; {lost_reply.detail}; current observation invalidated",
                 ),
                 cause=error,
                 method=pending_value["method"],
             )
-            if write_admission:
+            if lost_reply.scope_cleanup_unknown:
                 failure.scope_cleanup = "unknown"
             diagnostic(
                 dict(
@@ -988,7 +1126,6 @@ class Connection:
             pending_value["timer"].cancel()
             if not pending_value["future"].done():
                 pending_value["future"].set_exception(failure)
-        self.invalidate()
         self._buffer = bytearray()
         atexit.unregister(self._on_exit)
         if self._preview_transport is not None:
@@ -1003,9 +1140,12 @@ class Connection:
                     _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
 
             async def retire():
+                loop = asyncio.get_running_loop()
+                grace = driverTerminationGraceMs / 1000
+                deadline = loop.time() + grace
                 try:
                     try:
-                        await asyncio.wait_for(child_value.wait(), driverTerminationGraceMs / 1000)
+                        await asyncio.wait_for(child_value.wait(), grace)
                     except TimeoutError:
                         if child_value.returncode is None:
                             diagnostic(
@@ -1020,11 +1160,26 @@ class Connection:
                             except ProcessLookupError:
                                 _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
                         await child_value.wait()
+                    else:
+                        # Preserve the exact picker's final receipts even if the
+                        # app exit is observed before its stderr reaches the host.
+                        if stderr_reader is not None:
+                            try:
+                                await asyncio.wait_for(stderr_reader, max(0, deadline - loop.time()))
+                            except TimeoutError:
+                                _LOG.debug("Picker diagnostics did not finish before the teardown deadline.")
                 finally:
                     if self._retiring is asyncio.current_task():
                         self._retiring = None
 
             self._retiring = asyncio.create_task(retire())
+
+        # A failed observer must neither interrupt process retirement nor
+        # replace an action receipt that is already being returned.
+        try:
+            self.invalidate()
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - observer failures cannot replace an action receipt
+            _LOG.warning("Native session invalidation notification failed.", exc_info=True)
 
     async def wait_closed(self):
         if self._retiring is not None:

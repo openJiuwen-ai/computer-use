@@ -187,7 +187,7 @@ class ReceiverQuery(NativeGraph):
             require_editable
             and allow_preparation
             and (
-                preparable_editor(role, values, platform=self.platform) or role == "cell" and declared_cell_preparation
+                preparable_editor(role, values, platform=self.platform) or declared_cell_preparation
             )
         )
         if role not in COMPOSITE_OWNERS:

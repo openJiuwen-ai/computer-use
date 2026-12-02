@@ -28,7 +28,11 @@ namespace ComputerUse.Windows
             var clipboard = new NativeWindowsClipboard();
             var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pointer, allowGlobalInput: globalInputAllowed), clipboard);
             var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard);
-            return new NativeRuntime(session, reader, new NativeExecution(new NativeUiaObjects(reader.Store), keyboard, pointer, new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard, new NativeUiaCurrentReceiver(reader.Store)), new NativeCapture(reader.Store, session, captures), AgentPointerFeedback.Point);
+            var execution = new NativeExecution(new NativeUiaObjects(reader.Store), keyboard, pointer,
+                                                new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard,
+                                                new NativeUiaCurrentReceiver(reader.Store));
+            return new NativeRuntime(session, reader, execution, new NativeCapture(reader.Store, session, captures),
+                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store));
         }
 
         [MTAThread]
@@ -40,15 +44,17 @@ namespace ComputerUse.Windows
                 return NativeWindowDiscovery.RunWorker();
             if (args.Length == 1 && args[0] == "--application-name-worker")
                 return NativeApplicationNames.RunWorker();
-            Native.Initialize();
-            if (args.Contains("--check-permissions") || args.Contains("--request-permissions"))
-            {
-                Console.WriteLine(Wire.Json(NativeInputAccess.Permissions()));
-                return 0;
-            }
-
             try
             {
+                if (args.Length == 1 && args[0] == "--mcp-activity-banner")
+                    return McpActivityBanner.Run();
+                Native.Initialize();
+                if (args.Contains("--check-permissions") || args.Contains("--request-permissions"))
+                {
+                    Console.WriteLine(Wire.Json(NativeInputAccess.Permissions()));
+                    return 0;
+                }
+
                 if (args.Contains("--native-worker"))
                 {
                     string line = Console.ReadLine();

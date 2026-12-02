@@ -6,28 +6,14 @@ Add desktop operation tools to an existing agent over stdio MCP. The agent clien
 
 ## 1. Prepare the environment
 
-Install Python 3.11 or later and `uv`. Build and run the MCP server on the computer whose desktop it will operate.
-
-Prepare the native dependencies on the computer whose desktop you will operate:
-
-| Platform | Requirements |
-| --- | --- |
-| macOS | macOS 14 or later, an Xcode toolchain with Swift 6, Accessibility and Screen Recording permissions. |
-| Windows | Windows x64 with .NET Framework 4.8 and its C# compiler; window capture requires Windows 10 1903 or later. |
-| Linux | A graphical desktop session with AT-SPI and PyGObject. Use X11 for screenshots and mouse input. |
-
-On Debian or Ubuntu, install the Linux system dependencies first:
-
-```bash
-sudo apt install python3-gi python3-venv gir1.2-atspi-2.0 libx11-6 libxkbcommon0
-```
+Follow the [source build guide](build-from-source.en.md) to set up Rust, the platform tools, and desktop permissions. Build and run the MCP server on the computer whose desktop it operates.
 
 ## 2. Install from source and build the backend
 
 ```bash
 git clone https://gitcode.com/openJiuwen/computer-use.git
 cd computer-use
-uv sync --no-dev --extra mcp
+uv sync --python 3.12 --no-dev --extra mcp
 ```
 
 The SDK and MCP server are installed in editable mode into the checkout's `.venv`, without model dependencies. Run the following commands from the checkout root.
@@ -35,11 +21,9 @@ The SDK and MCP server are installed in editable mode into the checkout's `.venv
 Build or prepare the native backend, then check desktop access:
 
 ```bash
-uv run --no-dev --extra mcp computer-use-build
-uv run --no-dev --extra mcp computer-use-permissions
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
 ```
-
-On macOS, use `uv run --no-dev --extra mcp computer-use-permissions --request` to request missing permissions. Approve them in **System Settings → Privacy & Security**, then run the check again. Run the commands from the same terminal or host connection that will launch the SDK or its MCP adapter.
 
 ## 3. Connect your agent
 
@@ -71,15 +55,19 @@ On Windows, use `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp
 `PYTHONSAFEPATH=1` prevents same-named directories in the host's working directory
 from shadowing the SDK package.
 
+On Windows, the banner at the top of the screen shows `Jiuwen` once a script starts using the desktop.
+To use your own display name, set `args` to `["--agent-display-name", "My Assistant"]` in the MCP launch configuration.
+Press Esc to stop the current tool call. The call returns a user stop notice and the output collected so far, with `stopReason` set to `user_stopped` in its progress metadata.
+
 For a connector form, such as WorkSwarm's, select **stdio**, name it `computer-use`,
-set the command to the executable path above, leave arguments empty and add the
-environment variable `PYTHONSAFEPATH=1`. The client manages configuration storage
+set the command to the executable path above, add optional arguments as needed,
+and set `PYTHONSAFEPATH=1` in the environment. The client manages configuration storage
 and connector activation.
 
 For manual server debugging, you can also run this from the checkout root:
 
 ```bash
-uv run --no-dev --extra mcp computer-use-mcp
+uv run --python 3.12 --no-sync computer-use-mcp
 ```
 
 For a wheel installation, install the same wheel with its `mcp` extra, for example
@@ -108,10 +96,7 @@ below, and check the interface text and screenshot. Grant the required platform
 permissions as described above. Use `computer_use_reset` to clear the current Python
 execution session.
 
-**3. Reload after source changes.** Restart the MCP connection after editing Python
-source. After changing dependencies or entry points, first rerun
-`uv sync --no-dev --extra mcp`. After changing the native backend, run
-`uv run --no-dev --extra mcp computer-use-build`, then restart the MCP connection.
+**3. Reload after source changes.** Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver, then restart the MCP connection.
 
 On macOS, App and Element operations use object or directed input. Call a direct Computer method for global
 input. Add `--no-allow-global-input` to the connector's `args` to restrict global input. The target computer
@@ -131,7 +116,7 @@ receipt available. Request screenshots explicitly and use the UI to judge the ap
 
 ### Python SDK
 
-Save this example as `list_apps.py` and run it with `uv run --no-dev python list_apps.py`.
+Save this example as `list_apps.py` and run it with `uv run --python 3.12 --no-sync python list_apps.py`.
 
 ```python
 from computer_use import Computer
@@ -161,7 +146,7 @@ Follow the example next to the image. The SDK converts scale and placement.
 ```python
 p = app.point((120, 80), window=ref)  # From an App screenshot already received.
 app.click(at=p)
-computer.click(target=p)             # Explicit global click at the same point.
+# If the control still needs foreground mouse input, reuse the point with computer.click(target=p).
 
 p = computer.point((120, 80))         # From a desktop screenshot already received.
 computer.click(target=p)
@@ -170,11 +155,45 @@ computer.click(target=p)
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 
-**Foreground and global input.** Ordinary reads on macOS and Windows observe the window in its current state.
-Pass `app.read(window=ref, allow_foreground=True)` to allow observation preparation and receive its `preparation` record.
-On macOS, direct Computer input goes to the current system desktop or keyboard focus. Bare coordinates are screen points
-and can include negative coordinates on secondary displays. Explicit global input can dispatch directly. Read separately
-for UI feedback. Set `Computer(allow_global_input=False)` to restrict the session's global input.
+**Foreground and global input.** On macOS, `app.read()` observes a running application in place. The
+`allow_foreground=True` read option is deprecated on this platform. When the app is running without a window,
+use `app.reopen()` to request a window in the background. Its receipt distinguishes dispatch from confirmed window state.
+On Windows, `app.read(window=ref, allow_foreground=True)` allows observation preparation and returns a `preparation` record.
+Explicit `computer.click(at=(x, y))` takes platform screen coordinates. Current macOS, Windows and X11 drivers with XTEST
+accept them without a screenshot. macOS uses screen points and supports negative coordinates on secondary displays.
+For a point taken from a delivered screenshot, use `app.point()` or `computer.point()` to retain the image-to-screen mapping.
+On macOS, `computer.click(target=p)` accepts an app image point or element and brings its window forward as needed in the same click. A desktop image point clicks the current screen location.
+Global keystrokes go to the current system keyboard focus. On Linux, global input depends on the desktop's capabilities.
+Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_input=False)` to restrict the session's global input.
 
 See the [SDK API](../computer_use_engine/__init__.pyi) for complete signatures. To install the SDK alone, use
 `uv sync --no-dev`. See the [packaging guide](../PACKAGING.md) for development packages.
+
+### Embed the live window preview in an MCP Apps host
+
+An MCP Apps host advertising `io.modelcontextprotocol/ui` with MIME type
+`text/html;profile=mcp-app` can render the view attached to `computer_use`. The
+host must allow resource reads from the view (`serverResources`). Mount the view
+when a tool call starts to show its first action. The viewer stays on the last selected app or window across calls and idle periods. With macOS screen recording access,
+it shows that running app’s visible windows together in desktop order. The window picker shares only its authorized window.
+The expand button requests picture-in-picture or fullscreen if the host supports it.
+Resetting or ending the session clears the preview. Closing the view releases capture resources. The default resource bridge works across
+machines. Set `COMPUTER_USE_PREVIEW_LOCAL_MEDIA=1` on the server only when the
+view runs on the same machine to enable a dedicated loopback media connection.
+
+For a custom web or Electron sidebar, install the local package with
+`npm install /absolute/path/to/interface_adapter/mcp/preview`. Use the connected
+MCP client to mount the viewer once.
+
+```js
+import { ComputerUsePreview, mcpPreview } from "@openjiuwen/computer-use-preview";
+
+const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
+// Call view.dispose() when the host unmounts the sidebar.
+```
+
+Direct Python SDK hosts can import `window_preview` from `computer_use_mcp.preview`.
+Enter `async with window_preview(computer) as preview` before the first action.
+Pass `await preview.local_url()` to `mediaPreview(url)` in a co-located frontend,
+or forward the async iterator `preview.frames()` over the host's authenticated
+connection. The read-only URL expires when the context closes.

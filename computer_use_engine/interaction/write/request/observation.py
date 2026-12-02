@@ -12,12 +12,17 @@ from typing import TYPE_CHECKING
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
 from computer_use.interaction.query.instances.scope import require_identity
+from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.interaction.read.views.changes import PostwriteChanges
+from computer_use.interaction.read.views.close_transition import captured_close_document
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
 from computer_use.interaction.requests import ExecuteAction
+from computer_use.interaction.write.request.foreground_return import complete_return
 from computer_use.interaction.write.request.menu_observation import observed_menu_window
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
+from computer_use.native.foreground_return import foreground_return_scope
+from computer_use.native.queries import preserve_window_read_refresh
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
@@ -41,40 +46,25 @@ def selection_target(request, before_tree, before_target) -> Binding | None:
     target, intent = request.target, request.intent
     if before_tree is None or before_target is None or not isinstance(target, Binding):
         return None
-    if window_binding(before_target) != window_binding(target) or before_tree.native.session != target.session:
+    if (
+        window_binding(before_target) != window_binding(target)
+        or captured_metadata(before_tree).session != target.session
+    ):
         return None
-    if intent.kind == "click" and intent.parameters == {"button": "left", "count": 1} and target.node is not None:
-        nodes = before_tree.native.nodes
-        source = nodes.get(target.node)
-        if source is None or source.states.has_popup is True:
-            return None
-        # A file name or caption can be the clicked part of a selectable row.
-        # Reobserve the one containing cell/row only through native child edges.
-        if source.role in ("text_field", "text", "image"):
-            parents = []
-            for ref, node in nodes.items():
-                if node.role not in ("cell", "row"):
-                    continue
-                children = node.relations.get("children")
-                if children is not None and children.evidence != "candidate" and target.node in children.targets:
-                    parents.append(ref)
-            if len(parents) == 1 and nodes[parents[0]].states.selected is not None:
-                return replace(target, node=parents[0]) if nodes[parents[0]].states.selected is False else None
-        if source.states.selected is False:
-            return target
-    is_copy = intent.kind == "key" and intent.parameters.get("key") == "super+c"
-    if is_copy and before_tree.scope_kind is None and len(before_tree.native.roots) == 1:
-        (node,) = before_tree.native.roots
-        source = before_tree.native.nodes.get(node)
-        if source is not None and source.states.selected is True:
-            return replace(target, node=node)
-    return None
+    click = intent.kind == "click" and intent.parameters == {"button": "left", "count": 1} and target.node is not None
+    copy = intent.kind == "key" and intent.parameters.get("key") == "super+c" and before_tree.scope_kind is None
+    node = (
+        before_tree.capture.selected_click_target(target.node) if click
+        else before_tree.capture.selected_copy_target() if copy else None
+    )
+    return replace(target, node=node) if node is not None else None
 
 
 class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
     """Compose the existing write and read branches around the same original owner.
 
-    The native write and its event publication finish before this optional read.
+    The write completes before this optional read. When its native mechanism
+    retains foreground restitution, the same public call settles that cleanup.
     Reading uses ordinary binding and image delivery services with no activation.
     There is no replay branch. Related windows are observed through the owning
     App, while the receipt and lifecycle remain bound to the original target.
@@ -92,7 +82,20 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         # A new read claim must not grant a new deadline after a failed write.
         # limit() also covers element scope refresh before native admission.
         with self.controller.port.calls.limit(WRITE_WITH_OBSERVATION_MS):
-            return await self.run_observed(request, control)
+            port = self.controller.port
+            if request.intent.kind != "click" or request.intent.global_input:
+                return await self.run_observed(request, control)
+            with foreground_return_scope(port) as owner:
+                outcome = None
+                primary = None
+                try:
+                    outcome = await self.run_observed(request, control)
+                    return outcome
+                except BaseException as error:
+                    primary = error
+                    raise
+                finally:
+                    await complete_return(owner, outcome, primary)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
         session_identity = self.controller.transport.session_identity
@@ -101,7 +104,14 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         fixed = getattr(request.owner, "_window_identity", None)
         context_root = WindowIdentity(fixed.root_window, fixed.surface, fixed.instance) if fixed is not None else None
         window_family_only = request.intent.kind == "closeWindow"
-        if (context_root is None or window_family_only) and prior is not None:
+        windows_visual = (
+            prior is not None and prior["platform"] == "windows" and not window_family_only
+            and request.intent.kind != "action" and not getattr(request.owner, "_strict_window", False)
+        )
+        identity = WindowIdentity(request.target.root_window, request.target.surface, request.target.instance)
+        owned_visual_recovery = windows_visual and context_root == identity
+        recover_parent = context_root is None or window_family_only or owned_visual_recovery
+        if recover_parent and prior is not None:
             # A closing child can disappear while its confirmed parent remains.
             # Preserve that exact parent, including for a fixed close request.
             identity = WindowIdentity(request.target.root_window, request.target.surface, request.target.instance)
@@ -112,7 +122,10 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     content_host(original) or (original["parent"] if original["parentState"] == "known" else None)
                 )
                 parent = next((item for item in prior["surfaces"] if item["window"] == parent_key), None)
-            context_root = WindowIdentity.of(parent) if parent is not None else None
+            if parent is not None:
+                context_root = WindowIdentity.of(parent)
+            elif not owned_visual_recovery:
+                context_root = None
         source_owner = getattr(instance, "owners", {}).get(getattr(request.target, "root_window", None))
         source = self.controller.state(source_owner) if source_owner is not None else None
         before_tree = source.query_snapshot if source is not None else None
@@ -134,7 +147,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         )
         menu_origin = None
         target = request.target
-        observe_menu = related is not None and prior["platform"] == "macos" and request.intent.kind == "openMenu"
+        observe_menu = related is not None and request.intent.kind == "openMenu"
         window_menu = isinstance(target, Binding) and target.root_window is not None
         if observe_menu and window_menu and prior["session"] == target.session:
             origin = WindowIdentity(target.root_window, target.surface, target.instance)
@@ -188,11 +201,29 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
 
                 action_observation_completed(error)
             raise
+        observation_intent = receipt.pop("observationIntent", None)
+        observation_target = receipt.pop("observationTarget", None)
+        dispatched_family_action = related is not None and window_family_only and (receipt["status"] == "dispatched")
+        closing_window = dispatched_family_action and observation_intent == "closeWindow"
+        if closing_window and isinstance(observation_target, Binding) and (
+            window_binding(observation_target) == window_binding(request.target)
+        ):
+            document_observed = (
+                before_target is not None and window_binding(before_target) == window_binding(request.target)
+                and captured_close_document(before_tree, before_target)
+            )
+            related = replace(related, close_dispatched=True, close_document_observed=document_observed)
         baseline = receipt.pop("appChangeBaseline", None)
         input_baseline = receipt.pop("appChangeInputBaseline", None)
+        observe_layout = receipt.pop("observeWindowLayout", False)
         if related is not None and baseline is not None and receipt["status"] == "dispatched":
             related = replace(related, changes=PostwriteChanges(
-                input_baseline or baseline, before_tree, input_sampled=input_baseline is not None,
+                input_baseline or baseline, before_tree, recover_window_layout=(
+                    prior["platform"] == "macos" and request.intent.kind == "click" and not request.intent.global_input
+                    and input_baseline is not None and isinstance(target, Binding) and before_target is not None
+                    and window_binding(before_target) == window_binding(target)
+                    and observe_layout
+                ),
             ))
         if related is not None and prior["platform"] == "macos" and not request.intent.global_input:
             related = replace(
@@ -231,6 +262,9 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             return replace(outcome, observation_status="not_requested")
         strict_window = getattr(owner, "_strict_window", False)
         related_owner = owner if strict_window else getattr(owner, "_app", owner)
+        view = "tree"
+        if getattr(self.controller.port, "platform", None) == "windows" and request.intent.kind != "closeWindow":
+            view = "both" if request.intent.kind == "action" else "image"
         if not self.session_usable(request, session_identity):
             return replace(
                 outcome,
@@ -246,10 +280,11 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             with (
                 self.controller.transport.retain_session(session_identity),
                 self.controller.port.calls.limit(POSTWRITE_OBSERVATION_MS),
+                preserve_window_read_refresh(),
             ):
                 options = {"related": related} if related is not None and not strict_window else {}
                 try:
-                    observed = await self.controller.interfaces.read(related_owner, "tree", False, None, **options)
+                    observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
                 except ComputerUseError as error:
                     if not self.close_confirmation_pending(request, outcome, error, session_identity):
                         raise
@@ -259,7 +294,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     # A Windows close can remove the window from discovery
                     # before its retained native lifetime is proved ended.
                     # Recheck the exact binding in the same budget.
-                    observed = await self.controller.interfaces.read(owner, "tree", False, None)
+                    observed = await self.controller.interfaces.read(owner, view, False, None)
             metadata = observation_data(observed) or {}
             partial = metadata.get("partial", False)
             directory = metadata.get("directory")

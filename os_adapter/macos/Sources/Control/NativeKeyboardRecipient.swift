@@ -7,10 +7,35 @@ import ApplicationServices
 /// Every new event rechecks the retained proof; cleanup keeps the captured PID.
 @MainActor struct NativeKeyboardRecipient {
     typealias Endpoint = NativeEventEndpoint.Candidate<AXUIElement>
+    enum FocusReport {
+        case element(AXUIElement), absent, unavailable
+
+        var value: AXUIElement? {
+            if case .element(let element) = self { return element }
+            return nil
+        }
+    }
     /// Read-only OS leaves used by resolution and the final dispatch proof.
     @MainActor struct Queries {
-        var focus: @MainActor (pid_t) -> AXUIElement? = {
-            AXAccess.element(AXUIElementCreateApplication($0), kAXFocusedUIElementAttribute)
+        var focusReport: @MainActor (pid_t) -> FocusReport = {
+            switch AXAccess.read(AXUIElementCreateApplication($0), kAXFocusedUIElementAttribute) {
+            case .value(let value) where CFGetTypeID(value) == AXUIElementGetTypeID():
+                return .element(unsafeDowncast(value, to: AXUIElement.self))
+            case .unsupported, .unavailable(.noValue): return .absent
+            default: return .unavailable
+            }
+        }
+        func focus(_ pid: pid_t) -> AXUIElement? { focusReport(pid).value }
+        var foregroundPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        var focusedWindow: @MainActor (pid_t) -> AXUIElement? = {
+            AXAccess.element(AXUIElementCreateApplication($0), kAXFocusedWindowAttribute)
+        }
+        var fieldWindow: @MainActor (AXUIElement) -> AXUIElement? = { AXAccess.element($0, kAXWindowAttribute) }
+        var fieldFocused: @MainActor (AXUIElement) -> Bool? = {
+            AXAccess.read($0, kAXFocusedAttribute).value as? Bool
+        }
+        var matchesRelation: @MainActor (NativeReceiverRelation, AXUIElement, AXUIElement, pid_t) throws -> Bool = {
+            try $0.matches(focused: $1, window: $2, pid: $3)
         }
         var actualPID: @MainActor (AXUIElement) -> pid_t? = BackgroundEvents.accessibilityProcessID
         var belongs: @MainActor (AXUIElement, WindowGeometry.WindowMapping) -> Bool = { element, window in
@@ -53,8 +78,42 @@ import ApplicationServices
     let remoteRoute: RemoteRoute?
     let endpoint: Endpoint?
     let endpointProcess: NativeProcessIdentity?
+    struct LocalFocus {
+        let element: AXUIElement
+        let window: AXUIElement
+        var relation: NativeReceiverRelation? = nil
+    }
+    /// A compound input may legally change responders. Bind the final endpoint check
+    /// to the receiver proved by the semantic check for this down, including an
+    /// independently focused element when the application's focus attribute is absent.
+    @MainActor final class DispatchFocus {
+        private(set) var expected: LocalFocus?
+
+        func update(_ state: NativeReceiverSnapshot, addressed: AXUIElement?, relation: NativeReceiverRelation? = nil,
+                    continuity: NativeReceiverContinuity? = nil) {
+            expected = nil
+            // A window-only route with no original control keeps its visual input
+            // contract even if AX starts reporting an intermittent descendant.
+            guard continuity?.hasConcreteReceiver != false, let window = state.window else { return }
+            if let relation, case .virtualFocus = relation.selection,
+                state.relatedEditor.map({ CFEqual($0, relation.editor) }) == true {
+                expected = .init(element: relation.editor, window: window, relation: relation)
+                return
+            }
+            let reported = state.focus ?? (state.relatedEditor == nil ? nil : state.reportedFocus)
+            guard let receiver = reported ?? (state.focusReportAbsent ? addressed : nil),
+                !CFEqual(receiver, window), !CFEqual(receiver, state.surface ?? window) else { return }
+            expected = .init(element: receiver, window: window)
+        }
+    }
     /// Retained only by a qualified local editor route with an exact receiver.
-    var expectedLocalFocus: AXUIElement? = nil
+    var expectedLocalFocus: LocalFocus? = nil
+    var layoutText: Input.LayoutText? = nil
+    var requiresForegroundTextClient = false
+    var editingHostReady: (@MainActor () throws -> Bool)? = nil
+    var dispatchFocus: DispatchFocus? = nil
+    var localKeyboardWindow: WindowGeometry.WindowMapping? = nil
+    var presentedMenu: NativePresentedMenu.Proof? = nil
 
     static func resolve(_ window: WindowGeometry.WindowMapping) throws -> Self {
         try resolve(window, using: Queries())
@@ -68,7 +127,11 @@ import ApplicationServices
             throw DriverError(
                 "native keyboard recipient is unavailable; no requested input sent", code: .inputUnavailable)
         }
-        if actual == window.pid { return local(window) }
+        if actual == window.pid {
+            let recipient = local(window)
+            try recipient.validateLocalWindow(focus, using: query, failure: .inputUnavailable)
+            return recipient
+        }
         // AX proxies can advertise a service PID while their proven owning
         // window is the presenter's panel. PID equality is not containment.
         guard query.belongs(focus, window), let host = query.process(window.pid),
@@ -139,7 +202,8 @@ import ApplicationServices
     private static func local(_ window: WindowGeometry.WindowMapping) -> Self {
         Self(
             pid: window.pid, window: window.id, remoteElement: nil, presenter: window.pid,
-            process: nil, axWindow: nil, remoteRoute: nil, endpoint: nil, endpointProcess: nil)
+            process: nil, axWindow: nil, remoteRoute: nil, endpoint: nil, endpointProcess: nil,
+            localKeyboardWindow: window)
     }
 
     func validate() throws {
@@ -177,27 +241,97 @@ import ApplicationServices
         }
     }
 
-    func validateFocus() throws {
+    /// A process-addressed event can be consumed by a sibling window. A reported
+    /// different window disqualifies the receiver unless its attached surface
+    /// is independently owned by our keyboard window. Missing IDs are handled by
+    /// the ordinary window/receiver checks, not treated as contradictions.
+    private func validateLocalWindow(_ focus: AXUIElement, using query: Queries, failure: FailureCode) throws {
+        if let window = localKeyboardWindow, let actual = query.windowID(focus),
+            actual != window.id, !query.belongs(focus, window)
+        {
+            throw DriverError("the focused input belongs to a different keyboard window", code: failure)
+        }
+    }
+
+    @discardableResult
+    func validateFocus() throws -> AXUIElement? {
         try validateFocus(using: Queries())
     }
 
-    func validateFocus(using query: Queries) throws {
+    /// Menus and remote routes own separate proofs. Only local validation can
+    /// yield a concrete local focus for the caller's dispatch receipt.
+    @discardableResult
+    func validateFocus(using query: Queries) throws -> AXUIElement? {
         let metric = RequestDiagnostics.metrics?.start(.recipientValidation)
         defer { metric?.end() }
+        if let presentedMenu {
+            // Menu tracking owns the key independently of the document's reported responder.
+            // A successful down can close the popup; paired release keeps the captured PID/WID.
+            guard NativePresentedMenu.current(pid: presenter) == presentedMenu else {
+                throw DriverError("the selected native menu changed before the key press", code: .staleTarget)
+            }
+            return nil
+        }
         try validate(using: query)
-        let current = query.focus(presenter)
         if let remoteElement {
-            guard let current, CFEqual(current, remoteElement) else {
+            guard let current = query.focus(presenter), CFEqual(current, remoteElement) else {
                 throw DriverError("embedded input focus changed; remaining input was not sent", code: .staleTarget)
             }
-        } else {
-            if let expectedLocalFocus, current.map({ CFEqual($0, expectedLocalFocus) }) != true {
-                throw DriverError("the original local editor lost focus; remaining input was not sent", code: .staleTarget)
-            }
-            if let current, query.actualPID(current) != pid {
-                throw DriverError(
-                    "keyboard recipient process changed; remaining input was not sent", code: .staleTarget)
-            }
+            return nil
         }
+        // Marker and editing-host queries can service pending focus changes in
+        // the provider. Confirm the actual responder after those queries.
+        if let editingHostReady, try !editingHostReady() {
+            throw NativeRouteUnavailable(description: "the original field does not own the document's text input client")
+        }
+        if let expected = expectedLocalFocus ?? dispatchFocus?.expected {
+            let editor = try validateExpectedFocus(expected, using: query)
+            guard !requiresForegroundTextClient || query.foregroundPID() == presenter else {
+                throw DriverError("the foreground text client changed before the addressed key", code: .inputUnavailable)
+            }
+            return editor
+        }
+        guard let current = query.focus(presenter) else { return nil }
+        guard query.actualPID(current) == pid else {
+            throw DriverError("keyboard recipient process changed; remaining input was not sent", code: .staleTarget)
+        }
+        try validateLocalWindow(current, using: query, failure: .staleTarget)
+        return current
+    }
+
+    private func validateExpectedFocus(_ expected: LocalFocus, using query: Queries) throws -> AXUIElement {
+        let editor = expected.element, owningWindow = expected.window
+        let lost = DriverError("the original local keyboard receiver lost focus; remaining input was not sent",
+                               code: .staleTarget)
+        guard pid == presenter, let original = localKeyboardWindow, original.id == window, original.pid == presenter,
+            query.actualPID(editor) == pid else { throw lost }
+        // AX window/containment lookups can re-enter the provider and change focus.
+        // Check those first so the last report before an ordinary down is the responder.
+        try validateLocalWindow(editor, using: query, failure: .staleTarget)
+        let report = query.focusReport(presenter)
+        if let current = report.value, CFEqual(current, editor) { return editor }
+
+        if case .element = report, expected.relation == nil { throw lost }
+        guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
+            query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
+        let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
+        switch report {
+        case .element(let focused):
+            guard let relation = expected.relation, case .virtualFocus = relation.selection,
+                CFEqual(relation.editor, editor), sameFocusedWindow != false, query.actualPID(focused) == pid,
+                try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
+            try validateLocalWindow(focused, using: query, failure: .staleTarget)
+            guard let final = query.focus(presenter), CFEqual(final, focused) || CFEqual(final, editor) else { throw lost }
+        case .absent:
+            guard sameFocusedWindow == true, query.fieldFocused(editor) == true else { throw lost }
+            // The provider can start reporting another field during the independent checks.
+            switch query.focusReport(presenter) {
+            case .absent: break
+            case .element(let final) where CFEqual(final, editor): break
+            default: throw lost
+            }
+        case .unavailable: throw lost
+        }
+        return editor
     }
 }
