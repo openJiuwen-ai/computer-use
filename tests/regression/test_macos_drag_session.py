@@ -112,4 +112,8 @@ def test_native_read_timeout_preserves_pending_click_and_releases_held_drag(tmp_
     assert "NativeDriverTimeout:" in result.stdout
     replies = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     hellos = [reply for reply in replies if reply.get("id") == 0]
-    assert hellos and all("nativeOptionalObservationBudgetV1" in reply["result"]["capabilities"] for reply in hellos)
+    expected = {
+        "nativeWindowPreviewV1", "nativeApplicationPreviewV1", "nativeOptionalObservationBudgetV1",
+        "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
+    }
+    assert hellos and all(expected <= set(reply["result"]["capabilities"]) for reply in hellos)

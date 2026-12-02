@@ -8,7 +8,8 @@ import ApplicationServices
 // Cancellation fan-out and NativeOperation's observe/stop/foreground-return
 // methods are copied verbatim by the runner; only OS receiver ports are faked.
 @MainActor final class WindowSharing {
-    init(pickerOnly: Bool) {}
+    let pickerOnly: Bool
+    init(pickerOnly: Bool) { self.pickerOnly = pickerOnly }
     static var userStopFailure: DriverError { DriverError("capture revoked", code: .desktopUnavailable) }
 }
 struct WindowCaptureRefused: Error {}
@@ -81,7 +82,16 @@ enum DriverPipeline { static func validate(_ method: String) throws {} }
 }
 
 @MainActor final class NativeExecution {
+    // The merged driver owns an independent preview service. Keep this
+    // receiver inert: the timeout harness must not start capture or a viewer.
+    @MainActor final class Preview {
+        func stop() {}
+        func configure(_ value: Any?, directory: Directory, sharing: WindowSharing) {}
+    }
+    struct Directory {}
     static var latest: NativeExecution?
+    let preview = Preview()
+    let directory = Directory()
     let drags = NativeDragSession()
     var current: PendingClick?
     let click = PendingClick()
