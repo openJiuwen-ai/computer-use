@@ -20,6 +20,7 @@ struct NativeResourceTarget {
     let scopes: NativeScopeResolver
     let sharing: WindowSharing
     let objects: NativeApplicationAccess
+    let drags: NativeDragSession
     let blocksNewOperation: (String) -> Bool
     let register: (NativeOperation, NativeSelectionBasis, String, String) -> Void
     let cancelActive: () -> Void

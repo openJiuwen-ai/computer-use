@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import weakref
+from uuid import uuid4
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
@@ -196,6 +198,20 @@ class Computer:
         return self._global_input("drag", {}, points)
 
     @synchronous
+    async def begin_drag(self, start, *, timeout=30):
+        """Hold the left button for feedback between moves. macOS; timeout is 1..60 seconds."""
+        numeric_timeout = not isinstance(timeout, bool) and isinstance(timeout, (int, float))
+        if not numeric_timeout or not math.isfinite(timeout) or not 1 <= timeout <= 60:
+            raise local_failure("begin_drag timeout must be a finite number from 1 to 60 seconds")
+        point = self._input_point(start)
+        gesture_id = str(uuid4())
+        await self._global_input("drag_begin", {"gestureId": gesture_id, "timeoutMs": int(timeout * 1000)}, (point,))
+        self._executor.register_held_drag(self._controller, gesture_id)
+        return DragGesture(
+            self._controller, gesture_id, self._input_point, self._global_input, _internal=True,
+        )
+
+    @synchronous
     def type_text(self, text):
         """Type into the OS's current receiver, without selecting or focusing one."""
         _text(text)
@@ -220,6 +236,62 @@ class Computer:
 
     def _global_input(self, intent, args, points=()):
         return operation(lambda: self._controller.run(ComputerInput(Intent(intent, args, global_input=True), points)))
+
+
+class DragGesture:
+    """One bounded, desktop-wide left-button hold; observation remains available."""
+
+    def __init__(self, controller=None, gesture_id=None, input_point=None, send_input=None, *, _internal=False):
+        if not _internal:
+            raise TypeError("DragGesture requires Computer.begin_drag()")
+        self._controller = controller
+        self._executor = executor_for_controller(controller)
+        # Computer owns target resolution and input dispatch; the handle owns
+        # the held gesture's lifecycle using those bound operations.
+        self._input_point = input_point
+        self._send_input = send_input
+        self._gesture_id = gesture_id
+        self._transport = controller.transport
+        self._session_identity = self._transport.session_identity
+        self._released = False
+        self._release_result = None
+
+    @synchronous
+    async def move_to(self, target):
+        """Move with the left button held; target is the pointer endpoint, not object position."""
+        if self._released:
+            raise local_failure("this drag gesture has already been released")
+        with self._retain_session():
+            point = self._input_point(target)
+            return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
+
+    @synchronous
+    async def release(self):
+        """Release this hold. A confirmed release is not dispatched twice."""
+        if not self._released:
+            with self._retain_session():
+                self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
+            self._released = True
+            self._executor.forget_held_drag(self._controller, self._gesture_id)
+        return self._release_result
+
+    def _retain_session(self):
+        if self._controller.transport is not self._transport:
+            raise local_failure("this drag gesture's original native connection was replaced", "stale_target")
+        # The hold belongs to the driver that pressed the button. The existing
+        # connection lease also checks after awaits, without reconnecting it.
+        return self._transport.retain_session(self._session_identity)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            self.release()
+        except BaseException as cleanup_error:
+            if exc_value is None:
+                raise
+            exc_value.add_note(f"Drag release also failed: {type(cleanup_error).__name__}: {cleanup_error}")
 
 
 class App:

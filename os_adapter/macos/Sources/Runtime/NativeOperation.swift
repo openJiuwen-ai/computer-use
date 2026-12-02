@@ -40,6 +40,7 @@ import Foundation
     private let steps = RequestLedger()
     private var timer: Task<Void, Never>?
     private var release: (() -> Void)?
+    private var transferDesktop: (() -> DesktopLease?)?
     private var inputTarget: [String: Any]?
     private var inputWithin = [String]()
     private var releaseInputTarget: (() -> Void)?
@@ -76,7 +77,7 @@ import Foundation
         sampleAppChange: @escaping @MainActor () -> NativeAppObserver.Stamp? = { nil },
         foregroundResponsibility: NativeForegroundResponsibility? = nil,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, release: @escaping () -> Void,
-        cancelActive: @escaping () -> Void
+        cancelActive: @escaping () -> Void, transferDesktop: (() -> DesktopLease?)? = nil
     ) {
         self.now = now
         self.deadline = now() + Double(timeoutMs) / 1000
@@ -91,6 +92,7 @@ import Foundation
         self.sampleAppChange = sampleAppChange
         self.foregroundResponsibility = foregroundResponsibility
         self.release = release
+        self.transferDesktop = transferDesktop
         self.cancelActive = cancelActive
         timer = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
@@ -103,6 +105,17 @@ import Foundation
         let current = try coordinator.begin(use, since: epoch, for: request)
         activityUse = use
         if current != nil { inputWorkspace = coordinator }
+    }
+
+    /// Only a staged global press transfers the desktop lease beyond this
+    /// operation. The connection's gesture owner then guarantees its release.
+    func takeDesktopLease() throws -> DesktopLease {
+        try check(write: true)
+        guard request.globalInput, request.kind == "drag_begin", let lease = transferDesktop?() else {
+            throw DriverError("drag press has no transferable desktop lease", code: .invalidRequest)
+        }
+        transferDesktop = nil
+        return lease
     }
 
     func check(write: Bool = false) throws {
@@ -512,6 +525,7 @@ import Foundation
             input?()
             let callback = release
             release = nil
+            transferDesktop = nil
             callback?()
         }
     }

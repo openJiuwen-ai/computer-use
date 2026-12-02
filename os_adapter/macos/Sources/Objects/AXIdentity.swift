@@ -60,14 +60,18 @@ enum AXIdentity {
         var absent = Set<String>()
         if keys.contains(where: ElementIdentity.positionKeys.contains) {
             var names: CFArray?
-            let status = AXUIElementCopyAttributeNames(element, &names)
+            let status = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+                AXUIElementCopyAttributeNames(element, &names)
+            }
             if status == .invalidUIElement { return .invalid }
             (requested, absent) = positionRequest(keys, status: status, names: names)
         }
         var raw: CFArray?
         let status =
             requested.isEmpty
-            ? AXError.success : AXUIElementCopyMultipleAttributeValues(element, requested as CFArray, [], &raw)
+            ? AXError.success : AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+                AXUIElementCopyMultipleAttributeValues(element, requested as CFArray, [], &raw)
+            }
         let decoded =
             requested.isEmpty ? AXRead<ElementIdentity.Facts>.value(.init()) : decode(status, raw, keys: requested)
         if case .value(var facts) = decoded {

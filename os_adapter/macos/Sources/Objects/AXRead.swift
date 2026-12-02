@@ -75,7 +75,9 @@ enum AXRead<Value> {
     }
     static func read(_ element: AXUIElement, _ key: String) -> AXRead<CFTypeRef> {
         var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(element, key as CFString, &value)
+        let status = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+            AXUIElementCopyAttributeValue(element, key as CFString, &value)
+        }
         return .result(status, value)
     }
 
@@ -89,12 +91,18 @@ enum AXRead<Value> {
     /// unbounded Children merely to establish a small control relationship.
     static func elements(_ element: AXUIElement, _ key: String, limit: Int) -> [AXUIElement]? {
         var count: CFIndex = 0
-        guard AXUIElementGetAttributeValueCount(element, key as CFString, &count) == .success, count >= 0,
+        let countStatus = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+            AXUIElementGetAttributeValueCount(element, key as CFString, &count)
+        }
+        guard countStatus == .success, count >= 0,
             count <= limit
         else { return nil }
         if count == 0 { return [] }
         var value: CFArray?
-        guard AXUIElementCopyAttributeValues(element, key as CFString, 0, count, &value) == .success,
+        let status = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+            AXUIElementCopyAttributeValues(element, key as CFString, 0, count, &value)
+        }
+        guard status == .success,
             let elements = value as? [AXUIElement], elements.count == count
         else { return nil }
         return elements

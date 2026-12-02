@@ -294,6 +294,132 @@ pub(crate) fn collection_issues(snapshot: &FactSnapshot) -> Vec<(&str, Option<&s
         .collect()
 }
 
+const PAYLOAD: &[&str] = &[
+    "description",
+    "help",
+    "placeholder",
+    "url",
+    "control_value",
+    "numeric_value",
+    "text",
+];
+const ABSENCE_PATHS: &[&[&str]] = &[
+    &["description"],
+    &["help"],
+    &["placeholder"],
+    &["url"],
+    &["control_value", "value"],
+    &["text", "selected_text"],
+];
+
+fn absent(issue: &Value) -> bool {
+    matches!(text(issue, "state"), Some("absent" | "unsupported"))
+}
+
+fn path_starts(path: &[Value], prefix: &[&str]) -> bool {
+    path.len() >= prefix.len()
+        && path
+            .iter()
+            .zip(prefix)
+            .all(|(item, expected)| item.as_str() == Some(expected))
+}
+
+fn empty_payload(node: &Value, token: &str, issues: &[Value]) -> bool {
+    PAYLOAD
+        .iter()
+        .all(|key| matches!(node.get(key), None | Some(Value::Null)))
+        && ABSENCE_PATHS.iter().all(|required| {
+            issues.iter().any(|issue| {
+                let path = seq(issue, "path");
+                path_starts(path, &["nodes", token])
+                    && required.len() >= path.len() - 2
+                    && path[2..]
+                        .iter()
+                        .zip(*required)
+                        .all(|(item, expected)| item.as_str() == Some(expected))
+                    && absent(issue)
+            })
+        })
+}
+
+pub(crate) fn sharing_control_signature<'a>(
+    snapshot: &'a FactSnapshot,
+    root: &str,
+) -> Option<(&'a str, &'a str)> {
+    let observation = &snapshot.observation;
+    let root_token = single(seq(observation, "roots"))?;
+    if text(observation, "backend") != Some("macos") || root_token != root {
+        return None;
+    }
+    let issues = seq(observation, "issues");
+    let nodes = observation.get("nodes")?;
+    let dialog = nodes.get(root)?;
+    if text(dialog, "role") != Some("dialog")
+        || states(dialog, "modal") != Some(&Value::Bool(false))
+        || states(dialog, "focused") != Some(&Value::Bool(false))
+        || !empty_payload(dialog, root, issues)
+    {
+        return None;
+    }
+    let button_token = single(complete_targets(dialog, "children", false)?)?;
+    let button = nodes.get(button_token)?;
+    if text(button, "role") != Some("button")
+        || text(button, "name") != Some("WindowSharingSessionButton")
+        || states(button, "enabled") != Some(&Value::Bool(true))
+        || states(button, "focused") != Some(&Value::Bool(false))
+        || !empty_payload(button, button_token, issues)
+        || !complete_targets(button, "children", false)?.is_empty()
+        || !seq(button, "actions").iter().any(|action| {
+            text(action, "kind") == Some("invoke")
+                && text(action, "key") == Some("AXPress")
+                && action.get("available") != Some(&Value::Bool(false))
+        })
+    {
+        return None;
+    }
+    for issue in issues {
+        let path = seq(issue, "path");
+        if path.is_empty() || path.len() == 1 && path[0].as_str() == Some("nodes") {
+            return None;
+        }
+        let required: &[&[&str]] = if path_starts(path, &["nodes", root_token]) {
+            &[
+                &["role"],
+                &["states", "modal"],
+                &["states", "focused"],
+                &["relations", "children"],
+            ]
+        } else if path_starts(path, &["nodes", button_token]) {
+            &[
+                &["role"],
+                &["name"],
+                &["actions"],
+                &["states", "enabled"],
+                &["states", "focused"],
+                &["relations", "children"],
+            ]
+        } else {
+            continue;
+        };
+        let relative = &path[2..];
+        if relative.is_empty()
+            || required.iter().any(|required| {
+                relative
+                    .iter()
+                    .zip(*required)
+                    .all(|(item, expected)| item.as_str() == Some(expected))
+            })
+            || relative[0]
+                .as_str()
+                .is_some_and(|field| PAYLOAD.contains(&field))
+                && !absent(issue)
+        {
+            return None;
+        }
+    }
+    Some((root_token, button_token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

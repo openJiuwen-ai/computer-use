@@ -20,11 +20,14 @@ from computer_use.native.query.directory import select_surface
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_host, transient_content
 
+from .capture_companions import sharing_control_context
 from .related import RelatedRead, window_lifecycle
 from .source import observation_source
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
+
+    from .capture_companions import SharingControlContext
 
 
 def components(view: str) -> frozenset[str]:
@@ -88,6 +91,7 @@ class CollectionPlan:
     menu_origin: WindowIdentity | None = None
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
     capture_access_unavailable: bool = False
+    capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
 
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
         anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor
@@ -167,6 +171,13 @@ class CollectionPlan:
             ):
                 self.tree_upgrades.add(identity)
                 self.pending_upgrades.add(identity)
+            if identity in self.capture_status:
+                if self.capture_status[identity] == sharing_control_context(item, directory, self.principal):
+                    continue
+                del self.capture_status[identity]
+                # A sharing child can become a real dialog during this same
+                # read. Its earlier status tree no longer fulfils the request.
+                self.changed_components[identity] = components(self.view)
             requested = components(self.view)
             if self.view != "tree" and self.related is not None and not preserve_images:
                 needs_both = identity not in self.related.known_windows or (
@@ -243,6 +254,16 @@ class CollectionPlan:
         if identity in self.order:
             self.changed_components[identity] = self.requested[identity] & requested
 
+    def fold_capture_status(self, identity: WindowIdentity, item: SurfaceInfo, directory: NativeDirectory) -> None:
+        """Retain this automatic companion's AX facts without claiming a pixel attempt.
+
+        Its window identity and explicit read capability remain intact. Only
+        this read's incidental status child has been positively classified.
+        """
+        self.requested[identity] = frozenset({"tree"})
+        self.capture_status[identity] = sharing_control_context(item, directory, self.principal)
+        self.attempted[identity] = self.attempted.get(identity, frozenset()) & {"tree"}
+
     def captured(self, item, part) -> None:
         """An inner collector may already have captured the newly selected modal."""
         if any(gap.capture_access_unavailable for gap in part.gaps):
@@ -252,7 +273,8 @@ class CollectionPlan:
         self.attempted[identity] = self.attempted.get(identity, frozenset()) | captured
         self.captured_components[identity] = self.captured_components.get(identity, frozenset()) | captured
         can_add_image = self.view != "tree" and self.related is not None and "tree" in self.attempted[identity]
-        if can_add_image and (part.tree is None or window_content_unexposed(part.tree)):
+        can_check_content = can_add_image and identity not in self.capture_status
+        if can_check_content and (part.tree is None or window_content_unexposed(part.tree)):
             # A fresh automatic tree can lose its body after a key or click.
             # Add the missing visual component within this same collection;
             # a prior rich tree must not suppress observation of a new canvas.

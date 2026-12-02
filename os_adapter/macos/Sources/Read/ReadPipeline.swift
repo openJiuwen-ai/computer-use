@@ -8,6 +8,31 @@ import ApplicationServices
         -> NativeCommandResult
     {
         let request = try ResolveNativeReadRequestPass.run(raw, operation: operation)
+        guard let milliseconds = request.observationBudgetMs else { return try await collect(request, access: access) }
+        let started = ProcessInfo.processInfo.systemUptime
+        let budget = ObservationBudget(
+            deadline: min(request.operation.deadline, RequestDiagnostics.deadline ?? .infinity,
+                          started + Double(milliseconds) / 1000), startedAt: started, boundsAXReads: true)
+        return try await RequestDiagnostics.$observationBudget.withValue(budget) {
+            do {
+                let result = try await collect(request, access: access)
+                // Optional evidence cannot be used after its allowance. This
+                // does not cancel the RPC or stop its independently live scope.
+                guard budget.canCollect() else { throw ObservationBudgetExceeded() }
+                return result
+            } catch {
+                try RequestDiagnostics.checkCancellation()
+                if error is ObservationBudgetExceeded
+                    || !budget.canCollect() && (error as? DriverError)?.code == .observationIncomplete {
+                    throw DriverError("optional observation budget exhausted; retain the window's pixels",
+                                      code: .observationIncomplete)
+                }
+                throw error
+            }
+        }
+    }
+
+    private static func collect(_ request: NativeReadRequest, access: NativeQueryAccess) async throws -> NativeCommandResult {
         let p = request.params, op = request.operation
         switch request.query {
         case .launch: return try .fields(CollectLaunchDeclarationPass.run(request, access: access))

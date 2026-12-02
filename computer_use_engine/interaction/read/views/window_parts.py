@@ -17,6 +17,7 @@ from computer_use.native.contracts import Binding
 from computer_use.native.scopes import window_binding
 from computer_use.session.interfaces import WindowIdentity
 
+from .capture_companions import CapturedSharingControl
 from .collection import CollectionPlan
 from .related import RelatedRead
 
@@ -58,6 +59,7 @@ class WindowPart:
     snapshots_numbered: bool = True
     display_identity: WindowIdentity | None = None
     local_detail: bool = False
+    capture_status: CapturedSharingControl | None = None
 
     @property
     def identity(self) -> WindowIdentity:
@@ -220,6 +222,7 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
     previous.image = part.image if part.image is not None else previous.image
     if part.image is not None:
         previous.image_directory = part.image_directory
+    previous.capture_status = part.capture_status
     previous.gaps += part.gaps
     return previous
 
