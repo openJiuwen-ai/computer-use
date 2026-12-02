@@ -127,7 +127,7 @@ def test_revise_matches_discussed_method_after_restart(model_server, tmp_path):
     program_id = "calculator.calculate"
     library = tmp_path / "library"
     CompileHistory(library).discuss("chat", program_id, "first")
-    server = model_server([_tool("compile_task", program_id=program_id, instruction="Support negative numbers")])
+    server = model_server([_tool("compile_task", program_id=program_id, instruction="Also require a date argument")])
     config = AgentConfig(workspace=str(tmp_path), compile_dir=str(library), check_desktop=False)
 
     async def scenario():
@@ -153,7 +153,7 @@ def test_revise_matches_discussed_method_after_restart(model_server, tmp_path):
                 conversation_id="chat",
                 parameters=None,
                 program_id=program_id,
-                instruction="Support negative numbers",
+                instruction="Make that function support negative numbers.",
             )
             assert compiler.history.discussion("chat")["version"] == "second"
 

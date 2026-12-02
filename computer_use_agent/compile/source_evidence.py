@@ -16,6 +16,13 @@ _WINDOW = re.compile(rf"^Window (\d+):(?: ({_QUOTED}))?")
 _SINGLE = re.compile(rf"^Window (\d+)(?:: ({_QUOTED}))?, App: ({_QUOTED})")
 _ACTION = re.compile(r"^Action \[(dispatched|verified)\]: #(\d+) Window (\d+) / Element (\d+)\b")
 _ROW = re.compile(r"^([0-9]+) (.+)$")
+_COLUMN = r"(?:C\d+|\(column unknown\)) "
+_GRID_ROW = re.compile(r"^Row \d+: " + _COLUMN)
+_ITEM = re.compile(r"^Item(?: \[(element|entry) (\d+)\])?: *")
+_ROW_BREAK = re.compile(_QUOTED + r"|(?P<separator> +\| +)(?=\d+ )")
+_GRID_BREAK = re.compile(_QUOTED + rf"|(?P<separator> +\| +{_COLUMN})")
+_ITEM_BREAK = re.compile(_QUOTED + r"|(?P<separator> +\| +| {2,})(?=\d+ )")
+CONTROL_FIELDS = {"value": "Value", "document_text": "Document text", "description": "Description"}
 _RECEIVER = re.compile(r"Window (\d+) / Element (\d+)$")
 _FIELDS = re.compile(
     _QUOTED
@@ -102,6 +109,15 @@ def _row_fields(body):
     return label, fields
 
 
+def control_value(row, field=None):
+    """Project a displayed property from the target's own row, preserving quoted values."""
+    _, fields = _row_fields(row)
+    if field is not None:
+        return fields.get(CONTROL_FIELDS[field])
+    # Some editable controls expose their text separately from an empty Value.
+    return next((fields[label] for label in CONTROL_FIELDS.values() if fields.get(label)), None)
+
+
 def _segment(body, fields, prefix):
     label = _ROLE.match(body)
     segment = {}
@@ -128,13 +144,30 @@ def _segment(body, fields, prefix):
 
 
 def _compact_rows(line):
-    # Separators inside quoted accessible names are data.
+    separator = _ROW_BREAK
+    if grid := _GRID_ROW.match(line):
+        line, separator = line[grid.end() :], _GRID_BREAK
+    elif item := _ITEM.match(line):
+        line, separator = line[item.end() :], _ITEM_BREAK
+        if item[1] == "element" and line:
+            line = f"{item[2]} {line}"  # The heading carries the owner's reference.
+    else:
+        line = line.removeprefix("Entry: ")
+    # Visual row/column labels are not controls. Separators inside a quoted name are data.
     start = 0
-    for match in re.finditer(_QUOTED + r"| \| (?=\d+ )", line):
-        if match[0] == " | ":
+    for match in separator.finditer(line):
+        if match.lastgroup == "separator":
             yield line[start : match.start()]
             start = match.end()
     yield line[start:]
+
+
+def _element_body(line, ref):
+    for part in _compact_rows(line.strip()):
+        row = _ROW.fullmatch(part)
+        if row and row[1] == ref:
+            return row[2]
+    return None
 
 
 @dataclass
@@ -192,14 +225,15 @@ class _Tree:
         if label:
             self._row(label[1], "", depth)
             content, depth = content[label.end() :], depth + 1
-        if not _ROW.match(content):
+        parts = list(_compact_rows(content))
+        if not _ROW.match(parts[0]):
             return
         group = None
         if self.group is not None and depth == self.group[0] + 1:
             depth, group = self.group
         else:
             self.group = None
-        for part in _compact_rows(content):
+        for part in parts:
             match = _ROW.match(part)
             if match:
                 ref, body = match.groups()
@@ -275,13 +309,13 @@ class _Observations:
                 if value := _unquote(match[2]):
                     native.segment[match[1]] = value
                 continue
-            elif element_ref and (row := _ROW.fullmatch(line)) and row[1] == element_ref:
+            elif element_ref and (body := _element_body(line, element_ref)) is not None:
                 owners = [rows[element_ref] for rows in self.windows.values() if element_ref in rows]
                 if len(owners) == 1:
                     node = owners[0]
-                    label, fields = _row_fields(row[2])
+                    label, fields = _row_fields(body)
                     node.segment.update(_segment(label, fields, ""))
-                    node.body, node.observation = row[2], execution
+                    node.body, node.observation = body, execution
                     node.displayed = fields.get("Description"), fields.get("Value")
                 element_ref = None
             elif tree:
@@ -403,10 +437,8 @@ def element_row(text):
     header = re.search(r"^Element (\d+):", text, re.MULTILINE)
     if header:
         for line in text[header.end() :].splitlines():
-            for part in _compact_rows(line.strip()):
-                row = _ROW.fullmatch(part)
-                if row and row[1] == header[1]:
-                    return row[2]
+            if (body := _element_body(line, header[1])) is not None:
+                return body
     raise ValueError("The element observation did not include the selected control's row")
 
 

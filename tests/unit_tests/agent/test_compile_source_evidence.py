@@ -1,6 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-from computer_use_agent.compile.source_evidence import delivered_text, for_model, observation_metadata
+import pytest
+
+from computer_use_agent.compile.source_evidence import (
+    delivered_text,
+    element_row,
+    for_model,
+    observation_metadata,
+    recorded_controls,
+)
 
 
 def _call(number, content, code="app.read()", *, receipts=(), error=False, session=None):
@@ -23,6 +31,28 @@ def _receipt(number, ref=72, window=3):
 
 def _hints(*calls):
     return for_model({"calls": list(calls)})["calls"][-1].get("target_hints", [])
+
+
+@pytest.mark.parametrize(
+    "rendered",
+    [
+        'Row 3: C1 21 text "Cart | C2 98 button Fake" | (column unknown) 72 button Open',
+        'Item [element 21]: row "Cart  98 button Fake"  72 button Open',
+        'Item [entry 86]: 21 row "Cart  98 button Fake"  72 button Open',
+        "Entry: 72 button Open",
+        "21 text Cart    |    72 button Open",
+    ],
+)
+def test_named_targets_survive_geometric_layout_in_full_and_scoped_reads(rendered):
+    full = _read("0 window Workbook\n\t" + rendered)
+    [clicked] = _hints(_call(1, full), _call(2, "", receipts=[_receipt(1, 72)]))
+    assert clicked["path"] == [{"role": "button", "name": "Open"}]
+    scoped = "Element 72:\nTree: full\n" + rendered.replace("72 button Open", "72 button Open, Value: Selected")
+    assert element_row(scoped) == "button Open, Value: Selected"
+    step = {"app": "Editor", "element": ["Open"]}
+    assert list(recorded_controls([_call(1, full), _call(2, scoped)], step, {2})) == ["button Open, Value: Selected"]
+    for visual_ref in (3, 86, 98):
+        assert not _hints(_call(1, full), _call(2, "", receipts=[_receipt(1, visual_ref)]))
 
 
 def test_source_path_from_prior_compact_observation_and_real_receipt():

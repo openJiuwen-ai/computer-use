@@ -60,6 +60,17 @@ def _text(value, field, limit=2048):
         raise ValueError(f"{field} has {len(value)} characters, maximum {limit}")
 
 
+def _check_entry_returns(entry):
+    pending = list(entry.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue  # Local helpers can use arbitrary intermediate values.
+        if isinstance(node, ast.Return) and isinstance(node.value, (ast.Dict, ast.DictComp)):
+            raise TypeError("The entry must return the independently observed value directly. Raise on failure.")
+        pending.extend(ast.iter_child_nodes(node))
+
+
 def _validate_code(code, method, parameters, *, choices=()):
     """Adapt the original Compile's static initialization and name checks to synchronous SDK code."""
     _text(code, "Python function module", 32000)
@@ -105,6 +116,7 @@ def _validate_code(code, method, parameters, *, choices=()):
     has_variadic = args.vararg is not None or args.kwarg is not None
     if (positional, keyword_only) != (["computer"], set(parameters)) or has_defaults or has_variadic:
         raise ValueError(f"{method} must take computer and exactly the declared keyword-only inputs")
+    _check_entry_returns(entry)
 
     postponed = any(isinstance(node, ast.ImportFrom) and node.module == "__future__" for node in tree.body)
     for node in ast.walk(tree):
@@ -279,7 +291,14 @@ def verification(metadata, inputs):
     fields = {"op", "contains", "absent", "equals", "return_as", "mode"}
     if "return_as" in step and step["return_as"] not in {"text", "integer"}:
         raise ValueError("Unknown return value projection")
-    supports_ensure = not metadata["read_only"] and op in {"read_text", "read_file"} and "equals" in step
+    field_read = op == "read" and "element" in step and "field" in step
+    if field_read:
+        fields.add("field")
+        if step["field"] not in source_evidence.CONTROL_FIELDS:
+            raise ValueError("Read a named control's value, document_text or description")
+    supports_ensure = (
+        not metadata["read_only"] and (op in {"read_text", "read_file"} or field_read) and "equals" in step
+    )
     if "mode" in step and (step["mode"] != "ensure" or not supports_ensure):
         raise ValueError("Ensure requires an exact target element or file value on a write method")
     if op in {"read", "read_text", "list_windows"}:
@@ -356,7 +375,8 @@ def check_history(metadata, examples, evidence, execution_ids):
     if step["op"] == "read" and "element" in step:
         eligible = {call["progress"]["executionId"] for call in calls[start:]}
         rows = source_evidence.recorded_controls(evidence["calls"], step, eligible)
-        if any(_observed(step, row) for row in rows):
+        values = (source_evidence.control_value(row, step["field"]) for row in rows) if "field" in step else rows
+        if any(value is not None and _observed(step, value) for value in values):
             return
         raise ValueError(
             f"The selected source executions do not establish the read outcome on {step['element']} in {step['app']!r}"
@@ -534,7 +554,13 @@ def _read(computer, step):
     if "element" in step:
         if not scope:
             app.read()  # Establish the current application lookup scope for this new handle.
-        return _Readback(source_evidence.element_row(app.element(step["element"], fresh=True, **scope).read().text))
+        row = source_evidence.element_row(app.element(step["element"], fresh=True, **scope).read().text)
+        if "field" in step:
+            value = source_evidence.control_value(row, step["field"])
+            if value is None:
+                raise _MissingTarget(f"The named control did not report its {step['field']}")
+            return _Readback(value)
+        return _Readback(row)
     return _Readback(app.read(full=True, **scope).text)
 
 
@@ -572,6 +598,26 @@ def confirmed(artifact, parameters, reply):
     )
 
 
+def _matches_return(metadata, verify, observed, value):
+    if canonical(value) == canonical(observed.returned_value(verify)):
+        return True
+    # Older choice setters declare a single input marker and return the displayed scalar.
+    # The complete value must be present on the fixed control, even when its children list every option.
+    markers = metadata["verify"].get("contains", [])
+    return (
+        not metadata["read_only"]
+        and verify["op"] == "read"
+        and "element" in verify
+        and "field" not in verify
+        and "return_as" not in verify
+        and len(markers) == 1
+        and isinstance(markers[0], dict)
+        and set(markers[0]) == {"input"}
+        and verify["contains"] == [value]
+        and source_evidence.control_value(observed.text) == value
+    )
+
+
 def _accept_output(metadata, parameters, verify, observed, returned, writes):
     if _calculator_method(metadata):
         from .calculator import verify_result
@@ -582,10 +628,10 @@ def _accept_output(metadata, parameters, verify, observed, returned, writes):
             return "FALSE", "No Calculator input was dispatched."
         if not verify_result(metadata, parameters, observed.text, returned.get("value")):
             return "FALSE", "The returned or expected value disagrees with the independently read Calculator result."
-    elif metadata["read_only"] or returned:
-        expected = observed.returned_value(verify)
-        if "value" not in returned or canonical(returned["value"]) != canonical(expected):
-            return "FALSE", "The function return does not match the independently observed value."
+    elif (metadata["read_only"] or returned) and (
+        "value" not in returned or not _matches_return(metadata, verify, observed, returned["value"])
+    ):
+        return "FALSE", "The function return does not match the independently observed value."
     return ("TRUE" if observed.matches(verify) else "FALSE"), observed.text[:4000]
 
 

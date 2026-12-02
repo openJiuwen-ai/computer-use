@@ -199,3 +199,32 @@ def test_calc_facade_uses_saved_workbook_verification(tmp_path, monkeypatch, des
     finally:
         sys.modules.pop("compiled_apps.calc", None)
         sys.modules.pop("compiled_apps", None)
+
+
+def test_discovery_omits_incompatible_cached_drafts_and_current_methods(tmp_path, desktop, monkeypatch):
+    compiler = Compiler(tmp_path, None, lambda *_: None)
+    library = compiler.library
+    published = library.publish(*_ready(library, desktop, "list_running"))
+    draft, report = _ready(library, desktop, "show_apps")
+    library.save_check(draft.path, {**report, "status": "ready_to_validate", "catalog": library.method_info(draft)})
+    malformed, check = _ready(library, desktop, "damaged")
+    library.save_check(
+        malformed.path, {**check, "status": "ready_to_validate", "definition": {**malformed.definition, "id": None}}
+    )
+
+    def ids():
+        return {row["program_id"] for row in compiler.catalog(include_drafts=True) or []}
+
+    original = {published.definition["id"], f"draft-{draft.path.name}"}
+    assert ids() == original
+    # Legacy current.json files cache the catalogue but predate indexed runtime constraints.
+    index = published.path.parent / "current.json"
+    entry = json.loads(index.read_text())
+    entry.pop("constraints", None)
+    index.write_text(json.dumps(entry))
+    assert ids() == original
+    monkeypatch.setattr(workflow, "revision", lambda *_: "changed-runtime")
+    assert not ids()
+    for identity in original:
+        reply = asyncio.run(compiler.run(identity, {}))
+        assert reply["status"] == "refused" and reply["effect"] == "none"

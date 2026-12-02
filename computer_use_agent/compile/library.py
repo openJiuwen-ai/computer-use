@@ -22,6 +22,13 @@ _METHOD_ID = re.compile(r"([a-z][a-z0-9_]{0,63})\.([a-z][a-z0-9_]{0,79})")
 logger = logging.getLogger(__name__)
 
 
+def _current_constraints(program_id):
+    if program_id in (calc.ID, calc.LEGACY_ID):
+        return calc.revision()
+    package, _, method = program_id.partition(".")
+    return workflow.revision({"package": package, "method": method})
+
+
 @contextmanager
 def _publication_lock(directory):
     """Serialize pointer replacement for this method across independent Agent processes."""
@@ -273,7 +280,10 @@ class Library:
                 report = json.loads((path / "check.json").read_text(encoding="utf-8"))
                 if not isinstance(report, dict) or report.get("status") != "ready_to_validate":
                     continue
-                if report["definition"]["version"] != version:
+                definition = report["definition"]
+                if definition["version"] != version or not isinstance(definition["id"], str):
+                    continue
+                if definition["constraints"] != _current_constraints(definition["id"]):
                     continue
                 if not isinstance(report.get("catalog"), dict):
                     try:
@@ -325,6 +335,7 @@ class Library:
             index = {
                 "version": version,
                 "definition": fingerprint(draft.definition),
+                "constraints": draft.manifest["constraints"],
                 "catalog": self.method_info(draft),
             }
             pointer.write_text(canonical(index) + "\n", encoding="utf-8")
@@ -414,7 +425,15 @@ class Library:
         for program_id, pointer in self._pointers():
             try:
                 entry = json.loads(pointer.read_text(encoding="utf-8"))
-                if isinstance(entry, dict):
+                if not isinstance(entry, dict) or not isinstance(entry.get("version"), str):
+                    continue
+                if not _VERSION.fullmatch(entry["version"]):
+                    continue
+                constraints = entry.get("constraints")
+                if constraints is None:
+                    manifest = pointer.parent / entry["version"] / "manifest.json"
+                    constraints = json.loads(manifest.read_text(encoding="utf-8"))["constraints"]
+                if constraints == _current_constraints(program_id):
                     yield program_id, entry
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, KeyError):
                 logger.warning("Cannot read compiled method index %s", pointer, exc_info=True)

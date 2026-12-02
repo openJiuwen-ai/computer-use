@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
@@ -215,11 +214,11 @@ class ComputerUseToolkit:
                         name="compile_task",
                         description=(
                             "On explicit request, compile the last completed desktop task or a specified part. "
-                            "To revise a method, pass its offered program_id and the requested change."
+                            "The compiler receives the user's request directly. "
+                            "To revise a method, pass its offered program_id."
                         ),
                         properties={
                             "program_id": {"type": "string", "description": "Existing method or draft to revise."},
-                            "instruction": {"type": "string", "description": "Requested change or task fragment."},
                         },
                         required=[],
                     )
@@ -304,7 +303,7 @@ class ComputerUseToolkit:
                 result = await self._compile_task(
                     conversation_id=source.conversation_id,
                     program_id=inputs.get("program_id"),
-                    instruction=inputs.get("instruction") or source.query,
+                    instruction=source.query,
                 )
                 text = describe_result(result, chinese=chinese)
                 success = True

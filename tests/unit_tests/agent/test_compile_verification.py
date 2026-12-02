@@ -126,3 +126,108 @@ def test_scoped_choice_verifier_ignores_an_option_still_visible_under_the_contro
     step = {"op": "read", "app": "Shop", "element": ["Delivery"], "contains": ["Express"]}
     assert not workflow._read(desktop, step).matches(step)
     assert workflow._read(desktop, step).matches(step)
+
+
+@pytest.mark.parametrize(
+    ("displayed", "returned", "status"),
+    [
+        ("Express", "Express", "succeeded"),
+        ("Local", "Express", "failed"),
+        ("Express Plus", "Express", "failed"),
+        ("Express", "Local", "failed"),
+    ],
+)
+def test_choice_return_is_checked_against_the_fixed_control_value(tmp_path, displayed, returned, status):
+    chosen = ["Standard"]
+
+    def click():
+        chosen[0] = displayed
+        return SimpleNamespace(status="dispatched")
+
+    def read():
+        return SimpleNamespace(
+            text=f"Element 19:\nTree: full\n19 combo box Delivery, Description: {chosen[0]}, "
+            "Actions: Open\n\t20 menu item Express"
+        )
+
+    app = SimpleNamespace(read=lambda: None, element=lambda *a, **kw: SimpleNamespace(click=click, read=read))
+    desktop = SimpleNamespace(
+        app=lambda _: app, list_apps=lambda: [SimpleNamespace(display_name="Shop", id=1, is_running=True)]
+    )
+    proposal = {
+        "method": "choose",
+        "title": "Delivery",
+        "intent": "Choose service",
+        "inputs": {"service": {"value": "Standard", "meaning": "requested service"}},
+        "code": (
+            "def choose(computer, *, service):\n    app = computer.app('Shop')\n"
+            f"    app.element([{{'name': service}}]).click()\n    return {returned!r}"
+        ),
+        "verify": {"op": "read", "app": "Shop", "element": ["Delivery"], "contains": [{"input": "service"}]},
+        "source_execution_ids": [1],
+    }
+    artifact, metadata, _ = Library.function_draft(tmp_path, proposal, read_only=False)
+    params = {workflow.SCOPE: artifact.definition["id"], "service": "Express"}
+    result = asyncio.run(workflow._run(desktop, artifact, params, metadata))
+    assert result["status"] == status
+    if status == "succeeded":
+        assert result["value"] == "Express" and workflow.confirmed(artifact, params, result)
+    else:
+        assert "value" not in result
+
+
+def test_explicit_field_checks_the_same_property_in_history_and_at_runtime():
+    step = {
+        "op": "read",
+        "element": ["Delivery"],
+        "app": "Shop",
+        "field": "description",
+        "equals": {"input": "service"},
+    }
+    metadata = {"method": "choose", "read_only": False, "verify": step}
+
+    def call(value):
+        return {
+            "code": "app.element(['Delivery']).click()",
+            "is_error": False,
+            "progress": {"completion": "finished", "executionId": 1, "receipts": [{"status": "dispatched"}]},
+            "content": f'App: "Shop".\nTree: full\nWindow 1: "Order"\n19 combo box Delivery, Description: {value}\n\t20 menu item Express',
+        }
+
+    params = {"service": "Express"}
+    workflow.check_history(metadata, params, {"calls": [call("Express")]}, [1])
+    with pytest.raises(ValueError, match="do not establish"):
+        workflow.check_history(metadata, params, {"calls": [call("Express Plus")]}, [1])
+    resolved = workflow.verification(metadata, params)
+    read = lambda: SimpleNamespace(
+        text="Element 19:\nTree: full\n19 combo box Delivery, Description: Express, Actions: Open"
+    )
+    app = SimpleNamespace(read=lambda: None, element=lambda *a, **kw: SimpleNamespace(read=read))
+    desktop = SimpleNamespace(
+        list_apps=lambda: [SimpleNamespace(display_name="Shop", id=1, is_running=True)], app=lambda _: app
+    )
+    result = workflow._read(desktop, resolved)
+    assert result.returned_value(resolved) == "Express" and result.matches(resolved)
+    with pytest.raises(ValueError):
+        workflow.verification({**metadata, "verify": {**step, "field": "actions"}}, params)
+
+
+def test_generated_control_reader_must_return_the_value_it_can_verify(tmp_path):
+    proposal = {
+        "method": "delivery",
+        "title": "Delivery",
+        "intent": "Read the selected delivery service",
+        "inputs": {},
+        "verify": {"op": "read", "app": "Shop", "element": ["Delivery"], "field": "description"},
+        "source_execution_ids": [1],
+    }
+    helper = (
+        "def delivery(computer):\n"
+        "    def parse(control):\n"
+        "        return {'actual': control.read().text.split('Description: ')[1]}\n"
+        "    value = parse(computer.app('Shop').element(['Delivery']))['actual']\n"
+    )
+    with pytest.raises(TypeError, match="return.*observed value"):
+        invalid = {**proposal, "code": helper + "    return {'ok': True, 'actual': value}"}
+        Library.function_draft(tmp_path, invalid, read_only=True)
+    Library.function_draft(tmp_path, {**proposal, "code": helper + "    return value"}, read_only=True)

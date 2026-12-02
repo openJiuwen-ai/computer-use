@@ -463,7 +463,8 @@ async def _infer(model, evidence, *, repair=None, expand=None, record=None):
                     '"intent":"short matching request and prerequisites","inputs":{},"code":"Python source",'
                     '"verify":{},"source_execution_ids":[1,2]}}. If repair is present, fix the stated error. '
                     'Each input is named and has {"value":<original scalar>,"meaning":string}. Parameterize '
-                    "changeable user inputs, including document paths, names, dates and replacement text. Keep example "
+                    "the inputs the user wants to vary. Read other necessary context from the current desktop; "
+                    "do not turn incidental values seen in a recording into required parameters. Keep example "
                     "values out of the function source and catalog intent. Define a synchronous "
                     "def named_function(computer, *, input1, input2): with the exact declared keyword-only inputs. "
                     "With no inputs, use def named_function(computer):. Helper functions are allowed. At import, "
@@ -485,7 +486,8 @@ async def _infer(model, evidence, *, repair=None, expand=None, record=None):
                     "When the caller chooses the value, bind the leaf name to the current input, for example "
                     "[{'role':'staticText','name':option_name}]. On macOS, a title-less item's AXDescription "
                     "can supply its accessible name. Use name in the path; use the canonical SDK role if known. "
-                    "Call app.read() before an app-wide lookup without window, or scope the lookup to the current window. "
+                    "Scope lookups to the current window, or call app.read() before an app-wide lookup. "
+                    "When a guard searches the window's current contents, use app.read(window=..., full=True).text. "
                     "After opening the list, resolve the option afresh in its own window scope. After clicking it, "
                     "read back the original fixed control with app.element(control_path, window=window, fresh=True).read().text. "
                     "The verify object's element field is declarative. App.read has no element keyword. "
@@ -505,10 +507,13 @@ async def _infer(model, evidence, *, repair=None, expand=None, record=None):
                     "file). Include contains or absent lists of observed text, or equals for an exact result. Use "
                     '{"input":"name"} for a whole value or marker and {"file_uri":"name"} for a file URI. '
                     "For reads return the actual observed value (list of names for listings, string for text; "
-                    "return_as=integer for verified integer text). For a choice, use op read with element set to the "
-                    "fixed control path and contains:[{'input':'option_name'}] to check its displayed state. "
-                    "For a setter, finish without a return value unless the user requests one. "
-                    "Avoid returning raw observation text with transient refs. "
+                    "return_as=integer for verified integer text). For a choice, read the fixed control and compare "
+                    "its displayed property exactly. For example, if the source shows Description: Express, use "
+                    "verify={op:'read',app:...,element:control_path,field:'description',equals:{input:'service'}}. "
+                    "Supported fields are value, document_text and description; choose the one observed on that control. "
+                    "If the caller asks for the value, return that scalar from the fixed control's fresh read. "
+                    "Otherwise a setter may finish without returning a value. Raise on failure. The Agent formats "
+                    "the user-facing reply; never wrap the return value in a status dictionary or observation dump. "
                     "read_text is only for controls with a text source. For writes choose a marker that changes when "
                     "the requested outcome happens. Use mode=ensure only for an exact desired target state. Use an observable "
                     "business result with the supplied inputs and a specific success marker. Leave out generated "
