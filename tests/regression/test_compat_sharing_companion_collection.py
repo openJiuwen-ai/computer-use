@@ -20,6 +20,7 @@ from computer_use.interaction.read.views.source import WindowSource
 from computer_use.interaction.read.views.window_collection import collect_window_batch
 from computer_use.interaction.read.views.window_parts import ViewRequest, WindowPart
 from computer_use.interaction.read.views.window_reader import WindowReader
+from computer_use.native import queries
 from computer_use.native.contracts import HostPolicy
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.queries import remaining_observation_budget_ms
@@ -59,7 +60,8 @@ def window(key, *, parent=None):
 def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete=False, no_parent_pixels=False,
              visual_only=False, rootless=False, modal=False, focused=None, explicit_child=False,
              stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
-             probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True):
+             probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True,
+             probe_wait=None):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
@@ -107,7 +109,8 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     async def delayed_query(delay):
         with port.calls.claim(30000) as remaining:
             assert remaining() > 29000  # optional work must not shorten the operation's hard deadline
-            await asyncio.sleep(min(delay, remaining_observation_budget_ms() / 1000 + .002))
+            wait = probe_wait or asyncio.sleep
+            await wait(min(delay, remaining_observation_budget_ms() / 1000 + .002))
             remaining_observation_budget_ms()
 
     async def member(owner, item, requested, **kwargs):
@@ -205,16 +208,32 @@ def test_changed_companion_context_restores_current_window_pixels(monkeypatch, t
 
 @pytest.mark.parametrize("rootless_refresh", [False, True])
 def test_optional_classification_has_short_budget_and_keeps_pixels(monkeypatch, rootless_refresh):
-    started = time.monotonic()
+    clock = SimpleNamespace(now=0.0)
+    waits = []
+    # Replace only the soft-budget module's clock. Event-loop scheduling and
+    # the ordinary operation deadline continue using the real monotonic clock.
+    monkeypatch.setattr(queries, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    async def advance_probe_clock(delay):
+        waits.append(delay)
+        assert remaining_observation_budget_ms() == 100
+        clock.now = .090
+        assert 0 < remaining_observation_budget_ms() <= 11
+        clock.now = delay
+        with pytest.raises(TimeoutError, match="Optional observation collection budget exhausted"):
+            remaining_observation_budget_ms()
+        # delayed_query checks the real budget again and propagates its
+        # TimeoutError through the production pixel-fallback path.
+
     batch, calls, _, child = scenario(
         monkeypatch, view="image", ordinary=True, visual_only=rootless_refresh,
         probe_delay=0 if rootless_refresh else .160, refresh_delay=.160 if rootless_refresh else 0,
+        probe_wait=advance_probe_clock,
     )
-    elapsed = time.monotonic() - started
+    assert waits == pytest.approx([.102])
     captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
     assert captured.image is not None and captured.capture_status is None
     assert calls[-1][0:2] == ("C", "image")
-    assert elapsed < .145, f"optional classification delayed image delivery by {elapsed:.3f}s"
 
 
 def test_optional_classification_preserves_user_cancellation(monkeypatch):
