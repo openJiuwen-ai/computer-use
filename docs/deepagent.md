@@ -146,7 +146,7 @@ CLI 的 `/compile` 也可以编译上一项任务。`/debug` 显示任务 ID，`
 
 ### 从 Python 调用
 
-默认库根目录为 `~/.computer-use/agent/compile`。可以在 CLI 配置或 `AgentConfig` 中使用 `compile_dir` 指定根目录。发布后，把库根目录加到 Python 的模块搜索路径即可导入应用包，例如在上述仓库目录运行：
+生成的应用包和草稿默认保存在用户目录 `~/.computer-use/agent/compile`。如需自定义位置，可在 CLI 配置或 `AgentConfig` 中将 `compile_dir` 指向仓库之外的目录。发布后，在仓库根目录执行以下命令即可从 Python 导入应用包。
 
 ```bash
 PYTHONPATH="$HOME/.computer-use/agent/compile" uv run --extra agent --extra compile python
@@ -167,7 +167,7 @@ with Computer() as computer:
 
 ```bash
 uv run --extra agent --extra compile python -m scripts.evaluation.compile_benchmark \
-  --pairs 4 --output outputs/compile-benchmark
+  --pairs 4 --output "$HOME/.computer-use/agent/benchmarks/calc-$(date +%Y%m%d-%H%M%S)"
 ```
 
 基准使用 CLI 配置中的模型、本机 macOS MCP 和临时工作簿。每对试验使用相同的文件字节和任务请求，交替执行基线与复用。四对覆盖不同文档、表名、区域和精度，以及额外读取单元格的复合任务。每次独立回读保存的工作簿。每个任务的 `model_calls.jsonl` 保存提供方的 token 用量，`summary.json` 包含模型和原生命令次数、耗时、全样本和成功配对收益，以及单独计量的编译验收成本。回本次数按 token 和时间分别计算。

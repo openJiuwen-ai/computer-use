@@ -8,8 +8,11 @@ import inspect
 import json
 import logging
 import os
+import shutil
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -56,6 +59,27 @@ def _ready(library, desktop, method, *, comment="", revision=None):
         "source": {"status": "succeeded", "evidence_sha256": fingerprint(evidence)},
         "cases": [{**check, "case": "live_read"}],
     }
+
+
+def test_git_ignores_generated_library_files(tmp_path, desktop):
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("Git is required to check repository ignore rules")
+    subprocess.run([git, "init", "--quiet"], cwd=tmp_path, check=True)
+    shutil.copyfile(Path(__file__).resolve().parents[3] / ".gitignore", tmp_path / ".gitignore")
+
+    compiler = Compiler(tmp_path / "local-library", None, lambda *_: None)
+    method = compiler.library.publish(*_ready(compiler.library, desktop, "list_running"))
+    compiler.history.discuss("test", method.definition["id"], method.definition["version"])
+    note = compiler.library.root / "drafts" / "design.md"
+    note.touch()
+
+    visible = subprocess.check_output(
+        [git, "ls-files", "--others", "--exclude-per-directory=.gitignore", "--", "local-library"],
+        cwd=tmp_path,
+        text=True,
+    ).splitlines()
+    assert visible == [note.relative_to(tmp_path).as_posix()]
 
 
 def test_catalog_skips_modified_legacy_draft_and_explicit_run_reports_digest_error(tmp_path, desktop, caplog):
