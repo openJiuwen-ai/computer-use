@@ -7,10 +7,14 @@ import sys
 
 
 def run(journal, configuration):
-    platform, dispatch, cleanup, confirmation, global_input, extra_capabilities = json.loads(configuration)
+    platform, dispatch, cleanup, confirmation, global_input, extra_capabilities, held_drag = json.loads(configuration)
     capabilities = ["cancel", "requestDedup", "nativeOperations", *extra_capabilities]
     if global_input:
         capabilities.extend(("nativeGlobalInput", "nativePointLocation"))
+    if held_drag:
+        kinds = ("drag_begin", "drag_move", "drag_end") if held_drag is True else held_drag
+        capabilities.append("nativeGlobalInputIntentsV1")
+        capabilities.extend(f"nativeGlobalInput:{kind}" for kind in kinds)
     for line in sys.stdin:
         request = json.loads(line)
         method, params = request["method"], request["params"]
