@@ -827,11 +827,21 @@ fn make_node(
             value = Cow::Owned(Value::Bool(*state));
             Some(*field)
         } else if let Some(
-            state @ ("enabled" | "focused" | "focusable" | "selected" | "selectable" | "modal" | "busy" | "visible"
+            state @ ("enabled" | "focused" | "focusable" | "selected" | "selectable" | "editable" | "modal" | "busy" | "visible"
             | "showing"),
         ) = key.strip_prefix("states.")
         {
             Some(state)
+        } else if key == "states.expanded"
+            && metadata.field_sources.and_then(|sources| sources.get(key)).and_then(Value::as_str)
+                == Some("ExpandCollapse.ExpandCollapseState")
+            && matches!(original.as_str(), Some("expanded" | "collapsed" | "partial" | "leaf"))
+        {
+            // Keep the binary geometry/outline hint only for the two definite binary states.
+            if matches!(original.as_str(), Some("expanded" | "collapsed")) {
+                put(&mut node, "expanded", Value::Bool(original.as_str() == Some("expanded")));
+            }
+            Some("expandCollapseState")
         } else if key == "states.expanded" && matches!(original.as_str(), Some("expanded" | "collapsed")) {
             value = Cow::Owned(Value::Bool(original.as_str() == Some("expanded")));
             Some("expanded")
@@ -996,6 +1006,15 @@ fn make_node(
         if let Some(description) = description {
             put(&mut record, "description", description.clone());
         }
+        // A field action and an unavailable action cannot stand in for
+        // the object's ordinary click, even when their names match.
+        for (field, value) in action.as_map().into_iter().flatten() {
+            if (field == "available" && value.as_bool() == Some(false))
+                || (field == "target" && value.as_seq().is_some_and(|path| !path.is_empty()))
+            {
+                put(&mut record, field, value.clone());
+            }
+        }
         actions.push(Value::Map(record));
     }
     put(&mut node, "actions", Value::Seq(actions));
@@ -1085,7 +1104,7 @@ fn place_window_content(
     // Unlabelled icons can have identical roles and entirely different screen
     // positions. Give their real element numbers with window-relative AX
     // geometry, independent of screenshot scaling or a composite's origin.
-    let geometry = super::geometry::collect_geometry(&snapshot.observation);
+    let (geometry, _) = super::geometry::collect_bounds(&snapshot.observation);
     let Some(origin) = ordinals.get(root).and_then(|id| geometry.get(id)) else { return };
     let mut seen = HashSet::new();
     while let Some(index) = pending.pop() {

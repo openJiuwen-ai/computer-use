@@ -17,7 +17,7 @@ use super::{
         DisclosureError, DisclosurePlan, DisclosurePolicy,
     },
     geometric::{BlockId, GeometricContext, GeometricPlan, GeometryError},
-    geometry::outside_window_fields,
+    geometry::{outside_window_fields, viewport_ranges, ViewportKind, ViewportRange},
     numbering::NodeId,
     projection::{Projection, ProjectionError},
     render::{
@@ -25,6 +25,7 @@ use super::{
         details::DetailSource,
         fallback::{self, append_scoped, FailureStage, PresentationFailure},
         geometric::{groups as group_text, render_geometric, GeometricRendered, WriterOptions},
+        lines::reference_set,
         RenderedPart, RenderedSection, RenderedSnapshot, TextError,
     },
     value::Value,
@@ -57,6 +58,7 @@ impl From<DeliveryInterrupted> for CompactError {
 pub(crate) struct CompactRoot {
     pub(crate) projection: Arc<Projection>,
     pub(crate) interface: GeometricPlan,
+    flow_render: std::sync::OnceLock<GeometricRendered>,
     pub(crate) atoms: AtomPlan,
     pub(crate) disclosure: DisclosurePlan,
     pub(crate) collections: CollectionDocument,
@@ -64,18 +66,104 @@ pub(crate) struct CompactRoot {
     pub(crate) groups: GroupDisclosurePlan,
     pub(crate) sharing: SharingPlan,
     pub(crate) coverage: CoveragePlan<BlockId>,
+    folded_outline_members: HashSet<NodeId>,
+    pub(crate) viewport_notes: Vec<ViewportNote>,
+    outside_viewport: HashSet<NodeId>,
+    intersects_viewport: HashSet<NodeId>,
     pub(crate) slices: TextSliceDocument,
     pub(crate) readable: ReadablePlan,
     pub(crate) outside_window_fields: HashSet<NodeId>,
     pub(crate) deferred_native_fields: Vec<Value>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ViewportNote {
+    pub(crate) owner: String,
+    pub(crate) kind: ViewportKind,
+    pub(crate) outside: String,
+    pub(crate) intersecting_edge: String,
+    pub(crate) unknown: String,
+    pub(crate) page_text: String,
+}
+
+impl ViewportNote {
+    fn heading(&self) -> String {
+        let scope = match self.kind {
+            ViewportKind::Window => "Window bounds",
+            ViewportKind::ScrollArea => "Viewport bounds",
+        };
+        format!("{scope} of element {} (reported geometry)", self.owner)
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let bounds = [("outside", &self.outside), ("intersect edge", &self.intersecting_edge), ("unknown", &self.unknown)]
+            .into_iter().filter(|(_, refs)| !refs.is_empty()).map(|(label, refs)| format!("{label}: {refs}"))
+            .collect::<Vec<_>>();
+        let mut text = self.heading();
+        if !self.page_text.is_empty() {
+            text.push_str(&format!(". Page text in viewport: {}", self.page_text));
+        }
+        if !bounds.is_empty() {
+            text.push_str(if self.page_text.is_empty() { ": " } else { ". " });
+            text.push_str(&bounds.join("; "));
+        }
+        text.push('.');
+        text
+    }
+
+    pub(crate) fn removed_text(&self) -> String {
+        let record = if self.outside.is_empty() && self.intersecting_edge.is_empty() && self.unknown.is_empty() {
+            "previous page text no longer confirmed"
+        } else {
+            "previous clipping report no longer shown"
+        };
+        format!("{}: {record}.", self.heading())
+    }
+}
+
+fn viewport_note(
+    projection: &Projection, atoms: &AtomPlan, owner: NodeId, range: ViewportRange, is_displayed: impl Fn(NodeId) -> bool,
+) -> Result<Option<ViewportNote>, TextError> {
+    if range.page_text.is_empty() && range.outside.is_empty() && range.intersects_edge.is_empty() { return Ok(None); }
+    let display_ref = |id| {
+        is_displayed(id).then(|| projection.node(id)).flatten().map(|node| node.reference.as_str())
+    };
+    let Some(owner) = display_ref(owner) else { return Ok(None); };
+    let references = |members: &[NodeId]| reference_set(members.iter().copied().filter_map(display_ref));
+    let outside = references(&range.outside)?;
+    let intersecting_edge = references(&range.intersects_edge)?;
+    let mut unknown = references(&range.unknown)?;
+    // Keep the scope's unresolved geometry without naming unlisted sources.
+    if range.unknown.iter().any(|&id| !is_displayed(id)) {
+        if !unknown.is_empty() { unknown.push_str(", plus "); }
+        unknown.push_str("unlisted captured content");
+    }
+    // Cite one short displayed text per page. Page ownership follows confirmed
+    // source edges, including passive wrappers, independently of their layout.
+    let mut reported_page = None;
+    let page_text = range.page_text.iter().filter_map(|&(page, child)| {
+        if Some(page) == reported_page || !is_displayed(page) || !is_displayed(child) { return None; }
+        let atom = atoms.atoms.get(&child)?;
+        let text = atom.slots.iter().filter(|slot| matches!(slot.key.as_str(), "name" | "value")
+            && slot.protection.is_none() && !slot.has_preview()).find_map(|slot| slot.value.as_str()
+            .filter(|text| !text.trim().is_empty() && text.chars().take(121).count() <= 120
+                && !text.chars().any(char::is_control)))?;
+        let reference = display_ref(page)?;
+        reported_page = Some(page);
+        Some(format!("page element {reference}, text {} {text:?}", atom.reference))
+    }).collect::<Vec<_>>().join("; ");
+    let has_clipping = !range.outside.is_empty() || !range.intersects_edge.is_empty();
+    Ok((!page_text.is_empty() || has_clipping && (!outside.is_empty() || !intersecting_edge.is_empty() || !unknown.is_empty())).then(|| ViewportNote {
+        owner: owner.to_owned(), kind: range.kind, outside, intersecting_edge, unknown, page_text,
+    }))
+}
+
 impl CompactRoot {
     pub(crate) fn prepare(
         capture: &PreparedCapture, root: usize, window: Option<&WindowContext>, recovery_prefix: usize,
     ) -> Result<Self, CompactError> {
-        let projection = capture.branches.get(root).and_then(|branch| branch.projection.as_ref().ok())
-            .ok_or(CompactError::MissingRoot)?;
+        let branch = capture.branches.get(root).ok_or(CompactError::MissingRoot)?;
+        let projection = branch.projection.as_ref().map_err(|_| CompactError::MissingRoot)?;
         let snapshot = &capture.capture.snapshot;
         let summarized = selection_summary_refs(snapshot, &capture.semantic, projection, capture.capture.tokens())
             .map_err(CompactError::Render)?;
@@ -99,7 +187,8 @@ impl CompactRoot {
         let context = GeometricContext {
             projection, geometry: &capture.geometry, facts: Some(snapshot), atoms: Some(&atom_evidence),
         };
-        let interface = GeometricPlan::build(&context, true).map_err(CompactError::Geometry)?;
+        let mut interface = GeometricPlan::build(&context, true).map_err(CompactError::Geometry)?;
+        content::record::bind_entries(&mut interface, &context);
         let disclosure = disclosure::plan(
             snapshot, projection, &capture.semantic, capture.capture.tokens(), true, DisclosurePolicy::default(),
         ).map_err(CompactError::Disclosure)?;
@@ -109,8 +198,6 @@ impl CompactRoot {
             interface: Some(&interface), disclosure: Some(&disclosure), evidence: Some(&capture.evidence),
             snapshot: Some(snapshot), semantic: Some(&capture.semantic), tokens: capture.capture.tokens(),
         }).map_err(CompactError::Render)?;
-        let collections = collections::prepare(&interface, projection, &atoms, snapshot)
-            .map_err(CompactError::Collection)?;
         let fields = content::plan_fields(projection, &interface, &atoms, Some(&capture.evidence), true)
             .map_err(CompactError::Content)?;
         let groups = groups::plan(&GroupRequest {
@@ -121,6 +208,28 @@ impl CompactRoot {
         }).map_err(CompactError::Group)?;
         let mut excluded_sources = fields.excluded_sources();
         excluded_sources.extend(groups.groups.iter().flat_map(|group| group.recovery_refs.iter().copied()));
+        let mut collections = collections::prepare(&interface, projection, &atoms, snapshot, &capture.geometry)
+            .map_err(CompactError::Collection)?;
+        // Group/field formatting owns its members and takes precedence over the table writer.
+        let claimed_blocks: HashSet<_> = fields.fields.iter().map(|field| field.block)
+            .chain(groups.groups.iter().map(|group| group.parent)).collect();
+        collections.retain_unclaimed_representatives(|id| {
+            excluded_sources.contains(&id)
+                || interface.ref_locations.get(&id).is_some_and(|block| claimed_blocks.contains(block))
+        });
+        let folded_outline_members: HashSet<_> = collections.folded_outline_members().collect();
+        let mut outside_viewport = HashSet::new();
+        let mut intersects_viewport = HashSet::new();
+        let viewport_notes = viewport_ranges(&snapshot.observation, &capture.geometry, capture.capture.other_bounds(), &branch.members)
+            .into_iter().filter_map(|(owner, range)| {
+                collections::prioritize_visible_records(&mut collections, &range, &interface, &atoms);
+                outside_viewport.extend(range.outside.iter().copied());
+                intersects_viewport.extend(range.intersects_edge.iter().copied());
+                viewport_note(projection, &atoms, owner, range, |id| {
+                    interface.ref_locations.contains_key(&id) && !folded_outline_members.contains(&id)
+                }).transpose()
+            })
+            .collect::<Result<_, _>>().map_err(CompactError::Render)?;
         let sharing_evidence = capture_sharing_evidence(
             projection, &atoms, snapshot, Some(&capture.evidence), Some(&actions.projected),
         ).map_err(CompactError::Sharing)?;
@@ -140,7 +249,11 @@ impl CompactRoot {
             projection, atoms: &atoms, snapshot, value_fields: capture.semantic.get("value_fields"),
             disclosure: Some(&disclosure), excluded_sources: &excluded_sources, excluded_slots: &excluded_slots,
         }).map_err(CompactError::Sharing)?;
-        let readable = content::readable::plan(projection, &interface, &atoms, &sharing).map_err(CompactError::Content)?;
+        let mut readable = content::readable::plan(projection, &interface, &atoms, &sharing).map_err(CompactError::Content)?;
+        readable.application_menu_bar = capture.capture.part().scope_kind == Some("applicationMenu")
+            && snapshot.observation.get("backend").and_then(Value::as_str) == Some("macos")
+            && matches!(projection.roots.as_slice(), [root] if projection.node(*root)
+                .is_some_and(|node| node.field("role").and_then(Value::as_str) == Some("menuBar")));
         let options = &projection.options;
         let mut outside_window_fields = if options.compact && options.public_api && options.share_descriptions
             && capture.semantic.get("scope_kind").and_then(Value::as_str) == Some("window")
@@ -150,10 +263,19 @@ impl CompactRoot {
             HashSet::new()
         };
         outside_window_fields.retain(|id| projection.node(*id).is_some());
-        Ok(Self {
-            projection: Arc::clone(projection), interface, atoms, disclosure, collections, fields, groups, sharing,
-            coverage, slices, readable, outside_window_fields, deferred_native_fields,
-        })
+        Ok(Self { projection: Arc::clone(projection), interface, flow_render: Default::default(), atoms, disclosure, collections, fields, groups, sharing, coverage, folded_outline_members, outside_window_fields, viewport_notes, outside_viewport, intersects_viewport, slices, readable, deferred_native_fields })
+    }
+
+    pub(crate) fn represented_by_outline_row(&self, id: NodeId) -> bool {
+        self.folded_outline_members.contains(&id)
+    }
+
+    fn reading_presentation(&self, backend: &str, budget: &mut DeliveryBudget<'_>) -> Result<&GeometricRendered, CompactError> {
+        if self.flow_render.get().is_none() {
+            let rendered = self.render(backend, budget)?;
+            let _ = self.flow_render.set(rendered);
+        }
+        Ok(self.flow_render.get().expect("completed reading presentation"))
     }
 
     pub(crate) fn render(&self, backend: &str, budget: &mut DeliveryBudget<'_>) -> Result<GeometricRendered, CompactError> {
@@ -167,13 +289,19 @@ impl CompactRoot {
         }
         options.groups = Some(&self.groups);
         options.collections = Some(&self.collections);
-        render_geometric(&self.interface, &self.projection, &self.atoms, &options, budget).map_err(CompactError::Render)
+        options.outside_viewport = Some(&self.outside_viewport);
+        options.intersects_viewport = Some(&self.intersects_viewport);
+        let mut rendered = render_geometric(&self.interface, &self.projection, &self.atoms, &options, budget)
+            .map_err(CompactError::Render)?;
+        rendered.section.viewport_notes = self.viewport_notes.iter().map(ViewportNote::text).collect();
+        Ok(rendered)
     }
 }
 
 pub(crate) struct CompactSnapshot {
     capture: PreparedCapture,
     pub(crate) roots: Vec<CompactBranch>,
+    model_notes: Arc<Vec<(String, String)>>,
 }
 
 pub(crate) enum CompactBranch {
@@ -192,7 +320,6 @@ impl CompactBranch {
 
 pub(crate) struct CompactPresentation {
     pub(crate) body: RenderedSnapshot,
-    root_parts: usize,
     uncompressed: Vec<bool>,
 }
 
@@ -208,7 +335,10 @@ impl CompactSnapshot {
         for branch in &self.roots {
             match branch {
                 CompactBranch::Projected(root) => {
-                    for id in root.projection.visible_order().map_err(CompactError::Source)? {
+                    for &id in &root.interface.target_refs {
+                        if root.represented_by_outline_row(id) {
+                            continue;
+                        }
                         let node = root.projection.node(id).ok_or(CompactError::MissingRoot)?;
                         refs.push(node.reference.as_str());
                     }
@@ -241,13 +371,40 @@ impl CompactSnapshot {
                 }
             }
         }
-        Ok(Self { capture, roots })
+        let model_notes = accounting::model_notes(&capture.capture.snapshot, &capture.semantic, capture.capture.tokens())
+            .map_err(CompactError::Render)?;
+        Ok(Self { capture, roots, model_notes: Arc::new(model_notes) })
+    }
+
+    pub(crate) fn delivered_comparison(
+        &self, scope: Scope, indent: i64, rendered: &RenderedSnapshot, used_note_lines: usize, budget: &mut DeliveryBudget<'_>,
+    ) -> Result<CurrentTree, InvalidPreparedComparison> {
+        if self.roots.iter().any(|branch| branch.projected().is_none())
+            || rendered.parts.iter().any(|part| matches!(part, RenderedPart::Section(s) if s.refresh))
+        {
+            let options = DisplayOptions { compact: true, public_api: true, details: false };
+            return self.comparison(scope, options, indent, budget);
+        }
+        diff::visible::prepare(&self.capture, scope, indent, rendered, used_note_lines, budget)
     }
 
     pub(crate) fn comparison(
         &self, scope: Scope, options: DisplayOptions, indent: i64, budget: &mut DeliveryBudget<'_>,
     ) -> Result<CurrentTree, InvalidPreparedComparison> {
-        diff::prepare_compact_comparison(scope, options, indent, &self.capture, &self.roots, budget)
+        let mut current = diff::prepare_compact_comparison(scope, options, indent, &self.capture, &self.roots, budget)?;
+        let baseline = Arc::make_mut(&mut current.comparison);
+        baseline.model_notes = Arc::clone(&self.model_notes);
+        if !baseline.options.details {
+            let backend = self.capture.capture.snapshot.observation.get("backend").and_then(Value::as_str).unwrap_or("");
+            for root in self.roots.iter().filter_map(CompactBranch::projected).filter(|r| !r.interface.reading_edges.is_empty()) {
+                match root.reading_presentation(backend, budget) {
+                    Ok(rendered) => baseline.reading_predecessors.extend(rendered.reading_predecessors.clone()),
+                    Err(CompactError::Render(TextError::Interrupted)) => return Err(InvalidPreparedComparison::Interrupted),
+                    Err(_) => {} // The normal terminal fallback has no reordered compact text.
+                }
+            }
+        }
+        Ok(current)
     }
 
     pub(crate) fn render(&self, budget: &mut DeliveryBudget<'_>) -> Result<CompactPresentation, CompactError> {
@@ -272,7 +429,8 @@ impl CompactSnapshot {
                     self.render_fallback([backend, session, observation], &failure.references, &failure.failure)?, true,
                 ),
                 CompactBranch::Projected(root) => match render_root(root, [backend, session, observation], capture.tokens(), budget) {
-                    Ok((section, catalogue)) => {
+                    Ok((mut section, catalogue)) => {
+                        section.viewport_root = Some((reference.to_owned(), 0));
                         if let Some((directory, payload)) = catalogue {
                             directories.push(directory);
                             payloads.push(payload);
@@ -290,16 +448,9 @@ impl CompactSnapshot {
             append_scoped(&mut parts, section, context, previous).map_err(CompactError::Render)?;
             previous = context;
         }
-        let root_parts = parts.len();
-        let accounting_parts = self.accounting_parts(&uncompressed);
-        let request = self.accounting_request(&accounting_parts);
-        for note in accounting::compact_notes_for_request(&request, !uncompressed.contains(&true)).map_err(CompactError::Render)?
-        {
-            join_part(&mut parts, note, "\n\n");
-        }
         let content_directory = (!directories.is_empty()).then(|| (directories.join("\n\n"), payloads.join("\n\n")));
-        let body = RenderedSnapshot { parts, content_directory, ..Default::default() };
-        Ok(CompactPresentation { body, root_parts, uncompressed })
+        let body = RenderedSnapshot { parts, content_directory, model_notes: Arc::clone(&self.model_notes), ..Default::default() };
+        Ok(CompactPresentation { body, uncompressed })
     }
 
     fn render_fallback(
@@ -336,7 +487,16 @@ impl CompactSnapshot {
         let parts = self.accounting_parts(&rendered.uncompressed);
         let accounting = accounting::plan(&self.accounting_request(&parts)).map_err(CompactError::Render)?;
         let body = &mut rendered.body;
-        let roots = body.parts[..rendered.root_parts].iter().map(RenderedPart::text).collect::<String>();
+        let mut roots = String::new();
+        for part in &body.parts {
+            roots.push_str(part.text());
+            if let RenderedPart::Section(section) = part {
+                for note in &section.viewport_notes {
+                    roots.push('\n');
+                    roots.push_str(note);
+                }
+            }
+        }
         let supplement = accounting.diagnostic_prefixes.into_iter().chain([roots])
             .chain(accounting.full_notes).filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         if let Some((directory, payload)) = &body.content_directory {
@@ -364,7 +524,9 @@ fn presentation_failure(error: CompactError, stage: FailureStage) -> Result<Pres
 fn render_root(
     root: &CompactRoot, capture: [&str; 3], tokens: &[String], budget: &mut DeliveryBudget<'_>,
 ) -> Result<(RenderedSection, Option<(String, String)>), CompactError> {
-    let GeometricRendered { section, background } = root.render(capture[0], budget)?;
+    let GeometricRendered { section, background, .. } = if root.interface.reading_edges.is_empty() {
+        root.render(capture[0], budget)?
+    } else { root.reading_presentation(capture[0], budget)?.clone() };
     let catalogue = if root.groups.groups.is_empty() {
         None
     } else {
@@ -374,11 +536,4 @@ fn render_root(
         ))
     };
     Ok((section, catalogue))
-}
-
-fn join_part(parts: &mut Vec<RenderedPart>, text: String, separator: &str) {
-    if !parts.is_empty() {
-        parts.push(RenderedPart::Text(separator.to_owned()));
-    }
-    parts.push(RenderedPart::Text(text));
 }

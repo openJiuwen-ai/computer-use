@@ -26,7 +26,6 @@ use super::{
 mod actions;
 mod relations;
 mod summaries;
-mod warnings;
 
 type Result<T> = std::result::Result<T, TextError>;
 
@@ -42,7 +41,6 @@ pub(crate) struct AccountingPart<'a> {
     pub(crate) sharing: Option<&'a SharingPlan>,
     pub(crate) text_slices: Option<&'a TextSliceDocument>,
     pub(crate) deferred_native_fields: &'a [Value],
-    pub(crate) published_columns: &'a [Value],
     pub(crate) uncompressed: bool,
 }
 
@@ -52,7 +50,7 @@ impl<'a> AccountingPart<'a> {
             members, projection: Some(&root.projection), atoms: Some(&root.atoms), claims: &[],
             fields: Some(&root.fields), collections: Some(&root.collections), disclosure: Some(&root.disclosure),
             groups: Some(&root.groups), sharing: Some(&root.sharing), text_slices: Some(&root.slices),
-            deferred_native_fields: &root.deferred_native_fields, published_columns: &[], uncompressed: false,
+            deferred_native_fields: &root.deferred_native_fields, uncompressed: false,
         }
     }
 
@@ -60,7 +58,7 @@ impl<'a> AccountingPart<'a> {
         Self {
             members, projection: None, atoms: None, claims: &[], fields: None, collections: None,
             disclosure: None, groups: None, sharing: None, text_slices: None,
-            deferred_native_fields: &[], published_columns: &[], uncompressed: true,
+            deferred_native_fields: &[], uncompressed: true,
         }
     }
 }
@@ -81,9 +79,6 @@ pub(crate) struct AccountingPlan {
     pub(crate) full_notes: Vec<String>,
     /// Compact body suffix. Empty when the full view was requested.
     pub(crate) compact_notes: Vec<String>,
-    /// Full and incremental spellings of the same public read notes.
-    pub(crate) table_warning: Option<(String, String)>,
-    pub(crate) compact_table_containment: Vec<Value>,
     pub(crate) diagnostic_prefixes: Vec<String>,
     pub(crate) read_issues: Vec<Value>,
     pub(crate) relation_sources: Vec<Value>,
@@ -249,6 +244,7 @@ fn deferred_path(property: &str) -> Option<(&'static str, &'static [&'static str
         "url" => Some(("url", &["url"])),
         "description" => Some(("description", &["description"])),
         "text.selected_text" => Some(("selectedText", &["text", "selected_text"])),
+        "control_value.value" => Some(("value", &["control_value", "value"])),
         "control_value.description" => Some(("valueDescription", &["control_value", "description"])),
         "numeric_value.description" => Some(("rangeDescription", &["numeric_value", "description"])),
         "role" => Some(("role", &["role"])),
@@ -461,31 +457,16 @@ pub(crate) fn deferred_actions(
     Ok(ActionDeferrals { native, projected })
 }
 
-pub(crate) fn compact_notes(
-    snapshot: &FactSnapshot, semantic: &Value, tokens: &[String],
-    concise: bool, all_roots_compressed: bool,
-) -> Result<Vec<String>> {
-    let request = AccountingRequest {
-        snapshot, semantic, tokens, parts: &[], compact: true, public_api: concise, share_descriptions: concise,
-    };
-    compact_notes_for_request(&request, all_roots_compressed)
-}
-
-pub(crate) fn compact_notes_for_request(
-    request: &AccountingRequest<'_>, all_roots_compressed: bool,
-) -> Result<Vec<String>> {
-    let concise = request.public_api && request.share_descriptions;
-    let sources = Sources::new(request)?;
-    let selections = summaries::selection_plan(&sources)?;
-    compact_notes_for_sources(&sources, &selections, concise, all_roots_compressed)
+pub(crate) fn model_notes(snapshot: &FactSnapshot, semantic: &Value, tokens: &[String]) -> Result<Vec<(String, String)>> {
+    let request = AccountingRequest { snapshot, semantic, tokens, parts: &[], compact: true, public_api: true, share_descriptions: true };
+    summaries::model_notes(&Sources::new(&request)?)
 }
 
 fn compact_notes_for_sources(
-    sources: &Sources<'_>, selections: &[summaries::Selection], concise: bool, all_roots_compressed: bool,
+    sources: &Sources<'_>, selections: &[summaries::Selection], concise: bool,
 ) -> Result<Vec<String>> {
     let mut notes = summaries::selection_relations(sources)?;
     notes.extend(summaries::read(sources, selections, true, concise)?);
-    notes.extend(warnings::read_notes(sources, false, concise, concise && all_roots_compressed, &[], &mut Vec::new())?);
     Ok(notes)
 }
 
@@ -590,22 +571,7 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
         output.full_notes.push(format!("Native facts:\n\t{}", annotations.join("\n\t")));
     }
     if request.compact {
-        let all_roots_compressed = request.parts.iter().all(|part| !part.uncompressed);
-        output.compact_notes = compact_notes_for_sources(&sources, &selections, concise, all_roots_compressed)?;
-        let columns: Vec<_> = request.parts.iter().flat_map(|part| part.published_columns).collect();
-        if !columns.is_empty() {
-            let full = warnings::read_notes(
-                &sources, false, concise, concise && all_roots_compressed, &columns,
-                &mut output.compact_table_containment,
-            )?;
-            if !output.compact_table_containment.is_empty() {
-                output.table_warning = Some((
-                    full.ok_or(TextError::Invalid("published column warning"))?,
-                    output.compact_notes.pop().ok_or(TextError::Invalid("original column warning"))?,
-                ));
-            }
-        }
-        output.full_notes.extend(warnings::read_notes(&sources, true, false, false, &[], &mut Vec::new())?);
+        output.compact_notes = compact_notes_for_sources(&sources, &selections, concise)?;
         output.diagnostic_prefixes.extend(action_accounting.lines()?);
     }
     let issues = seq(request.snapshot.observation.get("issues"));
@@ -639,7 +605,7 @@ mod tests {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/accounting.rs"));
 
     #[test]
-    fn full_column_warning_requires_exact_unique_published_order() {
+    fn column_containment_keeps_native_order_in_details() {
         let snapshot = FactSnapshot {
             observation: json(r#"{"backend":"macos","session":"session","id":"capture","issues":[]}"#),
             facts: json(r#"{"nodes":[],"relations":[]}"#),
@@ -653,27 +619,14 @@ mod tests {
             fields.push(("annotations".to_owned(), Value::Seq(refs.iter()
                 .map(|target| text(format!("4 contains {target} (shared)"))).collect())));
         }
-        let mut column = json(r#"{"ref":"4","source":"column","table":"0","column":2,"scope":["session","capture","0"],"property":"children"}"#);
-        if let Value::Map(fields) = &mut column {
-            fields.push(("targets".to_owned(), Value::Seq(refs.iter().map(|target| text(target.to_string())).collect())));
-        }
-        let warnings = |columns: &[Value]| {
-            let parts = [AccountingPart { published_columns: columns, ..AccountingPart::uncompressed(&[]) }];
-            plan(&AccountingRequest {
-                snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &parts,
-                compact: true, public_api: true, share_descriptions: false,
-            }).unwrap()
-        };
-        let original = warnings(&[]);
-        let full = warnings(&[column.clone()]);
-        let (full_text, incremental) = full.table_warning.unwrap();
-        assert_eq!(full_text, "Read notes:\n\t4 contains Column 2 cells of table 0 (shared; displayed row order)");
-        assert_eq!(incremental, original.compact_notes[0]);
-        assert!(full.full_notes.last().unwrap().contains("4 contains 1, 24, 5"));
-        assert_eq!(field(&full.compact_table_containment[0], "statement"), Some(full_text.lines().nth(1).unwrap().trim()));
-        assert!(warnings(&[column.clone(), column.clone()]).table_warning.is_none());
-        if let Some(Value::Seq(targets)) = column.get_mut("targets") { targets.swap(0, 1); }
-        assert!(warnings(&[column]).table_warning.is_none());
+        let parts = [AccountingPart::uncompressed(&[])];
+        let output = plan(&AccountingRequest {
+            snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &parts,
+            compact: true, public_api: true, share_descriptions: false,
+        }).unwrap();
+        let expected = refs.map(|target| format!("4 contains {target} (shared)")).join("\n\t");
+        assert_eq!(output.full_notes.last(), Some(&format!("Native facts:\n\t{expected}")));
+        assert!(output.compact_notes.is_empty());
     }
 
     #[test]
@@ -719,7 +672,7 @@ mod tests {
         let parts = [AccountingPart {
             members: &members, projection: Some(&projection), atoms: None, claims: &[],
             fields: None, collections: None, disclosure: None, groups: None, sharing: None, text_slices: None,
-            deferred_native_fields: &[], published_columns: &[], uncompressed: false,
+            deferred_native_fields: &[], uncompressed: false,
         }];
         let request = AccountingRequest {
             snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &parts,

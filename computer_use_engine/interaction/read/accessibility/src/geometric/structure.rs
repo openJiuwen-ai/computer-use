@@ -6,14 +6,15 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     alignment::{analyze, cmp, Alignment, LayoutItem}, block_key, field_text, ordered_ancestry, reading_scope,
-    role, rows::{inline_unit_refs, local_parent, row_geometry}, scopes::{native_edges, owners, stable_order},
+    role, rows::{inline_unit_refs, local_parent, row_geometry},
     seq, synthetic_key, truth, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, Result,
 };
 use crate::{numbering::NodeId, projection::{spatial::referenceable_caption, ProjectionNode}, value::Value};
 
 mod records;
 
-pub(super) use records::{build_record_blocks, child_relations, confirmed_children, known_control};
+pub(super) use records::{build_record_blocks, child_relations, confirmed_children};
+pub(super) use records::{record_issue, record_row_issue};
 
 fn control(node: &ProjectionNode) -> bool {
     matches!(role(node), "button" | "menuButton" | "link" | "checkBox" | "radioButton" | "switch" | "popUpButton"
@@ -130,7 +131,7 @@ fn local_alignment(parent: &Block, plan: &GeometricPlan, context: &GeometricCont
         }
     }
     by_space.into_iter().map(|(space, items)| {
-        let alignment = analyze(&items, plan).ok_or(GeometryError::Invalid("invalid subfield alignment"))?;
+        let alignment = analyze(&items).ok_or(GeometryError::Invalid("invalid subfield alignment"))?;
         Ok((space, alignment))
     }).collect()
 }
@@ -261,14 +262,6 @@ fn safe_radio_group(plan: &GeometricPlan, context: &GeometricContext<'_>, label_
     {
         return Ok(false);
     }
-    if plan.relations.iter().filter(|relation| matches!(relation.kind.as_str(), "flows_to" | "flows_from")).any(|relation| {
-        let endpoints = std::iter::once(&relation.source).chain(&relation.targets);
-        endpoints.clone().any(|source| selected.contains(source))
-            && (!relation.complete || !relation.confirmed || !endpoints.clone().all(|source| selected.contains(source)))
-    }) { return Ok(false); }
-    let owners = owners(plan, &keys);
-    let Some(edges) = native_edges(&keys, &owners, &plan.relations) else { return Ok(false); };
-    if stable_order(&keys, &edges).as_ref() != Some(&keys) { return Ok(false); }
     let evidence = label_evidence(plan, context, label, targets)?;
     let targets_set: HashSet<_> = targets.iter().copied().collect();
     let confirmed = evidence.native == targets_set;

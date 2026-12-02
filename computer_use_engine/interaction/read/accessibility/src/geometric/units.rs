@@ -1,13 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! Source-preserving visual control units and passive layout frontiers.
+//! Source-preserving visual control units and layout frontiers.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{
     block_key, composition::{form_control, member_span}, evidence::{node_evidence, original_parent, original_role},
-    field_text, ordered_ancestry, reading_scope, role, scopes::{external_flow, native_edges, owners, stable_order},
-    seq, truth, Block, BlockId, GeometricContext, GeometricPlan, GeometryError, ParentReport, Result,
+    field_text, ordered_ancestry, reading_scope, role, scopes::owners,
+    seq, truth, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, ParentReport, Result,
 };
 use crate::{numbering::NodeId, value::Value};
 
@@ -41,7 +41,7 @@ fn allowed_text(value: Option<&Value>, allowed: &[&str]) -> bool {
     }
 }
 
-pub(super) fn transparent_group(plan: &GeometricPlan, context: &GeometricContext<'_>, reference: NodeId) -> bool {
+fn passive_caption_wrapper(plan: &GeometricPlan, context: &GeometricContext<'_>, reference: NodeId) -> bool {
     let Some(node) = context.projection.node(reference) else { return false; };
     let fields = |name| node.field(name);
     let evidence = node_evidence(node);
@@ -75,17 +75,45 @@ pub(super) fn transparent_group(plan: &GeometricPlan, context: &GeometricContext
         })
 }
 
+fn same_extent(a: &Box, b: &Box) -> bool {
+    a.comparable(b)
+        && (a.x - b.x).abs().max((a.right() - b.right()).abs()) <= 0.08 * a.width.min(b.width)
+        && (a.y - b.y).abs().max((a.bottom() - b.bottom()).abs()) <= 0.08 * a.height.min(b.height)
+}
+
+pub(super) fn frontier_wrapper(plan: &GeometricPlan, context: &GeometricContext<'_>, reference: NodeId) -> bool {
+    let Some(node) = context.projection.node(reference) else { return false; };
+    let Some(parent) = node.parent else { return false; };
+    let Some(evidence) = plan.evidence.get(&reference) else { return false; };
+    if role(node) != "group" || evidence.hidden || evidence.boundary
+        || !allowed_text(node.field("subrole"), &["", "hostingView"])
+        || ["landmarkType", "preserveGroup", "layoutGroups", "spatialPosition", "expanded", "disclosureLevel"]
+            .iter().any(|key| truth(node.field(key)))
+        || !exact_parent(plan, reference, parent)
+        || !plan.same_scope(&[reference, parent], context)
+        || node.native_children.is_empty()
+        || node.native_children.iter().any(|&child| !exact_parent(plan, child, reference))
+    {
+        return false;
+    }
+
+    let outer = context.geometry.get(&reference);
+    if outer.zip(context.geometry.get(&parent)).is_some_and(|(a, b)| same_extent(a, b)) {
+        return true;
+    }
+    let [child] = node.native_children.as_slice() else { return false; };
+    if evidence.incomplete {
+        // A partial capture does not establish a one-child wrapper.
+        return false;
+    }
+    // A fully known unary wrapper without a declared boundary introduces no
+    // sibling partition. An independently measured extent is evidence of a
+    // separate region, even when it contains only one element.
+    outer.zip(context.geometry.get(child)).is_none_or(|(a, b)| same_extent(a, b))
+}
+
 pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
     if !plan.enabled { return Ok(()); }
-    let mut order = Vec::new();
-    let mut seen = HashSet::new();
-    let mut pending: Vec<_> = plan.roots.iter().rev().copied().collect();
-    while let Some(key) = pending.pop() {
-        let block = plan.block(key).ok_or(GeometryError::MissingBlock(key))?;
-        if !seen.insert(key) { return Err(GeometryError::Invalid("frontier block occurrence")); }
-        order.push(key);
-        pending.extend(block.children.iter().rev().copied());
-    }
     let mut protected = HashSet::new();
     let mut pending: Vec<_> = plan.active_ids().filter(|id| plan.block(*id).is_some_and(|block| block.visual_unit)).collect();
     while let Some(key) = pending.pop() {
@@ -94,27 +122,33 @@ pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &Ge
             pending.extend(&block.children);
         }
     }
-    for key in order.into_iter().rev() {
+    let mut seen = HashSet::new();
+    let mut pending: Vec<_> = plan.roots.iter().rev().copied().collect();
+    while let Some(key) = pending.pop() {
+        if !seen.insert(key) { return Err(GeometryError::Invalid("frontier block occurrence")); }
         let parent = plan.block(key).ok_or(GeometryError::MissingBlock(key))?;
         let parent_role = parent.primary_ref.and_then(|reference| context.projection.node(reference)).map(role);
         if protected.contains(&key) || matches!(parent.kind, "control" | "field" | "collection" | "table" | "record")
             || matches!(parent_role, Some("list" | "outline" | "table" | "row" | "cell" | "column" | "menu" | "menuBar" | "document"))
         {
+            pending.extend(parent.children.iter().rev().copied());
             continue;
         }
-        let original = parent.children.clone();
+        let mut frontier: Vec<_> = parent.children.iter().rev().copied().collect();
         let mut children = Vec::new();
         let mut retained = Vec::new();
-        for child in original {
+        while let Some(child) = frontier.pop() {
             let block = plan.block(child).ok_or(GeometryError::MissingBlock(child))?;
             let reference = block.primary_ref.filter(|reference| {
-                block.source_refs == [*reference] && !block.children.is_empty() && block.layout == "tree"
-                    && transparent_group(plan, context, *reference)
+                !protected.contains(&child) && block.source_refs == [*reference]
+                    && !block.children.is_empty() && block.layout == "tree"
+                    && frontier_wrapper(plan, context, *reference)
             });
             if let Some(reference) = reference {
-                children.extend(&block.children);
+                if !seen.insert(child) { return Err(GeometryError::Invalid("frontier wrapper occurrence")); }
+                frontier.extend(block.children.iter().rev().copied());
                 retained.push(child);
-                let block = plan.block_mut(child).ok_or(GeometryError::MissingBlock(child))?;
+                let block = plan.block_mut(child).expect("inspected frontier wrapper");
                 block.children.clear();
                 block.layout = "source-only";
                 let node = context.projection.node(reference).ok_or(GeometryError::Invalid("transparent frontier source"))?;
@@ -123,9 +157,10 @@ pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &Ge
                 children.push(child);
             }
         }
+        pending.extend(children.iter().rev().copied());
         if !retained.is_empty() {
             children.extend(retained);
-            plan.block_mut(key).ok_or(GeometryError::MissingBlock(key))?.children = children;
+            plan.block_mut(key).expect("inspected frontier parent").children = children;
         }
     }
     Ok(())
@@ -180,7 +215,7 @@ fn contained_caption_path(plan: &GeometricPlan, context: &GeometricContext<'_>, 
         if next.parent != Some(reference) { return None; }
         path.push(*child);
         if role(next) == "staticText" && next.children.is_empty() { return Some(path); }
-        if !transparent_group(plan, context, *child) { return None; }
+        if !passive_caption_wrapper(plan, context, *child) { return None; }
         reference = *child;
     }
 }
@@ -226,7 +261,7 @@ fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, tar
         return false;
     }
     let scope = reading_scope(plan, context, target);
-    if scope != reading_scope(plan, context, label) || scope.iter().any(|(_, resolved)| !resolved) { return false; }
+    if scope != reading_scope(plan, context, label) || !scope.resolved() { return false; }
     let boundary = local_boundary(plan, context, target);
     let label_boundary = local_boundary(plan, context, label);
     if boundary.is_none() || boundary != label_boundary
@@ -280,17 +315,15 @@ fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>,
 fn unit_order(plan: &GeometricPlan, context: &GeometricContext<'_>, children: Vec<BlockId>, target: NodeId) -> Vec<BlockId> {
     let owners = owners(plan, &children);
     if children.len() < 2 || owners.keys().any(|id| ordered_ancestry(plan, context, *id, true, true))
-        || external_flow(&owners, &plan.relations)
     {
         return children;
     }
-    let Some(edges) = native_edges(&children, &owners, &plan.relations) else { return children; };
     let mut canonical = children.clone();
     canonical.sort_by(|a, b| (Some(a) != owners.get(&target)).cmp(&(Some(b) != owners.get(&target))).then_with(|| {
         let key = |id| plan.block(id).map(|block| block.key.as_str());
         key(*a).cmp(&key(*b))
     }));
-    stable_order(&canonical, &edges).unwrap_or(children)
+    canonical
 }
 
 pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
@@ -375,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn frontier_lifts_only_proven_passive_groups_and_keeps_their_source_blocks() {
+    fn frontier_uses_unary_structure_when_geometry_is_missing() {
         let projection = projection(r#"{"ref":"0","role":"window","children":[
           {"ref":"1","role":"group","capabilities":{"click":"unavailable","focus":"unavailable",
           "typeText":"unavailable","replaceText":"unavailable"},"actions":[],"children":[
@@ -387,11 +420,12 @@ mod tests {
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let ids: Vec<_> = (0..5).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
         expand_transparent_frontier(&mut plan, &context).unwrap();
-        assert_eq!(plan.block(ids[0]).unwrap().children, [ids[2], ids[3], ids[1]]);
+        assert_eq!(plan.block(ids[0]).unwrap().children, [ids[2], ids[4], ids[1], ids[3]]);
         let retained = plan.block(ids[1]).unwrap();
         assert_eq!(retained.primary_ref, Some(NodeId(1)));
         assert_eq!(retained.layout, "source-only");
         assert!(retained.children.is_empty());
-        assert_eq!(plan.block(ids[3]).unwrap().children, [ids[4]]);
+        assert_eq!(plan.block(ids[3]).unwrap().layout, "source-only");
+        assert!(plan.block(ids[3]).unwrap().children.is_empty());
     }
 }

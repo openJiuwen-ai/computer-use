@@ -170,9 +170,8 @@ fn passive_native<'a>(node: &'a Value, issues: &[Issue<'_>]) -> Option<&'a str> 
             return None;
         }
     }
-    if actions.iter().any(|action| !matches!(
-        text(action, "kind"), Some("focus" | "set_value" | "replace_selection" | "show_menu" | "scroll_into_view")
-    )) || !node.get("text").is_some_and(|info| passive_text(info, value, issues)) {
+    if actions.iter().any(|action| (text(action, "kind") == Some("show_menu") && present(action.get("key")))
+        || !matches!(text(action, "kind"), Some("focus" | "set_value" | "replace_selection" | "show_menu" | "scroll_into_view"))) || !node.get("text").is_some_and(|info| passive_text(info, value, issues)) {
         return None;
     }
     Some(value)

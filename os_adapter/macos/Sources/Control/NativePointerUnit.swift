@@ -409,7 +409,7 @@ enum NativePointerDeliveryPolicy {
 
     func addressedPointerReceiver(
         at point: CGPoint,
-        mechanismQualification: ((AXUIElement, String?) throws -> NativeAddressedPointerReceiver.Qualification?)? = nil
+        mechanismQualification: ((AXUIElement, String?, () -> AXUIElement?) throws -> NativeAddressedPointerReceiver.Qualification?)? = nil
     ) throws -> NativeAddressedPointerReceiver.Qualification {
         // This unit already retains the original WindowServer identity and
         // capture mapping. A physical coordinate can use this window even when the provider
@@ -430,15 +430,15 @@ enum NativePointerDeliveryPolicy {
             return .originalWindowPoint
         }
         let role = AXAccess.read(hit, kAXRoleAttribute).value as? String
+        lazy var owner = WindowGeometry.owningWindow(hit, pid: window.pid, in: nativeWindow)
         // Specialized receiver mechanisms consume this same fixed-point hit.
         // They may prove the original popup's forward ownership when Qt's
         // reverse AXWindow names its document, without another AX hit query.
-        if let qualified = try mechanismQualification?(hit, role) { return qualified }
+        if let qualified = try mechanismQualification?(hit, role, { owner }) { return qualified }
         var rawActions: CFArray?
         let actionStatus = AXUIElementCopyActionNames(hit, &rawActions)
         let actions = actionStatus == .success ? rawActions as? [String] : nil
         let evidence = NativeAddressedPointerReceiver.query(hit, role: role, actions: actions)
-        let owner = WindowGeometry.owningWindow(hit, pid: window.pid, in: nativeWindow)
         let within = owner.map { CFEqual($0, nativeWindow) } == true
         let qualification = evidence.qualification(concreteHit: true, sameWindow: within)
         let supported = qualification == .declaredInteraction

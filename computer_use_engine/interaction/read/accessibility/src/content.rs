@@ -14,6 +14,7 @@ use super::{
 };
 
 pub(crate) mod readable;
+pub(crate) mod record;
 
 const REQUIRED_CAPABILITIES: [&str; 4] = ["click", "typeText", "replaceText", "focus"];
 const INDEPENDENT: [&str; 8] = [

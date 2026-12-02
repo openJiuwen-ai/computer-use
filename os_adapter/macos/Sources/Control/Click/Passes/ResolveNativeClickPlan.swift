@@ -93,7 +93,7 @@ import ApplicationServices
                 else { throw DriverError("popup point contract mismatch", code: .invalidRequest) }
                 target = .popupPointer(try access.units.popupPointerUnit(command.target, qualification: qualification))
             } else if capture {
-                guard !offer.requiresForegroundGeometry, !offer.requiresExactElementHit else {
+                guard !offer.requiresForegroundGeometry, !offer.requiresExactElementHit, !offer.requiresPassiveCellMember else {
                     throw DriverError("retained-element geometry cannot authorize a captured point", code: .invalidRequest)
                 }
                 guard offer.pointerRequirement == .contentReceiver || offer.delivery == .windowDirected else {
@@ -114,6 +114,7 @@ import ApplicationServices
                         exactElementHit: offer.requiresExactElementHit)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 unit.singleLeftClick = op.request.isPlainAddressedClick
+                unit.requiresPassiveCellMember = offer.requiresPassiveCellMember
                 unit.textGroupPoint = offer.textGroupPoint
                 unit.interiorCandidate = offer.interiorCandidate
                 unit.exposedButtonCandidate = offer.exposedButtonCandidate

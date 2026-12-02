@@ -211,7 +211,7 @@ fn action_kind(value: &Value) -> Result<&str> {
 fn has_actions(node: &SemanticNode, test: impl Fn(&str) -> bool) -> Result<bool> {
     let Some(actions) = node.field("actions") else { return Ok(false) };
     for action in sequence(actions).ok_or(ProjectionError::Invalid("semantic actions must be ordered"))? {
-        if test(action_kind(action)?) {
+        if !crate::facts::hover_action_in_details(action) && test(action_kind(action)?) {
             return Ok(true);
         }
     }
@@ -243,7 +243,7 @@ fn transparent(node: &SemanticNode) -> Result<bool> {
         && (matches!(node.field("value"), None | Some(Value::Null)) || node.field("value").and_then(text) == Some(""))
         && !node.truth("pressable")
         && !node.truth("selectable")
-        && !has_actions(node, |kind| !matches!(kind, "show_menu" | "scroll_into_view"))?
+        && !has_actions(node, |kind| kind != "scroll_into_view")?
         && !node.truth("actionsUnavailable")
         && node.field("control").is_none())
 }

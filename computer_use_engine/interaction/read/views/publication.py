@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import weakref
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, cast
 
 from computer_use.diagnostics import diagnostic
@@ -182,6 +182,49 @@ def tree_document(
     return document
 
 
+def _unexpanded_menu_covers_gap(snapshot: ReadSnapshot, issues: tuple[tuple[str, str | None], ...]) -> bool:
+    """Recognize the same bounded menu level already reported by the tree."""
+    if snapshot.scope_kind != "applicationMenu" or set(issues) != {("partial", "partial native relation: AXChildren")}:
+        return False
+    if len(snapshot.roots) != 1:
+        return False
+    root = captured_node(snapshot, snapshot.roots[0], "role", "relations")
+    if field(root, "role") != "menu_bar":
+        return False
+    relation = field(field(root, "relations"), "children")
+    targets = field(relation, "targets", ())
+    if not targets or field(relation, "total") != len(targets) or field(relation, "unavailable_positions"):
+        return False
+    unexpanded = False
+    for token in targets:
+        item = captured_node(snapshot, token, "role", "relations")
+        children = field(field(item, "relations"), "children")
+        total = field(children, "total")
+        if field(item, "role") != "menu_bar_item" or total is None or field(children, "unavailable_positions"):
+            return False
+        if total:
+            if field(children, "targets") or field(children, "offset") != 0:
+                return False
+            unexpanded = True
+    return unexpanded
+
+
+def _collection_note(tree: DisplayTree, detail: str, view: str) -> DisplayText:
+    scope = tree.prepared.snapshot.scope_kind
+    context = tree.prepared.request.window_context
+    if scope == "applicationMenu":
+        subject = "Application menu"
+    elif scope == "applicationContent":
+        subject = "Application content"
+    elif view == "menu":
+        subject = "Window menu"
+    elif context is not None:
+        subject = f"Window {context.window_ref}"
+    else:
+        subject = "Window" if scope == "window" else "Captured"
+    return template("\n{0}{1} tree partial: {2}", "\t" * tree.indent, subject, detail)
+
+
 def publish(
     controller: SessionController,
     owner: UIHandle | None,
@@ -238,20 +281,21 @@ def publish(
                 incomplete.append((target, snapshot, issues))
     if incomplete:
         partial = True
-        collection_gaps = tuple(
-            ObservationGap(
-                "tree", "observation_incomplete",
-                "Native tree collection incomplete: " + "; ".join(dict.fromkeys(
-                    detail or state for state, detail in issues
-                )),
-            )
-            for _, _, issues in incomplete
-        )
-        gaps = (*gaps, *collection_gaps)
-        document = DisplayDocument.join((
-            document,
-            "Observation coverage: partial. " + " ".join(dict.fromkeys(gap.detail for gap in collection_gaps)),
-        ))
+        notes = {}
+        for _, snapshot, issues in incomplete:
+            detail = "; ".join(dict.fromkeys(reason or state for state, reason in issues))
+            gaps += (ObservationGap("tree", "observation_incomplete", "Native tree collection incomplete: " + detail),)
+            notes[id(captured_identity(snapshot))] = (detail, _unexpanded_menu_covers_gap(snapshot, issues))
+        parts = []
+        for part in document.parts:
+            parts.append(part)
+            if isinstance(part, DisplayTree):
+                note = notes.pop(id(captured_identity(part.prepared.snapshot)), None)
+                if note is not None:
+                    detail, menu_summary = note
+                    if not menu_summary or part.prepared.handle.has_uncompressed_preparation():
+                        parts.append(_collection_note(part, detail, view))
+        document = replace(document, parts=tuple(parts))
         by_window = {
             identity: snapshot for identity, snapshot in member_trees.items() if tree_collection_issues(snapshot)
         } if member_trees is not None else {
@@ -323,8 +367,6 @@ def publish(
         else:
             instance = state.selector
     if document is not None and owner is not None and identity is not None:
-        from dataclasses import replace
-
         document = replace(
             document,
             context=(
@@ -349,8 +391,6 @@ def publish(
             + str(preparation["foreground"]).lower()
             + ". Focus/stacking may have changed; no global input was sent. Redraw freshness remains unknown."
         )
-        from dataclasses import replace
-
         document = replace(DisplayDocument.join((document, note)), context=document.context)
     result = lazy_observation(
         document,
@@ -549,7 +589,6 @@ def capture_header(
     directory: DirectoryFacts,
     *,
     parts: Sequence[tuple[str, WindowPart]],
-    delivered_gaps: Sequence[tuple[DirectoryFacts, tuple[ObservationGap, ...]]] = (),
     image_windows: tuple[str, ...] | None = None,
 ) -> InterfaceHeader:
     """Freeze normal-read scope, member headings and each original directory source.
@@ -629,12 +668,6 @@ def capture_header(
                 aliases.get(content_host(item)),
             )
         )
-    covered_reasons = set()
-    for original, gaps in delivered_gaps:
-        if original is directory:
-            covered_reasons.update(
-                gap.detail for gap in gaps if gap.component == "directory" and gap.code == "observation_incomplete"
-            )
     return InterfaceHeader(
         controller.state(ui).name or (anchor.name if anchor is not None else str(instance.selector)),
         # pylint: disable-next=protected-access
@@ -645,7 +678,7 @@ def capture_header(
         aliases.get(focus),
         "unknown" if focus is None else "member" if focus in permitted else "outside",
         tuple(windows),
-        tuple(reason for reason in directory["stopReasons"] if reason not in covered_reasons),
+        tuple(dict.fromkeys(directory["stopReasons"])),
         strict_public_directory(directory, ui.identity) if strict else directory,
     )
 
@@ -654,8 +687,6 @@ def directory_text(
     controller: SessionController,
     ui: UIHandle,
     directory: DirectoryFacts,
-    *,
-    delivered_gaps: Sequence[tuple[DirectoryFacts, tuple[ObservationGap, ...]]] = (),
 ) -> list[DisplayText]:
     """Format the current window catalogue and its unresolved relationship notes.
 
@@ -664,11 +695,8 @@ def directory_text(
             route.
         ui: App or request scope whose instance and observation bounds constrain the operation.
         directory: Observed application/window catalogue, including incomplete relationships.
-        delivered_gaps: Complete gap records from the window parts actually included below
-            this header, paired with their original directory objects. Only identical source
-            objects can cover a repeated directory reason.
     """
-    header = capture_header(controller, ui, directory, parts=(), delivered_gaps=delivered_gaps)
+    header = capture_header(controller, ui, directory, parts=())
     return [DisplayText("interface_header", (header,))]
 
 

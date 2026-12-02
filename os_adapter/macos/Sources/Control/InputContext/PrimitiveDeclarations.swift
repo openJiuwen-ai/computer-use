@@ -164,6 +164,7 @@ import ApplicationServices
                 && $0.unit == unit && $0.click?.routeFamily == sampled.routeFamily
                 && $0.click?.pointerRequirement == sampled.pointerRequirement
                 && $0.click?.requiresForegroundGeometry == sampled.requiresForegroundGeometry
+                && $0.click?.coveringSibling == sampled.coveringSibling
                 && sameProof($0.click?.popupPointer, sampled.popupPointer)
                 && ($0.click?.coordinateMenuPress == nil && sampled.coordinateMenuPress == nil
                     || $0.click?.coordinateMenuPress.flatMap { old in sampled.coordinateMenuPress.map(old.matches) } == true)

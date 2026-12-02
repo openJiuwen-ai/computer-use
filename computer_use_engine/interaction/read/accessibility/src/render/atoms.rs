@@ -9,8 +9,8 @@ use super::super::numbering::NodeId;
 use super::super::projection::{FactKey, Projection, ProjectionNode};
 use super::super::value::Value;
 use super::lines::{
-    capabilities, click_deferred, embedded, reference_set, role, role_selection, secondary_actions, standard_click,
-    state_labels, text_items, value_label, Fields,
+    capabilities, click_deferred, defer_compact_action, embedded, reference_set, role, role_selection,
+    secondary_actions, standard_click, state_labels, text_items, value_label, Fields,
 };
 use super::text::{json, JsonFormat};
 use super::{field as scalar_field, quoted, RenderedNode, TextError};
@@ -95,6 +95,8 @@ pub(crate) struct Action {
     pub(crate) name: String,
     pub(crate) label: String,
     pub(crate) ambiguous: bool,
+    pub(crate) toolbar_invoke: bool,
+    pub(crate) item_invoke: bool,
     pub(crate) catalogue_index: usize,
     pub(crate) record: Value,
 }
@@ -183,6 +185,7 @@ pub(crate) struct Atom {
 #[derive(Default)]
 pub(crate) struct AtomPlan {
     pub(crate) atoms: HashMap<NodeId, Atom>,
+    pub(crate) captured_details: bool,
     pub(crate) roots: Vec<NodeId>,
     pub(crate) order: Vec<NodeId>,
     pub(crate) focused: Option<NodeId>,
@@ -508,9 +511,13 @@ fn state_attributes<'a>(node: &'a ProjectionNode, label: &str) -> Vec<&'a str> {
                 "focusable"
             }
         }
+        "editable" => "editable",
+        "expandable" => "expandable",
         "submenu" => "submenu",
-        "expanded" | "collapsed" => {
-            if node.field("expanded").is_some() {
+        "expanded" | "collapsed" | "partially expanded" | "leaf" => {
+            if node.field("expandCollapseState").is_some() {
+                "expandCollapseState"
+            } else if node.field("expanded").is_some() {
                 "expanded"
             } else {
                 "disclosing"
@@ -554,6 +561,39 @@ fn coverage(node: &ProjectionNode) -> Result<Coverage> {
     })
 }
 
+/// Toolbars can expose command buttons as checkboxes or other ordinary
+/// controls. Their named native invoke is an independently callable route.
+fn toolbar_invoke(projection: &Projection, source: &ProjectionNode, action: &Value) -> bool {
+    !source.false_flag("enabled") && source.seq("blockedBy").is_empty()
+        && action.text("kind") == Some("invoke") && action.text("name") == Some("AXPress")
+        && !action.false_flag("available")
+        && action.get("target").is_none_or(|target| matches!(target, Value::Null) || target.as_seq().is_some_and(|s| s.is_empty()))
+        && source.parent.and_then(|id| projection.node(id)).is_some_and(|parent| {
+            role(parent) == "toolbar" && parent.native_children.contains(&source.id)
+        })
+}
+
+// A cell and its embedded button can both expose an invoke action. Preserve
+// both names on their own refs even when click normally implies invocation.
+fn item_invoke(projection: &Projection, source: &ProjectionNode, action: &Value) -> bool {
+    if action.text("kind") != Some("invoke") || action.text("name").is_none_or(str::is_empty) || action.false_flag("available")
+        || action.get("target").is_some_and(|v| *v != Value::Null && !v.as_seq().is_some_and(|s| s.is_empty()))
+        || source.false_flag("enabled") || !source.seq("blockedBy").is_empty()
+    {
+        return false;
+    }
+    let related = |other: &ProjectionNode| other.scope == source.scope
+        && other.seq("actions").iter().any(|a| a.text("kind") == Some("invoke"));
+    match role(source) {
+        "cell" => source.native_children.iter().filter_map(|id| projection.node(*id))
+            .any(|child| child.parent == Some(source.id) && matches!(role(child), "button" | "link") && related(child)),
+        "button" | "link" => source.parent.and_then(|id| projection.node(id)).is_some_and(|parent| {
+            role(parent) == "cell" && parent.native_children.contains(&source.id) && related(parent)
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn actions(
     projection: &Projection,
     node: &ProjectionNode,
@@ -563,25 +603,35 @@ pub(crate) fn actions(
     let mut result = Vec::new();
     for owner in std::iter::once(node.id).chain(folded.iter().copied()) {
         let source = projection.node(owner).ok_or(TextError::Invalid("atom action owner"))?;
+        // The disabled state remains next to the ID. Its catalogue stays
+        // inspectable, but a self-action is not a current activation route.
+        let disabled = options.compact && options.captured_details
+            && source.false_flag("enabled") && !super::lines::click_deferred(source);
         let selected = secondary_actions(source);
         for (index, action) in source.seq("actions").iter().enumerate() {
-            if !selected.iter().any(|selected| std::ptr::eq(*selected, action)) {
+            if disabled && action.seq("target").is_empty() && !action.false_flag("available") {
+                continue;
+            }
+            let named_command = options.compact && toolbar_invoke(projection, source, action);
+            let item_invoke = options.compact && item_invoke(projection, source, action);
+            if !named_command && !item_invoke
+                && !selected.iter().any(|selected| std::ptr::eq(*selected, action)) {
                 continue;
             }
             let name = action.text("name").ok_or(TextError::Invalid("atom action name"))?;
-            let kind = action.text("kind").unwrap_or(name);
             if options.compact
-                && (matches!(kind, "show_menu" | "scroll_into_view")
+                && (defer_compact_action(action)
                     || options
                         .suppressed_actions
                         .is_some_and(|suppressed| suppressed.contains(&(owner, index))))
             {
                 continue;
             }
-            let label = action
-                .text("description")
-                .filter(|label| !label.is_empty())
-                .unwrap_or(name);
+            let label = if named_command {
+                name
+            } else {
+                action.text("description").filter(|label| !label.is_empty()).unwrap_or(name)
+            };
             let ambiguous = source.seq("actions").iter().any(|other| {
                 other.text("name") != Some(name)
                     && (other.text("name") == Some(label) || other.text("description") == Some(label))
@@ -592,6 +642,8 @@ pub(crate) fn actions(
                 name: name.to_owned(),
                 label: label.to_owned(),
                 ambiguous,
+                toolbar_invoke: named_command,
+                item_invoke,
                 catalogue_index: index,
                 record: action.clone(),
             });
@@ -710,14 +762,8 @@ fn plan_atom(
             && node.field("value") != node.field("name")
             && node.field("value") != node.field("description");
     let mut value = node.field("value").cloned().unwrap_or(Value::Null);
-    if BINARY_ROLES.contains(&raw_role)
-        && (node.flag("valueIsNumber") || matches!(value.as_str(), Some("true" | "false")))
-    {
-        value = match value.as_str() {
-            Some("0" | "false") => value_text("off"),
-            Some("1" | "true") => value_text("on"),
-            _ => value,
-        };
+    if let Some(state) = super::lines::binary_value(node, value.as_str()) {
+        value = value_text(state);
     }
     let selected_descendants = focused
         && !has_selection(node)
@@ -740,7 +786,7 @@ fn plan_atom(
         }
     }
     if options.compact
-        && BINARY_ROLES.contains(&raw_role)
+        && BINARY_ROLES.contains(&super::lines::value_role(node))
         && show_value
         && node.text("toggleState") == value.as_str()
         && matches!(value.as_str(), Some("on" | "off" | "mixed"))
@@ -995,7 +1041,8 @@ fn plan_atom(
             .then(|| slot.key.clone())
     });
     let mut value_destination = None;
-    if show_value || node.field("value").is_some() && caption.is_none() {
+    let detail_value = builder.defer("value");
+    if !detail_value && (show_value || node.field("value").is_some() && caption.is_none()) {
         let natural = options.compact
             && raw_role == "staticText"
             && node.text("name").is_none_or(str::is_empty)
@@ -1018,7 +1065,7 @@ fn plan_atom(
         };
         builder.add("value", label, value, format, placement, input.then_some("input"), &[])?;
         value_destination = Some("value".to_owned());
-    } else if let Some(caption) = caption {
+    } else if let Some(caption) = caption.filter(|_| !detail_value) {
         builder.equivalent("value", &caption, None);
         value_destination = Some(caption);
     }
@@ -1164,6 +1211,7 @@ pub(crate) fn plan_atoms(projection: &Projection, options: &AtomOptions<'_>) -> 
         .filter_map(|id| projection.node(*id).map(|node| (*id, node.reference.clone())))
         .collect();
     let mut atoms = AtomPlan {
+        captured_details: options.captured_details,
         roots: projection.roots.clone(),
         focused: options.focused,
         source_references,
@@ -1205,12 +1253,6 @@ impl AtomPlan {
                         declarations: !atom.declarations.is_empty(),
                         partial: atom.coverage.partial(),
                         focused: self.focused == Some(*id),
-                        unexpanded_menu: atom.coverage.unexpanded_menu,
-                        action_cost: atom
-                            .actions
-                            .iter()
-                            .map(|action| action.label.chars().count() + action.name.chars().count() + 24)
-                            .sum(),
                         slots: atom
                             .slots
                             .iter()
@@ -1232,12 +1274,23 @@ impl AtomPlan {
     }
 }
 
+/// Only structural descriptions may be read from a shared prefix. A target's
+/// selection, actions, current values and restrictions remain locally visible.
+pub(crate) fn shared_state(label: &str) -> bool {
+    label == "reports focus" || label.starts_with("heading level ") || label.ends_with(" landmark")
+}
+
 pub(crate) fn field(value: &str) -> String {
     if value.contains(['|', ';', '{', '}']) {
         quoted(value)
     } else {
         scalar_field(value)
     }
+}
+
+/// Captions occupy the same line position as the first labeled field.
+pub(crate) fn caption_field(value: &str) -> String {
+    if value.contains(": ") { quoted(value) } else { field(value) }
 }
 
 pub(crate) fn slot_value(slot: &Slot) -> Result<String> {
@@ -1284,9 +1337,11 @@ pub(crate) fn slot_value(slot: &Slot) -> Result<String> {
     if matches!(slot.format, Format::Literal | Format::Number) {
         return json(&slot.value, JsonFormat::Literal);
     }
-    slot.value
-        .as_str()
-        .map_or_else(|| json(&slot.value, JsonFormat::Literal), |value| Ok(field(value)))
+    match slot.value.as_str() {
+        Some(value) if slot.placement == Placement::Caption => Ok(caption_field(value)),
+        Some(value) => Ok(field(value)),
+        None => json(&slot.value, JsonFormat::Literal),
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1301,6 +1356,7 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) slots: Option<&'a [Slot]>,
     pub(crate) omit_slots: &'a [String],
     pub(crate) omit_actions: &'a [usize],
+    pub(crate) shared_actions_unavailable: bool,
     pub(crate) note_omit_actions: &'a [usize],
     pub(crate) note_slots: &'a [String],
     pub(crate) note_actions: &'a [usize],
@@ -1312,12 +1368,50 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) include_native_notes: bool,
 }
 
-fn action_spelling(action: &Action, force_name: bool) -> String {
-    let mut text = field(&action.label);
-    if action.ambiguous || force_name && action.label != action.name {
+fn standard_ax_command(action: &Action) -> bool {
+    matches!((action.name.as_str(), action.record.text("kind")),
+        ("AXShowMenu", Some("show_menu")) | ("AXPress", Some("invoke"))
+        | ("AXConfirm", Some("confirm")) | ("AXCancel", Some("cancel"))
+        | ("AXRaise", Some("raise")) | ("AXIncrement", Some("increment"))
+        | ("AXDecrement", Some("decrement"))
+    )
+}
+
+fn action_spelling(action: &Action, compact: bool) -> String {
+    let key_only = compact && standard_ax_command(action) && !action.ambiguous;
+    let mut text = field(if key_only { &action.name } else { &action.label });
+    if !key_only && (action.ambiguous || action.label != action.name) {
         text.push_str(&format!(" [name: {}]", quoted(&action.name)));
     }
+    if action.record.get("available").and_then(Value::as_bool) == Some(false) {
+        text.push_str(" (unavailable)");
+    }
+    if let Some(path) = action.record.get("target").and_then(Value::as_seq) {
+        let parts = path.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        if !parts.is_empty() { text.push_str(&format!(" ({})", parts.join("."))); }
+    }
     text
+}
+
+fn action_summary(mut group: Vec<&Action>, partial: bool, captured_details: bool) -> String {
+    // Keep a stable, short list per owner. read_details retains the captured
+    // catalogue, including the exact key for every omitted command.
+    group.sort_by(|a, b| {
+        let rank = |a: &Action| (a.record.false_flag("available"), a.record.text("kind") == Some("custom"));
+        rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)).then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.record.seq("target").iter().filter_map(Value::as_str)
+                .cmp(b.record.seq("target").iter().filter_map(Value::as_str)))
+    });
+    group.dedup_by(|later, earlier| later.record == earlier.record);
+    let limit = if captured_details { 2 } else { group.len() };
+    let (shown, rest) = group.split_at(limit.min(group.len()));
+    let mut visible: Vec<_> = shown.iter().map(|a| action_spelling(a, captured_details)).collect();
+    if !rest.is_empty() {
+        let complete = !partial && rest.iter().all(|a| a.record.get("available").and_then(Value::as_bool) != Some(false));
+        let count = if complete { format!("{} more actions", rest.len()) } else { "more action details".to_owned() };
+        visible.push(format!("{count} (details: element {})", rest[0].reference));
+    }
+    visible.join(", ")
 }
 
 fn atom_value(slot: &Slot, style: &AtomStyle<'_>) -> Result<(String, bool)> {
@@ -1378,12 +1472,12 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     if !style.short && !style.prefix_member {
         prefix.push_str(&format!(" {}", field(&atom.role)));
     }
-    if !style.omit_states && (!style.short || style.prefix_member) {
+    if !style.omit_states {
         let states: Vec<_> = atom
             .states
             .iter()
             .enumerate()
-            .filter(|(index, _)| !style.states_to_remove.contains(index))
+            .filter(|(index, label)| !style.states_to_remove.contains(index) && (!style.short || !shared_state(label)))
             .map(|(_, label)| label.as_str())
             .collect();
         if !states.is_empty() {
@@ -1451,30 +1545,43 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
         prefix.push(' ');
         prefix.push_str(&captions.join(" "));
     }
-    let mut actions: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut actions: Vec<(&str, Vec<&Action>)> = Vec::new();
     for action in &atom.actions {
         if style.note_actions.contains(&action.catalogue_index) || style.omit_actions.contains(&action.catalogue_index)
         {
+            continue;
+        }
+        if action.toolbar_invoke && action.reference == atom.reference {
+            inline.push(format!("Activate: perform_action({})", super::quoted(&action.name)));
+            continue;
+        }
+        if action.item_invoke && action.reference == atom.reference {
+            inline.push(field(&action.name));
             continue;
         }
         if let Some((_, group)) = actions
             .iter_mut()
             .find(|(owner, _)| *owner == action.reference.as_str())
         {
-            group.push(action_spelling(action, false));
+            group.push(action);
         } else {
-            actions.push((&action.reference, vec![action_spelling(action, false)]));
+            actions.push((&action.reference, vec![action]));
         }
     }
     for (owner, actions) in actions {
         let label = if owner == atom.reference {
-            "Secondary Actions".to_owned()
+            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(a)) {
+                "Actions".to_owned()
+            } else {
+                "Secondary Actions".to_owned()
+            }
         } else {
             format!("Secondary Actions [element {owner}]")
         };
-        inline.push(format!("{label}: {}", actions.join(", ")));
+        let partial = atoms.atoms.get(&actions[0].source).is_none_or(|source| source.actions_unavailable);
+        inline.push(format!("{label}: {}", action_summary(actions, partial, atoms.captured_details)));
     }
-    if atom.actions_unavailable {
+    if atom.actions_unavailable && !style.shared_actions_unavailable {
         inline.push("Secondary Actions: <unavailable>".to_owned());
     }
     if !inline.is_empty() {

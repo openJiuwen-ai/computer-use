@@ -10,6 +10,10 @@ use super::super::{
 };
 use crate::{geometry::Box, numbering::NodeId, projection::ProjectionNode, value::Value};
 
+mod visual;
+
+pub(in crate::geometric) use visual::{record_issue, record_row_issue};
+
 #[derive(PartialEq, Eq)]
 enum ContentShape {
     Named(&'static str, Vec<ContentShape>),
@@ -221,6 +225,7 @@ pub(in crate::geometric) fn build_record_blocks(
     if !plan.enabled || context.atoms.is_none() {
         return Ok(());
     }
+    visual::build(plan, context)?;
     let child_index = child_relations(&plan.relations);
     let candidates: HashMap<_, _> = plan.active_ids().filter_map(|key| {
         record_candidate(plan, context, key, &child_index).map(|candidate| (key, candidate))
@@ -322,8 +327,6 @@ mod tests {
             declarations: false,
             partial: false,
             focused: false,
-            unexpanded_menu: false,
-            action_cost: 0,
             slots: (id == 2).then(|| AtomSlot {
                 key: "name".to_owned(),
                 format: "text".to_owned(),
@@ -407,7 +410,7 @@ mod tests {
         assert!(plan.decisions.is_empty());
 
         let mut plan = initial();
-        plan.regions.push((root, HashMap::from([(NodeId(1), vec![0]), (NodeId(4), vec![1])])));
+        plan.regions.record(root, HashMap::from([(NodeId(1), 0), (NodeId(4), 1)]));
         build_record_blocks(&mut plan, &context).unwrap();
         assert_eq!(plan.block(root).unwrap().children, original_children);
         assert!(plan.decisions.is_empty());

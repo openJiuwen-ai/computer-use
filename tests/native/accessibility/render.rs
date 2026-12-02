@@ -74,7 +74,7 @@ fn whole_document_diff_keeps_section_layout_context_hints_and_refresh() {
     ];
     let snapshot = RenderedSnapshot {
         parts: vec![
-            RenderedPart::Literal { full: "full-only note".to_owned(), incremental: "diff note 文\n".to_owned() },
+            RenderedPart::Text("Header 文\n".to_owned()),
             RenderedPart::Section(RenderedSection {
                 text: "packed".to_owned(), prefix: "prefix".to_owned(), suffix: "suffix".to_owned(),
                 nodes, ..Default::default()
@@ -103,7 +103,7 @@ fn whole_document_diff_keeps_section_layout_context_hints_and_refresh() {
     assert_eq!(
         document(&parts, &[snapshot], Some(&plan)).unwrap(),
         concat!(
-            "diff note 文\nTree: diff\nprefix\nRemoved element IDs: x, y\nNot observed in this read: b, a, b\n",
+            "Header 文\nTree: diff\nprefix\nRemoved element IDs: x, y\nNot observed in this read: b, a, b\n",
             "Group 東京\nFirst\n+One\nchanged payload\nSecond\n Two\nElement 2: Omitted: captured 😀\n",
             " Three\nexpanded context payload\ncontinuation\u{2028}text\nsuffix\n~Five",
         )
@@ -142,6 +142,7 @@ fn nested_modal_windows_and_value_labels_retain_their_own_scope() {
 fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
     let scope = Value::Seq(vec![Value::Seq(vec![v("1"), v("related")])]);
     let original = RenderedSection {
+        frame_hint: None,
         text: "Body\n".to_owned(),
         nodes: vec![RenderedNode {
             reference: "2".to_owned(),
@@ -157,11 +158,10 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
         prefix: "Prefix\r".to_owned(),
         suffix: "Suffix".to_owned(),
         refresh: true,
+        viewport_notes: Vec::new(),
+        viewport_root: None,
     };
-    let mut parts = vec![RenderedPart::Literal {
-        full: "Full\u{2028}東京\r\n".to_owned(),
-        incremental: "Diff\r\n😀\n".to_owned(),
-    }];
+    let mut parts = vec![RenderedPart::Text("Full\u{2028}東京\r\n".to_owned())];
     fallback::append_scoped(&mut parts, original, Some(&scope), None).unwrap();
     let Some(RenderedPart::Section(section)) = parts.last() else {
         panic!("missing related section");
@@ -183,7 +183,7 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
 
     let snapshot = RenderedSnapshot { parts, ..Default::default() };
     assert_eq!(
-        tree_part(&snapshot, 1, false, None, 0).0,
+        tree_part_with_budget(&snapshot, 1, false, None, 0, &mut NoteBudget::default()).0,
         "\tFull\n\t東京\n\t\n\t\n\tRelated elements (related of 1):\n\t\tBody"
     );
     let plan = DeltaPlan {
@@ -193,10 +193,10 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
         retained: HashSet::new(),
         reason: Reason::ComparedNativeScopes,
     };
-    let (text, refreshed) = tree_part(&snapshot, 0, false, Some(&plan), 0);
+    let (text, refreshed) = tree_part_with_budget(&snapshot, 0, false, Some(&plan), 0, &mut NoteBudget::default());
     assert!(refreshed);
     assert_eq!(
         text,
-        "Diff\r\n😀\n\n\nRelated elements (related of 1):\n\tPrefix\n\tGroup\n\tleaf\n~\t\t2 text\n\tvalue\n\tSuffix"
+        "Full\u{2028}東京\r\n\n\nRelated elements (related of 1):\n\tPrefix\n\tGroup\n\tleaf\n~\t\t2 text\n\tvalue\n\tSuffix"
     );
 }

@@ -97,7 +97,11 @@ fn related_heading(context: &Value) -> Result<String, TextError> {
 fn indent_section(section: &mut RenderedSection) {
     section.text = indent(&section.text, 1);
     section.prefix = indent(&section.prefix, 1);
+    if let Some(hint) = &mut section.frame_hint { *hint = indent(hint, 1); }
     section.suffix = indent(&section.suffix, 1);
+    if let Some((_, depth)) = &mut section.viewport_root {
+        *depth += 1;
+    }
     for node in &mut section.nodes {
         node.depth += 1;
         node.text = indent(&node.text, 1);
@@ -124,14 +128,14 @@ pub(crate) fn append_scoped(
         if Some(context) != previous || parts.is_empty() {
             let heading = related_heading(context)?;
             if !parts.is_empty() {
-                parts.push(RenderedPart::Text("\n\n".to_owned()));
+                parts.push(RenderedPart::RootGap("\n\n"));
             }
-            parts.push(RenderedPart::Text(heading));
+            parts.push(RenderedPart::RootHeading(heading));
         }
         indent_section(&mut section);
-        parts.push(RenderedPart::Text("\n".to_owned()));
+        parts.push(RenderedPart::RootGap("\n"));
     } else if !parts.is_empty() {
-        parts.push(RenderedPart::Text("\n\n".to_owned()));
+        parts.push(RenderedPart::RootGap("\n\n"));
     }
     parts.push(RenderedPart::Section(section));
     Ok(())
@@ -233,9 +237,12 @@ mod tests {
         let contexts = json(r#"[["7","related"],["8","display relation"],["9","provider.macos.关联"]]"#);
         let mut parts = Vec::new();
         let section = |text: &str, refresh| RenderedSection {
+            frame_hint: None,
             text: format!("prefix\n{text}\nsuffix"),
             prefix: "prefix".to_owned(),
             suffix: "suffix".to_owned(),
+            viewport_notes: Vec::new(),
+            viewport_root: None,
             refresh,
             nodes: vec![crate::render::RenderedNode {
                 reference: "8".to_owned(),

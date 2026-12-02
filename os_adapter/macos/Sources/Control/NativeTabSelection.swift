@@ -19,28 +19,23 @@ import ApplicationServices
     }
 
     nonisolated static func accepts(
-        role: String?, subrole: String?, actions: [String]?, selected: Bool?, enabled: Bool?, groupWritable: Bool?
+        _ facts: NativeElementControl.ActionFacts, selected: Bool?, groupWritable: Bool?
     ) -> Bool {
-        NativeToggleClickPolicy.isTabButton(role: role, subrole: subrole) && actions?.isEmpty == true
-            && selected == false && enabled == true && groupWritable == true
+        facts.role == kAXRadioButtonRole && facts.enabled == true && selected == false && groupWritable == true
     }
 
     static func sample(
-        _ tab: AXUIElement, role: String?, actions: [String]?, enabled: Bool?, in fixed: NativeFixedInputWindow
+        _ tab: AXUIElement, facts: NativeElementControl.ActionFacts, in fixed: NativeFixedInputWindow
     ) -> Contract? {
-        guard let group = NativeToggleClickPolicy.tabGroup(of: tab, role: role),
-            accepts(
-                role: role, subrole: AXAccess.read(tab, kAXSubroleAttribute).value as? String, actions: actions,
-                selected: AXAccess.read(tab, kAXSelectedAttribute).value as? Bool, enabled: enabled,
+        guard let group = facts.tabGroup ?? NativeToggleClickPolicy.tabGroup(of: tab, role: facts.role),
+            accepts(facts, selected: AXAccess.read(tab, kAXSelectedAttribute).value as? Bool,
                 groupWritable: AXAccess.writable(group, kAXSelectedChildrenAttribute).value),
             let windowID = BackgroundEvents.nativeWindowID(fixed.window),
-            let tabs = AXAccess.read(group, kAXTabsAttribute).value as? [AXUIElement], tabs.count <= 128,
+            let tabs = AXAccess.read(group, kAXTabsAttribute).value as? [AXUIElement],
             tabs.filter({ CFEqual($0, tab) }).count == 1,
             let previous = soleSelection(in: group), !CFEqual(previous, tab),
             tabs.filter({ CFEqual($0, previous) }).count == 1,
-            NativeToggleClickPolicy.isTabButton(
-                role: AXAccess.read(previous, kAXRoleAttribute).value as? String,
-                subrole: AXAccess.read(previous, kAXSubroleAttribute).value as? String),
+            AXAccess.read(previous, kAXRoleAttribute).value as? String == kAXRadioButtonRole,
             AXAccess.read(previous, kAXSelectedAttribute).value as? Bool == true,
             let previousGroup = AXAccess.element(previous, kAXParentAttribute), CFEqual(previousGroup, group),
             [tab, group, previous].allSatisfy({ element in

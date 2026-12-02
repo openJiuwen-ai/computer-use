@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::{Arc, OnceLock}};
 use super::{
     capabilities::{operation_capabilities, input_containers},
     facts::{self, FactSnapshot, FactsError},
-    geometry::{collect_geometry, Geometry},
+    geometry::{collect_bounds, Geometry},
     numbering::{acquisition_aliases, NodeId, NumberingError, Part, PartAliases, SessionAliases},
     projection::{branch_members, BranchError, CompressionEvidence, Projection, ProjectionError, ProjectionEvent, ProjectionOptions},
     render::fallback::{FailureStage, PresentationFailure},
@@ -56,7 +56,7 @@ pub(crate) struct ReadCapture {
     ordinals: HashMap<String, NodeId>,
     source_order: Vec<NodeId>,
     features: Vec<String>,
-    geometry: OnceLock<Arc<Geometry>>,
+    geometry: OnceLock<(Arc<Geometry>, Geometry)>,
     projection_sources: ProjectionSources,
 }
 
@@ -238,9 +238,15 @@ impl ReadCapture {
         )?.into())
     }
 
-    pub(crate) fn geometry(&self) -> &Arc<Geometry> {
-        self.geometry.get_or_init(|| Arc::new(collect_geometry(&self.snapshot.observation)))
+    fn bounds(&self) -> &(Arc<Geometry>,Geometry) {
+        self.geometry.get_or_init(|| {
+            let (visible,remaining) = collect_bounds(&self.snapshot.observation);
+            (Arc::new(visible),remaining)
+        })
     }
+
+    pub(crate) fn geometry(&self) -> &Arc<Geometry> { &self.bounds().0 }
+    pub(crate) fn other_bounds(&self) -> &Geometry { &self.bounds().1 }
 
     pub(crate) fn tokens(&self) -> &[String] { &self.tokens }
 

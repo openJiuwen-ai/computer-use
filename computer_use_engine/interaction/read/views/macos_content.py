@@ -31,7 +31,7 @@ from computer_use.session.surface_content import transient_content
 from .publication import publish
 from .related import original_lifecycle
 from .source import WindowSource
-from .window_parts import _gap_line
+from .window_parts import _SELECTED_ITEM_GAP, _gap_line
 
 
 def matches_anchored_modal(directory, item, target):
@@ -86,9 +86,7 @@ async def capture_selected_item(member, ui, item, target):
     states = field(node, "states")
     if node is None or field(states, "selected") is not True or field(states, "expanded") == "expanded":
         return None
-    part.gaps += (ObservationGap(
-        "tree", "observation_incomplete", "Selected item observed. Other window content was not expanded.",
-    ),)
+    part.gaps += (_SELECTED_ITEM_GAP,)
     return part
 
 

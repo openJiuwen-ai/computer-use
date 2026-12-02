@@ -41,7 +41,7 @@ fn repeated_native_comparisons_keep_filtered_hashes_for_shared_typed_values() {
         for (row, (full, content)) in [&focused, &blurred, &retained_group].into_iter().zip(expected) {
             assert_eq!(
                 signatures.capture(row.as_map().unwrap()),
-                (full.to_owned(), content.to_owned())
+                (full.to_owned(), content.to_owned(), None)
             );
         }
     }

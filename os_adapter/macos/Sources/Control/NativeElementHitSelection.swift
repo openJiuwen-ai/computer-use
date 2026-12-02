@@ -399,21 +399,47 @@ enum NativeElementHitSelection {
 
 /// Classify one exact native hit without turning a child into a new actuator.
 enum NativeOwnedElementHit {
+    enum Part { case passiveContent, directRowCell }
+
     static func matches<Object>(
-        _ target: Object, hit: Object, frame: CGRect, same: (Object, Object) -> Bool,
+        _ target: Object, hit: Object, frame: CGRect, allowsCellContent: Bool = false, same: (Object, Object) -> Bool,
         role: (Object) throws -> String?, parent: (Object) throws -> Object?,
-        inWindow: (Object) throws -> Bool, passive: (Object, String) throws -> Bool,
+        inWindow: (Object) throws -> Bool, passive: (Object, Part) throws -> Bool,
         hitFrame: (Object) throws -> CGRect?
     ) rethrows -> Bool {
-        guard let targetRole = try role(target), [kAXButtonRole, kAXRowRole].contains(targetRole),
+        guard let targetRole = try role(target),
+            targetRole == kAXButtonRole || targetRole == kAXRowRole || (allowsCellContent && targetRole == kAXCellRole),
             let hitRole = try role(hit), try inWindow(target), try inWindow(hit)
         else { return false }
+        if targetRole == kAXCellRole {
+            guard let row = try parent(target), try role(row) == kAXRowRole,
+                let owner = try parent(row), let ownerRole = try role(owner),
+                [kAXTableRole, kAXOutlineRole].contains(ownerRole)
+            else { return false }
+            // Only the live hit's passive ancestry can qualify the outer cell.
+            var part = hit
+            var visited = [Object]()
+            while visited.count < 8, !visited.contains(where: { same($0, part) }) {
+                switch try role(part) {
+                case kAXCellRole:
+                    guard try hitFrame(part) == frame else { return false }
+                case kAXStaticTextRole, kAXImageRole, kAXGroupRole, kAXUnknownRole: break
+                default: return false
+                }
+                guard try passive(part, .passiveContent), let next = try parent(part) else { return false }
+                if same(next, target) { return true }
+                guard try inWindow(next) else { return false }
+                visited.append(part)
+                part = next
+            }
+            return false
+        }
         if targetRole == kAXButtonRole {
             guard [kAXStaticTextRole, kAXImageRole, kAXGroupRole].contains(hitRole) else { return false }
             var part = hit
             var visited = [Object]()
             while true {
-                guard try passive(part, visited.isEmpty ? hitRole : kAXGroupRole), let owner = try parent(part) else { return false }
+                guard try passive(part, .passiveContent), let owner = try parent(part) else { return false }
                 // Direct static text already identifies the button's caption without separate bounds.
                 if visited.isEmpty && hitRole == kAXStaticTextRole && same(owner, target) { return true }
                 guard let bounds = try hitFrame(part), !bounds.isEmpty, frame.contains(bounds) else { return false }
@@ -429,9 +455,9 @@ enum NativeOwnedElementHit {
         case kAXCellRole:
             guard let table = try parent(target), try role(table) == kAXTableRole, try inWindow(table)
             else { return false }
-            return try passive(hit, hitRole)
+            return try passive(hit, .directRowCell)
         case kAXGroupRole:
-            return try hitFrame(hit) == frame && passive(hit, hitRole)
+            return try hitFrame(hit) == frame && passive(hit, .passiveContent)
         default: return false
         }
     }
