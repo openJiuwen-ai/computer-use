@@ -197,8 +197,8 @@ class Library:
         return path
 
     @staticmethod
-    def function_draft(path, proposal, *, read_only):
-        metadata, examples = workflow.prepare(proposal, read_only=read_only)
+    def function_draft(path, proposal, *, read_only, choice_paths=()):
+        metadata, examples = workflow.prepare(proposal, read_only=read_only, choice_paths=choice_paths)
         source = workflow.program(proposal["code"], metadata)
         digest = hashlib.sha256(source).hexdigest()
         program_id = f"workflow-{digest[:16]}"

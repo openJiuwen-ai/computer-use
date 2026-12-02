@@ -15,9 +15,12 @@ _APP = re.compile(rf"^App: ({_QUOTED})")
 _WINDOW = re.compile(rf"^Window (\d+):(?: ({_QUOTED}))?")
 _SINGLE = re.compile(rf"^Window (\d+)(?:: ({_QUOTED}))?, App: ({_QUOTED})")
 _ACTION = re.compile(r"^Action \[(dispatched|verified)\]: #(\d+) Window (\d+) / Element (\d+)\b")
-_ROW = re.compile(r"^(\t*)[~+ ]?(\d+) (.+)$")
+_ROW = re.compile(r"^([0-9]+) (.+)$")
 _RECEIVER = re.compile(r"Window (\d+) / Element (\d+)$")
-_FIELDS = re.compile(r"(?:^|,? )(?:Value|ID|ID suffix|Secondary Actions|Actions|Help|URL|Description): ")
+_FIELDS = re.compile(
+    _QUOTED
+    + r"|(?:^|,? )(?P<key>Value|ID|ID suffix|Secondary Actions|Actions|Help|URL|Description|Index(?: \(0-based\))?|Document text): "
+)
 _NATIVE = re.compile(r'^\t"(role|name|identifier)": (".*")$')
 # Only decode unambiguous public role words. Localised provider descriptions can
 # still supply an ID or be refined by a captured native record.
@@ -28,6 +31,8 @@ _ROLES = (
     "sheet",
     "button",
     "pop up button",
+    "menu button",
+    "list item",
     "radio button",
     "check box",
     "menu bar item",
@@ -38,6 +43,7 @@ _ROLES = (
     "text area",
     "text field",
     "static text",
+    "text",
     "scroll area",
     "tab group",
     "toolbar",
@@ -85,22 +91,50 @@ def _numeric_references(code):
     return refs
 
 
-def _segment(body, prefix):
+def _row_fields(body):
+    matches = [match for match in _FIELDS.finditer(body) if match["key"]]
+    label = body[: matches[0].start()] if matches else body
+    fields = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(body)
+        value = body[match.end() : end].strip()
+        fields[match["key"]] = _unquote(value) if value.startswith('"') else value
+    return label, fields
+
+
+def _segment(body, fields, prefix):
     label = _ROLE.match(body)
     segment = {}
     if label:
         words = label[1].split()
-        segment["role"] = (
-            "window" if words == ["standard", "window"] else words[0] + "".join(w.title() for w in words[1:])
-        )
-    if identifier := re.search(r"(?:^|,? )(ID|ID suffix): ([^,|]+)$", body):
-        if identifier[1] == "ID" or prefix:
-            segment["identifier"] = (prefix if identifier[1] == "ID suffix" else "") + identifier[2]
-    elif label and segment["role"] not in ("window", "staticText"):
-        name = _FIELDS.split(body[label.end() :], 1)[0].strip(", ")
-        if name and " | " not in name and " > " not in name and not name.startswith(("(", "/", "file:")):
+        role = words[0] + "".join(w.title() for w in words[1:])
+        segment["role"] = {"standardWindow": "window", "text": "staticText"}.get(role, role)
+    else:
+        # A provider-localized role may precede a usable name. Leave its canonical role unspecified.
+        label = re.match(r"^[^\s\x00-\x7f]+(?: \([^()]*\))?\s+", body)
+    identifier = fields.get("ID") or (prefix + fields["ID suffix"] if prefix and fields.get("ID suffix") else None)
+    if identifier:
+        segment["identifier"] = identifier
+    if label and segment.get("role") != "window":
+        name = re.sub(r" \[text: \d+\]$", "", body[label.end() :]).strip(", ")
+        if name.startswith('"'):
+            name = _unquote(name) or ""
+        if not name and segment.get("role") == "staticText":
+            # On macOS a static option without a title can be named by its AXDescription.
+            name = fields.get("Description") or ""
+        if name and not name.startswith(("(", "/", "file:")):
             segment["name"] = name
     return segment
+
+
+def _compact_rows(line):
+    # Separators inside quoted accessible names are data.
+    start = 0
+    for match in re.finditer(_QUOTED + r"| \| (?=\d+ )", line):
+        if match[0] == " | ":
+            yield line[start : match.start()]
+            start = match.end()
+    yield line[start:]
 
 
 @dataclass
@@ -108,6 +142,15 @@ class _Node:
     segment: dict
     parents: tuple
     observation: int
+    displayed: tuple
+    body: str
+
+    def selector(self, *, option=False):
+        if option:
+            return {key: self.segment[key] for key in ("role", "name") if key in self.segment}
+        if "identifier" in self.segment:
+            return {key: self.segment[key] for key in ("role", "identifier") if key in self.segment}
+        return self.segment
 
 
 def _unquote(value):
@@ -132,21 +175,53 @@ class _Tree:
         if stripped.startswith("ID prefix (prepend to ID suffix): "):
             self.prefix = stripped.partition("): ")[2]
             return
+        line = line.lstrip("~+ ")
         if heading := re.fullmatch(r"(\t*)Elements \[([^\]]+)\]:", line):
             self.group = len(heading[1]), heading[2]
             return
-        match = _ROW.match(line)
-        if not match:
+        if stripped.startswith("Removed element IDs:"):
+            removed = set(re.findall(r"\d+", stripped))
+            for ref, node in list(self.rows.items()):
+                if ref in removed or removed.intersection(node.parents):
+                    del self.rows[ref]
             return
-        indent, ref, body = match.groups()
-        depth = len(indent)
+        depth = len(line) - len(line.lstrip("\t"))
+        content = line.lstrip("\t").lstrip("~+ ")
+        # Packed label rows introduce a synthetic parent, followed by its sibling controls.
+        label = re.match(r"^(\d+) [^:|]+: (?=\d+ )", content)
+        if label:
+            self._row(label[1], "", depth)
+            content, depth = content[label.end() :], depth + 1
+        if not _ROW.match(content):
+            return
+        group = None
         if self.group is not None and depth == self.group[0] + 1:
-            depth, body = self.group[0], f"{self.group[1]} {body}"
+            depth, group = self.group
         else:
             self.group = None
+        for part in _compact_rows(content):
+            match = _ROW.match(part)
+            if match:
+                ref, body = match.groups()
+                if group and not body.startswith(group + " "):
+                    body = f"{group} {body}"
+                self._row(ref, body, depth)
+
+    def _row(self, ref, body, depth):
         self.parents = [(n, r) for n, r in self.parents if n < depth]
+        if depth and not self.parents and ref in self.rows:
+            # A diff can start below an unchanged ancestor omitted from the delivered rows.
+            previous = self.rows[ref].parents
+            self.parents = list(zip(range(depth - len(previous), depth), previous))
         parents = tuple(r for _, r in self.parents)
-        self.rows[ref] = _Node(_segment(body, self.prefix), parents, self.execution)
+        label, fields = _row_fields(body)
+        self.rows[ref] = _Node(
+            _segment(label, fields, self.prefix),
+            parents,
+            self.execution,
+            (fields.get("Description"), fields.get("Value")),
+            body,
+        )
         self.parents.append((depth, ref))
 
 
@@ -155,30 +230,38 @@ class _Observations:
         self.windows = {}
         self.titles = {}
 
-    def _window(self, app, window, title, execution):
-        rows = {}
+    def _window(self, app, window, title, execution, diff):
+        rows = self.windows.get((app, window), {}) if diff else {}
         self.windows[app, window] = rows
-        self.titles[app, window] = title
+        if title is not None or not diff:
+            self.titles[app, window] = title
         return _Tree(rows, execution)
 
     def ingest(self, text, execution):
         app = single = tree = None
-        active = False
+        active = diff = False
         native = None
+        element_ref = None
         for line in text.splitlines():
-            if match := _SINGLE.match(line):
+            if match := re.fullmatch(r"Element (\d+):", line):
+                element_ref = match[1]
+                app = single = tree = None
+            elif match := _SINGLE.match(line):
+                element_ref = None
                 app, single = _unquote(match[3]), (match[1], _unquote(match[2]))
                 active, tree = False, None
             elif match := _APP.match(line):
+                element_ref = None
                 app, single, tree = _unquote(match[1]), None, None
                 active = False
             elif line.startswith("Tree: "):
                 active = line.startswith(("Tree: full", "Tree: diff"))
-                tree = self._window(app, *single, execution) if app and single else None
+                diff = line.startswith("Tree: diff")
+                tree = self._window(app, *single, execution, diff) if active and app and single else None
                 if not active:
                     tree = None
             elif match := _WINDOW.match(line):
-                tree = self._window(app, match[1], _unquote(match[2]), execution) if active and app else None
+                tree = self._window(app, match[1], _unquote(match[2]), execution, diff) if active and app else None
             elif line.startswith(("Native notes", "Application menu:", "Full tree for this scope:")):
                 tree = None
             elif match := re.fullmatch(r"(\d+) native element", line):
@@ -191,14 +274,21 @@ class _Observations:
             elif native and (match := _NATIVE.match(line)):
                 if value := _unquote(match[2]):
                     native.segment[match[1]] = value
-                    if "identifier" in native.segment:
-                        native.segment.pop("name", None)
                 continue
+            elif element_ref and (row := _ROW.fullmatch(line)) and row[1] == element_ref:
+                owners = [rows[element_ref] for rows in self.windows.values() if element_ref in rows]
+                if len(owners) == 1:
+                    node = owners[0]
+                    label, fields = _row_fields(row[2])
+                    node.segment.update(_segment(label, fields, ""))
+                    node.body, node.observation = row[2], execution
+                    node.displayed = fields.get("Description"), fields.get("Value")
+                element_ref = None
             elif tree:
                 tree.line(line)
             native = None if not line.startswith("\t") else native
 
-    def hint(self, ref, receiver_window=None):
+    def hint(self, ref, receiver_window=None, *, with_choice=True):
         matches = [
             (scope, rows)
             for scope, rows in self.windows.items()
@@ -211,31 +301,113 @@ class _Observations:
         if not node.segment:
             return None
 
-        # Expansion is local to the original window. Ancestors participate only
-        # when two observed leaves have indistinguishable selectors.
+        choice = self._choice(scope, rows, node) if with_choice else None
+        leaf = node.selector(option=bool(choice))
+
+        # Expand only inside this window when the leaf does not uniquely identify the target.
         def chain(item):
-            return [rows[r].segment for r in item.parents if r in rows] + [item.segment]
+            return [rows[r].selector() for r in item.parents if r in rows and rows[r].segment] + [leaf]
 
         lineage = chain(node)
-        candidates = [chain(item) for item in rows.values() if item.segment == node.segment]
+        candidates = [chain(item) for item in rows.values() if all(item.segment.get(k) == v for k, v in leaf.items())]
         for size in range(1, min(16, len(lineage)) + 1):
             path = lineage[-size:]
             if not path[0] or path[0].get("role") == "window":
-                break
+                continue
+            if not any(part.get("name") or part.get("identifier") for part in path):
+                continue
             if sum(other[-size:] == path for other in candidates) != 1:
                 continue
             try:
                 element_path(path)
             except ValueError:
                 break
-            return {
+            result = {
                 "ref": int(ref),
                 "path": [dict(part) for part in path],
                 "app": scope[0],
                 "window_title": self.titles[scope],
                 "observation_execution_id": node.observation,
             }
+            if choice:
+                result["choice"] = choice
+            return result
         return None
+
+    def _choice(self, scope, rows, node):
+        if not node.segment.get("name") or not node.parents:
+            return None
+        names = list(
+            dict.fromkeys(
+                other.segment["name"]
+                for other in rows.values()
+                if other.parents == node.parents
+                and other.segment.get("role") == node.segment.get("role")
+                and other.segment.get("name")
+            )
+        )
+        if len(names) < 2:
+            return None
+        for ref in reversed(node.parents):
+            owner = rows.get(ref)
+            if not owner or not (owner.segment.get("name") or owner.segment.get("identifier")):
+                continue
+            is_picker = owner.segment.get("role") in {"comboBox", "popUpButton", "menuButton"}
+            if is_picker or any(value in names for value in owner.displayed):
+                hint = self.hint(ref, scope[1], with_choice=False)
+                if hint:
+                    return {"control_path": hint["path"], "examples": names[:4]}
+        return None
+
+
+def _matching_control(index, app, path, window, execution):
+    parts = element_path(path)
+    matches = []
+    for scope, rows in index.windows.items():
+        if scope[0] != app or (window is not None and index.titles[scope] != window):
+            continue
+        for node in rows.values():
+            lineage = [rows[ref].segment for ref in node.parents if ref in rows] + [node.segment]
+            if len(lineage) < len(parts):
+                continue
+            pairs = zip(parts, lineage[-len(parts) :])
+            # A localized rendered role may be unknown, but names and identifiers must be observed.
+            if all(
+                all(actual.get(k) == v or (k == "role" and actual and k not in actual) for k, v in part.items())
+                for part, actual in pairs
+            ):
+                matches.append(node)
+    if len(matches) == 1 and matches[0].observation == execution:
+        return matches[0].body
+    return None
+
+
+def recorded_controls(calls, step, eligible):
+    """Yield only fresh post-dispatch rows for the named control in the recorded scope."""
+    for call, execution, index in _scoped_calls(calls):
+        text = call["content"]
+        if execution not in eligible:
+            index.ingest(text, None)
+            continue
+        chunks = re.split(r"^Action \[(?:dispatched|verified)\]: [^\n]*", text, flags=re.MULTILINE)
+        for previous in chunks[:-1]:
+            index.ingest(previous, None)
+        index.ingest(chunks[-1], execution)
+        row = _matching_control(index, step["app"], step["element"], step.get("window"), execution)
+        if row is not None:
+            yield row
+
+
+def element_row(text):
+    """Element.read() may include descendants. Only the selected root establishes its displayed state."""
+    header = re.search(r"^Element (\d+):", text, re.MULTILINE)
+    if header:
+        for line in text[header.end() :].splitlines():
+            for part in _compact_rows(line.strip()):
+                row = _ROW.fullmatch(part)
+                if row and row[1] == header[1]:
+                    return row[2]
+    raise ValueError("The element observation did not include the selected control's row")
 
 
 def _call_hints(index, call):
@@ -309,16 +481,10 @@ def inspection(calls, requested):
     return details
 
 
-def for_model(evidence, *, expand=None):
-    """Add unverified locator candidates to model input; keep the recorded source immutable."""
+def _scoped_calls(calls):
     index = _Observations()
-    previous = {}
-    session = None
-    last_execution = None
-    calls = []
-    expand = expand or {}
-    ordinary_limit = max(256, min(4800, 32000 // max(1, len(evidence["calls"]))))
-    for call in evidence["calls"]:
+    session = last_execution = None
+    for call in calls:
         execution = call["progress"].get("executionId")
         current_session = call.get("session")
         if session != current_session or (
@@ -326,6 +492,18 @@ def for_model(evidence, *, expand=None):
         ):
             index = _Observations()
         session, last_execution = current_session, execution
+        yield call, execution, index
+        if call["progress"].get("completion") == "unknown":
+            index = _Observations()
+
+
+def for_model(evidence, *, expand=None):
+    """Add unverified locator candidates to model input; keep the recorded source immutable."""
+    previous = {}
+    calls = []
+    expand = expand or {}
+    ordinary_limit = max(256, min(4800, 32000 // max(1, len(evidence["calls"]))))
+    for call, execution, index in _scoped_calls(evidence["calls"]):
         hints = _call_hints(index, call)
         row = {key: value for key, value in call.items() if key not in ("session", "action_receipts")}
         if hints:
@@ -351,6 +529,15 @@ def for_model(evidence, *, expand=None):
                 row["reported_result_length"] = len(encoded)
                 del row["reported_result"]
         calls.append(row)
-        if call["progress"].get("completion") == "unknown":
-            index = _Observations()
     return {**evidence, "calls": calls}
+
+
+def selected_choices(record, execution_ids):
+    """Only selected source steps can bind a demonstrated option to a method input."""
+    return [
+        hint["path"]
+        for call in record["calls"]
+        if call["progress"].get("executionId") in execution_ids
+        for hint in call.get("target_hints", ())
+        if hint.get("choice")
+    ]

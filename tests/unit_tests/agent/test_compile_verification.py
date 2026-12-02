@@ -49,14 +49,14 @@ def test_existing_button_is_not_evidence_of_a_save(tmp_path):
         calls.append("clicked")
         return SimpleNamespace(status="dispatched")
 
-    app.click = click
+    app.element = lambda *_: SimpleNamespace(click=click)
     desktop = SimpleNamespace(
         list_apps=lambda: [SimpleNamespace(display_name="Editor", is_running=True, id=1)], app=lambda _: app
     )
     _, _, result = run_generated(
         tmp_path / "program",
         desktop,
-        'computer.app("Editor").click()',
+        'computer.app("Editor").element([{"name": "Save"}]).click()',
         {"op": "read", "app": "Editor", "contains": ["Save"]},
         read_only=False,
     )
@@ -76,11 +76,11 @@ def test_ensure_exact_target_state_skips_only_an_already_satisfied_write(tmp_pat
         target.write_text("already set")
         return SimpleNamespace(status="verified")
 
-    desktop = SimpleNamespace(app=lambda _: SimpleNamespace(click=click))
+    desktop = SimpleNamespace(app=lambda _: SimpleNamespace(element=lambda *_: SimpleNamespace(click=click)))
     _, _, reply = run_generated(
         tmp_path / "program",
         desktop,
-        'computer.app("Editor").click()',
+        'computer.app("Editor").element([{"name": "Save"}]).click()',
         {"op": "read_file", "path": str(target), "equals": "already set", "mode": "ensure"},
         read_only=False,
     )
@@ -99,8 +99,30 @@ def test_paged_text_does_not_verify_a_truncated_result(tmp_path):
         tmp_path / "program",
         desktop,
         'return "123"',
-        {"op": "read_text", "app": "Editor", "element": [{"role": "textArea"}]},
+        {"op": "read_text", "app": "Editor", "element": [{"role": "textArea", "name": "Body"}]},
         read_only=True,
     )
     assert result["status"] == "unconfirmed"
     assert "value" not in result
+
+
+def test_scoped_choice_verifier_ignores_an_option_still_visible_under_the_control():
+    app = SimpleNamespace()
+    app.read = lambda: None
+    labels = iter(("Standard", "Express"))
+
+    def element(path, *, fresh):
+        assert path == ["Delivery"] and fresh
+        return SimpleNamespace(
+            read=lambda: SimpleNamespace(
+                text=f"Element 19:\nTree: full\n19 combo box Delivery, Value: {next(labels)}\n\t20 menu item Express"
+            )
+        )
+
+    app.element = element
+    desktop = SimpleNamespace(
+        list_apps=lambda: [SimpleNamespace(display_name="Shop", is_running=True, id=1)], app=lambda _: app
+    )
+    step = {"op": "read", "app": "Shop", "element": ["Delivery"], "contains": ["Express"]}
+    assert not workflow._read(desktop, step).matches(step)
+    assert workflow._read(desktop, step).matches(step)

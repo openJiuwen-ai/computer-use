@@ -167,11 +167,12 @@ class Compiler:
             if known is not None:
                 return await self._function_draft(model, evidence, known, started)
             try:
-                candidate = await _infer(model, evidence)
+                record = source_evidence.for_model(evidence)
+                candidate = await _infer(model, evidence, record=record)
             except Exception as error:  # noqa: BLE001 - preserve the completed source when the model is unavailable
                 return await self._function_draft(model, evidence, None, started, str(error))
             if "function" in candidate:
-                return await self._function_draft(model, evidence, candidate["function"], started)
+                return await self._function_draft(model, evidence, candidate["function"], started, record=record)
             if "unsupported" in candidate:
                 return await self._function_draft(model, evidence, None, started, str(candidate["unsupported"]))
             if "calc" not in candidate and set(candidate) != set(calc.PARAMETERS):
@@ -202,7 +203,7 @@ class Compiler:
             detail = (case or {}).get("detail", report.get("detail", ""))
             raise ValueError(f"{error}. Draft: {draft.path}. {detail[:500]}") from error
 
-    async def _function_draft(self, model, evidence, proposal, started, reason=None):
+    async def _function_draft(self, model, evidence, proposal, started, reason=None, *, record=None):
         path = self.library.record_source(evidence)
         task_id = evidence["task_id"]
         read_only = not any(workflow.had_input(call) for call in evidence["calls"])
@@ -213,7 +214,12 @@ class Compiler:
                 break
             (path / "proposal.json").write_text(canonical(proposal) + "\n", encoding="utf-8")
             try:
-                draft, metadata, examples = self.library.function_draft(path, proposal, read_only=read_only)
+                if record is None:
+                    record = source_evidence.for_model(evidence)
+                ids = proposal.get("source_execution_ids", []) if isinstance(proposal, dict) else []
+                draft, metadata, examples = self.library.function_draft(
+                    path, proposal, read_only=read_only, choice_paths=source_evidence.selected_choices(record, ids)
+                )
                 revision = evidence.get("revision")
                 if revision and draft.definition["id"] != revision["id"]:
                     raise ValueError("A revision must retain the selected application's method identity")
@@ -225,7 +231,9 @@ class Compiler:
                 reason = str(error)
                 if attempt == 0:
                     try:
-                        revised = await _infer(model, evidence, repair={"function": proposal, "error": reason})
+                        revised = await _infer(
+                            model, evidence, repair={"function": proposal, "error": reason}, record=record
+                        )
                     except Exception as retry_error:  # noqa: BLE001 - keep the candidate and both diagnostics
                         reason += f"\nRevision request failed: {retry_error}"
                         break
@@ -429,8 +437,9 @@ def _matching_entries(entries, query, preferred):
     return [entry for _, entry in scored[:5]] or None
 
 
-async def _infer(model, evidence, *, repair=None, expand=None):
-    record = source_evidence.for_model(evidence, expand=expand)
+async def _infer(model, evidence, *, repair=None, expand=None, record=None):
+    if record is None:
+        record = source_evidence.for_model(evidence, expand=expand)
     if expand is not None:
         record["inspected_execution_ids"] = list(expand)
     if repair is not None:
@@ -462,27 +471,45 @@ async def _infer(model, evidence, *, repair=None, expand=None):
                     "math, re or time. Keep re.compile and other calls inside functions. Use postponed annotations "
                     "if needed. Do not open files or use external APIs "
                     "inside the function. Use only the passed Computer and the current synchronous SDK. "
-                    "Use the exact observed app name. Resolve the target window on each run. Select a row from "
+                    "Use the exact delivered App display name (target_hints.app) for list_windows and verify.app, "
+                    "including its original language. A process name used in recording code may differ. "
+                    "Resolve the target window on each run. Select a row from "
                     "computer.list_windows(app_name=...).windows by its observed title or context, then use "
                     "computer.app(row.app_id) and pass window=row.window_ref when a specific window is needed. "
-                    "For every element use app.element(path, window=...) with an explicit semantic path, such as "
+                    "Target each control with app.element(path, window=..., fresh=True).click() or another Element method. "
+                    "Write the path as a list with a control name or stable identifier, such as "
                     "[{'role': 'button', 'name': 'Save'}]. Use observed roles, accessible names or stable "
                     "accessibility identifiers, with parent segments to disambiguate. "
+                    "Path segment keys are role, name, identifier. Keep the opening control's name fixed even when "
+                    "its displayed value changes. A choice hint lists sibling option names and its owning control. "
+                    "When the caller chooses the value, bind the leaf name to the current input, for example "
+                    "[{'role':'staticText','name':option_name}]. On macOS, a title-less item's AXDescription "
+                    "can supply its accessible name. Use name in the path; use the canonical SDK role if known. "
+                    "Call app.read() before an app-wide lookup without window, or scope the lookup to the current window. "
+                    "After opening the list, resolve the option afresh in its own window scope. After clicking it, "
+                    "read back the original fixed control with app.element(control_path, window=window, fresh=True).read().text. "
+                    "The verify object's element field is declarative. App.read has no element keyword. "
+                    "Preserve observed path keys. If only a name is known, use that name without guessing a role. "
                     "Never store or extract numeric element refs "
                     "from the tree. Re-query after the target UI changes. App reads return state.text. Element "
                     "read_text returns .text. "
                     "Use App or Element operations where the recorded route supports them. Preserve only methods and "
                     "actions supported by the observed route. Never guess a focus/activate method or invent a click "
                     "fallback. If opening a form was unreliable, require the observed form to be open and check it "
-                    "before writing. A coordinate must be tied to the current app layout and checked. Use bounded "
-                    "waits and explicit guards. After submission, only observe for confirmation. "
+                    "before writing. Do not generate point, coordinate or global-pointer fallbacks. Use bounded "
+                    "waits for lookup; dispatch a click once, outside lookup retries. After submission, only observe for confirmation. "
                     "The verify object is an independent live read. Use op list_apps (optional running_only), "
-                    "list_windows (app), read (app, optional exact window title in window), read_text (app, optional "
+                    "list_windows (app), read (app, optional exact window title in window, optional named element path), "
+                    "read_text (app, optional "
                     "window, element as a semantic path), or read_file (absolute path for a source-verified UTF-8 "
                     "file). Include contains or absent lists of observed text, or equals for an exact result. Use "
                     '{"input":"name"} for a whole value or marker and {"file_uri":"name"} for a file URI. '
                     "For reads return the actual observed value (list of names for listings, string for text; "
-                    "return_as=integer for verified integer text). For writes choose a marker that changes when "
+                    "return_as=integer for verified integer text). For a choice, use op read with element set to the "
+                    "fixed control path and contains:[{'input':'option_name'}] to check its displayed state. "
+                    "For a setter, finish without a return value unless the user requests one. "
+                    "Avoid returning raw observation text with transient refs. "
+                    "read_text is only for controls with a text source. For writes choose a marker that changes when "
                     "the requested outcome happens. Use mode=ensure only for an exact desired target state. Use an observable "
                     "business result with the supplied inputs and a specific success marker. Leave out generated "
                     "identifiers such as the old meeting number. List the actual executionId values in progress "

@@ -128,3 +128,83 @@ def test_returned_structured_result_is_preserved_with_bounded_model_excerpts():
     assert summary["reported_result_length"] > 20000
     assert "read-back:" in summary["reported_result_excerpt"]
     assert call["reported_result"] == raw["structuredContent"]
+
+
+def test_fixed_control_and_variable_options_from_compact_and_diff_captures():
+    full = _read(
+        "0 standard window Workbook\n\t21 Start: 22 text field Date | 23 菜单按钮 Delivery, Description: Standard"
+    )
+    unchanged = _read("~\t22 text field Date, Value: Today", mode="diff")
+    click = _call(3, "sent", receipts=[_receipt(1, 23)])
+    [control] = _hints(_call(1, full), _call(2, unchanged), click)
+    assert control["path"] == [{"name": "Delivery"}]
+    menu = _read(
+        "~\t23 菜单按钮 Delivery, Description: Standard\n+\t\t24 list\n\t\t\tElements [text]:\n"
+        "+\t\t\t\t25 text Index: 0, Description: Standard | 26 text Index: 0, Description: Express",
+        mode="diff",
+    )
+    [option] = _hints(_call(1, full), _call(4, menu), _call(5, "sent", receipts=[_receipt(1, 26)]))
+    assert option["path"] == [{"role": "staticText", "name": "Express"}]
+    assert option["choice"]["control_path"] == control["path"]
+    assert option["choice"]["examples"] == ["Standard", "Express"]
+
+
+def test_compact_display_annotation_and_quoted_separators_are_not_control_names():
+    rows = _read('0 window Workbook\n\t72 button Save [text: 18] | 73 button "Name | 99 Save, Value: As"')
+    assert _hints(_call(1, rows), _call(2, "", "app.element(72).read()"))[0]["path"] == [
+        {"role": "button", "name": "Save"}
+    ]
+    assert _hints(_call(1, rows), _call(2, "", "app.element(73).read()"))[0]["path"] == [
+        {"role": "button", "name": "Name | 99 Save, Value: As"}
+    ]
+
+
+def test_history_checks_the_fixed_control_after_input_and_ignores_visible_options():
+    import pytest
+
+    from computer_use_agent.compile import workflow
+
+    step = {"op": "read", "app": "Editor", "element": [{"name": "Delivery"}], "contains": [{"input": "service"}]}
+    metadata = {"method": "choose", "read_only": False, "verify": step}
+    menu = _read("0 window Workbook\n\t23 combo box Delivery, Value: Standard\n\t\t24 text Express")
+    marker = "Action [dispatched]: #1 Window 3 / Element 24 / click. Input sent."
+    changed = _read("~\t23 combo box Delivery, Value: Express", mode="diff")
+
+    def verify(content):
+        call = _call(1, content, receipts=[_receipt(1, 24)])
+        workflow.check_history(metadata, {"service": "Express"}, {"calls": [call]}, [1])
+
+    for content in (marker + "\n" + menu, changed + "\n" + marker, marker + "\n" + changed.replace("Editor", "Other")):
+        with pytest.raises(ValueError, match="do not establish"):
+            verify(content)
+    verify(menu + "\n" + marker + "\n" + changed)
+
+
+def test_option_with_its_own_provider_identifier_uses_its_label_under_a_named_picker():
+    source = _read(
+        "0 standard window Workbook\n\t20 combo box Delivery, ID: shipping-method\n\t\t21 list\n"
+        "\t\t\t22 menu item Standard, ID: row-0\n\t\t\t23 menu item Express, ID: row-1"
+    )
+    [hint] = _hints(_call(1, source), _call(2, "", receipts=[_receipt(1, 23)]))
+    assert hint["path"] == [{"role": "menuItem", "name": "Express"}]
+    assert hint["choice"]["control_path"] == [{"role": "comboBox", "identifier": "shipping-method"}]
+
+
+def test_named_element_read_inherits_its_scope_and_verifies_only_its_own_row():
+    import pytest
+
+    from computer_use_agent.compile import workflow
+
+    step = {"op": "read", "app": "Editor", "element": ["Body", "Delivery"], "contains": ["Express"]}
+    metadata = {"method": "choose", "read_only": False, "verify": step}
+    before = _call(1, _read("0 window Workbook\n\t2 group Body\n\t\t23 combo box Delivery, Value: Standard"))
+    click = _call(2, "Action [dispatched]: #1 Window 3 / Element 42 / click.", receipts=[_receipt(1, 42)])
+
+    def read(value, **extra):
+        scoped = f"Element 23:\nTree: full\n23 combo box Delivery, Value: {value}\n\t42 menu item Express"
+        return {**_call(3, scoped, "app.element(['Body', 'Delivery']).read()"), **extra}
+
+    workflow.check_history(metadata, {}, {"calls": [before, click, read("Express")]}, [2, 3])
+    for last in (read("Standard"), read("Express", session="new")):
+        with pytest.raises(ValueError, match="do not establish"):
+            workflow.check_history(metadata, {}, {"calls": [before, click, last]}, [2, 3])

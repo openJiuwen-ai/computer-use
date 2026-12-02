@@ -18,8 +18,8 @@ from time import monotonic
 
 from computer_use.client.execution import session_executor
 from computer_use.errors import ComputerUseError
-from computer_use.protocol.element_path import element_path
 
+from . import locators, source_evidence
 from .artifact import Artifact, canonical, fingerprint
 from .model import Check, Selection, conclude
 from .pipeline import ProgramContext, execute
@@ -60,7 +60,7 @@ def _text(value, field, limit=2048):
         raise ValueError(f"{field} has {len(value)} characters, maximum {limit}")
 
 
-def _validate_code(code, method, parameters):
+def _validate_code(code, method, parameters, *, choices=()):
     """Adapt the original Compile's static initialization and name checks to synchronous SDK code."""
     _text(code, "Python function module", 32000)
     tree = ast.parse(code, filename="program.py")
@@ -128,18 +128,6 @@ def _validate_code(code, method, parameters):
         uses_numeric_app_or_close = node.func.attr in {"app", "close_window"} and _is_numeric_reference(argument)
         if uses_numeric_app_or_close or _is_numeric_reference(window):
             raise ValueError("Resolve application and window references from the current desktop")
-        if node.func.attr == "element":
-            selector = (
-                argument
-                if argument is not None
-                else next((arg.value for arg in node.keywords if arg.arg == "target"), None)
-            )
-            if selector is not None:
-                try:
-                    value = ast.literal_eval(selector)
-                except (ValueError, TypeError, SyntaxError):
-                    continue  # Computed selectors are checked by the SDK facade at invocation.
-                _require_element_path(value)
     globals_allowed = declared | set(dir(builtins)) | {"__name__", "__doc__"}
     scopes = [symtable.symtable(code, "program.py", "exec")]
     while scopes:
@@ -148,6 +136,7 @@ def _validate_code(code, method, parameters):
             if symbol.is_referenced() and symbol.is_global() and symbol.get_name() not in globals_allowed:
                 raise ValueError(f"{symbol.get_name()} is undeclared in the function module")
         scopes.extend(scope.get_children())
+    locators.validate_program(tree, method, parameters, choices=choices)
     compile(code, "program.py", "exec")
 
 
@@ -162,14 +151,7 @@ def _literal(node, purpose):
         raise ValueError(f"{purpose} must be literal data") from error
 
 
-def _require_element_path(value):
-    try:
-        element_path(value)
-    except ValueError as error:
-        raise ValueError(f"Compile requires a semantic element path. {error}") from error
-
-
-def prepare(proposal, *, read_only):
+def prepare(proposal, *, read_only, choice_paths=()):
     required = {"method", "title", "intent", "inputs", "code", "verify", "source_execution_ids"}
     if not isinstance(proposal, dict) or set(proposal) - {"package"} != required:
         raise ValueError("Expected a named Python function, inputs, verification and source execution IDs")
@@ -193,7 +175,12 @@ def prepare(proposal, *, read_only):
         if kind is None:
             raise ValueError("Function inputs must be scalar values")
         examples[name], parameters[name] = value, {"type": kind, "description": spec["meaning"]}
-    _validate_code(proposal["code"], method, parameters)
+    _validate_code(
+        proposal["code"],
+        method,
+        parameters,
+        choices=[path for path in choice_paths if path[-1].get("name") in examples.values()],
+    )
     metadata = {
         "method": method,
         "title": proposal["title"],
@@ -302,9 +289,9 @@ def verification(metadata, inputs):
         fields.add("window")
         if "window" in step:
             _text(step["window"], "verification window title")
-    if op == "read_text":
+    if op == "read_text" or (op == "read" and "element" in step):
         fields.add("element")
-        _require_element_path(step.get("element"))
+        locators.named_path(step.get("element"))
     if op == "read_file":
         fields.add("path")
         _text(step.get("path"), "verification path", 4096)
@@ -366,6 +353,14 @@ def check_history(metadata, examples, evidence, execution_ids):
     if not metadata["read_only"] and not any(had_input(call) for call in calls):
         raise ValueError("The selected source executions do not show the desktop action")
     start = max((index for index, call in enumerate(calls) if had_input(call)), default=0)
+    if step["op"] == "read" and "element" in step:
+        eligible = {call["progress"]["executionId"] for call in calls[start:]}
+        rows = source_evidence.recorded_controls(evidence["calls"], step, eligible)
+        if any(_observed(step, row) for row in rows):
+            return
+        raise ValueError(
+            f"The selected source executions do not establish the read outcome on {step['element']} in {step['app']!r}"
+        )
     for call in calls[start:]:
         if _calculator_method(metadata):
             from .calculator import recorded_value, verify_result
@@ -403,14 +398,19 @@ def _recorded_observation(step, call):
 class _Desktop:
     """Record actual SDK input attempts in a single invocation, including partial effects."""
 
-    def __init__(self, target, writes, *, read_only=False, root=False):
+    def __init__(self, target, writes, *, read_only=False, root=False, element=False):
         self._target, self._writes, self._read_only, self._root = target, writes, read_only, root
+        self._element = element
         self._executor = getattr(target, "_executor", None)
 
     def __getattr__(self, name):
-        if name == "target" and not self._root:
-            return self._target.target
-        if name not in _HANDLES | _READS | _WRITES | {"point"} or name == "read_file":
+        if name in {"target", "point", "drag"} or (
+            name in {"click", "scroll", "focus", "perform_action", "open_menu"} and not self._element
+        ):
+            raise ValueError("Address the control through a named semantic element path")
+        if self._root and name in _WRITES:
+            raise ValueError("Address the application window or a named semantic element path for input")
+        if name not in _HANDLES | _READS | _WRITES or name == "read_file":
             raise AttributeError(name)
         operation = getattr(self._target, name)
         read_only_app_lookup = self._root and name == "app" and self._read_only
@@ -419,7 +419,7 @@ class _Desktop:
         def invoke(*args, **kwargs):
             if name in _HANDLES:
                 if name == "element":
-                    _require_element_path(args[0] if args else kwargs.get("target"))
+                    locators.named_path(args[0] if args else kwargs.get("target"))
                 if read_only_app_lookup and (args or "selector" in kwargs):
                     selector = args[0] if args else kwargs.pop("selector")
                     matches = [
@@ -430,7 +430,9 @@ class _Desktop:
                     if len(matches) != 1:
                         raise ValueError("No unique running application for the verification")
                     args = (matches[0].id,)
-                return _Desktop(operation(*args, **kwargs), self._writes, read_only=self._read_only)
+                return _Desktop(
+                    operation(*args, **kwargs), self._writes, read_only=self._read_only, element=name == "element"
+                )
             if name not in _WRITES:
                 try:
                     value = operation(*args, **kwargs)
@@ -529,6 +531,10 @@ def _read(computer, step):
     if op == "read_text":
         page = app.element(step["element"], fresh=True, **scope).read_text(length=12000)
         return _Readback(page.text, getattr(page, "next", None) is None)
+    if "element" in step:
+        if not scope:
+            app.read()  # Establish the current application lookup scope for this new handle.
+        return _Readback(source_evidence.element_row(app.element(step["element"], fresh=True, **scope).read().text))
     return _Readback(app.read(full=True, **scope).text)
 
 
