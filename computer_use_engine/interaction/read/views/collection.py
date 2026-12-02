@@ -27,6 +27,8 @@ from .source import observation_source
 if TYPE_CHECKING:
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
 
+    from .capture_companions import SharingControlContext
+
 
 def components(view: str) -> frozenset[str]:
     return frozenset(("tree", "image")) if view == "both" else frozenset((view,))
@@ -89,7 +91,7 @@ class CollectionPlan:
     menu_origin: WindowIdentity | None = None
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
     capture_access_unavailable: bool = False
-    capture_status: dict[WindowIdentity, tuple] = field(default_factory=dict)
+    capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
 
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
         anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor

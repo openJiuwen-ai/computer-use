@@ -28,13 +28,32 @@ SHARING_CONTROL_FIELDS = (
 SHARING_CONTROL_BUDGET_MS = 100
 
 
-def sharing_control_context(item: SurfaceInfo, directory: NativeDirectory, principal: str | None) -> tuple:
+@dataclass(frozen=True)
+class SharingControlContext:
+    """Window relationships and AX facts that justify a cached sharing classification."""
+
+    session: str
+    principal: str | None
+    focused_window: str | None
+    kind: str
+    modal: bool | None
+    parent_state: str
+    parent_window: str | None
+    parent_identity: WindowIdentity | None
+    node: str | None
+    accessibility: bool | None
+
+
+def sharing_control_context(
+    item: SurfaceInfo, directory: NativeDirectory, principal: str | None,
+) -> SharingControlContext:
     """Record the current relationships that justify omitting this child's pixels."""
     parent = next((row for row in directory["surfaces"] if row["window"] == item["parent"]), None)
-    return (
-        directory["session"], principal, directory.get("focusedWindow"), item["kind"], item["modal"],
-        item["parentState"], item["parent"], WindowIdentity.of(parent) if parent is not None else None,
-        item.get("node"), item.get("accessibility"),
+    return SharingControlContext(
+        session=directory["session"], principal=principal, focused_window=directory.get("focusedWindow"),
+        kind=item["kind"], modal=item["modal"], parent_state=item["parentState"], parent_window=item["parent"],
+        parent_identity=WindowIdentity.of(parent) if parent is not None else None,
+        node=item.get("node"), accessibility=item.get("accessibility"),
     )
 
 

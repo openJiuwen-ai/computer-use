@@ -32,6 +32,19 @@ from .initial_window import read_initial_window
 from .window_parts import CollectedWindowScope, WindowBatch, _collection_gap, merge_member_capture, remember
 
 
+def raise_unrecoverable_probe_error(controller, session, error):
+    """Only a local, effect-free observation failure may fall back to pixels."""
+    if controller.port.calls.retired or controller.transport.session != session:
+        raise error
+    if isinstance(error, ComputerUseError):
+        local = error.code in (
+            "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired",
+            "unsupported_operation",
+        )
+        if error.effect != "none" or not local:
+            raise error
+
+
 async def probe_capture_status(reader, ui, request, plan, directory, permitted, identity, parts):
     """Use a short native budget for optional classification, preserving pixel fallback."""
     controller = reader.controller
@@ -61,15 +74,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 fields=None if request.full else list(SHARING_CONTROL_FIELDS),
             )
     except (ComputerUseError, TimeoutError) as error:
-        if controller.port.calls.retired or controller.transport.session != session:
-            raise
-        if isinstance(error, ComputerUseError):
-            local = error.code in (
-                "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired",
-                "unsupported_operation",
-            )
-            if error.effect != "none" or not local:
-                raise
+        raise_unrecoverable_probe_error(controller, session, error)
         return directory, permitted, None
     matches_window = probe.tree is not None and probe.snapshots_numbered and probe.identity == identity
     if matches_window and probe.target.session == session and probe.target.node == item["node"]:
