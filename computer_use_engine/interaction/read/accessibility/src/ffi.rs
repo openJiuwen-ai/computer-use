@@ -875,7 +875,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NumberedReadCapture>()?;
     module.add_class::<NativePrepared>()?;
     delivery::register(module)?;
-    module.add("NATIVE_READ_CONTRACT", 5)?;
     module.add("NATIVE_READ_CALLBACK_CONTRACT", 1)?;
     module.add_function(wrap_pyfunction!(open_read_frame, module)?)?;
     module.add_function(wrap_pyfunction!(open_read_envelope, module)?)
