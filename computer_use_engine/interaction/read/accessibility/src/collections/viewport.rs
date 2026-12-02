@@ -82,22 +82,32 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
         .filter(|bounds| frame.contains(bounds))
         .map(|bounds| bounds.bottom())
         .reduce(f64::min)?;
-    // Geometry can locate a header once the provider has identified its role.
-    let declares_headers = native.get("relations").and_then(Value::as_map).is_some_and(|relations| {
-        relations.iter().any(|(_, edge)| text(edge, "kind") == Some("column_headers"))
-    });
-    let headers: HashSet<_> = source.relation(reference, "column_headers", false).unwrap_or_default().into_iter().collect();
+    // A complete declaration (including an empty one) owns membership. Some
+    // providers publish only an unsupported placeholder. In that case the
+    // repeated indexed rows below can establish a header strip on their own.
+    let declared = source.relation_targets(reference, "column_headers", false)
+        .map(|targets| targets.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
+    if declared.is_none() && native.get("relations").and_then(Value::as_map).is_some_and(|relations| {
+        relations.iter().any(|(_, edge)| text(edge, "kind") == Some("column_headers")
+            && !items(edge.get("targets")).is_empty())
+    }) {
+        // A partial or conflicting declaration still names specific objects.
+        return None;
+    }
     let candidates: Vec<_> = children
         .iter()
         .copied()
         .filter_map(|id| {
             let area = geometry.get(&id)?;
-            let is_header = if declares_headers {
-                headers.contains(&id)
-            } else {
-                text(source.native_node(id)?, "role") == Some("column_header") && source.clean(id, &["role"])
+            let eligible = match &declared {
+                Some(members) => source.original_tokens.get(&id).is_some_and(|token| members.contains(token)),
+                None => match text(source.native_node(id)?, "role") {
+                    Some("column_header") => source.clean(id, &["role"]),
+                    Some("button" | "static_text" | "group") => source.clean(id, &["role"]) && header_text(source, id).is_some(),
+                    _ => false,
+                },
             };
-            (is_header
+            (eligible
                 && frame.contains(area)
                 && source.relation(id, "parent", false).as_deref() == Some(&[viewport])
                 && source.node(id)?.scope == node.scope)
@@ -128,7 +138,11 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             }
         }
     }
-    let strip = discover(&candidates, &measured, first_row_bottom)?;
+    let typed: Vec<_> = candidates.iter().copied().filter(|(id, _)| {
+        declared.is_none() && source.native_node(*id).and_then(|node| text(node, "role")) == Some("column_header")
+    }).collect();
+    let strip = discover(&typed, &measured, first_row_bottom)
+        .or_else(|| discover(&candidates, &measured, first_row_bottom))?;
     let header_bottom = strip.iter().flatten().map(|h| h.1.bottom()).reduce(f64::max)?;
     let mut projected = Vec::new();
     let mut selected = HashSet::new();

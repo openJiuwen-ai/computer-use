@@ -54,11 +54,15 @@ struct NativeClickContract: Equatable {
     /// Opaque row contents qualify by an exact original hit, independently
     /// of whether their retained window is foreground.
     var requiresExactElementHit = false
+    var requiresPassiveCellMember = false
 
     /// The retained native offer, never an execute field, owns this requirement.
     /// A qualified popup or member keeps its separate existing admission proof.
     func permitsElementPointer(hasActuator: Bool) -> Bool {
         guard popupPointer == nil else { return false }
+        if requiresPassiveCellMember && !(hasActuator && delivery == .windowDirected && pointerRequirement == .contentReceiver) {
+            return false
+        }
         guard textGroupPoint == nil || delivery == .windowDirected && !hasActuator && pointerRequirement == .addressedWindow else { return false }
         guard clippedLeaf == nil || delivery == .windowDirected && !hasActuator else { return false }
         guard coveringSibling == nil || requiresExactElementHit && pointerRequirement == .addressedWindow else { return false }
@@ -100,6 +104,7 @@ struct NativeClickContract: Equatable {
             && lhs.prefersReadyWindowDirected == rhs.prefersReadyWindowDirected
             && lhs.requiresForegroundGeometry == rhs.requiresForegroundGeometry
             && lhs.requiresExactElementHit == rhs.requiresExactElementHit
+            && lhs.requiresPassiveCellMember == rhs.requiresPassiveCellMember
     }
 
     var wire: [String: Any] {

@@ -96,9 +96,13 @@ fn fixture(
 
 fn run(projection: &Projection, facts: &FactSnapshot) -> CollectionDocument {
     let geometry = Geometry::new();
+    run_with_geometry(projection, facts, &geometry)
+}
+
+pub(crate) fn run_with_geometry(projection: &Projection, facts: &FactSnapshot, geometry: &Geometry) -> CollectionDocument {
     let context = GeometricContext {
         projection,
-        geometry: &geometry,
+        geometry,
         facts: Some(facts),
         atoms: None,
     };
@@ -112,7 +116,86 @@ fn run(projection: &Projection, facts: &FactSnapshot) -> CollectionDocument {
         },
     )
     .unwrap();
-    prepare(&interface, projection, &atoms, facts, &geometry).unwrap()
+    prepare(&interface, projection, &atoms, facts, geometry).unwrap()
+}
+
+pub(crate) fn viewport_fixture(repeated_selection: bool) -> (Projection, FactSnapshot, Geometry) {
+    const TITLES: [&str; 2] = ["Name", "Size"];
+    let edge = |kind: &str, targets: &[usize]| {
+        let refs: Vec<_> = targets.iter().map(|id| format!(r#""node{id}""#)).collect();
+        let positions: Vec<_> = (0..targets.len()).map(|position| position.to_string()).collect();
+        format!(
+            r#""{kind}":{{"kind":"{kind}","targets":[{}],"positions":[{}],"total":{},"evidence":"reported","enumeration":"enumerated"}}"#,
+            refs.join(","), positions.join(","), targets.len()
+        )
+    };
+    let children = |targets: &[usize]| edge("children", targets);
+    let parent = |id| edge("parent", &[id]);
+    let mut native = vec![format!(r#""node0":{{"role":"scroll_area","relations":{{{}}}}}"#, children(&[1, 2, 4]))];
+    let table_edges = [
+        parent(0), children(&[6, 9, 12]), edge("rows", &[6, 9, 12]),
+        edge("visible_rows", &[6, 9, 12]), edge("column_headers", &[2, 4]),
+    ].join(",");
+    native.push(format!(r#""node1":{{"role":"tree","relations":{{{table_edges}}}}}"#));
+    let mut headers = Vec::new();
+    let region = |x, y, width, height| crate::geometry::Box {
+        space: "viewport".to_owned(), x, y, width, height,
+    };
+    let mut geometry = Geometry::from([(NodeId(0), region(0., 0., 200., 90.))]);
+    for (column, title) in TITLES.into_iter().enumerate() {
+        let id = 2 + column * 2;
+        let label = id + 1;
+        let relations = [parent(0), children(&[label])].join(",");
+        native.push(format!(r#""node{id}":{{"role":"button","relations":{{{relations}}}}}"#));
+        native.push(format!(
+            r#""node{label}":{{"role":"static_text","control_value":{{"value":"{title}"}},"relations":{{{}}}}}"#,
+            parent(id),
+        ));
+        headers.push(format!(
+            r#"{{"ref":"{id}","role":"button","children":[{{"ref":"{label}","role":"text","value":"{title}","children":[]}}]}}"#
+        ));
+        geometry.insert(NodeId(id), region(100. * column as f64, 0., 100., 20.));
+    }
+    let mut rows = Vec::new();
+    for (index, row, y) in [(0, 6, 20.), (1, 9, 50.), (2, 12, 80.)] {
+        geometry.insert(NodeId(row), region(0., y, 200., 30.));
+        native.push(format!(
+            r#""node{row}":{{"role":"row","structure":{{"index":{index}}},"relations":{{{}}}}}"#,
+            children(&[row + 1, row + 2]),
+        ));
+        let mut cells = Vec::new();
+        for (column, cell) in [(0, row + 1), (1, row + 2)] {
+            geometry.insert(NodeId(cell), region(100. * column as f64, y, 100., 30.));
+            native.push(format!(
+                r#""node{cell}":{{"role":"cell","structure":{{"row_index":{index},"row_span":1,
+                    "column_index":{column},"column_span":1}}}}"#
+            ));
+            cells.push(format!(
+                r#"{{"ref":"{cell}","role":"cell","name":"Value {cell}","rowRange":{{"location":{index},"length":1}},
+                     "columnRange":{{"location":{column},"length":1}},"children":[]}}"#
+            ));
+        }
+        rows.push(format!(
+            r#"{{"ref":"{row}","role":"row","index":{index},"selected":{},"children":[{}]}}"#,
+            repeated_selection || index == 1, cells.join(","),
+        ));
+    }
+    let display = format!(
+        r#"{{"ref":"0","role":"scrollArea","children":[{{"ref":"1","role":"outline","children":[{}]}},{}]}}"#,
+        rows.join(","), headers.join(","),
+    );
+    let aliases = (0..15).map(|id| (id.to_string(), NodeId(id))).collect();
+    let projection = Projection::prepare(decode(&display), &aliases, ProjectionOptions::default()).unwrap();
+    let observation = decode(&format!(
+        r#"{{"session":"read-session","id":"capture","nodes":{{{}}},"issues":[]}}"#, native.join(","),
+    ));
+    let types = FactSnapshot {
+        observation,
+        facts: Value::Null,
+        metadata: Value::Null,
+        query: Value::Null,
+    };
+    (projection, types, geometry)
 }
 
 #[test]

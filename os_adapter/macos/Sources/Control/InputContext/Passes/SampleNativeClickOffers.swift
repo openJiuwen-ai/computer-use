@@ -45,7 +45,7 @@ import ApplicationServices
             _ pointer: NativePointerUnit, at point: CGPoint, exposure: Bool = false,
             addressedReceiver: NativeAddressedPointerReceiver.Qualification? = nil,
             foregroundHitRequired: Bool = false, captured: Bool = false,
-            requiresExactElementHit: Bool = false,
+            requiresExactElementHit: Bool = false, requiresPassiveCellMember: Bool = false,
             qtComboChoice: NativeQtComboChoice? = nil,
             interiorCandidate: NativeElementHitSelection.Candidate? = nil, exposedButtonCandidate: NativeElementHitSelection.Candidate? = nil,
             textGroupPoint: NativeTextGroupPoint? = nil
@@ -88,6 +88,7 @@ import ApplicationServices
                 preparationOptions: preparationOptions,
                 pointerRequirement: requirement, requiresForegroundGeometry: foregroundGeometry,
                 requiresExactElementHit: requiresExactElementHit)
+            offer.requiresPassiveCellMember = requiresPassiveCellMember
             offer.textGroupPoint = textGroupPoint
             offer.readsSystemCursor = gridCell != nil
             offer.interiorCandidate = interiorCandidate
@@ -98,6 +99,11 @@ import ApplicationServices
             }
             offer.prefersReadyWindowDirected = receiver == .rendererButtonPoint || receiver == .exposedButtonPoint
                 || modeledRowHasPointer
+            if !captured, role == kAXCellRole, op.request.isPlainAddressedClick, plan.actuator?.relation == "controlPart",
+                !offer.permitsElementPointer(hasActuator: true)
+            {
+                throw DriverError("the cell member cannot satisfy the original target's pointer contract", code: .inputUnavailable)
+            }
             declarations.declareClick(.pointer(.click), offer: offer)
             input["pointerRoute"] = ready ? "yes" : "no"
             return ready
@@ -251,6 +257,8 @@ import ApplicationServices
                 let sampleElementPointer: @MainActor () async throws -> Bool = {
                     var unit = try access.units.elementPointerUnit(binding.wire, actuator: plan.actuator)
                     unit.singleLeftClick = op.request.isPlainAddressedClick
+                    unit.requiresPassiveCellMember = unit.singleLeftClick && role == kAXCellRole
+                        && plan.actuator?.relation == "controlPart" && facts.popupContext == nil
                     // Explicit pointer gestures do not offer semantic selection.
                     // Still qualify the actual original grid cell before down.
                     if gridCell == nil, plan.actuator != nil || role == kAXTextFieldRole {
@@ -407,7 +415,7 @@ import ApplicationServices
                             opaqueRowContent = false
                         }
                         let addressedReceiver: NativeAddressedPointerReceiver.Qualification?
-                        if unit.qtComboChoice != nil || opaqueRowContent {
+                        if unit.qtComboChoice != nil || opaqueRowContent || unit.requiresPassiveCellMember {
                             addressedReceiver = .declaredInteraction
                         } else if role == kAXStaticTextRole || role == kAXCheckBoxRole, let member = unit.member,
                             plan.actuator?.relation == "controlPart"
@@ -448,6 +456,7 @@ import ApplicationServices
                             foregroundHitRequired: sampled.preparation == .foreground,
                             requiresExactElementHit: opaqueRowContent || addressedReceiver == .exposedButtonPoint
                                 || addressedReceiver == .exactLocalElementPoint,
+                            requiresPassiveCellMember: unit.requiresPassiveCellMember,
                             qtComboChoice: unit.qtComboChoice,
                             interiorCandidate: geometry.candidate.isInterior ? geometry.candidate : nil,
                             exposedButtonCandidate: addressedReceiver == .exposedButtonPoint ? geometry.candidate : nil)
