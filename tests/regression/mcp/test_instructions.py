@@ -39,7 +39,7 @@ def class_methods(module, name):
     return methods
 
 
-@pytest.mark.parametrize("name", ["Computer", "App", "Element", "Observation"])
+@pytest.mark.parametrize("name", ["Computer", "App", "Element", "Observation", "DragGesture"])
 def test_documented_operations_match_the_public_interface(name):
     reference = api_reference(DESCRIPTION)
     public = ast.parse(files("computer_use").joinpath("__init__.pyi").read_text(encoding="utf-8"))
