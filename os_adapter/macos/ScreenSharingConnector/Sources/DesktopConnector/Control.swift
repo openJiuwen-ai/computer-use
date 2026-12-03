@@ -73,7 +73,6 @@ enum ControlClient {
     }
 
     static func run(_ request: Request) async throws -> Status {
-        let clock = ContinuousClock()
         if request.action == .status { return try status() }
         if request.action == .disconnect {
             guard let id = request.connectionID else { throw ConnectorError("缺少连接 ID。") }
@@ -84,34 +83,77 @@ enum ControlClient {
         {
             _ = try await disconnect(id)
         }
-        var reply = try send(request)
-        if reply == nil, let account = request.account {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.createsNewApplicationInstance = true
-            config.arguments = ["--serve", UUID().uuidString, account]
-            let url = Bundle.main.bundleURL
-            guard url.pathExtension == "app" else { throw ConnectorError("请使用构建后的 .app 内的命令。") }
-            _ = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-            let until = clock.now + .seconds(6)
-            while reply == nil && clock.now < until {
-                try await Task.sleep(for: .milliseconds(50))
-                reply = try send(request)
+        guard let account = request.account else { throw ConnectorError("缺少目标账号。") }
+        return try await connect(account)
+    }
+
+    struct Launch {
+        let id: UUID
+        let stop: () async throws -> Void
+    }
+
+    private static func launchOwner(_ account: String) async throws -> Launch {
+        let id = UUID()
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = true
+        config.arguments = ["--serve", id.uuidString, account]
+        let url = Bundle.main.bundleURL
+        guard url.pathExtension == "app" else { throw ConnectorError("请使用构建后的 .app 内的命令。") }
+        let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+        let owner = OwnerProcess(application: app, id: id, account: account)
+        return Launch(id: id, stop: owner.stop)
+    }
+
+    static func connect(
+        _ account: String, send: (Request) throws -> Reply? = ControlClient.send,
+        launch: (String) async throws -> Launch = ControlClient.launchOwner,
+        startupTimeout: Duration = .seconds(6), loginTimeout: Duration = .seconds(35)
+    ) async throws -> Status {
+        let clock = ContinuousClock()
+        let request = Request(action: .connect, account: account)
+        var owned: Launch?
+        var acceptedID: UUID?
+        let connected: Status
+        do {
+            var reply = try send(request)
+            if reply == nil {
+                owned = try await launch(account)
+                let deadline = clock.now + startupTimeout
+                while reply == nil && clock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(50))
+                    reply = try send(request)
+                }
             }
-            guard reply != nil else { throw ConnectorError("连接器未能启动。") }
+            guard var current = reply?.status else { throw ConnectorError("等待连接器启动超时。") }
+            guard let id = current.connectionID else { throw ConnectorError(current.detail ?? "连接请求未受理。") }
+            acceptedID = id
+            let deadline = clock.now + loginTimeout
+            while current.connectionID == id, current.state == .connecting, clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(80))
+                current = try send(Request(action: .status))?.status ?? Status()
+            }
+            guard current.connectionID == id else { throw ConnectorError("连接已被关闭或替换。") }
+            guard current.state == .connected else {
+                throw ConnectorError(current.detail ?? (current.state == .connecting ? "等待独立桌面登录超时。" : "连接未完成。"))
+            }
+            connected = current
+        } catch {
+            let detail = error.localizedDescription
+            if let owned {
+                do { try await owned.stop() } catch {
+                    throw ConnectorError("\(detail) 未能确认本次启动的实例已退出：\(error.localizedDescription)", connectionID: owned.id)
+                }
+            }
+            throw ConnectorError(detail, connectionID: acceptedID ?? owned?.id)
         }
-        guard let accepted = reply?.status else { return Status() }
-        guard let id = accepted.connectionID else { throw ConnectorError(accepted.detail ?? "连接请求未受理。") }
-        let until = clock.now + .seconds(35)
-        var current = accepted
-        while current.connectionID == id, current.state == .connecting, clock.now < until {
-            try await Task.sleep(for: .milliseconds(80))
-            current = try send(Request(action: .status))?.status ?? Status()
+        // A simultaneous caller may have acquired the control port first.
+        if let owned, owned.id != connected.connectionID {
+            do { try await owned.stop() } catch {
+                throw ConnectorError("无法回收本次并发启动的实例：\(error.localizedDescription)", connectionID: owned.id)
+            }
         }
-        guard current.connectionID == id, current.state == .connected else {
-            throw ConnectorError(current.detail ?? "连接未完成或已被关闭。")
-        }
-        return current
+        return connected
     }
 
     private static func status() throws -> Status {
@@ -139,8 +181,7 @@ enum ControlClient {
             }
             return Status()
         }
-        _ = try? send(Request(action: .disconnect, connectionID: id))
-        if !(await owner.awaitExit(seconds: 1.5)) { try await owner.forceExit() }
+        try await owner.stop()
         return Status()
     }
 }

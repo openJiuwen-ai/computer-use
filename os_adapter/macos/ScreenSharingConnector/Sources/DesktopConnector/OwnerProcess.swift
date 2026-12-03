@@ -53,7 +53,13 @@ struct OwnerProcess {
         return application.isTerminated
     }
 
-    func forceExit() async throws {
+    func stop() async throws {
+        if application.isTerminated { return }
+        _ = try? ControlClient.send(Request(action: .disconnect, connectionID: id))
+        if !(await awaitExit(seconds: 1.5)) { try await forceExit() }
+    }
+
+    private func forceExit() async throws {
         guard let current = Self.inspect(application), current.id == id else {
             if application.isTerminated { return }
             throw ConnectorError("无法核实要终止的连接器实例。")

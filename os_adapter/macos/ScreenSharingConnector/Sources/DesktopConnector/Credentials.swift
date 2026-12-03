@@ -5,7 +5,12 @@ import Security
 
 struct ConnectorError: LocalizedError {
     let errorDescription: String?
-    init(_ message: String) { errorDescription = message }
+    let connectionID: UUID?
+
+    init(_ message: String, connectionID: UUID? = nil) {
+        errorDescription = message
+        self.connectionID = connectionID
+    }
 }
 
 enum Credentials {

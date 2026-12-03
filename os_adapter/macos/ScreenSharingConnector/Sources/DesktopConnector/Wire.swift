@@ -81,12 +81,8 @@ final class Wire {
         try task.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
-        let peer = "127.0.0.1.\(port.rawValue)"
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n") {
-            let fields = line.split(whereSeparator: \.isWhitespace)
-            guard fields.count > 10, fields[0] == "tcp4", fields[3] == "127.0.0.1.5900", fields[4] == peer,
-                fields[5] == "ESTABLISHED", let pid = Int32(fields[10].split(separator: ":").last ?? "")
-            else { continue }
+        guard task.terminationStatus == 0 else { throw ConnectorError("netstat 未能读取已连接的 TCP 套接字。") }
+        if let pid = Self.serverPID(in: String(decoding: data, as: UTF8.self), clientPort: port.rawValue) {
             var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
             if proc_pidpath(pid, &path, UInt32(path.count)) > 0,
                 String(cString: path)
@@ -96,5 +92,29 @@ final class Wire {
             }
         }
         throw ConnectorError("无法确认连接的对端是本机的 Apple 屏幕共享服务。")
+    }
+
+    static func serverPID(in listing: String, clientPort: UInt16) -> pid_t? {
+        let lines = listing.split(separator: "\n")
+        guard let header = lines.first(where: { $0.split(whereSeparator: \.isWhitespace).first == "Proto" }) else {
+            return nil
+        }
+        // The two endpoint headings each span two words but correspond to one value in each row.
+        let columns = header.split(whereSeparator: \.isWhitespace).filter { $0 != "Address" }
+        guard let local = columns.firstIndex(of: "Local"), let foreign = columns.firstIndex(of: "Foreign"),
+            let state = columns.firstIndex(of: "(state)"),
+            let owner = columns.firstIndex(where: { $0 == "pid" || $0 == "process:pid" })
+        else { return nil }
+        let last = max(local, foreign, state, owner)
+        let remoteEndpoint = "127.0.0.1.\(clientPort)"
+        for line in lines {
+            let row = line.split(whereSeparator: \.isWhitespace)
+            guard row.count > last, row.first == "tcp4", row[local] == "127.0.0.1.5900",
+                row[foreign] == remoteEndpoint, row[state] == "ESTABLISHED",
+                let pid = pid_t(row[owner].split(separator: ":").last ?? ""), pid > 0
+            else { continue }
+            return pid
+        }
+        return nil
     }
 }

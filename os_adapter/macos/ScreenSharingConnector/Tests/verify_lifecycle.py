@@ -12,6 +12,11 @@ import time
 from pathlib import Path
 
 
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
 def verify(executable, account):
     def command(*args, check=True):
         proc = subprocess.run([executable, *args], check=False, capture_output=True, text=True, timeout=45)
@@ -20,6 +25,10 @@ def verify(executable, account):
         if proc.returncode:
             raise RuntimeError(proc.stderr)
         return json.loads(proc.stdout)
+
+    def disconnect(connection_id):
+        state = command("disconnect", connection_id)["state"]
+        require(state == "disconnected", "Disconnect must return the disconnected state.")
 
     def stopped(pid):
         for _ in range(60):
@@ -69,26 +78,35 @@ def verify(executable, account):
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             replies = list(pool.map(lambda _: command("connect", account), range(4)))
         active = replies[0]
-        assert all(reply == active for reply in replies) and active["state"] == "connected"
-        assert descriptor_count(active["pid"]) == 1
+        require(
+            active["state"] == "connected" and all(reply == active for reply in replies),
+            "Expected concurrent clients to share one connected desktop.",
+        )
+        require(descriptor_count(active["pid"]) == 1, "Expected one established upstream connection.")
         first = active
         os.kill(first["pid"], signal.SIGKILL)
-        assert stopped(first["pid"]) and command("status")["state"] == "disconnected"
+        require(stopped(first["pid"]), "The terminated owner is still present.")
+        require(command("status")["state"] == "disconnected", "Status still reports the terminated owner.")
         active = start_then_crash_caller()
-        assert command("status") == active
-        assert active["connectionID"] != first["connectionID"] and descriptor_count(active["pid"]) == 1
-        assert command("disconnect", first["connectionID"], check=False).returncode != 0
-        assert command("status") == active
+        require(command("status") == active, "The caller's exit changed the connection.")
+        require(active["connectionID"] != first["connectionID"], "The replacement reused the previous ID.")
+        require(descriptor_count(active["pid"]) == 1, "The replacement must own one upstream connection.")
+        stale = command("disconnect", first["connectionID"], check=False)
+        require(stale.returncode != 0 and command("status") == active, "A stale ID must leave the replacement active.")
         os.kill(active["pid"], signal.SIGSTOP)
         hung = command("status")
-        assert hung["state"] == "unresponsive" and hung["connectionID"] == active["connectionID"]
-        assert command("disconnect", active["connectionID"])["state"] == "disconnected"
-        assert stopped(active["pid"])
-        assert command("disconnect", active["connectionID"])["state"] == "disconnected"
+        require(
+            hung["state"] == "unresponsive" and hung["connectionID"] == active["connectionID"],
+            "Status must identify the unresponsive owner.",
+        )
+        disconnect(active["connectionID"])
+        require(stopped(active["pid"]), "Disconnect returned before the unresponsive owner exited.")
+        disconnect(active["connectionID"])
         active = command("connect", account)
-        assert descriptor_count(active["pid"]) == 1
-        assert command("disconnect", active["connectionID"])["state"] == "disconnected"
-        assert stopped(active["pid"]) and command("status")["state"] == "disconnected"
+        require(descriptor_count(active["pid"]) == 1, "Reconnect must establish one upstream connection.")
+        disconnect(active["connectionID"])
+        require(stopped(active["pid"]), "The last owner is still running.")
+        require(command("status")["state"] == "disconnected", "The last connection is still active.")
         return {
             "concurrentClients": len(replies),
             "upstreamConnections": 1,
@@ -99,8 +117,7 @@ def verify(executable, account):
             "finalState": "disconnected",
         }
     finally:
-        if active and not stopped(active["pid"]):
-            os.kill(active["pid"], signal.SIGCONT)
+        if active.get("connectionID"):
             command("disconnect", active["connectionID"], check=False)
 
 
@@ -109,4 +126,4 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     parser.add_argument("account")
     options = parser.parse_args()
-    sys.stdout.write(json.dumps(verify(options.executable.resolve(), options.account), indent=2) + "\n")
+    json.dump(verify(options.executable.resolve(), options.account), sys.stdout, indent=2)

@@ -34,7 +34,9 @@ import AppKit
             let state = try await ControlClient.run(request)
             print(String(decoding: try JSONEncoder().encode(state), as: UTF8.self))
         } catch {
-            let data = try? JSONEncoder().encode(["error": error.localizedDescription])
+            var failure = ["error": error.localizedDescription]
+            if let id = (error as? ConnectorError)?.connectionID { failure["connectionID"] = id.uuidString }
+            let data = try? JSONEncoder().encode(failure)
             FileHandle.standardError.write((data ?? Data()) + Data([10]))
             exit(1)
         }

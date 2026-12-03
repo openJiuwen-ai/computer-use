@@ -27,6 +27,8 @@ ctl="$HOME/Applications/Desktop Connector.app/Contents/MacOS/DesktopConnector"
 | `"$ctl" status` | 读取当前状态，空闲时返回 `{"state":"disconnected"}`。无响应的进程可由 `unresponsive` 和连接 ID 识别。 |
 | `"$ctl" disconnect UUID` | 传入该连接的 `connectionID`。等待匹配的进程退出，无响应时核实进程身份后强制结束。重复关闭已断开的连接可安全返回，过期 ID 无法关闭后建的连接。 |
 
+`connect` 等待启动或登录失败时会回收本次启动的实例。如果复用的是已有连接，等待失败后它仍由原菜单栏进程持有。已知实例 ID 时，错误 JSON 会带上 `connectionID`。如果系统未能确认清理完成，`error` 会说明原因，调用方可用这个 ID 重试 `disconnect`。
+
 启动一次即可跨调用使用。调用端退出后，用户仍能在菜单栏查看和关闭连接。菜单栏进程终止时，macOS 回收其套接字和控制端口。A 登录后，调用方可以再次执行 `connect` 建立连接。
 
 ## 独立部署与兼容范围
