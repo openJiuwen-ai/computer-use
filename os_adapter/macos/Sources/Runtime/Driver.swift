@@ -53,10 +53,9 @@ import CoreGraphics
             await operation?.value
             await closePickerSetup?()
             closePickerSetup = nil
-            let captureClosed = await native.shutdown()
-            let exitCode = code == 0 && !captureClosed ? 1 : code
-            diagnose(["kind": "driver_shutdown", "time": ProcessInfo.processInfo.systemUptime, "code": exitCode])
-            exit(exitCode)
+            await native.shutdown()
+            diagnose(["kind": "driver_shutdown", "time": ProcessInfo.processInfo.systemUptime, "code": code])
+            exit(code)
         }
     }
 

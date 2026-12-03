@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import AppKit
 import Darwin
 import Foundation
 import XCTest
@@ -39,6 +40,124 @@ final class CaptureServiceTransportTests: XCTestCase {
             }
             XCTFail("An expired input request continued")
         } catch is RequestDeadlineExceeded {}
+    }
+
+    @MainActor func testUnansweredPreparationDoesNotLeaveInputCleanupPending() async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let channel = CaptureServiceChannel()
+        let wire = try channel.opened(fds[0])
+        let peer = CaptureWire(fds[1])
+        var methods = [String]()
+        peer.start { data in
+            if let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let method = frame["method"] as? String { methods.append(method) }
+        } disconnected: {}
+        defer { wire.stop(); peer.stop() }
+        let identity = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let window = WindowGeometry.WindowMapping(id: 19, pid: identity.pid,
+            frame: CGRect(x: 0, y: 0, width: 12, height: 12), title: nil, width: 12, height: 12)
+        let lease = PasteVisibilityLease { _ in }
+        let cutoff = ProcessInfo.processInfo.systemUptime + 0.15
+        lease.begin {
+            try await RemotePasteVisibilityStream.source(window, owner: identity, deadline: cutoff, channel: channel) { _ in }
+        }
+        let hasFrame = try await lease.waitForFrame(until: cutoff)
+        XCTAssertFalse(hasFrame)
+        let clean = await lease.stop()
+        XCTAssertTrue(clean, "A query cannot start a stream without a subsequent start request")
+        XCTAssertEqual(methods, ["paste.prepare"])
+    }
+
+    @MainActor func testSubmittedStartNeedsItsOwnStopEvenIfTheReplyArrivesAfterRelease() async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let channel = CaptureServiceChannel()
+        let wire = try channel.opened(fds[0]), peer = CaptureWire(fds[1])
+        defer { wire.stop(); peer.stop() }
+        var startID: Int?
+        var stopID: Int?
+        let startSent = expectation(description: "start submitted")
+        let stopSent = expectation(description: "late start is drained")
+        peer.start { data in
+            guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = frame["id"] as? Int else { return }
+            switch frame["method"] as? String {
+            case "paste.prepare":
+                peer.send(try! JSONSerialization.data(withJSONObject: ["id": id, "value": ["prepared": true]]))
+            case "paste.start": startID = id; startSent.fulfill()
+            case "paste.stop": stopID = id; stopSent.fulfill()
+            default: XCTFail("Unexpected method")
+            }
+        } disconnected: {}
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let window = WindowGeometry.WindowMapping(id: 19, pid: owner.pid,
+            frame: CGRect(x: 0, y: 0, width: 12, height: 12), title: nil, width: 12, height: 12)
+        let released = expectation(description: "confirmed native stop")
+        let lease = PasteVisibilityLease { _ in released.fulfill() }
+        lease.begin {
+            try await RemotePasteVisibilityStream.source(window, owner: owner, deadline: ProcessInfo.processInfo.systemUptime + 2,
+                                                         channel: channel) { _ in }
+        }
+        await fulfillment(of: [startSent], timeout: 1)
+        let stoppedWhileStarting = await lease.stop()
+        XCTAssertFalse(stoppedWhileStarting)
+        peer.send(try JSONSerialization.data(withJSONObject: ["id": try XCTUnwrap(startID), "value": ["started": true]]))
+        await fulfillment(of: [stopSent], timeout: 1)
+        let stoppedWithoutReceipt = await lease.stop()
+        XCTAssertFalse(stoppedWithoutReceipt)
+        peer.send(try JSONSerialization.data(withJSONObject: ["id": try XCTUnwrap(stopID), "value": [:]]))
+        await fulfillment(of: [released], timeout: 1)
+        let stopped = await lease.stop()
+        XCTAssertTrue(stopped)
+    }
+
+    @MainActor func testUnresponsiveMediaDoesNotConsumeExecutionDriverExitGrace() async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { close(fds[1]) }
+        let channel = CaptureServiceChannel()
+        try channel.opened(fds[0])
+        let start = ContinuousClock.now
+        await channel.closeSession()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+    }
+
+    @MainActor func testLiveWindowIDsRemainAvailableWhenTheirServiceCannotAcknowledgeStop() async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let channel = CaptureServiceChannel(), peer = CaptureWire(fds[1])
+        let requested = expectation(description: "window stream stop requested")
+        peer.start { data in
+            let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if frame?["method"] as? String == "session.close" { requested.fulfill() }
+        } disconnected: {}
+        defer { peer.stop() }
+        try channel.opened(fds[0])
+        let windowsChanged = expectation(description: "window streams tracked")
+        windowsChanged.expectedFulfillmentCount = 3
+        channel.observe("sharing.window", owner: self) { _ in windowsChanged.fulfill() }
+        for (id, started) in [(19, true), (20, true), (20, false)] {
+            peer.send(try JSONSerialization.data(withJSONObject: ["event": ["kind": "sharing.window", "id": id, "started": started]]))
+        }
+        await fulfillment(of: [windowsChanged], timeout: 1)
+        XCTAssertEqual(channel.startedWindowIDs, [19])
+        let start = ContinuousClock.now
+        await channel.closeSession()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        await fulfillment(of: [requested], timeout: 1)
+    }
+
+    @MainActor func testDisconnectedCaptureCanEndTheExecutionSessionNormally() async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let channel = CaptureServiceChannel()
+        let gone = expectation(description: "media disconnected")
+        channel.observe("disconnected", owner: self) { _ in gone.fulfill() }
+        try channel.opened(fds[0])
+        close(fds[1])
+        await fulfillment(of: [gone], timeout: 1)
+        await channel.closeSession()
     }
 
     func testScopeAndRetryErrorsSurviveMediaTransport() {
@@ -113,10 +232,13 @@ final class CaptureServiceTransportTests: XCTestCase {
                 XCTAssertEqual(frame["collectionDeadline"] as? Double, cutoff)
                 XCTAssertEqual(frame["deadline"] as? Double, deadline)
                 XCTAssertEqual(frame["requestId"] as? Int64, 17)
+                peer.send(try! JSONSerialization.data(withJSONObject: [
+                    "event": ["kind": "sharing.window", "id": 19, "started": true]
+                ]))
                 gotRead.fulfill()
             } else if method == "session.close" {
                 XCTAssertNil(frame["collectionDeadline"])
-                peer.send(try! JSONSerialization.data(withJSONObject: ["id": id, "value": ["windows": [19]]]))
+                peer.send(try! JSONSerialization.data(withJSONObject: ["id": id, "value": [:]]))
                 gotClose.fulfill()
             }
         } disconnected: {}
@@ -126,8 +248,8 @@ final class CaptureServiceTransportTests: XCTestCase {
                 try await RequestDiagnostics.$observationBudget.withValue(ObservationBudget(collectionDeadline: cutoff)) {
                     do { _ = try await channel.call("desktop.pixels", [:]); XCTFail("expected soft cutoff") }
                     catch is ObservationBudgetExceeded {}
-                    let closedWindows = try await channel.closeSession()
-                    XCTAssertEqual(closedWindows, [19])
+                    XCTAssertEqual(channel.startedWindowIDs, [19])
+                    await channel.closeSession()
                 }
             }
         }
