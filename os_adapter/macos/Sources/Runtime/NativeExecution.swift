@@ -64,7 +64,7 @@ import ApplicationServices
         current?.stop("cancelled")
         stopObservingClicks("cancelled")
     }
-    func shutdown() async {
+    @discardableResult func shutdown() async -> Bool {
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
@@ -75,9 +75,18 @@ import ApplicationServices
         state.appObserver.stop()
         // A live capture can expose its own panel in the target. Finish the
         // already-requested shutdown before rechecking its remaining windows.
-        let capturedWindows = state.sharing.startedWindowIDs
+        var capturedWindows = state.sharing.startedWindowIDs
         await state.sharing.stop()
+        var captureClosed = true
+        if CaptureServiceChannel.isAvailable {
+            do { capturedWindows.formUnion(try await CaptureServiceChannel.shared.closeSession()) }
+            catch {
+                captureClosed = false
+                diagnose(["kind": "capture_cleanup_unconfirmed", "error": String(describing: error)])
+            }
+        }
         await SyntheticFocusCoordinator.shared.stop(afterStoppingCaptureOf: capturedWindows)
+        return captureClosed
     }
 
     lazy var scopes = NativeScopeResolver(

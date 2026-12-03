@@ -9,6 +9,10 @@ import Darwin
 if let status = ForegroundActivation.runIfRequested(CommandLine.arguments) { exit(status) }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments == ["--capture-service"] {
+    do { try CaptureServiceHost(CaptureEndpoint()).serve(); exit(0) }
+    catch { diagnose("capture service: \(error)"); exit(1) }
+}
 if arguments.first == "--permission-guide"
     || (arguments.isEmpty && Bundle.main.bundleURL.pathExtension == "app")
 {
@@ -55,6 +59,8 @@ catch {
     diagnose(["kind": "picker_setup", "status": "failed", "reason": String(describing: error)])
     exit(1)
 }
+// A picker grant belongs to its presenting process. Bundled drivers have their own TCC identity.
+CaptureServiceChannel.isAvailable = Bundle.main.bundleURL.pathExtension != "app" && !pickerStartup.enabled
 let driver = Driver(pickerOnly: pickerStartup.enabled)
 
 // Terminal/session hangup must drain input cleanup just like cancellation or

@@ -104,7 +104,10 @@ enum DriverPipeline { static func validate(_ method: String) throws {} }
         precondition(click.observeCompletedClick())
         Self.latest = self
     }
-    func shutdown() async { await drags.finish() }
+    func shutdown() async -> Bool {
+        await drags.finish()
+        return true
+    }
     func perform(_ method: String, _ raw: Any?, timeoutMs: Int) async throws -> NativeCommandResult {
         if method == "fixture" { return .fields([:]) }
         do { try await Task.sleep(for: .seconds(10)) }
