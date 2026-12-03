@@ -84,6 +84,8 @@ max-line-length = 120
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+# The OSWorld agent runs in its own Python 3.12 environment (osworld/README.md).
+per-file-target-version = { "osworld/**" = "py312" }
 
 [tool.ruff.lint]
 extend-select = ["T201", "N807"]
