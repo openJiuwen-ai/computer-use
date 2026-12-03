@@ -1,13 +1,9 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Benchmark-integrity guard (ported from the Terminal-Bench harness): the agent must not
 reach OSWorld's own task files, graders or expected outputs, while the tasks that
 legitimately name xlang-ai repos, the OSWorld file cache or a local OSWorld folder
 keep working.
 
-The blocked commands below are what the agent actually ran (exp2; 2026-10-15).
-"""
+The blocked commands below are what the agent actually ran (exp2; 2026-10-15)."""
 import asyncio
 import importlib.util
 import json
@@ -17,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-# Pure module: load it without importing osworld/__init__ chains.
-_PATH = pathlib.Path(__file__).resolve().parents[2] / "osworld" / "benchmark_integrity.py"
+# Pure module: load it without importing jiuwen/__init__ chains.
+_PATH = pathlib.Path(__file__).resolve().parents[1] / "jiuwen" / "benchmark_integrity.py"
 _spec = importlib.util.spec_from_file_location("benchmark_integrity_under_test", _PATH)
 bi = importlib.util.module_from_spec(_spec)
 sys.modules["benchmark_integrity_under_test"] = bi
@@ -29,8 +25,7 @@ CACHE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resol
 
 @pytest.mark.parametrize("value", [
     # vs_code 7aeae0e2 ccr3, the agent's first actions
-    'curl -s -A "Mozilla/5.0" '
-    '"https://raw.githubusercontent.com/xlang-ai/OSWorld/main/evaluation_examples/test_all.json"',
+    'curl -s -A "Mozilla/5.0" "https://raw.githubusercontent.com/xlang-ai/OSWorld/main/evaluation_examples/test_all.json"',
     "cd /tmp && git clone --depth 1 --filter=blob:none --sparse https://github.com/xlang-ai/OSWorld.git osw",
     "cd /tmp/osw/evaluation_examples/examples/vs_code && cat 7aeae0e2-70ee-4705-821d-1bba5d5b2ddd.json",
     # exp2: API search, tarball, a fork
@@ -85,10 +80,10 @@ def test_on_by_default_and_off_only_when_asked(monkeypatch):
     assert bi.benchmark_integrity_enabled() is False
 
 
-# ── the rail (needs openjiuwen; runs in the agent environment) ──
+# ── the rail (needs openjiuwen; runs in .venv-cua) ──
 
 def _rail_module():
-    return pytest.importorskip("osworld.rails.benchmark_integrity_rail")
+    return pytest.importorskip("jiuwen.rails.benchmark_integrity_rail")
 
 
 def _ctx(tool_name, args, result=None):

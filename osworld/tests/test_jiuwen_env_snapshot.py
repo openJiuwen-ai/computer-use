@@ -1,6 +1,3 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """[Environment Snapshot]: what the guest has, put in the system prompt once at task start.
 
 The block is the agent's boundary for "is this possible here": 6/14 infeasible
@@ -18,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from osworld.env_snapshot import SNAPSHOT_CMD, format_snapshot, gather_env_snapshot, open_windows, parse_sections
+from jiuwen.env_snapshot import SNAPSHOT_CMD, format_snapshot, gather_env_snapshot, open_windows, parse_sections
 
 GUEST_STDOUT = (
     "@@OS@@\nUbuntu 22.04.3 LTS\n"

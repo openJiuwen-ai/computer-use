@@ -1,7 +1,4 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
-"""osworld/tools/guest/pptx_inspect_guest.py: what inspect_file shows of a .pptx.
+"""jiuwen/tools/guest/pptx_inspect_guest.py: what inspect_file shows of a .pptx.
 
 The agent checks its Impress work with inspect_file, so a property the
 grader reads but the report hides is one the agent cannot verify:
@@ -17,9 +14,9 @@ import importlib.util
 import os
 import zipfile
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
-    "pptx_inspect_guest", os.path.join(ROOT, "osworld", "tools", "guest", "pptx_inspect_guest.py"))
+    "pptx_inspect_guest", os.path.join(ROOT, "jiuwen", "tools", "guest", "pptx_inspect_guest.py"))
 guest = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(guest)
 

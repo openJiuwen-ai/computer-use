@@ -1,6 +1,3 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Version-specific skill addenda: <skill>/<eval_version>.md beside SKILL.md.
 
 OSWorld 1.0 graders read the live application (GIMP tasks export from the open
@@ -14,7 +11,7 @@ from __future__ import annotations
 
 import os
 
-from osworld.tools.osworld_tools import SKILLS_DIR, list_skills, skill_body
+from jiuwen.tools.osworld_tools import SKILLS_DIR, list_skills, skill_body
 
 
 def _skill(tmp_path, name="demo", body="Use the GUI.\n", addenda=None):

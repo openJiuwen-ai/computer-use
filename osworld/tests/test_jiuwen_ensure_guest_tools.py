@@ -1,17 +1,12 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 import hashlib
 import os
-import posixpath
 
-from osworld.ensure_guest_tools import DEBS_DIR, XDOTOOL_DEBS, ensure_guest_tools
+from jiuwen.ensure_guest_tools import DEBS_DIR, XDOTOOL_DEBS, ensure_guest_tools
 
 
 class FakeGuest:
     """Answers the presence check from a set of installed tools; dpkg -i installs the
-    bundled xdotool .debs, apt-get installs packages.
-    """
+    bundled xdotool .debs, apt-get installs packages."""
 
     PROVIDES = {"xdotool": ["xdotool"], "wmctrl": ["wmctrl"], "x11-utils": ["xprop", "xwininfo"]}
 
@@ -52,7 +47,7 @@ def test_verified_image_gets_xdotool_offline_without_apt():
 
     assert ensure_guest_tools(guest, "password") == []
     assert guest.installs == []
-    assert guest.dpkg_calls == [[posixpath.join("/tmp", name) for name in XDOTOOL_DEBS]]  # library before program
+    assert guest.dpkg_calls == [["/tmp/" + name for name in XDOTOOL_DEBS]]  # library before program
 
 
 def test_apt_is_the_fallback_when_dpkg_fails():
@@ -69,9 +64,8 @@ def test_bundled_debs_are_the_ubuntu_jammy_packages():
         "xdotool_3.20160805.1-4_amd64.deb": "93198ce669e04f9b9d79f5e5e2d0fcd89fe411e7a7ebc948e9f4cbb563f62967",
     }
     for name in XDOTOOL_DEBS:
-        assert name in expected, name
         with open(os.path.join(DEBS_DIR, name), "rb") as f:
-            assert hashlib.sha256(f.read()).hexdigest() == expected.get(name)
+            assert hashlib.sha256(f.read()).hexdigest() == expected[name]
 
 
 def test_complete_image_installs_nothing():
