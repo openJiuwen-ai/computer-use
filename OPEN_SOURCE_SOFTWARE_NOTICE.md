@@ -26,6 +26,7 @@ This repository does not vendor third-party source code. Python dependencies are
 | Software | License | Provenance |
 |---|---|---|
 | openJiuwen Agent Core | Apache-2.0 | PyPI package `openjiuwen` (`https://gitcode.com/openJiuwen/agent-core`) |
+| Anthropic Python SDK | Apache-2.0 | PyPI package `anthropic` (`https://github.com/anthropics/anthropic-sdk-python`) |
 | openai (OpenAI Python SDK, used as an OpenAI-compatible client) | Apache-2.0 | PyPI package `openai` (`https://github.com/openai/openai-python`) |
 | FastAPI | MIT | PyPI package `fastapi` (`https://github.com/fastapi/fastapi`) |
 | Starlette | BSD-3-Clause | PyPI package `starlette` (`https://github.com/encode/starlette`) |

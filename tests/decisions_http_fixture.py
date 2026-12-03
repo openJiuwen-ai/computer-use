@@ -12,6 +12,7 @@ from computer_use.decisions import DecisionsConfig
 
 _PATHS = {
     "chat": "/v1/chat/completions",
+    "anthropic": "/v1/messages",
     "responses": "/v1/responses",
     "decisions": "/v1/decisions",
     "systemone": "/v1/systemone",
@@ -29,6 +30,19 @@ def chat_reply(text, *, model="fixture", usage=None):
     if usage is not None:
         data["usage"] = usage
     return data
+
+
+def anthropic_reply(text, *, stop_reason="end_turn", usage=None):
+    return {
+        "id": "msg_fixture",
+        "type": "message",
+        "role": "assistant",
+        "model": "fixture",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": usage if usage is not None else {"input_tokens": 8, "output_tokens": 1},
+    }
 
 
 def responses_reply(text, *, model="fixture", usage=None):

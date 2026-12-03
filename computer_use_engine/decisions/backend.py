@@ -29,7 +29,7 @@ def _is_integer(value):
 class DecisionsConfig:
     """HTTP endpoint and limits for one model conversation."""
 
-    provider: Literal["decisions", "systemone", "chat", "responses"]
+    provider: Literal["decisions", "systemone", "chat", "responses", "anthropic"]
     model: str
     endpoint: str
     api_key: str | None = field(default=None, repr=False)
@@ -39,7 +39,7 @@ class DecisionsConfig:
     reasoning_effort: str | None = None
 
     def __post_init__(self):
-        if self.provider not in ("decisions", "systemone", "chat", "responses"):
+        if self.provider not in ("decisions", "systemone", "chat", "responses", "anthropic"):
             raise ValueError("Unsupported Decisions provider")
         if not self.model.strip() or not self.endpoint.startswith(("http://", "https://")):
             raise ValueError("Decisions needs a model name and an HTTP endpoint")
@@ -75,7 +75,7 @@ _INSTRUCTIONS = (
 )
 
 
-def _token_usage(data):
+def _token_usage(data, provider):
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
         return {}
@@ -85,20 +85,29 @@ def _token_usage(data):
         return value if _is_integer(value) and value >= 0 else None
 
     inputs = count(usage, "input_tokens" if "input_tokens" in usage else "prompt_tokens")
-    input_details = usage.get("input_tokens_details", usage.get("prompt_tokens_details"))
     output_details = usage.get("output_tokens_details", usage.get("completion_tokens_details"))
-    cached = count(usage, "prompt_cache_hit_tokens")
-    if cached is None:
-        cached = count(input_details, "cached_tokens")
-    missed = count(usage, "prompt_cache_miss_tokens")
-    if missed is None and cached is not None and inputs is not None:
-        missed = inputs - cached if cached <= inputs else None
+    if provider == "anthropic":
+        cached = count(usage, "cache_read_input_tokens")
+        written = count(usage, "cache_creation_input_tokens")
+        # Messages reports regular, cache-write and cache-read inputs separately.
+        missed = inputs + (written or 0) if inputs is not None else None
+        inputs = missed + (cached or 0) if missed is not None else None
+        reasoning = count(output_details, "thinking_tokens")
+    else:
+        input_details = usage.get("input_tokens_details", usage.get("prompt_tokens_details"))
+        cached = count(usage, "prompt_cache_hit_tokens")
+        if cached is None:
+            cached = count(input_details, "cached_tokens")
+        missed = count(usage, "prompt_cache_miss_tokens")
+        if missed is None and cached is not None and inputs is not None:
+            missed = inputs - cached if cached <= inputs else None
+        reasoning = count(output_details, "reasoning_tokens")
     metrics = {
         "inputTokens": inputs,
         "cachedInputTokens": cached,
         "uncachedInputTokens": missed,
         "outputTokens": count(usage, "output_tokens" if "output_tokens" in usage else "completion_tokens"),
-        "reasoningTokens": count(output_details, "reasoning_tokens"),
+        "reasoningTokens": reasoning,
     }
     return {key: value for key, value in metrics.items() if value is not None}
 
@@ -110,14 +119,38 @@ async def _mark_response_headers(response):
     _model_response.set((response, perf_counter()))
 
 
-def _context_length_exceeded(response):
+def _context_length_exceeded(response, provider):
     if getattr(response, "status_code", None) not in (400, 413, 422):
         return False
     try:
         error = response.json().get("error")
     except (AttributeError, ValueError):
         return False
-    return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
+    if not isinstance(error, dict):
+        return False
+    if error.get("code") == "context_length_exceeded":
+        return True
+    if provider != "anthropic" or response.status_code != 400 or error.get("type") != "invalid_request_error":
+        return False
+    message = error.get("message")
+    return isinstance(message, str) and message.lower().startswith("prompt is too long:")
+
+
+def _raise_for_status(response):
+    if response.is_success:
+        return
+    import httpx
+
+    # Anthropic's newer SDK returns httpx2 objects. Keep the public HTTP error
+    # and its request and response usable by callers using the declared httpx API.
+    if not isinstance(response, httpx.Response):
+        wire = response.request
+        request = httpx.Request(wire.method, str(wire.url), headers=wire.headers.raw, content=wire.content)
+        original_headers = response.headers.raw
+        response = httpx.Response(response.status_code, content=response.content, request=request)
+        # The transport has already decoded the body (e.g. gzip).
+        response.headers = httpx.Headers(original_headers)
+    response.raise_for_status()
 
 
 class DecisionSession:
@@ -231,7 +264,13 @@ class DecisionSession:
             target = answers.get("target")
             target_id = None if target is None or target["type"] == "refusal" else self._native_choice(target)
             return (op, target_id), None
-        if provider == "chat":
+        if provider == "anthropic":
+            if data["stop_reason"] == "refusal":
+                raise DecisionRefusal("The model declined the question")
+            if data["stop_reason"] != "end_turn":
+                raise InvalidChoice("Incomplete choice")
+            answer = "".join(block["text"] for block in data["content"] if block["type"] == "text")
+        elif provider == "chat":
             choice = data["choices"][0]
             message = choice["message"]
             if message.get("refusal"):
@@ -309,9 +348,9 @@ class DecisionSession:
                 observed = _model_response.get()
                 if observed is not None:
                     response = observed[0]
-                    if self.messages and not new_segment and _context_length_exceeded(response):
+                    if self.messages and not new_segment and _context_length_exceeded(response, self.config.provider):
                         raise _ContextLengthExceeded from exc
-                    response.raise_for_status()
+                    _raise_for_status(response)
                 raise
             received = perf_counter()
             try:
@@ -329,7 +368,7 @@ class DecisionSession:
                 answer = {request.node: selected} if target is None else {"operation": op, "target": key}
                 self.previous_answers.append(answer)
             else:
-                name = "messages" if self.config.provider == "chat" else "input"
+                name = "input" if self.config.provider == "responses" else "messages"
                 if new_segment:
                     self.messages.clear()
                     self.previous_step = None
@@ -357,7 +396,7 @@ class DecisionSession:
                 "nodes": [request.node, target.node] if target is not None else [request.node],
                 "httpStatus": getattr(response, "status_code", None),
                 "contextRebuilt": new_segment,
-                "usage": _token_usage(data),
+                "usage": _token_usage(data, self.config.provider),
                 "durationMs": round((ended - started) * 1000, 2),
                 "prepareMs": round((sent - started) * 1000, 2),
                 "httpMs": round(((received or ended) - sent) * 1000, 2),
@@ -387,7 +426,14 @@ async def connect(backend):
     try:
         import httpx
 
-        if backend.provider == "systemone":
+        client_type = httpx.AsyncClient
+        if backend.provider == "anthropic":
+            from anthropic import DefaultAsyncHttpxClient
+
+            from .providers.anthropic import create_invoker
+
+            client_type = DefaultAsyncHttpxClient
+        elif backend.provider == "systemone":
             from .providers.systemone import create_invoker
         else:
             from .providers.openai import create_invoker
@@ -396,18 +442,18 @@ async def connect(backend):
             "Configured Decisions models require openjiuwen-computeruse[decisions] on Python 3.11–3.13."
         ) from exc
 
-    endpoint = httpx.URL(backend.endpoint)
-
     async def use_configured_endpoint(request):
         # Resource clients append a route to a base URL. The SDK configuration
         # already names the exact endpoint, including any gateway path and query.
-        request.url = endpoint
+        request.url = type(request.url)(backend.endpoint)
         if not backend.api_key:
             request.headers.pop("Authorization", None)
+            request.headers.pop("x-api-key", None)
         request.extensions["decisions_sent_at"] = perf_counter()
 
-    async with httpx.AsyncClient(
+    async with client_type(
         timeout=backend.timeout_ms / 1000,
+        follow_redirects=False,
         event_hooks={"request": [use_configured_endpoint], "response": [_mark_response_headers]},
     ) as client:
         yield DecisionSession(backend, create_invoker(backend, client))
