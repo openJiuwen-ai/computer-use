@@ -605,6 +605,31 @@ mod tests {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/accounting.rs"));
 
     #[test]
+    fn column_containment_keeps_native_order_in_details() {
+        let snapshot = FactSnapshot {
+            observation: json(r#"{"backend":"macos","session":"session","id":"capture","issues":[]}"#),
+            facts: json(r#"{"nodes":[],"relations":[]}"#),
+            metadata: Value::Null,
+            query: Value::Null,
+        };
+        let refs = [1, 24, 5, 19, 20, 6, 13, 11, 16, 8, 15, 17, 10, 12, 21, 14, 22, 23, 9, 18];
+        let tokens = ["table".to_owned(), "column".to_owned()];
+        let mut semantic = json(r#"{"refs":{"0":"table","4":"column"},"roots":[],"fields":[]}"#);
+        if let Value::Map(fields) = &mut semantic {
+            fields.push(("annotations".to_owned(), Value::Seq(refs.iter()
+                .map(|target| text(format!("4 contains {target} (shared)"))).collect())));
+        }
+        let parts = [AccountingPart::uncompressed(&[])];
+        let output = plan(&AccountingRequest {
+            snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &parts,
+            compact: true, public_api: true, share_descriptions: false,
+        }).unwrap();
+        let expected = refs.map(|target| format!("4 contains {target} (shared)")).join("\n\t");
+        assert_eq!(output.full_notes.last(), Some(&format!("Native facts:\n\t{expected}")));
+        assert!(output.compact_notes.is_empty());
+    }
+
+    #[test]
     fn selection_summary_proves_exact_inline_range_and_preserves_detailed_text() {
         let snapshot = FactSnapshot {
             observation: json(r#"{"backend":"macos","session":"session","id":"capture","issues":[]}"#),
