@@ -388,9 +388,9 @@ async def connect(backend):
         import httpx
 
         if backend.provider == "systemone":
-            from .agent_core_native import system_one_invoker as make_invoker
+            from .providers.systemone import create_invoker
         else:
-            from .agent_core_llm import model_invoker as make_invoker
+            from .providers.openai import create_invoker
     except ImportError as exc:
         raise RuntimeError(
             "Configured Decisions models require openjiuwen-computeruse[decisions] on Python 3.11–3.13."
@@ -410,4 +410,4 @@ async def connect(backend):
         timeout=backend.timeout_ms / 1000,
         event_hooks={"request": [use_configured_endpoint], "response": [_mark_response_headers]},
     ) as client:
-        yield DecisionSession(backend, make_invoker(backend, client))
+        yield DecisionSession(backend, create_invoker(backend, client))

@@ -6,7 +6,7 @@ from openai import omit
 from openjiuwen.core.foundation.llm.utils.request_encoding import create_encoding_aware_openai_client
 
 
-def model_invoker(config, http_client):
+def create_invoker(config, http_client):
     # The supplied HTTP client owns the connection and binds the configured endpoint and auth.
     # An explicit key also prevents the resource client from loading an unrelated OPENAI_API_KEY.
     client = create_encoding_aware_openai_client(

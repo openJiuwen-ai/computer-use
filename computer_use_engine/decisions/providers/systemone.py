@@ -8,7 +8,7 @@ from openjiuwen.core.common.exception.errors import BaseError
 from openjiuwen.core.foundation.llm.system_one import JevSystemOneClient
 from pydantic import ValidationError
 
-from .model import InvalidChoice
+from ..model import InvalidChoice
 
 
 class _SystemOneCall(JevSystemOneClient):
@@ -29,7 +29,7 @@ class _SystemOneCall(JevSystemOneClient):
         return self.response
 
 
-def system_one_invoker(config, http_client):
+def create_invoker(config, http_client):
     """Yield a native evaluation function using the session's HTTP client."""
     endpoint = urlsplit(config.endpoint)
     origin = f"{endpoint.scheme}://{endpoint.netloc}"
