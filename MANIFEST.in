@@ -16,5 +16,4 @@ recursive-include os_adapter/assets/agent-pointer *.svg *.json
 include computer_use_engine/interaction/read/accessibility/Cargo.toml computer_use_engine/interaction/read/accessibility/Cargo.lock computer_use_engine/interaction/read/accessibility/rust-toolchain.toml
 include computer_use_engine/interaction/read/accessibility/build.rs computer_use_engine/interaction/read/accessibility/build_unicode.py
 recursive-include computer_use_engine/interaction/read/accessibility/src *.rs
-recursive-include interface_adapter/mcp *.ps1
 recursive-include interface_adapter/mcp/preview *.js package.json
