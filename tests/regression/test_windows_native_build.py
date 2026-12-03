@@ -94,3 +94,8 @@ def test_windows_driver_compiles_deep_sources_with_a_temporary_response_file(tmp
         assert capture_compiler == compiler
         assert f"/out:{output.with_name('computer-use-capture.exe')}" in capture_args
         assert f"/reference:{framework / 'System.Runtime.InteropServices.WindowsRuntime.dll'}" in capture_args
+        child_compiler, child_args = direct_commands[3]
+        assert child_compiler == compiler
+        assert f"/out:{output.with_name('computer-use-child-session.exe')}" in child_args
+        assert f"/reference:{framework / 'System.Windows.Forms.dll'}" in child_args
+        assert any(str(arg).endswith("Workers\\ChildSession\\Program.cs") or str(arg).endswith("Workers/ChildSession/Program.cs") for arg in child_args)

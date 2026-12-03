@@ -147,6 +147,7 @@ def build_backend(root, target, directory):
             paths = [
                 executable,
                 executable.with_name("computer-use-capture.exe"),
+                executable.with_name("computer-use-child-session.exe"),
                 executable.with_name("Interop.NativeUIA.dll"),
             ]
     commit = (

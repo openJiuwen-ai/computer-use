@@ -9,7 +9,7 @@ from .png import PNG, decode_png, png_size
 from .primitives import frozen
 from .schema import array, enum, identity, number, obj, string
 
-__all__ = ["PNG", "capture_metadata", "decode_capture", "decode_stamp"]
+__all__ = ["PNG", "capture_metadata", "decode_capture", "decode_stamp", "discard_visual_text"]
 
 _interval = dict(startedAt=number(min=0), completedAt=number(min=0))
 _stamp = obj(dict(id=identity, **_interval))
@@ -119,3 +119,24 @@ def decode_capture(value, kind, scope=None, observed=None):
 def capture_metadata(png):
     item = _captures.get(id(png))
     return item[1] if item is not None and item[0]() is png else None
+
+
+def discard_visual_text(png):
+    """Drop OCR evidence from a capture that decided not to expose references.
+
+    Auto OCR is a capture-time enrichment. When the accessibility text already
+    names the surface, the recognized lines must not be delivered as observation
+    text or upgraded later by a host presentation, so the capture keeps only the
+    facts it actually used.
+
+    Returns:
+        True when OCR evidence was removed, False when the capture had none.
+    """
+    item = _captures.get(id(png))
+    if item is None or item[0]() is not png:
+        return False
+    metadata = item[1]
+    if "visualText" not in metadata:
+        return False
+    _captures[id(png)] = (item[0], frozen({key: value for key, value in metadata.items() if key != "visualText"}))
+    return True

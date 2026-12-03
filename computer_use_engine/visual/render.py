@@ -37,7 +37,8 @@ def render_legend(index: VisualIndex) -> str:
         return "Visual elements: unavailable. " + (index.detail or "no OCR text was captured.")
     lines = [
         "Visual elements (marked on the image):",
-        'Use app.element("label") or app.element(VisualRef(n)); a new read invalidates visual targets.',
+        'Prefer app.element("label") (AX first, then this table); use VisualRef(n) only if ambiguous.',
+        "A new read invalidates visual targets.",
     ]
     for element in index.elements:
         lines.append(f'v{element.ref} "{_legend_label(element.label)}" source={element.source}')

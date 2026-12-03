@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 import weakref
 from uuid import uuid4
@@ -28,6 +29,7 @@ from computer_use.interaction.agent.requests import (
 )
 from computer_use.interaction.requests import ComputerInput
 from computer_use.native.contracts import Intent
+from computer_use.protocol.captures import discard_visual_text
 from computer_use.protocol.primitives import nonempty
 from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
 from computer_use.session.capture_options import visual_text_scope
@@ -398,7 +400,12 @@ class App:
         if index is None or self._visual_window != window:
             return None
         label = " ".join(target.split())
+        # Exact first (Agent S / Tactile: OCR augments grounding names). Casefold only when
+        # it still uniquely identifies one row—never guess among near-collisions.
         matches = [item for item in index.elements if item.label == label]
+        if not matches:
+            folded = label.casefold()
+            matches = [item for item in index.elements if item.label.casefold() == folded]
         if not matches:
             return None
         if len(matches) > 1:
@@ -415,14 +422,15 @@ class App:
         """Observe the app or window, with optional visual references.
 
         Foreground preparation is available on Windows.
-        Visual references come from captured OCR lines that no accessibility row
-        already names. The default ``visual="never"`` keeps the existing
-        observation contract unchanged. ``visual="auto"`` is the normal route:
-        it attaches references when an image is delivered and the accessibility
-        text has no usable document body. ``visual="always"`` is a diagnostic
-        override that forces them. Attached references are numbered on a
-        display-only image copy; the retained source screenshot stays unmarked
-        for input mapping.
+        ``view="tree"`` returns accessibility text only and ignores ``visual``:
+        OCR is never requested. OCR applies only to ``view="image"`` or
+        ``view="both"``: ``visual="never"`` keeps the image without OCR;
+        ``visual="auto"`` on ``both`` probes the tree first, then performs one
+        both-capture with or without OCR so MCP publishes a single image.
+        Image-only ``auto`` stays off-like (no tree was requested).
+        ``visual="always"`` forces OCR.
+        Attached references are numbered on a display-only image copy; the
+        retained source screenshot stays unmarked for input mapping.
         """
         _window(window)
         parameters.view(view, full, menu_path)
@@ -433,19 +441,44 @@ class App:
         if self._window_title is not None and menu_path is not None:
             raise local_failure("menu_path can expand beyond the exact titled window")
         supported = self._visual_text_supported()
-        # Only a driver that can attach OCR evidence needs the image component.
-        if view == "tree" and visual != "never" and supported:
-            view = "both"
+        # OCR is opt-in on image/both only; tree reads never promote or capture it.
+        image_view = view in ("image", "both")
+        # auto must not be slower than never when the tree is already enough.
+        capture_ocr = image_view and visual == "always" and supported
         # A failed or successful new read invalidates references from the prior frame.
         self._visual = None
         self._visual_frame = None
         self._visual_window = None
-        with visual_text_scope(visual != "never" and supported):
-            result = await operation(
-                lambda: self._controller.run(ObserveUI(self, view, full, menu_path, allow_foreground, window))
+
+        async def observe(*, ocr):
+            with visual_text_scope(ocr and supported):
+                return await operation(
+                    lambda: self._controller.run(ObserveUI(self, view, full, menu_path, allow_foreground, window))
+                )
+
+        if visual == "auto" and view == "both" and supported:
+            # Probe with tree only so the eventual both-capture is published once.
+            # Escalating after a both-without-OCR image lets MCP coalesce the second
+            # (pixel-identical) bitmap and keep the first caption without OCR text.
+            tree_probe = await operation(
+                lambda: self._controller.run(
+                    ObserveUI(self, "tree", full, menu_path, allow_foreground, window)
+                )
             )
-        if visual == "never":
-            return result
+            need_ocr = self._tree_needs_visual(getattr(tree_probe, "text", "") or "")
+            result = await observe(ocr=need_ocr)
+        else:
+            result = await observe(ocr=capture_ocr)
+            if not image_view or visual == "never":
+                return result
+            if visual == "auto":
+                # image+auto stays off-like (no tree was requested).
+                if not supported or not self._tree_needs_visual(getattr(result, "text", "") or ""):
+                    return result
+                self._visual = None
+                self._visual_frame = None
+                self._visual_window = None
+                result = await observe(ocr=True)
         if not supported:
             # No capture was added for a feature this driver cannot supply.
             if visual == "auto" or not hasattr(result, "with_visual"):
@@ -467,6 +500,9 @@ class App:
         index = build_visual_index(screenshot, frame_id=visual_frame_id(screenshot), tree_text=result.text)
         if index is None:
             if visual == "auto":
+                # The tree already names every recognized line: auto adds nothing,
+                # so neither the references nor the raw OCR text reach the caller.
+                discard_visual_text(screenshot)
                 return result
             if sys.platform == "win32":
                 ocr_hint = "Check the installed Windows OCR language pack."
@@ -480,6 +516,9 @@ class App:
                 detail=f"OCR returned no usable text. {ocr_hint}",
             )
         elif visual == "auto" and not self._auto_visual(result, index):
+            # Auto declined this surface as already named; keep the image but do
+            # not deliver OCR lines the caller did not ask to use.
+            discard_visual_text(screenshot)
             return result
         if not hasattr(result, "with_visual"):
             return result
@@ -514,20 +553,86 @@ class App:
 
     @staticmethod
     def _auto_visual(result, index):
-        """Expose visual candidates when AX did not supply a usable document body."""
+        """Attach OCR rows only when the tree still looks incomplete."""
         if not index.elements:
             return False
-        text = getattr(result, "text", "") or ""
-        if any(
-            marker in text
-            for marker in ("Tree: unavailable", "AX: unavailable", "Tree: not requested")
-        ):
+        return App._tree_needs_visual(getattr(result, "text", "") or "")
+
+    @staticmethod
+    def _tree_needs_visual(text):
+        """Whether auto should pay for OCR on top of an off-like observation.
+
+        Escalate only from an observed accessibility gap. ``Tree: not requested``
+        means the caller chose an image-only view and omitted the tree on purpose
+        (OpenAdapt/Tactile-style: OCR is a fallback when structure fails, not when
+        structure was never collected), so image+auto stays off-like—do not treat
+        zero named rows from an omitted tree as sparse AX.
+
+        A dense sidebar of short chrome names does not prove canvas/body content is
+        covered: only document text or several content-like labels skip OCR.
+        """
+        if "Tree: not requested" in text:
+            return False
+        if any(marker in text for marker in ("Tree: unavailable", "AX: unavailable")):
             return True
-        # A complete-looking tree can still omit the document/editor body, as
-        # WPS Writer does. Document text is the strongest available AX signal.
-        # A Chromium legacy bridge is different: it reports a document body but
-        # not its controls, so the remaining OCR rows stay useful.
-        return "Document text:" not in text or "Chrome Legacy Window" in text
+        # Chromium legacy bridge: document shell without usable control names.
+        if "Chrome Legacy Window" in text:
+            return True
+        if "Document text:" in text:
+            return False
+        # Drawable/document surfaces without extracted Document text still need OCR
+        # even when chrome already contributes many named rows.
+        if App._content_surface_without_document_text(text):
+            return True
+        content_rows = App._content_named_rows(text)
+        named_rows = App._named_text_rows(text)
+        # Body-like labels can stand in for coverage; short nav names cannot.
+        if content_rows >= 3:
+            return False
+        # A dense sidebar of chrome names must not suppress OCR for unnamed canvas text.
+        if named_rows >= 8 and content_rows == 0:
+            return True
+        return named_rows < 8
+
+    _CONTENT_SURFACE_ROLE = re.compile(
+        r"^\s*\d+\s+(?:image|canvas|document|aximage)\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+    @staticmethod
+    def _content_surface_without_document_text(text):
+        return App._CONTENT_SURFACE_ROLE.search(text) is not None and "Document text:" not in text
+
+    @staticmethod
+    def _content_named_rows(text):
+        """Named rows that look like body content rather than short chrome/nav."""
+        count = 0
+        for match in re.finditer(
+            r"^\s*\d+\s+(\S+)(?:\s+\([^)]*\))?\s+(\S.*)$", text, re.MULTILINE
+        ):
+            role, label = match.group(1), match.group(2).strip().strip('"')
+            if not label or label.startswith("Value:"):
+                continue
+            # Window/app titles are chrome, not proof that canvas text is named.
+            if role.casefold() in {"window", "application", "axwindow", "axapplication"}:
+                continue
+            if " " in label or len(label) >= 8:
+                count += 1
+        return count
+
+    @staticmethod
+    def _named_text_rows(text):
+        """Count named tree rows without depending on a localized role label.
+
+        Matches ``<index> <role> [(attrs)] <label>`` so Chinese ``文本``, English
+        ``text`` / ``Text``, and other localized roles are counted the same way.
+        """
+        count = 0
+        for match in re.finditer(r"^\s*\d+\s+\S+(?:\s+\([^)]*\))?\s+(\S.*)$", text, re.MULTILINE):
+            label = match.group(1).strip()
+            if label and label != '""' and not label.startswith("Value:"):
+                count += 1
+        return count
 
     @synchronous
     def click(self, options=None, *, at, window=None, force_pointer=False):
