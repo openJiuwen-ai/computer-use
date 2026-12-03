@@ -26,11 +26,12 @@ Every other file is byte-identical to the commit. To check, from this folder
 (`computer-use/osworld`):
 
 ```bash
-git clone -b verified-agent https://github.com/kwangyy/OSWorld fork
-git -C fork checkout e141f008
-diff -r -x __pycache__ fork/jiuwen jiuwen
-diff <(cd fork && ls tests/test_jiuwen_*.py) <(ls tests/test_jiuwen_*.py)
-for f in tests/test_jiuwen_*.py; do cmp "fork/$f" "$f"; done
+F=$(mktemp -d)/fork   # outside this working tree
+git clone -b verified-agent https://github.com/kwangyy/OSWorld "$F"
+git -C "$F" checkout e141f008
+diff -r -x __pycache__ "$F/jiuwen" jiuwen
+diff <(cd "$F" && ls tests/test_jiuwen_*.py) <(ls tests/test_jiuwen_*.py)
+for f in tests/test_jiuwen_*.py; do cmp "$F/$f" "$f"; done
 ```
 
 The `diff -r` output lists only the files named above; the other two checks print nothing.

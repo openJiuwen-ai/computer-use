@@ -75,9 +75,12 @@ Agent 运行在宿主机上，通过 Docker 控制 OSWorld 虚拟机。你需要
 - 磁盘：虚拟机镜像约 37 GB，每道题的结果约 20 MB。
 - 内存：同时运行的每个虚拟机约 5 GB。
 
-### 1. OSWorld 检出
+### 1. 检出代码
+
+把本仓库和 OSWorld 克隆到同一个目录下：
 
 ```bash
+git clone -b osworld-challenge https://github.com/openJiuwen-ai/computer-use
 git clone https://github.com/xlang-ai/OSWorld
 cd OSWorld
 git checkout b138d348
@@ -94,6 +97,7 @@ export OSWORLD_VERIFIED_ROOT="$PWD"   # Windows：$env:OSWORLD_VERIFIED_ROOT = $
 在本目录（`computer-use/osworld`）下：
 
 ```bash
+cd ../computer-use/osworld                        # 从第 1 步的 OSWorld 目录进入
 export PYTHONPATH="$OSWORLD_VERIFIED_ROOT:$PWD"   # Windows：$env:PYTHONPATH = "$env:OSWORLD_VERIFIED_ROOT;$PWD"
 uv venv -p 3.12 .venv-cua
 uv pip install --python .venv-cua/bin/python --no-deps -r jiuwen/requirements-cua.txt
@@ -105,8 +109,8 @@ uv pip install --python .venv-cua/bin/python --no-deps -r jiuwen/requirements-cu
 `PYTHONPATH` 让它们既能导入 OSWorld 的 `desktop_env`，也能导入本目录的 `jiuwen`。
 
 Agent 和评分器故意用两个环境。openjiuwen 需要的部分库比评分器用的版本新，
-共用一个环境可能改变评分结果。`uv pip check` 会报告几个缺失的包，
-它们只有 openjiuwen 的多 Agent 团队功能会用到，桌面 Agent 不需要。
+共用一个环境可能改变评分结果。`uv pip check` 会报告几个缺失的包
+（openjiuwen 多 Agent 团队的路由和遥测扩展，以及 keyring 在 Linux 上的后端），桌面 Agent 不会导入它们。
 
 ### 3. Docker 和 KVM
 
@@ -167,7 +171,7 @@ PERPLEXITY_API_KEY=
 ```
 
 三道题都应得 1 分（Chrome 那道题需要代理）。其中 GIMP 那道题不可行，
-门控会在 Agent 启动前直接结束它。有 KVM 时，每道题约 3 到 6 分钟。
+门控会在 Agent 启动前直接结束它。每道题约 10 到 30 分钟，宿主机繁忙时更久。
 
 ### 7. 全量运行
 
@@ -224,6 +228,11 @@ OSWorld 的文件不做任何修改。运行器在运行时改了以下几处：
 - 对标记了 `"proxy": true` 的题目，OSWorld 的准备步骤会用 `apt-get` 在虚拟机里安装 tinyproxy，超时时间 120 秒。
   宿主机负载过高时这一步会超时，浏览器里只剩 `chrome-error://chromewebdata/` 页面，不管 Agent 做得对不对都得 0 分。
   此时题目日志里会有 `apt-get install -y tinyproxy ... timed out`，重跑这道题即可。
+  超时的 `apt-get` 还占着 dpkg 锁，运行器也装不上 xdotool，日志里会有 `xdotool is still missing`。
+- 虚拟机启动需要约 4 GB 空闲内存。内存不够时，题目会在 300 秒后报 `VM failed to become ready within timeout period`，
+  虚拟机容器的日志里会有 `RAM_SIZE of 4 GB is too high`。腾出内存或调小 `--max-parallel` 后重跑这道题。
+- 宿主机的 Docker 和别的任务共用时，OSWorld 分配端口会逐个检查所有容器；如果此时别的任务正好删掉一个容器，
+  就会报 `404 ... No such container` 并崩溃。这次运行没有分数，重跑这道题即可。
 - 有三个评分器按原样无法通过：`chrome/6c4c23a1`、`multi_apps/e135df7c`、`multi_apps/da922383`。
 - `compare_image_text` 需要 Unix 的 `file` 命令，在没有它的 Windows 宿主机上一律得 0 分。
 - 手动停止某个运行时，只删除它自己的容器（`docker rm -f <name>`）。全部删除会把其他运行一起停掉。

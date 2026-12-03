@@ -90,9 +90,12 @@ own OSWorld checkout for the tasks, the VM image and the graders.
 - Disk: about 37 GB for the VM image, about 20 MB of results per task.
 - Memory: about 5 GB per VM that runs at the same time.
 
-### 1. OSWorld checkout
+### 1. Checkouts
+
+Clone this repository and OSWorld side by side:
 
 ```bash
+git clone -b osworld-challenge https://github.com/openJiuwen-ai/computer-use
 git clone https://github.com/xlang-ai/OSWorld
 cd OSWorld
 git checkout b138d348
@@ -110,6 +113,7 @@ The checkout stays unmodified. Use Python 3.12: newer versions have no
 From this folder (`computer-use/osworld`):
 
 ```bash
+cd ../computer-use/osworld                        # from the OSWorld checkout of step 1
 export PYTHONPATH="$OSWORLD_VERIFIED_ROOT:$PWD"   # Windows: $env:PYTHONPATH = "$env:OSWORLD_VERIFIED_ROOT;$PWD"
 uv venv -p 3.12 .venv-cua
 uv pip install --python .venv-cua/bin/python --no-deps -r jiuwen/requirements-cua.txt
@@ -124,7 +128,8 @@ OSWorld checkout, import both OSWorld's `desktop_env` and this folder's `jiuwen`
 The agent and the graders use separate environments on purpose. openjiuwen needs
 newer versions of some libraries that the graders also use, so one shared
 environment could change scores. `uv pip check` reports a few missing packages
-that only openjiuwen's agent teams use; the desktop agent does not need them.
+(openjiuwen's agent-team router and telemetry extras, and keyring's Linux
+backends); the desktop agent does not import them.
 
 ### 3. Docker and KVM
 
@@ -193,7 +198,7 @@ From this folder:
 
 All three should score 1 (the Chrome task needs the proxy). The GIMP
 task is infeasible, so the gate ends it before the agent starts. Each task takes
-about 3 to 6 minutes with KVM.
+about 10 to 30 minutes, longer on a busy host.
 
 ### 7. Full run
 
@@ -267,7 +272,16 @@ OSWorld's files are not edited. The runner changes these at run time:
   with `apt-get`, with a 120 s timeout. On an overloaded host that step times
   out, the browser shows only `chrome-error://chromewebdata/` pages, and the task
   scores 0 whatever the agent did. The task log then contains
-  `apt-get install -y tinyproxy ... timed out`; run the task again.
+  `apt-get install -y tinyproxy ... timed out`; run the task again. The timed-out
+  `apt-get` also holds the dpkg lock, so the runner cannot install xdotool and the
+  log says `xdotool is still missing`.
+- A VM needs about 4 GB of free memory to start. Without it the task fails after
+  300 s with `VM failed to become ready within timeout period`, and the VM
+  container's log says `RAM_SIZE of 4 GB is too high`. Free memory or lower
+  `--max-parallel`, then run the task again.
+- On a Docker host shared with other jobs, OSWorld's port allocation inspects
+  every container and crashes with `404 ... No such container` when another job
+  removes one at that moment. The run gets no score; run the task again.
 - Three graders cannot be passed as shipped: `chrome/6c4c23a1`,
   `multi_apps/e135df7c`, `multi_apps/da922383`.
 - `compare_image_text` needs the Unix `file` command and scores 0 on a Windows
