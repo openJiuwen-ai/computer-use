@@ -17,6 +17,7 @@ import AppKit
         self.sharing = sharing
         preview = PreviewCaptureService(sharing: sharing)
         paste = PasteCaptureService(sharing: sharing, sendEvent: sendEvent)
+        sharing.onWindowStream = { id, started in sendEvent(["kind": "sharing.window", "id": id, "started": started]) }
         sharing.onUserStop = { [weak preview] in
             preview?.stop(clearing: true)
             sendEvent(["kind": "sharing.userStopped"])
@@ -25,11 +26,13 @@ import AppKit
 
     func call(_ method: String, _ params: [String: Any]) async throws -> [String: Any] {
         if method == "session.close" {
-            let windows = Array(sharing.startedWindowIDs)
-            guard await close() else {
+            // Focus teardown needs only the retirement of this peer's exact window streams.
+            // All other media is drained on EOF, including when this acknowledgement is lost.
+            await sharing.stop()
+            guard sharing.startedWindowIDs.isEmpty else {
                 throw DriverError("capture stream cleanup remains unconfirmed", code: .desktopUnavailable)
             }
-            return ["windows": windows]
+            return [:]
         }
         guard shutdown == nil else { throw CancellationError() }
         if method == "window.commit" || method == "window.abort" {
@@ -90,9 +93,9 @@ import AppKit
         if let shutdown { return await shutdown.value }
         catalogue = nil
         let task = Task { @MainActor in
+            await sharing.stop()
             let previewEnded = await preview.close()
             let pasteEnded = await paste.close()
-            await sharing.stop()
             return previewEnded && pasteEnded && sharing.startedWindowIDs.isEmpty
         }
         shutdown = task

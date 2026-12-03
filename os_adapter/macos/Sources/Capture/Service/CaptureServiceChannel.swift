@@ -32,6 +32,7 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
     private var opening: Task<CaptureWire, Error>?
     private var current: CaptureWire?
     private var waiters: [Int: Waiter] = [:]
+    private(set) var startedWindowIDs = Set<CGWindowID>()
     private var sequence = 0
     private var closing = false
     private var sharingRevoked = false
@@ -67,6 +68,10 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
         }
         if let event = frame["event"] as? [String: Any] {
             if event["kind"] as? String == "sharing.userStopped" { sharingRevoked = true }
+            if event["kind"] as? String == "sharing.window", let id = event["id"] as? CGWindowID,
+               let started = event["started"] as? Bool {
+                if started { startedWindowIDs.insert(id) } else { startedWindowIDs.remove(id) }
+            }
             notify(event)
             return
         }
@@ -95,6 +100,8 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
     }
 
     @discardableResult func opened(_ fd: Int32) throws -> CaptureWire {
+        guard !closing else { close(fd); throw CancellationError() }
+        startedWindowIDs.removeAll()
         let wire = CaptureWire(fd)
         let hello: [String: Any] = ["version": 1]
         wire.send(try JSONSerialization.data(withJSONObject: hello))
@@ -172,30 +179,28 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
         waiter.result.resume(throwing: error)
     }
 
-    func closeSession() async throws -> Set<CGWindowID> {
+    func closeSession() async {
         closing = true
-        let deadline = ProcessInfo.processInfo.systemUptime + 2
-        let wire: CaptureWire?
-        if let current { wire = current }
-        else if let opening { wire = try await Self.waitForOpening(opening, until: deadline) }
-        else { wire = nil }
-        if let wire {
-            defer { wire.stop() }
-            let receipt = try await RequestDiagnostics.$deadline.withValue(deadline) {
-                try await call("session.close", [:], on: wire)
-            }
-            guard let windows = receipt["windows"] as? [CGWindowID] else {
-                throw DriverError("capture cleanup receipt missing window IDs", code: .desktopUnavailable)
-            }
-            return Set(windows)
+        opening?.cancel()
+        guard let wire = current else {
+            if unconfirmedDisconnect { diagnose(["kind": "capture_cleanup_unconfirmed", "reason": "media disconnected"]) }
+            return
         }
-        if unconfirmedDisconnect {
-            throw DriverError("media connection ended before cleanup could be confirmed", code: .desktopUnavailable)
+        defer { wire.stop() }
+        // EOF releases every resource of this peer. Only window streams can leave a
+        // sharing panel that the execution driver's final focus check needs to wait for.
+        guard !startedWindowIDs.isEmpty else { return }
+        do {
+            try await RequestDiagnostics.$deadline.withValue(ProcessInfo.processInfo.systemUptime + 0.2) {
+                _ = try await call("session.close", [:], on: wire)
+            }
+        } catch {
+            diagnose(["kind": "capture_cleanup_unconfirmed", "error": String(describing: error)])
         }
-        return []
     }
 
-    func call(_ method: String, _ params: [String: Any], on connection: CaptureWire? = nil) async throws -> [String: Any] {
+    func call(_ method: String, _ params: [String: Any], on connection: CaptureWire? = nil,
+              onSend: (() -> Void)? = nil) async throws -> [String: Any] {
         guard !closing || method == "session.close" else { throw CancellationError() }
         try RequestDiagnostics.checkCancellation()
         let now = ProcessInfo.processInfo.systemUptime
@@ -233,6 +238,7 @@ struct CaptureConnectionLost: ClassifiedFailure, CustomStringConvertible {
                     abort(id, expiry())
                 }
                 waiters[id] = Waiter(result: result, timer: timer)
+                onSend?()
                 wire.send(frame)
             }
         } onCancel: {

@@ -69,7 +69,8 @@ extension SCStream: WindowSharingStream {}
     private var windows: [CGWindowID: Entry] = [:]
     private var pendingMediaClaims = [String: CaptureClaim]()
     var startedWindowIDs: Set<CGWindowID> {
-        Set(windows.compactMap { $0.value.started ? $0.key : nil })
+        if CaptureServiceChannel.isAvailable { return CaptureServiceChannel.shared.startedWindowIDs }
+        return Set(windows.compactMap { $0.value.started ? $0.key : nil })
     }
     private var pasteVisibility: PasteVisibilityLease?
     private let queue = DispatchQueue(label: "computer-use.sharing-frames")
@@ -77,6 +78,7 @@ extension SCStream: WindowSharingStream {}
     private var closing = false
     private var stopTask: Task<Void, Never>?
     private let ownerTerminated: (NSRunningApplication) -> Bool
+    var onWindowStream: ((CGWindowID, Bool) -> Void)?
     var onPreviewStreamEnded: ((SCStream) -> Void)?
     let pickerOnly: Bool
     private let pickerAuthorizations = PickerWindowAuthorizations()
@@ -347,7 +349,7 @@ extension SCStream: WindowSharingStream {}
             guard entry.captures?.isEmpty == true, !entry.stopping else { continue }
             if !entry.started, claim.streams[id] === entry.state {
                 // This request retained a failed startup only to receive its delegate.
-                windows.removeValue(forKey: id)
+                removeWindow(id)
                 continue
             }
             do { try await retire(id, entry: entry) }
@@ -423,7 +425,6 @@ extension SCStream: WindowSharingStream {}
     /// Picker grants deliberately permit only their originally selected filter.
     func preparePasteVisibility(
         _ mapping: WindowGeometry.WindowMapping, owner: NSRunningApplication, readOperation: String? = nil,
-        until cutoff: TimeInterval = .infinity, onInterruption: (@MainActor (Error) -> Void)? = nil,
         requiresVisibility: (TimeInterval) throws -> Bool = { _ in true }, onUnconfirmedStop: (PasteVisibilityLease) -> Void
     ) async throws -> PasteVisibilityLease? {
         try RequestDiagnostics.checkCancellation()
@@ -432,7 +433,7 @@ extension SCStream: WindowSharingStream {}
             let identity = NativeProcessIdentity.read(owner.processIdentifier), !owner.isTerminated
         else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
-        let deadline = min(cutoff, now + 0.5, RequestDiagnostics.deadline.map { $0 - 0.15 } ?? .infinity)
+        let deadline = min(now + 0.5, RequestDiagnostics.deadline.map { $0 - 0.15 } ?? .infinity)
         guard deadline > now, PasteVisibilityCapture.matchesCoveredWindow(mapping, owner: identity),
             try requiresVisibility(deadline) else { return nil }
 
@@ -456,7 +457,6 @@ extension SCStream: WindowSharingStream {}
         let stopped: @MainActor @Sendable (Error) async -> Void = { [weak self, weak lease] error in
             guard let self, let lease, self.pasteVisibility === lease else { return }
             lease.streamEnded(error)
-            onInterruption?(error)
             if Self.isUserStop(error as NSError) { await self.suspendForUserStop() }
         }
         lease.begin { [queue] in
@@ -530,7 +530,7 @@ extension SCStream: WindowSharingStream {}
                     // The exact delegate may arrive while the paired pixel request drains.
                     claim.streams[id] = streamState
                 } else {
-                    windows.removeValue(forKey: id)
+                    removeWindow(id)
                 }
             }
             // ReplayKit can deliver the completion before its delegate callback.
@@ -553,7 +553,7 @@ extension SCStream: WindowSharingStream {}
             // from the cancellation that may have arrived during startup.
             let tracked = windows[id]?.stream === stream
             if tracked {
-                windows[id]?.started = true
+                markStarted(id)
                 windows[id]?.stopping = true
             }
             let cleanup = Task { @MainActor in await stopStarted(stream, in: id, tracked: tracked) }
@@ -562,17 +562,26 @@ extension SCStream: WindowSharingStream {}
             if let refusal = streamState.refusal { throw refusal }
             throw DriverError("system capture indicator ended during startup", code: .observationIncomplete)
         }
-        windows[id]?.started = true
+        markStarted(id)
         claim?.streams[id] = streamState
         diagnose(["kind": "window_sharing_started", "window": id, "pid": ownerPID])
+    }
+
+    private func markStarted(_ id: CGWindowID) {
+        windows[id]?.started = true
+        onWindowStream?(id, true)
+    }
+
+    private func removeWindow(_ id: CGWindowID) {
+        if windows.removeValue(forKey: id)?.started == true { onWindowStream?(id, false) }
     }
 
     func stop() async {
         for claim in pendingMediaClaims.values { claim.expiry?.cancel() }
         pendingMediaClaims.removeAll()
         await drain(from: .host)
+        if CaptureServiceChannel.isAvailable { await CaptureServiceChannel.shared.closeSession() }
     }
-
 
     private func drain(from source: DrainSource) async {
         closing = true
@@ -630,7 +639,7 @@ extension SCStream: WindowSharingStream {}
             await streamStopped(stream, with: error)
             return
         }
-        if windows[id]?.stream === stream { windows.removeValue(forKey: id) }
+        if windows[id]?.stream === stream { removeWindow(id) }
     }
 
     private func endStream(_ stream: any WindowSharingStream, in id: CGWindowID) async throws {
@@ -678,7 +687,7 @@ extension SCStream: WindowSharingStream {}
 
     func streamStopped(_ stream: any WindowSharingStream, with error: Error) async {
         guard let (id, entry) = windows.first(where: { $0.value.stream === stream }) else { return }
-        windows.removeValue(forKey: id)
+        removeWindow(id)
         let nsError = error as NSError
         let userStopped = Self.isUserStop(nsError)
         if let selected = entry.picker {
