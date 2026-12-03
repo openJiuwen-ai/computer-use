@@ -34,7 +34,7 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
-    sys.path.insert(0, REPO_ROOT)
+    sys.path[:0] = [REPO_ROOT]
 
 from dotenv import load_dotenv
 
@@ -56,8 +56,9 @@ from jiuwen.cua_bridge.backend import install_osworld_backend
 from jiuwen.rails.gui_step_cap_rail import BUDGET_PROMPT
 from jiuwen.cua_bridge.desktop import Guest
 from jiuwen.benchmark_integrity import BENCHMARK_INTEGRITY_PROMPT, benchmark_integrity_enabled
-from jiuwen.rails import (COMPLETION_PROMISE, AutosaveReminderRail, GateNotesRail, GuiStepCapRail, ObservationLoopRail, BenchmarkIntegrityRail, CompletionConfirmationRail,
-                          ModelFallbackRail, TrajectoryStreamRail, dump_trajectory)
+from jiuwen.rails import (COMPLETION_PROMISE, AutosaveReminderRail, GateNotesRail, GuiStepCapRail, ObservationLoopRail,
+                          BenchmarkIntegrityRail, CompletionConfirmationRail, ModelFallbackRail, TrajectoryStreamRail,
+                          dump_trajectory)
 from jiuwen.tools.execution import OSWorldExecutionEnvironment
 from jiuwen.env_snapshot import gather_env_snapshot, open_windows
 from jiuwen.tools.infeasible import MARKER_NAME, DeclareInfeasibleTool
@@ -104,8 +105,8 @@ PROMPT_ADDENDUM = (
     "name is the bare program on the PATH (libreoffice, gimp, code); flags and files go in "
     "additional_arguments -- and raise them with bring_to_front; close windows with close_window. "
     "bash types each command into the VM's terminal window and returns its output but no screenshot, so it is "
-    "the fast path for files on disk, conversions (libreoffice --headless), searches and installs, and anything that must "
-    "happen inside an open application window (menus, dialogs, on-canvas edits) goes through the GUI input "
+    "the fast path for files on disk, conversions (libreoffice --headless), searches and installs, and anything that "
+    "must happen inside an open application window (menus, dialogs, on-canvas edits) goes through the GUI input "
     "tools instead. inspect_file reads a saved pptx/xlsx/docx/image. For files on disk prefer read_file, "
     "write_file, edit_file, list_files, glob and grep over echo/heredoc/sed inside bash -- they take paths and "
     "strings directly, with no shell quoting to get wrong. Research the web with bash (the VM has network "
@@ -174,6 +175,7 @@ PAID_SEARCH_SWAP = (
     "Search the web with paid_search; read the pages it finds with bash (the VM has network access; send a "
     "browser User-Agent).",
 )
+
 
 def _swap(text: str, swaps) -> str:
     for old, new in swaps:
@@ -251,8 +253,11 @@ TASK_RULES = (
     "run_in_background, which is hidden. \"The current directory\" is the one that terminal is already in.\n"
     "- Change the content that is there; do not invent text, items or values the user did not give (\"make these "
     "lines a list\" means formatting the existing paragraphs as list items, not writing "
-    "new ones; any added format -- numbering, a style, a colour -- applies to the existing text). When correcting or reformatting a document or list, change only what is wrong: leave items "
-    "that already comply exactly as they are, with their wording, capitalisation and optional parts. Keep each item's existing values unless they are wrong: replacing a correct value with another valid one, or dropping an optional part, is not a correction. Splitting or joining "
+    "new ones; any added format -- numbering, a style, a colour -- applies to the existing text). When correcting or "
+    "reformatting a document or list, change only what is wrong: leave items "
+    "that already comply exactly as they are, with their wording, capitalisation and optional parts. Keep each item's "
+    "existing values unless they are wrong: replacing a correct value with another valid one, or dropping an optional "
+    "part, is not a correction. Splitting or joining "
     "paragraphs keeps every character that was there, spaces included: put the break after the space that ends a "
     "sentence, do not replace \". \" with a break.\n"
     "- Write only what the task asks for, where it asks: an empty column, cell or field the task does not "
@@ -286,8 +291,8 @@ TASK_RULES = (
     "there: no helper or leftover files, original names kept. An archive of a folder contains the folder itself "
     "(zip from its parent), not only its contents.\n"
     "- Files the task only moves, copies, renames, packs or extracts (such as a mail attachment) stay byte-identical: "
-    "use cp, mv, zip or the mail client's Save Attachment, do not open and re-save them or re-encode images. When the task "
-    "says rename, rename in place (a copy keeps the old name too).\n"
+    "use cp, mv, zip or the mail client's Save Attachment, do not open and re-save them or re-encode images. When the "
+    "task says rename, rename in place (a copy keeps the old name too).\n"
     "- A program's or command's output saved to a file is exactly its stdout, redirected, with the tool and "
     "arguments the task names and no prompt, label or extra line. Code that is to be fixed or extended is edited "
     "in place, keeping its file, module and function names.\n"
@@ -350,7 +355,7 @@ def build_model(model_name: str = "") -> Model:
                  model_config=ModelRequestConfig(model=name, extra_body=extra_body))
 
 
-async def run(args: argparse.Namespace) -> None:
+async def run(args: argparse.Namespace) -> int:
     server = f"http://localhost:{args.server_port}"
 
     with open(args.instruction_file, encoding="utf-8") as f:
@@ -361,7 +366,8 @@ async def run(args: argparse.Namespace) -> None:
              if t.card.name in ACTION_TOOLS]
     missing = set(ACTION_TOOLS) - {t.card.name for t in tools}
     if missing:
-        raise SystemExit(f"action tools not found: {sorted(missing)}")
+        sys.stderr.write(f"action tools not found: {sorted(missing)}\n")
+        return 1
     # The system prompt does not list the skills: the agent discovers them with
     # list_skill and opens the one it wants with read_skill.
     tools.append(ListSkillTool(get_skills=skill_objects, language="en"))
@@ -378,15 +384,20 @@ async def run(args: argparse.Namespace) -> None:
     if paid_search:
         tools.append(WebPaidSearchTool(language="en"))
     else:
-        print("WARNING: no PERPLEXITY_API_KEY, BOCHA_API_KEY, JINA_API_KEY or SERPER_API_KEY in .env; "
-              "running without paid_search", flush=True)
+        sys.stdout.write("WARNING: no PERPLEXITY_API_KEY, BOCHA_API_KEY, JINA_API_KEY or SERPER_API_KEY in .env; "
+                         "running without paid_search\n")
+        sys.stdout.flush()
 
     trajectory_path = os.path.join(args.results_dir, "trajectory.jsonl")
     trajectory_rail = TrajectoryStreamRail(trajectory_path)
     primary = os.environ["MODEL_NAME"].strip().strip('"')
     fallback_rail = ModelFallbackRail([build_model(FALLBACK_MODEL)], names=[FALLBACK_MODEL]) \
         if FALLBACK_MODEL and FALLBACK_MODEL != primary else None
-    log = lambda message: print(message, flush=True)  # noqa: E731 - agent.log is a redirected pipe
+
+    def log(message) -> None:  # agent.log is a redirected pipe
+        sys.stdout.write(f"{message}\n")
+        sys.stdout.flush()
+
     rails = [trajectory_rail]
     if args.max_gui_steps:  # the leaderboard budget: GUI actions only (jiuwen/rails/gui_step_cap_rail.py)
         rails.append(GuiStepCapRail(args.max_gui_steps, notice=args.budget_notice, log=log))
@@ -430,7 +441,8 @@ async def run(args: argparse.Namespace) -> None:
     # The tools act on the VM, never on this host's own desktop.
     install_osworld_backend(server, keep_dialog_focus=args.keep_dialog_focus)
     install_triple_click()  # Opus calls triple_click by name (jiuwen/cua_bridge/triple_click.py)
-    install_native_screenshots()  # every screenshot at native size, no scale factor (jiuwen/cua_bridge/native_screenshots.py)
+    # Every screenshot at native size, no scale factor (jiuwen/cua_bridge/native_screenshots.py).
+    install_native_screenshots()
     if args.auto_observe:  # a fresh window screenshot in every GUI action's result
         install_auto_observe()
     prompt_head = (base_prompt(browser_agent=bool(args.chromium_port))
@@ -443,10 +455,12 @@ async def run(args: argparse.Namespace) -> None:
     # Everything a run's behaviour depends on apart from the task itself, written before the gate (which can
     # end the run): runs that print the same fingerprint ran the same configuration, on any machine
     # (jiuwen/compare_settings.py checks a results directory).
+    setting_names = ("eval_version", "max_iterations", "max_gui_steps", "autosave_every", "observation_limit",
+                     "completion_confirmation")
     settings = {**code_versions(REPO_ROOT), **switch_values(args),
-                **{k: getattr(args, k) for k in ("eval_version", "max_iterations", "max_gui_steps", "autosave_every",
-                                                 "observation_limit", "completion_confirmation")},
-                "browser_agent": bool(args.chromium_port), "model": primary, "reasoning_effort": REASONING_EFFORT or None,
+                **{k: getattr(args, k) for k in setting_names},
+                "browser_agent": bool(args.chromium_port), "model": primary,
+                "reasoning_effort": REASONING_EFFORT or None,
                 "fallback_model": FALLBACK_MODEL if fallback_rail else None, "paid_search": paid_search,
                 "benchmark_integrity": integrity,
                 # The task-independent prompt (without the environment snapshot and the task's skills) and the tools.
@@ -465,7 +479,8 @@ async def run(args: argparse.Namespace) -> None:
             gate_tools.append(make_probe_bash_tool(OSWorldExecutionEnvironment(server)))
         try:
             # The gate's probe_bash is a hidden shell with network access: the same guard as the cua agent's.
-            gate_rails = [BenchmarkIntegrityRail(instruction, results_dir=args.results_dir, log=log)] if integrity else []
+            gate_rails = ([BenchmarkIntegrityRail(instruction, results_dir=args.results_dir, log=log)]
+                          if integrity else [])
             gate = await run_gate(build_model(), instruction, tools=gate_tools, rails=gate_rails,
                                   env_block=env_block, workspace=os.path.join(args.workspace, "gate"),
                                   results_dir=args.results_dir, session_prefix=f"osworld-{args.task_id}", log=log,
@@ -478,7 +493,7 @@ async def run(args: argparse.Namespace) -> None:
                 json.dump({"reason": gate.infeasible_reason, "by": "gate"}, f)
             log("Binding gate: INFEASIBLE with evidence; the cua agent does not run")
             await Runner.stop()
-            return
+            return 0
     if gate:
         skills_block = skills_section(gate.skills, args.eval_version)
         if gate.notes:  # the gate's notes before every model call, not only in the query
@@ -514,27 +529,30 @@ async def run(args: argparse.Namespace) -> None:
         await Runner.start()
     try:
         await agent.ensure_initialized()
-        print(f"Running cua agent (model={primary}, provider={PROVIDER_PREFERENCE['order']}, "
-              f"fallback={FALLBACK_MODEL if fallback_rail else 'none'}, "
-              f"reasoning_effort={REASONING_EFFORT or 'provider default'}, "
-              f"max_iterations={args.max_iterations or 'unlimited'}, "
-              f"autosave_every={args.autosave_every or 'off'}, "
-              f"completion_confirmation={'on' if args.completion_confirmation else 'off'}, "
-              f"benchmark_integrity={'on' if integrity else 'off'}, "
-              f"paid_search={'on' if paid_search else 'off'}, "
-              f"browser_agent={'cdp :%d' % args.chromium_port if args.chromium_port else 'off'})...", flush=True)
+        sys.stdout.write(f"Running cua agent (model={primary}, provider={PROVIDER_PREFERENCE['order']}, "
+                         f"fallback={FALLBACK_MODEL if fallback_rail else 'none'}, "
+                         f"reasoning_effort={REASONING_EFFORT or 'provider default'}, "
+                         f"max_iterations={args.max_iterations or 'unlimited'}, "
+                         f"autosave_every={args.autosave_every or 'off'}, "
+                         f"completion_confirmation={'on' if args.completion_confirmation else 'off'}, "
+                         f"benchmark_integrity={'on' if integrity else 'off'}, "
+                         f"paid_search={'on' if paid_search else 'off'}, "
+                         f"browser_agent={'cdp :%d' % args.chromium_port if args.chromium_port else 'off'})...\n")
+        sys.stdout.flush()
         query = gate.handoff(instruction) if gate else instruction
         result = await Runner.run_agent(agent, {"query": query}, session=session_id)
-        print(f"Agent result: {result}", flush=True)
+        sys.stdout.write(f"Agent result: {result}\n")
+        sys.stdout.flush()
     finally:
         dump_trajectory(agent, trajectory_path, session_id)
         await Runner.stop()
     # A max-iterations stop still returns normally; surface it to the parent.
     if isinstance(result, dict) and result.get("result_type") == "error":
-        sys.exit(EXIT_AGENT_ERROR)
+        return EXIT_AGENT_ERROR
+    return 0
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id", required=True)
     parser.add_argument("--server-port", type=int, required=True)
@@ -556,8 +574,8 @@ def main() -> None:
                         help="Remind the model after this many perception-only calls in a row; 0 = off.")
     add_switches(parser)
     parser.add_argument("--workspace", default=os.path.join(os.path.expanduser("~"), ".openjiuwen", "osworld-v2-cua"))
-    asyncio.run(run(parser.parse_args()))
+    return asyncio.run(run(parser.parse_args()))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

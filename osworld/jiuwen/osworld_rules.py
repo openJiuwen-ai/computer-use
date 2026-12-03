@@ -37,12 +37,14 @@ These are the rules of this environment. They hold for every task.
 2. An end state, or a capability. Some tasks ask for an end state ("change this value", "put these items in
    order"): reach it in any reliable way within the named application. Others ask the named application for a
    particular capability -- a mode, a command, a format, a way of working ("all files in one run", "inside <the app>",
-   "with nothing but <the app>'s own features", "save it as <format> from <the app>"). Then that capability is itself what is asked.
+   "with nothing but <the app>'s own features", "save it as <format> from <the app>"). Then that capability is itself \
+what is asked.
    Check whether the application offers it to its users: its menus, dialogs, settings and file formats, or an
    extension from its own extension manager (unless the task rules extensions out). Hard to find is not missing:
    try the application's own way once -- open the file, look in the menu or dialog -- before you decide. If you
    would have to build the capability yourself -- write a script or macro that imitates it, hand-edit its files
-   to add what its settings do not offer, supply an input the application cannot get on its own, or, when the task asks that one application for the capability, bring in another program to
+   to add what its settings do not offer, supply an input the application cannot get on its own, or, when the task \
+asks that one application for the capability, bring in another program to
    do it -- the application does not have it, and the task is infeasible: the user asked for that capability,
    not only for its end state. OSWorld's infeasible tasks are of this kind: real users asking an application for
    a feature it does not have, or no longer has. A task that names several applications and is judged by its
@@ -59,7 +61,8 @@ These are the rules of this environment. They hold for every task.
    output sink, a display, a network connection), the task is feasible without physical hardware behind it, and
    a task whose requested state already holds is feasible. A task whose requirements
    cannot both hold (two stated limits that exclude each other, a feature "without" the only means that
-   gives it) is also infeasible. A setting the application ignores, or a flag it does not list, achieves nothing. For any infeasible task, call
+   gives it) is also infeasible. A setting the application ignores, or a flag it does not list, achieves nothing. For \
+any infeasible task, call
    declare_infeasible and change nothing; do not take a substitute route to make the result look done. Saying it
    cannot be done only in your summary does not count.
 
@@ -68,13 +71,16 @@ These are the rules of this environment. They hold for every task.
    hand, and do not create an object (pivot table, chart, layout, master) through the application's scripting API
    or by editing its files: those differ in details the user never sees. Do not use the application's macros or
    scripting (LibreOffice's Tools > Macros and Basic IDE, GIMP's Script-Fu), also not to apply one change to many
-   items: work through its menus, dialogs and keyboard shortcuts. A setting the application offers may be written in its own settings file
-   when that file is where the application documents it (VS Code's settings.json), not where the application rewrites it from memory
+   items: work through its menus, dialogs and keyboard shortcuts. A setting the application offers may be written in \
+its own settings file
+   when that file is where the application documents it (VS Code's settings.json), not where the application rewrites \
+it from memory
    (Chrome's Preferences). Plain content (cell values, a text file) may be produced
    whichever way is reliable, a script on the file included. Content copied or extracted from a source is compared
    with a verbatim copy: keep every source line unchanged, also lines the target format rejects (a notebook's `!`
    or `%` lines). Text in a document or slide is typed through the
-   application, which stores the font name and size on each run, as the comparison reads them. When the application's menus offer a conversion
+   application, which stores the font name and size on each run, as the comparison reads them. When the application's \
+menus offer a conversion
    or export (VLC's Convert / Save, LibreOffice's Export or Save As), its own command line for
    that conversion -- `cvlc`, `soffice --headless --convert-to` -- counts as using the
    application: prefer it for conversions. It never adds an operation the menus lack (rule 2).

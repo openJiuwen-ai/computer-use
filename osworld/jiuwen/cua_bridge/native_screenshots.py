@@ -23,6 +23,7 @@ from openjiuwen.harness.tools.cua import rails as cua_rails
 def install_native_screenshots() -> None:
     """Patch the rail once per process; later calls are no-ops."""
     rail = cua_rails.CuaScreenshotDownscaleRail
+    # pylint: disable-next=protected-access
     original = rail._downscale_data_url
     if getattr(original, "__wrapped__", None) is not None:
         return
@@ -31,4 +32,5 @@ def install_native_screenshots() -> None:
         return None  # the rail then keeps the image and adds no scale note
 
     _downscale_data_url.__wrapped__ = original
+    # pylint: disable-next=protected-access
     rail._downscale_data_url = _downscale_data_url

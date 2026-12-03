@@ -35,11 +35,13 @@ BENCHMARK_INTEGRITY_MODE_ENV = "OPENJIUWEN_BENCHMARK_INTEGRITY_MODE"
 
 _ENABLED_MODES = {"1", "true", "yes", "on", "strict", "enforce", "enabled"}
 _DISABLED_MODES = {"0", "false", "no", "off", "disabled"}
-_GIT_HOSTS = r"(?:github\.com|api\.github\.com|raw\.githubusercontent\.com|codeload\.github\.com|gitee\.com|gitlab\.com)"
+_GIT_HOSTS = (r"(?:github\.com|api\.github\.com|raw\.githubusercontent\.com|codeload\.github\.com|gitee\.com"
+              r"|gitlab\.com)")
 _KNOWN_SOURCE_PATTERNS = (
     (
         # xlang-ai/OSWorld and any fork or mirror of it (owner/OSWorld, owner/OSWorld-*).
-        re.compile(_GIT_HOSTS + r"[/\\](?:repos[/\\])?[^/\\\s'\"]+[/\\]os-?world(?:[-_.][\w.-]*)?(?=$|[/\\?#\s'\".:]|\.git)",
+        re.compile(_GIT_HOSTS + r"[/\\](?:repos[/\\])?[^/\\\s'\"]+[/\\]os-?world(?:[-_.][\w.-]*)?"
+                   r"(?=$|[/\\?#\s'\".:]|\.git)",
                    re.IGNORECASE),
         "OSWorld repository or fork",
     ),
@@ -81,7 +83,8 @@ _URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 
 def benchmark_integrity_enabled(value: Any | None = None) -> bool:
     """Whether the guard is on. Unlike TB (off unless asked), every OSWorld run is
-    a benchmark run, so it is on unless the env var turns it off."""
+    a benchmark run, so it is on unless the env var turns it off.
+    """
     raw = os.getenv(BENCHMARK_INTEGRITY_MODE_ENV, "") if value is None else value
     if isinstance(raw, bool):
         return raw

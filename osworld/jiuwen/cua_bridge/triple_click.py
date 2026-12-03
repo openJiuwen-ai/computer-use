@@ -31,11 +31,15 @@ def install_triple_click() -> None:
             return tools
         params = copy.deepcopy(click.card.input_params)
         params.get("properties", {}).pop("count", None)
+        # pylint: disable-next=protected-access
+        foreground_note = desktop_tools._FOREGROUND_NOTE
         card = ToolCard(id=f"tool.cua.{TRIPLE_CLICK}", name=TRIPLE_CLICK, input_params=params,
                         description="Triple-click at x,y: selects a whole line, paragraph or text field."
-                        + desktop_tools._FOREGROUND_NOTE)
-        tools.append(desktop_tools.CuaDesktopTool(card, click._desktop,
-                                                  desktop_tools._click_handler("left", 3, "triple-click")))
+                        + foreground_note)
+        # pylint: disable-next=protected-access
+        handler = desktop_tools._click_handler("left", 3, "triple-click")
+        # pylint: disable-next=protected-access
+        tools.append(desktop_tools.CuaDesktopTool(card, click._desktop, handler))
         return tools
 
     cua_agent.build_cua_desktop_tools = build_with_triple_click

@@ -14,10 +14,12 @@ from types import ModuleType
 class _CleanupTolerantTempfile:
     """tempfile, except TemporaryDirectory ignores errors when it is removed."""
 
-    def __getattr__(self, name: str):
+    @staticmethod
+    def __getattr__(name: str):
         return getattr(tempfile, name)
 
     @staticmethod
+    # pylint: disable-next=invalid-name
     def TemporaryDirectory(*args, **kwargs):
         kwargs.setdefault("ignore_cleanup_errors", True)
         return tempfile.TemporaryDirectory(*args, **kwargs)

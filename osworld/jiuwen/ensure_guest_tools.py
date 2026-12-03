@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 
 from jiuwen.cua_bridge.desktop import Guest
 
@@ -61,23 +62,28 @@ def ensure_guest_tools(guest: Guest, password: str) -> list[str]:
     """Install whatever is missing; return what the run still lacks afterwards (empty = ready)."""
     missing = missing_guest_tools(guest)
     if "xdotool" in missing:
-        print("Guest is missing xdotool; installing the bundled .debs...", flush=True)
+        sys.stdout.write("Guest is missing xdotool; installing the bundled .debs...\n")
+        sys.stdout.flush()
         try:
             install_xdotool_offline(guest, password)
         except (RuntimeError, OSError) as exc:
-            print(f"Offline xdotool install failed: {exc}", flush=True)
+            sys.stdout.write(f"Offline xdotool install failed: {exc}\n")
+            sys.stdout.flush()
         missing = missing_guest_tools(guest)
     if not missing:
         return []
     packages = sorted({GUEST_TOOLS[name] for name in missing})
-    print(f"Guest is missing {', '.join(missing)}; installing {' '.join(packages)}...", flush=True)
+    sys.stdout.write(f"Guest is missing {', '.join(missing)}; installing {' '.join(packages)}...\n")
+    sys.stdout.flush()
     try:
         guest.sh(f"printf '%s\\n' '{password}' | sudo -S env DEBIAN_FRONTEND=noninteractive "
                  f"apt-get install -y -q {' '.join(packages)}", timeout=INSTALL_TIMEOUT_S)
     except RuntimeError as exc:
-        print(f"Guest tool install failed: {exc}", flush=True)
+        sys.stdout.write(f"Guest tool install failed: {exc}\n")
+        sys.stdout.flush()
     still = missing_guest_tools(guest)
     if OPTIONAL_TOOLS & set(still):
-        print("xdotool is still missing; type_text will fail on non-ASCII text.", flush=True)
+        sys.stdout.write("xdotool is still missing; type_text will fail on non-ASCII text.\n")
+        sys.stdout.flush()
         still = [t for t in still if t not in OPTIONAL_TOOLS]
     return still

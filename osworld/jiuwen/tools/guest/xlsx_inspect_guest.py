@@ -368,4 +368,4 @@ def inspect_xlsx(path="", sheets=""):
 # python -c, __name__ is also "__main__" but argv is just ['-c'], so the
 # tool's appended print(...) call is the one that runs.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    print(inspect_xlsx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))
+    sys.stdout.write(inspect_xlsx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "") + "\n")

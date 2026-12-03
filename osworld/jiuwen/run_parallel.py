@@ -19,19 +19,18 @@ Launch it detached so it outlives the shell:
 from __future__ import annotations
 
 import argparse
-import datetime
 import os
 import re
 import subprocess
 import sys
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 from jiuwen.run_switches import add_switches, proxy_problem, switch_flags  # noqa: E402
 
 
 def _now() -> str:
-    return datetime.datetime.now().strftime("%H:%M:%S")
+    return time.strftime("%H:%M:%S")
 
 
 def scrape_score(log_path: str) -> str:
@@ -62,7 +61,8 @@ def scrape_agent_status(log_path: str) -> str | None:
 
 def split_spec(spec: str) -> tuple[str | None, str]:
     """'chrome/06fe7178-...' -> ('chrome', '06fe7178-...'); a bare 2.x id '014' -> (None, '014').
-    OSWorld 1.0 ids are uuids filed under a domain directory, so they need the domain."""
+    OSWorld 1.0 ids are uuids filed under a domain directory, so they need the domain.
+    """
     domain, sep, task_id = spec.partition("/")
     return (domain, task_id) if sep else (None, spec)
 
@@ -79,7 +79,8 @@ def default_model(env_file: str) -> str:
     The value is handed to every run as MODEL_NAME, and each run's load_dotenv
     does not override an inherited variable -- so unless .env is read here, a
     MODEL_NAME set only in .env never takes effect (10-04/10-05 sweeps ran
-    Sonnet 5 while .env said Opus 5)."""
+    Sonnet 5 while .env said Opus 5).
+    """
     from dotenv import dotenv_values
     value = os.environ.get("MODEL_NAME") or dotenv_values(env_file).get("MODEL_NAME")
     return (value or "anthropic/claude-sonnet-5").strip().strip('"')
@@ -101,7 +102,7 @@ def task_cmd(python: str, runner: str, spec: str, run_name: str, args: argparse.
     return cmd
 
 
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("task_ids", nargs="+",
                     help="OSWorld task ids, e.g. 014 003 093; OSWorld 1.0 tasks as <domain>/<uuid>.")
@@ -151,12 +152,14 @@ def main() -> None:
     if args.proxy:
         from dotenv import dotenv_values
         # run_task_verified.py loads .env before DesktopEnv reads PROXY_CONFIG_FILE; check the same value.
-        configured = os.environ.get("PROXY_CONFIG_FILE") or dotenv_values(os.path.join(repo, ".env")).get("PROXY_CONFIG_FILE")
+        configured = (os.environ.get("PROXY_CONFIG_FILE")
+                      or dotenv_values(os.path.join(repo, ".env")).get("PROXY_CONFIG_FILE"))
         if configured:
             os.environ["PROXY_CONFIG_FILE"] = env["PROXY_CONFIG_FILE"] = configured
         problem = proxy_problem(task_cwd)
         if problem:
-            sys.exit(problem)
+            sys.stderr.write(f"{problem}\n")
+            return 1
 
     # One entry per run: the task id, plus _<tag> for a named sweep and _t<k> when repeating a task.
     def run_name(task_id: str, k: int) -> str:
@@ -167,8 +170,9 @@ def main() -> None:
     running: dict[str, tuple] = {}   # tid -> (task_id, proc, file, log_path, start)
     results: dict[str, tuple] = {}   # tid -> (score, duration_s, returncode)
 
-    print(f"[{_now()}] {len(pending)} runs, max-parallel={args.max_parallel}, "
-          f"model={args.model}", flush=True)
+    sys.stdout.write(f"[{_now()}] {len(pending)} runs, max-parallel={args.max_parallel}, "
+                     f"model={args.model}\n")
+    sys.stdout.flush()
     while pending or running:
         while pending and len(running) < args.max_parallel:
             # Never run two trials of one task at once: DesktopEnv keeps its
@@ -184,50 +188,59 @@ def main() -> None:
             cmd = task_cmd(python, runner, task_id, tid, args)
             proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=task_cwd)
             running[tid] = (task_id, proc, fh, log_path, time.time())
-            print(f"[{_now()}] launched task {tid} (pid {proc.pid}) -> {log_path}", flush=True)
+            sys.stdout.write(f"[{_now()}] launched task {tid} (pid {proc.pid}) -> {log_path}\n")
+            sys.stdout.flush()
 
-        for tid in [t for t, (_task, p, *_ ) in running.items() if p.poll() is not None]:
+        for tid in [t for t, (_task, p, *_) in running.items() if p.poll() is not None]:
             _task, proc, fh, log_path, start = running.pop(tid)
             fh.close()
             score, status = scrape_score(log_path), scrape_agent_status(log_path)
             dur = time.time() - start
             results[tid] = (score, dur, proc.returncode, status)
-            print(f"[{_now()}] done task {tid}: score={score} agent={status} ({dur / 60:.1f} min, "
-                  f"exit {proc.returncode})", flush=True)
+            sys.stdout.write(f"[{_now()}] done task {tid}: score={score} agent={status} ({dur / 60:.1f} min, "
+                             f"exit {proc.returncode})\n")
+            sys.stdout.flush()
 
         if pending or running:
             time.sleep(5)
 
-    print("\n=== scoreboard ===", flush=True)
+    sys.stdout.write("\n=== scoreboard ===\n")
+    sys.stdout.flush()
     for _task_id, tid in runs:
         score, dur, rc, status = results.get(tid, ("missing", 0.0, -1, None))
-        print(f"task {tid}: score={score}  agent={status}  ({dur / 60:.1f} min, exit {rc})", flush=True)
+        sys.stdout.write(f"task {tid}: score={score}  agent={status}  ({dur / 60:.1f} min, exit {rc})\n")
+        sys.stdout.flush()
     unscored = unscored_runs({tid: results.get(tid, ("missing",))[0] for _task, tid in runs})
     faulted = agent_faults({tid: results[tid][3] for _task, tid in runs
                             if tid in results and tid not in unscored})
     if unscored:
-        print(f"\n{len(unscored)} run(s) produced no score (setup failure or crash): {', '.join(unscored)}",
-              flush=True)
+        sys.stdout.write(f"\n{len(unscored)} run(s) produced no score (setup failure or crash): "
+                         f"{', '.join(unscored)}\n")
+        sys.stdout.flush()
     if faulted:
-        print(f"\n{len(faulted)} run(s) were scored but the agent did not finish normally; their score is "
-              "the VM as it was left, not the agent's answer: "
-              + ", ".join(f"{tid} ({status})" for tid, status in faulted.items()), flush=True)
+        sys.stdout.write(f"\n{len(faulted)} run(s) were scored but the agent did not finish normally; their score is "
+                         "the VM as it was left, not the agent's answer: "
+                         + ", ".join(f"{tid} ({status})" for tid, status in faulted.items()) + "\n")
+        sys.stdout.flush()
     if unscored or faulted:
-        sys.exit(1)
+        return 1
+    return 0
 
 
 def unscored_runs(scores: dict[str, str]) -> list[str]:
     """Runs whose log has no RESULT line. These are harness faults, not zeros: a
-    setup that dies before the agent starts must not pass for a finished sweep."""
+    setup that dies before the agent starts must not pass for a finished sweep.
+    """
     return [tid for tid, score in scores.items() if not re.fullmatch(r"[0-9.]+", score)]
 
 
 def agent_faults(statuses: dict[str, str | None]) -> dict[str, str]:
     """Scored runs whose agent crashed, timed out or stopped on an error. The VM is
     graded whatever happened to the agent, so these zeros are harness faults until
-    shown otherwise; averaging them in as capability failures understates the agent."""
+    shown otherwise; averaging them in as capability failures understates the agent.
+    """
     return {tid: status or "unknown" for tid, status in statuses.items() if status != "completed"}
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

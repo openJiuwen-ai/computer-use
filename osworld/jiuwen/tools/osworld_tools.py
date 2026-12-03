@@ -29,6 +29,7 @@ from openjiuwen.core.single_agent.skills.skill_manager import Skill
 # serves one on demand -- progressive disclosure, no extra rails.
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills")
 
+
 def _parse_skill(md_path: str) -> dict:
     """Return {'name', 'description', 'body'} for a SKILL.md, reading name and
     description from its YAML front matter (dir name is the fallback name)."""
@@ -69,7 +70,8 @@ def skill_body(md_path: str, eval_version: str = "v2") -> str:
     <eval_version>.md beside it when there is one. The addendum comes last so
     it can override the shared advice -- OSWorld 1.0 graders read the live app
     (e.g. export from the open GIMP window), so the "headless is easier"
-    advice that serves 2.x loses points there."""
+    advice that serves 2.x loses points there.
+    """
     body = _parse_skill(md_path)["body"]
     addendum = os.path.join(os.path.dirname(md_path), f"{eval_version}.md")
     if os.path.isfile(addendum):
@@ -81,7 +83,8 @@ def skill_body(md_path: str, eval_version: str = "v2") -> str:
 def skill_objects() -> List[Skill]:
     """``list_skills()`` as openjiuwen ``Skill`` records, for ListSkillTool's
     ``get_skills``. ``directory`` is the real skill directory, which need not
-    match ``name`` -- front matter may override the name."""
+    match ``name`` -- front matter may override the name.
+    """
     return [Skill(name=s["name"], description=s["description"], directory=Path(s["directory"]))
             for s in list_skills()]
 
@@ -118,7 +121,8 @@ def _kind_from_path(path: str) -> str:
 
 
 def _png_size(png: bytes) -> Tuple[int, int]:
-    return Image.open(io.BytesIO(png)).size
+    with Image.open(io.BytesIO(png)) as img:
+        return img.size
 
 
 def _scale_png(png: bytes, width: int) -> Tuple[bytes, int, int]:
@@ -224,7 +228,7 @@ def make_osworld_tools(controller: Any, image_width: int = 1280, settle_s: float
         None on success. These endpoints are the same ones DesktopEnv uses to
         configure a task; they act only inside the guest."""
         try:
-            resp = requests.post(controller.http_server + "/setup" + path, json=payload, timeout=timeout)
+            resp = requests.post(f"{controller.http_server}/setup{path}", json=payload, timeout=timeout)
         except Exception as exc:  # noqa: BLE001 - report to the model, do not break the loop
             return f"could not reach the guest: {exc}"
         if resp.status_code != 200:
@@ -241,7 +245,7 @@ def make_osworld_tools(controller: Any, image_width: int = 1280, settle_s: float
         """
         cmd = "xdotool getactivewindow getwindowname 2>/dev/null; echo '---'; wmctrl -lx 2>/dev/null"
         try:
-            resp = requests.post(controller.http_server + "/execute",
+            resp = requests.post(f"{controller.http_server}/execute",
                                  json={"command": ["bash", "-lc", cmd], "shell": False}, timeout=15)
         except Exception:  # noqa: BLE001 - verification is best-effort
             return None

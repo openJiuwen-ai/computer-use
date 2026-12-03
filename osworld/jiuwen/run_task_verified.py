@@ -25,7 +25,7 @@ sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERIFIED_ROOT = os.environ.get("OSWORLD_VERIFIED_ROOT", REPO_ROOT)  # this copy lives inside the Verified checkout
-sys.path.insert(0, VERIFIED_ROOT)
+sys.path[:0] = [VERIFIED_ROOT]
 
 from dotenv import load_dotenv
 
@@ -49,6 +49,10 @@ INFEASIBLE_MARKER = "infeasible.json"
 VERIFIED_VM_PASSWORD = "password"
 
 
+class AbortRun(Exception):
+    """A run that cannot go on; main() prints the message to stderr and exits 1."""
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task-id", required=True)
@@ -70,39 +74,47 @@ def parse_args() -> argparse.Namespace:
 
 async def run(args: argparse.Namespace) -> None:
     if not os.path.isfile(CUA_PYTHON):
-        raise SystemExit(f"{CUA_PYTHON} not found; create .venv-cua with agent-core-gh installed.")
+        raise AbortRun(f"{CUA_PYTHON} not found; create .venv-cua with agent-core-gh installed.")
     task_path = os.path.join(VERIFIED_ROOT, "evaluation_examples", "examples", args.domain, f"{args.task_id}.json")
     with open(task_path, encoding="utf-8") as f:
         example = json.load(f)
     instruction = example["instruction"]
-    print(f"Task {args.domain}/{args.task_id} (OSWorld-Verified): {instruction}", flush=True)
+    sys.stdout.write(f"Task {args.domain}/{args.task_id} (OSWorld-Verified): {instruction}\n")
+    sys.stdout.flush()
 
     if not ensure_kvm():
-        raise SystemExit("Aborting: /dev/kvm is not available to Docker.")
+        raise AbortRun("Aborting: /dev/kvm is not available to Docker.")
     # Verified's docker provider tests os.path.exists("/dev/kvm") on the HOST, which is never true on
     # Windows, so it runs QEMU without KVM (smoke 10-05: 4 min task -> 25 min). ensure_kvm() just
     # proved the Docker daemon has /dev/kvm; answer that one path accordingly, leave the checkout as is.
     _exists = os.path.exists
-    os.path.exists = lambda p: True if p == "/dev/kvm" else _exists(p)
+
+    def _exists_with_kvm(p):
+        return True if p == "/dev/kvm" else _exists(p)
+
+    os.path.exists = _exists_with_kvm
     # --proxy: tasks marked "proxy": true get the residential proxy from PROXY_CONFIG_FILE (tinyproxy in
     # the guest, Chrome started with --proxy-server); others run direct. Off, sites such as cars.com and
     # drugs.com refuse a datacenter IP (chrome 82279c77, b070486d).
     if args.proxy and proxy_problem(os.getcwd()):
-        raise SystemExit(proxy_problem(os.getcwd()))
+        raise AbortRun(proxy_problem(os.getcwd()))
     env = DesktopEnv(provider_name="docker", headless=True, action_space="pyautogui",
                      client_password=VERIFIED_VM_PASSWORD, enable_proxy=args.proxy)
     try:
-        print(f"Container up. server_port={env.server_port}", flush=True)
-        print(f"Watch it live at: http://localhost:{env.vnc_port}/vnc.html", flush=True)
+        sys.stdout.write(f"Container up. server_port={env.server_port}\n")
+        sys.stdout.flush()
+        sys.stdout.write(f"Watch it live at: http://localhost:{env.vnc_port}/vnc.html\n")
+        sys.stdout.flush()
         await asyncio.to_thread(env.reset, task_config=example)
-        print(f"Waiting {args.boot_wait_seconds:.0f}s for the guest desktop to settle...", flush=True)
+        sys.stdout.write(f"Waiting {args.boot_wait_seconds:.0f}s for the guest desktop to settle...\n")
+        sys.stdout.flush()
         time.sleep(args.boot_wait_seconds)
         # The Verified image lacks xdotool, which non-ASCII type_text runs on.
         still_missing = await asyncio.to_thread(ensure_guest_tools, Guest(f"http://localhost:{env.server_port}"),
                                                 VERIFIED_VM_PASSWORD)
         if still_missing:
-            raise SystemExit(f"Aborting: guest is missing {', '.join(still_missing)} after install; "
-                             "the cua tools cannot act without them.")
+            raise AbortRun(f"Aborting: guest is missing {', '.join(still_missing)} after install; "
+                           "the cua tools cannot act without them.")
 
         results_dir = os.path.join(REPO_ROOT, "results", "cua_bridge", args.run_name or args.task_id)
         os.makedirs(results_dir, exist_ok=True)
@@ -114,15 +126,19 @@ async def run(args: argparse.Namespace) -> None:
         status = await asyncio.to_thread(run_agent_child, args, env.server_port, instruction, results_dir,
                                          {"OSWORLD_CLIENT_PASSWORD": VERIFIED_VM_PASSWORD},
                                          env.chromium_port if args.browser_agent else 0)
-        print(f"Agent {status} after {time.monotonic() - started:.0f}s", flush=True)
+        sys.stdout.write(f"Agent {status} after {time.monotonic() - started:.0f}s\n")
+        sys.stdout.flush()
         declared_infeasible = os.path.isfile(marker)
         if declared_infeasible:
             env.step("FAIL", pause=0)
-            print("Agent declared the task infeasible; recorded FAIL.", flush=True)
+            sys.stdout.write("Agent declared the task infeasible; recorded FAIL.\n")
+            sys.stdout.flush()
 
-        print("Evaluating...", flush=True)
+        sys.stdout.write("Evaluating...\n")
+        sys.stdout.flush()
         score = await asyncio.to_thread(env.evaluate)
-        print(f"RESULT score={score} agent={status}", flush=True)
+        sys.stdout.write(f"RESULT score={score} agent={status}\n")
+        sys.stdout.flush()
         save_run_record(results_dir, env, args, {"score": score, "agent_status": status,
                                                  "agent_seconds": round(time.monotonic() - started),
                                                  "declared_infeasible": declared_infeasible,
@@ -131,9 +147,14 @@ async def run(args: argparse.Namespace) -> None:
         env.close()
 
 
-def main() -> None:
-    asyncio.run(run(parse_args()))
+def main() -> int:
+    try:
+        asyncio.run(run(parse_args()))
+    except AbortRun as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

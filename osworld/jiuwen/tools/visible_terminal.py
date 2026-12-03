@@ -63,7 +63,8 @@ class TerminalResult:
 
 def clean_log(raw: str) -> str:
     """The command's output from the session log, read from just before Enter:
-    escape codes, the Enter's own line break and the trailing prompt removed."""
+    escape codes, the Enter's own line break and the trailing prompt removed.
+    """
     lines = _ANSI_RE.sub("", raw).replace("\r", "").split("\n")
     if lines and not lines[0].strip():
         lines.pop(0)
@@ -74,7 +75,8 @@ def clean_log(raw: str) -> str:
 
 class VisibleTerminal:
     """One per agent run. ``sh`` runs a hidden script in the VM and returns stdout
-    (raising on a non-zero exit), i.e. ``cua_bridge.desktop.Guest.sh``."""
+    (raising on a non-zero exit), i.e. ``cua_bridge.desktop.Guest.sh``.
+    """
 
     def __init__(self, sh: Callable[..., str], sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:

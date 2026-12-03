@@ -21,11 +21,12 @@ import asyncio
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.harness.tools.cua import desktop_tools
 
-OBSERVED_ACTIONS = frozenset({"click", "double_click", "triple_click", "right_click", "type_text", "press_key", "hotkey", "scroll",
-                              "drag"})
+OBSERVED_ACTIONS = frozenset({"click", "double_click", "triple_click", "right_click", "type_text", "press_key",
+                              "hotkey", "scroll", "drag"})
 
 AUTO_OBSERVE_PROMPT = (
-    "\n\nAfter each click, double_click, triple_click, right_click, type_text, press_key, hotkey, scroll or drag on a window, "
+    "\n\nAfter each click, double_click, triple_click, right_click, type_text, press_key, hotkey, scroll or drag on a "
+    "window, "
     "its result already holds a fresh screenshot of that window, in the same pixel frame as get_window_state: read "
     "the outcome from it and plan the next action from it. Call get_window_state only when you switch to another "
     "window, or when you have waited for something to load."
@@ -45,6 +46,7 @@ def install_auto_observe(settle_s: float = 0.8) -> None:
             # action will, since a menu or dialog the action opens can be frontmost afterwards. Skipping the
             # picture here broke the prompt's promise of one and ended calc 035f41ba (calc1027) half done.
             try:
+                # pylint: disable-next=protected-access
                 args["window_id"] = self._desktop.window(args["pid"], None).window_id
             except Exception:  # noqa: BLE001 - the action reports a bad pid itself
                 pass
@@ -55,6 +57,7 @@ def install_auto_observe(settle_s: float = 0.8) -> None:
             return out
         await asyncio.sleep(settle_s)
         try:
+            # pylint: disable-next=protected-access
             shot = await asyncio.to_thread(desktop_tools._get_window_state, self._desktop,
                                            {"pid": args["pid"], "window_id": args["window_id"]})
         except Exception as exc:  # noqa: BLE001 - the action itself succeeded; say why there is no picture

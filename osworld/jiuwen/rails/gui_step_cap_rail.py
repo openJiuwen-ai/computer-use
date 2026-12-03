@@ -22,8 +22,9 @@ from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRa
 from jiuwen.rails.autosave_rail import short_tool_name
 from jiuwen.rails.transient import add_reminder, strip_reminders
 
-GUI_ACTION_TOOLS = frozenset({"click", "double_click", "triple_click", "right_click", "type_text", "press_key", "hotkey", "scroll",
-                              "drag", "move_cursor", "launch_app", "bring_to_front", "close_window"})
+GUI_ACTION_TOOLS = frozenset({"click", "double_click", "triple_click", "right_click", "type_text", "press_key",
+                              "hotkey", "scroll", "drag", "move_cursor", "launch_app", "bring_to_front",
+                              "close_window"})
 
 BUDGET_PROMPT = (
     "\n\nYou have a budget of {limit} GUI actions for this task: each click, double_click, triple_click, right_click, "

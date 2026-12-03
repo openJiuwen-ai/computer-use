@@ -315,7 +315,7 @@ class OSWorldGrepTool(GrepTool):
             return line
         base = base_path.rstrip("/")
         if base and base != "." and file_path.startswith(base + "/"):
-            relative_path = file_path[len(base) + 1 :]
+            relative_path = file_path[len(base) + 1:]
         else:
             relative_path = posixpath.relpath(file_path, base or ".")
             if relative_path.startswith("../"):
@@ -324,7 +324,7 @@ class OSWorldGrepTool(GrepTool):
             return relative_path
         prefix = file_path + ":"
         if line.startswith(prefix):
-            return relative_path + ":" + line[len(prefix) :]
+            return relative_path + ":" + line[len(prefix):]
         return line
 
     def _build_structured_output(

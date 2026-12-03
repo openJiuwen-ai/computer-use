@@ -103,4 +103,4 @@ def inspect_image(path=""):
 # Under python -c in the guest, __name__ is "__main__" but argv is ['-c'], so
 # the tool's appended print(...) runs, not this local-check entry point.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    print(inspect_image(sys.argv[1]))
+    sys.stdout.write(inspect_image(sys.argv[1]) + "\n")

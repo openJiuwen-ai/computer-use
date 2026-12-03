@@ -43,7 +43,7 @@ def _try_parse(value: str) -> object:
         return value
     try:
         return json.loads(stripped)
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         pass
     try:
         return ast.literal_eval(stripped)
@@ -114,15 +114,17 @@ def _write_trajectory_files(messages: list, dest_path: str, *, quiet: bool = Fal
         for message in messages:
             f.write(json.dumps(message.model_dump(), ensure_ascii=False, default=str) + "\n")
     if not quiet:
-        print(f"Trajectory written to {dest_path} ({len(messages)} messages).", flush=True)
+        sys.stdout.write(f"Trajectory written to {dest_path} ({len(messages)} messages).\n")
+        sys.stdout.flush()
 
     try:
         pretty_path = convert(Path(dest_path))
     except Exception as exc:  # noqa: BLE001 - the raw dump above already succeeded; don't fail the run over this
-        print(f"_write_trajectory_files: could not write pretty trajectory: {exc}", file=sys.stderr)
+        sys.stderr.write(f"_write_trajectory_files: could not write pretty trajectory: {exc}\n")
         return
     if not quiet:
-        print(f"Pretty trajectory written to {pretty_path}.", flush=True)
+        sys.stdout.write(f"Pretty trajectory written to {pretty_path}.\n")
+        sys.stdout.flush()
 
 
 def dump_trajectory(agent, dest_path: str, session_id: str) -> None:
@@ -150,7 +152,7 @@ def dump_trajectory(agent, dest_path: str, session_id: str) -> None:
     try:
         messages = agent.get_current_context(session_id=session_id)
     except Exception as exc:  # noqa: BLE001 - never let trajectory dumping break a real run
-        print(f"dump_trajectory: could not read agent context: {exc}", file=sys.stderr)
+        sys.stderr.write(f"dump_trajectory: could not read agent context: {exc}\n")
         return
     _write_trajectory_files(messages, dest_path)
 
@@ -186,7 +188,7 @@ class TrajectoryStreamRail(AgentRail):
         try:
             messages = self.agent.get_current_context(session_id=ctx.session.get_session_id())
         except Exception as exc:  # noqa: BLE001 - never let a snapshot break the actual run
-            print(f"TrajectoryStreamRail: could not read agent context: {exc}", file=sys.stderr)
+            sys.stderr.write(f"TrajectoryStreamRail: could not read agent context: {exc}\n")
             return
         _write_trajectory_files(messages, self._dest_path, quiet=True)
 
@@ -210,7 +212,7 @@ def main() -> None:
     args = parser.parse_args()
 
     dest = convert(args.trajectory, args.output)
-    print(f"Wrote pretty trajectory to {dest}")
+    sys.stdout.write(f"Wrote pretty trajectory to {dest}\n")
 
 
 if __name__ == "__main__":

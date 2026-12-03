@@ -39,22 +39,22 @@ def main() -> int:
     args = ap.parse_args()
     runs = load(args.roots, args.tag)
     if not runs:
-        print("no runs found")
+        sys.stdout.write("no runs found\n")
         return 1
     groups: dict[str, list[str]] = defaultdict(list)
     for run, settings in runs.items():
         groups[settings["fingerprint"] if settings else "(no settings)"].append(run)
     for fp, members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-        print(f"{fp}  {len(members):4d} runs  e.g. {members[0]}")
+        sys.stdout.write(f"{fp}  {len(members):4d} runs  e.g. {members[0]}\n")
     if len(groups) == 1 and "(no settings)" not in groups:
-        print("one configuration")
+        sys.stdout.write("one configuration\n")
         return 0
     examples = {fp: runs[members[0]] for fp, members in groups.items() if runs[members[0]]}
     keys = sorted({k for s in examples.values() for k in s} - {"fingerprint"})
     for key in keys:
         values = {fp: s.get(key) for fp, s in examples.items()}
         if len({json.dumps(v, sort_keys=True) for v in values.values()}) > 1:
-            print(f"differs: {key}: " + "; ".join(f"{fp}={v!r}" for fp, v in values.items()))
+            sys.stdout.write(f"differs: {key}: " + "; ".join(f"{fp}={v!r}" for fp, v in values.items()) + "\n")
     return 1
 
 

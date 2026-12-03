@@ -13,6 +13,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 from desktop_env.desktop_env import DesktopEnv
@@ -21,7 +22,8 @@ from jiuwen.benchmark_integrity import benchmark_integrity_enabled
 from jiuwen.run_switches import switch_values, switch_flags
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CUA_PYTHON = os.path.join(REPO_ROOT, ".venv-cua", *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
+CUA_PYTHON = os.path.join(REPO_ROOT, ".venv-cua",
+                          *(("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")))
 CHILD = os.path.join(REPO_ROOT, "jiuwen", "openjiuwen_agent.py")
 
 
@@ -44,7 +46,8 @@ def run_agent_child(args: argparse.Namespace, server_port: int, instruction: str
         cmd.append("--completion-confirmation")
     cmd += switch_flags(args)
     log_path = os.path.join(results_dir, "agent.log")
-    print(f"Agent log: {log_path}", flush=True)
+    sys.stdout.write(f"Agent log: {log_path}\n")
+    sys.stdout.flush()
     if chromium_port:
         # openjiuwen opens <cwd>/logs/browser_agent.log with mode "w", so parallel
         # runs overwrite each other's per-step browser trace; keep one per run.
@@ -59,7 +62,8 @@ def run_agent_child(args: argparse.Namespace, server_port: int, instruction: str
         except subprocess.TimeoutExpired:
             # Kill the whole process tree, not just the child.
             if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
+                subprocess.run([shutil.which("taskkill") or "taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               capture_output=True)
             else:
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
@@ -69,10 +73,14 @@ def run_agent_child(args: argparse.Namespace, server_port: int, instruction: str
     return "completed" if code == 0 else f"failed (exit {code})"
 
 
+class MissingEnvError(RuntimeError):
+    """A required environment variable is unset; a runner's entry point reports it and exits 1."""
+
+
 def require_env(name: str) -> str:
     value = os.environ.get(name)
     if not value:
-        raise SystemExit(f"{name} is not set. Add it to .env (see jiuwen/docs/JIUWEN_SETUP.md).")
+        raise MissingEnvError(f"{name} is not set. Add it to .env (see jiuwen/docs/JIUWEN_SETUP.md).")
     return value
 
 
@@ -109,7 +117,8 @@ def save_run_record(results_dir: str, env: DesktopEnv, args: argparse.Namespace,
     env.cache_dir (get_vm_file writes there), so a failed run can be diagnosed
     by opening the artifact the evaluator actually scored instead of inferring
     it from screenshots. We copy rather than re-fetch: nothing extra is asked of
-    the guest, and the container is about to be destroyed."""
+    the guest, and the container is about to be destroyed.
+    """
     os.makedirs(results_dir, exist_ok=True)
     record = {"task_id": args.task_id, "eval_version": args.eval_version,
               "browser_agent": getattr(args, "browser_agent", False),
@@ -124,16 +133,20 @@ def save_run_record(results_dir: str, env: DesktopEnv, args: argparse.Namespace,
         with open(os.path.join(results_dir, "result.json"), "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2, default=str)
     except Exception as exc:  # noqa: BLE001 - never fail a finished run over bookkeeping
-        print(f"WARNING: could not write result.json: {exc}", flush=True)
+        sys.stdout.write(f"WARNING: could not write result.json: {exc}\n")
+        sys.stdout.flush()
 
     cache_dir = getattr(env, "cache_dir", None)
     if not cache_dir or not os.path.isdir(cache_dir):
-        print("WARNING: no cache_dir to copy artifacts from", flush=True)
+        sys.stdout.write("WARNING: no cache_dir to copy artifacts from\n")
+        sys.stdout.flush()
         return
     dest = os.path.join(results_dir, "artifacts")
     try:
         shutil.rmtree(dest, ignore_errors=True)
         shutil.copytree(cache_dir, dest)
-        print(f"Artifacts saved to {dest}", flush=True)
+        sys.stdout.write(f"Artifacts saved to {dest}\n")
+        sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001
-        print(f"WARNING: could not copy artifacts: {exc}", flush=True)
+        sys.stdout.write(f"WARNING: could not copy artifacts: {exc}\n")
+        sys.stdout.flush()

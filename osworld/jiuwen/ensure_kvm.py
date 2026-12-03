@@ -39,15 +39,19 @@ def ensure_kvm() -> bool:
     if os.name != "nt":
         return True
     if _kvm_present():
-        print("[kvm] /dev/kvm present", flush=True)
+        sys.stdout.write("[kvm] /dev/kvm present\n")
+        sys.stdout.flush()
         return True
-    print("[kvm] /dev/kvm missing in the docker-desktop VM; loading the kvm module...", flush=True)
+    sys.stdout.write("[kvm] /dev/kvm missing in the docker-desktop VM; loading the kvm module...\n")
+    sys.stdout.flush()
     _wsl("sh", "-c", "modprobe kvm_intel || modprobe kvm_amd", root=True)
     if _kvm_present():
-        print("[kvm] /dev/kvm loaded", flush=True)
+        sys.stdout.write("[kvm] /dev/kvm loaded\n")
+        sys.stdout.flush()
         return True
-    print("[kvm] ERROR: /dev/kvm still missing. Is Docker Desktop running? Try: "
-          "wsl -d docker-desktop -u root -e modprobe kvm_intel", flush=True)
+    sys.stdout.write("[kvm] ERROR: /dev/kvm still missing. Is Docker Desktop running? Try: "
+                     "wsl -d docker-desktop -u root -e modprobe kvm_intel\n")
+    sys.stdout.flush()
     return False
 
 

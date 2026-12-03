@@ -18,7 +18,7 @@ import sys
 import zipfile
 import xml.etree.ElementTree as ET
 
-w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 RELS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
@@ -73,55 +73,57 @@ def read_rels(z, rels_path):
 
 def _bool_prop(rpr, tag):
     # <w:b/>, <w:i/> etc.: present => yes unless w:val is 0/false; absent => inherit.
-    el = rpr.find(_q(w, tag))
+    el = rpr.find(_q(W, tag))
     if el is None:
         return "inherit"
-    val = el.get(_q(w, "val"))
+    val = el.get(_q(W, "val"))
     return "no" if val in ("0", "false", "off") else "yes"
 
 
 def run_style(rpr, link):
     if rpr is None:
-        return ("inherit", "inherit", "inherit", "inherit", "inherit", "inherit", link)
-    rfonts = rpr.find(_q(w, "rFonts"))
+        inherited = ("inherit", "inherit", "inherit", "inherit", "inherit", "inherit", link)
+        return inherited
+    rfonts = rpr.find(_q(W, "rFonts"))
     font = "inherit"
     if rfonts is not None:
-        font = rfonts.get(_q(w, "ascii")) or rfonts.get(_q(w, "hAnsi")) or "inherit"
-    sz = rpr.find(_q(w, "sz"))
+        font = rfonts.get(_q(W, "ascii")) or rfonts.get(_q(W, "hAnsi")) or "inherit"
+    sz = rpr.find(_q(W, "sz"))
     size = "inherit"
-    if sz is not None and sz.get(_q(w, "val")):
+    if sz is not None and sz.get(_q(W, "val")):
         try:
-            size = "%gpt" % (int(sz.get(_q(w, "val"))) / 2.0)
+            size = "%gpt" % (int(sz.get(_q(W, "val"))) / 2.0)
         except (TypeError, ValueError):
             size = "inherit"
-    clr = rpr.find(_q(w, "color"))
-    color = clr.get(_q(w, "val")) if clr is not None and clr.get(_q(w, "val")) else "inherit"
+    clr = rpr.find(_q(W, "color"))
+    color = clr.get(_q(W, "val")) if clr is not None and clr.get(_q(W, "val")) else "inherit"
     bold = _bool_prop(rpr, "b")
     italic = _bool_prop(rpr, "i")
-    u = rpr.find(_q(w, "u"))
+    u = rpr.find(_q(W, "u"))
     if u is None:
         underline = "inherit"
     else:
-        uval = u.get(_q(w, "val"))
+        uval = u.get(_q(W, "val"))
         underline = "no" if uval == "none" else (uval or "yes")
-    return (font, size, color, bold, italic, underline, link)
+    style = (font, size, color, bold, italic, underline, link)
+    return style
 
 
 def run_text(r):
     parts = []
     for node in r.iter():
-        if node.tag == _q(w, "t"):
+        if node.tag == _q(W, "t"):
             parts.append(node.text or "")
-        elif node.tag == _q(w, "tab"):
+        elif node.tag == _q(W, "tab"):
             parts.append("\t")
-        elif node.tag in (_q(w, "br"), _q(w, "cr")):
+        elif node.tag in (_q(W, "br"), _q(W, "cr")):
             parts.append(" ")
     return "".join(parts)
 
 
 def cell_text(tc):
     parts = []
-    for t in tc.iter(_q(w, "t")):
+    for t in tc.iter(_q(W, "t")):
         parts.append(t.text or "")
     return "".join(parts)
 
@@ -132,37 +134,37 @@ def _snip(text, n=60):
 
 
 def describe_paragraph(p, n, rels, out):
-    ppr = p.find(_q(w, "pPr"))
+    ppr = p.find(_q(W, "pPr"))
     style, align, numbering = "Normal", "left", False
     if ppr is not None:
-        pstyle = ppr.find(_q(w, "pStyle"))
-        if pstyle is not None and pstyle.get(_q(w, "val")):
-            style = pstyle.get(_q(w, "val"))
-        jc = ppr.find(_q(w, "jc"))
-        if jc is not None and jc.get(_q(w, "val")):
-            align = jc.get(_q(w, "val"))
-        if ppr.find(_q(w, "numPr")) is not None:
+        pstyle = ppr.find(_q(W, "pStyle"))
+        if pstyle is not None and pstyle.get(_q(W, "val")):
+            style = pstyle.get(_q(W, "val"))
+        jc = ppr.find(_q(W, "jc"))
+        if jc is not None and jc.get(_q(W, "val")):
+            align = jc.get(_q(W, "val"))
+        if ppr.find(_q(W, "numPr")) is not None:
             numbering = True
     out.append("paragraph %d: style=%s align=%s%s"
                % (n, style, align, " numbering=list" if numbering else ""))
     styles, order = {}, []
     for node in p:
         runs = []
-        if node.tag == _q(w, "r"):
+        if node.tag == _q(W, "r"):
             runs.append((node, None))
-        elif node.tag == _q(w, "hyperlink"):
+        elif node.tag == _q(W, "hyperlink"):
             rid = node.get(_q(R, "id"))
             if rid:
                 target = rels.get(rid, ("<missing rel %s>" % rid,))[0]
             else:
                 target = "<no target>"
-            for r in node.findall(_q(w, "r")):
+            for r in node.findall(_q(W, "r")):
                 runs.append((r, target))
         for r, link in runs:
             text = run_text(r)
             if not text.strip():
                 continue
-            key = run_style(r.find(_q(w, "rPr")), link)
+            key = run_style(r.find(_q(W, "rPr")), link)
             if key not in styles:
                 styles[key] = []
                 order.append(key)
@@ -178,16 +180,16 @@ def describe_paragraph(p, n, rels, out):
 
 
 def describe_table(tbl, para_no, out):
-    rows = tbl.findall(_q(w, "tr"))
-    grid = tbl.find(_q(w, "tblGrid"))
-    if grid is not None and grid.findall(_q(w, "gridCol")):
-        cols = len(grid.findall(_q(w, "gridCol")))
+    rows = tbl.findall(_q(W, "tr"))
+    grid = tbl.find(_q(W, "tblGrid"))
+    if grid is not None and grid.findall(_q(W, "gridCol")):
+        cols = len(grid.findall(_q(W, "gridCol")))
     else:
-        cols = max((len(r.findall(_q(w, "tc"))) for r in rows), default=0)
+        cols = max((len(r.findall(_q(W, "tc"))) for r in rows), default=0)
     out.append("table @para%d: %d rows x %d cols" % (para_no, len(rows), cols))
     shown = 0
     for r in rows:
-        for tc in r.findall(_q(w, "tc")):
+        for tc in r.findall(_q(W, "tc")):
             if shown >= 8:
                 out.append("    ...(more cells)")
                 return
@@ -204,11 +206,11 @@ def inspect_docx(path="", paragraphs=""):
         except (KeyError, ET.ParseError) as e:
             return ("cannot read word/document.xml: %s" % e)
         rels = read_rels(z, "word/_rels/document.xml.rels")
-        body = root.find(_q(w, "body"))
+        body = root.find(_q(W, "body"))
         if body is None:
             return ("%s: no <w:body> found" % path)
         children = list(body)
-        total_paras = sum(1 for c in children if c.tag == _q(w, "p"))
+        total_paras = sum(1 for c in children if c.tag == _q(W, "p"))
         chosen = parse_selection(paragraphs, total_paras)
         more = 0
         if len(chosen) > 200:
@@ -221,18 +223,18 @@ def inspect_docx(path="", paragraphs=""):
                       else ",".join(str(i) for i in chosen)))
         para_no = 0
         for c in children:
-            if c.tag == _q(w, "p"):
+            if c.tag == _q(W, "p"):
                 para_no += 1
                 if para_no in chosen_set:
                     describe_paragraph(c, para_no, rels, out)
-            elif c.tag == _q(w, "tbl"):
+            elif c.tag == _q(W, "tbl"):
                 describe_table(c, para_no, out)
         if more:
             out.append("...(%d more paragraphs)" % more)
         names = z.namelist()
         headers = [n for n in names if re.match(r"word/header\d*\.xml$", n)]
         footers = [n for n in names if re.match(r"word/footer\d*\.xml$", n)]
-        sections = len(list(root.iter(_q(w, "sectPr"))))
+        sections = len(list(root.iter(_q(W, "sectPr"))))
         out.append("headers: %d, footers: %d, sections: %d"
                    % (len(headers), len(footers), sections))
     # ASCII-safe: the guest's stdout encoding is not under our control and
@@ -244,4 +246,4 @@ def inspect_docx(path="", paragraphs=""):
 # python -c, __name__ is also "__main__" but argv is just ['-c'], so the
 # tool's appended print(...) call is the one that runs.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    print(inspect_docx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))
+    sys.stdout.write(inspect_docx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "") + "\n")

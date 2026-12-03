@@ -109,7 +109,8 @@ def shape_geometry(sp, slide=None):
 
 def run_style(rpr, rels):
     if rpr is None:
-        return ("inherit", "inherit", "inherit", "inherit", "inherit", None)
+        inherited = ("inherit", "inherit", "inherit", "inherit", "inherit", None)
+        return inherited
     latin = rpr.find(_q(A, "latin"))
     font = latin.get("typeface") if latin is not None else "inherit"
     size = ("%gpt" % (int(rpr.get("sz")) / 100.0)) if rpr.get("sz") else "inherit"
@@ -129,7 +130,8 @@ def run_style(rpr, rels):
     if hl is not None:
         rid = hl.get(_q(R, "id"))
         link = rels.get(rid, ("<missing rel %s>" % rid,))[0] if rid else "<no target>"
-    return (font, size, color, bold, underline, link)
+    style = (font, size, color, bold, underline, link)
+    return style
 
 
 def paragraph_bullet(ppr):
@@ -239,9 +241,9 @@ def inspect_pptx(path="", slides=""):
             part = parts[idx - 1]
             rels = read_rels(z, part.replace("slides/", "slides/_rels/") + ".rels")
             root = ET.fromstring(z.read(part))
-            spTree = root.find(".//%s" % _q(P, "spTree"))
-            out.append("slide %d: %d shapes" % (idx, len([c for c in spTree if c.tag in SHAPE_TAGS])))
-            slidenum = describe_shapes(spTree, rels, slide, out, "  ")
+            sp_tree = root.find(".//%s" % _q(P, "spTree"))
+            out.append("slide %d: %d shapes" % (idx, len([c for c in sp_tree if c.tag in SHAPE_TAGS])))
+            slidenum = describe_shapes(sp_tree, rels, slide, out, "  ")
             out.append("  slide number field: %s" % ("yes" if slidenum else "no"))
     # ASCII-safe: the guest's stdout encoding is not under our control and
     # decks contain math glyphs; the text snippets are only locators.
@@ -252,4 +254,4 @@ def inspect_pptx(path="", slides=""):
 # python -c, __name__ is also "__main__" but argv is just ['-c'], so the
 # tool's appended print(...) call is the one that runs.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    print(inspect_pptx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))
+    sys.stdout.write(inspect_pptx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "") + "\n")

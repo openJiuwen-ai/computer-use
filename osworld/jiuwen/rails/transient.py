@@ -2,10 +2,11 @@
 model call, popped right after it.
 
 This is jiuwen-terminal-bench's runtime_budget_rail pattern; AutosaveReminderRail
-is its only user here. The message carries two metadata flags: ``transient`` (the Anthropic client anchors its prompt-cache breakpoint
-on the last *non*-transient message, so the stable prefix keeps caching) and
-``osworld_reminder`` (ours, so stripping never touches a message another rail
-added -- the cua rails inject user messages of their own).
+is its only user here. The message carries two metadata flags: ``transient`` (the
+Anthropic client anchors its prompt-cache breakpoint on the last *non*-transient
+message, so the stable prefix keeps caching) and ``osworld_reminder`` (ours, so
+stripping never touches a message another rail added -- the cua rails inject
+user messages of their own).
 
 If two reminder rails are ever on one agent, they cannot each pop only their
 own message: after_model_call

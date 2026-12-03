@@ -104,8 +104,8 @@ class OSWorldBackend:
         if region is None:
             return png
         left, top, width, height = region
-        image = Image.open(io.BytesIO(png))
-        crop = image.crop((left, top, left + width, top + height))
+        with Image.open(io.BytesIO(png)) as image:
+            crop = image.crop((left, top, left + width, top + height))
         buf = io.BytesIO()
         crop.save(buf, format="PNG")
         return buf.getvalue()
@@ -204,6 +204,7 @@ def install_osworld_backend(server: str, *, keep_dialog_focus: bool = False) -> 
                                "the OSWorld backend cannot be installed")
     backend = OSWorldBackend(server, keep_dialog_focus=keep_dialog_focus)
     base_desktop = desktop_tools.CuaDesktop
+    # pylint: disable-next=protected-access
     original_launch_argv = getattr(desktop_tools._launch_argv, "__wrapped__", desktop_tools._launch_argv)
 
     class OSWorldCuaDesktop(base_desktop):
@@ -225,6 +226,7 @@ def install_osworld_backend(server: str, *, keep_dialog_focus: bool = False) -> 
 
     launch_argv.__wrapped__ = original_launch_argv
     cua_agent.CuaDesktop = OSWorldCuaDesktop
+    # pylint: disable-next=protected-access
     desktop_tools._launch_argv = launch_argv
     return backend
 

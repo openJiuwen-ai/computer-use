@@ -27,7 +27,8 @@ class Guest:
 
     def sh(self, script: str, timeout: int = 30) -> str:
         """Run a bash script in the VM with DISPLAY set; return stdout.
-        Raises on transport failure or a non-zero exit."""
+        Raises on transport failure or a non-zero exit.
+        """
         payload = {"command": ["bash", "-c", "export DISPLAY=:0\n" + script], "shell": False, "timeout": timeout}
         resp = requests.post(f"{self.http_server}/execute", json=payload, timeout=timeout + _HTTP_GRACE_SECONDS)
         try:
@@ -100,11 +101,11 @@ def parse_windows(raw: str) -> List[Window]:
     for z, section in enumerate(raw.split("@@WIN ")[1:]):
         head, _, body = section.partition("\n")
 
-        def num(pattern: str, default: int = 0) -> int:
+        def num(pattern: str, default: int = 0, body: str = body) -> int:
             m = re.search(pattern, body, re.M)
             return int(m.group(1)) if m else default
 
-        def prop_str(name: str) -> Optional[str]:
+        def prop_str(name: str, body: str = body) -> Optional[str]:
             m = re.search(rf"^{name}\([^)]*\) = {_XPROP_STR_RE}", body, re.M)
             return _unescape(m.group(1)) if m else None
 

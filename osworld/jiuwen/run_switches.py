@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 from importlib import metadata
 
@@ -43,7 +44,8 @@ def add_switches(parser: argparse.ArgumentParser) -> None:
 
 def switch_flags(args: argparse.Namespace) -> list[str]:
     """Every switch spelled out, so a child process gets this run's values and not its own defaults.
-    A namespace without a switch has its default."""
+    A namespace without a switch has its default.
+    """
     return [f"--{name}" if getattr(args, _attr(name), default) else f"--no-{name}"
             for name, (default, _) in SWITCHES.items()]
 
@@ -87,8 +89,8 @@ def code_versions(repo_root: str) -> dict:
     """This checkout's commit (and whether tracked files differ from it) and the installed openjiuwen's commit."""
     def git(*argv: str) -> str:
         try:
-            return subprocess.run(["git", "-C", repo_root, *argv], capture_output=True, text=True,
-                                  timeout=20).stdout.strip()
+            return subprocess.run([shutil.which("git") or "git", "-C", repo_root, *argv], capture_output=True,
+                                  text=True, timeout=20).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
 

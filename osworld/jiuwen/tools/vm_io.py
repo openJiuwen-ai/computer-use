@@ -47,7 +47,8 @@ async def _run_first_success(
         last_res = res
         if res.return_code == 0:
             return res, cmd
-    assert last_res is not None
+    if last_res is None:
+        raise AssertionError("no command was run")
     return last_res, last_cmd
 
 

@@ -87,7 +87,8 @@ Work in this order:
    says. Look at the open windows and on disk; note exact paths and window titles. Use file_type on any
    input file: trust what its bytes say over its name and over an application's error message. With probe_bash,
    check each name the task depends on with one command: a shell variable or placeholder (`echo "$name"`), a
-   user (`getent passwd NAME`), a file (`ls`), a device (`ls /sys/class/<subsystem>`). A reference that resolves to nothing makes
+   user (`getent passwd NAME`), a file (`ls`), a device (`ls /sys/class/<subsystem>`). A reference that resolves to \
+nothing makes
    the task infeasible; do not guess which similar thing was meant.
 4. Read the task's constraints ("only", "without", "using X", "in <app>", "do not ...") and decide
    feasibility by the rules of this environment below (rules 2 and 3).
@@ -147,8 +148,8 @@ class GateResult:
                     "file, look in its menus and dialogs). If the blocker holds, call declare_infeasible; if the "
                     "application can do it after all, do the task, following the notes.")
         else:
-            lead = ("The rules quoted under Skill basis are binding where their conditions hold. Probe evidence is what the check saw before you "
-                    "started; Feasibility is its verdict.")
+            lead = ("The rules quoted under Skill basis are binding where their conditions hold. Probe evidence is "
+                    "what the check saw before you started; Feasibility is its verdict.")
         return f"{instruction}\n\n## Notes from a read-only pre-task check\n{lead}\n\n{self.notes}"
 
 
@@ -261,7 +262,8 @@ def make_file_type_tool(execution_env):
 
 def make_probe_bash_tool(execution_env):
     """A shell on the guest that no window shows (bash types into the visible terminal, whose history some
-    tasks grade); for the binding gate's probes."""
+    tasks grade); for the binding gate's probes.
+    """
 
     @tool(name="probe_bash",
           description="Run a shell command on the VM out of sight and return its output, for looking only "
@@ -275,7 +277,8 @@ def make_probe_bash_tool(execution_env):
 
 def make_select_skills_tool(selected: List[str], eval_version: str):
     """select_skills: the gate's way to load skills, as Intelligence-Indeed's gate does. Names that are not
-    skills are ignored; when none of the first call's names is a skill, every skill is loaded."""
+    skills are ignored; when none of the first call's names is a skill, every skill is loaded.
+    """
 
     @tool(name="select_skills",
           description="Load the full guidance of the named skills (names from the Skill Index), e.g. "
@@ -328,7 +331,8 @@ async def run_gate(model, instruction: str, *, tools: list, rails: list, env_blo
         gate = _parse_result(await Runner.run_agent(agent, {"query": f"TASK: {instruction}"}, session=session_id))
         if gate.verdict is None:
             log("Gate ended without a verdict; asking it to answer from what it found")
-            gate = _parse_result(await Runner.run_agent(agent, {"query": f"TASK: {instruction}\n\n{GATE_FINAL_ASK}"}, session=session_id))
+            gate = _parse_result(await Runner.run_agent(agent, {"query": f"TASK: {instruction}\n\n{GATE_FINAL_ASK}"},
+                                                        session=session_id))
     finally:
         dump_trajectory(agent, os.path.join(results_dir, "gate_trajectory.jsonl"), session_id)
     # The skills the gate loaded; else the SKILLS line; else every skill, as Intelligence-Indeed falls back.

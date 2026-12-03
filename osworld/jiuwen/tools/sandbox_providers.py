@@ -166,7 +166,7 @@ def _select_lines(
         start, end = line_range
         if start <= 0 or end <= 0 or start > end:
             return ""
-        return "".join(lines[start - 1 : end])
+        return "".join(lines[start - 1:end])
     return text
 
 
@@ -184,7 +184,8 @@ async def _run_first_success(
         last_res = res
         if res.return_code == 0:
             return res, cmd
-    assert last_res is not None
+    if last_res is None:
+        raise AssertionError("no command was run")
     return last_res, last_cmd
 
 
@@ -239,7 +240,8 @@ def _build_write_payload_commands(
     )
     py_cmd = (
         f"python3 -c {shlex.quote(py_code)} "
-        f"{path_q} {'1' if append else '0'} {create_flag} {shlex.quote(permissions or '')} {shlex.quote(b64 if staged_b64_path is None else '@' + staged_b64_path)}"
+        f"{path_q} {'1' if append else '0'} {create_flag} {shlex.quote(permissions or '')} "
+        f"{shlex.quote(b64 if staged_b64_path is None else '@' + staged_b64_path)}"
     )
     return [shell_cmd, py_cmd]
 

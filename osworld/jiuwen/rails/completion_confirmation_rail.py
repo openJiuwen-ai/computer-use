@@ -84,10 +84,14 @@ _REVIEWER_REASONING_TOKENS = 2048
 
 _MULTI_PERSPECTIVE_CHECKLIST = (
     "[!] Completion checklist\n"
-    "- Does the result meet every requirement in the original task, including exact names, values, formats and locations? [TODO/DONE]\n"
-    "- Is the result saved where the task expects it (the file on disk, the app's own settings/profile), not only visible on screen? [TODO/DONE]\n"
-    "- Was the result checked from the file or app state itself (reading the saved file, the config, the page), not assumed from the actions taken? [TODO/DONE]\n"
-    "- Were negative constraints respected: nothing else changed, no extra files, cells or settings, nothing done the task did not ask for? [TODO/DONE]\n"
+    "- Does the result meet every requirement in the original task, including exact names, values, formats and "
+    "locations? [TODO/DONE]\n"
+    "- Is the result saved where the task expects it (the file on disk, the app's own settings/profile), not only "
+    "visible on screen? [TODO/DONE]\n"
+    "- Was the result checked from the file or app state itself (reading the saved file, the config, the page), not "
+    "assumed from the actions taken? [TODO/DONE]\n"
+    "- Were negative constraints respected: nothing else changed, no extra files, cells or settings, nothing done the "
+    "task did not ask for? [TODO/DONE]\n"
     "- Has the result been checked from all three perspectives below?\n"
     "  - checker: concrete evidence from the file, app or screen [TODO/DONE]\n"
     "  - QA engineer: edge cases, unsaved state, dialogs left open, wrong file or format [TODO/DONE]\n"
@@ -676,10 +680,12 @@ class CompletionConfirmationRail(DeepAgentRail):
         if state.verdict == SUBSTANTIATE:
             checks = review.get("checks") if isinstance(review.get("checks"), list) else []
             listed = "".join(f"- {c}\n" for c in checks[:6])
+            default_checks = ("- the app menus, preferences and command search, its version, the files and programs "
+                              "involved\n")
             task = (
                 "The reviewer finds your declaration plausible but its evidence thin. Strengthen it "
                 "now with read-only checks of where the thing would be:\n"
-                f"{listed or '- the app menus, preferences and command search, its version, the files and programs involved\n'}"
+                f"{listed or default_checks}"
                 "Look, do not act: no edits, no installs, no attempt at the task by other means.\n\n"
             )
         else:
@@ -809,7 +815,8 @@ def _parse_review_json(text: str) -> Dict[str, Any]:
             try:
                 data = json.loads(match.group(0))
             except Exception:
-                data = {"decision": "approve", "reason": "Reviewer JSON parse failed; falling back to self-confirmation."}
+                data = {"decision": "approve",
+                        "reason": "Reviewer JSON parse failed; falling back to self-confirmation."}
     if not isinstance(data, dict):
         data = {"decision": "approve", "reason": "Reviewer returned non-object JSON."}
     verdict = str(data.get("verdict", "")).strip().lower()
