@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Translate a bounded choice to the host-selected HTTP protocol."""
+"""Run a bounded-choice conversation using the configured Agent Core client."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import base64
 import json
 import os
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -18,6 +19,10 @@ from computer_use.diagnostics import diagnostic
 
 from .model import DecisionQuestion, DecisionRefusal, InvalidChoice
 from .presentation import choice_page, same_json, state_update
+
+
+def _is_integer(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -38,7 +43,7 @@ class DecisionsConfig:
             raise ValueError("Unsupported Decisions provider")
         if not self.model.strip() or not self.endpoint.startswith(("http://", "https://")):
             raise ValueError("Decisions needs a model name and an HTTP endpoint")
-        if type(self.timeout_ms) is not int or type(self.max_choices) is not int:
+        if not _is_integer(self.timeout_ms) or not _is_integer(self.max_choices):
             raise ValueError("Decisions timeout_ms and max_choices must be integers")
         if self.timeout_ms < 1 or self.max_choices < 1:
             raise ValueError("Decisions needs a positive timeout and choice budget")
@@ -77,7 +82,7 @@ def _token_usage(data):
 
     def count(source, key):
         value = source.get(key) if isinstance(source, dict) else None
-        return value if type(value) is int and value >= 0 else None
+        return value if _is_integer(value) and value >= 0 else None
 
     inputs = count(usage, "input_tokens" if "input_tokens" in usage else "prompt_tokens")
     input_details = usage.get("input_tokens_details", usage.get("prompt_tokens_details"))
@@ -86,8 +91,8 @@ def _token_usage(data):
     if cached is None:
         cached = count(input_details, "cached_tokens")
     missed = count(usage, "prompt_cache_miss_tokens")
-    if missed is None and cached is not None and inputs is not None and cached <= inputs:
-        missed = inputs - cached
+    if missed is None and cached is not None and inputs is not None:
+        missed = inputs - cached if cached <= inputs else None
     metrics = {
         "inputTokens": inputs,
         "cachedInputTokens": cached,
@@ -98,16 +103,29 @@ def _token_usage(data):
     return {key: value for key, value in metrics.items() if value is not None}
 
 
+_model_response = ContextVar("decisions_model_response", default=None)
+
+
 async def _mark_response_headers(response):
-    response.extensions["decisions_headers_at"] = perf_counter()
+    _model_response.set((response, perf_counter()))
 
 
-class HTTPDecisions:
-    """One serial conversation using a caller-owned HTTP client."""
+def _context_length_exceeded(response):
+    if getattr(response, "status_code", None) not in (400, 413, 422):
+        return False
+    try:
+        error = response.json().get("error")
+    except (AttributeError, ValueError):
+        return False
+    return isinstance(error, dict) and error.get("code") == "context_length_exceeded"
 
-    def __init__(self, config, client):
+
+class DecisionSession:
+    """One serial conversation with its own accepted selection history."""
+
+    def __init__(self, config, invoke):
         self.config = config
-        self.client = client
+        self.invoke = invoke
         self._lock = asyncio.Lock()
         self.messages = []
         self.previous_request = None
@@ -278,27 +296,27 @@ class HTTPDecisions:
 
     async def _send(self, request, target, *, new_segment):
         started = perf_counter()
-        headers = {}
-        if self.config.api_key:
-            headers["Authorization"] = "Bearer " + self.config.api_key
-        if self.config.provider == "systemone" and request.screenshot:
-            headers["TypeSafe-Danger-Zone-Images"] = "true"
         payload = self.payload(request, target, new_segment=new_segment)
         sent = perf_counter()
-        response = data = received = None
+        data = received = response = None
+        marker = _model_response.set(None)
         try:
-            response = await self.client.post(self.config.endpoint, json=payload, headers=headers)
-            received = perf_counter()
-            if self.messages and not new_segment and response.status_code in (400, 413, 422):
-                try:
-                    error = response.json().get("error")
-                except (AttributeError, ValueError):
-                    error = None
-                if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
-                    raise _ContextLengthExceeded
-            response.raise_for_status()
             try:
-                data = response.json()
+                data = await self.invoke(payload)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise InvalidChoice("Invalid JSON in Decisions response") from exc
+            except Exception as exc:
+                observed = _model_response.get()
+                if observed is not None:
+                    response = observed[0]
+                    if self.messages and not new_segment and _context_length_exceeded(response):
+                        raise _ContextLengthExceeded from exc
+                    response.raise_for_status()
+                raise
+            received = perf_counter()
+            try:
+                if not isinstance(data, dict):
+                    raise InvalidChoice("Expected a JSON object from the Decisions provider")
                 selected, text = self._decode(data, paired=target is not None)
                 op, key = (selected, None) if target is None else selected
                 if op not in request.choices or (key is not None and key not in target.choices):
@@ -324,6 +342,14 @@ class HTTPDecisions:
             return selected
         finally:
             ended = perf_counter()
+            observed = _model_response.get()
+            _model_response.reset(marker)
+            if observed is not None:
+                response, headers_at = observed
+                sent = response.request.extensions["decisions_sent_at"]
+                if response.is_closed:
+                    # The SDK may parse and validate JSON after the response body closes.
+                    received = min(ended, max(headers_at, sent + response.elapsed.total_seconds()))
             event = {
                 "kind": "stage_model_request",
                 "provider": self.config.provider,
@@ -338,8 +364,7 @@ class HTTPDecisions:
             }
             if received is not None:
                 event["decodeMs"] = round((ended - received) * 1000, 2)
-                headers_at = response.extensions.get("decisions_headers_at")
-                if headers_at is not None:
+                if observed is not None:
                     event["toHeadersMs"] = round((headers_at - sent) * 1000, 2)
                     event["afterHeadersMs"] = round((received - headers_at) * 1000, 2)
             diagnostic(event)
@@ -352,16 +377,37 @@ class _ContextLengthExceeded(Exception):
 @asynccontextmanager
 async def connect(backend):
     """Open an independent conversation; close the HTTP transport only when this context created it."""
-    if isinstance(backend, DecisionsConfig):
-        try:
-            import httpx
-        except ImportError as exc:
-            raise RuntimeError("Install openjiuwen-computeruse[decisions] to use HTTP backends") from exc
-        async with httpx.AsyncClient(
-            timeout=backend.timeout_ms / 1000, event_hooks={"response": [_mark_response_headers]}
-        ) as client:
-            yield HTTPDecisions(backend, client)
-    elif isinstance(backend, HTTPDecisions):
-        yield HTTPDecisions(backend.config, backend.client)
-    else:
+    if isinstance(backend, DecisionSession):
+        yield DecisionSession(backend.config, backend.invoke)
+        return
+    if not isinstance(backend, DecisionsConfig):
         yield backend
+        return
+
+    try:
+        import httpx
+
+        if backend.provider == "systemone":
+            from .agent_core_native import system_one_invoker as make_invoker
+        else:
+            from .agent_core_llm import model_invoker as make_invoker
+    except ImportError as exc:
+        raise RuntimeError(
+            "Configured Decisions models require openjiuwen-computeruse[decisions] on Python 3.11–3.13."
+        ) from exc
+
+    endpoint = httpx.URL(backend.endpoint)
+
+    async def use_configured_endpoint(request):
+        # Resource clients append a route to a base URL. The SDK configuration
+        # already names the exact endpoint, including any gateway path and query.
+        request.url = endpoint
+        if not backend.api_key:
+            request.headers.pop("Authorization", None)
+        request.extensions["decisions_sent_at"] = perf_counter()
+
+    async with httpx.AsyncClient(
+        timeout=backend.timeout_ms / 1000,
+        event_hooks={"request": [use_configured_endpoint], "response": [_mark_response_headers]},
+    ) as client:
+        yield DecisionSession(backend, make_invoker(backend, client))

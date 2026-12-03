@@ -21,10 +21,11 @@ This repository does not vendor third-party source code. Python dependencies are
 | regex | >=2024.11.6 | Apache-2.0 AND CNRI-Python | PyPI package `regex` (`https://github.com/mrabarnett/mrab-regex`) |
 | Pillow | >=12.2,<13 | MIT-CMU (HPND) | PyPI package `pillow` (`https://github.com/python-pillow/Pillow`) |
 
-### Optional agent host dependencies
+### Optional agent host and Decisions dependencies
 
 | Software | License | Provenance |
 |---|---|---|
+| openJiuwen Agent Core | Apache-2.0 | PyPI package `openjiuwen` (`https://gitcode.com/openJiuwen/agent-core`) |
 | openai (OpenAI Python SDK, used as an OpenAI-compatible client) | Apache-2.0 | PyPI package `openai` (`https://github.com/openai/openai-python`) |
 | FastAPI | MIT | PyPI package `fastapi` (`https://github.com/fastapi/fastapi`) |
 | Starlette | BSD-3-Clause | PyPI package `starlette` (`https://github.com/encode/starlette`) |
