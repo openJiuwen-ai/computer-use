@@ -28,7 +28,7 @@ struct WindowCaptureRefused: ClassifiedFailure, CustomStringConvertible {
 @MainActor enum WindowCaptureRetry {
     static func permits(_ error: Error, originalWindowKnown: Bool) -> Bool {
         guard originalWindowKnown else { return false }
-        if error is WindowCapturePending { return true }
+        if error is WindowCapturePending || error is CaptureConnectionLost { return true }
         let native = error as NSError
         guard native.domain == SCStreamErrorDomain else { return false }
         return [

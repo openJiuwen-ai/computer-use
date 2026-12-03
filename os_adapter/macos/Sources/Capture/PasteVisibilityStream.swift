@@ -104,7 +104,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
                 guard let prepared = try await build(), !released else { return }
                 source = prepared
                 try await NativeMetrics.measureDiagnosticAsync(.sharingStreamStart) {
-                    try await prepared.stream.startCapture()
+                    try await ScreenCaptureReply.start(prepared.stream)
                 }
                 if !ended {
                     started = true
@@ -169,7 +169,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         stopping = true
         Task { @MainActor in
             do {
-                try await source.stream.stopCapture()
+                try await ScreenCaptureReply.stop(source.stream)
                 started = false
                 onEvent("paste_visibility_stopped", nil)
             } catch {
@@ -204,7 +204,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
             .captureEnumeration
         ) {
             try await selectCatalogueEntry(eligible: eligible) { onScreenOnly in
-                let catalog = try await SCShareableContent.excludingDesktopWindows(
+                let catalog = try await ScreenCaptureReply.catalogue(
                     true, onScreenWindowsOnly: onScreenOnly)
                 guard let target = catalog.windows.first(where: {
                     $0.windowID == mapping.id && $0.owningApplication?.processID == owner.pid
