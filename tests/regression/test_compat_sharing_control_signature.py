@@ -6,6 +6,7 @@ import json
 
 import pytest
 from compat_read_fixtures import children, element, scalar
+from computer_use.interaction.read.views.capture_companions import SHARING_CONTROL_FIELDS
 
 ABSENCE_FIELDS = ("AXDescription", "AXHelp", "AXPlaceholderValue", "AXURL", "AXValue", "AXSelectedText")
 ROOT, BUTTON = "sharing-window", "sharing-button"
@@ -81,6 +82,9 @@ def open_capture(engine, raw):
 
 
 def test_narrow_sharing_control_facts_establish_identity_without_geometry(native_read, raw_capture):
+    assert set(SHARING_CONTROL_FIELDS) == set(ABSENCE_FIELDS) | {
+        "AXRole", "AXSubrole", "AXTitle", "AXEnabled", "AXFocused", "AXModal",
+    }
     capture = open_capture(native_read, raw_capture)
     assert capture.sharing_control_signature(ROOT) == (ROOT, BUTTON)
     assert not capture.node_view(ROOT, ["geometry"]).get("geometry")
@@ -220,3 +224,27 @@ def test_missing_or_additional_children_are_not_a_sharing_control(native_read, r
 def test_button_requires_axpress(native_read, raw_capture, names):
     property_of(raw_capture, BUTTON, "actions").update(actions(names))
     assert open_capture(native_read, raw_capture).sharing_control_signature(ROOT) is None
+
+
+@pytest.mark.parametrize("width,include_bounds", [(100, True), (500, True), (100, False)])
+def test_sharing_signature_belongs_to_the_exact_window_regardless_of_bounds(
+    native_read, raw_capture, width, include_bounds
+):
+    if include_bounds:
+
+        def geometry(kind, fields):
+            return {
+                "nativeType": "AXValue." + kind,
+                "data": {"fields": [[key, scalar(value)] for key, value in fields.items()]},
+            }
+
+        for node in raw_capture["nodes"]:
+            node["properties"].extend(
+                [
+                    property_row("AXPosition", geometry("CGPoint", {"x": 10, "y": 20})),
+                    property_row("AXSize", geometry("CGSize", {"width": width, "height": 32})),
+                ]
+            )
+    capture = open_capture(native_read, raw_capture)
+    assert capture.sharing_control_signature(ROOT) == (ROOT, BUTTON)
+    assert capture.sharing_control_signature(BUTTON) is None

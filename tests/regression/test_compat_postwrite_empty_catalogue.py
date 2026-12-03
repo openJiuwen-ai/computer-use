@@ -5,12 +5,14 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.session.interfaces import WindowIdentity, WindowLifetime
 from computer_use.session.observation_data import observation_data
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import deliver_through_runtime, parent_result, tree
 
@@ -37,16 +39,16 @@ def test_postwrite_last_window_departure_reports_current_catalogue_without_ghost
     async def member(_ui, item, _view, **_kwargs):
         return WindowPart(member_target(state, item), tree=tree(item, "AX-only content preserved")) if item["window"] != "Closing" else WindowPart(member_target(state, item), gaps=(image_gap,))
 
-    pipeline.member = AsyncMock(side_effect=member)
+    pipeline.windows.member = AsyncMock(side_effect=member)
 
     async def refresh(*_args, **_kwargs):
         adopt(controller, app, after)
         return after
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", refresh)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     related = RelatedRead(member_target(state, original), (WindowIdentity.of(original),))
     events = []
-    result = asyncio.run(pipeline._collect(app, "both", False, None, before, None, None, related,
+    result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, before, None, None, related,
                                          on_observation=events.append))
     metadata = observation_data(result)
     delivered = deliver_through_runtime(events)

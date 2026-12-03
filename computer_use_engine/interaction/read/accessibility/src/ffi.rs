@@ -886,7 +886,28 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{replace_callback_nodes, wire, Value};
+    use super::{callback_unchanged, replace_callback_nodes, wire, Value};
+
+    #[test]
+    fn unchanged_callback_nodes_reuse_the_admitted_query() {
+        let original = wire::decode_json(br#"{"nodes":[{"id":"root","value":[-0.0,1,true]}],"read":{}}"#).unwrap();
+        let same = wire::decode_json(br#"[ {"id":"root", "value":[-0.0, 1, true]} ]"#).unwrap();
+        assert!(callback_unchanged(Some(&original), &same, false));
+        assert!(callback_unchanged(Some(&original), &original, true));
+        assert!(!callback_unchanged(None, &same, false));
+        assert!(!callback_unchanged(Some(&original), &same, true));
+        for changed in [
+            br#"[{"id":"root","value":[0.0,1,true]}]"#.as_slice(),
+            br#"[{"id":"root","value":[-0.0,1.0,true]}]"#,
+            br#"[{"id":"root","value":[-0.0,1,1]}]"#,
+            br#"[{"value":[-0.0,1,true],"id":"root"}]"#,
+            br#"[{"id":"root","value":[-0.0,true,1]}]"#,
+        ] {
+            assert!(!callback_unchanged(Some(&original), &wire::decode_json(changed).unwrap(), false));
+        }
+        let changed = wire::decode_json(br#"{"nodes":[{"id":"root","value":[-0.0,1,true]}],"read":{"a":0}}"#).unwrap();
+        assert!(!callback_unchanged(Some(&original), &changed, true));
+    }
 
     #[test]
     fn ordinary_callback_uses_only_the_original_indexed_nodes() {

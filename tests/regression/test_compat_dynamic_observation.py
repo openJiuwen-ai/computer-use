@@ -10,10 +10,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PIL import Image
-from regression.test_compat_d34_read_contracts import directory, setup, window
-
-from compat_read_fixtures import children, element, snapshot as native_snapshot
+from compat_read_fixtures import children, element
+from compat_read_fixtures import snapshot as native_snapshot
 from computer_use.client.host import (
     set_action_handler,
     set_diagnostic_handler,
@@ -21,17 +19,18 @@ from computer_use.client.host import (
     set_preview_handler,
     set_text_page_handler,
 )
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.images.capture import WindowImage
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.read.model import AppObservation
 from computer_use.interaction.read.numbering.references import DisplayReferences
-from computer_use.native.contracts import Binding
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
+from computer_use.native.contracts import Binding
 from computer_use.native.scopes import WorkingWindow
 from computer_use.protocol.captures import decode_capture
 from computer_use.session import images
@@ -40,7 +39,9 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import operation_budget
 from computer_use_mcp.runtime import Runtime
+from PIL import Image
 
+from regression.test_compat_d34_read_contracts import directory, setup, window
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -149,13 +150,13 @@ def test_late_sheet_is_delivered_in_same_observation_with_partial_catalogue(monk
         adopt(controller, app, after)
         return after
 
-    pipeline.member = member
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
+    pipeline.windows.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
     monkeypatch.setattr(images, "_delivery_required", True)
     events = []
     set_observation_handler(events.append)
     try:
-        observed = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+        observed = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     finally:
         set_observation_handler(None)
     assert calls == [("Sheet", "tree")]
@@ -224,13 +225,13 @@ def test_related_read_accounts_for_parent_bound_sheet_by_its_own_window(monkeypa
         adopt(controller, app, current)
         return current
 
-    pipeline.member = member
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
+    pipeline.windows.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
     related = RelatedRead(parent_target, tuple(WindowIdentity.of(item) for item in source["surfaces"]))
     events = []
     set_observation_handler(events.append)
     try:
-        observation = asyncio.run(pipeline._collect(app, "both", False, None, source, None, None, related))
+        observation = asyncio.run(pipeline.collect_resolved(app, "both", False, None, source, None, None, related))
     finally:
         set_observation_handler(None)
     coverage = {record["window"]: record for record in observation_data(observation)["window_coverage"]}
@@ -267,9 +268,11 @@ def test_explicit_tree_view_keeps_contract_but_still_collects_late_sheet(monkeyp
     controller, app, state = setup(before)
     controller.reader.read = AsyncMock(return_value=parent_result(state, a, before, after))
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, sheet), tree=tree(sheet, "Sheet content")))
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, None))
-    assert pipeline.member.call_args.args[2] == "tree"
+    pipeline.windows.member = AsyncMock(
+        return_value=WindowPart(member_target(state, sheet), tree=tree(sheet, "Sheet content"))
+    )
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, None))
+    assert pipeline.windows.member.call_args.args[2] == "tree"
     assert "Sheet content" in result.text and result.screenshot is None
 
 
@@ -293,10 +296,10 @@ def test_replacement_sheet_is_collected_without_rebinding_captured_old_identity(
         adopt(controller, app, last)
         return last
 
-    pipeline.member = member
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
+    pipeline.windows.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert [target.root_window for target in captured] == ["One", "Two"]
     assert captured[0].surface == one["surface"]
     assert "Two body" in result.text and "One body" not in result.text
@@ -322,10 +325,10 @@ def test_member_tree_timeout_keeps_independent_pixels(monkeypatch):
     controller.reader.reader.read = AsyncMock(side_effect=TimeoutError("tree component expired"))
     image = pixels(state, a)
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.FixedWindowImagePipeline.arun",
+        "computer_use.interaction.read.views.window_reader.FixedWindowImagePipeline.arun",
         AsyncMock(return_value=SimpleNamespace(image=image, gap=None)),
     )
-    part = asyncio.run(InterfaceReadPipeline(controller).member(app, a, "both", component_budget_ms=100))
+    part = asyncio.run(InterfaceReadPipeline(controller).windows.member(app, a, "both", component_budget_ms=100))
     assert part.tree is None and part.image is image
     assert "tree component expired" in part.gaps[0].detail
 
@@ -369,7 +372,7 @@ def test_new_parentless_modal_delivers_pixels_without_waiting_for_its_tree(monke
         return snapshot
 
     controller.reader.reader.read = AsyncMock(side_effect=read_tree)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.FixedWindowImagePipeline.arun", read_pixels)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_reader.FixedWindowImagePipeline.arun", read_pixels)
     controller.reader.directory._query = AsyncMock(return_value=current)
     monkeypatch.setattr(images, "_delivery_required", True)
     events = []
@@ -443,7 +446,7 @@ def test_related_new_window_can_replace_historical_pixels_after_exact_native_upg
     controller.reader.directory._query = AsyncMock(side_effect=AssertionError("unexpected directory collection"))
     pipeline = InterfaceReadPipeline(controller)
     if later_evidence in ("ended", "different_lifetime"):
-        pipeline.member = AsyncMock(side_effect=lambda _owner, item, _view, **_kwargs: WindowPart(
+        pipeline.windows.member = AsyncMock(side_effect=lambda _owner, item, _view, **_kwargs: WindowPart(
             member_target(state, item)
         ))
 
@@ -451,13 +454,13 @@ def test_related_new_window_can_replace_historical_pixels_after_exact_native_upg
             adopt(controller, app, after)
             return after
 
-        monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
+        monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
 
     async def collect():
         # The public SDK gives ordinary calls an operation context with no explicit deadline.
         timeout_ms = 200 if later_evidence == "insufficient_budget" else None
         with operation_budget(timeout_ms):
-            return await pipeline._collect(app, "both", False, None, before, None, None, related)
+            return await pipeline.collect_resolved(app, "both", False, None, before, None, None, related)
 
     events = []
     monkeypatch.setattr(images, "_delivery_required", True)
@@ -503,7 +506,7 @@ def test_known_window_becoming_modal_gets_content_without_new_window_id():
     assert related.new_windows(current) == ()
     plan = CollectionPlan("A", "tree", related)
     plan.update(current, {item["window"]: item for item in current["surfaces"]})
-    assert plan.next() == (WindowIdentity.of(child), "tree")
+    assert plan.next() == (WindowIdentity.of(child), "tree", False)
 
 
 def test_failed_optional_recheck_keeps_collecting_already_known_peers(monkeypatch):
@@ -518,12 +521,13 @@ def test_failed_optional_recheck_keeps_collecting_already_known_peers(monkeypatc
         calls.append(item["window"])
         return WindowPart(member_target(state, item), tree=tree(item, item["window"] + " body"))
 
-    pipeline.member = member
+    pipeline.windows.member = member
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.refresh", AsyncMock(side_effect=ValueError("recheck failed"))
+        "computer_use.interaction.read.views.window_collection.refresh",
+        AsyncMock(side_effect=ValueError("recheck failed")),
     )
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert calls == ["One", "Two"]
     assert all(content in result.text for content in ("One body", "Two body", "Parent content", "recheck failed"))
     assert observation_data(result)["partial"]
@@ -550,14 +554,14 @@ def test_ordinary_read_does_not_add_directory_polling_or_image_acquisition(monke
     controller, app, state = setup(current)
     controller.reader.read = AsyncMock(return_value=parent_result(state, a, current, current))
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock()
+    pipeline.windows.member = AsyncMock()
     refresh = AsyncMock()
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", refresh)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, current, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, current, None, None, related))
     assert "Parent content" in result.text and result.screenshot is None
     assert controller.reader.read.await_count == 1
-    pipeline.member.assert_not_awaited()
+    pipeline.windows.member.assert_not_awaited()
     refresh.assert_not_awaited()
 
 
@@ -569,8 +573,10 @@ def test_tree_view_does_not_add_pixels_when_tree_body_is_unavailable(monkeypatch
     observed = replace(parent_result(state, a, current, current), tree=None)
     controller.reader.read = AsyncMock(return_value=observed)
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock()
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=current))
+    pipeline.windows.member = AsyncMock()
+    monkeypatch.setattr(
+        "computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=current)
+    )
     from computer_use.interaction.read.views.changes import PostwriteChanges
 
     related = RelatedRead(
@@ -579,12 +585,12 @@ def test_tree_view_does_not_add_pixels_when_tree_body_is_unavailable(monkeypatch
     events = []
     set_observation_handler(events.append)
     try:
-        result = asyncio.run(pipeline._collect(
+        result = asyncio.run(pipeline.collect_resolved(
             app, "tree", False, None, current, None, None, related if automatic else None
         ))
     finally:
         set_observation_handler(None)
-    pipeline.member.assert_not_awaited()
+    pipeline.windows.member.assert_not_awaited()
     assert result.screenshot is None
     blocks = deliver_through_runtime([event["observation"] for event in events])
     assert not blocks.get("isError"), blocks
@@ -597,15 +603,15 @@ def test_completeness_check_failure_keeps_captured_tree_and_image(monkeypatch):
     snapshot, image = tree(a, "Retained content"), pixels(state, a)
     controller.reader.reader.read = AsyncMock(return_value=snapshot)
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.FixedWindowImagePipeline.arun",
+        "computer_use.interaction.read.views.window_reader.FixedWindowImagePipeline.arun",
         AsyncMock(return_value=SimpleNamespace(image=image, gap=None)),
     )
 
     def failed_check(_):
         raise ValueError("completeness check failed")
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.window_content_unexposed", failed_check)
-    part = asyncio.run(InterfaceReadPipeline(controller).member(app, a, "both", component_budget_ms=100))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_reader.window_content_unexposed", failed_check)
+    part = asyncio.run(InterfaceReadPipeline(controller).windows.member(app, a, "both", component_budget_ms=100))
     assert part.tree is not None and part.image is image
     assert part.tree.capture.node_view(a["node"] + ":child", ["name"]) == {"name": "Retained content"}
     assert part.gaps[0].component == "coverage"
@@ -623,7 +629,7 @@ def test_final_accounting_failure_does_not_veto_ordinary_observation(monkeypatch
     monkeypatch.setattr(CollectionPlan, "coverage", failed_check)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
     result = asyncio.run(
-        InterfaceReadPipeline(controller)._collect(app, "tree", False, None, current, None, None, related)
+        InterfaceReadPipeline(controller).collect_resolved(app, "tree", False, None, current, None, None, related)
     )
     assert "Parent content" in result.text and "accounting failed" in result.text
     assert observation_data(result)["content_available"]
@@ -639,8 +645,8 @@ def test_attached_menu_keeps_its_surface_kind_and_stays_tree_only():
     assert related.new_windows(current) == ()  # Not an independent working window.
     plan = CollectionPlan("A", "tree", related)
     plan.update(current, {item["window"]: item for item in current["surfaces"]})
-    assert plan.next() == (WindowIdentity.of(a), "tree")
-    assert plan.next() == (WindowIdentity.of(menu), "tree")
+    assert plan.next() == (WindowIdentity.of(a), "tree", False)
+    assert plan.next() == (WindowIdentity.of(menu), "tree", False)
 
 
 def test_explicit_member_read_does_not_run_automatic_suffix_completeness_check(monkeypatch):
@@ -648,8 +654,8 @@ def test_explicit_member_read_does_not_run_automatic_suffix_completeness_check(m
     controller, app, _state = setup(directory(a))
     controller.reader.reader.read = AsyncMock(return_value=tree(a, "Explicit content"))
     check = Mock(side_effect=AssertionError("Only automatic related reads need this annotation"))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.window_content_unexposed", check)
-    part = asyncio.run(InterfaceReadPipeline(controller).member(app, a, "tree"))
+    monkeypatch.setattr("computer_use.interaction.read.views.collection.window_content_unexposed", check)
+    part = asyncio.run(InterfaceReadPipeline(controller).windows.member(app, a, "tree"))
     assert part.tree is not None and part.gaps == ()
     check.assert_not_called()
 
@@ -661,7 +667,9 @@ def test_image_composition_failure_does_not_claim_popup_body_was_included(monkey
     controller, app, state = setup(before)
     controller.reader.read = AsyncMock(return_value=parent_result(state, a, before, after))
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, sheet), image=pixels(state, sheet)))
+    pipeline.windows.member = AsyncMock(
+        return_value=WindowPart(member_target(state, sheet), image=pixels(state, sheet))
+    )
 
     def failed_composition(*args, **kwargs):
         raise ValueError("Image composition failed")
@@ -670,13 +678,13 @@ def test_image_composition_failure_does_not_claim_popup_body_was_included(monkey
         adopt(controller, app, after)
         return after
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
     monkeypatch.setattr(
         "computer_use.interaction.read.acquisition.images.composite.pipeline.InterfaceImagePipeline.run",
         failed_composition,
     )
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
-    observed = asyncio.run(pipeline._collect(app, "both", False, None, before, None, None, related))
+    observed = asyncio.run(pipeline.collect_resolved(app, "both", False, None, before, None, None, related))
     assert "Parent content" in observed.text and "Image composition failed" in observed.text
     assert observed.screenshot is None and observation_data(observed)["partial"]
     assert any('"Popup"' in line and "not expanded" in line for line in observed.text.splitlines())
@@ -701,7 +709,7 @@ def test_output_limit_acknowledges_only_observation_components_actually_emitted(
     set_observation_handler(events.append)
     try:
         observed = asyncio.run(
-            InterfaceReadPipeline(controller)._collect(app, "both", False, None, current, None, None, None)
+            InterfaceReadPipeline(controller).collect_resolved(app, "both", False, None, current, None, None, None)
         )
     finally:
         set_observation_handler(None)
@@ -762,10 +770,10 @@ def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
         adopt(controller, app, upgraded)
         return upgraded
 
-    pipeline.member = member
+    pipeline.windows.member = member
     recheck = AsyncMock(side_effect=recheck)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
-    result = asyncio.run(pipeline._collect(
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
+    result = asyncio.run(pipeline.collect_resolved(
         app, "both", False, None, first_catalog, None, None,
         RelatedRead(original, (WindowIdentity.of(form), WindowIdentity.of(toolbar))),
     ))

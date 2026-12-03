@@ -142,7 +142,7 @@ fn nested_modal_windows_and_value_labels_retain_their_own_scope() {
 fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
     let scope = Value::Seq(vec![Value::Seq(vec![v("1"), v("related")])]);
     let original = RenderedSection {
-        frame_hint: None,
+            frame_hint: None,
         text: "Body\n".to_owned(),
         nodes: vec![RenderedNode {
             reference: "2".to_owned(),
@@ -183,7 +183,7 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
 
     let snapshot = RenderedSnapshot { parts, ..Default::default() };
     assert_eq!(
-        tree_part_with_budget(&snapshot, 1, false, None, 0, &mut NoteBudget::default()).0,
+        tree_part(&snapshot, 1, false, None, 0).0,
         "\tFull\n\t東京\n\t\n\t\n\tRelated elements (related of 1):\n\t\tBody"
     );
     let plan = DeltaPlan {
@@ -193,10 +193,25 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
         retained: HashSet::new(),
         reason: Reason::ComparedNativeScopes,
     };
-    let (text, refreshed) = tree_part_with_budget(&snapshot, 0, false, Some(&plan), 0, &mut NoteBudget::default());
+    let (text, refreshed) = tree_part(&snapshot, 0, false, Some(&plan), 0);
     assert!(refreshed);
     assert_eq!(
         text,
         "Full\u{2028}東京\r\n\n\nRelated elements (related of 1):\n\tPrefix\n\tGroup\n\tleaf\n~\t\t2 text\n\tvalue\n\tSuffix"
     );
+}
+
+#[test]
+fn named_actions_keep_field_and_availability_on_their_owner() {
+    use crate::{numbering::NodeId, projection::Projection, wire::decode_json};
+    use super::atoms::{atom_lines, plan_atoms, AtomOptions, AtomStyle};
+
+    let raw = decode_json(br#"{"ref":"0","role":"button","name":"Edit","children":[],"actions":[
+        {"kind":"invoke","name":"Apply","target":["value"],"available":false},
+        {"kind":"invoke","name":"Apply","target":["name"]}]}"#).unwrap();
+    let ids = [("0".to_owned(), NodeId(0))].into_iter().collect();
+    let projection = Projection::prepare(raw, &ids, Default::default()).unwrap();
+    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, captured_details: true, ..Default::default() }).unwrap();
+    let lines = atom_lines(&atoms.atoms[&NodeId(0)], &AtomStyle::default(), &atoms).unwrap();
+    assert!(lines[0].contains("Apply (name), Apply (unavailable) (value)"), "{lines:?}");
 }

@@ -20,6 +20,8 @@ from computer_use.native.contracts import (
     Knowledge,
     StepResult,
 )
+from computer_use.native.transport import decode_click_offer
+
 from regression.test_text_input_routes import RecordingPort
 from regression.test_unified_write_routing import TARGET, click_route, facts
 
@@ -27,7 +29,8 @@ CAPTURE = Binding("session", "app", "root", "surface", capture="image")
 POINT = Intent("click", {"x": 120, "y": 240, "button": "left", "count": 1})
 POINTER = click_route("surface_pointer")
 _ACTION = click_route("object_action")
-MENU_PRESS = replace(_ACTION, click=replace(_ACTION.click, route_family="macos.coordinateMenuPress.v1"))
+LEGACY_MENU_OFFER = {**_ACTION.click.wire(), "routeFamily": "macos.coordinateMenuPress.v1"}
+MENU_PRESS = replace(_ACTION, click=decode_click_offer(LEGACY_MENU_OFFER, "v1", "macos"))
 
 
 def observed(*routes, **changes):
@@ -42,7 +45,7 @@ def test_native_menu_plugin_can_select_press_without_rebinding_the_capture():
     assert not selected.foreground and not selected.prepare
 
 
-@pytest.mark.parametrize("route", [None, _ACTION, replace(MENU_PRESS, action="AXShowMenu")])
+@pytest.mark.parametrize("route", [None, _ACTION, replace(_ACTION, action="AXShowMenu")])
 def test_absent_or_unqualified_menu_offer_keeps_original_pointer(route):
     routes = (POINTER,) if route is None else (route, POINTER)
     selected = choose(observed(*routes), POINT, HostPolicy(), Attempts())
@@ -70,7 +73,8 @@ def test_mouse_specific_requests_cannot_consume_the_plugin_offer(parameters):
 
 @pytest.mark.parametrize("platform", ["windows", "linux", None])
 def test_other_platforms_do_not_use_the_macos_coordinate_plugin(platform):
-    selected = choose(observed(MENU_PRESS, POINTER, platform=platform), POINT, HostPolicy(), Attempts())
+    native = replace(_ACTION, click=decode_click_offer(LEGACY_MENU_OFFER, "v1", platform))
+    selected = choose(observed(native, POINTER, platform=platform), POINT, HostPolicy(), Attempts())
     assert selected.primitive == POINTER
 
 

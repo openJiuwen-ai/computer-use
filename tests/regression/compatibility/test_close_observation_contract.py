@@ -48,7 +48,7 @@ def test_windows_close_rechecks_only_an_unconfirmed_retained_lifetime(scenario, 
     target = owner._window_identity
     intent = Intent("key" if scenario == "different_intent" else "closeWindow")
     request = ExecuteAction(owner, intent, target)
-    controller.port.platform = scenario if scenario in ("macos", "linux") else "windows"
+    controller.transport.platform = scenario if scenario in ("macos", "linux") else "windows"
     controller.port.calls = CallLifecycle(controller.port)
     controller.transport.retain_session = lambda _: nullcontext()
     body = SimpleNamespace(
@@ -114,9 +114,10 @@ def test_windows_close_rechecks_only_an_unconfirmed_retained_lifetime(scenario, 
 
 @pytest.mark.parametrize("transition", ["already-absent", "during-collection", "attached-confirmation"])
 def test_close_observes_exact_document_family_without_expanding_other_windows(monkeypatch, transition, native_read):
+    from computer_use.interaction.query.instances.scope import member_target
     from computer_use.interaction.read.model import AppObservation
     from computer_use.interaction.read.presentation.document import DisplayDocument
-    from computer_use.interaction.read.views.pipeline import WindowPart, member_target
+    from computer_use.interaction.read.views.window_parts import WindowPart
     from computer_use.interaction.write.request.observation import WriteWithObservation
     from computer_use.session.observation_data import observation_data
 
@@ -149,7 +150,7 @@ def test_close_observes_exact_document_family_without_expanding_other_windows(mo
         child = target.node + ":child"
         root = element(target.node, "AXWindow", item["title"])
         root["properties"].append(children([child]))
-        tree = snapshot(target, nodes=[root, element(child, "AXButton", "Captured window")])
+        tree = snapshot(target, nodes=[root, element(child, "AXButton", f"Body of {item['window']}")])
         return WindowPart(target, tree=tree)
 
     async def read_app(selection, *, source_directory, **_kwargs):
@@ -164,13 +165,7 @@ def test_close_observes_exact_document_family_without_expanding_other_windows(mo
         )
 
     controller.reader.read = AsyncMock(side_effect=read_app)
-    pipeline.member = AsyncMock(side_effect=read_member)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.remember", lambda *_: None)
-    monkeypatch.setattr("computer_use.interaction.read.views.collection.window_content_unexposed", lambda _: False)
-    monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.tree_document",
-        lambda _controller, target, *_a, **_kw: DisplayDocument.join((f"Body of {target.root_window}",)),
-    )
+    pipeline.windows.member = AsyncMock(side_effect=read_member)
     receipt = {"status": "dispatched", "detail": "One close requested."}
     body = SimpleNamespace(contract=SimpleNamespace(effects=frozenset()), arun=AsyncMock(return_value=receipt))
     suffix = WriteWithObservation(controller, body)

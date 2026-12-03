@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.model import (
     AttemptView,
     BoundWrite,
@@ -26,6 +27,7 @@ from computer_use.native.contracts import (
     Primitive,
     ScrollPointerActuator,
 )
+
 from regression.test_text_input_routes import TARGET, observed
 
 
@@ -62,7 +64,7 @@ async def test_unqualified_hit_can_be_queried_without_authorizing_input(monkeypa
         policy=HostPolicy(), inspect=AsyncMock(return_value=replace(original.facts, actuator=selected))
     )
     result = await refine_scroll.create(native=port)(original, None)
-    query.resolve.assert_awaited_once_with("hit")
+    query.resolve.assert_awaited_once_with("hit", expected_region=None)
     if qualified:
         port.inspect.assert_awaited_once_with("operation", TARGET, 123, within=(), actuator=selected, basis=())
         assert result.facts.binding == TARGET and result.request.memory.scroll_member == "hit"
@@ -79,5 +81,5 @@ async def test_member_proof_cannot_rebind_original_scroll_target(monkeypatch):
     monkeypatch.setattr(refine_scroll, "ScrollPointerQuery", lambda *_: query)
     changed = replace(original.facts, binding=replace(TARGET, node="other"))
     port = SimpleNamespace(policy=HostPolicy(), inspect=AsyncMock(return_value=changed))
-    with pytest.raises(ValueError, match="changed the requested element"):
+    with pytest.raises(ComputerUseError, match="different target"):
         await refine_scroll.create(native=port)(original, None)

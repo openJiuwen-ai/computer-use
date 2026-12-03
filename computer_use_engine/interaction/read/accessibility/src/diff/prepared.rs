@@ -546,6 +546,128 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_member_does_not_refresh_other_members_of_the_same_region() {
+        fn layout(members: &[&str], position: &str) -> HashMap<String, Digest> {
+            let block = |key: String, kind: &str, primary: Value, children: Vec<Value>, position: Value| {
+                Value::Map(vec![
+                    ("key".into(), Value::Text(key)),
+                    ("kind".into(), Value::Text(kind.into())),
+                    ("layout".into(), Value::Text("tree".into())),
+                    ("source_refs".into(), Value::Seq(if primary == Value::Null { vec![] } else { vec![primary.clone()] })),
+                    ("primary_ref".into(), primary),
+                    ("children".into(), Value::Seq(children)),
+                    ("origin".into(), Value::Text("visual".into())),
+                    ("position".into(), position),
+                    ("label_ref".into(), Value::Null),
+                    ("shared_prefix_ref".into(), Value::Null),
+                    ("columns".into(), Value::Seq(vec![])),
+                    ("column_prefix_refs".into(), Value::Seq(vec![])),
+                    ("region_role".into(), Value::Null),
+                    ("field_target_ref".into(), Value::Null),
+                    ("member_roles".into(), Value::Seq(vec![])),
+                    ("heading_style".into(), Value::Text("atom".into())),
+                    ("visual_unit".into(), Value::Bool(false)),
+                    ("column_slots".into(), Value::Seq(vec![])),
+                    ("column_alignments".into(), Value::Seq(vec![])),
+                ])
+            };
+            let key = format!("region:{}", members.join(","));
+            let children = members.iter().map(|id| Value::Text((*id).into())).collect();
+            let mut blocks = vec![(key.clone(), block(key.clone(), "region", Value::Null, children, Value::Text(position.into())))];
+            blocks.extend(members.iter().map(|id| {
+                let id = (*id).to_owned();
+                (id.clone(), block(id.clone(), "element", Value::Text(id), vec![], Value::Null))
+            }));
+            let interface = Value::Map(vec![
+                ("blocks".into(), Value::Map(blocks)),
+                ("roots".into(), Value::Seq(vec![Value::Text(key)])),
+                ("geometric_patterns".into(), Value::Seq(vec![])),
+            ]);
+            let mut signatures = HashMap::new();
+            layout_signatures(&interface, &mut signatures).unwrap();
+            signatures
+        }
+        let before = layout(&["1", "2"], "left");
+        let extended = layout(&["1", "2", "3"], "left");
+        assert_eq!(before["1"], extended["1"]);
+        assert_eq!(before["2"], extended["2"]);
+        assert_ne!(before["1"], layout(&["1", "2"], "right")["1"]);
+    }
+
+    #[test]
+    fn logical_record_membership_change_stays_in_the_affected_row() {
+        fn layout(second_row_atomic: bool, last_slot: i64) -> HashMap<String, Digest> {
+            let build = |key: &str, kind: &str, layout: &str, primary: Value, children: &[&str]| {
+                let mut block = json(r#"{"origin":"native","position":null,"label_ref":null,
+                    "shared_prefix_ref":null,"columns":[],"column_prefix_refs":[],"region_role":null,
+                    "field_target_ref":null,"member_roles":[],"heading_style":"atom","visual_unit":false,
+                    "column_slots":[],"column_alignments":[]}"#).as_map().unwrap().to_vec();
+                let refs = primary.as_str().into_iter().map(|value| Value::Text(value.to_owned())).collect();
+                block.extend([
+                    ("key".into(), Value::Text(key.into())),
+                    ("kind".into(), Value::Text(kind.into())),
+                    ("layout".into(), Value::Text(layout.into())),
+                    ("primary_ref".into(), primary),
+                    ("source_refs".into(), Value::Seq(refs)),
+                    ("children".into(), Value::Seq(children.iter().map(|key| Value::Text((*key).into())).collect())),
+                ]);
+                (key.to_owned(), Value::Map(block))
+            };
+            let table_children: &[_] = if second_row_atomic { &["records"] } else { &["records", "4"] };
+            let record_children: &[_] = if second_row_atomic {
+                &["row:0", "row:1", "row:2"]
+            } else {
+                &["row:0", "row:1"]
+            };
+            let mut first = build("row:0", "record", "tree", Value::Null, &["1", "2"]);
+            let slots = Value::Seq(vec![Value::Int(0), Value::Int(last_slot)]);
+            *first.1.get_mut("column_slots").unwrap() = slots.clone();
+            let mut blocks = vec![
+                build("table", "table", "tree", Value::Text("0".into()), table_children),
+                build("records", "collection", "logical-records", Value::Null, record_children),
+                first,
+                build("row:1", "record", "tree", Value::Null, &["3"]),
+            ];
+            if second_row_atomic {
+                blocks.push(build("row:2", "record", "tree", Value::Null, &["4"]));
+            }
+            for reference in ["1", "2", "3", "4"] {
+                blocks.push(build(reference, "content", "tree", Value::Text(reference.into()), &[]));
+            }
+            let mut pattern = if second_row_atomic {
+                json(r#"{"owner_key":"table","kind":"logical-cells","column_count":3,"remaining_keys":[],
+                    "rows":[{"key":"row:0","ref":null,"members":["1","2"],"slots":[0,1]},
+                            {"key":"row:1","ref":null,"members":["3"],"slots":[2]},
+                            {"key":"row:2","ref":null,"members":["4"],"slots":[1]}]}"#)
+            } else {
+                json(r#"{"owner_key":"table","kind":"logical-cells","column_count":3,"remaining_keys":["4"],
+                    "rows":[{"key":"row:0","ref":null,"members":["1","2"],"slots":[0,1]},
+                            {"key":"row:1","ref":null,"members":["3"],"slots":[2]}]}"#)
+            };
+            if let Some(Value::Seq(rows)) = pattern.get_mut("rows") {
+                *rows[0].get_mut("slots").unwrap() = slots;
+            }
+            let interface = Value::Map(vec![
+                ("blocks".into(), Value::Map(blocks)),
+                ("roots".into(), Value::Seq(vec![Value::Text("table".into())])),
+                ("geometric_patterns".into(), Value::Seq(vec![pattern])),
+            ]);
+            let mut result = HashMap::new();
+            layout_signatures(&interface, &mut result).unwrap();
+            result
+        }
+        let before = layout(true, 1);
+        let after = layout(false, 1);
+        for reference in ["0", "1", "2", "3"] {
+            assert_eq!(before[reference], after[reference], "an unrelated row changed {reference}");
+        }
+        assert_ne!(before["4"], after["4"], "the cell that left the record must be redelivered");
+        let moved_column = layout(true, 2);
+        assert_ne!(before["2"], moved_column["2"], "a moved cell's column change must be visible");
+        assert_eq!(before["3"], moved_column["3"], "a different row keeps its column placement");
+    }
+
+    #[test]
     fn fallback_rows_use_native_records_and_ordered_local_relations() {
         let semantic = json(r#"{"refs":{"1":"native-a","2":"native-b"},"root_contexts":{}}"#);
         let facts = json(r#"{"nodes":[{"node":"native-b","values":{"name":"B"}},

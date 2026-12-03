@@ -40,6 +40,7 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
                 session="test", capabilities=(), session_identity=(1, "test"), retain_session=lambda _: nullcontext()
             )
         )
+        port.connection.close = lambda: setattr(port.connection, "session_identity", None)
         port.calls = CallLifecycle(port)
         self.controller = session_controller(port)
         self.target = Binding("test", "app", "root", "surface", "node")
@@ -225,7 +226,6 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
         result = await self.run_action()
         changes = self.read.call_args.kwargs["related"].changes
         self.assertEqual(changes.baseline, at_input)
-        self.assertTrue(changes.input_sampled)
         self.assertNotIn("appChangeBaseline", result_receipt(result))
         self.assertNotIn("appChangeInputBaseline", result_receipt(result))
 
@@ -290,7 +290,7 @@ class PostwriteObservationTests(IsolatedAsyncioTestCase):
         related = self.read.call_args.kwargs["related"]
         self.assertIs(related.changes.before_tree, prior)
         self.assertIsNone(related.changes.baseline)
-        self.assertFalse(related.changes.input_sampled)
+        self.assertIsNone(related.changes.baseline)
         self.assertEqual(self.read.call_args.args[1], "tree")
 
     async def test_desktop_input_does_not_take_an_automatic_screenshot(self):

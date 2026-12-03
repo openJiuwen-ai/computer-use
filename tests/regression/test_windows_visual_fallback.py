@@ -9,15 +9,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.diagnostics import local_failure
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.images.fixed import FixedWindowImagePipeline
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.protocol.png import PNG
 from computer_use.session.observation_data import observation_data
 from PIL import Image
+
 from .test_compat_d34_read_contracts import directory, setup, window
 
 
@@ -30,7 +32,7 @@ def test_failed_window_capture_delivers_independent_desktop_pixels(platform, vie
     adopt(controller, ui, catalog)
     ui._anchor = member["window"]
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             member_target(state, member),
             gaps=(ObservationGap("image", "observation_unavailable", "window geometry unavailable"),),
@@ -54,7 +56,7 @@ def test_failed_window_capture_delivers_independent_desktop_pixels(platform, vie
     }
     controller.desktop_reader.read = AsyncMock(return_value=captured)
 
-    observation = asyncio.run(pipeline._collect(ui, view, False, None, catalog, None, None, None))
+    observation = asyncio.run(pipeline.collect_resolved(ui, view, False, None, catalog, None, None, None))
 
     if platform == "windows" and view == "both":
         controller.desktop_reader.read.assert_awaited_once()
@@ -91,7 +93,7 @@ def test_isolated_tree_timeout_captures_the_member_image_in_the_current_worker(m
     controller.reader.reader.read = AsyncMock(side_effect=timeout)
     monkeypatch.setattr(FixedWindowImagePipeline, "arun", capture)
 
-    part = asyncio.run(InterfaceReadPipeline(controller).member(ui, member, "both", component_budget_ms=2000))
+    part = asyncio.run(InterfaceReadPipeline(controller).windows.member(ui, member, "both", component_budget_ms=2000))
 
     assert part.image == "capture-worker-2"
     assert part.tree is None

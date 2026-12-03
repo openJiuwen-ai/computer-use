@@ -21,7 +21,7 @@ def anyio_backend():
 
 
 @pytest.mark.anyio
-async def test_ready_value_after_qualification_failure_precedes_an_unproved_preparation_unit():
+async def test_ready_value_with_independent_evidence_precedes_an_unproved_preparation_unit():
     port = value_port(foreground=True, key_state="preparable")
     inspect = port.inspect
 
@@ -40,7 +40,7 @@ async def test_ready_value_after_qualification_failure_precedes_an_unproved_prep
 
     port.inspect = with_preparation
     initial = await port.inspect("operation", TARGET, 1000)
-    assert choose(initial, REPLACE, port.policy, AttemptView()).prepare
+    assert choose(initial, REPLACE, port.policy, AttemptView()).primitive.unit == "native_value_replace"
     result = await Engine(port).execute(REPLACE, TARGET)
     assert result["status"] == "dispatched" and port.contents == "replacement"
     assert len(port.commands) == 1 and port.commands[0].primitive.unit == "native_value_replace"
@@ -50,6 +50,7 @@ async def test_ready_value_after_qualification_failure_precedes_an_unproved_prep
 @pytest.mark.anyio
 async def test_editor_query_cancellation_does_not_start_value_fallback():
     port = value_port(foreground=True, key_state="preparable")
+    port.value_route = False
     query = port.query_nodes
 
     async def cancelled(operation, target, *args):
@@ -84,6 +85,7 @@ async def test_uncertain_value_fallback_is_not_replayed_as_contextual_input(disp
 @pytest.mark.anyio
 async def test_editor_query_protocol_error_is_not_reinterpreted_as_missing_qualification():
     port = value_port(foreground=True, key_state="preparable")
+    port.value_route = False
     query = port.query_nodes
 
     async def invalid_scope(operation, target, *args):

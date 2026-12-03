@@ -1,18 +1,18 @@
 """Image-only observation must not revoke retained exact AX lookup evidence."""
 
-from computer_use.interaction.agent.scope import window_scope
 import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.scope import window_scope
 from computer_use.interaction.query.instances.scope import adopt
-from computer_use.interaction.read.views.pipeline import WindowPart, remember
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
 from computer_use.native.contracts import Binding
+
 from regression.test_application_window_lifetimes import directory, ref, setup, surface
 
 

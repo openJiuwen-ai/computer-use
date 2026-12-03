@@ -309,6 +309,21 @@ mod tests {
     }
 
     #[test]
+    fn a_client_rectangle_does_not_erase_the_root_interaction_or_document() {
+        let client = r#""geometry":{"client":{"x":0,"y":0,"width":300,"height":100,"space":"screen"}}"#;
+        for body in [
+            r#""role":"window","text":{"content":"Ready"}"#,
+            r#""role":"sheet","control_value":{"value":"Editing"}"#,
+            r#""role":"text_area","states":{"editable":true}"#,
+        ] {
+            let nodes = format!(r#"{{"root":{{{body},{client}}}}}"#);
+            assert!(!window_content_unexposed(&snapshot(&nodes, "[]")), "{body}");
+        }
+        let shell = format!(r#"{{"root":{{"role":"window",{client}}}}}"#);
+        assert!(window_content_unexposed(&snapshot(&shell, "[]")));
+    }
+
+    #[test]
     fn shell_requires_complete_chrome_only_content() {
         let nodes = r#"{
             "root":{"role":"window","relations":{"children":{"kind":"children","targets":["chrome"]}}},

@@ -408,6 +408,37 @@ mod tests {
     }
 
     #[test]
+    fn frontier_lifts_coextensive_wrappers_without_removing_their_actions() {
+        let projection = projection(r#"{"ref":"0","role":"window","children":[
+          {"ref":"1","role":"group","name":"Content container","capabilities":{"focus":"available"},
+           "actions":[{"name":"AXShowMenu"}],"children":[
+             {"ref":"2","role":"group","name":"Client container","children":[
+               {"ref":"3","role":"group","name":"Main pane","children":[
+                 {"ref":"4","role":"button","name":"Run","children":[]},
+                 {"ref":"5","role":"button","name":"Cancel","children":[]}]}]}]}]}"#, 6);
+        let geometry = Geometry::from_iter([
+            (0, 0.0, 0.0, 300.0, 200.0),
+            (1, 0.0, 0.0, 300.0, 200.0),
+            (2, 0.0, 0.0, 300.0, 200.0),
+            (3, 10.0, 10.0, 160.0, 150.0),
+            (4, 20.0, 30.0, 70.0, 30.0),
+            (5, 20.0, 70.0, 70.0, 30.0),
+        ].map(|(id, x, y, width, height)| (
+            NodeId(id), Box { space: "screen".to_owned(), x, y, width, height },
+        )));
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let ids: Vec<_> = (0..6).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
+        expand_transparent_frontier(&mut plan, &context).unwrap();
+        assert_eq!(plan.block(ids[0]).unwrap().children[0], ids[3]);
+        assert_eq!(plan.block(ids[3]).unwrap().children, [ids[4], ids[5]]);
+        assert_eq!(plan.block(ids[1]).unwrap().layout, "source-only");
+        assert_eq!(plan.block(ids[2]).unwrap().layout, "source-only");
+        assert!(truth(projection.node(NodeId(1)).unwrap().field("actions")));
+        assert_eq!(plan.validate_sources().unwrap().len(), 6);
+    }
+
+    #[test]
     fn frontier_uses_unary_structure_when_geometry_is_missing() {
         let projection = projection(r#"{"ref":"0","role":"window","children":[
           {"ref":"1","role":"group","capabilities":{"click":"unavailable","focus":"unavailable",

@@ -6,6 +6,7 @@
 from computer_use_linux.contracts.input_authority import require_global_input
 from computer_use_linux.contracts.protocol import Failure, require
 from computer_use_linux.control.action.pipeline import NativeActionPipeline
+from computer_use_linux.system.x11_pointer import PointerPlacementChanged
 
 from .diagnostics import ClickDiagnostics
 from .model import ClickAttemptLedger
@@ -67,20 +68,21 @@ class NativeClickPipeline:
                             detail="The selected point is covered; no requested pointer input was sent.",
                         )
             except Exception as error:
-                if ledger.dispatch == "notDispatched" and isinstance(error, Failure) and error.code in (
+                target = plan.contract["target"]
+                window_capture = target.get("capture") is not None and target.get("surface") is not None
+                no_click_sent = ledger.dispatch == "notDispatched"
+                result["detail"] = str(error)
+                if isinstance(error, Failure):
+                    result["errorCode"] = error.code
+                else:
+                    result["errorCode"] = "input_unavailable" if no_click_sent else "execution_unknown"
+                if isinstance(error, PointerPlacementChanged) and no_click_sent and window_capture:
+                    # The capture still identifies the original window. Reinspect its point and exposure together.
+                    result.update(errorCode="input_unavailable", retryReason="preconditionChanged")
+                elif no_click_sent and isinstance(error, Failure) and error.code in (
                     "input_unavailable", "unsupported_operation", "permission_required", "observation_incomplete",
                 ):
                     result["retryReason"] = "routeUnavailable"
-                result.update(
-                    detail=str(error),
-                    errorCode=(
-                        error.code
-                        if isinstance(error, Failure)
-                        else "input_unavailable"
-                        if ledger.dispatch == "notDispatched"
-                        else "execution_unknown"
-                    ),
-                )
             with diagnostics.stage("collectCleanupOutcome"):
                 if plan.delivery != "object_action":
                     desktop = plan.unit.desktop

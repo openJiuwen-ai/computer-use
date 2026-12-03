@@ -11,12 +11,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from compat_read_fixtures import scalar, snapshot_from_wire
-from computer_use.interaction.query.instances.scope import adopt
-from computer_use.interaction.read.facts.capture_companion import SHARING_CONTROL_FIELDS
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.query.instances.scope import adopt, member_target
+from computer_use.interaction.read.views.capture_companions import SHARING_CONTROL_FIELDS
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import parent_result, pixels, tree
 
@@ -71,15 +73,15 @@ def scenario(
             image=pixels(state, item) if view != "tree" else None,
         )
 
-    pipeline.member = AsyncMock(side_effect=member)
+    pipeline.windows.member = AsyncMock(side_effect=member)
 
     async def refresh(*args, **kwargs):
         adopt(controller, app, after)
         return after
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(side_effect=refresh))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(side_effect=refresh))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),)) if related_read else None
-    result = asyncio.run(pipeline._collect(app, view, full, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, view, full, None, before, None, None, related))
     return controller, app, state, child, pipeline, result, calls
 
 
@@ -118,7 +120,7 @@ def test_unknown_ordinary_and_explicit_requests_keep_normal_window_capabilities(
     )
 
     assert calls[-1][0] == view and "fields" not in calls[-1][1]
-    assert len(calls) == (2 if view == "both" and case in ("ordinary", "incomplete") else 1)
+    assert len(calls) == (2 if view == "both" and case in ("ordinary", "incomplete", "explicit_full") else 1)
     assert (result.screenshot is None) is (view == "tree")
     assert "Capture status (system sharing indicator" not in result.text
     coverage = {row["window"]: row for row in observation_data(result)["window_coverage"]}
@@ -136,14 +138,14 @@ def test_explicit_fixed_window_read_is_not_folded(monkeypatch):
     adopt(controller, app, catalog)
     app._anchor = child["window"]
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(
         member_target(state, child), tree=snapshot, image=pixels(state, child),
     ))
 
-    result = asyncio.run(pipeline._collect(app, "both", False, None, catalog, None, None, None))
+    result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, catalog, None, None, None))
 
-    pipeline.member.assert_awaited_once()
-    assert pipeline.member.call_args.args[2] == "both"
-    assert "fields" not in pipeline.member.call_args.kwargs
+    pipeline.windows.member.assert_awaited_once()
+    assert pipeline.windows.member.call_args.args[2] == "both"
+    assert "fields" not in pipeline.windows.member.call_args.kwargs
     assert result.screenshot is not None
     assert "Capture status (system sharing indicator" not in result.text

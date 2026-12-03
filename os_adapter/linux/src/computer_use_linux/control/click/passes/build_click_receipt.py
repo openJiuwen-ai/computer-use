@@ -35,8 +35,6 @@ def build_click_receipt(operation, plan, ledger, result):
     elif result["cleanup"] != "complete":
         continuation = "stop"
         result["retryReason"] = None
-    elif result.get("retryReason") == "preconditionChanged":
-        continuation = "sameCandidateRefresh"
     elif result.get("retryReason") is not None:
         continuation = "reselectWithinScope"
     else:

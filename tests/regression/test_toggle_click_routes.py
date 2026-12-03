@@ -44,6 +44,11 @@ async def test_default_toggle_click_sends_one_process_pointer_before_ready_hid(r
         [facts(unconfirmed, hid, directed, native_role=role)],
         [StepResult(TARGET, Dispatch.DISPATCHED, "one complete click", click=receipt)],
     )
+    if preparation == ("foreground",):
+        with pytest.raises(ComputerUseError, match="explicit Computer"):
+            await Engine(port).execute(CLICK, TARGET)
+        assert not port.commands and port.finished == ["operation"]
+        return
     assert (await Engine(port).execute(CLICK, TARGET))["status"] == "dispatched"
     assert len(port.commands) == 1
     command = port.commands[0]

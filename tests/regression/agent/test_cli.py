@@ -41,24 +41,29 @@ def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
     invoke = McpConnection._invoke
     preflight_queries = []
 
-    async def with_desktop_catalogue(connection, name, arguments):
+    async def with_desktop_catalogue(connection, name, arguments, **kwargs):
         if name == "computer_use" and arguments.get("code") == "len(computer.list_apps())":
             preflight_queries.append(arguments["title"])
             return CallToolResult(content=[TextContent(type="text", text="0")])
-        return await invoke(connection, name, arguments)
+        return await invoke(connection, name, arguments, **kwargs)
 
     monkeypatch.setattr(McpConnection, "_invoke", with_desktop_catalogue)
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
-            {"model": "test-model", "api_key": "test-only", "api_base": server.model().model_client_config.api_base}
+            {
+                "check_desktop": True,
+                "model": "test-model",
+                "api_key": "test-only",
+                "api_base": server.model().model_client_config.api_base,
+            }
         )
     )
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.delenv("API_BASE", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     assert asyncio.run(main(["--config", str(path), "Run the CLI test"])) == 0
-    assert preflight_queries == ["Check desktop availability"]
+    assert preflight_queries == ["Check application catalogue"]
     assert "CLI task complete" in capsys.readouterr().out
     records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
     assert len(records) == 1

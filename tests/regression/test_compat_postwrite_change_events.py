@@ -6,22 +6,25 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from computer_use.interaction.query.instances.scope import adopt
+from compat_refresh_fixtures import recorded_snapshot
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.content import has_content_progress
-from compat_refresh_fixtures import recorded_snapshot
 from computer_use.interaction.read.views.changes import PostwriteChanges
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import OperationBudget
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import parent_result, pixels, tree
 
@@ -52,7 +55,7 @@ def test_queued_new_window_arrives_without_a_second_old_window_read(monkeypatch,
     wait = AsyncMock(return_value=("AXWindowCreated",) if event else ())
     monkeypatch.setattr(PostwriteChanges, "wait", wait)
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             member_target(state, form),
             tree=tree(form, "Meeting title"),
@@ -64,21 +67,21 @@ def test_queued_new_window_arrives_without_a_second_old_window_read(monkeypatch,
         return after
 
     refresh = AsyncMock(side_effect=recheck)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", refresh)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=changes)
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert controller.reader.read.await_count == 1
     assert wait.await_count == 1
     if event:
         assert "Meeting title" in result.text and result.screenshot is None
-        assert pipeline.member.await_count == 1
-        assert pipeline.member.call_args.args[1]["window"] == "Form"
-        assert pipeline.member.call_args.args[2] == "tree"
+        assert pipeline.windows.member.await_count == 1
+        assert pipeline.windows.member.call_args.args[1]["window"] == "Form"
+        assert pipeline.windows.member.call_args.args[2] == "tree"
         coverage = {item["window"]: item for item in observation_data(result)["window_coverage"]}
         assert coverage["Form"]["included"] == ("tree",)
     else:
         assert ("Parent content" if before_key is None else "Open schedule") in result.text
-        pipeline.member.assert_not_awaited()
+        pipeline.windows.member.assert_not_awaited()
         refresh.assert_not_awaited()
 
 
@@ -104,11 +107,14 @@ def test_wait_uses_read_epoch_and_original_budget_with_collection_reserve(monkey
         }
     )
     changes = PostwriteChanges({**STAMP, "token": "before-input"})
-    result = asyncio.run(changes.wait(controller, {"appChange": STAMP}, collection_ms=100))
+    result = asyncio.run(
+        changes.wait(controller, {"appChange": STAMP}, collection_ms=100, settling_started=monotonic())
+    )
     assert result == (("AXWindowCreated",) if reason == "event" else ())
     call = controller.port.app_changes.call_args
     assert call.args[:3] == ("read", Binding("session", None, None, None), "application")
-    assert call.kwargs == {"after": "read-epoch", "delay_ms": 400}
+    assert call.kwargs["after"] == "read-epoch"
+    assert 0 < call.kwargs["delay_ms"] <= 400
     assert controller.port.calls._remaining is None and not controller.port.calls.busy
 
 
@@ -119,7 +125,11 @@ def test_no_wait_when_original_budget_cannot_reserve_useful_collection(monkeypat
         "computer_use.interaction.read.views.changes.current_operation_budget",
         lambda: SimpleNamespace(target_available_ms=lambda: remaining, operation_id="test"),
     )
-    result = asyncio.run(PostwriteChanges(STAMP).wait(controller, {"appChange": STAMP}, collection_ms=collection))
+    result = asyncio.run(
+        PostwriteChanges(STAMP).wait(
+            controller, {"appChange": STAMP}, collection_ms=collection, settling_started=monotonic()
+        )
+    )
     assert result == ()
     controller.port.app_changes.assert_not_awaited()
 
@@ -131,7 +141,14 @@ def test_unlimited_completion_does_not_extend_optional_notification_wait(monkeyp
     assert budget.available_ms() is None and budget.target_available_ms() == 0
     controller = SimpleNamespace(port=SimpleNamespace(app_changes=AsyncMock()))
     monkeypatch.setattr("computer_use.interaction.read.views.changes.current_operation_budget", lambda: budget)
-    assert asyncio.run(PostwriteChanges(STAMP).wait(controller, {"appChange": STAMP}, collection_ms=50)) == ()
+    assert (
+        asyncio.run(
+            PostwriteChanges(STAMP).wait(
+                controller, {"appChange": STAMP}, collection_ms=50, settling_started=monotonic()
+            )
+        )
+        == ()
+    )
     controller.port.app_changes.assert_not_awaited()
 
 
@@ -143,8 +160,11 @@ def test_captured_prior_content_without_an_epoch_never_invents_a_native_wait(mon
     monkeypatch.setattr(
         "computer_use.interaction.read.views.changes.current_operation_budget", lambda: OperationBudget(),
     )
-    assert asyncio.run(changes.wait(controller, {"appChange": STAMP}, collection_ms=50)) == ()
-    assert changes.before_tree is before and not changes.input_sampled
+    assert (
+        asyncio.run(changes.wait(controller, {"appChange": STAMP}, collection_ms=50, settling_started=monotonic()))
+        == ()
+    )
+    assert changes.before_tree is before and changes.baseline is None
     controller.port.app_changes.assert_not_awaited()
 
 
@@ -170,20 +190,23 @@ def test_recorded_live7_coverage_and_anonymous_container_do_not_discharge_event_
 
 
 @pytest.mark.parametrize("read_key", ["first_read", "last_read"])
-def test_recorded_live8_covered_input_generation_does_not_wait_for_a_second_event(monkeypatch, read_key):
-    value = json.loads((Path(__file__).parents[1] / "fixtures/recorded/live8-app-change-epochs.json").read_text())
-    controller = SimpleNamespace(port=SimpleNamespace(app_changes=AsyncMock()))
-    monkeypatch.setattr(
-        "computer_use.interaction.read.views.changes.current_operation_budget",
-        lambda: OperationBudget(),
-    )
-    # The captured read is later than the effective requested-input baseline.
-    changes = PostwriteChanges(value["begin"], input_sampled=True)
-    assert value["begin"]["token"].endswith(":23")
-    assert value[read_key]["token"].endswith(":25" if read_key == "first_read" else ":27")
-    result = asyncio.run(changes.wait(controller, {"appChange": value[read_key]}, collection_ms=100))
-    assert result == ()
-    controller.port.app_changes.assert_not_awaited()
+def test_recorded_live8_wait_uses_latest_sample_in_the_same_incarnation(monkeypatch, read_key):
+    epochs = json.loads((Path(__file__).parents[1] / "fixtures/recorded/live8-app-change-epochs.json").read_text())
+    controller, _, _ = setup(directory(window("A")))
+    monkeypatch.setattr("computer_use.interaction.read.views.changes.current_operation_budget", OperationBudget)
+
+    @asynccontextmanager
+    async def lease(target, remaining):
+        yield SimpleNamespace(token="read", target=Binding("session", None, None, None), remaining=remaining)
+
+    controller.port.calls.operation = lease
+    controller.port.app_changes = AsyncMock(return_value={**epochs[read_key], "reason": "timeout", "events": []})
+    changes = PostwriteChanges(epochs["begin"])
+    assert asyncio.run(changes.wait(
+        controller, {"appChange": epochs[read_key]}, collection_ms=100, settling_started=monotonic(),
+    )) == ()
+    controller.port.app_changes.assert_awaited_once()
+    assert controller.port.app_changes.call_args.kwargs["after"] == epochs[read_key]["token"]
 
 
 def test_preparation_only_epoch_does_not_discharge_unconfirmed_requested_input(monkeypatch):
@@ -200,8 +223,11 @@ def test_preparation_only_epoch_does_not_discharge_unconfirmed_requested_input(m
 
     controller.port.calls.operation = lease
     controller.port.app_changes = AsyncMock(return_value={**STAMP, "reason": "timeout", "events": []})
-    changes = PostwriteChanges({**STAMP, "token": "preparation-start"}, input_sampled=False)
-    assert asyncio.run(changes.wait(controller, {"appChange": STAMP}, collection_ms=100)) == ()
+    changes = PostwriteChanges({**STAMP, "token": "preparation-start"})
+    assert (
+        asyncio.run(changes.wait(controller, {"appChange": STAMP}, collection_ms=100, settling_started=monotonic()))
+        == ()
+    )
     controller.port.app_changes.assert_awaited_once()
 
 
@@ -213,13 +239,13 @@ def test_reconciliation_epoch_cannot_claim_that_an_earlier_capture_covered_input
     controller, app, state = setup(before)
     initial = parent_result(state, a, before, reconciled)
     controller.reader.read = AsyncMock(return_value=initial)
-    changes = PostwriteChanges(before["appChange"], initial.tree, input_sampled=True)
+    changes = PostwriteChanges(before["appChange"], initial.tree)
     wait = AsyncMock(return_value=())
     monkeypatch.setattr(PostwriteChanges, "wait", wait)
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=changes)
 
     result = asyncio.run(
-        InterfaceReadPipeline(controller)._collect(
+        InterfaceReadPipeline(controller).collect_resolved(
             app,
             "tree",
             False,
@@ -269,7 +295,7 @@ def test_missing_original_capture_can_receive_window_created_and_deliver_new_for
         }
     )
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             member_target(state, form),
             tree=tree(form, "Meeting title"),
@@ -280,20 +306,20 @@ def test_missing_original_capture_can_receive_window_created_and_deliver_new_for
         adopt(controller, app, after)
         return after
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(side_effect=recheck))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(side_effect=recheck))
     related = RelatedRead(
         member_target(state, a),
         (WindowIdentity.of(a),),
-        changes=PostwriteChanges(STAMP, input_sampled=True),
+        changes=PostwriteChanges(STAMP),
     )
 
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
 
     controller.reader.read.assert_awaited_once()
     controller.port.app_changes.assert_awaited_once()
-    assert pipeline.member.await_count == 1
-    assert pipeline.member.call_args.args[1]["window"] == "Form"
-    assert pipeline.member.call_args.args[2] == "tree"
+    assert pipeline.windows.member.await_count == 1
+    assert pipeline.windows.member.call_args.args[1]["window"] == "Form"
+    assert pipeline.windows.member.call_args.args[2] == "tree"
     assert "Meeting title" in result.text and result.screenshot is None
     coverage = {item["window"]: item for item in observation_data(result)["window_coverage"]}
     assert coverage["Form"]["included"] == ("tree",)
@@ -318,13 +344,13 @@ def test_later_unconfirmed_popup_keeps_its_capture_and_observes_the_current_pare
     controller.reader.read = AsyncMock(return_value=initial)
     pipeline = InterfaceReadPipeline(controller)
     parent = tree(a, "Current parent content")
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, a), tree=parent))
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, a), tree=parent))
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=later),
+        "computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=later),
     )
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
 
-    result = asyncio.run(pipeline._collect(app, "both", False, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, before, None, None, related))
 
     assert "Current parent content" in result.text and result.screenshot is not None
     assert "outside current read scope, tree not expanded" in result.text
@@ -333,9 +359,9 @@ def test_later_unconfirmed_popup_keeps_its_capture_and_observes_the_current_pare
     assert app._context == "A"
     assert state.directory is later
     controller.reader.read.assert_awaited_once()
-    pipeline.member.assert_awaited_once()
-    assert pipeline.member.call_args.args[1]["window"] == "A"
-    assert pipeline.member.call_args.args[2] == "both"
+    pipeline.windows.member.assert_awaited_once()
+    assert pipeline.windows.member.call_args.args[1]["window"] == "A"
+    assert pipeline.windows.member.call_args.args[2] == "both"
     metadata = observation_data(result)
     coverage = {item["window"]: item for item in metadata["window_coverage"]}
     assert metadata["partial"] and coverage["Popup"]["lifecycle"] == "unknown"

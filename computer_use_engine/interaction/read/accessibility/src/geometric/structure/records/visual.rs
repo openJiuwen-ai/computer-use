@@ -678,3 +678,288 @@ pub(in crate::geometric) fn record_row_issue(block: &Block, plan: &GeometricPlan
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::value::Value;
+    use super::*;
+    use crate::{
+        geometric::{AtomLayoutEvidence, AtomSlot, ParentReport},
+        projection::{Projection, ProjectionOptions},
+        wire::decode_json,
+    };
+
+    fn text_atom(id: usize) -> AtomLayoutEvidence {
+        AtomLayoutEvidence {
+            role_label: "Text".into(),
+            source_description: None,
+            state_labels: Vec::new(),
+            has_actions: false,
+            actions_unavailable: false,
+            declarations: false,
+            partial: false,
+            focused: false,
+            slots: matches!(id % 5, 3 | 4 | 1).then(|| AtomSlot {
+                key: "name".into(), format: "text".into(), value: Value::Text("label".into()),
+                block: false, caption: false, protected: false, preview: false, label: None,
+            }).into_iter().collect(),
+        }
+    }
+
+    fn frame(x: f64, y: f64, width: f64, height: f64) -> Box {
+        Box { space: "window".into(), x, y, width, height }
+    }
+
+    #[test]
+    fn repeated_card_envelopes_keep_wrappers_actions_and_conflicts_local() {
+        let mut cards = Vec::new();
+        let mut geometry = HashMap::from([
+            (NodeId(0), frame(0.0, 0.0, 420.0, 350.0)),
+            (NodeId(1), frame(0.0, 0.0, 340.0, 330.0)),
+        ]);
+        let press = r#"[{"kind":"invoke","name":"AXPress"}]"#;
+        for i in 0..5 {
+            let outer = 2 + 5 * i;
+            let y = 8.0 + 60.0 * i as f64;
+            cards.push(format!(
+                r#"{{"ref":"{outer}","role":"group","children":[
+                    {{"ref":"{owner}","role":"group","actions":{press},"children":[
+                        {{"ref":"{title}","role":"staticText","name":"Title",
+                          "actions":[{{"kind":"scroll_to","name":"AXScrollToVisible"}}],"children":[]}},
+                        {{"ref":"{badge}","role":"group","actions":{press},"children":[
+                            {{"ref":"{caption}","role":"staticText","name":"Tag","children":[]}}
+                        ]}}
+                    ]}}
+                ]}}"#,
+                owner=outer+1, title=outer+2, badge=outer+3, caption=outer+4,
+            ));
+            geometry.extend([
+                (NodeId(outer), frame(0.0, y, 300.0, 58.0)),
+                (NodeId(outer+1), frame(6.0, y, 288.0, 56.0)),
+                (NodeId(outer+2), frame(20.0, y+12.0, 65.0, 16.0)),
+                (NodeId(outer+3), frame(98.0, y+12.0, 25.0, 16.0)),
+                (NodeId(outer+4), frame(99.0, y+13.0, 22.0, 14.0)),
+            ]);
+        }
+        cards.insert(2, format!(r#"{{"ref":"27","role":"group","actions":{press},"children":[]}}"#));
+        geometry.insert(NodeId(27), frame(0.0, 0.0, 300.0, 300.0));
+        let root = format!(r#"{{"ref":"0","role":"window","children":[
+            {{"ref":"1","role":"group","children":[{}]}}
+        ]}}"#, cards.join(","));
+        let aliases = (0..28).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(
+            decode_json(root.as_bytes()).unwrap(), &aliases, ProjectionOptions::default(),
+        ).unwrap();
+        let atoms = (0..28).map(|id| (NodeId(id), text_atom(id))).collect();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: Some(&atoms) };
+
+        let inspect = |plan: &GeometricPlan, expected: &[NodeId]| {
+            let panel = plan.block(plan.source_block(NodeId(1)).unwrap()).unwrap();
+            let grouped = panel.children.iter().find_map(|&key| plan.block(key).filter(|b| b.layout == "record-blocks")).unwrap();
+            assert_eq!(grouped.children.iter().map(|&key| plan.block(key).unwrap().record_entry_ref.unwrap()).collect::<Vec<_>>(), expected);
+            assert!(panel.children.contains(&plan.source_block(NodeId(27)).unwrap()));
+            for &key in &grouped.children {
+                let record = plan.block(key).unwrap();
+                let source = record.record_entry_ref.unwrap();
+                assert_eq!(record.primary_ref, Some(NodeId(source.0 - 1)));
+                let row = record.children.iter().find_map(|&child| plan.block(child).filter(|b| b.layout == "record-row")).unwrap();
+                let members: Vec<_> = row.children.iter().map(|&key| plan.block(key).unwrap().primary_ref.unwrap()).collect();
+                assert_eq!(members, [NodeId(source.0 + 1), NodeId(source.0 + 3)]);
+                assert!(plan.block_sources(key).contains(&NodeId(source.0 + 2)));
+            }
+        };
+
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        build(&mut plan, &context).unwrap();
+        crate::content::record::bind_entries(&mut plan, &context);
+        inspect(&plan, &[NodeId(3), NodeId(8), NodeId(13), NodeId(18), NodeId(23)]);
+        assert!(plan.freeze().is_ok());
+
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let native_container = plan.source_block(NodeId(1)).unwrap();
+        plan.regions.record(native_container, (0..5).map(|i| (NodeId(2 + 5 * i), i)).collect());
+        build(&mut plan, &context).unwrap();
+        crate::content::record::bind_entries(&mut plan, &context);
+        inspect(&plan, &[NodeId(3), NodeId(8), NodeId(13), NodeId(18), NodeId(23)]);
+        assert!(plan.freeze().is_ok());
+
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        plan.parent_reports.insert(NodeId(2), ParentReport::Unknown);
+        build(&mut plan, &context).unwrap();
+        crate::content::record::bind_entries(&mut plan, &context);
+        inspect(&plan, &[NodeId(8), NodeId(13), NodeId(18), NodeId(23)]);
+        assert!(plan.freeze().is_ok());
+
+        // Flattened display frontier: one unmeasured native entry separates
+        // recognized records in different layout partitions of the same list.
+        let mut sparse = geometry.clone();
+        sparse.remove(&NodeId(12));
+        sparse.remove(&NodeId(13));
+        let partial = GeometricContext { geometry: &sparse, ..context };
+        let mut plan = GeometricPlan::seed(&partial, true).unwrap();
+        let pane = plan.source_block(NodeId(1)).unwrap();
+        let original = plan.block(pane).unwrap().children.clone();
+        let mut frontier = Block::new("visual-frontier".into(), "region", None, original.clone());
+        frontier.layout = "regions";
+        let frontier = plan.insert(frontier);
+        plan.block_mut(pane).unwrap().children = vec![frontier];
+        plan.regions.record(pane, (0..5).map(|i| (NodeId(2 + 5 * i), usize::from(i >= 2))).collect());
+        build(&mut plan, &partial).unwrap();
+        crate::content::record::bind_entries(&mut plan, &partial);
+        assert_eq!(plan.block(frontier).unwrap().children, original);
+        for (owner, expected) in [(2, Some(3)), (7, Some(8)), (12, None), (17, Some(18)), (22, Some(23))] {
+            assert_eq!(plan.block(plan.source_block(NodeId(owner)).unwrap()).unwrap().record_entry_ref, expected.map(NodeId));
+        }
+        assert!(plan.freeze().is_ok());
+
+        let mut missing_owner = geometry.clone();
+        missing_owner.remove(&NodeId(13));
+        let context_without_owner = GeometricContext { geometry: &missing_owner, ..context };
+        let mut plan = GeometricPlan::seed(&context_without_owner, true).unwrap();
+        let counts = HashMap::from([(NodeId(12), 1)]);
+        let frontier = plan.source_block(NodeId(13)).unwrap();
+        for confirmed in [false, true] {
+            plan.relations = vec![crate::geometric::Relation {
+                source: NodeId(12), property: "children".into(), kind: "children".into(),
+                targets: vec![NodeId(13)], complete: true, confirmed,
+            }];
+            let index = super::super::child_relations(&plan.relations);
+            let found = envelope(&plan, &context_without_owner, NodeId(13), &counts, &index);
+            assert_eq!(found.map(|(scope, branch, _)| (scope, branch)), confirmed.then_some((NodeId(1), NodeId(12))));
+            if let Some((_, _, bounds)) = found {
+                assert_eq!(crate::content::record::unique_entry(&context_without_owner, &record_owners(&plan, &context_without_owner, frontier, bounds,
+                    &HashSet::from([NodeId(14), NodeId(16)]))), Some(NodeId(13)));
+                assert!(!missing_owner.contains_key(&NodeId(13)));
+            }
+        }
+
+        let mut overlap = geometry.clone();
+        for id in 7..12 {
+            overlap.get_mut(&NodeId(id)).unwrap().y -= 60.0;
+        }
+        let overlapping = GeometricContext { geometry: &overlap, ..context };
+        let mut plan = GeometricPlan::seed(&overlapping, true).unwrap();
+        build(&mut plan, &overlapping).unwrap();
+        crate::content::record::bind_entries(&mut plan, &overlapping);
+        inspect(&plan, &[NodeId(13), NodeId(18), NodeId(23)]);
+        assert!(plan.freeze().is_ok());
+
+        for action in [
+            r#"[{"kind":"invoke","name":"AXPress","available":false}]"#,
+            r#"[{"kind":"invoke","name":"AXPress","target":["another field"]}]"#,
+        ] {
+            let changed = root.replacen(press, action, 1);
+            let projection = Projection::prepare(
+                decode_json(changed.as_bytes()).unwrap(), &aliases, ProjectionOptions::default(),
+            ).unwrap();
+            let context = GeometricContext { projection: &projection, ..context };
+            let mut plan = GeometricPlan::seed(&context, true).unwrap();
+            build(&mut plan, &context).unwrap();
+        crate::content::record::bind_entries(&mut plan, &context);
+            let record = plan.block(plan.source_block(NodeId(2)).unwrap()).unwrap();
+            assert_eq!(record.layout, "visual-record");
+            assert_eq!(record.record_entry_ref, None);
+            assert!(plan.block_sources(plan.source_block(NodeId(2)).unwrap()).contains(&NodeId(3)));
+            assert!(plan.freeze().is_ok());
+        }
+    }
+
+    #[test]
+    fn native_action_capability_keeps_records_whose_captions_fold_into_the_owner() {
+        use crate::{capture::ReadCapture, compact::CompactSnapshot, numbering::SessionAliases};
+
+        fn source(
+            id: &str, role: &str, [x, y, width, height]: [u32; 4],
+            children: &[&str], value: Option<&str>, press: bool,
+        ) -> String {
+            let child_count = children.len();
+            let children = children.iter().map(|ref_| {
+                format!(r#"{{"nativeType":"AXUIElement","data":{{"ref":"{ref_}"}}}}"#)
+            }).collect::<Vec<_>>().join(",");
+            let press_action = r#"{"nativeType":"record","data":{"fields":[["name",{"nativeType":"CFString","data":"AXPress"}]]}}"#;
+            let action = if press { press_action } else { "" };
+            let action_count = usize::from(press);
+            let value = value.map(|text| format!(
+                r#",{{"key":["macos.ax","AXValue"],"value":{{"nativeType":"CFString","data":"{text}"}}}}"#,
+            )).unwrap_or_default();
+            format!(r#"{{
+                "id":"{id}","source":"macos.ax","kind":"element","nativeType":"AXUIElement","properties":[
+                    {{"key":["macos.ax","AXRole"],"value":{{"nativeType":"CFString","data":"{role}"}}}},
+                    {{"key":["macos.ax","AXEnabled"],"value":{{"nativeType":"CFBoolean","data":true}}}},
+                    {{"key":["macos.ax","AXPosition"],"value":{{
+                        "nativeType":"AXValue.CGPoint","data":{{"fields":[
+                            ["x",{{"nativeType":"CGFloat","data":{x}}}],["y",{{"nativeType":"CGFloat","data":{y}}}]
+                        ]}},"metadata":[["coordinate_space",{{"nativeType":"CFString","data":"macos.ax.global_screen"}}],
+                            ["unit",{{"nativeType":"CFString","data":"point"}}],
+                            ["coordinate_metadata_source",{{"nativeType":"CFString","data":"api_contract"}}]]
+                    }}}},
+                    {{"key":["macos.ax","AXSize"],"value":{{
+                        "nativeType":"AXValue.CGSize","data":{{"fields":[
+                            ["width",{{"nativeType":"CGFloat","data":{width}}}],["height",{{"nativeType":"CGFloat","data":{height}}}]
+                        ]}},"metadata":[["unit",{{"nativeType":"CFString","data":"point"}}],
+                            ["coordinate_metadata_source",{{"nativeType":"CFString","data":"api_contract"}}]]
+                    }}}},
+                    {{"key":["macos.ax","AXChildren"],"value":{{"nativeType":"CFArray","data":{{"items":[{children}]}}}},
+                        "read":{{"complete":true,"details":[["relation",{{"nativeType":"CFBoolean","data":true}}],
+                            ["certainty",{{"nativeType":"CFString","data":"confirmed"}}],
+                            ["state",{{"nativeType":"CFString","data":"complete"}}],
+                            ["total",{{"nativeType":"CFNumber","data":{child_count}}}]]}}}},
+                    {{"key":["toolkit","actions"],"value":{{"nativeType":"CFArray","data":{{"items":[{action}]}}}},
+                        "read":{{"complete":true,"details":[["state",{{"nativeType":"CFString","data":"complete"}}],
+                            ["total",{{"nativeType":"CFNumber","data":{action_count}}}]]}}}}{value}
+                ]
+            }}"#)
+        }
+
+        let mut nodes = vec![
+            source("window", "AXWindow", [0, 0, 360, 230], &["pane"], None, false),
+            source("pane", "AXScrollArea", [7, 5, 310, 215], &["Alpha", "Beta", "Gamma"], None, false),
+        ];
+        for (index, record) in ["Alpha", "Beta", "Gamma"].into_iter().enumerate() {
+            let y = 12 + 50 * index as u32;
+            let title = format!("{record}-title");
+            let tag = format!("{record}-tag");
+            nodes.extend([
+                source(record, "AXGroup", [10, y, 300, 48], &[&title, &tag], None, true),
+                source(&title, "AXStaticText", [20, y + 8, 64, 18], &[], Some(record), false),
+                source(&tag, "AXStaticText", [200, y + 8, 40, 18], &[], Some("Ready"), false),
+            ]);
+        }
+        let raw = format!(r#"{{
+            "kind":"observation","session":"driver","platform":"macos","roots":["window"],"nodes":[{}],
+            "read":{{"intervalNs":[1,2],"details":[["surface",{{"nativeType":"CFString","data":"surface"}}],
+                ["observation_id",{{"nativeType":"CFString","data":"capture"}}]]}}
+        }}"#, nodes.join(","));
+        let capture = ReadCapture::from_wire_value(
+            &decode_json(raw.as_bytes()).unwrap(), Some("window".into()), vec!["nativeActionIntents".into()],
+        ).unwrap();
+        let aliases = capture.initial_aliases(&mut SessionAliases::new("driver".into())).unwrap();
+        let prepared = capture.prepare(&aliases, ProjectionOptions {
+            compact: true, public_api: true, defer_visual_composition: true, ..ProjectionOptions::default()
+        }).unwrap();
+
+        let visible = prepared.visible_refs().unwrap();
+        assert_eq!(visible.len(), 5);
+        let projection = prepared.projections().next().unwrap();
+        let owners: Vec<_> = [NodeId(2), NodeId(5), NodeId(8)].into_iter().map(|owner| {
+            let node = projection.node(owner).unwrap();
+            assert_eq!(node.field("capabilities").unwrap().get("click").and_then(Value::as_str), Some("available"));
+            assert_eq!(node.text_sources.iter().map(|caption| caption.fact.source).collect::<Vec<_>>(),
+                [NodeId(owner.0 + 1), NodeId(owner.0 + 2)]);
+            for source in [NodeId(owner.0 + 1), NodeId(owner.0 + 2)] {
+                let caption = projection.node(source).unwrap();
+                assert!(!visible.contains(&caption.reference.as_str()));
+            }
+            node.reference.clone()
+        }).collect();
+        let compact = CompactSnapshot::prepare(prepared, None, 0).unwrap();
+        assert_eq!(compact.visible_refs().unwrap().len(), 5);
+        let text = compact.render(&mut Default::default()).unwrap().body.text();
+        assert_eq!(text.matches("Entry: ").count(), owners.len(), "{text}");
+        for (owner, title) in owners.into_iter().zip(["Alpha", "Beta", "Gamma"]) {
+            assert!(text.lines().any(|line| line.trim_start().starts_with(&format!("Entry: {owner} "))
+                && line.contains(title) && line.contains("Ready")), "{text}");
+        }
+    }
+
+}

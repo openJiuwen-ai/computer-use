@@ -5,6 +5,7 @@
 These are offline contract regressions, not Linux desktop acceptance tests.
 """
 
+import asyncio
 import importlib
 import sys
 import threading
@@ -17,6 +18,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.write.engine import Engine
+from computer_use.native.contracts import HostPolicy, Intent
+from computer_use.native.transport import ConnectionPort, decode_binding
+from computer_use.protocol.execution import decode_execution_result
 
 
 @pytest.fixture(scope="module")
@@ -88,7 +94,7 @@ def scene(native_modules):
         s.hits.append(point)
         x, y, width, height = s.current.rect
         if s.covered or not (x <= point[0] < x + width and y <= point[1] < y + height):
-            raise s.failure("The original window point is covered.", "stale_target")
+            raise m.x11.PointerPlacementChanged("The original window point is covered.")
         assert instance is selected
 
     def event(kind, detail=0, x=0, y=0):
@@ -139,7 +145,7 @@ def scene(native_modules):
     captures.entries["image"] = m.capture.ImageBinding(dict(target), capture)
     unit = m.pointer.NativePointer(backend, store, directory, captures)
 
-    def inspect(kind="click", *, desktop_target=False, parameters=None, legacy=False):
+    def inspect(kind="click", *, desktop_target=False, parameters=None, legacy=False, operation=None):
         if desktop_target:
             target.update(instance=None, rootWindow=None, surface=None)
             capture.instance, capture.window, capture.scope = None, None, "desktop"
@@ -152,7 +158,8 @@ def scene(native_modules):
             else dict(x=10, y=15, **({"direction": "down", "pages": 0.25} if kind == "scroll" else {}))
         )
         intent = m.pointer.pointer_intent({"kind": kind, "parameters": defaults if parameters is None else parameters})
-        operation = m.operation.NativeOperation(dict(target), ctx.deadline, intent, writable=True)
+        if operation is None:
+            operation = m.operation.NativeOperation(dict(target), ctx.deadline, intent, writable=True)
         if kind == "click" and not legacy:
             operation.click_contract = "v1"
         facts = unit.inspect(operation, target, (), ctx)
@@ -187,6 +194,63 @@ def scene(native_modules):
 
 def move(scene, origin=(300, 200)):
     scene.current = replace(scene.current, rect=(*origin, *scene.current.rect[2:]))
+
+
+@pytest.mark.parametrize("change", ["move", "cover", "continuous_move"])
+def test_sdk_bounds_reselection_on_original_window_before_first_press(scene, change):
+    requests = []
+    operation = None
+
+    async def request(method, params, _budget):
+        nonlocal operation
+        requests.append(method)
+        if method == "begin":
+            return {"operation": "lease", "target": params["target"], "clickContract": params["clickContract"]}
+        if method == "finish":
+            return {"cleanup": "complete"}
+        if method == "inspect":
+            result = scene.inspect(operation=operation)
+            operation = scene.operation
+        else:
+            assert method == "execute"
+            command = params["command"]
+            assert command["target"] == scene.target and command["primitiveId"] == scene.primitive["id"]
+            result, _ = scene.dispatch(foreground=command["foreground"], step=params["step"])
+        return decode_execution_result(method, result)
+
+    def change_after_motion(kind, *_):
+        if kind != 6:
+            return
+        if change == "continuous_move":
+            x, y = scene.current.rect[:2]
+            move(scene, (x + 20, y + 10))
+            return
+        scene.event_hook = None
+        if change == "move":
+            move(scene)
+        else:
+            scene.covered = True
+
+    scene.event_hook = change_after_motion
+    connection = SimpleNamespace(
+        platform="linux", capabilities=("nativeClickPipelineV1",), session_identity=(1, "session"),
+        protocol_version=6, request=request,
+    )
+    engine = Engine(ConnectionPort(connection, HostPolicy(allow_global_input=True)))
+    click = engine.execute(Intent("click", {"x": 10, "y": 15}), decode_binding(scene.target))
+    if change == "continuous_move":
+        with pytest.raises(ComputerUseError) as failure:
+            asyncio.run(click)
+        assert failure.value.code == "input_unavailable"
+        assert requests == ["begin", "inspect", "execute", "inspect", "execute", "inspect", "finish"]
+        assert scene.events == [(6, 0, 120, 110), (6, 0, 140, 120)] and not scene.activations
+        return
+    result = asyncio.run(click)
+    assert result["status"] == "dispatched"
+    assert requests == ["begin", "inspect", "execute", "inspect", "execute", "finish"]
+    expected_point = (320, 230) if change == "move" else (120, 110)
+    assert scene.events == [(6, 0, 120, 110), (6, 0, *expected_point), (4, 1, 0, 0), (5, 1, 0, 0)]
+    assert scene.activations == ([] if change == "move" else ["original"])
 
 
 @pytest.mark.parametrize("stage", ("before_inspect", "after_inspect", "exposure", "native_idle"))
@@ -323,7 +387,7 @@ def test_window_move_after_freeze_before_first_motion_stops_without_rebasing(sce
 
     receipt, _ = scene.dispatch()
 
-    assert receipt["dispatch"] == "notDispatched" and receipt["errorCode"] == "stale_target"
+    assert receipt["dispatch"] == "notDispatched" and receipt["retryReason"] == "preconditionChanged"
     assert frozen_at_move == [((120, 110),)] and scene.events == []
     assert "frozen" in receipt["detail"]
 
@@ -353,12 +417,13 @@ def test_changes_after_initial_motion_stop_before_press_and_do_not_replay(scene,
     scene.event_hook = after_motion
     receipt, command = scene.dispatch()
 
-    assert receipt["dispatch"] == "partial" and receipt["retryReason"] is None
+    recoverable = change in ("move", "cover")
+    assert receipt["dispatch"] == "notDispatched"
+    assert receipt["retryReason"] == ("preconditionChanged" if recoverable else None)
+    assert receipt["click"]["continuation"]["kind"] == ("reselectWithinScope" if recoverable else "stop")
+    assert receipt["click"]["preparationEvidence"][-1]["effect"] == "contextOnly"
     assert scene.events == [(6, 0, 120, 110)]
-    assert receipt["click"]["continuation"]["kind"] == "observe"
     assert scene.operation.step(1, command, lambda: pytest.fail("must retain receipt")) == receipt
-    with pytest.raises(scene.failure, match="already ended or dispatched"):
-        scene.dispatch(step=2)
     assert len(scene.events) == 1
 
 

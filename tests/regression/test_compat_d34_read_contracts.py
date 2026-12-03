@@ -11,10 +11,12 @@ import pytest
 from compat_read_fixtures import children, element, scalar, snapshot
 from computer_use.client.factory import session_controller
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.query.instances.scope import member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import capture_header, publish
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.native.contracts import Binding, Intent, Knowledge
 from computer_use.native.lifecycle import CallLifecycle
@@ -55,35 +57,35 @@ class UI(SimpleNamespace):
 
 
 def window(key, *, title="Same title", parent=None):
-    return dict(
-        window=key,
-        instance="instance:" + key,
-        surface="surface:" + key,
-        node="node:" + key,
-        title=title,
-        kind="window",
-        nativeWindow=True,
-        accessibility=True,
-        modal=False,
-        parent=parent,
-        parentState="known" if parent else "none",
-    )
+    return {
+        "window": key,
+        "instance": "instance:" + key,
+        "surface": "surface:" + key,
+        "node": "node:" + key,
+        "title": title,
+        "kind": "window",
+        "nativeWindow": True,
+        "accessibility": True,
+        "modal": False,
+        "parent": parent,
+        "parentState": "known" if parent else "none",
+    }
 
 
 def directory(*items, focused=None, reasons=(), ended=()):
-    return dict(
-        kind="surfaces",
-        session="session",
-        application="application",
-        platform="macos",
-        observed=dict(id="read", startedAt=1, completedAt=2),
-        surfaces=list(items),
-        focusedWindow=focused,
-        stopReasons=list(reasons),
-        rootDiscoveryComplete=not reasons,
-        endedWindows=[{key: item[key] for key in ("window", "instance", "surface")} for item in ended],
-        provider=dict(status="notRequested", attribute=None, writeStatus=None),
-    )
+    return {
+        "kind": "surfaces",
+        "session": "session",
+        "application": "application",
+        "platform": "macos",
+        "observed": {"id": "read", "startedAt": 1, "completedAt": 2},
+        "surfaces": list(items),
+        "focusedWindow": focused,
+        "stopReasons": list(reasons),
+        "rootDiscoveryComplete": not reasons,
+        "endedWindows": [{key: item[key] for key in ("window", "instance", "surface")} for item in ended],
+        "provider": {"status": "notRequested", "attribute": None, "writeStatus": None},
+    }
 
 
 def setup(current):
@@ -108,7 +110,7 @@ def setup(current):
     first = current["surfaces"][0] if current["surfaces"] else None
     state.anchor = WorkingWindow("application", "Fixture", member_target(state, first)) if first else None
     ui = UI(_instance=state, _anchor=None, _context=first["window"] if first else None, _image=None)
-    controller.register(ui, dict(selector="Fixture"))
+    controller.register(ui, {"selector": "Fixture"})
     return controller, ui, state
 
 
@@ -166,7 +168,7 @@ def test_fixed_window_delivery_updates_shared_context_without_rebinding_handle()
     current = directory(a, b)
     controller, app, state = setup(current)
     fixed = UI(_instance=state, _anchor="B", _context="B", _image=None)
-    controller.register(fixed, dict(selector="Fixture"))
+    controller.register(fixed, {"selector": "Fixture"})
     publish(controller, fixed, "B body", directory=current)
     assert state.input_context == WindowIdentity.of(b)
     assert fixed._anchor == "B" and app._anchor is None
@@ -231,16 +233,16 @@ def test_related_diff_preserves_only_confirmed_reported_ax_focus(monkeypatch, se
         document=DisplayDocument.join(()), refs={}, windows={}, gaps=(), scope_confirmed=True,
     )
     controller.reader.read = AsyncMock(return_value=observed)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.remember", lambda *_: None)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=current))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.remember", lambda *_: None)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=current))
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.publish",
+        "computer_use.interaction.read.views.window_delivery.publish",
         lambda _c, _o, document, *_a, **_kw: {"document": document, "refs": tree.refs},
     )
     pipeline = InterfaceReadPipeline(controller)
-    before = asyncio.run(pipeline._collect(app, "tree", False, None, current, observed, None, None))
+    before = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, current, observed, None, None))
     related = RelatedRead(target, (WindowIdentity.of(a),))
-    after = asyncio.run(pipeline._collect(app, "tree", False, None, current, observed, None, related))
+    after = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, current, observed, None, related))
     plan = plan_document_diff(before["document"], after["document"], before["refs"], after["refs"])
     delivered = render_document(after["document"], plan, public_api=True)
     assert "Tree: unchanged" in delivered
@@ -258,13 +260,13 @@ def test_related_failed_new_detail_preserves_original_image_and_catalogue(monkey
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),))
     controller.reader.read = AsyncMock(
         side_effect=ComputerUseError(
-            dict(
-                code="observation_incomplete",
-                target="Child",
-                effect="none",
-                detail="new child not ready",
-                next="observe",
-            )
+            {
+                "code": "observation_incomplete",
+                "target": "Child",
+                "effect": "none",
+                "detail": "new child not ready",
+                "next": "observe",
+            }
         )
     )
     pipeline = InterfaceReadPipeline(controller)
@@ -278,18 +280,19 @@ def test_related_failed_new_detail_preserves_original_image_and_catalogue(monkey
             gaps=() if item["window"] == "A" else (gap,),
         )
 
-    pipeline.member = member
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.remember", lambda *_: None)
+    pipeline.windows.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_transition.remember", lambda *_: None)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.remember", lambda *_: None)
     monkeypatch.setattr(
         "computer_use.interaction.read.acquisition.images.composite.pipeline.InterfaceImagePipeline.run",
         lambda self, owner, parts, **_kw: (SimpleNamespace(png=b"old pixels"), []),
     )
     monkeypatch.setattr("computer_use.protocol.captures.capture_metadata", lambda _: {})
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.publish",
+        "computer_use.interaction.read.views.window_delivery.publish",
         lambda _c, _o, text, screenshot=None, **kw: (text.text, screenshot, kw),
     )
-    text, image, metadata = asyncio.run(pipeline._collect(app, "both", False, None, current, None, None, related))
+    text, image, metadata = asyncio.run(pipeline.collect_resolved(app, "both", False, None, current, None, None, related))
     assert image == b"old pixels" and metadata["content_available"]
     assert "window=0" in text and "window=1" in text
     assert "original window is shown" in text and metadata["partial"]
@@ -302,9 +305,9 @@ def test_write_suffix_observes_owning_app_and_retains_original_lifecycle():
     before, after = directory(a), directory(a, child, focused="Child")
     controller, app, state = setup(before)
     fixed = UI(_instance=state, _anchor="A", _app=app, _image=None)
-    controller.register(fixed, dict(selector="Fixture"))
+    controller.register(fixed, {"selector": "Fixture"})
     target = member_target(state, a)
-    receipt = dict(status="dispatched", target="A button", detail="Click delivered once")
+    receipt = {"status": "dispatched", "target": "A button", "detail": "Click delivered once"}
     controller.engine.execute = AsyncMock(return_value=receipt)
     observed = lazy_observation(CapturedTextDocument("Child input; window=1"))
     retain_observation_data(observed, (), (), directory=after)
@@ -327,23 +330,23 @@ def test_write_suffix_observes_owning_app_and_retains_original_lifecycle():
 def test_fixed_window_read_needs_no_application_display_primary(monkeypatch):
     a, b = window("A"), window("B")
     current = directory(a, b, focused="B")
-    controller, app, state = setup(current)
+    controller, _app, state = setup(current)
     fixed = UI(_instance=state, _anchor="A", _context=None, _image=None)
-    controller.register(fixed, dict(selector="Fixture"))
+    controller.register(fixed, {"selector": "Fixture"})
     state.anchor = None
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, a)))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.remember", lambda *_: None)
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, a)))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.remember", lambda *_: None)
     monkeypatch.setattr(
         "computer_use.interaction.read.acquisition.images.composite.pipeline.InterfaceImagePipeline.run",
         lambda *_: (None, []),
     )
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.publish", lambda _c, _o, text, *args, **kw: text.text
+        "computer_use.interaction.read.views.window_delivery.publish", lambda _c, _o, text, *args, **kw: text.text
     )
-    text = asyncio.run(pipeline._collect(fixed, "image", False, None, current, None, None, None))
-    assert pipeline.member.await_count == 1
-    assert pipeline.member.call_args.args[1]["window"] == "A"
+    text = asyncio.run(pipeline.collect_resolved(fixed, "image", False, None, current, None, None, None))
+    assert pipeline.windows.member.await_count == 1
+    assert pipeline.windows.member.call_args.args[1]["window"] == "A"
     assert "window=0" in text and "window=1" in text
     assert "outside read scope" in text
     assert state.anchor is None and fixed._anchor == "A"
@@ -362,10 +365,10 @@ def test_sheet_dismissal_restores_original_window_context_only_on_related_delive
         _input_context=WindowIdentity.of(sheet),
         _delivered_generation=0,
     )
-    controller.register(fixed, dict(selector="Fixture"))
+    controller.register(fixed, {"selector": "Fixture"})
     target = member_target(state, sheet)
     controller.engine.execute = AsyncMock(
-        return_value=dict(status="dispatched", target="Sheet", detail="Dismissed once")
+        return_value={"status": "dispatched", "target": "Sheet", "detail": "Dismissed once"}
     )
     events = []
     set_observation_handler(events.append)
@@ -422,12 +425,12 @@ def test_related_independent_window_cannot_change_fixed_window_receiver():
 def test_visual_sampling_preserves_query_root_only_for_same_window_identity():
     from dataclasses import replace
 
-    from computer_use.interaction.read.views.pipeline import remember
+    from computer_use.interaction.read.views.window_parts import remember
 
     item = window("A")
     controller, app, state = setup(directory(item))
     owner = UI()
-    controller.register(owner, dict(selector="Fixture"))
+    controller.register(owner, {"selector": "Fixture"})
     state.owners["A"] = owner
     original = member_target(state, item)
     native_state = controller.state(owner)
@@ -454,7 +457,7 @@ def test_application_lookup_context_captures_delivered_window_and_menu_configura
     current = directory(a, b)
     controller, alias, state = setup(current)
     internal = UI(_instance=state, _anchor=None, _context="B", _image=None)
-    controller.register(internal, dict(selector="Fixture"))
+    controller.register(internal, {"selector": "Fixture"})
     old_menu, new_menu = UI(), UI()
     for menu in (old_menu, new_menu):
         controller.register(menu, {"selector": "Fixture"})
@@ -495,7 +498,7 @@ def test_related_window_lookup_resets_menu_mode_and_excludes_unrelated_menus():
     )
     menu_a, menu_b = UI(), UI()
     for owner, key in ((menu_a, "A"), (menu_b, "B")):
-        controller.register(owner, dict(selector="Fixture"))
+        controller.register(owner, {"selector": "Fixture"})
         controller.state(owner).query_target = Binding("session", "menu-instance", None, "menu:" + key, "menu-node")
         controller.state(owner).menu_window_identity = WindowIdentity.of(state.members[key])
     app._menu_only, app._lookup_scopes = False, (menu_a, menu_b)
@@ -512,7 +515,7 @@ def test_catalogue_only_observation_does_not_republish_previous_menu_lookup():
     state.anchor = None
     app._menu_only, app._lookup_scopes = True, (UI(),)
     result = asyncio.run(
-        InterfaceReadPipeline(controller)._collect(app, "image", False, None, current, None, None, None)
+        InterfaceReadPipeline(controller).collect_resolved(app, "image", False, None, current, None, None, None)
     )
     assert "window=0" in result.text
     assert state.lookup_context.window is None
@@ -526,7 +529,7 @@ def test_menu_source_window_identity_survives_later_same_surface_menu_read():
     controller, app, state = setup(directory(a, b))
     controller.reader.number_snapshots = lambda values: values
     controller.remember_observation = lambda native_state, target, tree: native_state.refs.update(
-        {ref: dict(binding=target) for ref in tree.refs}
+        {ref: {"binding": target} for ref in tree.refs}
     )
     target = Binding("session", "menu-instance", None, "shared-application-menu", "menu-root")
     first = SimpleNamespace(
@@ -608,12 +611,12 @@ def test_sheet_closes_during_related_capture_then_surviving_fixed_parent_is_deli
         assert item["window"] == "B"
         return WindowPart(member_target(state, item), tree=tree)
 
-    pipeline.member = AsyncMock(side_effect=member)
+    pipeline.windows.member = AsyncMock(side_effect=member)
     set_observation_handler(lambda _: None)
     try:
-        result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
-        assert pipeline.member.await_count == 1
-        assert pipeline.member.call_args.args[1]["window"] == "B"
+        result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
+        assert pipeline.windows.member.await_count == 1
+        assert pipeline.windows.member.call_args.args[1]["window"] == "B"
         assert "B input" in result.text
         assert parent._input_context == WindowIdentity.of(sheet)
         assert original_lifecycle(original, observation_data(result)["directory"], related.original_window) == "closed"
@@ -675,11 +678,11 @@ def test_rootless_fixed_popup_observes_current_app_window_without_rebinding_popu
     async def member(owner, item, view, **kwargs):
         return WindowPart(member_target(state, item), tree=tree if item["window"] == "B" else None)
 
-    pipeline.member = AsyncMock(side_effect=member)
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+    pipeline.windows.member = AsyncMock(side_effect=member)
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
     assert "B input" in result.text
-    assert any(call.args[1]["window"] == "B" for call in pipeline.member.call_args_list)
-    assert all(call.args[2] == "tree" for call in pipeline.member.call_args_list)
+    assert any(call.args[1]["window"] == "B" for call in pipeline.windows.member.call_args_list)
+    assert all(call.args[2] == "tree" for call in pipeline.windows.member.call_args_list)
     assert fixed._window_identity is original
     assert fixed._input_context == WindowIdentity.of(popup)
     assert state.input_context == WindowIdentity.of(b)
@@ -705,17 +708,17 @@ def test_app_scope_observes_fresh_primary_when_old_principal_closes_during_colle
     )
     pipeline = InterfaceReadPipeline(controller)
     tree = snapshot(member_target(state, b), nodes=[element(b["node"], "AXWindow", "B input")])
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, b), tree=tree))
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, b), tree=tree))
     set_observation_handler(lambda _: None)
     try:
-        result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related))
+        result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, related))
         assert state.input_context == WindowIdentity.of(sheet)
         assert original_lifecycle(original, observation_data(result)["directory"], related.original_window) == "closed"
         if case == "ambiguous":
-            pipeline.member.assert_not_awaited()
+            pipeline.windows.member.assert_not_awaited()
             assert not observation_data(result)["content_available"]
         else:
-            requested = [call.args[1]["window"] for call in pipeline.member.call_args_list]
+            requested = [call.args[1]["window"] for call in pipeline.windows.member.call_args_list]
             assert requested == (["B", "Menu"] if case == "single" else ["B"])
             assert "B input" in result.text
             assert state.anchor.root.root_window == "B"  # Presentation primary only, before delivery.

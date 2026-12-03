@@ -22,7 +22,7 @@ def test_application_menu_guidance_reaches_mcp_and_reference_agent():
     assert "app.read(menu_path=['Edit'], window=ref)" in description
     assert "exact visible menu titles" in description
     assert "app.element(item_ref).click() on the same App" in description
-    assert "a shortcut displayed for that enabled item" in description
+    assert "the displayed shortcut invokes that command" in description
     assert "app.press_key(shown_shortcut, window=ref)" in description
 
 

@@ -5,7 +5,10 @@ use crate::{
     geometric::GeometricContext,
     geometry::Geometry,
     projection::ProjectionOptions,
-    render::atoms::{plan_atoms, AtomOptions},
+    render::{
+        atoms::{plan_atoms, AtomOptions},
+        geometric::{render_geometric, WriterOptions},
+    },
     wire::decode_json,
 };
 
@@ -20,24 +23,38 @@ fn fixture(
     missing_last: bool,
     unread_issue: bool,
 ) -> (Projection, FactSnapshot) {
+    fixture_with_levels(outline, &vec![Some(1); count], overlap, missing_last, unread_issue)
+}
+
+fn fixture_with_levels(
+    outline: bool,
+    levels: &[Option<usize>],
+    overlap: bool,
+    missing_last: bool,
+    unread_issue: bool,
+) -> (Projection, FactSnapshot) {
+    let count = levels.len();
     let display_role = if outline { "outline" } else { "table" };
     let native_role = if outline { "tree" } else { "table" };
     let mut rows = Vec::new();
     let mut native = Vec::new();
     let mut native_rows = Vec::new();
     let mut positions = Vec::new();
-    for index in 0..count {
+    for (index, level) in levels.iter().enumerate() {
         let row = 1 + index * 2;
         let cell = row + 1;
         let span = if index == 0 && overlap { 2 } else { 1 };
         let selected = index == 1;
-        rows.push(format!(r#"{{"ref":"{row}","role":"row","index":{index},"disclosureLevel":1,"selected":{selected},"children":[
+        let display_level = level.map_or_else(String::new, |level| format!(r#", "disclosureLevel":{level}"#));
+        let native_level = level.map_or_else(String::new, |level| format!(r#", "level":{level}"#));
+        rows.push(format!(r#"{{"ref":"{row}","role":"row","index":{index}{display_level},
+            "selected":{selected},"children":[
             {{"ref":"{cell}","role":"cell","rowRange":{{"location":{index},"length":{span}}},
              "columnRange":{{"location":0,"length":1}},"name":"Cell {cell}","children":[]}}
         ]}}"#));
         native_rows.push(format!(r#""row{row}""#));
         positions.push(index.to_string());
-        native.push(format!(r#""row{row}":{{"role":"row","structure":{{"index":{index},"level":1}},"relations":{{
+        native.push(format!(r#""row{row}":{{"role":"row","structure":{{"index":{index}{native_level}}},"relations":{{
             "children":{{"kind":"children","targets":["cell{cell}"],"positions":[0],"total":1,"evidence":"reported","enumeration":"enumerated"}}
         }}}}"#));
         let structure = if missing_last && index + 1 == count {
@@ -199,6 +216,119 @@ pub(crate) fn viewport_fixture(repeated_selection: bool) -> (Projection, FactSna
 }
 
 #[test]
+fn visible_rows_match_their_original_header_buttons_and_leave_clipped_rows_in_the_tree() {
+    let (projection, facts, geometry) = viewport_fixture(false);
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "viewport-table");
+    assert_eq!(
+        table.headings.iter().flatten()
+            .map(|heading| (heading.reference, heading.label_source, heading.label.as_str())).collect::<Vec<_>>(),
+        [(NodeId(2), NodeId(3), "Name"), (NodeId(4), NodeId(5), "Size")],
+    );
+    assert_eq!(table.remaining_refs, [NodeId(12)]);
+    assert_eq!(table.consumed_refs, [NodeId(6), NodeId(7), NodeId(8), NodeId(9), NodeId(10), NodeId(11)]);
+    assert!(table.row_prefix.as_ref().unwrap().states.is_empty());
+    assert_eq!(table.detail_fields.iter().map(|field| field.reference).collect::<Vec<_>>(),
+        [NodeId(7), NodeId(8), NodeId(10), NodeId(11)]);
+}
+
+#[test]
+fn conflicting_visual_positions_do_not_override_reported_column_indices() {
+    let (projection, mut facts, geometry) = viewport_fixture(false);
+    let nodes = facts.observation.get_mut("nodes").unwrap();
+    for (token, index, label) in [("node2", 1, "Name"), ("node4", 0, "Size")] {
+        let Value::Map(header) = nodes.get_mut(token).unwrap() else { panic!("expected a header") };
+        header.push(("name".into(), Value::Text(label.into())));
+        header.push(("structure".into(), Value::Map(vec![("column_index".into(), Value::Int(index))])));
+    }
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.column_labels, [Some("Size".into()), Some("Name".into())]);
+    assert!(table.headings.iter().all(Option::is_none));
+}
+
+#[test]
+fn column_correspondence_survives_an_inset_header_while_a_floating_strip_is_not_a_header() {
+    let (projection, facts, mut geometry) = viewport_fixture(false);
+    for id in [NodeId(2), NodeId(4)] {
+        let header = geometry.get_mut(&id).unwrap();
+        header.y = 2.;
+        header.height = 17.;
+    }
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "viewport-table");
+    assert_eq!(table.headings.iter().flatten().map(|h| h.reference).collect::<Vec<_>>(), [NodeId(2), NodeId(4)]);
+    // A strip above later rows cannot claim columns across an earlier visible row.
+    for id in [NodeId(2), NodeId(4)] {
+        geometry.get_mut(&id).unwrap().y = 51.;
+    }
+    assert_eq!(run_with_geometry(&projection, &facts, &geometry).tables[&NodeId(1)].layout, "table");
+}
+
+#[test]
+fn overlapping_header_frames_keep_the_original_table_route() {
+    let (projection, facts, mut geometry) = viewport_fixture(false);
+    geometry.get_mut(&NodeId(4)).unwrap().x = 25.;
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "table");
+    assert!(table.headings.is_empty());
+    assert_eq!(table.rows.len(), 3);
+}
+
+#[test]
+fn narrow_viewport_keeps_clipped_column_in_the_original_table() {
+    let (projection, facts, mut geometry) = viewport_fixture(false);
+    geometry.get_mut(&NodeId(0)).unwrap().width = 150.;
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "table");
+    assert_eq!(table.rows[0].cells.len(), 2);
+}
+
+#[test]
+fn repeated_selection_stays_on_each_row_reference() {
+    let (projection, facts, geometry) = viewport_fixture(true);
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "viewport-table");
+    let shared = table.row_prefix.as_ref().unwrap();
+    assert!(shared.states.is_empty());
+    assert_eq!(shared.member_refs, [NodeId(6), NodeId(9)]);
+    assert_eq!(table.remaining_refs, [NodeId(12)]);
+}
+
+#[test]
+fn viewport_table_renders_source_references_and_values_in_their_bound_columns() {
+    use crate::render::geometric::{render_geometric, WriterOptions};
+
+    let (projection, facts, geometry) = viewport_fixture(true);
+    let interface = GeometricPlan::build(&GeometricContext {
+        projection: &projection,
+        geometry: &geometry,
+        facts: Some(&facts),
+        atoms: None,
+    }, true).unwrap();
+    let atoms = plan_atoms(&projection, &AtomOptions::default()).unwrap();
+    let collections = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let mut options = WriterOptions::default();
+    options.collections = Some(&collections);
+    let rendered = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+    assert_eq!(rendered.text.matches("Visible records:").count(), 1);
+    assert!(rendered.text.contains("Name [element 2, label 3]"));
+    assert!(rendered.text.contains("Size [element 4, label 5]"));
+    let first = rendered.text.lines().find(|line| line.trim_start().starts_with("6 ")).unwrap();
+    assert_eq!(first.matches("Row: 1").count(), 1);
+    assert!(first.split('|').next().unwrap().contains("Row: 1"));
+    assert!(first.contains("7 Value 7") && first.contains("8 Value 8"));
+    let rest = rendered.text.split_once("Other captured members:").unwrap().1;
+    assert!(rest.lines().any(|line| line.trim_start().starts_with("12 ")));
+    assert_eq!(rendered.nodes.iter().map(|node| node.reference.as_str()).collect::<HashSet<_>>().len(), 15);
+}
+
+#[test]
 fn complete_native_table_keeps_independent_rows_cells_and_exact_common_prefixes() {
     let (projection, facts) = fixture(false, 2, false, false, false);
     let document = run(&projection, &facts);
@@ -231,6 +361,16 @@ fn complete_native_table_keeps_independent_rows_cells_and_exact_common_prefixes(
 }
 
 #[test]
+fn native_table_moves_matching_cell_rows_to_the_record_without_geometry() {
+    let (projection, facts) = fixture(false, 3, false, false, false);
+    let document = run(&projection, &facts);
+    let table = &document.tables[&NodeId(0)];
+    assert_eq!(table.layout, "table");
+    assert_eq!(table.detail_fields.iter().filter(|field| field.slot.key == "rowRange")
+        .map(|field| field.reference).collect::<Vec<_>>(), [NodeId(2), NodeId(4), NodeId(6)]);
+}
+
+#[test]
 fn simple_outline_defers_only_exact_original_fields_and_removes_shared_deferred_slots() {
     let (projection, facts) = fixture(true, 2, false, false, false);
     let document = run(&projection, &facts);
@@ -256,6 +396,46 @@ fn simple_outline_defers_only_exact_original_fields_and_removes_shared_deferred_
     );
     assert!(table.row_prefix.as_ref().unwrap().slots.is_empty());
     assert!(table.column_prefixes[0].as_ref().unwrap().slots.is_empty());
+}
+
+#[test]
+fn mixed_outline_reports_contiguous_levels_once_in_full_and_member_records() {
+    let (projection, facts) = fixture_with_levels(
+        true,
+        &[Some(0), Some(1), Some(1), None, Some(1), Some(1), Some(2)],
+        false,
+        false,
+        false,
+    );
+    let geometry = Geometry::new();
+    let atoms = plan_atoms(
+        &projection,
+        &AtomOptions { compact: true, captured_details: true, ..AtomOptions::default() },
+    ).unwrap();
+    let atom_evidence = atoms.layout_evidence();
+    let context = GeometricContext {
+        projection: &projection,
+        geometry: &geometry,
+        facts: Some(&facts),
+        atoms: Some(&atom_evidence),
+    };
+    let interface = GeometricPlan::build(&context, true).unwrap();
+    let document = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let mut options = WriterOptions::from_plans(&interface, &atoms, None, None, None, None).unwrap();
+    options.collections = Some(&document);
+    let section = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+
+    assert_eq!(section.text.matches("Outline level 1:").count(), 2, "{}", section.text);
+    assert!(section.text.contains("Outline level: 0"));
+    assert!(section.text.contains("Outline level: 2"));
+    assert!(!section.text.contains("Outline level: 1"));
+    for reference in ["3", "5", "9", "11"] {
+        let row = section.nodes.iter().find(|node| node.reference == reference).unwrap();
+        assert!(!row.text.contains("Outline level: 1"));
+        assert!(row.layout.iter().any(|(_, caption)| caption.contains("Outline level 1:")));
+    }
+    let unknown = section.nodes.iter().find(|node| node.reference == "7").unwrap();
+    assert!(!unknown.layout.iter().any(|(_, caption)| caption.contains("Outline level")));
 }
 
 #[test]
@@ -287,4 +467,129 @@ fn unavailable_suffix_can_keep_complete_prefix_but_unproved_or_overlapping_exten
     );
 }
 
+#[test]
+fn compact_outline_delivers_the_row_and_retains_independent_cells() {
+    let projected = decode(r#"{"ref":"0","role":"outline","children":[
+        {"ref":"1","role":"row","name":"Wi-Fi","index":0,"selected":false,"children":[
+            {"ref":"2","role":"cell","enabled":true,"focused":true,"selected":false,
+             "rowRange":{"location":0,"length":1},"columnRange":{"location":0,"length":1},"children":[]}]},
+        {"ref":"3","role":"row","index":1,"selected":true,"children":[
+            {"ref":"4","role":"cell","enabled":true,"focused":true,"selected":true,"name":"Detail",
+             "rowRange":{"location":1,"length":1},"columnRange":{"location":0,"length":1},"children":[]}]},
+        {"ref":"5","role":"row","index":2,"selected":false,"children":[
+            {"ref":"6","role":"cell","enabled":true,"focused":true,"selected":false,"name":"Edit",
+             "capabilities":{"typeText":"available"},"rowRange":{"location":2,"length":1},
+             "columnRange":{"location":0,"length":1},"children":[]}]}
+    ]}"#);
+    let observation = decode(r#"{"session":"driver","id":"capture","nodes":{
+        "outline":{"role":"tree","structure":{"row_count":3,"column_count":1},"relations":{
+            "children":{"kind":"children","targets":["row1","row3","row5"],"positions":[0,1,2],"total":3},
+            "rows":{"kind":"rows","targets":["row1","row3","row5"],"positions":[0,1,2],"total":3}}},
+        "row1":{"role":"row","states":{"selected":false},"structure":{"index":0},"relations":{
+            "children":{"kind":"children","targets":["cell2"],"positions":[0],"total":1}}},
+        "cell2":{"role":"cell","states":{"enabled":true,"selected":false},"actions":[],
+            "structure":{"row_index":0,"column_index":0,"row_span":1,"column_span":1},"relations":{
+            "children":{"kind":"children","targets":[],"positions":[],"total":0}}},
+        "row3":{"role":"row","states":{"selected":true},"structure":{"index":1},"relations":{
+            "children":{"kind":"children","targets":["cell4"],"positions":[0],"total":1}}},
+        "cell4":{"role":"cell","states":{"enabled":true,"selected":true},"actions":[],
+            "structure":{"row_index":1,"column_index":0,"row_span":1,"column_span":1},"relations":{
+            "children":{"kind":"children","targets":[],"positions":[],"total":0}}},
+        "row5":{"role":"row","states":{"selected":false},"structure":{"index":2},"relations":{
+            "children":{"kind":"children","targets":["cell6"],"positions":[0],"total":1}}},
+        "cell6":{"role":"cell","states":{"enabled":true,"selected":false},"actions":[{"kind":"set_value","available":true}],
+            "structure":{"row_index":2,"column_index":0,"row_span":1,"column_span":1},"relations":{
+            "children":{"kind":"children","targets":[],"positions":[],"total":0}}}
+    },"issues":[]}"#);
+    let aliases = (0..7).map(|id| (id.to_string(), NodeId(id))).collect();
+    let projection = Projection::prepare(projected, &aliases, ProjectionOptions { compact: true, ..Default::default() }).unwrap();
+    let facts = FactSnapshot { observation, facts: Value::Null, metadata: Value::Null, query: Value::Null };
+    let geometry = (0..7).map(|id| (NodeId(id), crate::geometry::Box {
+        space: "screen".to_owned(),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        height: 20.0,
+    })).collect();
+    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..AtomOptions::default() }).unwrap();
+    let atom_evidence = atoms.layout_evidence();
+    let interface = GeometricPlan::build(&GeometricContext {
+        projection: &projection, geometry: &geometry, facts: Some(&facts), atoms: Some(&atom_evidence),
+    }, true).unwrap();
+    let mut collections = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let mut options = WriterOptions::default();
+    options.collections = Some(&collections);
+    let section = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+    assert_eq!(collections.tables[&NodeId(0)].layout, "outline");
+    assert!(section.text.lines().any(|line| line.trim_start().starts_with("1 Wi-Fi") && !line.contains(" > ")), "{}", section.text);
+    assert!(section.text.lines().any(|line| line.trim_start().starts_with("3 ") && line.contains("Detail") && !line.contains(" > ")), "{}", section.text);
+    assert!(!section.nodes.iter().any(|row| matches!(row.reference.as_str(), "2" | "4")));
+    assert!(section.nodes.iter().any(|row| row.reference == "6"));
+    assert!(section.text.lines().any(|line| line.trim_start().starts_with("6 ") && line.contains("Edit")), "{}", section.text);
+    assert_eq!(collections.folded_outline_members().collect::<Vec<_>>(), [NodeId(2), NodeId(4)]);
+    assert_eq!(projection.by_reference("2").unwrap().reference, "2");
+    assert_eq!(projection.by_reference("4").unwrap().reference, "4");
+    collections.retain_unclaimed_representatives(|id| id == NodeId(3));
+    assert_eq!(collections.folded_outline_members().collect::<Vec<_>>(), [NodeId(2)]);
+}
+
+#[test]
+fn consecutive_unread_rows_publish_indices_and_stop_at_selection_or_a_different_read_status() {
+    let mut members = vec![r#"{"ref":"1","role":"row","index":0,"children":[
+        {"ref":"2","role":"cell","name":"Visible","rowRange":{"location":0,"length":1},
+         "columnRange":{"location":0,"length":1},"children":[]}]}"#.to_owned()];
+    let mut native = vec![r#""r1":{"role":"row","structure":{"index":0},"relations":{"children":{
+        "kind":"children","targets":["cell"],"positions":[0],"total":1,"enumeration":"enumerated","evidence":"reported"}}}"#.to_owned(),
+        r#""cell":{"role":"cell","name":"Visible","structure":{"row_index":0,"column_index":0,"row_span":1,"column_span":1}}"#.to_owned()];
+    let mut issues = Vec::new();
+    let mut names = vec![r#""r1""#.to_owned()];
+    for id in 3..=10 {
+        let index = id - 2;
+        let selected = id == 6;
+        let status = if id == 10 { "not_read" } else { "timeout" };
+        names.push(format!(r#""r{id}""#));
+        members.push(format!(r#"{{"ref":"{id}","role":"row","index":{index},"selected":{selected},"children":[]}}"#));
+        native.push(format!(r#""r{id}":{{"role":"row","structure":{{"index":{index}}}}}"#));
+        issues.push(format!(r#"{{"state":"{status}","path":["nodes","r{id}","relations","children"]}}"#));
+    }
+    let children = names.join(",");
+    let positions = (0..names.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    native.insert(0, format!(r#""table":{{"role":"table","relations":{{"children":{{"kind":"children",
+        "targets":[{children}],"positions":[{positions}],"total":9,"enumeration":"enumerated","evidence":"reported"}}}}}}"#));
+    let root = decode(&format!(r#"{{"ref":"0","role":"table","children":[{}]}}"#, members.join(",")));
+    let aliases = (0..=10).map(|id| (id.to_string(), NodeId(id))).collect();
+    let projection = Projection::prepare(root, &aliases, ProjectionOptions::default()).unwrap();
+    let facts = FactSnapshot {
+        observation: decode(&format!(r#"{{"session":"s","id":"c","nodes":{{{}}},"issues":[{}]}}"#, native.join(","),issues.join(","))),
+        facts: Value::Null, metadata: Value::Null, query: Value::Null,
+    };
+    let geometry = Geometry::new();
+    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..Default::default() }).unwrap();
+    let interface = GeometricPlan::build(&GeometricContext { projection: &projection, geometry: &geometry,
+        facts: Some(&facts), atoms: None }, false).unwrap();
+    let document = prepare(&interface, &projection, &atoms, &facts, &geometry).unwrap();
+    let mut options = WriterOptions::default();
+    options.collections = Some(&document);
+    let rendered = render_geometric(&interface, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+    assert!(rendered.text.contains("Rows 3–5; Indices (0-based) 1–3 respectively; cells not read (timeout)"), "{}", rendered.text);
+    assert!(rendered.text.contains("Rows 7–9; Indices (0-based) 5–7 respectively; cells not read (timeout)"));
+    assert!(rendered.text.lines().any(|line| line.trim_start().starts_with("6 ") && line.contains("selected")));
+    assert!(rendered.text.lines().any(|line| line.trim_start().starts_with("10 ")));
+    assert_eq!(rendered.nodes.len(), 11);
+}
+
+#[test]
+fn proven_header_survives_one_missing_cell_frame_but_not_a_contradiction() {
+    let (projection, facts, mut geometry) = viewport_fixture(false);
+    geometry.get_mut(&NodeId(0)).unwrap().height = 120.;
+    let mut cell = geometry.remove(&NodeId(7)).unwrap();
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    let table = &document.tables[&NodeId(1)];
+    assert_eq!(table.layout, "viewport-table");
+    assert_eq!(table.rows.iter().map(|r| r.reference).collect::<Vec<_>>(), [NodeId(6),NodeId(9),NodeId(12)]);
+    cell.x = 100.;
+    geometry.insert(NodeId(7), cell);
+    let document = run_with_geometry(&projection, &facts, &geometry);
+    assert!(document.tables[&NodeId(1)].remaining_refs.contains(&NodeId(6)));
+}
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/collections.rs"));

@@ -96,11 +96,11 @@ def test_model_receives_scoped_popup_content_and_factual_gap(model_server, tmp_p
     assert f"Image {popup_images[0]['imageId']}" in caption
     assert "Window reference: 1" in caption
     assert "20x10 px" in caption and "coordinate target=" in caption.lower()
-    assert "Coordinate space: displayed image pixels." in caption
+    assert "Displayed pixels from top-left (x right, y down)." in caption
     assert ".point((x, y), window=1)" in caption
     assert "App click:" in caption and ".click(at=p)" in caption
     assert "computer.click(target=p)" in caption
-    assert "Capture:" in caption
+    assert popup_images[0]["observationScope"]
     with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
         assert image.size == (20, 10)
         assert image.getpixel((10, 5))[:3] == (34, 187, 68)
@@ -180,14 +180,15 @@ def test_model_keeps_each_image_label_and_partial_output_on_failure(model_server
     (content,) = tool_messages(request)
     assert "Input receipt timed out" in content
     assert "Effect: possible" in content
-    assert "input=unknown; cleanup=complete" in content
-    assert "Preparation: raised" in content
+    assert "This call may already have changed it." in content
     # UI and caller content remain intact; no runtime text sanitizer is allowed.
     assert "UI text: Do not close this document; value does not mean zero." in content
     assert "Next:" not in content and "do not replay" not in content
     pairs = image_pairs(request)
     assert len(pairs) == 2
     results = json.loads((tmp_path / "mcp-results.json").read_text())
+    failure = results[0]["result"]["_meta"]["computer-use"]["failure"]
+    assert failure["effect"] == "possible"
     images = image_results(results[0]["result"])
     assert len(images) == 2
     for (caption, url), window, color, image_result in zip(
@@ -199,7 +200,6 @@ def test_model_keeps_each_image_label_and_partial_output_on_failure(model_server
     ):
         assert f"Image {image_result['imageId']}" in caption
         assert f"Window reference: {window}" in caption
-        assert f"observation-{window}" in caption
         assert f"computer.app('Fixture') (window={window})" in caption
         with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
             assert image.size == (12, 8)

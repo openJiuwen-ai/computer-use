@@ -20,7 +20,9 @@ from computer_use.native.contracts import (
     StepResult,
     UnitCommand,
 )
-from regression.test_text_input_routes import KEYS, TARGET, RecordingPort, observed
+
+from regression.test_text_input_routes import KEYS, TARGET, RecordingPort
+from regression.test_text_input_routes import observed as observed_routes
 
 
 @pytest.fixture
@@ -37,6 +39,10 @@ POINTER_CONTEXT = Primitive(
     pending=("receiver",),
     background_preparation=Knowledge.YES,
 )
+
+
+def observed(*routes):
+    return observed_routes(*routes, platform="windows")
 
 
 def unavailable_preparation(detail):

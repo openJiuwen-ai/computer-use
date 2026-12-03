@@ -17,8 +17,7 @@ from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.presentation.rendering.document import prepare_document
 from computer_use.pipeline.core import Control
 from computer_use.session.observation import peek_observation_text
-from computer_use.session.operations import OperationBudget
-from computer_use.session.operations import OperationDeadlineExceeded
+from computer_use.session.operations import OperationBudget, OperationDeadlineExceeded
 from computer_use_mcp.output import ObservationOutput, ObservationPresenter
 from computer_use_mcp.runtime import Runtime
 
@@ -103,14 +102,15 @@ def test_unchanged_incomplete_tree_keeps_current_child_coverage_while_omitting_s
     current, target = page_observation("current-children")
     text = deliver(presenter, current)
     assert "Tree: unchanged" in text
-    assert "Children:" in text and "partial" in text
+    assert "Child coverage remains incomplete for elements 0" in text
+    assert "Children [0]:" in text
     assert 'cursor="p2"' in text and 'cursor="p1"' not in text
     assert controller.pages.resolve("p2", target)["cursor"] == "current-children"
     assert "Initial" not in text
     assert "Initial" in current["state"].text
 
 
-def test_unchanged_tree_keeps_current_collection_note_and_related_context(presenter, observe):
+def test_unchanged_tree_keeps_current_collection_issue_and_omits_empty_related_heading(presenter, observe):
     from computer_use.interaction.read.views.publication import publish
     from computer_use.native.contracts import Binding
 
@@ -130,11 +130,12 @@ def test_unchanged_tree_keeps_current_collection_note_and_related_context(presen
         (delivery,) = deliveries
         return delivery
 
-    deliver(presenter, published(observe(related="row")))
+    first = deliver(presenter, published(observe(related="row")))
+    assert "Related elements (rows of" in first and "Related option" in first
     current = published(observe(related="row", collection_issue="capture-local root-query timeout"))
     text = deliver(presenter, current)
     assert "Tree: unchanged" in text
-    assert "Related elements (rows of" in text
+    assert "Related elements (rows of" not in text
     assert "capture-local root-query timeout" in text
     assert "Unchanged unrelated control" not in text and "Related option" not in text
     assert "Unchanged unrelated control" in current["state"].text and "Related option" in current["state"].text
@@ -410,8 +411,10 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
             "properties": [property_("AXRole", role), property_("AXTitle", name), *properties],
         }
 
-    def capture(rows_timeout):
-        rows = relation("AXRows", "r1", "r2")
+    def capture(
+        rows_timeout, *, order=("r1", "r2"), count=2, rows_total=2, children=("r1", "r2"), second_title="Cell 2",
+    ):
+        rows = relation("AXRows", *order)
         if rows_timeout:
             rows["read"] = {
                 "complete": False,
@@ -421,7 +424,7 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
                         ("relation", True),
                         ("certainty", "inferred"),
                         ("state", "timeout"),
-                        ("total", 2),
+                        ("total", rows_total),
                     )
                 ],
             }
@@ -431,10 +434,10 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
                 "outline",
                 "AXOutline",
                 "Navigation",
-                property_("AXRowCount", 2, "CFNumber"),
+                property_("AXRowCount", count, "CFNumber"),
                 property_("AXColumnCount", 1, "CFNumber"),
                 relation("AXParent", "window"),
-                relation("AXChildren", "r1", "r2"),
+                relation("AXChildren", *children),
                 rows,
             ),
         ]
@@ -454,7 +457,7 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
                 entity(
                     f"c{number}",
                     "AXCell",
-                    f"Cell {number}",
+                    "Cell 1" if number == 1 else second_title,
                     relation("AXParent", f"r{number}"),
                     relation("AXChildren"),
                     index_range("AXRowIndexRange", number - 1),
@@ -495,8 +498,15 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
     before, after = capture(False), capture(True)
     assert all(name in before["state"].text for name in ("Cell 1", "Cell 2", "Row 1", "Row 2"))
     assert "Outline: Rows" in before["state"].text
-    assert "Outline: Rows" not in after["state"].text
+    assert "Outline: Rows" in after["state"].text
+    detail = DisplayDocument.tree(after["document"].parts[0].prepared, details=True).text
+    assert 'Relation "rows" {"kind":"rows","state":"timeout"' in detail
     deliver(presenter, before)
     text = deliver(presenter, after)
-    assert "Tree: unchanged" in text and "rows (timeout" in text
+    assert "Tree: unchanged" in text
     assert all(name not in text for name in ("Cell 1", "Cell 2", "Row 1", "Row 2"))
+
+    changed = deliver(presenter, capture(True, second_title="Revised cell"))
+    assert "Tree: diff" in changed and "Revised cell" in changed and "Cell 1" not in changed
+    for conflicting in ({"order": ("r2", "r1")}, {"count": 3}, {"rows_total": 3}, {"children": ("r1",)}):
+        assert "Outline: Rows" not in capture(True, **conflicting)["state"].text

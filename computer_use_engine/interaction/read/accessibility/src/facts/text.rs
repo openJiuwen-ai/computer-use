@@ -263,3 +263,36 @@ pub(super) fn methods(node: &mut Builder<'_>) {
         node.supplement(&name, &evidence, Some(&format!("provider.macos.{namespace}.{key}")), false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::query::Query;
+    use crate::wire::decode_json;
+
+    #[test]
+    fn complete_range_publishes_text_when_scalar_is_absent_or_unsupported() {
+        let query = Query {
+            facts: map([("platform", text("macos"))]), has_semantic_urls: false, interval: Value::Null,
+            kinds: Default::default(), properties: Default::default(),
+        };
+        let read = decode_json(br#"{"api":"AXUIElementCopyParameterizedAttributeValue","complete":true,
+            "details":{"character_count_before":3,"character_count_after":3,
+            "character_count_before_status":0,"character_count_after_status":0,"native_status":0}}"#).unwrap();
+        let args = [map([("location", Value::Int(0)), ("length", Value::Int(3))])];
+        let content = text("汉🙂");
+        for (status, role, expected) in [
+            ("absent", "AXSearchField", true), ("unsupported", "AXSearchField", true),
+            ("timeout", "AXSearchField", false), ("unsupported", "AXSecureTextField", false),
+        ] {
+            let row = map([
+                ("values", map([("AXSubrole", text(role))])),
+                ("fieldStatus", map([("AXValue", map([("state", text(status))]))])),
+            ]);
+            let mut node = Builder::new("field", &row, &query, "capture").unwrap();
+            assert_eq!(capture(&mut node, "AXStringForRange", &args, Some(&content), &read), expected,
+                "{status} {role}");
+            assert_eq!(node.groups.get("text").and_then(|group| group.get("content")), expected.then_some(&content));
+        }
+    }
+}

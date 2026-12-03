@@ -19,7 +19,7 @@ class ClickMemberAdmissionTests(unittest.TestCase):
             Knowledge.NO,
             Knowledge.UNKNOWN,
             pending=("receiver",),
-            click=ClickOffer("macos.hid.v1", "pointer", "desktop_pointer", "insufficientEvidence"),
+            click=ClickOffer("macos.directed.v1", "pointer", "surface_pointer", "insufficientEvidence"),
         )
         self.facts = Facts(
             Binding("session", "instance", "window", "surface", "node"),

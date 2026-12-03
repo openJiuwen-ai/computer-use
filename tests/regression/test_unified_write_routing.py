@@ -80,6 +80,10 @@ def facts(*routes, **changes):
 def test_addressed_route_preparation_precedes_ready_global_mouse(delivery, preparation):
     addressed = click_route(delivery, "preparationRequired" if preparation else "ready", preparation)
     pointer = click_route("desktop_pointer")
+    if preparation == ("foreground",):
+        with pytest.raises(ComputerUseError, match="explicit Computer"):
+            choose(facts(pointer, addressed), CLICK, HostPolicy(), Attempts())
+        return
     selected = choose(facts(pointer, addressed), CLICK, HostPolicy(), Attempts())
     assert selected.primitive == addressed
     assert selected.foreground == (preparation == ("foreground",))
@@ -190,7 +194,8 @@ def test_editor_preparation_precedes_ready_pointer_focus(foreground):
     )
     pointer = Primitive("mouse", "prepare_receiver", Channel.POINTER, Knowledge.YES, Knowledge.YES)
     selected = choose(facts(pointer, editor), Intent("focus", {}), HostPolicy(), Attempts())
-    assert selected.primitive == editor and selected.prepare and selected.foreground == foreground
+    assert selected.primitive == (pointer if foreground else editor)
+    assert selected.prepare and not selected.foreground
 
 
 @pytest.mark.anyio
@@ -237,7 +242,7 @@ async def test_only_confirmed_original_viewport_progress_can_continue_an_unreque
         ClickContinuation("stop", TARGET, directed.click.route_family),
     )
     port = RecordingPort(
-        [facts(directed)],
+        [facts(directed, platform="windows")],
         [
             StepResult(
                 TARGET,
@@ -359,7 +364,7 @@ def test_same_object_editor_preparation_remains_available(foreground):
         ("foreground",) if foreground else ("selection",),
         Knowledge.NO if foreground else Knowledge.YES,
     )
-    command = choose(facts(editor), Intent("insert", {"text": "text"}), HostPolicy(), Attempts())
+    command = choose(facts(editor, platform="windows"), Intent("insert", {"text": "text"}), HostPolicy(), Attempts())
     assert command.prepare and command.foreground == foreground
 
 
@@ -380,6 +385,11 @@ async def test_missing_object_selection_prepares_declared_keyboard_then_refreshe
             StepResult(TARGET, Dispatch.DISPATCHED, "text sent"),
         ],
     )
+    if platform == "macos":
+        with pytest.raises(ComputerUseError) as failure:
+            await Engine(port).execute(Intent("insert", {"text": "text"}), TARGET)
+        assert failure.value.code == "input_unavailable" and not port.commands
+        return
     result = await Engine(port).execute(Intent("insert", {"text": "text"}), TARGET)
     assert result["status"] == "dispatched"
     assert [(command.primitive.id, command.prepare, command.foreground) for command in port.commands] == [

@@ -7,15 +7,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from compat_application_fixtures import directory, ref, setup, surface
+from compat_read_fixtures import scalar
 from computer_use import ComputerUseError
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.factory import session_controller
-from computer_use.interaction.query.instances.scope import adopt, allowed, resolve
+from computer_use.interaction.query.instances.scope import adopt, allowed, member_target, resolve
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import capture_header
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.interaction.write.request.observation import WriteWithObservation
@@ -28,8 +31,6 @@ from computer_use.protocol.observation.adapters.wire import decode_query_facts
 from computer_use.session.interfaces import DeliveredWindowContext, LookupContext, WindowIdentity
 from computer_use.session.observation import CapturedTextDocument, lazy_observation
 from computer_use.session.observation_data import retain_observation_data
-from compat_application_fixtures import directory, ref, setup, surface
-from compat_read_fixtures import scalar
 from unit_tests.test_read_rust_transport import _observation as payload
 
 TITLE = "Exact Windows fixture"
@@ -195,18 +196,18 @@ def test_title_read_has_no_popup_or_desktop_pixels_when_the_window_image_fails()
     app.read()
     owner = controller.interfaces.read.await_args.args[0]
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             member_target(owner._instance, facts["surfaces"][0]),
             gaps=(ObservationGap("image", "observation_unavailable", "window pixels unavailable"),),
         )
     )
     controller.desktop_reader.read = AsyncMock()
-    result = asyncio.run(pipeline._collect(owner, "both", False, None, facts, None, None, None))
+    result = asyncio.run(pipeline.collect_resolved(owner, "both", False, None, facts, None, None, None))
     assert result.screenshot is None and "window pixels unavailable" in result.text
     assert "Showing the visible desktop" not in result.text
-    pipeline.member.assert_awaited_once()
-    assert pipeline.member.await_args.args[1]["window"] == "a"
+    pipeline.windows.member.assert_awaited_once()
+    assert pipeline.windows.member.await_args.args[1]["window"] == "a"
     controller.desktop_reader.read.assert_not_awaited()
 
 
@@ -217,19 +218,19 @@ def test_title_observation_keeps_exact_window_context_with_two_modal_children():
     app.read()
     owner = controller.interfaces.read.await_args.args[0]
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             member_target(owner._instance, facts["surfaces"][0]),
             gaps=(ObservationGap("image", "observation_unavailable", "fixture"),),
         )
     )
 
-    result = asyncio.run(pipeline._collect(owner, "image", False, None, facts, None, None, None))
+    result = asyncio.run(pipeline.collect_resolved(owner, "image", False, None, facts, None, None, None))
 
     assert owner._context == "a"
     assert "Current input window is not uniquely confirmed" not in result.text
-    pipeline.member.assert_awaited_once()
-    assert pipeline.member.await_args.args[1]["window"] == "a"
+    pipeline.windows.member.assert_awaited_once()
+    assert pipeline.windows.member.await_args.args[1]["window"] == "a"
     ordinary = CollectionPlan("a", "image")
     ordinary.update(facts, {item["window"]: item for item in facts["surfaces"]})
     assert ordinary.selection_error is not None and ordinary.selection_error.code == "ambiguous_target"
@@ -248,7 +249,7 @@ def test_title_details_keep_only_the_selected_window_metadata():
         ]
     }
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(
+    pipeline.windows.member = AsyncMock(
         return_value=WindowPart(
             target,
             gaps=(ObservationGap("image", "observation_unavailable", "fixture"),),
@@ -262,7 +263,7 @@ def test_title_details_keep_only_the_selected_window_metadata():
             ),
         )
     )
-    result = asyncio.run(pipeline._collect(owner, "both", True, None, facts, None, None, None))
+    result = asyncio.run(pipeline.collect_resolved(owner, "both", True, None, facts, None, None, None))
     assert "computer.app(" not in result.text and "existing App handle" in result.text
     prefix = "Captured interface metadata: "
     header = json.loads(
@@ -299,7 +300,6 @@ def test_title_surface_read_requests_uia_root_for_the_bound_window_only():
 @pytest.mark.parametrize("scope", ["exact_title", "ordinary_window", "ordinary_app"])
 def test_public_windows_write_refresh_preserves_the_owner_scope(action, scope):
     controller, ordinary, facts = fixture(("a",))
-    controller.port.platform = "windows"
     controller.port.calls.limit = lambda _: nullcontext()
     title = computer_for_controller(controller).app(window_title=TITLE)
     assert title.read(view="tree") == "scoped observation"
@@ -371,7 +371,7 @@ def test_title_write_suffix_retains_fixed_scope_and_does_not_expand_related_wind
             related,
         )
     )
-    controller.interfaces.read.assert_awaited_once_with(owner, "tree", False, None)
+    controller.interfaces.read.assert_awaited_once_with(owner, "image", False, None)
     assert outcome.observation is result and outcome.choices == ()
 
 

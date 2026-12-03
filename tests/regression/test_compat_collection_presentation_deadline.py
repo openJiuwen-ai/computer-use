@@ -4,15 +4,17 @@
 
 import asyncio
 from dataclasses import replace
-from sys import _getframe
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use.interaction.query.instances.scope import member_target
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import OperationDeadlineExceeded
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import parent_result, pixels, tree
 
@@ -28,12 +30,10 @@ def test_preparation_boundary_preserves_ready_components_and_exact_bindings(monk
     controller.reader.read = AsyncMock(return_value=initial)
     pipeline = InterfaceReadPipeline(controller)
     second_tree = tree(b, "Unprepared second body")
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, b), tree=second_tree))
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, b), tree=second_tree))
     prepared = []
 
     def prepare(request, control):
-        # A wrapper here changes which CPython recursion failure is published for deep native trees.
-        assert _getframe(1).f_code is InterfaceReadPipeline._collect.__code__
         prepared.append(request.snapshot.roots)
         if failure == "cancel":
             raise asyncio.CancelledError()
@@ -48,8 +48,8 @@ def test_preparation_boundary_preserves_ready_components_and_exact_bindings(monk
         rendered.append(target.root_window)
         return DisplayDocument.join((target.root_window + " prepared body",))
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.tree_document", document)
-    collected = pipeline._collect(app, "both", False, None, current, None, None, None)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_delivery.tree_document", document)
+    collected = pipeline.collect_resolved(app, "both", False, None, current, None, None, None)
     if failure == "cancel":
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(collected)

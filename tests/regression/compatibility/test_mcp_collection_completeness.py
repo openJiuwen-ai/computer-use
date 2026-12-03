@@ -15,7 +15,6 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-
 pytestmark = pytest.mark.usefixtures("native_read")
 
 
@@ -97,16 +96,16 @@ def replay_setup():
     from types import SimpleNamespace
 
     from computer_use.client.execution import session_executor
+    from computer_use.client.factory import session_controller
     from computer_use.interaction.agent.requests import ObserveUI
-    from computer_use.interaction.controller import SessionController
-    from computer_use.interaction.read.presentation.document import DisplayDocument
     from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
+    from computer_use.interaction.read.presentation.document import DisplayDocument
     from computer_use.interaction.read.views.publication import publish
     from computer_use.native.contracts import Binding
     from computer_use.session.observation_data import observation_data
 
     binding = Binding("sample", "instance", "root", "surface", "root")
-    controller = SessionController.__new__(SessionController)
+    controller = session_controller(allow_global_input=False)
 
     async def read(request, control):
         name = request.owner.case
@@ -199,14 +198,14 @@ class RecordedCollectionCompletenessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ends[0]["observationComplete"])
         self.assertEqual(ends[0]["observationGapCodes"], ["observation_incomplete"])
         self.assertIn("'partial': True", results[0]["text"])
-        self.assertIn("Observation coverage: partial", results[0]["text"])
+        self.assertIn("Window tree partial:", results[0]["text"])
         self.assertIn("'partial': ('tree',)", results[0]["text"])
         self.assertIn("collection time budget", results[0]["text"])
         self.assertFalse(ends[1]["observationPartial"])
         self.assertTrue(ends[1]["observationComplete"])
         self.assertEqual(ends[1]["observationGapCodes"], [])
         self.assertIn("Open schedule", results[1]["text"])
-        self.assertNotIn("Observation coverage: partial", results[1]["text"])
+        self.assertNotIn("Window tree partial:", results[1]["text"])
         captures = [event for event in events if event.get("kind") == "observation_member_coverage"]
         evidence = captures[0]["windows"][0]["treeCollection"]
 
@@ -234,4 +233,4 @@ class RecordedCollectionCompletenessTests(unittest.IsolatedAsyncioTestCase):
         metadata = observation_data(state)
         self.assertFalse(metadata["partial"])
         self.assertEqual(metadata["gaps"], ())
-        self.assertNotIn("Observation coverage: partial", state.text)
+        self.assertNotIn("Window tree partial:", state.text)

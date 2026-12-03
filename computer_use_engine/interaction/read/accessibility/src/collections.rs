@@ -1170,4 +1170,4 @@ fn validate(document: &CollectionDocument) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -8,6 +8,7 @@ import sys
 import weakref
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from computer_use.client.computer import computer_for_controller
@@ -16,8 +17,8 @@ from computer_use.interaction.agent.requests import ActOnElement
 from computer_use.programs.pipeline import ProgramContext, execute
 from computer_use.session import operations
 from program_fixtures import artifact_at
-
 from unit_tests.test_program_runtime import Desktop
+
 from regression.compatibility.test_public_sync_sdk import Controller
 
 
@@ -63,7 +64,7 @@ def test_program_worker_retires_after_repeated_cancellation(monkeypatch):
         waits = asyncio.Queue()
         contexts = []
         failures = []
-        owner = object()
+        owner = Mock(loop=None)
         wait = asyncio.wait
 
         async def observe_wait(tasks):

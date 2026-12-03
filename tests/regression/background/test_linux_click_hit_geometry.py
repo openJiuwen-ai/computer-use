@@ -1,0 +1,339 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Run the Linux element click and XTEST sequence with a controlled desktop and provider."""
+
+import time
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def click(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "os_adapter/linux/src"))
+    from computer_use_linux.contracts.protocol import Failure, Request
+    from computer_use_linux.control.click.passes.project_click_offers import project_click_offers
+    from computer_use_linux.control.click.pipeline import NativeClickPipeline
+    from computer_use_linux.control.native_element_pointer import NativeElementPointer
+    from computer_use_linux.runtime.native_operation import NativeOperation
+    from computer_use_linux.system.x11 import X11
+
+    target = {"session": "s", "surface": "w", "instance": "i", "rootWindow": "w", "capture": None, "node": "A"}
+    deadline = time.monotonic() + 4
+    ctx = Request(deadline, Event())
+    operation = NativeOperation(
+        target,
+        deadline,
+        {"kind": "click", "parameters": {}},
+        writable=True,
+        click_contract="v3",
+        action_intent_offers=True,
+    )
+    desktop = X11.__new__(X11)
+    desktop.can_input = desktop.allow_global_input = True
+    desktop.keys, desktop.buttons = set(), set()
+    desktop.xlib = SimpleNamespace(MotionNotify=6, ButtonPress=4, ButtonRelease=5)
+    desktop.require_idle_input = lambda: None
+    desktop.release = lambda **kwargs: None
+    desktop.root = SimpleNamespace(get_geometry=lambda: SimpleNamespace(width=1024, height=768))
+    desktop.validate = lambda _: SimpleNamespace(
+        mapped=True, override_redirect=False, accessible="root", rect=(0, 0, 400, 300)
+    )
+    state = SimpleNamespace(
+        bounds=SimpleNamespace(x=0, y=0, width=100, height=20),
+        target_exists=True,
+        sibling_bounds=None,
+        sibling_contains=lambda point: True,
+        receiver_at=None,
+        showing=True,
+        scroll_calls=[],
+        on_scroll=lambda: True,
+        after_inspection=lambda: None,
+        receipt=None,
+        offer=None,
+        allow_global_input=True,
+        count=1,
+        after_release=lambda: None,
+        accessible_at=lambda point: "A",
+        window_at=lambda point: "w",
+        hover=lambda: None,
+        point=None,
+        events=[],
+        sampled=[],
+    )
+
+    def require_window_hit(_window, point):
+        if state.window_at(point) != "w":
+            raise Failure("Window is covered.", "input_unavailable")
+
+    def send(kind, detail, x, y):
+        if kind == desktop.xlib.MotionNotify:
+            state.point = (x, y)
+            state.events.append(("move", state.point))
+            state.hover()
+        else:
+            name = "down" if kind == desktop.xlib.ButtonPress else "up"
+            state.events.append(
+                (name, state.window_at(state.point), (state.receiver_at or state.accessible_at)(state.point))
+            )
+            if name == "up":
+                state.after_release()
+
+    desktop.require_hit = require_window_hit
+    desktop._event = send
+    states = SimpleNamespace(contains=lambda s: state.showing if s == 2 else True)
+    ax = SimpleNamespace(
+        glib=SimpleNamespace(Error=RuntimeError),
+        begin=lambda context: context.check(),
+        native_key=lambda obj: obj,
+        live=lambda obj: None,
+        atspi=SimpleNamespace(
+            CoordType=SimpleNamespace(SCREEN=0),
+            StateType=SimpleNamespace(VISIBLE=1, SHOWING=2),
+            Component=SimpleNamespace(scroll_to=lambda *_: True),
+            ScrollType=SimpleNamespace(ANYWHERE=6),
+        ),
+    )
+    backend = SimpleNamespace(ax=ax, desktop=desktop)
+    store = SimpleNamespace(
+        pins=set(), keep=lambda surface, obj: obj, get=lambda node, surface: SimpleNamespace(obj=node)
+    )
+    element = NativeElementPointer(backend, store, SimpleNamespace(surfaces={"w": "window"}), None)
+
+    def read(*args):
+        if not state.target_exists:
+            raise Failure("The retained object was destroyed.", "stale_target")
+        return "A", states, ["Component"], "push button", True
+
+    def provider_call(interface, method, obj, *args):
+        if method == "scroll_to":
+            state.scroll_calls.append((obj, args))
+            return state.on_scroll()
+        if method == "get_extents":
+            return state.bounds if obj == "A" else state.sibling_bounds
+        if method == "contains":
+            return state.sibling_contains(args[:2])
+        if method == "get_parent":
+            return "parent"
+        if method == "get_index_in_parent":
+            return 0
+        if method == "get_child_count":
+            return 1 if state.sibling_bounds is None else 2
+        if method == "get_child_at_index":
+            return ("A", "B")[args[0]]
+        if method == "get_state_set":
+            return states
+        if method == "get_interfaces":
+            return ["Component"]
+        if method == "get_accessible_at_point":
+            if obj == "root":
+                state.sampled.append(args[:2])
+                return state.accessible_at(args[:2])
+            return obj
+        raise AssertionError(method)
+
+    element.target.read = read
+    element.target.validate_scope = lambda *args: read()[0]
+    element.target.call = provider_call
+
+    def run():
+        operation.intent["parameters"]["count"] = state.count
+        desktop.allow_global_input = state.allow_global_input
+        facts = element.inspect(operation, target, (), ctx)
+        (primitive,) = project_click_offers(operation, facts)["primitives"]
+        state.offer = primitive["click"]
+        state.after_inspection()
+        if state.offer["admission"] != "ready" and "background" not in state.offer["preparationOptions"]:
+            return primitive["click"]["admission"]
+        receipt = NativeClickPipeline(None, None, element).run(
+            operation,
+            {"kind": "pointer_sequence", "primitiveId": primitive["id"], "target": target, "foreground": False},
+            ctx,
+        )
+        from computer_use.protocol.execution import validate_click_receipt
+
+        validate_click_receipt(receipt["click"], target, receipt["dispatch"], receipt["cleanup"])
+        state.receipt = receipt
+        return receipt["errorCode"]
+
+    return state, run
+
+
+@pytest.mark.parametrize("cover", ["sibling", "window"])
+def test_element_click_finds_visible_target_beside_covered_center(click, cover):
+    state, run = click
+    if cover == "sibling":
+        state.accessible_at = lambda p: "A" if p[0] <= 30 else "B"
+    else:
+        state.window_at = lambda p: "w" if p[0] <= 30 else "other"
+    assert run() is None
+    assert state.point[0] <= 30
+    assert state.events[1:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+def test_element_click_keeps_frozen_pixel_when_hover_resizes_and_changes_center(click):
+    state, run = click
+    state.hover = lambda: setattr(state.bounds, "width", 120)
+    assert run() is None
+    assert state.events == [("move", (50, 10)), ("down", "w", "A"), ("up", "w", "A")]
+    assert state.sampled[-1] == (50, 10)
+
+
+@pytest.mark.parametrize("change", ["replace_object", "cover_with_sibling", "cover_with_window", "leave_bounds"])
+def test_element_click_checks_original_pixel_after_hover_and_never_retargets(click, change):
+    state, run = click
+
+    def hover():
+        if change == "replace_object":
+            state.target_exists = False
+        elif change == "cover_with_sibling":
+            state.accessible_at = lambda p: "B" if p == (50, 10) else "A"
+        elif change == "cover_with_window":
+            state.window_at = lambda p: "other" if p == (50, 10) else "w"
+        else:
+            state.bounds.x = 100
+
+    state.hover = hover
+    assert run() is not None
+    assert state.events == [("move", (50, 10))]
+
+
+def test_fully_covered_element_has_no_ready_click(click):
+    state, run = click
+    state.accessible_at = lambda p: "B"
+    assert run() == "insufficientEvidence"
+    assert state.events == []
+    assert len(state.sampled) <= 9
+
+
+def test_reveal_scrolls_original_offscreen_element_once_and_clicks_new_geometry(click):
+    state, run = click
+    state.showing = False
+
+    def reveal():
+        state.showing = True
+        state.bounds.x = 100
+        return True
+
+    state.on_scroll = reveal
+    assert run() is None
+    assert state.offer["preparationOptions"] == ["background"]
+    assert state.scroll_calls == [("A", (6,))]
+    assert state.events == [("move", (150, 10)), ("down", "w", "A"), ("up", "w", "A")]
+    preparation = state.receipt["click"]["preparationEvidence"][0]
+    assert preparation["kind"] == "pointerPreparation" and preparation["effect"] == "contentPossible"
+    assert "originalTargetViewportProgress=confirmed" in preparation["observations"]
+
+
+@pytest.mark.parametrize("change", ["became_visible", "object_removed"])
+def test_offscreen_offer_rechecks_original_object_before_scrolling(click, change):
+    state, run = click
+    state.showing = False
+    state.after_inspection = (
+        (lambda: setattr(state, "showing", True))
+        if change == "became_visible"
+        else (lambda: setattr(state, "target_exists", False))
+    )
+    outcome = run()
+    assert state.offer["preparationOptions"] == ["background"]
+    assert state.scroll_calls == []
+    if change == "object_removed":
+        assert outcome == "stale_target" and state.events == []
+    else:
+        assert outcome is None and state.events[1:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+@pytest.mark.parametrize("after_scroll", ["no_progress", "lost_reply", "covered_by_sibling"])
+def test_unconfirmed_reveal_never_becomes_a_click_or_repeated_scroll(click, after_scroll):
+    state, run = click
+    state.showing = False
+
+    def reveal():
+        if after_scroll == "lost_reply":
+            raise RuntimeError("Provider reply lost")
+        if after_scroll == "covered_by_sibling":
+            state.showing = True
+            state.accessible_at = lambda _p: "B"
+        return True
+
+    state.on_scroll = reveal
+    assert run() is not None
+    assert state.scroll_calls == [("A", (6,))]
+    assert state.events == []
+    assert state.receipt["dispatch"] == "notDispatched"
+    evidence = state.receipt["click"]["preparationEvidence"][0]
+    assert evidence["dispatch"] == ("unknown" if after_scroll == "lost_reply" else "dispatched")
+    if after_scroll == "covered_by_sibling":
+        assert state.receipt["click"]["continuation"]["kind"] == "reselectWithinScope"
+        assert "originalTargetViewportProgress=confirmed" in evidence["observations"]
+    else:
+        assert state.receipt["click"]["continuation"]["kind"] == "observe"
+        assert "originalTargetViewportProgress=confirmed" not in evidence["observations"]
+
+
+def test_denied_xtest_permission_cannot_scroll_a_background_element(click):
+    state, run = click
+    state.showing = state.allow_global_input = False
+    assert run() == "permission_required"
+    assert state.scroll_calls == state.events == []
+
+
+def test_double_click_does_not_deliver_second_pair_to_new_receiver(click):
+    state, run = click
+    state.count = 2
+    state.after_release = lambda: setattr(state, "accessible_at", lambda p: "B" if p == state.point else "A")
+    assert run() is not None
+    assert state.events == [("move", (50, 10)), ("down", "w", "A"), ("up", "w", "A")]
+    assert state.receipt["dispatch"] == "partial"
+    assert state.receipt["click"]["continuation"]["kind"] == "observe"
+
+
+def test_unavailable_center_hit_preserves_other_verified_pixels(click):
+    from computer_use_linux.contracts.protocol import Failure
+
+    state, run = click
+
+    def accessible_at(point):
+        if point == (50, 10):
+            raise Failure("The child under the center could not be queried.", "observation_incomplete")
+        return "A"
+
+    state.accessible_at = accessible_at
+    assert run() is None
+    assert state.events[1:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+@pytest.mark.parametrize("covered_width", [65, 100])
+def test_first_reported_hit_does_not_authorize_overlapping_sibling(click, covered_width):
+    state, run = click
+    state.sibling_bounds = SimpleNamespace(x=100 - covered_width, y=0, width=covered_width, height=20)
+    state.receiver_at = lambda p: "B" if p[0] >= state.sibling_bounds.x else "A"
+    outcome = run()
+    if covered_width == 100:
+        assert outcome == "insufficientEvidence" and state.events == []
+    else:
+        assert outcome is None
+        assert state.events[1:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+def test_sibling_bounds_do_not_block_a_point_outside_its_native_shape(click):
+    state, run = click
+    state.sibling_bounds = state.bounds
+    state.sibling_contains = lambda point: point != (50, 10)
+    assert run() is None
+    assert state.events == [("move", (50, 10)), ("down", "w", "A"), ("up", "w", "A")]
+
+
+def test_missing_shape_does_not_remove_an_observed_competing_area(click):
+    state, run = click
+    state.sibling_bounds = SimpleNamespace(x=35, y=0, width=65, height=20)
+
+    def unknown_shape(point):
+        raise RuntimeError("No provider shape")
+
+    state.sibling_contains = unknown_shape
+    state.receiver_at = lambda point: "B" if point[0] >= 35 else "A"
+    assert run() is None
+    assert state.events[1:] == [("down", "w", "A"), ("up", "w", "A")]

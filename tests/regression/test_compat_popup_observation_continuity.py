@@ -3,19 +3,20 @@
 """A menu is observation work even when it is not a new working window."""
 
 import asyncio
-
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
-from compat_read_fixtures import children, element, snapshot as native_snapshot
-
-from computer_use.interaction.query.instances.scope import adopt, allowed
+from compat_read_fixtures import children, element
+from compat_read_fixtures import snapshot as native_snapshot
+from computer_use.interaction.query.instances.scope import adopt, allowed, member_target
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import deliver_through_runtime, parent_result, pixels, tree
 
@@ -31,8 +32,8 @@ def test_new_menu_without_native_parent_is_collected_without_replacing_working_w
     plan = CollectionPlan("Form", "tree", related)
     plan.update(after, {item["window"]: item for item in after["surfaces"]})
     assert plan.principal == "Form"
-    assert plan.next() == (WindowIdentity.of(parent), "tree")
-    assert plan.next() == (WindowIdentity.of(menu), "tree")
+    assert plan.next() == (WindowIdentity.of(parent), "tree", False)
+    assert plan.next() == (WindowIdentity.of(menu), "tree", False)
     assert plan.next() is None
 
 
@@ -47,8 +48,8 @@ def test_same_exact_content_is_reused_but_partial_host_keeps_menu_tree_obligatio
     plan.update(current, state.members)
     plan.captured(parent, part)
     plan.reuse_attached_content([part], state.members)
-    assert plan.next() == (WindowIdentity.of(parent), "image")
-    assert plan.next() == (WindowIdentity.of(menu), "image")
+    assert plan.next() == (WindowIdentity.of(parent), "image", False)
+    assert plan.next() == (WindowIdentity.of(menu), "image", False)
     coverage = plan.coverage(current, [part], included_trees={WindowIdentity.of(parent)})
     record = next(item for item in coverage if item["window"] == "Options")
     assert record["included"] == ("tree",)
@@ -69,8 +70,8 @@ def test_same_exact_content_is_reused_but_partial_host_keeps_menu_tree_obligatio
     missing.update(current, state.members)
     missing.captured(parent, replace(part, tree=incomplete))
     missing.reuse_attached_content([replace(part, tree=incomplete)], state.members)
-    assert missing.next() == (WindowIdentity.of(parent), "image")
-    assert missing.next() == (WindowIdentity.of(menu), "both")
+    assert missing.next() == (WindowIdentity.of(parent), "image", False)
+    assert missing.next() == (WindowIdentity.of(menu), "both", False)
 
 
 def test_related_menu_reuses_delivered_host_body_and_only_collects_its_pixels(monkeypatch):
@@ -80,14 +81,14 @@ def test_related_menu_reuses_delivered_host_body_and_only_collects_its_pixels(mo
     controller, app, state = setup(before)
     controller.reader.read = AsyncMock(return_value=replace(parent_result(state, parent, before, after), scope_confirmed=True))
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(member_target(state, menu), image=pixels(state, menu)))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=after))
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, menu), image=pixels(state, menu)))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=after))
     related = RelatedRead(member_target(state, parent), (WindowIdentity.of(parent),))
     events = []
-    observed = asyncio.run(pipeline._collect(
+    observed = asyncio.run(pipeline.collect_resolved(
         app, "both", False, None, before, None, None, related, on_observation=events.append,
     ))
-    assert pipeline.member.call_args.args[2] == "image"
+    assert pipeline.windows.member.call_args.args[2] == "image"
     delivered = deliver_through_runtime(events)
     assert not delivered.get("isError"), delivered
     text = "\n".join(block["text"] for block in delivered["content"] if block["type"] == "text")
@@ -104,7 +105,7 @@ def test_late_menu_body_reaches_model_in_original_object_call_without_automatic_
     controller, app, state = setup(before)
     controller.reader.read = AsyncMock(return_value=parent_result(state, parent, before, after))
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(return_value=WindowPart(
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(
         member_target(state, menu), tree=tree(menu, "10:00"),
     ))
 
@@ -112,10 +113,10 @@ def test_late_menu_body_reaches_model_in_original_object_call_without_automatic_
         adopt(controller, app, after)
         return after
 
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", refresh)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     related = RelatedRead(member_target(state, parent), (WindowIdentity.of(parent),))
     events = []
-    result = asyncio.run(pipeline._collect(
+    result = asyncio.run(pipeline.collect_resolved(
         app, "tree", False, None, before, None, None, related, on_observation=events.append,
     ))
     delivered = deliver_through_runtime(events)
@@ -125,8 +126,8 @@ def test_late_menu_body_reaches_model_in_original_object_call_without_automatic_
     coverage = {item["window"]: item for item in observation_data(result)["window_coverage"]}
     assert coverage["Options"]["delivered"] == ("tree",)
     assert controller.reader.read.await_count == 1
-    assert pipeline.member.await_count == 1
-    assert pipeline.member.call_args.args[2] == "tree"
+    assert pipeline.windows.member.await_count == 1
+    assert pipeline.windows.member.call_args.args[2] == "tree"
 
 
 def test_distinct_ax_sources_share_only_their_confirmed_physical_pixels():
@@ -139,7 +140,7 @@ def test_distinct_ax_sources_share_only_their_confirmed_physical_pixels():
     plan.update(current, state.members)
     plan.captured(parent, part)
     plan.reuse_attached_content([part], state.members)
-    assert plan.next() == (WindowIdentity.of(source), "tree")
+    assert plan.next() == (WindowIdentity.of(source), "tree", False)
     record = next(item for item in plan.coverage(current, [part], included_images={"Form"}) if item["window"] == "Source")
     assert record["included"] == ("image",)
     assert record["reused"]["image"]["window"] == "Form"
@@ -186,11 +187,13 @@ def test_fixed_window_delivers_unparented_new_menu_as_app_supplement(monkeypatch
         adopt(controller, app, after)
         return after
 
-    pipeline.member = AsyncMock(side_effect=member)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", refresh)
+    pipeline.windows.member = AsyncMock(side_effect=member)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
     related = RelatedRead(member_target(state, parent), tuple(WindowIdentity.of(item) for item in before["surfaces"]))
     events = []
-    asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, related, on_observation=events.append))
+    asyncio.run(
+        pipeline.collect_resolved(app, "tree", False, None, before, None, None, related, on_observation=events.append)
+    )
     delivered = deliver_through_runtime(events)
     text = "\n".join(item["text"] for item in delivered["content"] if item["type"] == "text")
     assert "10:00" in text
@@ -199,4 +202,4 @@ def test_fixed_window_delivers_unparented_new_menu_as_app_supplement(monkeypatch
     assert "newly observed window entries:" not in text
     assert app._anchor == "Form"
     assert set(allowed(app)) == {"Form"}
-    assert {call.args[1]["window"] for call in pipeline.member.call_args_list} == {"Form", "Options"}
+    assert {call.args[1]["window"] for call in pipeline.windows.member.call_args_list} == {"Form", "Options"}

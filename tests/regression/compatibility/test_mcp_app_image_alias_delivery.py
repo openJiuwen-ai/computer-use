@@ -31,8 +31,8 @@ from computer_use.interaction.read.acquisition.components.support import Observa
 from computer_use.interaction.read.acquisition.images.capture import WindowImage
 from computer_use.interaction.read.acquisition.images.composite.pipeline import InterfaceImagePipeline
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import WindowPart
 from computer_use.interaction.read.views.publication import publish
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
@@ -53,6 +53,7 @@ from computer_use.session.windows import WindowReferences
 from computer_use_mcp.image_delivery import prepare_image
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
+
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
 
 
@@ -248,7 +249,10 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def click(self, ui, point=(20, 30)):
         # Exercise actual image selection/mapping and dispatch target, without UI input.
-        with patch("computer_use.interaction.write.ui.pipeline.refresh", new_callable=AsyncMock):
+        with patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=ui._instance.directory),
+        ):
             return await self.pointer.run(ui, "click", (point,), {}, None)
 
     async def execute(self, code, *, reset_images=False):
@@ -400,16 +404,18 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_scaled_window_caption_point_is_reusable_for_explicit_global_click(self):
         fixture_directory = TemporaryDirectory()
         self.addCleanup(fixture_directory.cleanup)
-        connection = PrimitiveConnection(Path(fixture_directory.name) / "wire.jsonl")
+        connection = PrimitiveConnection(
+            Path(fixture_directory.name) / "wire.jsonl", extra_capabilities=("nativeGlobalWindowClickV1",)
+        )
         self.addAsyncCleanup(connection.aclose)
         self.controller.port = ConnectionPort(connection, HostPolicy())
         self.runtime.task_namespace["computer"]._apps[("selector", "editor")] = self.app
         result = await self.execute("picture = capture(window, 'a', (2301, 933))\nprint_image(picture.png)")
         image = next(block for block in result["content"] if block["type"] == "image")
         caption = image["_meta"]["computer-use"]["caption"]
-        self.assertIn("Coordinate space: displayed image pixels.", caption)
+        self.assertIn("Displayed pixels from top-left (x right, y down).", caption)
         self.assertIn("App click: computer.app('editor').click(at=p)", caption)
-        self.assertIn("Global click (explicit): computer.click(target=p)", caption)
+        self.assertIn("Global click: computer.click(target=p)", caption)
         point_example = next(
             line.split(": ", 1)[1]
             for line in caption.splitlines()
@@ -421,14 +427,11 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.execute("observe(alias, 'b')")
         result = await self.execute("computer.click(target=p)")
         self.assertFalse(result.get("isError"), result)
-        point = connection.requests[0][1]["point"]
-        self.assertAlmostEqual(point["x"], 100 * 2301 / 2048)
-        self.assertAlmostEqual(point["y"], 50 * 933 / 830)
-        self.assertEqual(connection.requests[0][1]["target"]["capture"], "capture-0")
-        parameters = connection.requests[1][1]["intent"]["parameters"]
-        self.assertAlmostEqual(parameters["x"], point["x"] - 300)
-        self.assertAlmostEqual(parameters["y"], point["y"] + 40)
-        self.assertEqual([method for method, _ in connection.requests], ["locatePoint", "begin", "execute", "finish"])
+        self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
+        locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
+        self.assertEqual(locator["target"]["capture"], "capture-0")
+        self.assertAlmostEqual(locator["point"]["x"], 100 * 2301 / 2048)
+        self.assertAlmostEqual(locator["point"]["y"], 50 * 933 / 830)
 
     async def test_pending_sample_does_not_revoke_delivered_image_or_grant_new_coordinates(self):
         await self.execute("old = observe(app, 'a')")
@@ -633,7 +636,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         target = ref(self.app, "b")
         self.assertIn("750x610", standalone)
         self.assertIn(f"Window reference: {target}", standalone)
-        self.assertIn('Capture: "capture-0"', standalone)
+        self.assertNotEqual(images[0]["imageId"], images[1]["imageId"])
         self.assertNotIn(f"Image point for window={target}:", standalone)
         self.assertNotIn("Coordinate target=", standalone)
         superseded = f"Window {target} coordinates superseded. Use Image {images[1]['imageId']} pixels."
