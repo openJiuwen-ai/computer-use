@@ -346,6 +346,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captured_window_frame_names_only_its_own_available_close_button() {
+        use crate::{projection::ProjectionOptions, wire::decode_json};
+        let input = r#"{"ref":"0","role":"window","titleRef":"3","children":[
+          {"ref":"1","role":"button","subrole":"close","enabled":true,"capabilities":{"click":"available"},"children":[]},
+          {"ref":"2","role":"button","subrole":"minimize","enabled":false,"children":[]},
+          {"ref":"3","role":"staticText","name":"Document","children":[]}
+        ]}"#;
+        let listed: Vec<_> = (0..4).map(NodeId).collect();
+        let aliases = listed.iter().map(|&id| (id.0.to_string(), id)).collect();
+        let check = |data: &str| {
+            let projection = Projection::prepare(decode_json(data.as_bytes()).unwrap(), &aliases, ProjectionOptions::default()).unwrap();
+            window_frame_close(&projection, &listed)
+        };
+        assert_eq!(check(input), Some(NodeId(1)));
+        assert_eq!(check(&input.replace("minimize", "close")), None);
+        assert_eq!(check(&input.replace(r#""role":"window""#, r#""role":"window","ownedModals":["90"]"#)), None);
+        assert_eq!(check(&input.replace(r#""close","enabled":true"#, r#""close","enabled":false"#)), None);
+        assert_eq!(check(&input.replace(r#""available""#, r#""unknown""#)), None);
+        assert_eq!(check(&input.replace(r#""subrole":"minimize""#, r#""name":"Save""#)), None);
+        assert_eq!(check(&input.replace(r#""titleRef":"3","#, "")), None);
+    }
+
+    #[test]
     fn identifiers_and_toggle_symbols_are_exact() {
         for value in ["Title", "_Title", "A_title", "Title_lable", "Field__label"] {
             assert!(identifier(&Value::Text(value.to_owned())));

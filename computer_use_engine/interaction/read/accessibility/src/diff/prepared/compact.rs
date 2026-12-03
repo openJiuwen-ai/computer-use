@@ -359,13 +359,151 @@ mod tests {
     use super::*;
     use crate::{
         capture::{FailedPreparation, ReadCapture},
+        collections::tests::{run_with_geometry, viewport_fixture},
         compact::CompactSnapshot,
+        diff::{plan_document_diff, ComparisonDocument, Mode},
         geometric::GeometricContext,
         numbering::SessionAliases,
         projection::ProjectionOptions,
         render::fallback::{FailureStage, PresentationFailure},
         wire::decode_json,
     };
+
+    fn sibling_fixture() -> CompactSnapshot {
+        let raw = decode_json(br#"{"kind":"observation","session":"driver","platform":"macos","roots":["window"],
+        "nodes":[{"id":"window","source":"macos.ax","kind":"element","nativeType":"AXUIElement","properties":[
+          {"key":["macos.ax","AXRole"],"value":{"nativeType":"CFString","data":"AXWindow"}},
+          {"key":["macos.ax","AXChildren"],"value":{"nativeType":"CFArray","data":{"items":[
+            {"nativeType":"AXUIElement","data":{"ref":"a"}},{"nativeType":"AXUIElement","data":{"ref":"b"}}
+          ]}},"read":{"complete":true,"details":[["relation",{"nativeType":"provider","data":true}],
+            ["certainty",{"nativeType":"provider","data":"confirmed"}],
+            ["state",{"nativeType":"provider","data":"complete"}]]}}]},
+          {"id":"a","source":"macos.ax","kind":"element","nativeType":"AXUIElement","properties":[
+            {"key":["macos.ax","AXRole"],"value":{"nativeType":"CFString","data":"AXButton"}},
+            {"key":["macos.ax","AXTitle"],"value":{"nativeType":"CFString","data":"First"}}]},
+          {"id":"b","source":"macos.ax","kind":"element","nativeType":"AXUIElement","properties":[
+            {"key":["macos.ax","AXRole"],"value":{"nativeType":"CFString","data":"AXButton"}},
+            {"key":["macos.ax","AXTitle"],"value":{"nativeType":"CFString","data":"Second"}}]}],
+        "read":{"intervalNs":[1,2],"details":[["surface",{"nativeType":"CFString","data":"window-surface"}],
+          ["observation_id",{"nativeType":"CFString","data":"capture"}]]}}"#).unwrap();
+        let capture = ReadCapture::from_wire_value(&raw, Some("window".to_owned()), Vec::new()).unwrap();
+        let mut session = SessionAliases::new("driver".to_owned());
+        let aliases = capture.initial_aliases(&mut session).unwrap();
+        let prepared = capture.prepare(&aliases, ProjectionOptions {
+            compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
+        }).unwrap();
+        CompactSnapshot::prepare(prepared, None, 0).unwrap()
+    }
+
+    #[test]
+    fn a_change_of_action_availability_or_target_is_in_the_delivered_row() {
+        use crate::render::atoms::Action;
+        fn frame(available: bool, target: &str) -> (CurrentTree, crate::render::RenderedSnapshot) {
+            let mut compact = sibling_fixture();
+            let CompactBranch::Projected(root) = &mut compact.roots[0] else { unreachable!() };
+            let id = NodeId(1);
+            let atom = root.atoms.atoms.get_mut(&id).unwrap();
+            atom.actions = vec![Action {
+                source: id, reference: atom.reference.clone(), name: "Apply".into(), label: "Apply".into(),
+                ambiguous: false, toolbar_invoke: false, item_invoke: false, catalogue_index: 0,
+                record: Value::Map(vec![
+                    ("name".into(), string("Apply")), ("kind".into(), string("custom")),
+                    ("available".into(), Value::Bool(available)), ("target".into(), Value::Seq(vec![string(target)])),
+                ]),
+            }];
+            let mut budget = Default::default();
+            let body = compact.render(&mut budget).unwrap().body;
+            let current = compact.delivered_comparison(vec![], 0, &body, 0, &mut budget).unwrap();
+            (current, body)
+        }
+        let (original, old_body) = frame(true, "name");
+        let refs = original.comparison.nodes.iter().map(|n| (n.reference.clone(), format!("native-{}", n.reference))).collect();
+        let baseline = ComparisonDocument { trees: vec![original.comparison] };
+        for (available, target) in [(false, "name"), (true, "value")] {
+            let (current, body) = frame(available, target);
+            let plan = plan_document_diff(Some(&baseline), Some(&[current]), &refs, &refs, &HashSet::new()).unwrap();
+            let text = body.text();
+            let row = text.lines().find(|s| s.contains("Apply")).unwrap();
+            assert!(!old_body.text().lines().any(|s| s == row));
+            assert_eq!(plan.mode, Mode::Diff);
+            assert!(crate::render::tree_part(&body, 0, false, Some(&plan), 0).0.lines()
+                .any(|s| s.strip_prefix('~') == Some(row)));
+        }
+    }
+
+    #[test]
+    fn finalized_sibling_order_changes_are_visible_without_source_changes() {
+        let options = DisplayOptions { compact: true, public_api: true, details: false };
+        let mut compact = sibling_fixture();
+        let before = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
+        let CompactBranch::Projected(root) = &mut compact.roots[0] else { panic!("fixture loses projection"); };
+        let root_id = root.interface.roots[0];
+        let children = &mut root.interface.block_mut(root_id).unwrap().children;
+        assert_eq!(children.len(), 2);
+        children.swap(0, 1);
+        let after = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
+        assert_eq!(before.comparison.nodes, after.comparison.nodes);
+        let baseline = ComparisonDocument { trees: vec![before.comparison] };
+        let refs = HashMap::from_iter(after.comparison.nodes.iter().map(|node| {
+            (node.reference.clone(), format!("native-{}", node.reference))
+        }));
+        let delta = plan_document_diff(Some(&baseline), Some(&[after]), &refs, &refs, &HashSet::new()).unwrap();
+        assert_eq!(delta.mode, Mode::Diff);
+        let tree = delta.trees[0].as_ref().unwrap();
+        assert!(tree.changes().is_empty());
+        assert_eq!(tree.layout_changed.len(), 1);
+        assert_eq!(tree.layout_changed[0].owner, "0");
+        assert_eq!(tree.layout_changed[0].placements, [(None, vec!["2".to_owned()])]);
+    }
+
+    #[test]
+    fn entry_changes_invalidate_only_the_visual_record() {
+        let options = DisplayOptions { compact: true, public_api: true, details: false };
+        let mut compact = sibling_fixture();
+        let CompactBranch::Projected(root) = &mut compact.roots[0] else { panic!("fixture loses projection"); };
+        let record_id = root.interface.block(root.interface.roots[0]).unwrap().children[0];
+        let record = root.interface.block_mut(record_id).unwrap();
+        record.layout = "visual-record";
+        record.record_entry_ref = record.primary_ref;
+        let before = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
+        let CompactBranch::Projected(root) = &mut compact.roots[0] else { unreachable!(); };
+        root.interface.block_mut(record_id).unwrap().record_entry_ref = None;
+        let after = compact.comparison(vec![], options, 0, &mut Default::default()).unwrap();
+        let refs = HashMap::from_iter(after.comparison.nodes.iter().map(|node| {
+            (node.reference.clone(), format!("native-{}", node.reference))
+        }));
+        let baseline = ComparisonDocument { trees: vec![before.comparison] };
+        let delta = plan_document_diff(Some(&baseline), Some(&[after]), &refs, &refs, &HashSet::new()).unwrap();
+        let tree = delta.trees[0].as_ref().unwrap();
+        assert_eq!(tree.changes(), &[("1".to_owned(), crate::diff::Change::Modified)]);
+        assert!(tree.layout_changed.is_empty());
+    }
+
+    #[test]
+    fn viewport_table_tracks_partition_even_when_order_stays_the_same() {
+        let (projection, facts, mut geometry) = viewport_fixture(false);
+        let original = run_with_geometry(&projection, &facts, &geometry);
+        let mut before = ComparisonEvidence::default();
+        viewport_table_layouts(&projection, &original, &mut before).unwrap();
+
+        geometry.get_mut(&NodeId(0)).unwrap().height = 120.;
+        let mut updated = run_with_geometry(&projection, &facts, &geometry);
+        let mut after = ComparisonEvidence::default();
+        viewport_table_layouts(&projection, &updated, &mut after).unwrap();
+        assert_eq!(before.layout_orders, after.layout_orders);
+        assert_eq!(before.viewport_columns, after.viewport_columns);
+        let changed: HashSet<_> = after.layouts.iter().filter(|(reference, digest)| {
+            before.layouts.get(reference.as_str()) != Some(*digest)
+        }).map(|(reference, _)| reference.as_str()).collect();
+        assert_eq!(changed, HashSet::from(["12", "13", "14"]));
+
+        updated.tables.get_mut(&NodeId(1)).unwrap().headings[0].as_mut().unwrap().label = "Filename".to_owned();
+        let mut renamed = ComparisonEvidence::default();
+        viewport_table_layouts(&projection, &updated, &mut renamed).unwrap();
+        assert_eq!(renamed.layouts, after.layouts);
+        assert_eq!(renamed.viewport_columns["1"], "Filename [element 2, label 3] | Size [element 4, label 5]");
+        assert_eq!(renamed.layout_orders, after.layout_orders);
+    }
 
     #[test]
     fn compact_comparison_reuses_the_exact_typed_block_paths() {

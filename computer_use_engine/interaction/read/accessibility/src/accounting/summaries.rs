@@ -851,3 +851,85 @@ pub(super) fn selection_destinations(
         ]))
     }).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{accounting::AccountingRequest, facts::FactSnapshot, wire::decode_json};
+
+    #[test]
+    fn passive_zero_caret_and_empty_selection_remain_available_in_details() {
+        let mut nodes = Vec::new();
+        for (token, role, focused, editable, offset) in [
+            ("passive", "cell", "false", false, 0),
+            ("editable", "cell", "false", true, 0),
+            ("focused", "cell", "true", false, 0),
+            ("unknown", "cell", "null", false, 0),
+            ("offset", "static_text", "false", false, 3),
+        ] {
+            nodes.push(format!(r#"{{"node":"{token}","observed":true,"values":{{"role":"{role}",
+                "states.focused":{focused},"states.editable":{editable},"text.source":"source-{token}",
+                "text.unit":"provider","text.selections":[],"text.caret":{{"start":{offset},"end":{offset},"collapsed":true}}}},
+                "fieldStatus":{{}}}}"#));
+        }
+        let snapshot = FactSnapshot {
+            observation: Value::Null,
+            facts: decode_json(format!(r#"{{"nodes":[{}],"relations":[]}}"#, nodes.join(",")).as_bytes()).unwrap(),
+            metadata: Value::Null,
+            query: Value::Null,
+        };
+        let semantic = decode_json(br#"{"refs":{"1":"passive","2":"editable","3":"focused","4":"unknown","5":"offset"}}"#).unwrap();
+        let request = AccountingRequest {
+            snapshot: &snapshot, semantic: &semantic, tokens: &[], parts: &[],
+            compact: true, public_api: true, share_descriptions: true,
+        };
+        let source = Sources::new(&request).unwrap();
+        let selections = selection_plan(&source).unwrap();
+        let compact = read(&source, &selections, true, true).unwrap();
+        assert!(!compact.iter().any(|line| line.contains("[1]")), "{compact:?}");
+        assert!(!compact.iter().any(|line| line.starts_with("Text selection [5]")));
+        for reference in 2..=4 {
+            assert!(compact.iter().any(|line| line.starts_with(&format!("Caret [{reference}]"))));
+            assert!(compact.iter().any(|line| line.starts_with(&format!("Text selection [{reference}]"))));
+        }
+        assert!(compact.iter().any(|line| line.starts_with("Caret [5]") && line.contains("3..3")));
+        let details = read(&source, &selections, false, false).unwrap();
+        assert!(details.iter().any(|line| line.starts_with("Caret of 1 (active=unknown)")));
+        assert!(details.iter().any(|line| line.starts_with("Text selection of 1")));
+    }
+
+    #[test]
+    fn compact_notes_omit_confirmed_empty_descriptions_and_keep_unknown_relations() {
+        let snapshot = FactSnapshot {
+            observation: Value::Null,
+            facts: decode_json(br#"{
+                "nodes":[{"node":"caption","observed":true,"values":{"name":"Available description"}},
+                         {"node":"described","observed":true,"values":{"states.focused":true}}],
+                "relations":[
+                    {"source":"empty","kind":"described_by","state":"complete","certainty":"confirmed","total":0,"targets":[]},
+                    {"source":"missing","kind":"described_by","state":"partial","certainty":"unknown","targets":[]},
+                    {"source":"described","kind":"described_by","state":"complete","certainty":"confirmed","total":1,"targets":["caption"]},
+                    {"source":"sampled","kind":"described_by","state":"complete","certainty":"confirmed","enumeration":"sampled","total":0,"targets":[]}
+                ]
+            }"#).unwrap(),
+            metadata: Value::Null,
+            query: Value::Null,
+        };
+        let semantic = decode_json(br#"{"refs":{"1":"empty","2":"missing","3":"described","4":"caption","5":"sampled"}}"#).unwrap();
+        let request = AccountingRequest {
+            snapshot: &snapshot, semantic: &semantic, tokens: &[], parts: &[],
+            compact: true, public_api: true, share_descriptions: true,
+        };
+        let source = Sources::new(&request).unwrap();
+        let compact = read(&source, &[], true, true).unwrap();
+        assert!(!compact.iter().any(|line| line.starts_with("Description of 1:")));
+        assert!(compact.iter().any(|line| line.starts_with("Description of 2:") && line.contains("partial/ambiguous")));
+        assert!(compact.iter().any(|line| line.starts_with("Description of 3:") && line.contains("Available description")));
+        assert!(compact.iter().any(|line| line.contains("Relation described_by [elements 5]") && line.contains("sampled")));
+        assert!(relation_summaries(&source, false).unwrap().iter().any(|line| line.starts_with("Description of 1:")));
+        let notes = model_notes(&source).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "Description of 3");
+        assert!(notes[0].1.contains("Available description"));
+    }
+}

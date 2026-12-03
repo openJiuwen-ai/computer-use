@@ -1094,6 +1094,43 @@ mod tests {
     }
 
     #[test]
+    fn numeric_ax_enabled_has_the_same_state_as_a_boolean_and_keeps_raw_origin() {
+        for (native, enabled) in [
+            (Value::Int(0), Some(false)), (Value::Float(1.0), Some(true)),
+            (Value::Int(2), None), (Value::Float(0.5), None),
+        ] {
+            let mut raw = fixture();
+            append_window_properties(&mut raw, [
+                wire_property("AXEnabled", wire_value("CFNumber", native.clone())),
+                wire_property("AXFocused", wire_value("CFNumber", Value::Int(1))),
+            ]);
+            let snapshot = normalize(&raw).unwrap();
+            let row = snapshot.observation.get("nodes").unwrap().get("window").unwrap();
+            let states = row.get("states").unwrap();
+            assert_eq!(states.get("enabled").and_then(Value::as_bool), enabled);
+            assert!(states.get("focused").is_none());
+            let rows = snapshot.query.get("nodes").and_then(Value::as_seq).unwrap();
+            assert_eq!(rows[0].get("values").unwrap().get("AXEnabled"), Some(&native));
+        }
+    }
+
+    #[test]
+    fn macos_numeric_ax_selected_keeps_observed_selection_and_raw_origin() {
+        for (native, expected) in [(0, Some(false)), (1, Some(true)), (2, None)] {
+            let mut raw = fixture();
+            append_window_properties(&mut raw, [
+                wire_property("AXSelected", wire_value("CFNumber", Value::Int(native))),
+            ]);
+            let snapshot = normalize(&raw).unwrap();
+            let row = snapshot.observation.get("nodes").unwrap().get("window").unwrap();
+            let selected = row.get("states").and_then(|states| states.get("selected"));
+            assert_eq!(selected.and_then(Value::as_bool), expected);
+            let rows = snapshot.query.get("nodes").and_then(Value::as_seq).unwrap();
+            assert_eq!(rows[0].get("values").unwrap().get("AXSelected"), Some(&Value::Int(native)));
+        }
+    }
+
+    #[test]
     fn inline_native_dictionary_keys_normalize_on_small_sdk_worker() {
         std::thread::Builder::new().stack_size(512 * 1024).spawn(|| {
             for (depth, field) in [(66, "AXHelp"), (95, "AXHelp"), (95, "AXValue")] {

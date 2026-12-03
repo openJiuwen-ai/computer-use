@@ -537,3 +537,177 @@ fn render_root(
     };
     Ok((section, catalogue))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capture::ReadCapture, numbering::SessionAliases, projection::ProjectionOptions, wire::decode_json};
+
+    type TestNode<'a> = (usize, &'a str, &'a str, Option<[i32; 4]>, Vec<usize>);
+
+    fn viewport_capture(items: impl IntoIterator<Item = TestNode<'static>>) -> String {
+        let mut nodes = Vec::new();
+        for (id, role, title, rect, children) in items {
+            let mut properties = vec![
+                format!(r#"{{"key":["macos.ax","AXRole"],"value":{{"nativeType":"CFString","data":"{role}"}}}}"#),
+                format!(r#"{{"key":["macos.ax","AXTitle"],"value":{{"nativeType":"CFString","data":"{title}"}}}}"#),
+                r#"{"key":["toolkit","actions"],"value":{"nativeType":"CFArray","data":{"items":[]}},"read":{"complete":true}}"#.to_owned(),
+            ];
+            if let Some([x, y, w, h]) = rect {
+                properties.push(format!(concat!(
+                    r#"{{"key":["macos.ax","AXPosition"],"value":{{"nativeType":"AXValue.CGPoint","data":{{"fields":["#,
+                    r#"["x",{{"nativeType":"CFNumber","data":{x}}}],["y",{{"nativeType":"CFNumber","data":{y}}}]]}}}}}}"#,
+                ), x = x, y = y));
+                properties.push(format!(concat!(
+                    r#"{{"key":["macos.ax","AXSize"],"value":{{"nativeType":"AXValue.CGSize","data":{{"fields":["#,
+                    r#"["width",{{"nativeType":"CFNumber","data":{w}}}],["height",{{"nativeType":"CFNumber","data":{h}}}]]}}}}}}"#,
+                ), w = w, h = h));
+            }
+            if !children.is_empty() {
+                let items = children.iter().map(|child| {
+                    format!(r#"{{"nativeType":"AXUIElement","data":{{"ref":"n{child}"}}}}"#)
+                }).collect::<Vec<_>>().join(",");
+                properties.push(format!(concat!(
+                    r#"{{"key":["macos.ax","AXChildren"],"value":{{"nativeType":"CFArray","data":{{"items":[{items}]}}}},"#,
+                    r#""read":{{"complete":true,"details":[["relation",{{"nativeType":"CFBoolean","data":true}}],"#,
+                    r#"["certainty",{{"nativeType":"CFString","data":"confirmed"}}],"#,
+                    r#"["state",{{"nativeType":"CFString","data":"complete"}}],"#,
+                    r#"["total",{{"nativeType":"CFNumber","data":{total}}}]]}}}}"#,
+                ), items = items, total = children.len()));
+            }
+            nodes.push(format!(concat!(
+                r#"{{"id":"n{id}","source":"macos.ax","kind":"element","nativeType":"AXUIElement","properties":[{properties}]}}"#,
+            ), id = id, properties = properties.join(",")));
+        }
+        format!(concat!(
+            r#"{{"kind":"observation","session":"driver","platform":"macos","roots":["n0"],"nodes":[{nodes}],"#,
+            r#""read":{{"intervalNs":[1,2],"details":[["surface",{{"nativeType":"CFString","data":"window-surface"}}],"#,
+            r#"["observation_id",{{"nativeType":"CFString","data":"capture"}}]]}}}}"#,
+        ), nodes = nodes.join(","))
+    }
+
+    #[test]
+    fn page_viewport_identifies_only_fully_visible_source_text() {
+        let capture_page = |y: i32, second: Option<[i32; 4]>, page_role| {
+            let raw = viewport_capture([
+                (0, "AXWindow", "Window", Some([0, 0, 400, 300]), vec![1]),
+                (1, "AXScrollArea", "Reader", Some([10, 10, 300, 200]), vec![2, 4]),
+                (2, "AXPage", "", Some([20, y, 250, 400]), vec![3]),
+                (3, "AXStaticText", "Harbor", Some([30, y + 20, 100, 20]), vec![]),
+                (4, page_role, "", Some([20, y + 400, 250, 400]), vec![6]),
+                (5, "AXStaticText", "Bridge", second, vec![]),
+                (6, "AXGroup", "", None, vec![5]),
+            ]);
+            let capture = ReadCapture::from_wire_value(&decode_json(raw.as_bytes()).unwrap(),
+                Some("window".to_owned()), Vec::new()).unwrap();
+            let aliases = capture.initial_aliases(&mut SessionAliases::new("driver".to_owned())).unwrap();
+            let prepared = capture.prepare(&aliases, ProjectionOptions { compact: true, public_api: true,
+                defer_visual_composition: true, ..Default::default() }).unwrap();
+            CompactSnapshot::prepare(prepared, None, 0).unwrap()
+        };
+        let render = |y, second, role| capture_page(y, second, role).render(&mut Default::default()).unwrap().body.text();
+        let first = render(10, Some([30, 430, 100, 20]), "AXPage");
+        let next = render(-390, Some([30, 30, 100, 20]), "AXPage");
+        let excerpt = |text: &str, name: &str| text.lines().any(|line| line.contains("Page text in viewport") && line.contains(name));
+        assert!(excerpt(&first, "Harbor"), "{first}");
+        assert!(!excerpt(&first, "Bridge"));
+        assert!(excerpt(&next, "Bridge"), "{next}");
+        assert!(!excerpt(&next, "Harbor"));
+        assert!(!excerpt(&render(-390, None, "AXPage"), "Bridge"));
+        assert!(!excerpt(&render(-390, Some([30, 205, 100, 20]), "AXPage"), "Bridge"));
+        assert!(!excerpt(&render(-390, Some([30, 30, 100, 20]), "AXGroup"), "Bridge"));
+
+        let original = capture_page(10, Some([30, 430, 100, 20]), "AXPage");
+        let options = DisplayOptions { compact: true, public_api: true, details: false };
+        let scope = vec![Some("window-surface".to_owned())];
+        let baseline = diff::ComparisonDocument { trees: vec![original.comparison(scope.clone(), options, 0, &mut Default::default()).unwrap().comparison] };
+        let refs = original.visible_refs().unwrap().into_iter().map(|id| (id.to_owned(), format!("native-{id}"))).collect();
+        let compare = |page: &CompactSnapshot| {
+            let current = page.comparison(scope.clone(), options, 0, &mut Default::default()).unwrap();
+            let delta = diff::plan_document_diff(Some(&baseline), Some(&[current]), &refs, &refs, &HashSet::new()).unwrap();
+            (delta.mode, crate::render::tree_part(&page.render(&mut Default::default()).unwrap().body, 0, false, Some(&delta), 0).0)
+        };
+        assert_eq!(compare(&original).0, diff::Mode::Unchanged);
+        let (mode, delta) = compare(&capture_page(-390, Some([30, 30, 100, 20]), "AXPage"));
+        assert_eq!(mode, diff::Mode::Diff);
+        assert!(excerpt(&delta, "Bridge"), "{delta}");
+        assert!(!excerpt(&delta, "Harbor"));
+    }
+
+    /// A nested scroll area extends beyond its parent. Menu geometry is independent of both clips.
+    #[test]
+    fn renders_effective_viewport_ranges_without_hiding_controls_or_clipping_menu_items() {
+        let raw = viewport_capture([
+            (0, "AXWindow", "Window", Some([0, 0, 500, 500]), vec![1]),
+            (1, "AXScrollArea", "Outer", Some([30, 30, 200, 100]), vec![2]),
+            (2, "AXScrollArea", "Inner", Some([50, 60, 100, 100]), vec![3, 4, 5, 6, 7]),
+            (3, "AXButton", "Beyond outer clip", Some([60, 140, 20, 10]), vec![9]),
+            (4, "AXButton", "Crosses clip edge", Some([60, 120, 20, 20]), vec![]),
+            (5, "AXButton", "Inside clip", Some([60, 100, 20, 10]), vec![]),
+            (6, "AXButton", "Missing bounds", None, vec![]),
+            (7, "AXMenu", "Open menu", Some([500, 120, 100, 100]), vec![8]),
+            (8, "AXMenuItem", "Outside the host", Some([510, 130, 20, 10]), vec![]),
+            (9, "AXStaticText", "Beyond outer clip", None, vec![]),
+        ]);
+        let mut session = SessionAliases::new("driver".to_owned());
+        let mut prepare = |raw: &str| {
+            let capture = ReadCapture::from_wire_value(&decode_json(raw.as_bytes()).unwrap(), Some("window".to_owned()), Vec::new()).unwrap();
+            let aliases = capture.initial_aliases(&mut session).unwrap();
+            let prepared = capture.prepare(&aliases, ProjectionOptions {
+                compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
+            }).unwrap();
+            CompactSnapshot::prepare(prepared, None, 0).unwrap()
+        };
+        let snapshot = prepare(&raw);
+        let text = snapshot.render(&mut Default::default()).unwrap().body.text();
+        let note = text.lines().find(|line| line.contains("Viewport bounds of element 2")).unwrap_or_else(|| panic!("{text}"));
+        assert!(note.contains("outside: 3"), "{note}");
+        assert!(note.contains("intersect edge: 4"), "{note}");
+        assert!(note.contains("unknown: 6, plus unlisted captured content"), "{note}");
+        assert!(text.contains("8 menu item Outside the host"), "{text}");
+        assert!(!text.contains("outside: 7") && !text.contains("outside: 8"), "{text}");
+        assert_eq!(snapshot.visible_refs().unwrap().len(), 9);
+
+        let reidentified = prepare(&raw.replace(r#""n9""#, r#""new-label""#));
+        let reidentified_text = reidentified.render(&mut Default::default()).unwrap().body.text();
+        let reidentified_note = reidentified_text.lines()
+            .find(|line| line.contains("Viewport bounds of element 2")).unwrap();
+        assert_eq!(note, reidentified_note);
+
+        let moved = prepare(&raw.replace(r#"["y",{"nativeType":"CFNumber","data":140}]"#, r#"["y",{"nativeType":"CFNumber","data":125}]"#));
+        let moved_body = moved.render(&mut Default::default()).unwrap().body;
+        let moved_text = moved_body.text();
+        let moved_note = moved_text.lines().find(|line| line.contains("Viewport bounds of element 2")).unwrap();
+        assert!(moved_note.contains("intersect edge: 3, 4"), "{moved_note}");
+        let options = DisplayOptions { compact: true, public_api: true, details: false };
+        let scope = vec![Some("window-surface".to_owned())];
+        let comparison = snapshot.comparison(scope.clone(), options, 0, &mut Default::default()).unwrap();
+        let refs = snapshot.visible_refs().unwrap().into_iter().map(|id| (id.to_owned(), format!("native-{id}"))).collect();
+        let baseline = diff::ComparisonDocument { trees: vec![comparison.comparison.clone()] };
+        let incremental = |current: &CompactSnapshot, body: &RenderedSnapshot| {
+            let current = current.comparison(scope.clone(), options, 0, &mut Default::default()).unwrap();
+            let delta = diff::plan_document_diff(Some(&baseline), Some(&[current]), &refs, &refs, &HashSet::new()).unwrap();
+            (delta.mode, crate::render::tree_part(body, 0, false, Some(&delta), 0).0)
+        };
+        let same = snapshot.render(&mut Default::default()).unwrap().body;
+        let (mode, text) = incremental(&snapshot, &same);
+        assert_eq!(mode, diff::Mode::Unchanged);
+        assert!(!text.contains("Viewport bounds"), "{text}");
+        assert!(!incremental(&reidentified, &reidentified.render(&mut Default::default()).unwrap().body).1.contains("Viewport bounds"));
+
+        let (mode, text) = incremental(&moved, &moved_body);
+        assert_eq!(mode, diff::Mode::Diff);
+        assert!(text.contains(moved_note), "{text}");
+        assert!(!text.contains("Viewport bounds of element 1") && !text.contains("~\t\t2"), "{text}");
+
+        let cleared = prepare(&raw.replace(r#"["y",{"nativeType":"CFNumber","data":140}]"#, r#"["y",{"nativeType":"CFNumber","data":100}]"#)
+            .replace(r#"["y",{"nativeType":"CFNumber","data":120}]"#, r#"["y",{"nativeType":"CFNumber","data":110}]"#));
+        let cleared_body = cleared.render(&mut Default::default()).unwrap().body;
+        assert!(cleared_body.text().contains("Viewport bounds of element 1"));
+        assert!(!cleared_body.text().contains("Viewport bounds of element 2"));
+        let (mode, text) = incremental(&cleared, &cleared_body);
+        assert_eq!(mode, diff::Mode::Diff);
+        assert!(text.contains("Viewport bounds of element 2 (reported geometry): previous clipping report no longer shown."), "{text}");
+        assert!(!text.contains("Viewport bounds of element 1"), "{text}");
+    }
+}

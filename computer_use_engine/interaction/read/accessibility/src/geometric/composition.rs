@@ -794,3 +794,106 @@ pub(super) fn associate_value_controls(plan: &mut GeometricPlan, context: &Geome
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geometry::{Box, Geometry}, projection::{Projection, ProjectionOptions}, wire::decode_json};
+
+    #[test]
+    fn heading_does_not_capture_unrelated_column() {
+        let source = r#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"heading","name":"Left heading","children":[]},
+            {"ref":"2","role":"staticText","name":"First left item","children":[]},
+            {"ref":"3","role":"staticText","name":"Second left item","children":[]},
+            {"ref":"4","role":"button","name":"First unrelated item","children":[]},
+            {"ref":"5","role":"button","name":"Second unrelated item","children":[]}]}"#;
+        let aliases = (0..6).map(|id| (id.to_string(), NodeId(id))).collect();
+        let geometry = Geometry::from_iter([
+            (0, 0.0, 0.0, 500.0, 300.0),
+            (1, 15.0, 15.0, 100.0, 20.0),
+            (2, 15.0, 50.0, 100.0, 20.0),
+            (3, 15.0, 85.0, 100.0, 20.0),
+            (4, 320.0, 50.0, 160.0, 20.0),
+            (5, 320.0, 85.0, 160.0, 20.0),
+        ].into_iter().map(|(id, x, y, width, height)| (NodeId(id), Box { space: "screen".into(), x, y, width, height })));
+        for (source, length) in [(source.to_owned(), 3), (source.replacen("window", "document", 1), 5)] {
+            let source = decode_json(source.as_bytes()).unwrap();
+            let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+            let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+            let plan = GeometricPlan::build(&context, true).unwrap();
+            let section = plan.active_ids().find(|&id| plan.block(id).unwrap().label_ref == Some(NodeId(1))).unwrap();
+            assert_eq!(plan.block_sources(section), (1..=length).map(NodeId).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn heading_does_not_capture_independent_reading_scope_without_geometry() {
+        let source = decode_json(br#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"heading","name":"Preferences","children":[]},
+            {"ref":"2","role":"button","name":"Reset","children":[]},
+            {"ref":"3","role":"scrollArea","children":[{"ref":"4","role":"staticText","children":[]}]}]}"#).unwrap();
+        let aliases = (0..5).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::new();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let plan = GeometricPlan::build(&context, true).unwrap();
+        let section = plan.active_ids().find(|&id| plan.block(id).unwrap().label_ref == Some(NodeId(1))).unwrap();
+        assert_eq!(plan.block_sources(section), [NodeId(1), NodeId(2)]);
+    }
+
+    #[test]
+    fn scrollbar_stays_outside_heading_section() {
+        let source = decode_json(br#"{"ref":"0","role":"scrollArea","children":[
+            {"ref":"1","role":"heading","name":"Settings","children":[]},
+            {"ref":"2","role":"button","name":"Reset","children":[]},
+            {"ref":"3","role":"scrollBar","children":[]}]}"#).unwrap();
+        let aliases = (0..4).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::new();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        group_heading_sections(&mut plan, &context, &HashMap::new()).unwrap();
+        let root = plan.block(plan.roots[0]).unwrap();
+        let [section, scrollbar] = root.children.as_slice() else { panic!("section and separate scrollbar") };
+        assert_eq!(plan.block(*section).unwrap().label_ref, Some(NodeId(1)));
+        assert_eq!(plan.block(*scrollbar).unwrap().primary_ref, Some(NodeId(3)));
+        assert_eq!(plan.block_sources(*section), [NodeId(1), NodeId(2)]);
+    }
+
+    #[test]
+    fn form_band_ownership_includes_captured_labels_outside_viewport() {
+        let source = decode_json(br#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"staticText","value":"Topic","_completeTextValues":["value"],"children":[]},
+            {"ref":"2","role":"textField","name":"Subject","children":[]},
+            {"ref":"3","role":"staticText","value":"Start","_completeTextValues":["value"],"children":[]},
+            {"ref":"4","role":"textField","name":"Start date","children":[]},
+            {"ref":"5","role":"staticText","value":"End","_completeTextValues":["value"],"children":[]},
+            {"ref":"6","role":"textField","name":"End date","children":[]}]}"#).unwrap();
+        let aliases = (0..7).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::from_iter([
+            (0, 0.0, 0.0, 200.0, 28.0),
+            (1, 10.0, 4.0, 40.0, 18.0),
+            (2, 60.0, 4.0, 50.0, 18.0),
+            (3, 10.0, 34.0, 40.0, 18.0),
+            (4, 60.0, 34.0, 50.0, 18.0),
+            (5, 10.0, 64.0, 40.0, 18.0),
+            (6, 60.0, 64.0, 50.0, 18.0),
+        ].map(|(id, x, y, width, height)| (NodeId(id), Box { space: "screen".into(), x, y, width, height })));
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        group_form_bands(&mut plan, &context).unwrap();
+        let root = plan.block(plan.roots[0]).unwrap();
+        let groups: Vec<_> = root.children.iter().map(|&key| {
+            let block = plan.block(key).unwrap();
+            assert_eq!(block.kind, "field");
+            (block.label_ref.unwrap(), plan.block_sources(key))
+        }).collect();
+        assert_eq!(groups, [
+            (NodeId(1), vec![NodeId(1), NodeId(2)]),
+            (NodeId(3), vec![NodeId(3), NodeId(4)]),
+            (NodeId(5), vec![NodeId(5), NodeId(6)]),
+        ]);
+    }
+}

@@ -548,3 +548,17 @@ pub(crate) fn pane_columns(keys: &[BlockId], plan: &GeometricPlan, context: &Geo
     }
     panes.into_iter().map(|(key, _)| key).collect()
 }
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    #[test]
+    fn a_native_cycle_keeps_external_dependencies_and_disjoint_flow() {
+        let keys: Vec<_> = (0..6).map(BlockId).collect();
+        let edges = [(0,1),(1,0),(1,2),(4,1),(5,3)].map(|(a,b)|(keys[a],keys[b]));
+        let fixed = super::super::order::resolve_cycles(&keys, &edges);
+        let sorted = stable_order(&keys, &fixed).unwrap();
+        let pos = |i: usize| sorted.iter().position(|v| *v == keys[i]).unwrap();
+        assert!(pos(4) < pos(0) && pos(0) < pos(1) && pos(1) < pos(2) && pos(5) < pos(3));
+    }
+}

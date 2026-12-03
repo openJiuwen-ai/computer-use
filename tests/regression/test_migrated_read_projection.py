@@ -184,12 +184,15 @@ def test_native_projection_keeps_cycle_shared_and_unread_edges_across_renumberin
     assert before.capture is after.capture
     assert not after.capture.contains_observed("unread")
     for snapshot, root, branch, shared, unread in ((before, "7", "8", "9", "10"), (after, "21", "22", "23", "24")):
-        displayed = DisplayDocument.tree(prepare_snapshot(snapshot)).text
+        prepared = prepare_snapshot(snapshot)
+        displayed = DisplayDocument.tree(prepared).text
+        detail = DisplayDocument.tree(prepared, details=True).text
         assert re.findall(r"^\s*(\d+) button ", displayed, re.MULTILINE) == [shared]
-        assert f"{branch} contains {root} (cycle)" in displayed
-        assert f"{root} contains {shared} (shared)" in displayed
-        assert f"{root} contains {unread} (unread)" in displayed
+        assert f"{branch} contains {root} (cycle)" in detail
+        assert f"{root} contains {shared} (shared)" in detail
+        assert f"{root} contains {unread} (unread)" in detail
         assert "child facts have not been collected" in displayed
+        assert f"app.element({root}).read()" in displayed
         assert snapshot.numbered.delivery_coverage() == ([(root, None), (branch, root), (shared, branch)], [branch])
     assert capture.node_view("root")["relations"]["children"]["targets"] == ["branch", "shared", "unread"]
 
@@ -426,3 +429,400 @@ def test_common_cell_caption_stays_in_empty_group_header(native_read):
     line = next(line for line in text.splitlines() if line.startswith("\tEmpty values"))
     assert "[text field Cell;" in line
     assert line.endswith("1 A1, 2 A2, 3 A3, 4 A4, 5 A5")
+
+
+def uia_relation(name, members, state="complete", certainty="confirmed"):
+    info = {"relation": True, "certainty": certainty, "state": state, "total": len(members)}
+    targets = [value({"ref": ref}, "IUIAutomationElement") for ref in members]
+    return property_row("windows.uia", name, value({"items": targets}, "array"),
+                        read={"complete": True, "details": [[key, value(v)] for key, v in info.items()]})
+
+
+def keypad_observation(flows):
+    raw = observation("windows")
+    source = "windows.uia"
+
+    root = raw["nodes"][0]
+    raw["nodes"].append({"id": "outside", "source": source, "nativeType": "IUIAutomationElement",
+                         "kind": "element", "properties": []})
+    numbers = list("0123456789")
+    root["properties"].append(uia_relation("RawViewChildren", numbers))
+    for digit in numbers:
+        n = int(digit)
+        row, column = (3, 1) if n == 0 else (2 - (n - 1) // 3, (n - 1) % 3)
+        rect = {"x": column * 94, "y": row * 55, "width": 91, "height": 53}
+        raw["nodes"].append({
+            "id": digit, "source": source, "nativeType": "IUIAutomationElement", "kind": "element",
+            "properties": [
+                property_row(source, "Name", value(f"Key-{digit}")),
+                property_row(source, "ControlType", value("ControlType.Button")),
+                property_row(source, "BoundingRectangle", provider_value(rect)),
+                uia_relation("RawViewParent", ["root"]), uia_relation("RawViewChildren", []),
+                *[property_row(source, name, None, state="unsupported") if state == "unsupported"
+                  else uia_relation(name, targets, state, certainty)
+                  for name, targets, state, certainty in flows.get(digit, ())],
+            ],
+        })
+    return raw
+
+
+def keypad_result(native_read, flows):
+    snapshot = number_capture(native_read, keypad_observation(flows))
+    doc = DisplayDocument.tree(prepare_snapshot(snapshot))
+    return doc.text, snapshot.refs
+
+
+def test_unsupported_uia_reading_flow_preserves_keypad_rows(native_read):
+    flows = {digit: [(name, [], "unsupported", "unknown") for name in ("FlowsTo", "FlowsFrom")]
+             for digit in "0123456789"}
+    text, _ = keypad_result(native_read, flows)
+    assert re.findall(r"Key-(\d)", text) == list("7894561230")
+
+
+@pytest.mark.parametrize("edges", [
+    {"7": [("FlowsTo", [], "partial", "unknown")]},
+    {"7": [("FlowsTo", ["outside"], "partial", "confirmed")]},
+    {"7": [("FlowsTo", ["4"], "complete", "confirmed")]},
+    {"8": [("FlowsFrom", ["4"], "partial", "unknown")]},
+])
+def test_nonconflicting_flow_keeps_entire_keypad_text(native_read, edges):
+    assert keypad_result(native_read, edges) == keypad_result(native_read, {})
+
+
+def test_confirmed_partial_flow_changes_only_conflicting_keypad_rows(native_read):
+    baseline, refs = keypad_result(native_read, {})
+    # The two edges require interleaving the first two visual rows.
+    edges = {"7": [("FlowsTo", ["4"], "complete", "confirmed")],
+             "8": [("FlowsFrom", ["4", "outside"], "partial", "confirmed")]}
+    text, current_refs = keypad_result(native_read, edges)
+    assert current_refs == refs
+    assert text.index("Key-7") < text.index("Key-4") < text.index("Key-8")
+    assert sorted(re.findall(r"Key-(\d)", text)) == list("0123456789")
+    assert any("Key-8 |" in line and "Key-9" in line for line in text.splitlines())
+    for line in baseline.splitlines():
+        if any(f"Key-{digit}" in line for digit in "4561230"):
+            assert line in text.splitlines()
+
+
+def test_whole_rows_move_without_reformatting_cells(native_read):
+    baseline, refs = keypad_result(native_read, {})
+    text, actual_refs = keypad_result(native_read, {"4": [("FlowsTo", ["7"], "complete", "confirmed")]})
+    rows = baseline.splitlines()
+    top = next(i for i, line in enumerate(rows) if "Key-7" in line)
+    rows[top], rows[top + 1] = rows[top + 1], rows[top]
+    assert text.splitlines() == rows
+    assert actual_refs == refs
+
+
+def test_reading_order_change_and_restoration_are_delivered_in_diff(native_read):
+    def frame(edges):
+        snapshot = number_capture(native_read, keypad_observation(edges))
+        return DisplayDocument.tree(prepare_snapshot(snapshot)).scoped(("keypad",)), snapshot.refs
+
+    neutral = frame({})
+    swapped = frame({"4": [("FlowsTo", ["7"], "complete", "confirmed")]})
+    compatible = frame({"7": [("FlowsTo", ["4"], "complete", "confirmed")]})
+    for (before, old_refs), (after, new_refs), expected in (
+        (neutral, swapped, "diff"), (swapped, swapped, "unchanged"),
+        (swapped, neutral, "diff"), (neutral, compatible, "unchanged"),
+    ):
+        delta = plan_document_diff(before, after, old_refs, new_refs)
+        assert delta.mode == expected
+        text = render_document(after, delta, public_api=True)
+        if expected == "diff":
+            assert "Reading order" in text and "Key-0" not in text
+
+
+def ax_relation(key, targets):
+    members = [value({"ref": t}, "AXUIElement") for t in targets]
+    facts = {
+        "relation": True,
+        "certainty": "confirmed",
+        "state": "complete",
+        "offset": 0,
+        "total": len(members),
+    }
+    return property_row(
+        "macos.ax",
+        key,
+        value({"items": members}, "CFArray"),
+        read={"complete": True, "details": [[k, value(v)] for k, v in facts.items()]},
+    )
+
+
+def ax_field(key, v):
+    return property_row("macos.ax", key, provider_value(v))
+
+
+def test_outline_caption_and_nested_button_share_the_delivered_row(native_read):
+    def capture(caption, button, *, shell_action=False):
+        def node(token, role, name, children, y):
+            result = macos_node(token, role, name, box=(0, y, 180, 24))
+            result["properties"].append(ax_relation("AXChildren", children))
+            result["properties"].append(property_row("toolkit", "actions", provider_value([]), read={"complete": True}))
+            return result
+
+        outline = node("outline", "AXOutline", "Folders", ["r1", "r2"], 0)
+        outline["properties"].extend(
+            (
+                ax_relation("AXParent", ["root"]),
+                ax_relation("AXRows", ["r1", "r2"]),
+                ax_field("AXRowCount", 2),
+                ax_field("AXColumnCount", 1),
+            )
+        )
+        raw = observation("macos")
+        raw["nodes"] = [node("root", "AXWindow", "Test", ["outline"], 0), outline]
+        for index, title in enumerate(("Other", caption), 1):
+            row_id, cell_id = f"r{index}", f"c{index}"
+            y = index * 30
+            row = node(row_id, "AXRow", "", [cell_id], y)
+            row["properties"].extend(
+                (
+                    ax_relation("AXParent", ["outline"]),
+                    ax_field("AXSelected", False),
+                    ax_field("AXIndex", index - 1),
+                    ax_field("AXDisclosureLevel", 1),
+                )
+            )
+            cell = node(cell_id, "AXCell", title, ["shell"] if index == 2 else [], y)
+            cell["properties"].extend(
+                (
+                    ax_relation("AXParent", [row_id]),
+                    ax_field("AXSelected", False),
+                    ax_field("AXFocused", True),
+                    ax_field("AXRowIndexRange", {"location": index - 1, "length": 1}),
+                    ax_field("AXColumnIndexRange", {"location": 0, "length": 1}),
+                )
+            )
+            if index == 2:
+                cell["properties"].append(ax_field("AXDescription", "Folder details"))
+            raw["nodes"].extend((row, cell))
+        shell = node("shell", "AXGroup", "", ["edit"], 60)
+        shell["properties"].extend((ax_relation("AXParent", ["c2"]), ax_field("AXDescription", "Folder details")))
+        if shell_action:
+            shell["properties"] = [item for item in shell["properties"] if item["key"] != ["toolkit", "actions"]]
+            shell["properties"].append(
+                property_row(
+                    "toolkit",
+                    "actions",
+                    provider_value([{"name": "AXPress"}]),
+                    read={"complete": True},
+                )
+            )
+        raw["nodes"].append(shell)
+        edit = node("edit", "AXButton", button, [], 60)
+        edit["properties"].append(ax_relation("AXParent", ["shell"]))
+        raw["nodes"].append(edit)
+        snap = number_capture(native_read, raw)
+        doc = DisplayDocument.tree(prepare_snapshot(snap)).scoped(("outline",))
+        return doc, snap.refs
+
+    def difference(old, new):
+        before, old_refs = old
+        after, new_refs = new
+        return render_document(after, plan_document_diff(before, after, old_refs, new_refs), public_api=True)
+
+    start = capture("Folder", "Edit")
+    changed = capture("Folder", "Rename")
+    renamed = capture("8 > 7", "Rename")
+    ids = {token: ref for ref, token in start[1].items()}
+    full = start[0].text
+    assert f"{ids['r2']} Folder" in full and f"> {ids['c2']}" not in full
+    assert full.count("Folder details") == 1
+    assert any(
+        f"{ids['r2']} Folder" in line and f"{ids['edit']} button Edit" in line for line in full.splitlines()
+    )
+    assert "Tree: unchanged" in difference(start, start)
+    delta = difference(start, changed)
+    assert "Tree: diff" in delta and "Rename" in delta and "Folder" in delta
+    assert "8 > 7" in difference(changed, renamed)
+    actionable = capture("Folder", "Rename", shell_action=True)
+    assert any(
+        f"{ids['shell']} " in line and f"{ids['edit']} button Rename" in line
+        for line in actionable[0].text.splitlines()
+    ), actionable[0].text
+    assert "Tree: diff" in difference(changed, actionable)
+
+
+def compound_records(native_read, *, selected=False, checked=False, writable=True, cell_action=None, second=False,
+                     table_role="AXOutline", clip_first=False, missing_bounds=False, total=2, visible_target=None):
+    def node(token, role, children, parent, box, fields=(), actions=(), name=""):
+        result = macos_node(token, role, name, box=box)
+        result["properties"] += [
+            ax_relation("AXChildren", children),
+            property_row("toolkit", "actions", provider_value([{"name": a} for a in actions]),
+                         read={"complete": True}),
+            *[ax_field(k, v) for k, v in fields],
+        ]
+        if parent:
+            result["properties"].append(ax_relation("AXParent", [parent]))
+        return result
+
+    raw = observation("macos")
+    raw["nodes"] = [node("root", "AXWindow", ["table"], None, (0, 0, 400, 230)),
+                    node("table", table_role, ["r0", "r1"], "root", (0, 0, 390, 210),
+                         [("AXColumnCount", 1), ("AXRowCount", total), ("settable.AXSelectedRows", writable)])]
+    raw["nodes"][1]["properties"].append(ax_relation("AXRows", ["r0", "r1"]))
+    for i in range(2):
+        y = 280 if clip_first and i == 0 else 38 + i * 42
+        r, c, label_id, t = (f"{k}{i}" for k in ("r", "c", "l", "t"))
+        row = node(r, "AXRow", [c], "table", None if missing_bounds and i == 0 else (0, y + 41, 370, 40),
+                   [("AXSelected", selected and i == 1), ("AXIndex", i)])
+        wrapper = visible_target == "nested" and i == 0
+        holder = "wrapper" if wrapper else c
+        cell_y = 30 if visible_target == "cell" and i == 0 else y
+        cell = node(c, "AXCell", (["wrapper"] if wrapper else [label_id, t]) + (["another"] if second and i == 1 else []), r,
+                    (0, cell_y, 370, 40), [("AXSelected", selected and i == 1),
+                    ("AXColumnIndexRange", {"location": 0, "length": 1}),
+                    ("AXRowIndexRange", {"location": i, "length": 1})], [cell_action] if cell_action else [])
+        label = node(label_id, "AXStaticText", [], holder, (12, y + 8, 85, 24), [("AXValue", f"Device {i}")])
+        label["properties"].append(ax_relation("AXServesAsTitleForUIElements", [t]))
+        switch = node(t, "AXCheckBox", [], holder, (325, 30 if wrapper else y + 8, 36, 16),
+                      [("AXValue", int(checked and i == 1)), ("AXSubrole", "AXSwitch")], ["AXPress"])
+        switch["properties"].append(ax_relation("AXTitleUIElement", [label_id]))
+        raw["nodes"].extend((row, cell, label, switch))
+        if wrapper:
+            raw["nodes"].append(node(holder, "AXGroup", [label_id, t], c, (0, y, 370, 40), name="Controls"))
+        if second and i == 1:
+            raw["nodes"].append(node("another", "AXButton", [], c, (190, y + 8, 90, 24),
+                                     [("AXDescription", "Device 1")], ["AXPress"]))
+    snap = number_capture(native_read, raw)
+    doc = DisplayDocument.tree(prepare_snapshot(snap)).scoped(("row",))
+    return snap, doc
+
+
+def test_offset_outline_label_keeps_selection_and_control_independent(native_read):
+    before, doc = compound_records(native_read)
+    row, cell, switch = (before.aliases[t] for t in ("r1", "c1", "t1"))
+    record = next(line for line in doc.text.splitlines() if "Device 1" in line)
+    assert record.lstrip().startswith(f"{row} (selectable) Device 1  {switch} [ ]"), record
+    assert record.count("Device 1") == 1
+    assert not re.search(rf"\b{cell}\b", record) and "[ ]" in record
+    assert before.capture.node_view("r1")["states"]["selectable"] is True
+    assert before.capture.node_view("t1")["relations"]["labelled_by"]["targets"] == ["l1"]
+    passive, passive_doc = compound_records(native_read, writable=False)
+    assert not passive.capture.node_view("r1")["states"].get("selectable")
+    assert "(selectable)" not in passive_doc.text
+    for option, expected in [({"checked": True}, switch), ({"selected": True}, row)]:
+        snap, changed = compound_records(native_read, **option)
+        delta = render_document(changed, plan_document_diff(doc, changed, before.refs, snap.refs), public_api=True)
+        assert "Tree: diff" in delta and re.search(rf"\b{expected}\b", delta), delta
+        assert "Device 1" in delta and ("selected" in delta) == ("selected" in option), delta
+        modified = [line.lstrip("~ \t") for line in delta.splitlines() if line.startswith("~")]
+        assert modified == [next(line.strip() for line in changed.text.splitlines() if "Device 1" in line)], delta
+        if "selected" in option:
+            assert modified[0].startswith(f"{row} (selected) Device 1"), delta
+        else:
+            assert f"{switch} [x]" in modified[0] and f"{row} (selectable) Device 1" in modified[0], delta
+    active = compound_records(native_read, cell_action="AXPress")[1].text
+    assert any(all(re.search(rf"\b{ref}\b", line) for ref in (row, cell, switch))
+               for line in active.splitlines()), active
+    extra, peers = compound_records(native_read, second=True)
+    assert any(f"{extra.aliases['another']} button" in line and re.search(rf"\b{switch}\b", line)
+               and line.count("Device 1") == 2 for line in peers.text.splitlines()), peers.text
+
+
+def test_flat_record_viewport_uses_known_geometry_and_keeps_logical_identity(native_read):
+    base, original = compound_records(native_read)
+    current, doc = compound_records(native_read, clip_first=True)
+    assert current.refs == base.refs
+    assert doc.text.index("Inside viewport:") < doc.text.index("Device 1") < doc.text.index("Outside viewport:")
+    assert doc.text.index("Outside viewport:") < doc.text.index("Device 0")
+    delta = render_document(doc, plan_document_diff(original, doc, base.refs, current.refs), public_api=True)
+    assert "Tree: diff" in delta and "outside" in delta.lower()
+    _, uncertain = compound_records(native_read, clip_first=True, missing_bounds=True)
+    assert "Visibility unknown:" in uncertain.text
+    assert any("Device 0" in line and "[ ]" in line for line in uncertain.text.splitlines())
+
+
+def test_table_column_keeps_its_control_inline(native_read):
+    snap, doc = compound_records(native_read, table_role="AXTable")
+    row, cell, control = (snap.aliases[k] for k in ("r1", "c1", "t1"))
+    assert any(line.lstrip().startswith(row + " ") and f"| {cell}" in line and f"{control} [ ]" in line
+               and "Device 1" in line for line in doc.text.splitlines()), doc.text
+
+
+def test_unread_later_rows_keep_known_compound_prefix(native_read):
+    snap, doc = compound_records(native_read, total=20)
+    assert "Table rows: 20" in doc.text and "Outline (captured rows): Rows" in doc.text
+    for i in range(2):
+        row, switch = (snap.aliases[f"{kind}{i}"] for kind in ("r", "t"))
+        assert any(line.lstrip().startswith(f"{row} (selectable) Device {i}") and f"{switch} [ ]" in line
+                   for line in doc.text.splitlines()), doc.text
+
+
+def test_control_prefix_escapes_literal_caption_and_keeps_own_actions(native_read):
+    raw = observation("macos")
+    root = macos_node("root", "AXWindow", "Controls", children=["radio", "menu", "static"])
+    radio = macos_node("radio", "AXRadioButton", "(selected) Default", children=[])
+    radio["properties"] += [ax_field("AXValue", 1), ax_field("AXEnabled", False)]
+    switch = macos_node("menu", "AXCheckBox", "Alerts", children=[])
+    switch["properties"] += [
+        ax_field("AXValue", 0), ax_field("AXSubrole", "AXSwitch"),
+        property_row("toolkit", "actions", provider_value([
+            {"name": "AXPress"}, {"name": "AXShowMenu", "description": "Options"},
+        ]), read={"complete": True}),
+    ]
+    raw["nodes"] = [root, radio, switch, macos_node("static", "AXStaticText", "[x] Pending", children=[])]
+    snap = number_capture(native_read, raw)
+    body = DisplayDocument.tree(prepare_snapshot(snap)).text
+    lines = body.splitlines()
+    assert any('(*)' in line and '(disabled)' in line and '"(selected) Default"' in line for line in lines), body
+    assert any(line.strip().startswith(f'{snap.aliases["menu"]} [ ]') and "AXShowMenu" in line for line in lines), body
+    assert any('"[x] Pending"' in line and 'clickable' not in line for line in lines), body
+
+
+@pytest.mark.parametrize("role,writable,selectable", [
+    ("AXRow", True, True), ("AXRow", False, False), ("AXCell", True, False),
+])
+def test_standalone_row_only_uses_positive_local_selection_evidence(native_read, role, writable, selectable):
+    raw = observation("macos")
+    target = macos_node("root", role, "Entry", children=[])
+    target["properties"] += [ax_field("AXSelected", False), ax_field("settable.AXSelected", writable)]
+    raw["nodes"] = [target]
+    body = DisplayDocument.tree(prepare_snapshot(number_capture(native_read, raw))).text
+    assert ("(selectable) Entry" in body) is selectable, body
+
+
+@pytest.mark.parametrize("role,subrole,value,mark", [
+    ("AXButton", "AXSwitch", 0, "[ ]"), ("AXButton", "AXSwitch", 1, "[x]"),
+    ("AXCheckBox", None, 2, "[-]"), ("AXButton", None, 1, None),
+])
+def test_value_glyph_requires_a_known_binary_role_and_state(native_read, role, subrole, value, mark):
+    raw = observation("macos")
+    target = macos_node("root", role, "Choice", children=[])
+    target["properties"].append(ax_field("AXValue", value))
+    if subrole:
+        target["properties"].append(ax_field("AXSubrole", subrole))
+    raw["nodes"] = [target]
+    doc = DisplayDocument.tree(prepare_snapshot(number_capture(native_read, raw)))
+    assert doc.text.startswith(f"0 {mark} " if mark else "0 button Choice"), doc.text
+
+
+def test_public_diff_aligns_the_displayed_form_rows(native_read):
+    def frame(order=(0, 1, 2, 3), actions=("Pin", "Share"), title="Preferences"):
+        raw = observation("macos")
+        raw["nodes"] = [
+            macos_node("root", "AXWindow", "Panel", box=(0, 0, 360, 320), children=["g"]),
+            macos_node("g", "AXGroup", title, box=(5, 5, 320, 280), children=[f"b{i}" for i in order]),
+        ]
+        for i in range(4):
+            button = macos_node(f"b{i}", "AXButton", f"Option {i}", box=(15, 30 + i * 50, 80, 25))
+            button["properties"].append(property_row("toolkit", "actions", provider_value(
+                [{"name": name} for name in (("AXPress", *actions) if i == 2 else ("AXPress",))]
+            ), read={"complete": True}))
+            raw["nodes"].append(button)
+        snapshot = number_capture(native_read, raw)
+        return DisplayDocument.tree(prepare_snapshot(snapshot)).scoped(("panel",)), snapshot.refs
+
+    before, refs = frame()
+    for after, current in (frame(order=(1, 2, 3, 0)), frame(actions=("Share", "Pin"))):
+        assert before.text == after.text
+        assert plan_document_diff(before, after, refs, current).mode == "unchanged"
+    after, current = frame(title="Options")
+    diff = render_document(after, plan_document_diff(before, after, refs, current), public_api=True)
+    assert "Options" in diff and "Option 0" not in diff
+    after, current = frame(actions=("Pin", "Inspect"))
+    diff = render_document(after, plan_document_diff(before, after, refs, current), public_api=True)
+    assert "Inspect" in after.text and "Inspect" in diff and "Option 0" not in diff
