@@ -1,6 +1,7 @@
 """The leaderboard configuration is what a run gets with no flags, every switch reaches the child spelled
 out, --proxy fails before any task when its config is unusable, and runs of one configuration share a
-settings fingerprint that compare_settings.py checks."""
+settings fingerprint that compare_settings.py checks.
+"""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +39,8 @@ def test_switches_round_trip_to_the_child_including_the_ones_turned_off():
 
 def test_run_parallel_sends_every_switch_to_the_task_runner():
     args = argparse.Namespace(max_iterations=0, eval_version="v1", time_budget=None, browser_agent=False,
-                              completion_confirmation=False, **switch_values(_parse("--no-auto-observe", "--no-budget-notice")))
+                              completion_confirmation=False,
+                              **switch_values(_parse("--no-auto-observe", "--no-budget-notice")))
     cmd = task_cmd("python", "run_task_verified.py", "chrome/x", "x", args)
     assert "--gate" in cmd and "--proxy" in cmd and "--no-auto-observe" in cmd and "--no-budget-notice" in cmd
 

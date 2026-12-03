@@ -4,7 +4,8 @@ agent-core develop's cua tools act on the desktop of the process
 they run in; on the host that is the user's own Windows desktop. These tests pin
 what the VM backend must hold for the tools to act on the VM instead.
 Needs .venv-cua's openjiuwen:
-uv run --python .venv-cua/Scripts/python.exe --no-project --with pytest python -m pytest tests/test_jiuwen_cua_backend.py
+uv run --python .venv-cua/Scripts/python.exe --no-project --with pytest \
+    python -m pytest tests/test_jiuwen_cua_backend.py
 """
 
 from __future__ import annotations
@@ -88,9 +89,9 @@ def test_a_window_screenshot_is_cropped_to_the_window_bounds():
 
     png = _backend(FakeGuest(buf.getvalue())).screenshot((100, 50, 800, 600))
 
-    crop = Image.open(io.BytesIO(png))
-    assert crop.size == (800, 600)
-    assert crop.getpixel((0, 0))[:3] == (255, 0, 0)
+    with Image.open(io.BytesIO(png)) as crop:
+        assert crop.size == (800, 600)
+        assert crop.getpixel((0, 0))[:3] == (255, 0, 0)
 
 
 def test_input_runs_as_pyautogui_in_the_guest_at_screen_pixels():
@@ -202,6 +203,7 @@ def patched(monkeypatch):
     from jiuwen.cua_bridge.backend import install_osworld_backend
 
     monkeypatch.setattr(cua_agent, "CuaDesktop", cua_agent.CuaDesktop)
+    # pylint: disable-next=protected-access
     monkeypatch.setattr(desktop_tools, "_launch_argv", desktop_tools._launch_argv)
     backend = install_osworld_backend("http://localhost:5000")
     backend.guest = FakeGuest()
@@ -221,10 +223,12 @@ def test_launch_app_resolves_a_bare_name_in_the_guest_not_on_the_host(patched):
     # launch by name failed with "not an executable on PATH".
     _cua_agent, desktop_tools, _backend = patched
 
+    # pylint: disable-next=protected-access
     argv, label = desktop_tools._launch_argv({"name": "gimp", "additional_arguments": ["a.png"]})
 
     assert argv == ["/usr/bin/gimp", "a.png"] and label == "gimp"
     with pytest.raises(Exception, match="not an executable on the VM.s PATH"):
+        # pylint: disable-next=protected-access
         desktop_tools._launch_argv({"name": "notepad"})
 
 
@@ -232,8 +236,10 @@ def test_installing_twice_does_not_stack_the_launch_wrapper(patched):
     _cua_agent, desktop_tools, _backend = patched
     from jiuwen.cua_bridge.backend import install_osworld_backend
 
+    # pylint: disable-next=protected-access
     first = desktop_tools._launch_argv.__wrapped__
     install_osworld_backend("http://localhost:5000")
+    # pylint: disable-next=protected-access
     assert desktop_tools._launch_argv.__wrapped__ is first
 
 

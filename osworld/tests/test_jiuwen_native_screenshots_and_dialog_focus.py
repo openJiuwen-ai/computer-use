@@ -37,24 +37,31 @@ def _data_url(width: int, height: int, noisy: int = 0) -> str:
 @pytest.fixture
 def patched_rail():
     rail_cls = native.cua_rails.CuaScreenshotDownscaleRail
+    # pylint: disable-next=protected-access
     original = rail_cls._downscale_data_url
     native.install_native_screenshots()
     yield rail_cls("cua_")
+    # pylint: disable-next=protected-access
     rail_cls._downscale_data_url = original
 
 
 def test_every_shot_stays_native_even_over_the_rails_budget(patched_rail):
     busy = _data_url(1850, 1016, noisy=400)
     # Over the rail's byte budget (base64 chars x 0.125 > 25k), so unpatched it would be shrunk.
+    # pylint: disable-next=protected-access
     assert len(busy) * 0.125 > patched_rail._MAX_IMAGE_TOKENS
+    # pylint: disable-next=protected-access
     assert patched_rail._downscale_data_url(busy) is None
     # No size check at all: a full 1920x1080 desktop, or larger, is not shrunk either.
+    # pylint: disable-next=protected-access
     assert patched_rail._downscale_data_url(_data_url(3000, 2000, noisy=400)) is None
 
 
 def test_install_is_idempotent(patched_rail):
+    # pylint: disable-next=protected-access
     first = native.cua_rails.CuaScreenshotDownscaleRail._downscale_data_url
     native.install_native_screenshots()
+    # pylint: disable-next=protected-access
     assert native.cua_rails.CuaScreenshotDownscaleRail._downscale_data_url is first
 
 

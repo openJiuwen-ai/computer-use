@@ -26,6 +26,7 @@ def _bash_tool() -> OSWorldBashTool:
 
 def test_call_timeout_outlasts_the_longest_bash_timeout():
     tool = _bash_tool()
+    # pylint: disable-next=protected-access
     call_timeout = AbilityManager._resolve_call_timeout(tool.card)
     assert call_timeout is not None
     # Room for the command's full timeout plus the Ctrl+C that ends it.
@@ -33,4 +34,5 @@ def test_call_timeout_outlasts_the_longest_bash_timeout():
 
 
 def test_bash_still_caps_the_requested_timeout_at_the_ceiling():
+    # pylint: disable-next=protected-access
     assert OSWorldBashTool._parse_inputs({"command": "x", "timeout": 5000}).timeout == BASH_TIMEOUT_CEILING_S

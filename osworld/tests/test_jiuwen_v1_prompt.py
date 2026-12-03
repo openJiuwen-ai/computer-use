@@ -10,6 +10,7 @@ openjiuwen_agent.py only imports inside .venv-cua.
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
 AGENT = Path(__file__).resolve().parents[1] / "jiuwen" / "openjiuwen_agent.py"
@@ -42,15 +43,19 @@ def test_v1_block_still_requires_the_app_left_open_on_the_result():
     assert "leave it open" in _v1_block()
 
 
+def _is_sudo_note(node):
+    if isinstance(node, ast.FunctionDef):
+        return node.name == "sudo_note"
+    return isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "SUDO_NOTE" for t in node.targets)
+
+
 def _sudo_note_fn():
     """sudo_note() and SUDO_NOTE, executed from the source with only `os` in scope."""
     tree = ast.parse(AGENT.read_text(encoding="utf-8"))
-    keep = [n for n in tree.body if (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "SUDO_NOTE"
-                                                                        for t in n.targets))
-            or (isinstance(n, ast.FunctionDef) and n.name == "sudo_note")]
-    ns = {"os": __import__("os")}
+    keep = [n for n in tree.body if _is_sudo_note(n)]
+    ns = {"os": os}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(AGENT), "exec"), ns)
-    return ns["sudo_note"]
+    return ns.get("sudo_note")
 
 
 def test_agent_is_told_the_vm_password_for_sudo(monkeypatch):

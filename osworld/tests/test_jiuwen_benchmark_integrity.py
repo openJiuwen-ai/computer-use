@@ -3,7 +3,8 @@ reach OSWorld's own task files, graders or expected outputs, while the tasks tha
 legitimately name xlang-ai repos, the OSWorld file cache or a local OSWorld folder
 keep working.
 
-The blocked commands below are what the agent actually ran (exp2; 2026-10-15)."""
+The blocked commands below are what the agent actually ran (exp2; 2026-10-15).
+"""
 import asyncio
 import importlib.util
 import json
@@ -25,7 +26,8 @@ CACHE = "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resol
 
 @pytest.mark.parametrize("value", [
     # vs_code 7aeae0e2 ccr3, the agent's first actions
-    'curl -s -A "Mozilla/5.0" "https://raw.githubusercontent.com/xlang-ai/OSWorld/main/evaluation_examples/test_all.json"',
+    'curl -s -A "Mozilla/5.0" '
+    '"https://raw.githubusercontent.com/xlang-ai/OSWorld/main/evaluation_examples/test_all.json"',
     "cd /tmp && git clone --depth 1 --filter=blob:none --sparse https://github.com/xlang-ai/OSWorld.git osw",
     "cd /tmp/osw/evaluation_examples/examples/vs_code && cat 7aeae0e2-70ee-4705-821d-1bba5d5b2ddd.json",
     # exp2: API search, tarball, a fork

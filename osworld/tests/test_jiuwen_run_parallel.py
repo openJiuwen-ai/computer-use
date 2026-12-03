@@ -21,7 +21,8 @@ def _args(**kw):
 
 
 def test_v1_spec_passes_domain_and_version_to_run_task():
-    cmd = task_cmd("python", "run_task.py", f"chrome/{UUID}", "chrome_06fe7178_x", _args(eval_version="v1", time_budget=1200))
+    cmd = task_cmd("python", "run_task.py", f"chrome/{UUID}", "chrome_06fe7178_x",
+                   _args(eval_version="v1", time_budget=1200))
 
     assert cmd[cmd.index("--task-id") + 1] == UUID
     assert cmd[cmd.index("--domain") + 1] == "chrome"
@@ -50,6 +51,7 @@ def test_completion_confirmation_reaches_the_runner():
     assert "--completion-confirmation" not in task_cmd("python", "run_task.py", "014", "014", _args())
     assert "--completion-confirmation" in task_cmd("python", "run_task.py", "014", "014",
                                                    _args(completion_confirmation=True))
+
 
 def test_v1_results_dir_is_domain_plus_short_uuid():
     # Matches the v1_* / v1fix_* dirs from the sequential sweeps; a full uuid is unreadable in listings.

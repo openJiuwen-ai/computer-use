@@ -94,6 +94,7 @@ def _tool(name, handler):
 
 def test_a_gui_action_on_a_window_comes_back_with_its_screenshot(observed):
     calls, image = observed
+    # pylint: disable-next=protected-access
     out = _run(_tool("click", lambda _d, _a: desktop_tools._ok("Sent click.")).invoke({"pid": 7, "window_id": 9}))
     assert out.success
     assert image in out.data["multimodal"]
@@ -103,7 +104,9 @@ def test_a_gui_action_on_a_window_comes_back_with_its_screenshot(observed):
 
 def test_actions_without_a_window_and_perception_tools_are_unchanged(observed):
     calls, _image = observed
+    # pylint: disable-next=protected-access
     no_window = _run(_tool("press_key", lambda _d, _a: desktop_tools._ok("Sent enter.")).invoke({"key": "enter"}))
+    # pylint: disable-next=protected-access
     look = _run(_tool("zoom", lambda _d, _a: desktop_tools._ok("Zoomed.")).invoke({"pid": 7, "window_id": 9}))
     assert "multimodal" not in no_window.data and "multimodal" not in look.data
     assert calls == []
@@ -118,12 +121,14 @@ def test_an_action_without_window_id_gets_the_screenshot_of_the_window_it_went_t
     frontmost = {"window": 9}
 
     class Desktop:
-        def window(self, pid, window_id):
+        @staticmethod
+        def window(pid, window_id):
             assert (pid, window_id) == (7, None)
             return SimpleNamespace(window_id=frontmost["window"])
 
     def right_click_opens_a_menu(_d, _a):
         frontmost["window"] = 55
+        # pylint: disable-next=protected-access
         return desktop_tools._ok("Sent right-click.")
 
     tool = desktop_tools.CuaDesktopTool(ToolCard(id="tool.cua.right_click", name="right_click", description="",

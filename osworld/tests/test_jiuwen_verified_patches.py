@@ -6,6 +6,7 @@ start. The patch must stop that error without changing anything else in tempfile
 """
 from __future__ import annotations
 
+import math
 import os
 import tempfile
 import types
@@ -56,7 +57,8 @@ class _Controller:
 
 
 POSTCONFIG = [{"type": "execute", "parameters": {"command": [
-                  "python3", "-c", "import time, pyautogui; time.sleep(1); pyautogui.hotkey('shift', 'ctrl', 'e'); time.sleep(0.5)"]}},
+                  "python3", "-c",
+                  "import time, pyautogui; time.sleep(1); pyautogui.hotkey('shift', 'ctrl', 'e'); time.sleep(0.5)"]}},
               {"type": "sleep", "parameters": {"seconds": 5}}]
 
 
@@ -81,7 +83,7 @@ def _env_classes():
 
 def test_grader_postconfig_waits_three_times_longer():
     env = _env_classes()()
-    assert env.evaluate() == 1.0
+    assert math.isclose(env.evaluate(), 1.0)
     (_, command), sleep = env.setup_controller.calls
     assert "time.sleep(3)" in command[2] and "time.sleep(1.5)" in command[2] and "hotkey" in command[2]
     assert sleep == ("sleep", 15.0)

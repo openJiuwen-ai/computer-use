@@ -6,7 +6,8 @@ which put the base64 PNG into the tool message. Four screenshots (from the
 since-removed run_pyautogui) then overflowed Opus 5's 1M-token context after nine tool calls (chrome
 480bcfea, 2026-10-08). The image still reaches the model through the separate
 multimodal message. Needs .venv-cua's openjiuwen, so it skips in the root venv:
-uv run --python .venv-cua/Scripts/python.exe --no-project --with pytest python -m pytest tests/test_jiuwen_screenshot_tool_render.py
+uv run --python .venv-cua/Scripts/python.exe --no-project --with pytest \
+    python -m pytest tests/test_jiuwen_screenshot_tool_render.py
 """
 
 from __future__ import annotations
@@ -42,7 +43,8 @@ class FakeGuest:
         self.shots += 1
         return _png("white" if self.shots < 2 else "black")
 
-    def run_python_script(self, script: str, timeout: float = 90) -> dict:
+    @staticmethod
+    def run_python_script(script: str, timeout: float = 90) -> dict:
         return {"status": "success", "output": "", "error": "", "returncode": 0}
 
 
@@ -54,7 +56,8 @@ def test_close_window_renders_its_text_and_keeps_the_image_for_the_image_message
     # close_window's screenshot is full 1920 px: in the text it would cost ~2.7 MB of base64 per call.
     tools = {t.card.name: t for t in make_osworld_tools(FakeGuest(), image_width=1920, settle_s=0)}
     data_url = "data:image/png;base64," + base64.b64encode(_png("white")).decode("ascii")
-    result = McpToolResult(data={"content": "Closed the window.", "multimodal": [{"type": "image", "data_url": data_url}]})
+    result = McpToolResult(data={"content": "Closed the window.",
+                                 "multimodal": [{"type": "image", "data_url": data_url}]})
 
     text = AbilityManager._render_tool_result(tools["close_window"], _Call(), result)
 

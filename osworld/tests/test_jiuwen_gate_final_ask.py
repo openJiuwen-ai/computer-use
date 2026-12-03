@@ -49,7 +49,7 @@ def test_gate_without_a_verdict_is_asked_once_more(monkeypatch, tmp_path):
     assert result.verdict == "FEASIBLE"
     assert len(queries) == 2
     assert "Do X." in queries[1] and gate.GATE_FINAL_ASK in queries[1]
-    assert json.load(open(tmp_path / "gate.json"))["verdict"] == "FEASIBLE"
+    assert json.loads((tmp_path / "gate.json").read_text())["verdict"] == "FEASIBLE"
 
 
 def test_gate_with_a_verdict_is_not_asked_again(monkeypatch, tmp_path):

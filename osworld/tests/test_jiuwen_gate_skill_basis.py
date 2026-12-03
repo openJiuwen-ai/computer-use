@@ -29,7 +29,8 @@ Feasible."""
 
 @pytest.fixture
 def image_skill(monkeypatch):
-    monkeypatch.setattr(gate, "list_skills", lambda: [{"name": "image", "description": "", "directory": "/skills/image"}])
+    monkeypatch.setattr(gate, "list_skills",
+                        lambda: [{"name": "image", "description": "", "directory": "/skills/image"}])
     monkeypatch.setattr(gate, "skill_body", lambda path, version: IMAGE_SKILL)
 
 
@@ -62,7 +63,8 @@ def test_the_other_sections_are_unchanged(image_skill):
 
 
 def test_no_matching_quote_leaves_none(image_skill):
-    notes, _ = gate.expand_skill_basis('### Skill basis\n- [image] "nothing like this exists anywhere"\n### Probe evidence\n- x', "v1")
+    notes, _ = gate.expand_skill_basis(
+        '### Skill basis\n- [image] "nothing like this exists anywhere"\n### Probe evidence\n- x', "v1")
 
     assert _basis(notes).strip() == "- none"
 

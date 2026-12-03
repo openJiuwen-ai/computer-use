@@ -104,7 +104,7 @@ def test_binding_gate_gets_its_budget_and_note(monkeypatch, tmp_path):
                                        binding=True))
     assert seen["max_iterations"] == gate.BINDING_GATE_MAX_ITERATIONS == 20
     assert "Your verdict is final" in seen["system_prompt"]
-    assert result.binding_infeasible and json.load(open(tmp_path / "gate.json"))["binding"] is True
+    assert result.binding_infeasible and json.loads((tmp_path / "gate.json").read_text())["binding"] is True
 
 
 def test_writer_v1_says_spaces_count_when_splitting_paragraphs():

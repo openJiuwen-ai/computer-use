@@ -3,7 +3,8 @@ claim is reviewed against the VM before the run may end, and a declare_infeasibl
 call is a claim like any other -- vs_code 7aeae0e2 (native1015b) gave up after 78 s
 on a doable task and nothing checked it.
 
-Runs in .venv-cua (needs openjiuwen's TaskCompletionRail helpers)."""
+Runs in .venv-cua (needs openjiuwen's TaskCompletionRail helpers).
+"""
 import asyncio
 import json
 import os
@@ -55,7 +56,8 @@ class FakeEnv:
 
 class FakeReviewer:
     """Stands in for AsyncOpenAI; records each request and answers with ``decisions`` in turn
-    (``""`` is an empty reply, as when the model's reasoning used up max_tokens)."""
+    (``""`` is an empty reply, as when the model's reasoning used up max_tokens).
+    """
 
     def __init__(self, decisions):
         self.decisions = list(decisions)

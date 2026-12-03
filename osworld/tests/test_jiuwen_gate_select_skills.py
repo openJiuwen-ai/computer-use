@@ -1,5 +1,6 @@
 """The gate loads skills with select_skills (all of them when none of its names is a skill), writes
-three-section notes, and its notes are shown again before every model call."""
+three-section notes, and its notes are shown again before every model call.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -67,7 +68,7 @@ def test_run_gate_records_the_selected_skills_or_all(monkeypatch, tmp_path):
                                        results_dir=str(tmp_path), session_prefix="t", log=lambda _m: None))
     # The gate never called select_skills and wrote no SKILLS line: every skill goes to the doer.
     assert result.skills == ["chrome", "gimp", "os"]
-    assert json.load(open(tmp_path / "gate.json"))["skills"] == ["chrome", "gimp", "os"]
+    assert json.loads((tmp_path / "gate.json").read_text())["skills"] == ["chrome", "gimp", "os"]
 
 
 def test_gate_notes_are_added_before_each_model_call_and_removed_after():
@@ -77,10 +78,12 @@ def test_gate_notes_are_added_before_each_model_call_and_removed_after():
         async def add_messages(self, m):
             messages.append(m)
 
-        def get_messages(self):
+        @staticmethod
+        def get_messages():
             return messages
 
-        def pop_messages(self, n):
+        @staticmethod
+        def pop_messages(n):
             del messages[-n:]
 
     rail = notes_rail.GateNotesRail("### Skill basis\n- [gimp] \"x\"")

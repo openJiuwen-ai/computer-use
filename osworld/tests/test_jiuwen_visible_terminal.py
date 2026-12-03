@@ -1,5 +1,6 @@
 """VisibleTerminal: bash commands typed into the VM's terminal, so graders that
-check ~/.bash_history or a pts/ TTY see the user's terminal was used."""
+check ~/.bash_history or a pts/ TTY see the user's terminal was used.
+"""
 import base64
 import importlib.util
 import pathlib

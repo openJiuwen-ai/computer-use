@@ -19,7 +19,8 @@ from jiuwen import run_common  # noqa: E402
 class _Proc:
     pid = 1
 
-    def wait(self, timeout=None):
+    @staticmethod
+    def wait(timeout=None):
         return 0
 
 
@@ -75,7 +76,8 @@ def test_completion_confirmation_reaches_the_agent_child(tmp_path, monkeypatch):
     for flag, expected in ((False, False), (True, True)):
         results = tmp_path / f"run_{flag}"
         results.mkdir()
-        run_common.run_agent_child(argparse.Namespace(**base, completion_confirmation=flag), 5000, "do it", str(results))
+        run_common.run_agent_child(argparse.Namespace(**base, completion_confirmation=flag), 5000, "do it",
+                                   str(results))
         assert ("--completion-confirmation" in seen["cmd"]) is expected
 
 
