@@ -1,31 +1,23 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """The gate loads skills with select_skills (all of them when none of its names is a skill), writes
-three-section notes, and its notes are shown again before every model call.
-"""
+three-section notes, and its notes are shown again before every model call."""
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 from types import SimpleNamespace
 
 import pytest
 
-gate = pytest.importorskip("osworld.gate")
-notes_rail = pytest.importorskip("osworld.rails.gate_notes_rail")
+gate = pytest.importorskip("jiuwen.gate")
+notes_rail = pytest.importorskip("jiuwen.rails.gate_notes_rail")
 
 KNOWN = [{"name": n, "description": n, "directory": f"/skills/{n}"} for n in ("chrome", "gimp", "os")]
 
 
 @pytest.fixture(autouse=True)
 def fake_skills(monkeypatch):
-    # skills_section, which select_skills returns, lives in osworld/tools/osworld_tools.py.
-    from osworld.tools import osworld_tools
-    for module in (gate, osworld_tools):
-        monkeypatch.setattr(module, "list_skills", lambda: KNOWN)
-        monkeypatch.setattr(module, "skill_body", lambda path, version: f"BODY of {path}")
+    monkeypatch.setattr(gate, "list_skills", lambda: KNOWN)
+    monkeypatch.setattr(gate, "skill_body", lambda path, version: f"BODY of {path}")
 
 
 def _select(selected):
@@ -35,7 +27,7 @@ def _select(selected):
 def test_select_skills_loads_the_named_skills_and_ignores_unknown_names():
     selected = []
     out = asyncio.run(_select(selected).invoke({"names": "gimp, photoshop"}))
-    assert selected == ["gimp"] and f"BODY of {os.path.join('/skills/gimp', 'SKILL.md')}" in str(out)
+    assert selected == ["gimp"] and "BODY of /skills/gimp/SKILL.md" in str(out)
 
 
 def test_select_skills_falls_back_to_every_skill_when_none_matches():
@@ -61,23 +53,21 @@ def test_three_section_notes_drive_the_binding_verdict():
 
 
 def test_run_gate_records_the_selected_skills_or_all(monkeypatch, tmp_path):
-    class _Answer:
-        type = "answer"
-        payload = {"output": "VERDICT: FEASIBLE\n### Skill basis\n- none\n### Probe evidence\n- ok\n"
-                             "### Feasibility\nok"}
-
     class _Agent:
-        async def stream(self, inputs):
-            yield _Answer()
+        async def ensure_initialized(self):
+            return None
 
-    monkeypatch.setattr(gate, "create_deep_agent", lambda *a, **k: _Agent())
+    async def fake_run_agent(agent, inputs, session):
+        return {"output": "VERDICT: FEASIBLE\n### Skill basis\n- none\n### Probe evidence\n- ok\n### Feasibility\nok"}
+
+    monkeypatch.setattr(gate, "create_cua_agent", lambda *a, **k: _Agent())
+    monkeypatch.setattr(gate.Runner, "run_agent", fake_run_agent)
     monkeypatch.setattr(gate, "dump_trajectory", lambda *a, **k: None)
     result = asyncio.run(gate.run_gate(object(), "Do X.", tools=[], rails=[], env_block="", workspace=str(tmp_path),
                                        results_dir=str(tmp_path), session_prefix="t", log=lambda _m: None))
     # The gate never called select_skills and wrote no SKILLS line: every skill goes to the doer.
     assert result.skills == ["chrome", "gimp", "os"]
-    with open(tmp_path / "gate.json", encoding="utf-8") as f:
-        assert json.load(f)["skills"] == ["chrome", "gimp", "os"]
+    assert json.load(open(tmp_path / "gate.json"))["skills"] == ["chrome", "gimp", "os"]
 
 
 def test_gate_notes_are_added_before_each_model_call_and_removed_after():
@@ -87,12 +77,10 @@ def test_gate_notes_are_added_before_each_model_call_and_removed_after():
         async def add_messages(self, m):
             messages.append(m)
 
-        @staticmethod
-        def get_messages():
+        def get_messages(self):
             return messages
 
-        @staticmethod
-        def pop_messages(n):
+        def pop_messages(self, n):
             del messages[-n:]
 
     rail = notes_rail.GateNotesRail("### Skill basis\n- [gimp] \"x\"")
@@ -104,7 +92,7 @@ def test_gate_notes_are_added_before_each_model_call_and_removed_after():
 
 
 def test_the_snapshot_carries_the_vm_date():
-    from osworld.env_snapshot import SNAPSHOT_CMD, format_snapshot, parse_sections
+    from jiuwen.env_snapshot import SNAPSHOT_CMD, format_snapshot, parse_sections
     assert "@@DATE@@" in SNAPSHOT_CMD
     block = format_snapshot(parse_sections("@@OS@@\nUbuntu\n@@DATE@@\nFriday, October 23, 2026\n"))
     assert "Today (the VM's clock):\nFriday, October 23, 2026" in block

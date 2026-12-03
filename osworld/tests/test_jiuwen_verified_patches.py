@@ -1,7 +1,4 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
-"""osworld/verified_patches.py: Verified's setup.py must survive a Windows host.
+"""jiuwen/verified_patches.py: Verified's setup.py must survive a Windows host.
 
 chrome 44ee5668's setup leaves its history file open inside a TemporaryDirectory;
 on Windows removing that directory raised WinError 32 and the task could never
@@ -13,9 +10,7 @@ import os
 import tempfile
 import types
 
-import pytest
-
-from osworld.verified_patches import slow_scripted_waits, tolerate_setup_tempdir_cleanup
+from jiuwen.verified_patches import slow_scripted_waits, tolerate_setup_tempdir_cleanup
 
 
 def _setup_module():
@@ -61,8 +56,7 @@ class _Controller:
 
 
 POSTCONFIG = [{"type": "execute", "parameters": {"command": [
-                  "python3", "-c",
-                  "import time, pyautogui; time.sleep(1); pyautogui.hotkey('shift', 'ctrl', 'e'); time.sleep(0.5)"]}},
+                  "python3", "-c", "import time, pyautogui; time.sleep(1); pyautogui.hotkey('shift', 'ctrl', 'e'); time.sleep(0.5)"]}},
               {"type": "sleep", "parameters": {"seconds": 5}}]
 
 
@@ -87,7 +81,7 @@ def _env_classes():
 
 def test_grader_postconfig_waits_three_times_longer():
     env = _env_classes()()
-    assert env.evaluate() == pytest.approx(1.0)
+    assert env.evaluate() == 1.0
     (_, command), sleep = env.setup_controller.calls
     assert "time.sleep(3)" in command[2] and "time.sleep(1.5)" in command[2] and "hotkey" in command[2]
     assert sleep == ("sleep", 15.0)
