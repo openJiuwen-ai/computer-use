@@ -12,6 +12,7 @@ from computer_use.decisions.backend import open_session
 from decisions_http_fixture import chat_reply
 
 LENGTH_ERROR = (400, {"error": {"code": "context_length_exceeded"}})
+JEV_LENGTH_ERROR = (400, {"detail": {"error_type": "max_tokens_exceeded"}})
 
 
 def question(node):
@@ -30,12 +31,13 @@ def native_reply(provider, **choices):
 def test_native_recovery_sends_current_pair_and_commits_only_accepted_segment(decision_server, provider, recovery):
     operation = question("click")
     target = DecisionQuestion("target", "Pick target", operation.context, {"row": "Current row"})
+    length_error = JEV_LENGTH_ERROR if provider == "systemone" else LENGTH_ERROR
     if recovery == "still_too_long":
-        rebuilt_reply = LENGTH_ERROR
+        rebuilt_reply = length_error
     else:
         rebuilt_reply = native_reply(provider, operation="click", target="row" if recovery == "accepted" else "old-row")
     replies = iter(
-        [native_reply(provider, next="first"), LENGTH_ERROR, rebuilt_reply, native_reply(provider, next="last")]
+        [native_reply(provider, next="first"), length_error, rebuilt_reply, native_reply(provider, next="last")]
     )
     config = decision_server(provider, lambda _: next(replies))
 
@@ -63,6 +65,34 @@ def test_native_recovery_sends_current_pair_and_commits_only_accepted_segment(de
     assert states[3]["previous_answers"] == (
         [{"operation": "click", "target": "row"}] if recovery == "accepted" else previous
     )
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "detail"),
+    [
+        ("systemone", 400, {"error_type": "invalid_request"}),
+        ("systemone", 400, "Unknown model"),
+        ("systemone", 413, {"error_type": "max_tokens_exceeded"}),
+        ("decisions", 400, {"error_type": "max_tokens_exceeded"}),
+    ],
+)
+def test_unrelated_jev_error_does_not_replay_or_replace_history(decision_server, provider, status, detail):
+    replies = iter(
+        [native_reply(provider, next="first"), (status, {"detail": detail}), native_reply(provider, next="last")]
+    )
+    config = decision_server(provider, lambda _: next(replies))
+    with connect(config) as model:
+        assert model.choose(question("first")) == "first"
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            model.choose(question("bad"))
+        assert exc.value.response.status_code == status
+        assert exc.value.response.json() == {"detail": detail}
+        assert model.choose(question("last")) == "last"
+
+    assert len(decision_server.requests) == 3
+    followup = decision_server.requests[-1].json
+    state = followup["state"] if provider == "systemone" else followup["input"][0]["content"][0]["data"]
+    assert state["previous_answers"] == [{"first": "first"}]
 
 
 def test_recovery_spends_only_the_remaining_call_timeout(decision_server):
