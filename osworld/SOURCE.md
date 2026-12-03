@@ -1,6 +1,6 @@
 # Source
 
-`jiuwen/` and `tests/` are exported unchanged from the scored code:
+`jiuwen/` and `tests/` are exported from the scored code:
 
 - Repository: https://github.com/kwangyy/OSWorld (branch `verified-agent`)
 - Commit: `e141f008bc99e194279707ca3f67901ca289ec38`
@@ -22,8 +22,14 @@ One pin was changed so that the environment still installs:
   PyPI no longer serves 0.28.2. Neither agent-core nor `jiuwen/` imports
   `cua_driver`, so the agent does not load it.
 
-Every other file is byte-identical to the commit. To check, from this folder
-(`computer-use/osworld`):
+The code was then edited to pass this repository's code check (CodeCheck, the
+openJiuwen coding rules). The edits change style, not behavior: docstring and
+line layout, `print` calls replaced, exits moved to the
+entry points, helpers in place of long expressions, files closed with `with`,
+and `pylint: disable-next` comments where the code reads a private member on
+purpose. The agent's tests pass before and after.
+
+To see every difference from the commit, from this folder (`computer-use/osworld`):
 
 ```bash
 F=$(mktemp -d)/fork   # outside this working tree
@@ -34,4 +40,4 @@ diff <(cd "$F" && ls tests/test_jiuwen_*.py) <(ls tests/test_jiuwen_*.py)
 for f in tests/test_jiuwen_*.py; do cmp "$F/$f" "$f"; done
 ```
 
-The `diff -r` output lists only the files named above; the other two checks print nothing.
+Apart from the files named above, the output shows only the code-check edits.

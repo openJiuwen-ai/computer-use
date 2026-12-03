@@ -6,8 +6,9 @@ This folder holds the agent and harness behind openJiuwen's **93.5%** on
 [OSWorld-Verified](https://github.com/xlang-ai/OSWorld) (337.71 / 361 tasks,
 Claude Opus 5, 100 GUI steps). The code is the scored code, exported from
 [`kwangyy/OSWorld@e141f008`](https://github.com/kwangyy/OSWorld/tree/e141f008bc99e194279707ca3f67901ca289ec38).
-It is byte-identical to that commit except for two READMEs that now point here,
-internal notes left out, and one dependency pin that PyPI no longer serves (see
+It differs from that commit only in two READMEs that now point here, internal
+notes left out, one dependency pin that PyPI no longer serves, and style edits
+that this repository's code check requires and that do not change behavior (see
 [`SOURCE.md`](SOURCE.md)).
 
 The agent is agent-core's desktop agent (`create_cua_agent` in

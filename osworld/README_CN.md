@@ -6,8 +6,8 @@
 上取得 **93.5%**（337.71 / 361 题，Claude Opus 5，100 步 GUI 预算）所用的 Agent 和运行框架。
 代码就是跑分时的代码，从
 [`kwangyy/OSWorld@e141f008`](https://github.com/kwangyy/OSWorld/tree/e141f008bc99e194279707ca3f67901ca289ec38)
-导出。除两份改为指向本 README 的说明、未带入的内部笔记，以及一个 PyPI 已不再提供的依赖版本外，
-与该 commit 逐字节一致，见 [`SOURCE.md`](SOURCE.md)。
+导出。与该 commit 的差别只有：两份改为指向本 README 的说明、未带入的内部笔记、一个 PyPI 已不再提供的依赖版本，
+以及为通过本仓库代码检查所做、不改变行为的代码风格修改，见 [`SOURCE.md`](SOURCE.md)。
 
 这个 Agent 是 agent-core 的桌面 Agent（[openJiuwen-ai/agent-core](https://github.com/openJiuwen-ai/agent-core)
 里的 `create_cua_agent`）。它根据窗口截图操作，用 pyautogui 和 xdotool 发送输入。它不是本仓库的
