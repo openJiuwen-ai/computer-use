@@ -94,7 +94,7 @@ extend-select = ["T201", "N807"]
 # The OSWorld adapter is a set of command-line runners: print is their output, and their scripts
 # put the repo root and the OSWorld checkout on sys.path before importing from them.
 "osworld/**" = ["T201", "E402"]
-# Exported unchanged from the scored commit (osworld/SOURCE.md); kept byte-identical rather than tidied.
+# Exported from the scored commit (osworld/SOURCE.md); these unused imports are kept as they were.
 "osworld/jiuwen/tools/osworld_filesystem.py" = ["T201", "E402", "F401"]
 "osworld/jiuwen/tools/sandbox_providers.py" = ["T201", "E402", "F401"]
 
