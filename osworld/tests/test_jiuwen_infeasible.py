@@ -1,6 +1,3 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """declare_infeasible: how the agent tells OSWorld 1.0 that a task cannot be done.
 
 OSWorld 1.0 has 30 deliberately impossible tasks (e.g. "turn my image into CMYK
@@ -16,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from osworld.tools.infeasible import (
+from jiuwen.tools.infeasible import (
     MARKER_NAME,
     DeclareInfeasibleTool,
     clear_infeasible_marker,

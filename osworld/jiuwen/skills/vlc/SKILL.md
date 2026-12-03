@@ -67,7 +67,7 @@ playback controls.
 - Speed: faster **+**, slower **-**, normal rate **=**.
 - Next/previous item in playlist **N** / **P**.
 
-## Reliable verification (via shell commands)
+## Reliable verification (via bash)
 
 VLC writes its settings to a single plain-text INI-style file,
 `~/.config/vlc/vlcrc`, as `key=value` lines (commented-out lines show the

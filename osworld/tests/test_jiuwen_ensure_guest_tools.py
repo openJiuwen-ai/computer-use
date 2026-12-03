@@ -1,11 +1,8 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 import hashlib
 import os
 import posixpath
 
-from osworld.ensure_guest_tools import DEBS_DIR, XDOTOOL_DEBS, ensure_guest_tools
+from jiuwen.ensure_guest_tools import DEBS_DIR, XDOTOOL_DEBS, ensure_guest_tools
 
 
 class FakeGuest:
@@ -69,7 +66,6 @@ def test_bundled_debs_are_the_ubuntu_jammy_packages():
         "xdotool_3.20160805.1-4_amd64.deb": "93198ce669e04f9b9d79f5e5e2d0fcd89fe411e7a7ebc948e9f4cbb563f62967",
     }
     for name in XDOTOOL_DEBS:
-        assert name in expected, name
         with open(os.path.join(DEBS_DIR, name), "rb") as f:
             assert hashlib.sha256(f.read()).hexdigest() == expected.get(name)
 

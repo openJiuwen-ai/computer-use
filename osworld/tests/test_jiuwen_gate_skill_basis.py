@@ -1,12 +1,9 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """A gate quote only locates a rule: the doer gets the whole paragraph it comes from, condition and heading included."""
 from __future__ import annotations
 
 import pytest
 
-gate = pytest.importorskip("osworld.gate")
+gate = pytest.importorskip("jiuwen.gate")
 
 IMAGE_SKILL = """# Image editor
 
@@ -32,8 +29,8 @@ Feasible."""
 
 @pytest.fixture
 def image_skill(monkeypatch):
-    skills = [{"name": "image", "description": "", "directory": "/skills/image"}]
-    monkeypatch.setattr(gate, "list_skills", lambda: skills)
+    monkeypatch.setattr(gate, "list_skills",
+                        lambda: [{"name": "image", "description": "", "directory": "/skills/image"}])
     monkeypatch.setattr(gate, "skill_body", lambda path, version: IMAGE_SKILL)
 
 
@@ -66,8 +63,8 @@ def test_the_other_sections_are_unchanged(image_skill):
 
 
 def test_no_matching_quote_leaves_none(image_skill):
-    quote = '### Skill basis\n- [image] "nothing like this exists anywhere"\n### Probe evidence\n- x'
-    notes, _ = gate.expand_skill_basis(quote, "v1")
+    notes, _ = gate.expand_skill_basis(
+        '### Skill basis\n- [image] "nothing like this exists anywhere"\n### Probe evidence\n- x', "v1")
 
     assert _basis(notes).strip() == "- none"
 

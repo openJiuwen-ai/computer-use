@@ -1,6 +1,3 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """Benchmark-integrity guard (ported from the Terminal-Bench harness): the agent must not
 reach OSWorld's own task files, graders or expected outputs, while the tasks that
 legitimately name xlang-ai repos, the OSWorld file cache or a local OSWorld folder
@@ -17,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-# Pure module: load it without importing osworld/__init__ chains.
-_PATH = pathlib.Path(__file__).resolve().parents[2] / "osworld" / "benchmark_integrity.py"
+# Pure module: load it without importing jiuwen/__init__ chains.
+_PATH = pathlib.Path(__file__).resolve().parents[1] / "jiuwen" / "benchmark_integrity.py"
 _spec = importlib.util.spec_from_file_location("benchmark_integrity_under_test", _PATH)
 bi = importlib.util.module_from_spec(_spec)
 sys.modules["benchmark_integrity_under_test"] = bi
@@ -85,10 +82,10 @@ def test_on_by_default_and_off_only_when_asked(monkeypatch):
     assert bi.benchmark_integrity_enabled() is False
 
 
-# ── the rail (needs openjiuwen; runs in the agent environment) ──
+# ── the rail (needs openjiuwen; runs in .venv-cua) ──
 
 def _rail_module():
-    return pytest.importorskip("osworld.rails.benchmark_integrity_rail")
+    return pytest.importorskip("jiuwen.rails.benchmark_integrity_rail")
 
 
 def _ctx(tool_name, args, result=None):
