@@ -27,10 +27,12 @@ class InvalidChoice(ValueError):
 
 
 class DecisionBackend(Protocol):
-    async def choose(self, request: DecisionQuestion) -> str:
+    """Synchronous choice interface for configured and caller-owned backends."""
+
+    def choose(self, request: DecisionQuestion) -> str:
         """Return one offered ID."""
         ...
 
-    async def choose_step(self, operation: DecisionQuestion, target: DecisionQuestion) -> tuple[str, str | None]:
+    def choose_step(self, operation: DecisionQuestion, target: DecisionQuestion) -> tuple[str, str | None]:
         """Ask two questions about the same context in a single request."""
         ...

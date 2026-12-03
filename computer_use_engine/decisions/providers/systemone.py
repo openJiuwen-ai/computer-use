@@ -1,7 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Run a System One question set through Agent Core's native Jev client."""
 
-from json import JSONDecodeError
+import re
+from json import JSONDecodeError, dumps
 from urllib.parse import urlsplit
 
 from openjiuwen.core.common.exception.errors import BaseError
@@ -11,19 +12,35 @@ from pydantic import ValidationError
 from ..model import InvalidChoice
 
 
+def _attach_screenshot(body, image):
+    # Jev expands references even inside longer strings. Inspect the finalized
+    # state and questions before adding the one intended reference.
+    content = dumps((body["state"], body["questions"]), ensure_ascii=False)
+    occupied = set(re.findall(r"cua-screen-([0-9]+):", content))
+    index = 0
+    while str(index) in occupied:
+        index += 1
+    reference = f"cua-screen-{index}:"
+    return {
+        **body,
+        "state": {**body["state"], "screenshot": reference},
+        "assets": {reference: {"type": "image", "format": "png", "data_base64": image}},
+    }
+
+
 class _SystemOneCall(JevSystemOneClient):
     """Keep optional assets and the wire reply local to one concurrent question set."""
 
-    def __init__(self, *, assets, **kwargs):
+    def __init__(self, *, screenshot, **kwargs):
         super().__init__(**kwargs)
-        self.assets = assets
+        self.screenshot = screenshot
         self.response = None
 
     async def _post_with_retry(self, url, *, json, headers, request_timeout):
         # Agent Core 0.1.21 builds typed state/questions but has no top-level
         # assets argument. Extend its serialized body at its existing send boundary.
-        if self.assets:
-            json = {**json, "assets": self.assets}
+        if self.screenshot:
+            json = _attach_screenshot(json, self.screenshot)
             headers = {**headers, "TypeSafe-Danger-Zone-Images": "true"}
         self.response = await super()._post_with_retry(url, json=json, headers=headers, request_timeout=request_timeout)
         return self.response
@@ -36,7 +53,7 @@ def create_invoker(config, http_client):
 
     async def invoke(payload):
         async with _SystemOneCall(
-            assets=payload.get("assets"),
+            screenshot=payload.get("screenshot"),
             model_name=config.model,
             api_key=config.api_key or "unused",
             api_base=origin,

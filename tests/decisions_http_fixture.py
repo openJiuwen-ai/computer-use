@@ -3,11 +3,13 @@
 """Loopback model endpoints for exercising the real Decisions client."""
 
 import json
+import sys
 from dataclasses import dataclass
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Condition, Thread
 
+import pytest
 from computer_use.decisions import DecisionsConfig
 
 _PATHS = {
@@ -68,6 +70,30 @@ def responses_reply(text, *, model="fixture", usage=None):
     if usage is not None:
         data["usage"] = usage
     return data
+
+
+def response(provider, answers):
+    """Produce actual provider envelopes, including out-of-order native answers."""
+    if provider in ("decisions", "systemone"):
+        entries = {
+            name: {"type": "refusal"} if value is None else {"type": "choice", "choice": value}
+            for name, value in reversed(answers.items())
+        }
+        if provider == "decisions":
+            return {"answers": [dict(name=name, **value) for name, value in entries.items()]}
+        return {"answers": entries}
+    text = " ".join(value for value in answers.values() if value is not None)
+    if provider == "anthropic":
+        return anthropic_reply(text) if text else anthropic_reply("valid", stop_reason="refusal")
+    if provider == "chat":
+        payload = chat_reply(text)
+        if not text:
+            payload["choices"][0]["message"].update(content=None, refusal="declined")
+        return payload
+    payload = responses_reply(text)
+    if not text:
+        payload["output"][0]["content"] = [{"type": "refusal", "refusal": "declined"}]
+    return payload
 
 
 @dataclass(frozen=True)
@@ -165,3 +191,15 @@ class DecisionServers:
                 raise self._errors[0]
             if self._errors:
                 raise BaseExceptionGroup("Decisions fixture responder errors", self._errors)
+
+
+@pytest.fixture
+def decision_server():
+    """Create independent loopback DecisionsConfig instances and record the received requests."""
+    if sys.version_info >= (3, 14):
+        pytest.skip("Agent Core supports Python 3.11–3.13")
+    servers = DecisionServers()
+    try:
+        yield servers
+    finally:
+        servers.close()

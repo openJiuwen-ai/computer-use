@@ -19,6 +19,7 @@ from computer_use.diagnostics import diagnostic
 
 from .model import DecisionQuestion, DecisionRefusal, InvalidChoice
 from .presentation import choice_page, same_json, state_update
+from .providers.native_choices import decode_answers, encode_questions
 
 
 def _is_integer(value):
@@ -165,6 +166,10 @@ class DecisionSession:
         self.previous_step = None
         self.previous_answers = []
 
+    def fork(self):
+        """Start independent choice history using the same provider connection."""
+        return DecisionSession(self.config, self.invoke)
+
     def payload(self, request, target=None, *, new_segment=False):
         config = self.config
         questions = {"next": request} if target is None else {"operation": request, "target": target}
@@ -177,39 +182,20 @@ class DecisionSession:
         body = {"model": config.model}
         if native:
             state = {"context": dict(request.context)}
-            if self.previous_answers:
+            if not new_segment and self.previous_answers:
                 state["previous_answers"] = self.previous_answers.copy()
             if target is not None:
                 # The native provider scores each question independently against the shared state.
                 state.update(next_step=request.question, operations=dict(request.choices), objects=dict(target.choices))
+            body["questions"] = encode_questions(config.provider, questions)
             if config.provider == "systemone":
                 if image:
-                    state["screenshot"] = "current-screen"
-                    body["assets"] = {"current-screen": {"type": "image", "format": "png", "data_base64": image}}
-                return dict(
-                    body,
-                    state=state,
-                    questions={
-                        name: {"type": "choice", "instructions": q.question, "criteria": dict(q.choices)}
-                        for name, q in questions.items()
-                    },
-                )
+                    body["screenshot"] = image
+                return dict(body, state=state)
             parts = [{"type": "input_json", "data": state}]
             if image:
                 parts.append({"type": "input_image", "image_url": "data:image/png;base64," + image})
-            return dict(
-                body,
-                input=[{"role": "user", "content": parts}],
-                questions=[
-                    {
-                        "name": name,
-                        "type": "choice",
-                        "instructions": q.question,
-                        "choices": [{"value": key, "description": label} for key, label in q.choices.items()],
-                    }
-                    for name, q in questions.items()
-                ],
-            )
+            return dict(body, input=[{"role": "user", "content": parts}])
         state = state_update(request.context, previous.context if previous else None)
         blocks = [json.dumps(state, ensure_ascii=False)] if state else []
         if previous and previous.screenshot and not request.screenshot:
@@ -239,31 +225,11 @@ class DecisionSession:
             messages=[{"role": "system", "content": _INSTRUCTIONS}, *history, {"role": "user", "content": content}],
         )
 
-    @staticmethod
-    def _native_choice(answer):
-        if answer["type"] == "refusal":
-            raise DecisionRefusal("The model declined the question")
-        if answer["type"] != "choice" or not isinstance(answer["choice"], str):
-            raise InvalidChoice("Expected a choice ID")
-        return answer["choice"]
-
-    def _decode(self, data, *, paired):
+    def _decode(self, data, *, paired, questions):
         provider = self.config.provider
         if provider in ("decisions", "systemone"):
-            answers = data["answers"]
-            if provider == "decisions":
-                indexed = {answer["name"]: answer for answer in answers}
-                if len(indexed) != len(answers):
-                    raise InvalidChoice("Duplicate question in Decisions response")
-                answers = indexed
-            if not isinstance(answers, dict) or answers.keys() - ({"operation", "target"} if paired else {"next"}):
-                raise InvalidChoice("Unexpected question in response")
-            if not paired:
-                return self._native_choice(answers["next"]), None
-            op = self._native_choice(answers["operation"])
-            target = answers.get("target")
-            target_id = None if target is None or target["type"] == "refusal" else self._native_choice(target)
-            return (op, target_id), None
+            return decode_answers(provider, data, questions), None
+        reply = {"role": "assistant"}
         if provider == "anthropic":
             if data["stop_reason"] == "refusal":
                 raise DecisionRefusal("The model declined the question")
@@ -281,10 +247,14 @@ class DecisionSession:
         else:
             if data.get("status", "completed") != "completed":
                 raise InvalidChoice("Incomplete choice")
+            messages = [item for item in data["output"] if item.get("type", "message") == "message"]
+            if any(item.get("phase") is not None for item in messages):
+                messages = [item for item in messages if item.get("phase") == "final_answer"]
+                reply["phase"] = "final_answer"
             texts = []
-            for item in data["output"]:
-                if item.get("type", "message") != "message":
-                    continue
+            for item in messages:
+                if item.get("status", "completed") != "completed":
+                    raise InvalidChoice("Incomplete choice")
                 for part in item.get("content", ()):
                     if part["type"] == "refusal":
                         raise DecisionRefusal("The model declined the question")
@@ -293,12 +263,13 @@ class DecisionSession:
             answer = "\n".join(texts)
         if not isinstance(answer, str) or not answer.strip():
             raise InvalidChoice("Missing choice ID")
+        reply["content"] = answer
         if paired:
             ids = answer.split()
             if len(ids) > 2:
                 raise InvalidChoice("Expected an operation ID and an optional target ID")
-            return (ids[0], ids[1] if len(ids) == 2 else None), answer
-        return answer.strip(), answer
+            return (ids[0], ids[1] if len(ids) == 2 else None), reply
+        return answer.strip(), reply
 
     async def choose(self, request: DecisionQuestion) -> str:
         return await self._request(request, None)
@@ -314,6 +285,7 @@ class DecisionSession:
         return await self._request(operation, target)
 
     async def _request(self, request, target):
+        deadline = asyncio.get_running_loop().time() + self.config.timeout_ms / 1000
         if request.screenshot is not None and not self.config.images:
             raise ValueError("Enable images to send a screenshot")
 
@@ -327,7 +299,8 @@ class DecisionSession:
 
         request = snapshot(request)
         target = snapshot(target) if target is not None else None
-        async with self._lock:
+        # Queueing and a possible context rebuild spend the same call budget.
+        async with asyncio.timeout_at(deadline), self._lock:
             try:
                 return await self._send(request, target, new_segment=False)
             except _ContextLengthExceeded:
@@ -348,7 +321,8 @@ class DecisionSession:
                 observed = _model_response.get()
                 if observed is not None:
                     response = observed[0]
-                    if self.messages and not new_segment and _context_length_exceeded(response, self.config.provider):
+                    has_history = self.previous_answers or self.messages
+                    if not new_segment and has_history and _context_length_exceeded(response, self.config.provider):
                         raise _ContextLengthExceeded from exc
                     _raise_for_status(response)
                 raise
@@ -356,7 +330,7 @@ class DecisionSession:
             try:
                 if not isinstance(data, dict):
                     raise InvalidChoice("Expected a JSON object from the Decisions provider")
-                selected, text = self._decode(data, paired=target is not None)
+                selected, reply = self._decode(data, paired=target is not None, questions=payload.get("questions"))
                 op, key = (selected, None) if target is None else selected
                 if op not in request.choices or (key is not None and key not in target.choices):
                     raise InvalidChoice("Selected ID is outside the current question")
@@ -364,15 +338,17 @@ class DecisionSession:
                 raise
             except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
                 raise InvalidChoice("Invalid Decisions response for the current question") from exc
-            if text is None:
+            if reply is None:
                 answer = {request.node: selected} if target is None else {"operation": op, "target": key}
+                if new_segment:
+                    self.previous_answers.clear()
                 self.previous_answers.append(answer)
             else:
                 name = "input" if self.config.provider == "responses" else "messages"
                 if new_segment:
                     self.messages.clear()
                     self.previous_step = None
-                self.messages.extend([payload[name][-1], {"role": "assistant", "content": text}])
+                self.messages.extend([payload[name][-1], reply])
                 self.previous_request = request
                 if target is not None:
                     self.previous_step = (request, target)
@@ -414,10 +390,10 @@ class _ContextLengthExceeded(Exception):
 
 
 @asynccontextmanager
-async def connect(backend):
+async def open_session(backend):
     """Open an independent conversation; close the HTTP transport only when this context created it."""
     if isinstance(backend, DecisionSession):
-        yield DecisionSession(backend.config, backend.invoke)
+        yield backend.fork()
         return
     if not isinstance(backend, DecisionsConfig):
         yield backend
@@ -426,6 +402,9 @@ async def connect(backend):
     try:
         import httpx
 
+        from .providers import prepare_core_logging
+
+        prepare_core_logging()
         client_type = httpx.AsyncClient
         if backend.provider == "anthropic":
             from anthropic import DefaultAsyncHttpxClient

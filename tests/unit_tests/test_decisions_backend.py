@@ -5,52 +5,18 @@
 import asyncio
 import base64
 import json
-import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 
 import httpx
 import pytest
 from computer_use import diagnostics
 from computer_use.decisions import DecisionQuestion, DecisionRefusal, InvalidChoice, connect
-from decisions_http_fixture import DecisionServers, anthropic_reply, chat_reply, responses_reply
+from decisions_http_fixture import anthropic_reply, chat_reply, response, responses_reply
 
 PROVIDERS = ("decisions", "systemone", "chat", "responses", "anthropic")
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
-
-
-@pytest.fixture
-def decision_server():
-    """Create independent loopback DecisionsConfig instances and record the received requests."""
-    if sys.version_info >= (3, 14):
-        pytest.skip("Agent Core supports Python 3.11–3.13")
-    servers = DecisionServers()
-    try:
-        yield servers
-    finally:
-        servers.close()
-
-
-def response(provider, answers):
-    """Produce actual provider envelopes, including out-of-order native answers."""
-    if provider in ("decisions", "systemone"):
-        entries = {
-            name: {"type": "refusal"} if value is None else {"type": "choice", "choice": value}
-            for name, value in reversed(answers.items())
-        }
-        if provider == "decisions":
-            return {"answers": [dict(name=name, **value) for name, value in entries.items()]}
-        return {"answers": entries}
-    text = " ".join(value for value in answers.values() if value is not None)
-    if provider == "anthropic":
-        return anthropic_reply(text) if text else anthropic_reply("valid", stop_reason="refusal")
-    if provider == "chat":
-        payload = chat_reply(text)
-        if not text:
-            payload["choices"][0]["message"].update(content=None, refusal="declined")
-        return payload
-    payload = responses_reply(text)
-    if not text:
-        payload["output"][0]["content"] = [{"type": "refusal", "refusal": "declined"}]
-    return payload
 
 
 def endpoint(decision_server, provider, replies, requests, *, images=True, api_key="fixture-key"):
@@ -114,14 +80,11 @@ def test_single_choice_wire_and_paired_choice_within_one_conversation(provider, 
         api_key=api_key,
     )
 
-    async def run():
-        async with connect(config) as first:
-            assert await first.choose(request) == "a"
-            assert await first.choose_step(operation, target) == ("open", "b")
-        async with connect(config) as second:
-            assert await second.choose(request) == "a"
-
-    asyncio.run(run())
+    with connect(config) as first:
+        assert first.choose(request) == "a"
+        assert first.choose_step(operation, target) == ("open", "b")
+    with connect(config) as second:
+        assert second.choose(request) == "a"
     for wire in decision_server.requests:
         assert wire.method == "POST" and wire.path == "/gateway/choose?revision=2"
         if provider == "anthropic":
@@ -188,16 +151,13 @@ def test_foreign_id_and_refusal_leave_the_accepted_history_intact(provider, deci
     replies = [{"next": "valid"}, {"next": "foreign"}, {"next": None}, {"next": "valid"}]
     config = endpoint(decision_server, provider, replies, requests)
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(request) == "valid"
-            with pytest.raises(InvalidChoice):
-                await model.choose(request)
-            with pytest.raises(DecisionRefusal):
-                await model.choose(request)
-            assert await model.choose(request) == "valid"
-
-    asyncio.run(run())
+    with connect(config) as model:
+        assert model.choose(request) == "valid"
+        with pytest.raises(InvalidChoice):
+            model.choose(request)
+        with pytest.raises(DecisionRefusal):
+            model.choose(request)
+        assert model.choose(request) == "valid"
     assert len(requests) == 4 and requests[1] == requests[2] == requests[3]
 
 
@@ -216,14 +176,11 @@ def test_paired_ids_belong_to_their_respective_questions_and_target_is_optional(
     requests = []
     config = endpoint(decision_server, provider, replies, requests)
 
-    async def run():
-        async with connect(config) as model:
-            for _ in replies[:-1]:
-                with pytest.raises(InvalidChoice):
-                    await model.choose_step(operation, target)
-            assert await model.choose_step(operation, target) == ("open", None)
-
-    asyncio.run(run())
+    with connect(config) as model:
+        for _ in replies[:-1]:
+            with pytest.raises(InvalidChoice):
+                model.choose_step(operation, target)
+        assert model.choose_step(operation, target) == ("open", None)
     assert len(requests) == len(replies) and all(body == requests[0] for body in requests)
 
 
@@ -239,12 +196,8 @@ def test_truncated_valid_id_is_incomplete(provider, decision_server):
     requests = []
     config = endpoint(decision_server, provider, [(200, data)], requests)
 
-    async def run():
-        async with connect(config) as model:
-            with pytest.raises(InvalidChoice):
-                await model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes", "aa": "Map"}))
-
-    asyncio.run(run())
+    with connect(config) as model, pytest.raises(InvalidChoice):
+        model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes", "aa": "Map"}))
     assert len(requests) == 1
 
 
@@ -267,12 +220,9 @@ def test_context_length_rejection_resends_the_complete_current_question_once(pro
     first = DecisionQuestion("pick", "Earlier round", {"folder": "Drafts"}, {"a": "Original"})
     second = DecisionQuestion("pick", "Current round", {"folder": "Drafts", "label": "New"}, {"b": "Map"}, PNG)
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(first) == "a"
-            assert await model.choose(second) == "b"
-
-    asyncio.run(run())
+    with connect(config) as model:
+        assert model.choose(first) == "a"
+        assert model.choose(second) == "b"
     initial, rejected, rebuilt = (messages(body, provider) for body in requests)
     assert rejected[:-2] == initial
     assert len(rebuilt) == len(initial)
@@ -287,12 +237,8 @@ def test_screenshot_requires_explicit_image_configuration(provider, decision_ser
     config = endpoint(decision_server, provider, [], requests, images=False)
     question = DecisionQuestion("document", "Which?", {}, {"a": "Notes"}, PNG)
 
-    async def run():
-        async with connect(config) as model:
-            with pytest.raises(ValueError):
-                await model.choose(question)
-
-    asyncio.run(run())
+    with connect(config) as model, pytest.raises(ValueError):
+        model.choose(question)
     assert not requests
 
 
@@ -301,15 +247,12 @@ def test_paired_update_preserves_json_types_and_republishes_a_changed_target_pag
     requests = []
     config = endpoint(decision_server, provider, [{"operation": "open", "target": "a"}] * 2, requests)
 
-    async def run():
-        async with connect(config) as model:
-            for value, node in [(0, "draft"), (False, "published")]:
-                state = {"flag": value, "filters": {"items": [value]}}
-                operation = DecisionQuestion("operation", "Which operation?", state, {"open": "Open"})
-                target = DecisionQuestion(node, "Which document?", state, {"a": "Notes"})
-                assert await model.choose_step(operation, target) == ("open", "a")
-
-    asyncio.run(run())
+    with connect(config) as model:
+        for value, node in [(0, "draft"), (False, "published")]:
+            state = {"flag": value, "filters": {"items": [value]}}
+            operation = DecisionQuestion("operation", "Which operation?", state, {"open": "Open"})
+            target = DecisionQuestion(node, "Which document?", state, {"a": "Notes"})
+            assert model.choose_step(operation, target) == ("open", "a")
     prompt = messages(requests[1], provider)[-1]["content"][0]["text"]
     update = json.loads(prompt.split("\n\n", 1)[0])["set"]
     assert update["flag"] is False and update["filters"]["items"][0] is False
@@ -325,13 +268,10 @@ def test_single_question_replacing_a_paired_page_republishes_its_candidates(prov
     pair = {"operation": "open", "target": "doc"}
     config = endpoint(decision_server, provider, [pair, {"next": "new"}, pair], requests)
 
-    async def run():
-        async with connect(config) as model:
-            await model.choose_step(op, target)
-            await model.choose(single)
-            await model.choose_step(op, target)
-
-    asyncio.run(run())
+    with connect(config) as model:
+        model.choose_step(op, target)
+        model.choose(single)
+        model.choose_step(op, target)
     prompt = messages(requests[-1], provider)[-1]["content"][0]["text"]
     assert "Document" in prompt and "Sheet" in prompt
 
@@ -341,12 +281,8 @@ def test_single_question_replacing_a_paired_page_republishes_its_candidates(prov
 def test_success_with_invalid_payload_rejects_choice(decision_server, provider, body):
     config = decision_server(provider, lambda _: (200, body))
 
-    async def run():
-        async with connect(config) as model:
-            with pytest.raises(InvalidChoice):
-                await model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"}))
-
-    asyncio.run(run())
+    with connect(config) as model, pytest.raises(InvalidChoice):
+        model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"}))
     assert len(decision_server.requests) == 1
 
 
@@ -354,12 +290,8 @@ def test_success_with_invalid_payload_rejects_choice(decision_server, provider, 
 def test_service_error_preserves_status_and_does_not_replay(decision_server, provider):
     config = decision_server(provider, lambda _: (503, {"error": {"message": "temporarily unavailable"}}))
 
-    async def run():
-        async with connect(config) as model:
-            await model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"}))
-
-    with pytest.raises(httpx.HTTPStatusError) as failure:
-        asyncio.run(run())
+    with pytest.raises(httpx.HTTPStatusError) as failure, connect(config) as model:
+        model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"}))
     assert failure.value.response.status_code == 503
     assert len(decision_server.requests) == 1
 
@@ -375,13 +307,10 @@ def test_response_usage_and_request_timings_reach_diagnostics(decision_server):
     config = decision_server("responses", lambda _: responses_reply("a", usage=usage))
     events = []
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(DecisionQuestion("document", "Which?", {}, {"a": "Notes"})) == "a"
-
     diagnostics.set_diagnostic_handler(events.append)
     try:
-        asyncio.run(run())
+        with connect(config) as model:
+            assert model.choose(DecisionQuestion("document", "Which?", {}, {"a": "Notes"})) == "a"
     finally:
         diagnostics.set_diagnostic_handler(None)
     (event,) = [event for event in events if event["kind"] == "stage_model_request"]
@@ -413,15 +342,12 @@ def test_anthropic_unrelated_errors_do_not_reset_accepted_history(decision_serve
     first = DecisionQuestion("pick", "Earlier round", {}, {"a": "Original"})
     second = DecisionQuestion("pick", "Current round", {}, {"b": "Map"})
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(first) == "a"
-            with pytest.raises(httpx.HTTPStatusError) as failure:
-                await model.choose(second)
-            assert failure.value.response.status_code == status
-            assert await model.choose(second) == "b"
-
-    asyncio.run(run())
+    with connect(config) as model:
+        assert model.choose(first) == "a"
+        with pytest.raises(httpx.HTTPStatusError) as failure:
+            model.choose(second)
+        assert failure.value.response.status_code == status
+        assert model.choose(second) == "b"
     initial, rejected, continued = requests
     assert rejected == continued and messages(rejected, "anthropic")[:-2] == messages(initial, "anthropic")
 
@@ -442,13 +368,10 @@ def test_anthropic_usage_counts_each_input_category_once(decision_server, regula
     config = decision_server("anthropic", lambda _: anthropic_reply("a", usage=usage))
     events = []
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})) == "a"
-
     diagnostics.set_diagnostic_handler(events.append)
     try:
-        asyncio.run(run())
+        with connect(config) as model:
+            assert model.choose(DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})) == "a"
     finally:
         diagnostics.set_diagnostic_handler(None)
     (event,) = [event for event in events if event["kind"] == "stage_model_request"]
@@ -479,11 +402,125 @@ def test_anthropic_requires_a_finished_text_answer(decision_server, reason, cont
     config = endpoint(decision_server, "anthropic", [{"next": "a"}, (200, incomplete)], requests)
     question = DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})
 
-    async def run():
-        async with connect(config) as model:
-            assert await model.choose(question) == "a"
-            with pytest.raises(InvalidChoice):
-                await model.choose(question)
-
-    asyncio.run(run())
+    with connect(config) as model:
+        assert model.choose(question) == "a"
+        with pytest.raises(InvalidChoice):
+            model.choose(question)
     assert len(requests) == 2
+
+
+def test_sync_nested_history_lifecycle_in_a_running_host_loop(decision_server, monkeypatch):
+    from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
+    from computer_use.decisions.providers import openai
+
+    clients = []
+    original = openai.create_invoker
+
+    def trace_client(config, http):
+        clients.append((http, threading.current_thread(), asyncio.get_running_loop()))
+        return original(config, http)
+
+    monkeypatch.setattr(openai, "create_invoker", trace_client)
+    config = decision_server("chat", lambda _: chat_reply("a"))
+    question = DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})
+    marker = LookupError("caller failed")
+
+    async def host():
+        cancellation = ExecutionCancellation()
+        host_executor = SessionExecutor(asyncio.get_running_loop())
+        with (
+            execution_scope(host_executor, cancellation),
+            pytest.raises(LookupError) as failure,
+            connect(config) as parent,
+        ):
+            assert parent.choose(question) == "a"
+            with connect(parent) as child:
+                assert child.choose(question) == "a"
+            with pytest.raises(RuntimeError, match="closed"):
+                child.choose(question)
+            assert parent.choose(question) == "a"
+            ((client, worker, loop),) = clients
+            assert not client.is_closed and worker.is_alive() and loop is not asyncio.get_running_loop()
+            cancellation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                parent.choose(question)
+            raise marker
+        await cancellation.drain()
+        assert failure.value is marker
+        with pytest.raises(RuntimeError, match="closed"):
+            parent.choose(question)
+        with pytest.raises(RuntimeError, match="closed"), connect(parent):
+            pytest.fail("a closed session cannot provide a connection")
+
+    asyncio.run(host())
+    ((client, worker, loop),) = clients
+    assert client.is_closed and not worker.is_alive() and loop.is_closed()
+    parent_first, child_first, parent_next = [req.json["messages"] for req in decision_server.requests]
+    assert parent_first == child_first and parent_next[:-2] == parent_first
+
+
+def test_concurrent_scope_exit_drains_a_selection_before_transport_close(decision_server, monkeypatch):
+    from computer_use.decisions.providers import openai
+
+    requesting = threading.Event()
+    release = threading.Event()
+    clients = []
+    original = openai.create_invoker
+
+    def capture(config, http):
+        clients.append(http)
+        return original(config, http)
+
+    def reply(_):
+        requesting.set()
+        assert release.wait(5)
+        return chat_reply("a")
+
+    monkeypatch.setattr(openai, "create_invoker", capture)
+    config = decision_server("chat", reply)
+    context = connect(config)
+    parent = context.__enter__()
+    question = DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        child_context = connect(parent)
+        child = child_context.__enter__()
+        answer = workers.submit(child.choose, question)
+        try:
+            assert requesting.wait(5)
+            closing = workers.submit(context.__exit__, None, None, None)
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                try:
+                    with connect(parent):
+                        pass
+                except RuntimeError as closed:
+                    assert "closed" in str(closed)
+                    break
+            else:
+                pytest.fail("closing did not stop admitting new child sessions")
+            assert not closing.done() and not clients[0].is_closed
+        finally:
+            release.set()
+        assert answer.result(timeout=5) == "a"
+        closing.result(timeout=5)
+    assert len(decision_server.requests) == 1 and clients[0].is_closed
+    with pytest.raises(RuntimeError, match="closed"):
+        child.choose(question)
+    child_context.__exit__(None, None, None)
+
+
+def test_connect_borrows_a_custom_synchronous_backend():
+    class Chooser:
+        def choose(self, question):
+            return next(iter(question.choices))
+
+        def choose_step(self, operation, target):
+            return self.choose(operation), self.choose(target)
+
+    custom = Chooser()
+    question = DecisionQuestion("pick", "Choose", {}, {"a": "Notes"})
+    with connect(custom) as session:
+        assert session is custom
+        assert session.choose(question) == "a" and session.choose_step(question, question) == ("a", "a")
+    assert custom.choose(question) == "a"
