@@ -5,16 +5,22 @@ import json
 
 
 def same_json(left, right):
-    """Compare JSON values while preserving the distinction between booleans and numbers."""
+    """Compare JSON objects by key, arrays by position, and scalars by value."""
     if left is right:
         return True
-    if isinstance(left, bool) or isinstance(right, bool):
-        return False
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(same_json(value, right[key]) for key, value in left.items())
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
-    return left == right
+    if isinstance(left, dict):
+        if not isinstance(right, dict) or left.keys() != right.keys():
+            return False
+        positions = left
+    elif isinstance(left, (list, tuple)):
+        if not isinstance(right, (list, tuple)) or len(left) != len(right):
+            return False
+        positions = range(len(left))
+    else:
+        # Python equates True with 1 and False with 0. JSON distinguishes them.
+        return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+    return all(same_json(left[pos], right[pos]) for pos in positions)
 
 
 def state_update(context, previous):

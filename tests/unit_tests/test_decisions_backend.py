@@ -249,9 +249,10 @@ def test_paired_update_preserves_json_types_and_republishes_a_changed_target_pag
 
     with connect(config) as model:
         for value, node in [(0, "draft"), (False, "published")]:
-            state = {"flag": value, "filters": {"items": [value]}}
+            state = {"flag": value, "filters": {"items": [value]}, "scale": 1}
+            target_state = {"scale": 1.0, "filters": {"items": (value,)}, "flag": value}
             operation = DecisionQuestion("operation", "Which operation?", state, {"open": "Open"})
-            target = DecisionQuestion(node, "Which document?", state, {"a": "Notes"})
+            target = DecisionQuestion(node, "Which document?", target_state, {"a": "Notes"})
             assert model.choose_step(operation, target) == ("open", "a")
     prompt = messages(requests[1], provider)[-1]["content"][0]["text"]
     update = json.loads(prompt.split("\n\n", 1)[0])["set"]
