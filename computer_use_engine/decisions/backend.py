@@ -126,16 +126,12 @@ def _context_length_exceeded(response, provider):
     try:
         body = response.json()
         error = body.get("error")
-        detail = body.get("detail")
     except (AttributeError, ValueError):
         return False
-    if (
-        provider == "systemone"
-        and response.status_code == 400
-        and isinstance(detail, dict)
-        and detail.get("error_type") == "max_tokens_exceeded"
-    ):
-        return True
+    if provider == "systemone" and response.status_code == 400:
+        detail = body.get("detail")
+        if isinstance(detail, dict) and detail.get("error_type") == "max_tokens_exceeded":
+            return True
     if not isinstance(error, dict):
         return False
     if error.get("code") == "context_length_exceeded":
