@@ -17,6 +17,7 @@ and failed ones, are returned unchanged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.harness.tools.cua import desktop_tools
@@ -45,11 +46,9 @@ def install_auto_observe(settle_s: float = 0.8) -> None:
             # window_id is optional: the action goes to the pid's frontmost window. Resolve it now, as the
             # action will, since a menu or dialog the action opens can be frontmost afterwards. Skipping the
             # picture here broke the prompt's promise of one and ended calc 035f41ba (calc1027) half done.
-            try:
+            with contextlib.suppress(Exception):  # the action reports a bad pid itself
                 # pylint: disable-next=protected-access
                 args["window_id"] = self._desktop.window(args["pid"], None).window_id
-            except Exception:  # noqa: BLE001 - the action reports a bad pid itself
-                pass
         out = await original(self, inputs, **kwargs)
         if self.card.name not in OBSERVED_ACTIONS or not getattr(out, "success", False):
             return out

@@ -16,8 +16,8 @@ import argparse
 import glob
 import json
 import os
-import sys
 from collections import defaultdict
+from jiuwen.console import console
 
 DOMAINS = ("chrome", "gimp", "libreoffice_calc", "libreoffice_impress", "libreoffice_writer", "multi_apps", "os",
            "thunderbird", "vlc", "vs_code")
@@ -73,12 +73,11 @@ def main() -> None:
     models = set()
     for runs in by_tag.values():
         models.update(r.get("model") for r in runs.values() if r.get("model"))
-    sys.stdout.write(f"models: {sorted(models)}" + ("   <-- MIXED MODELS, not comparable" if len(models) > 1 else "")
-                     + "\n")
+    console.info(f"models: {sorted(models)}" + ("   <-- MIXED MODELS, not comparable" if len(models) > 1 else ""))
 
     header = f"{'task':34}" + "".join(f"{tag:>22}" for tag in args.tags)
-    sys.stdout.write(header + "\n")
-    sys.stdout.write("-" * len(header) + "\n")
+    console.info(header)
+    console.info("-" * len(header))
     domain_scores = defaultdict(lambda: defaultdict(list))
     for task in tasks:
         cells, scores = [], []
@@ -96,25 +95,25 @@ def main() -> None:
             domain_scores[next(d for d in DOMAINS if task.startswith(d + "_"))][tag].append(s)
         done = [s for s in scores if s is not None]
         flip = "  FLIP" if len(done) > 1 and max(done) - min(done) >= 0.5 else ""
-        sys.stdout.write(f"{task:34}" + "".join(cells) + flip + "\n")
+        console.info(f"{task:34}" + "".join(cells) + flip)
 
-    sys.stdout.write("\nper domain (mean score, n):\n")
+    console.info("\nper domain (mean score, n):")
     for domain in sorted(domain_scores):
         parts = []
         for tag in args.tags:
             v = domain_scores[domain][tag]
             if v:
                 parts.append(f"{tag}: {sum(v) / len(v):.2f} (n={len(v)})   ")
-        sys.stdout.write(f"  {domain:22}" + "".join(parts) + "\n")
-    sys.stdout.write("\ntotals:\n")
+        console.info(f"  {domain:22}" + "".join(parts))
+    console.info("\ntotals:")
     for tag in args.tags:
         done = [r for r in by_tag[tag].values() if r["status"] == "done"]
         total = sum(r["score"] or 0 for r in done)
         over = sum(r["gui"] > args.max_gui for r in done)
         capped = sum((r["score"] or 0) for r in done if r["gui"] <= args.max_gui)
         missing = sum(r["status"] == "missing" for r in by_tag[tag].values())
-        sys.stdout.write(f"  {tag:12} {total:.2f}/{len(done)} done, {missing} missing, {over} over {args.max_gui} GUI "
-                         f"steps (score if those count 0: {capped:.2f})\n")
+        console.info(f"  {tag:12} {total:.2f}/{len(done)} done, {missing} missing, {over} over {args.max_gui} GUI "
+                     f"steps (score if those count 0: {capped:.2f})")
 
 
 if __name__ == "__main__":

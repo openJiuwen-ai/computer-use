@@ -27,6 +27,7 @@ import time
 
 sys.path[:0] = [os.path.dirname(os.path.dirname(os.path.abspath(__file__)))]
 from jiuwen.run_switches import add_switches, proxy_problem, switch_flags  # noqa: E402
+from jiuwen.console import console
 
 
 def _now() -> str:
@@ -158,7 +159,7 @@ def main() -> int:
             os.environ["PROXY_CONFIG_FILE"] = env["PROXY_CONFIG_FILE"] = configured
         problem = proxy_problem(task_cwd)
         if problem:
-            sys.stderr.write(f"{problem}\n")
+            console.error(f"{problem}")
             return 1
 
     # One entry per run: the task id, plus _<tag> for a named sweep and _t<k> when repeating a task.
@@ -170,9 +171,8 @@ def main() -> int:
     running: dict[str, tuple] = {}   # tid -> (task_id, proc, file, log_path, start)
     results: dict[str, tuple] = {}   # tid -> (score, duration_s, returncode)
 
-    sys.stdout.write(f"[{_now()}] {len(pending)} runs, max-parallel={args.max_parallel}, "
-                     f"model={args.model}\n")
-    sys.stdout.flush()
+    console.info(f"[{_now()}] {len(pending)} runs, max-parallel={args.max_parallel}, "
+                 f"model={args.model}")
     while pending or running:
         while pending and len(running) < args.max_parallel:
             # Never run two trials of one task at once: DesktopEnv keeps its
@@ -188,8 +188,7 @@ def main() -> int:
             cmd = task_cmd(python, runner, task_id, tid, args)
             proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env, cwd=task_cwd)
             running[tid] = (task_id, proc, fh, log_path, time.time())
-            sys.stdout.write(f"[{_now()}] launched task {tid} (pid {proc.pid}) -> {log_path}\n")
-            sys.stdout.flush()
+            console.info(f"[{_now()}] launched task {tid} (pid {proc.pid}) -> {log_path}")
 
         for tid in [t for t, (_task, p, *_) in running.items() if p.poll() is not None]:
             _task, proc, fh, log_path, start = running.pop(tid)
@@ -197,31 +196,26 @@ def main() -> int:
             score, status = scrape_score(log_path), scrape_agent_status(log_path)
             dur = time.time() - start
             results[tid] = (score, dur, proc.returncode, status)
-            sys.stdout.write(f"[{_now()}] done task {tid}: score={score} agent={status} ({dur / 60:.1f} min, "
-                             f"exit {proc.returncode})\n")
-            sys.stdout.flush()
+            console.info(f"[{_now()}] done task {tid}: score={score} agent={status} ({dur / 60:.1f} min, "
+                         f"exit {proc.returncode})")
 
         if pending or running:
             time.sleep(5)
 
-    sys.stdout.write("\n=== scoreboard ===\n")
-    sys.stdout.flush()
+    console.info("\n=== scoreboard ===")
     for _task_id, tid in runs:
         score, dur, rc, status = results.get(tid, ("missing", 0.0, -1, None))
-        sys.stdout.write(f"task {tid}: score={score}  agent={status}  ({dur / 60:.1f} min, exit {rc})\n")
-        sys.stdout.flush()
+        console.info(f"task {tid}: score={score}  agent={status}  ({dur / 60:.1f} min, exit {rc})")
     unscored = unscored_runs({tid: results.get(tid, ("missing",))[0] for _task, tid in runs})
     faulted = agent_faults({tid: results[tid][3] for _task, tid in runs
                             if tid in results and tid not in unscored})
     if unscored:
-        sys.stdout.write(f"\n{len(unscored)} run(s) produced no score (setup failure or crash): "
-                         f"{', '.join(unscored)}\n")
-        sys.stdout.flush()
+        console.info(f"\n{len(unscored)} run(s) produced no score (setup failure or crash): "
+                     f"{', '.join(unscored)}")
     if faulted:
-        sys.stdout.write(f"\n{len(faulted)} run(s) were scored but the agent did not finish normally; their score is "
-                         "the VM as it was left, not the agent's answer: "
-                         + ", ".join(f"{tid} ({status})" for tid, status in faulted.items()) + "\n")
-        sys.stdout.flush()
+        console.info(f"\n{len(faulted)} run(s) were scored but the agent did not finish normally; their score is "
+                     "the VM as it was left, not the agent's answer: "
+                     + ", ".join(f"{tid} ({status})" for tid, status in faulted.items()))
     if unscored or faulted:
         return 1
     return 0

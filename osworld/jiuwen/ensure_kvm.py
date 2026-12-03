@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from jiuwen.console import console
 
 DISTRO = "docker-desktop"
 
@@ -39,19 +40,15 @@ def ensure_kvm() -> bool:
     if os.name != "nt":
         return True
     if _kvm_present():
-        sys.stdout.write("[kvm] /dev/kvm present\n")
-        sys.stdout.flush()
+        console.info("[kvm] /dev/kvm present")
         return True
-    sys.stdout.write("[kvm] /dev/kvm missing in the docker-desktop VM; loading the kvm module...\n")
-    sys.stdout.flush()
+    console.info("[kvm] /dev/kvm missing in the docker-desktop VM; loading the kvm module...")
     _wsl("sh", "-c", "modprobe kvm_intel || modprobe kvm_amd", root=True)
     if _kvm_present():
-        sys.stdout.write("[kvm] /dev/kvm loaded\n")
-        sys.stdout.flush()
+        console.info("[kvm] /dev/kvm loaded")
         return True
-    sys.stdout.write("[kvm] ERROR: /dev/kvm still missing. Is Docker Desktop running? Try: "
-                     "wsl -d docker-desktop -u root -e modprobe kvm_intel\n")
-    sys.stdout.flush()
+    console.info("[kvm] ERROR: /dev/kvm still missing. Is Docker Desktop running? Try: "
+                 "wsl -d docker-desktop -u root -e modprobe kvm_intel")
     return False
 
 

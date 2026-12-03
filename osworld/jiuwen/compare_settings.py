@@ -15,6 +15,7 @@ import json
 import os
 import sys
 from collections import defaultdict
+from jiuwen.console import console
 
 
 def load(roots: list[str], tag: str) -> dict[str, dict | None]:
@@ -39,22 +40,22 @@ def main() -> int:
     args = ap.parse_args()
     runs = load(args.roots, args.tag)
     if not runs:
-        sys.stdout.write("no runs found\n")
+        console.info("no runs found")
         return 1
     groups: dict[str, list[str]] = defaultdict(list)
     for run, settings in runs.items():
         groups[settings["fingerprint"] if settings else "(no settings)"].append(run)
     for fp, members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-        sys.stdout.write(f"{fp}  {len(members):4d} runs  e.g. {members[0]}\n")
+        console.info(f"{fp}  {len(members):4d} runs  e.g. {members[0]}")
     if len(groups) == 1 and "(no settings)" not in groups:
-        sys.stdout.write("one configuration\n")
+        console.info("one configuration")
         return 0
     examples = {fp: runs[members[0]] for fp, members in groups.items() if runs[members[0]]}
     keys = sorted({k for s in examples.values() for k in s} - {"fingerprint"})
     for key in keys:
         values = {fp: s.get(key) for fp, s in examples.items()}
         if len({json.dumps(v, sort_keys=True) for v in values.values()}) > 1:
-            sys.stdout.write(f"differs: {key}: " + "; ".join(f"{fp}={v!r}" for fp, v in values.items()) + "\n")
+            console.info(f"differs: {key}: " + "; ".join(f"{fp}={v!r}" for fp, v in values.items()))
     return 1
 
 

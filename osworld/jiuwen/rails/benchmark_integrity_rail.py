@@ -12,6 +12,7 @@ names stays allowed (multi_apps 3c8f201a downloads from the OSWorld file cache).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from typing import Any, Callable, Optional
@@ -89,11 +90,9 @@ class BenchmarkIntegrityRail(AgentRail):
         if self._results_dir:
             entry = {"tool": inputs.tool_name, "where": where, "reason": reason,
                      "args": str(inputs.tool_args)[:500]}
-            try:
+            with contextlib.suppress(OSError):
                 with open(os.path.join(self._results_dir, BLOCK_LOG), "a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            except OSError:
-                pass
 
 
 __all__ = ["BLOCK_LOG", "BenchmarkIntegrityRail"]

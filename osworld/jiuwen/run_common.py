@@ -13,13 +13,13 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import time
 
 from desktop_env.desktop_env import DesktopEnv
 
 from jiuwen.benchmark_integrity import benchmark_integrity_enabled
 from jiuwen.run_switches import switch_values, switch_flags
+from jiuwen.console import console
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CUA_PYTHON = os.path.join(REPO_ROOT, ".venv-cua",
@@ -46,8 +46,7 @@ def run_agent_child(args: argparse.Namespace, server_port: int, instruction: str
         cmd.append("--completion-confirmation")
     cmd += switch_flags(args)
     log_path = os.path.join(results_dir, "agent.log")
-    sys.stdout.write(f"Agent log: {log_path}\n")
-    sys.stdout.flush()
+    console.info(f"Agent log: {log_path}")
     if chromium_port:
         # openjiuwen opens <cwd>/logs/browser_agent.log with mode "w", so parallel
         # runs overwrite each other's per-step browser trace; keep one per run.
@@ -133,20 +132,16 @@ def save_run_record(results_dir: str, env: DesktopEnv, args: argparse.Namespace,
         with open(os.path.join(results_dir, "result.json"), "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2, default=str)
     except Exception as exc:  # noqa: BLE001 - never fail a finished run over bookkeeping
-        sys.stdout.write(f"WARNING: could not write result.json: {exc}\n")
-        sys.stdout.flush()
+        console.info(f"WARNING: could not write result.json: {exc}")
 
     cache_dir = getattr(env, "cache_dir", None)
     if not cache_dir or not os.path.isdir(cache_dir):
-        sys.stdout.write("WARNING: no cache_dir to copy artifacts from\n")
-        sys.stdout.flush()
+        console.info("WARNING: no cache_dir to copy artifacts from")
         return
     dest = os.path.join(results_dir, "artifacts")
     try:
         shutil.rmtree(dest, ignore_errors=True)
         shutil.copytree(cache_dir, dest)
-        sys.stdout.write(f"Artifacts saved to {dest}\n")
-        sys.stdout.flush()
+        console.info(f"Artifacts saved to {dest}")
     except Exception as exc:  # noqa: BLE001
-        sys.stdout.write(f"WARNING: could not copy artifacts: {exc}\n")
-        sys.stdout.flush()
+        console.info(f"WARNING: could not copy artifacts: {exc}")

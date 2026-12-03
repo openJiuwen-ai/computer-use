@@ -24,13 +24,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import json
 import os
 import re
-import sys
 from pathlib import Path
 
 from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRail
+from jiuwen.console import console
 
 OFFLOAD_RE = re.compile(r"\[\[OFFLOAD: handle=\S+, type=filesystem, path=(?P<path>[^\]]+)\]\]")
 INLINE_MAX_BYTES = 200_000  # don't inline huge offloaded blobs (e.g. screenshots)
@@ -41,10 +42,8 @@ def _try_parse(value: str) -> object:
     stripped = value.strip()
     if not stripped or stripped[0] not in "{[":
         return value
-    try:
+    with contextlib.suppress(ValueError):
         return json.loads(stripped)
-    except ValueError:
-        pass
     try:
         return ast.literal_eval(stripped)
     except (ValueError, SyntaxError):
@@ -114,17 +113,15 @@ def _write_trajectory_files(messages: list, dest_path: str, *, quiet: bool = Fal
         for message in messages:
             f.write(json.dumps(message.model_dump(), ensure_ascii=False, default=str) + "\n")
     if not quiet:
-        sys.stdout.write(f"Trajectory written to {dest_path} ({len(messages)} messages).\n")
-        sys.stdout.flush()
+        console.info(f"Trajectory written to {dest_path} ({len(messages)} messages).")
 
     try:
         pretty_path = convert(Path(dest_path))
     except Exception as exc:  # noqa: BLE001 - the raw dump above already succeeded; don't fail the run over this
-        sys.stderr.write(f"_write_trajectory_files: could not write pretty trajectory: {exc}\n")
+        console.error(f"_write_trajectory_files: could not write pretty trajectory: {exc}")
         return
     if not quiet:
-        sys.stdout.write(f"Pretty trajectory written to {pretty_path}.\n")
-        sys.stdout.flush()
+        console.info(f"Pretty trajectory written to {pretty_path}.")
 
 
 def dump_trajectory(agent, dest_path: str, session_id: str) -> None:
@@ -152,7 +149,7 @@ def dump_trajectory(agent, dest_path: str, session_id: str) -> None:
     try:
         messages = agent.get_current_context(session_id=session_id)
     except Exception as exc:  # noqa: BLE001 - never let trajectory dumping break a real run
-        sys.stderr.write(f"dump_trajectory: could not read agent context: {exc}\n")
+        console.error(f"dump_trajectory: could not read agent context: {exc}")
         return
     _write_trajectory_files(messages, dest_path)
 
@@ -188,7 +185,7 @@ class TrajectoryStreamRail(AgentRail):
         try:
             messages = self.agent.get_current_context(session_id=ctx.session.get_session_id())
         except Exception as exc:  # noqa: BLE001 - never let a snapshot break the actual run
-            sys.stderr.write(f"TrajectoryStreamRail: could not read agent context: {exc}\n")
+            console.error(f"TrajectoryStreamRail: could not read agent context: {exc}")
             return
         _write_trajectory_files(messages, self._dest_path, quiet=True)
 
@@ -212,7 +209,7 @@ def main() -> None:
     args = parser.parse_args()
 
     dest = convert(args.trajectory, args.output)
-    sys.stdout.write(f"Wrote pretty trajectory to {dest}\n")
+    console.info(f"Wrote pretty trajectory to {dest}")
 
 
 if __name__ == "__main__":

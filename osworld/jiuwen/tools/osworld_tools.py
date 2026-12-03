@@ -126,12 +126,12 @@ def _png_size(png: bytes) -> Tuple[int, int]:
 
 
 def _scale_png(png: bytes, width: int) -> Tuple[bytes, int, int]:
-    img = Image.open(io.BytesIO(png))
-    if img.width <= width:
-        return png, img.width, img.height
-    height = round(img.height * width / img.width)
-    out = io.BytesIO()
-    img.convert("RGB").resize((width, height), Image.LANCZOS).save(out, format="PNG", optimize=True)
+    with Image.open(io.BytesIO(png)) as img:
+        if img.width <= width:
+            return png, img.width, img.height
+        height = round(img.height * width / img.width)
+        out = io.BytesIO()
+        img.convert("RGB").resize((width, height), Image.LANCZOS).save(out, format="PNG", optimize=True)
     return out.getvalue(), width, height
 
 

@@ -12,6 +12,7 @@ GIMP's Script-Fu batch through the bash tool.
 Local check: ``python image_inspect_guest.py picture.png``.
 """
 import glob
+import logging
 import os
 import struct
 import sys
@@ -103,4 +104,5 @@ def inspect_image(path=""):
 # Under python -c in the guest, __name__ is "__main__" but argv is ['-c'], so
 # the tool's appended print(...) runs, not this local-check entry point.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    sys.stdout.write(inspect_image(sys.argv[1]) + "\n")
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
+    logging.getLogger(__name__).info(inspect_image(sys.argv[1]))

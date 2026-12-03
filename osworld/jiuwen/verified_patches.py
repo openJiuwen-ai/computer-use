@@ -19,10 +19,11 @@ class _CleanupTolerantTempfile:
         return getattr(tempfile, name)
 
     @staticmethod
-    # pylint: disable-next=invalid-name
-    def TemporaryDirectory(*args, **kwargs):
+    def _temporary_directory(*args, **kwargs):
         kwargs.setdefault("ignore_cleanup_errors", True)
         return tempfile.TemporaryDirectory(*args, **kwargs)
+
+    TemporaryDirectory = _temporary_directory
 
 
 def tolerate_setup_tempdir_cleanup(setup_module: ModuleType) -> None:

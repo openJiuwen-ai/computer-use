@@ -10,6 +10,7 @@ Registered only for ``--eval-version v1``; 2.x task classes do not read it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from typing import Any, AsyncIterator, Dict
@@ -83,10 +84,8 @@ class DeclareInfeasibleTool(Tool):
 
 def clear_infeasible_marker(results_dir: str) -> None:
     """Drop a marker left by an earlier run that reused this results dir."""
-    try:
+    with contextlib.suppress(FileNotFoundError):
         os.remove(os.path.join(results_dir, MARKER_NAME))
-    except FileNotFoundError:
-        pass
 
 
 def record_infeasible_if_declared(env: Any, results_dir: str) -> bool:

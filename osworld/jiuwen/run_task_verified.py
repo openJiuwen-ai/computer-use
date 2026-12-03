@@ -39,6 +39,7 @@ from jiuwen.ensure_kvm import ensure_kvm
 from jiuwen.run_common import CUA_PYTHON, run_agent_child, save_run_record
 from jiuwen.run_switches import add_switches, proxy_problem
 from jiuwen.verified_patches import slow_scripted_waits, tolerate_setup_tempdir_cleanup
+from jiuwen.console import console
 
 tolerate_setup_tempdir_cleanup(verified_setup)
 slow_scripted_waits(DesktopEnv, verified_setup.SetupController)
@@ -79,8 +80,7 @@ async def run(args: argparse.Namespace) -> None:
     with open(task_path, encoding="utf-8") as f:
         example = json.load(f)
     instruction = example["instruction"]
-    sys.stdout.write(f"Task {args.domain}/{args.task_id} (OSWorld-Verified): {instruction}\n")
-    sys.stdout.flush()
+    console.info(f"Task {args.domain}/{args.task_id} (OSWorld-Verified): {instruction}")
 
     if not ensure_kvm():
         raise AbortRun("Aborting: /dev/kvm is not available to Docker.")
@@ -101,13 +101,10 @@ async def run(args: argparse.Namespace) -> None:
     env = DesktopEnv(provider_name="docker", headless=True, action_space="pyautogui",
                      client_password=VERIFIED_VM_PASSWORD, enable_proxy=args.proxy)
     try:
-        sys.stdout.write(f"Container up. server_port={env.server_port}\n")
-        sys.stdout.flush()
-        sys.stdout.write(f"Watch it live at: http://localhost:{env.vnc_port}/vnc.html\n")
-        sys.stdout.flush()
+        console.info(f"Container up. server_port={env.server_port}")
+        console.info(f"Watch it live at: http://localhost:{env.vnc_port}/vnc.html")
         await asyncio.to_thread(env.reset, task_config=example)
-        sys.stdout.write(f"Waiting {args.boot_wait_seconds:.0f}s for the guest desktop to settle...\n")
-        sys.stdout.flush()
+        console.info(f"Waiting {args.boot_wait_seconds:.0f}s for the guest desktop to settle...")
         time.sleep(args.boot_wait_seconds)
         # The Verified image lacks xdotool, which non-ASCII type_text runs on.
         still_missing = await asyncio.to_thread(ensure_guest_tools, Guest(f"http://localhost:{env.server_port}"),
@@ -126,19 +123,15 @@ async def run(args: argparse.Namespace) -> None:
         status = await asyncio.to_thread(run_agent_child, args, env.server_port, instruction, results_dir,
                                          {"OSWORLD_CLIENT_PASSWORD": VERIFIED_VM_PASSWORD},
                                          env.chromium_port if args.browser_agent else 0)
-        sys.stdout.write(f"Agent {status} after {time.monotonic() - started:.0f}s\n")
-        sys.stdout.flush()
+        console.info(f"Agent {status} after {time.monotonic() - started:.0f}s")
         declared_infeasible = os.path.isfile(marker)
         if declared_infeasible:
             env.step("FAIL", pause=0)
-            sys.stdout.write("Agent declared the task infeasible; recorded FAIL.\n")
-            sys.stdout.flush()
+            console.info("Agent declared the task infeasible; recorded FAIL.")
 
-        sys.stdout.write("Evaluating...\n")
-        sys.stdout.flush()
+        console.info("Evaluating...")
         score = await asyncio.to_thread(env.evaluate)
-        sys.stdout.write(f"RESULT score={score} agent={status}\n")
-        sys.stdout.flush()
+        console.info(f"RESULT score={score} agent={status}")
         save_run_record(results_dir, env, args, {"score": score, "agent_status": status,
                                                  "agent_seconds": round(time.monotonic() - started),
                                                  "declared_infeasible": declared_infeasible,
@@ -151,7 +144,7 @@ def main() -> int:
     try:
         asyncio.run(run(parse_args()))
     except AbortRun as exc:
-        sys.stderr.write(f"{exc}\n")
+        console.error(f"{exc}")
         return 1
     return 0
 

@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import base64
 import os
-import sys
 
 from jiuwen.cua_bridge.desktop import Guest
+from jiuwen.console import console
 
 DEBS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest_debs")
 # Install order: the library before the program that needs it.
@@ -62,28 +62,23 @@ def ensure_guest_tools(guest: Guest, password: str) -> list[str]:
     """Install whatever is missing; return what the run still lacks afterwards (empty = ready)."""
     missing = missing_guest_tools(guest)
     if "xdotool" in missing:
-        sys.stdout.write("Guest is missing xdotool; installing the bundled .debs...\n")
-        sys.stdout.flush()
+        console.info("Guest is missing xdotool; installing the bundled .debs...")
         try:
             install_xdotool_offline(guest, password)
         except (RuntimeError, OSError) as exc:
-            sys.stdout.write(f"Offline xdotool install failed: {exc}\n")
-            sys.stdout.flush()
+            console.info(f"Offline xdotool install failed: {exc}")
         missing = missing_guest_tools(guest)
     if not missing:
         return []
     packages = sorted({GUEST_TOOLS[name] for name in missing})
-    sys.stdout.write(f"Guest is missing {', '.join(missing)}; installing {' '.join(packages)}...\n")
-    sys.stdout.flush()
+    console.info(f"Guest is missing {', '.join(missing)}; installing {' '.join(packages)}...")
     try:
         guest.sh(f"printf '%s\\n' '{password}' | sudo -S env DEBIAN_FRONTEND=noninteractive "
                  f"apt-get install -y -q {' '.join(packages)}", timeout=INSTALL_TIMEOUT_S)
     except RuntimeError as exc:
-        sys.stdout.write(f"Guest tool install failed: {exc}\n")
-        sys.stdout.flush()
+        console.info(f"Guest tool install failed: {exc}")
     still = missing_guest_tools(guest)
     if OPTIONAL_TOOLS & set(still):
-        sys.stdout.write("xdotool is still missing; type_text will fail on non-ASCII text.\n")
-        sys.stdout.flush()
+        console.info("xdotool is still missing; type_text will fail on non-ASCII text.")
         still = [t for t in still if t not in OPTIONAL_TOOLS]
     return still

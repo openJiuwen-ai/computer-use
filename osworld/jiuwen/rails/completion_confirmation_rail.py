@@ -576,7 +576,8 @@ class CompletionConfirmationRail(DeepAgentRail):
             png = await asyncio.to_thread(self.screenshot)
             from PIL import Image
 
-            image = Image.open(io.BytesIO(png)).convert("RGB")
+            with Image.open(io.BytesIO(png)) as raw:
+                image = raw.convert("RGB")
             if image.width > _SCREENSHOT_WIDTH:
                 image = image.resize(
                     (_SCREENSHOT_WIDTH, round(image.height * _SCREENSHOT_WIDTH / image.width))
@@ -775,7 +776,7 @@ class CompletionConfirmationRail(DeepAgentRail):
             try:
                 return str(session.get_session_id())
             except Exception:
-                pass
+                return "default"
         return "default"
 
     @staticmethod

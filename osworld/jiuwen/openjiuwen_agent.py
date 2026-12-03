@@ -67,6 +67,7 @@ from jiuwen.osworld_rules import LEGACY_V1_ADDENDUM, V1_RULES
 from jiuwen.run_switches import add_switches, code_versions, fingerprint, switch_values
 from jiuwen.gate import make_file_type_tool, make_probe_bash_tool, read_only_tools, run_gate, skills_section
 from jiuwen.tools.sysop_deepagents import create_osworld_sysop_deepagents_tools
+from jiuwen.console import console
 from openjiuwen.harness.tools import ListSkillTool, WebPaidSearchTool, is_paid_search_enabled
 
 EXIT_AGENT_ERROR = 3  # agent returned result_type=error (e.g. max iterations); run_task.py reads it
@@ -366,7 +367,7 @@ async def run(args: argparse.Namespace) -> int:
              if t.card.name in ACTION_TOOLS]
     missing = set(ACTION_TOOLS) - {t.card.name for t in tools}
     if missing:
-        sys.stderr.write(f"action tools not found: {sorted(missing)}\n")
+        console.error(f"action tools not found: {sorted(missing)}")
         return 1
     # The system prompt does not list the skills: the agent discovers them with
     # list_skill and opens the one it wants with read_skill.
@@ -384,9 +385,8 @@ async def run(args: argparse.Namespace) -> int:
     if paid_search:
         tools.append(WebPaidSearchTool(language="en"))
     else:
-        sys.stdout.write("WARNING: no PERPLEXITY_API_KEY, BOCHA_API_KEY, JINA_API_KEY or SERPER_API_KEY in .env; "
-                         "running without paid_search\n")
-        sys.stdout.flush()
+        console.info("WARNING: no PERPLEXITY_API_KEY, BOCHA_API_KEY, JINA_API_KEY or SERPER_API_KEY in .env; "
+                     "running without paid_search")
 
     trajectory_path = os.path.join(args.results_dir, "trajectory.jsonl")
     trajectory_rail = TrajectoryStreamRail(trajectory_path)
@@ -395,8 +395,7 @@ async def run(args: argparse.Namespace) -> int:
         if FALLBACK_MODEL and FALLBACK_MODEL != primary else None
 
     def log(message) -> None:  # agent.log is a redirected pipe
-        sys.stdout.write(f"{message}\n")
-        sys.stdout.flush()
+        console.info(f"{message}")
 
     rails = [trajectory_rail]
     if args.max_gui_steps:  # the leaderboard budget: GUI actions only (jiuwen/rails/gui_step_cap_rail.py)
@@ -529,20 +528,18 @@ async def run(args: argparse.Namespace) -> int:
         await Runner.start()
     try:
         await agent.ensure_initialized()
-        sys.stdout.write(f"Running cua agent (model={primary}, provider={PROVIDER_PREFERENCE['order']}, "
-                         f"fallback={FALLBACK_MODEL if fallback_rail else 'none'}, "
-                         f"reasoning_effort={REASONING_EFFORT or 'provider default'}, "
-                         f"max_iterations={args.max_iterations or 'unlimited'}, "
-                         f"autosave_every={args.autosave_every or 'off'}, "
-                         f"completion_confirmation={'on' if args.completion_confirmation else 'off'}, "
-                         f"benchmark_integrity={'on' if integrity else 'off'}, "
-                         f"paid_search={'on' if paid_search else 'off'}, "
-                         f"browser_agent={'cdp :%d' % args.chromium_port if args.chromium_port else 'off'})...\n")
-        sys.stdout.flush()
+        console.info(f"Running cua agent (model={primary}, provider={PROVIDER_PREFERENCE['order']}, "
+                     f"fallback={FALLBACK_MODEL if fallback_rail else 'none'}, "
+                     f"reasoning_effort={REASONING_EFFORT or 'provider default'}, "
+                     f"max_iterations={args.max_iterations or 'unlimited'}, "
+                     f"autosave_every={args.autosave_every or 'off'}, "
+                     f"completion_confirmation={'on' if args.completion_confirmation else 'off'}, "
+                     f"benchmark_integrity={'on' if integrity else 'off'}, "
+                     f"paid_search={'on' if paid_search else 'off'}, "
+                     f"browser_agent={'cdp :%d' % args.chromium_port if args.chromium_port else 'off'})...")
         query = gate.handoff(instruction) if gate else instruction
         result = await Runner.run_agent(agent, {"query": query}, session=session_id)
-        sys.stdout.write(f"Agent result: {result}\n")
-        sys.stdout.flush()
+        console.info(f"Agent result: {result}")
     finally:
         dump_trajectory(agent, trajectory_path, session_id)
         await Runner.stop()

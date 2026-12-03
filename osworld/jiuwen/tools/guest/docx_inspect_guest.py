@@ -12,6 +12,7 @@ edits in Writer are invisible.
 Local check: ``python docx_inspect_guest.py file.docx 1-20``.
 """
 import glob
+import logging
 import os
 import re
 import sys
@@ -246,4 +247,5 @@ def inspect_docx(path="", paragraphs=""):
 # python -c, __name__ is also "__main__" but argv is just ['-c'], so the
 # tool's appended print(...) call is the one that runs.
 if __name__ == "__main__" and len(sys.argv) > 1:
-    sys.stdout.write(inspect_docx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "") + "\n")
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(message)s")
+    logging.getLogger(__name__).info(inspect_docx(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else ""))
