@@ -73,7 +73,7 @@ computer_use = ["*.pyi", "py.typed"]
 
 [tool.uv.sources]
 # Use the native client from agent-core PR 4195 until its first PyPI release.
-openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "6b57fc566d0dda0553318d56945608c719587254", extra = "decisions" }
+openjiuwen = { url = "https://github.com/openJiuwen-ai/agent-core/archive/6b57fc566d0dda0553318d56945608c719587254.tar.gz", extra = "decisions" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
