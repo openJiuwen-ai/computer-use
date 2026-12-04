@@ -1,0 +1,324 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import AppKit
+import XCTest
+@testable import ComputerUseDriver
+
+@MainActor final class NativeForegroundRecoveryTests: XCTestCase {
+    func testHandbackReceiptUsesActualInputProgressInsideAnInputScope() {
+        var progress: NativeForegroundRestorationScope.InputState = .notDispatched
+        let scope = NativeForegroundRestorationScope(target: nil, onPreparation: { _ in }, onCleanupUnknown: {},
+            afterInput: true, inputState: { progress }, presentation: { .absent })
+        XCTAssertEqual(scope.restorationDetail, "return original foreground before background input")
+        progress = .completed
+        XCTAssertEqual(scope.restorationDetail, "return original foreground after requested input")
+    }
+
+    func testDelayedActivationAfterNestedBackgroundPreparationIsObservedBeforeInput() {
+        let identities = [101, 202].map { NativeProcessIdentity(
+            pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        let user = identities[0], host = identities[1]
+        var front = user.pid
+        let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: front, activity: [0]) },
+            process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+        defer { owner.stop() }
+        NativeForegroundResponsibility.$current.withValue(owner) {
+            let input = NativeForegroundRestorationScope(target: host, onPreparation: { _ in },
+                onCleanupUnknown: {}, afterInput: true, inputState: { .notDispatched }, presentation: { .absent },
+                visibleWindows: { _, _ in [] })
+            let preparation = NativeForegroundRestorationScope(target: host, onPreparation: { _ in },
+                onCleanupUnknown: {}, afterInput: false, inputState: { .notDispatched }, presentation: { .absent })
+            preparation.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activity", window: nil))
+            XCTAssertFalse(owner.hasForegroundObligation)
+            front = host.pid
+            input.willDispatchInput()
+            XCTAssertTrue(owner.hasForegroundObligation)
+            XCTAssertEqual(owner.original, user)
+        }
+    }
+
+    func testUnpreparedDirectedClickKeepsTheOriginalUserThroughObservation() async throws {
+        let user = NativeProcessIdentity(pid: 101, parent: 1, seconds: 1, microseconds: 0, executable: "/user")
+        let target = NativeProcessIdentity(pid: 202, parent: 1, seconds: 1, microseconds: 0, executable: "/target")
+        for userPressedKey in [false, true] {
+            var front = user, keys: UInt32 = 0
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: front.pid, activity: [keys]) },
+                process: { $0 == user.pid ? user : target }, window: { _ in nil }, watchActivation: false)
+            defer { owner.stop() }
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let scope = NativeForegroundRestorationScope(target: target, onPreparation: { _ in XCTFail() },
+                    onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .completed },
+                    presentation: { .absent }, visibleWindows: { _, _ in [] })
+                scope.willDispatchInput(observeDirectedClick: true)
+                owner.recordRequestedInput()
+                let immediate = try await scope.finish()
+                XCTAssertFalse(immediate)
+                XCTAssertEqual(owner.original, user)
+                XCTAssertTrue(scope.canFinishAfterObservation)
+                // The target raises itself after the dispatch receipt, during the caller's read.
+                front = target
+                if userPressedKey { keys += 1 }
+                let current = owner.state(target: target)
+                XCTAssertTrue(owner.hasForegroundObligation)
+                XCTAssertEqual(current.externalActivation, userPressedKey)
+                XCTAssertEqual(NativeForegroundRestorationScope.ownsForeground(
+                    current, targetPID: target.pid, initialActivity: [0]), !userPressedKey)
+            }
+        }
+    }
+
+    func testObservedClickExcludesOtherWritersAndReleasesOnlyItsOwnLease() async throws {
+        let user = NativeProcessIdentity(pid: 101, parent: 1, seconds: 1, microseconds: 0, executable: "/user")
+        let target = NativeProcessIdentity(pid: 202, parent: 1, seconds: 1, microseconds: 0, executable: "/target")
+        let intent = try NativeIntent(["kind": "click", "parameters": [:]], mode: "write")
+        for cancelled in [true, false] {
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: user.pid, activity: [0]) },
+                process: { $0 == user.pid ? user : target }, window: { _ in nil }, watchActivation: false)
+            let execution = NativeExecution(state: NativeDesktopState(), session: "owned", cancelActive: {},
+                                           cancelForSharingStop: {})
+            var releases = 0
+            let op = NativeOperation(timeoutMs: 1000, writable: true, intent: intent, target: [:],
+                                     foregroundResponsibility: owner, release: { releases += 1 }, cancelActive: {})
+            execution.current = op
+            execution.retained[op.token] = op
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let scope = NativeForegroundRestorationScope(target: target, onPreparation: { _ in XCTFail() },
+                    onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .completed },
+                    presentation: { .absent }, visibleWindows: { _, _ in [] })
+                scope.willDispatchInput(observeDirectedClick: true)
+                op.clickForegroundScope = scope
+                op.recordInputDispatch()
+                let pending = try await NativeResourceScope.finish(["operation": op.token, "afterObservation": true],
+                    operation: execution.operation, onEffect: { XCTFail() })
+                XCTAssertEqual(pending["foregroundPending"] as? Bool, true)
+                XCTAssertFalse(execution.resourceAccess.blocksNewOperation("read"))
+                XCTAssertTrue(execution.resourceAccess.blocksNewOperation("write"))
+                XCTAssertThrowsError(try op.check(write: true))
+                XCTAssertEqual(releases, 0)
+                if cancelled { execution.cancel() } else {
+                    let result = try await op.finishForegroundReturn(onEffect: { XCTFail() })
+                    XCTAssertEqual(result["cleanup"] as? String, "complete")
+                    XCTAssertEqual((result["impact"] as? [String: Any])?["foregroundRestoration"] as? String, "notNeeded")
+                }
+                XCTAssertEqual(releases, 1)
+                XCTAssertEqual(op.state, .closed)
+                XCTAssertFalse(execution.hasUnfinishedOperation)
+                do {
+                    _ = try await op.finishForegroundReturn(onEffect: { XCTFail() })
+                    XCTFail("a released return cannot act again")
+                } catch { XCTAssertEqual((error as? DriverError)?.code, .staleTarget) }
+            }
+        }
+    }
+
+    func testOnlyAnOwnedColdExcursionIsReturnedBeforeBackgroundInput() async throws {
+        let identities = [101, 202, 303].map { NativeProcessIdentity(
+            pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        let user = identities[0], target = identities[1], other = identities[2]
+        for (next, keys, shouldReturn) in [(target, 0, true), (target, 1, false), (other, 0, false)] {
+            var samples = 0
+            let owner = NativeForegroundResponsibility(snapshot: {
+                samples += 1
+                return .init(foregroundPID: samples <= 2 ? user.pid : next.pid,
+                             activity: [samples <= 2 ? 0 : UInt32(keys)])
+            }, process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+            defer { owner.stop() }
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let input = NativeForegroundRestorationScope(target: target, onPreparation: { _ in },
+                    onCleanupUnknown: {}, afterInput: true, inputState: { .notDispatched }, presentation: { .absent })
+                input.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activity", window: nil))
+                let needsReturn = try await input.localPostNeedsReturnBeforeInput()
+                XCTAssertEqual(needsReturn, shouldReturn)
+                XCTAssertEqual(owner.original, user)
+            }
+        }
+    }
+
+    func testColdPostRetainsPreInputWindowsIfForegroundChangesAfterBusinessDown() {
+        let identities = [101, 202].map { NativeProcessIdentity(
+            pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        let user = identities[0], target = identities[1]
+        var front = user.pid, samples = [pid_t]()
+        let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: front, activity: [0]) },
+            process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+        defer { owner.stop() }
+        NativeForegroundResponsibility.$current.withValue(owner) {
+            let input = NativeForegroundRestorationScope(target: target, onPreparation: { _ in },
+                onCleanupUnknown: {}, afterInput: true, inputState: { .completed }, presentation: { .absent },
+                visibleWindows: { _, _ in samples.append(front); return [203] })
+            input.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activity", window: nil))
+            input.willDispatchInput()
+            XCTAssertFalse(owner.hasForegroundObligation)
+            front = target.pid
+            owner.observeForeground(front)
+            XCTAssertEqual(input.resultDecision(target.pid), .noTransientResult)
+            XCTAssertEqual(samples, [user.pid, target.pid])
+        }
+    }
+
+    func testUnknownResultAloneDoesNotKeepTheUsersForegroundAfterCompletedInput() async {
+        for (result, shouldRestore) in [(NativeForegroundResult.Decision.unknownResult, true),
+                                       (.transientResult, false), (.persistentResult, true)] {
+            var restores = 0
+            let restored = await NativeForegroundRestorationScope.finishPhase(
+                input: .completed, activity: .settled, inspect: { result },
+                restore: { restores += 1; return true }, retain: { _ in })
+            XCTAssertEqual(restored, shouldRestore)
+            XCTAssertEqual(restores, shouldRestore ? 1 : 0)
+        }
+    }
+
+    func testCompletedOptionalActivityAloneAllowsLateLocalTransportRefusal() throws {
+        let intent = try NativeIntent(["kind": "key", "parameters": ["key": "A"]], mode: "write")
+        let local = NativePreparationEffect(kind: .focusNotification, phase: .returned, detail: "posted", window: nil)
+        for (returned, other) in [(true, false), (false, false), (true, true)] {
+            let op = NativeOperation(timeoutMs: 1000, writable: true, intent: intent, target: [:],
+                                     release: {}, cancelActive: {})
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+            receipt.recordPreparation("local activity")
+            if returned { receipt.recordOptionalActivity(local) }
+            if other { receipt.recordPreparation("window preparation") }
+            BuildNativeFailureReceiptPass.run(DriverError("transport refused", code: .permissionRequired),
+                kind: "key_sequence", foreground: false, id: "key", op: op, receipt: receipt)
+            XCTAssertEqual(receipt.retryReason, returned && !other ? "routeUnavailable" : nil)
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            XCTAssertFalse(receipt.preparation.isEmpty)
+        }
+    }
+
+    func testPreparedServiceClickHasPresentationEvidenceIfHostActivatesOnMouseDown() {
+        let process = NativeProcessIdentity(pid: 101, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let service: pid_t = 202
+        let user = NativeProcessIdentity(pid: 303, parent: 1, seconds: 2, microseconds: 0, executable: "/original")
+        for (prepared, presentation, expected) in [
+            (true, NativeForegroundResult.Presentation.absent, NativeForegroundResult.Decision.noTransientResult),
+            (true, .present, .transientResult), (true, .unknown, .unknownResult),
+            (false, .absent, .unknownResult)
+        ] {
+            var foreground = user.pid, samples = [pid_t]()
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: foreground, activity: [0]) },
+                process: { $0 == user.pid ? user : process }, window: { _ in nil }, watchActivation: false)
+            defer { owner.stop() }
+            NativeForegroundResponsibility.$current.withValue(owner) {
+                let scope = NativeForegroundRestorationScope(target: process, onPreparation: { _ in XCTFail() },
+                    onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .completed },
+                    presentation: { presentation }, visibleWindows: { host, recipient in
+                        XCTAssertEqual(host, process.pid)
+                        XCTAssertEqual(recipient, service)
+                        samples.append(foreground)
+                        return [11, 22]
+                    })
+                owner.recordPotentialForegroundEffect(target: process)
+                scope.willDispatchInput(preparedServicePID: prepared ? service : nil)
+                XCTAssertFalse(owner.hasForegroundObligation)
+                foreground = process.pid
+                owner.observeForeground(foreground)
+                XCTAssertEqual(scope.resultDecision(process.pid), expected)
+                let expectedSamples = prepared ? (presentation == .absent ? [user.pid, process.pid] : [user.pid]) : []
+                XCTAssertEqual(samples, expectedSamples)
+            }
+        }
+    }
+
+    func testUserSwitchBetweenLocalPreparationAndBusinessDownRelinquishesAutomaticHandback() {
+        let identities = [101, 202, 303].map { NativeProcessIdentity(
+            pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        let user = identities[0], other = identities[1], host = identities[2]
+        for viaNotification in [true, false] {
+            var front = user.pid
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: front, activity: [0]) },
+                process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+            owner.recordPotentialForegroundEffect(target: host)
+            front = other.pid
+            if viaNotification { owner.recordActivation(other) } else { owner.observeForeground(front) }
+            XCTAssertFalse(owner.hasForegroundObligation)
+            front = host.pid
+            owner.observeForeground(front)
+            XCTAssertTrue(owner.hasForegroundObligation)
+            XCTAssertTrue(owner.state(target: host).externalActivation)
+            owner.stop()
+        }
+    }
+
+    func testOnlyBusyOriginalServiceRoleGetsOneOptionalReadAfterTheClick() {
+        for (first, retries) in [(AXRead<CFTypeRef>.unavailable(.cannotComplete), 1), (.unsupported, 0),
+                                 (.unavailable(.noValue), 0), (.invalid, 0), (.value(kAXRowRole as CFString), 0)] {
+            var calls = 0
+            let role = NativeForegroundResult.serviceRole(initial: first) {
+                calls += 1
+                return .value(kAXRowRole as CFString)
+            }
+            XCTAssertEqual(calls, retries)
+            if retries == 1 { XCTAssertEqual(role.value as? String, kAXRowRole) }
+        }
+        var calls = 0
+        let stillBusy = NativeForegroundResult.serviceRole(initial: .unavailable(.cannotComplete)) {
+            calls += 1
+            return nil
+        }
+        XCTAssertEqual(calls, 1)
+        guard case .unavailable(.cannotComplete) = stillBusy else { return XCTFail("Lost the original AX failure") }
+    }
+
+    private func inspect(
+        _ op: NativeOperation, previous: [NativePrimitiveContract] = [], node: String = "receiver",
+        supported: Bool = true, readiness: NativeReadiness
+    ) throws -> NativePrimitiveContract {
+        let query = NativeInputQueryScope(
+            binding: (wire: [:], blocked: [], node: node),
+            selection: NativeSelectionBasis(access: NativeApplicationAccess()), scope: "window")
+        let declarations = NativePrimitiveDeclarations(
+            previous: previous, op: op, query: query, within: ["original"], actuator: nil, receiver: nil, basis: [])
+        declarations.declare(.keyboard(.key), supported: supported, enabled: true) { _ in readiness }
+        return try XCTUnwrap(declarations.current.first)
+    }
+
+    func testReinspectionKeepsOnlyLocalPreparationOnTheOriginalReceiver() throws {
+        let intent = try NativeIntent(["kind": "key", "parameters": ["key": "A"]], mode: "write")
+        let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: [:],
+                                 release: {}, cancelActive: {})
+        let pending = NativeReadiness([("receiver", "unknown")], preparationOptions: [.background])
+        let initial = try inspect(op, readiness: pending)
+        try ConfirmNativePreparationPass.run(op, id: initial.id)
+        let same = try inspect(op, previous: [initial], readiness: pending)
+        let replacement = try inspect(op, previous: [initial], node: "replacement", readiness: pending)
+        XCTAssertEqual(same.id, initial.id)
+        XCTAssertEqual(same.preparationOptions, [.background])
+        XCTAssertTrue(op.preparationConfirmed(same.id))
+        XCTAssertFalse(op.preparationConfirmed(replacement.id))
+    }
+
+    func testReturnedWindowActivationWithoutTitlePressCanExhaustOnlyBackgroundPreparation() throws {
+        let intent = try NativeIntent(["kind": "key", "parameters": ["key": "super+a"]], mode: "write")
+        let failure = NativePreparationUnavailable(
+            description: "the original window's local activation is unconfirmed",
+            windowActivationNotificationOnly: true)
+        for (cleanupComplete, notificationOnly) in [(true, true), (false, true), (true, false)] {
+            let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: [:],
+                                     release: {}, cancelActive: {})
+            let pending = NativeReadiness([("receiver", "unknown")], preparationOptions: [.background])
+            let original = try inspect(op, readiness: pending)
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+            receipt.recordNonRepeatablePreparation("process-local application activation notification")
+            if !cleanupComplete {
+                receipt.recordCleanupUnknown()
+                op.recordUnconfirmedCleanup()
+            }
+            if !notificationOnly {
+                receipt.recordNonRepeatablePreparation("window-directed passive title press")
+            }
+            BuildNativeFailureReceiptPass.run(
+                notificationOnly ? failure : NativePreparationUnavailable(description: "the passive title changed"),
+                kind: "prepare_receiver", foreground: false, id: original.id, op: op, receipt: receipt)
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            XCTAssertEqual(receipt.errorCode, .inputUnavailable)
+            XCTAssertEqual(receipt.preparation.first, "process-local application activation notification")
+            XCTAssertTrue(receipt.nonRepeatablePreparation)
+            if cleanupComplete && notificationOnly {
+                XCTAssertEqual(receipt.retryReason, "preparationUnavailable")
+            } else {
+                XCTAssertNil(receipt.retryReason)
+            }
+        }
+    }
+}

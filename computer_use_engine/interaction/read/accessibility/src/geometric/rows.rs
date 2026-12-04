@@ -520,3 +520,110 @@ pub(super) fn order_rows(plan: &mut GeometricPlan, context: &GeometricContext<'_
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{projection::Projection, wire::decode_json};
+
+    fn measured_boxes(positions: [(f64, f64); 4]) -> HashMap<BlockId, Box> {
+        positions.into_iter().enumerate().map(|(index, (x, y))| {
+            (BlockId(index), Box { space: "window".to_owned(), x, y, width: 40.0, height: 20.0 })
+        }).collect()
+    }
+
+    #[test]
+    fn vertical_precedence_across_mixed_and_conflicting_bounds() {
+        let [a, b, c, d] = [BlockId(0), BlockId(1), BlockId(2), BlockId(3)];
+        let reverse = [d, c, b, a];
+        let column = measured_boxes([(0.0, 0.0), (0.0, 30.0), (0.0, 60.0), (0.0, 90.0)]);
+        assert_eq!(vertical_order(&reverse, &column), [a, b, c, d]);
+        let columns = measured_boxes([(0.0, 0.0), (100.0, 0.0), (0.0, 40.0), (100.0, 40.0)]);
+        assert_eq!(vertical_order(&reverse, &columns), [b, d, a, c]);
+    }
+
+    #[test]
+    fn geometric_region_order_is_independent_of_cross_panel_reading_flow() {
+        let projection = Projection::prepare(
+            decode_json(br#"{"ref":"0","role":"window","children":[
+                {"ref":"1","role":"group","children":[
+                    {"ref":"2","role":"button","children":[]},
+                    {"ref":"3","role":"button","children":[]}
+                ]},
+                {"ref":"4","role":"scrollArea","children":[{"ref":"5","role":"button","children":[]}]},
+                {"ref":"6","role":"group","children":[
+                    {"ref":"7","role":"button","children":[]},
+                    {"ref":"8","role":"button","children":[]}
+                ]}
+            ]}"#).unwrap(),
+            &(0..9).map(|id| (id.to_string(), NodeId(id))).collect(),
+            Default::default(),
+        ).unwrap();
+        let geometry = [
+            (1, 10.0, 10.0, 80.0, 100.0), (2, 20.0, 70.0, 40.0, 20.0),
+            (3, 20.0, 20.0, 40.0, 20.0), (4, 100.0, 10.0, 80.0, 100.0),
+            (5, 110.0, 20.0, 40.0, 20.0), (6, 190.0, 10.0, 80.0, 100.0),
+            (7, 200.0, 70.0, 40.0, 20.0), (8, 200.0, 20.0, 40.0, 20.0),
+        ].into_iter().map(|(id, x, y, width, height)| {
+            (NodeId(id), Box { space: "window".to_owned(), x, y, width, height })
+        }).collect();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        // The separate unconfirmed incoming edge provides no order evidence.
+        plan.set_relations([(2, 5, true), (5, 3, true), (5, 8, false)].into_iter().map(|(source, target, confirmed)| super::super::Relation {
+            source: NodeId(source), property: "FlowsTo".to_owned(), kind: "flows_to".to_owned(),
+            targets: vec![NodeId(target)], complete: true, confirmed,
+        }).collect());
+        order_regions(&mut plan, &context);
+
+        let children = |parent| plan.block(plan.source_block(NodeId(parent)).unwrap()).unwrap().children.as_slice();
+        let key = |id| plan.source_block(NodeId(id)).unwrap();
+        assert_eq!(children(1), [key(3), key(2)]);
+        assert_eq!(children(6), [key(8), key(7)]);
+
+        use crate::render::{atoms::{plan_atoms, AtomOptions}, geometric::{render_geometric, WriterOptions}};
+        let atoms = plan_atoms(&projection, &AtomOptions::default()).unwrap();
+        let section = render_geometric(&plan, &projection, &atoms, &WriterOptions::default(), &mut Default::default()).unwrap().section;
+        let position = |id: &str| section.nodes.iter().position(|node| node.reference == id).unwrap();
+        assert!(position("2") < position("5") && position("5") < position("3"), "{}", section.text);
+        assert!(section.text.contains("Within element 1:"), "{}", section.text);
+        assert!(position("8") < position("7"));
+
+    }
+
+    #[test]
+    fn provider_container_with_unknown_role_can_have_a_local_row() {
+        let projection = Projection::prepare(
+            decode_json(br#"{"ref":"0","role":"window","children":[
+                {"ref":"1","role":"unknown","roleDescription":"Title Bar","children":[
+                    {"ref":"2","role":"button","name":"Minimize","children":[]},
+                    {"ref":"3","role":"button","name":"Maximize","children":[]},
+                    {"ref":"4","role":"button","name":"Close","children":[]}
+                ]},
+                {"ref":"5","role":"button","name":"Body action","children":[]},
+                {"ref":"6","role":"closeButton","children":[]}
+            ]}"#).unwrap(),
+            &(0..7).map(|id| (id.to_string(), NodeId(id))).collect(),
+            Default::default(),
+        ).unwrap();
+        // The title bar's own native frame is narrower and shorter than its
+        // caption-button extents. Their confirmed container still owns them.
+        let geometry = [
+            (0, 0.0, 0.0, 300.0, 220.0), (1, 10.0, 12.0, 280.0, 35.0),
+            (2, 205.0, 1.0, 31.0, 45.0), (3, 236.0, 1.0, 31.0, 45.0),
+            (4, 267.0, 1.0, 31.0, 45.0), (5, 170.0, 1.0, 35.0, 45.0),
+            (6, 131.0, 1.0, 31.0, 45.0),
+        ].into_iter().map(|(id, x, y, width, height)| {
+            (NodeId(id), Box { space: "window".to_owned(), x, y, width, height })
+        }).collect();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let plan = GeometricPlan::build(&context, true).unwrap();
+        let root = plan.block(plan.roots[0]).unwrap();
+        let titlebar = plan.block(plan.source_block(NodeId(1)).unwrap()).unwrap();
+        let [row] = titlebar.children.as_slice() else { panic!("caption buttons form one row") };
+        assert_eq!(plan.block(*row).unwrap().layout, "visual-row");
+        assert_eq!(plan.block_sources(*row), [NodeId(2), NodeId(3), NodeId(4)]);
+        assert!(root.children.contains(&plan.source_block(NodeId(5)).unwrap()));
+        assert!(root.children.contains(&plan.source_block(NodeId(6)).unwrap()));
+    }
+}

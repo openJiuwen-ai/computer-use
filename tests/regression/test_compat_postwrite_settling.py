@@ -7,11 +7,11 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
-from computer_use.interaction.query.instances.scope import adopt
 from compat_read_fixtures import children, element, scalar, snapshot
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.model import AppObservation
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.request.observation import selection_target
@@ -19,8 +19,8 @@ from computer_use.native.contracts import Intent
 from computer_use.native.scopes import WorkingWindow
 from computer_use.session.events import set_observation_handler
 from computer_use.session.interfaces import WindowIdentity
-from regression.test_compat_d34_read_contracts import directory, setup, window
 
+from regression.test_compat_d34_read_contracts import directory, setup, window
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -50,7 +50,7 @@ def test_postwrite_snapshot_is_delivered_once_without_sleeping_for_business_chan
     events = []
     set_observation_handler(events.append)
     try:
-        result = asyncio.run(pipeline._collect(
+        result = asyncio.run(pipeline.collect_resolved(
             app, "tree", False, None, catalog, None, None,
             RelatedRead(original, (WindowIdentity.of(a),)),
         ))
@@ -90,8 +90,8 @@ def test_click_related_read_uses_exact_selected_item_or_falls_back(monkeypatch, 
         applications=None, source_directory=catalog, directory=catalog, tree=full, image=None,
         document=DisplayDocument.join(()), refs={}, windows={}, gaps=(), scope_confirmed=True,
     ))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=catalog))
-    result = asyncio.run(InterfaceReadPipeline(controller)._collect(
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=catalog))
+    result = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
         app, "tree", False, None, catalog, None, None,
         RelatedRead(target, (WindowIdentity.of(a),), selection_target=target),
     ))
@@ -99,7 +99,8 @@ def test_click_related_read_uses_exact_selected_item_or_falls_back(monkeypatch, 
     assert controller.reader.reader.read.call_args.kwargs["max_nodes"] == 4
     assert controller.reader.read.await_count == (0 if selected else 1)
     if selected:
-        assert "Selected item observed." in result.text
+        assert "AX scope: selected item only." in result.text
+        assert "(selected) selected file" in result.text
         assert controller.state(state.owners["A"]).query_target == root
         assert "selected file" in result.text
     if reasons:
@@ -136,10 +137,10 @@ def test_click_then_copy_checks_the_previous_selected_detail_within_its_own_wind
     }, None)
     controller.reader.reader.read = AsyncMock(return_value=detail)
     controller.reader.read = AsyncMock(side_effect=AssertionError("The host tree is unnecessary"))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=catalog))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=catalog))
     read = InterfaceReadPipeline(controller)
     known = (WindowIdentity.of(a), WindowIdentity.of(b))
-    asyncio.run(read._collect(
+    asyncio.run(read.collect_resolved(
         app, "tree", False, None, catalog, None, None, RelatedRead(target, known, selection_target=target),
     ))
 
@@ -148,10 +149,11 @@ def test_click_then_copy_checks_the_previous_selected_detail_within_its_own_wind
     selected = selection_target(copy, captured.query_snapshot, captured.query_target)
     assert selected == target
     assert selection_target(replace(copy, target=member_target(state, b)), captured.query_snapshot, root) is None
-    result = asyncio.run(read._collect(
+    result = asyncio.run(read.collect_resolved(
         app, "tree", False, None, catalog, None, None, RelatedRead(root, known, selection_target=selected),
     ))
-    assert "Selected item observed." in result.text
+    assert "AX scope: selected item only." in result.text
+    assert "(selected) selected file" in result.text
     assert [call.args for call in controller.reader.reader.read.await_args_list] == [(target,), (target,)]
     controller.reader.read.assert_not_awaited()
 
@@ -171,8 +173,8 @@ def test_return_collects_new_attached_focused_editor_without_rereading_host(monk
     }, "window")
     controller.reader.reader.read = AsyncMock(return_value=detail)
     controller.reader.read = AsyncMock(side_effect=AssertionError("The host tree is unnecessary"))
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=catalog))
-    result = asyncio.run(InterfaceReadPipeline(controller)._collect(
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=catalog))
+    result = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
         app, "tree", False, None, catalog, None, None,
         RelatedRead(root, (WindowIdentity.of(a),), seek_editor=True),
     ))

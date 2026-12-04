@@ -32,7 +32,9 @@ def scene(native_pointer_module):
     unit.directory = SimpleNamespace(surfaces={"surface": selected})
     unit.store = SimpleNamespace(get=lambda *_: SimpleNamespace(obj="target"), keep=lambda _, obj: obj, pins=set())
     unit.target = SimpleNamespace(validate_scope=Mock(), context=lambda *args: {"primitives": args[2], "input": {}})
-    unit.read_target = lambda *_: (current.object, None, (), "canvas", True, selected, native)
+    unit.read_target = lambda *_: module.ElementPointerTarget(
+        current.object, None, (), "canvas", True, selected, native
+    )
     unit.query_geometry = lambda *_args, **_kwargs: (((50, 60),), "frame", current.hit)
 
     def require_hit(*_):
@@ -48,7 +50,7 @@ def scene(native_pointer_module):
     target = {"surface": "surface", "node": "target"}
     contract = {"target": target, "within": (), "object": "target", "role": "canvas", "gesture": None}
     operation = SimpleNamespace(
-        intent={"kind": "click", "parameters": {}}, bind=Mock(), contract=Mock(return_value="id")
+        click_contract=None, intent={"kind": "click", "parameters": {}}, bind=Mock(), contract=Mock(return_value="id")
     )
     return SimpleNamespace(
         unit=unit,
@@ -74,7 +76,7 @@ def test_window_root_preserves_geometry_and_can_prepare_before_precise_hit(scene
     assert preparation == ["foreground"]
     scene.unit.desktop.activate.assert_called_once()
     assert scene.unit.guard(scene.operation, scene.contract, scene.ctx)[0] == ((50, 60),)
-    assert scene.contract["gesture"] == "frame"
+    assert scene.contract["gesture"] == ((50, 60) if kind == "click" else "frame")
 
 
 def test_root_hit_never_authorizes_dispatch_or_unrequested_activation(scene):

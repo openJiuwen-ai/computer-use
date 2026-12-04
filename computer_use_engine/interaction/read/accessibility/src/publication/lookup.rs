@@ -579,6 +579,31 @@ mod tests {
     }
 
     #[test]
+    fn empty_window_resolves_only_its_witnessed_branches() {
+        let nodes = r#"
+            {"node":"root","values":{"AXRole":"AXWindow"},"fieldStatus":{}},
+            {"node":"icon","values":{"AXRole":"AXButton","AXTitle":"Dismiss"},"fieldStatus":{}},
+            {"node":"poster","values":{"AXRole":"AXImage","AXTitle":"Poster"},"fieldStatus":{}},
+            {"node":"sibling_icon","values":{"AXRole":"AXButton","AXTitle":"Dismiss"},"fieldStatus":{}}
+        "#;
+        let edges = r#"
+            {"source":"root","property":"AXChildren","state":"complete","certainty":"confirmed","targets":[]},
+            {"source":"sibling","property":"window_content_branches","state":"complete","certainty":"confirmed","targets":["sibling_icon"]},
+            {"source":"root","property":"window_content_branches","state":"complete","certainty":"confirmed","targets":["poster","icon"]}
+        "#;
+        let path = [Condition { role: Some("window"), ..Condition::default() },
+                    Condition { role: Some("button"), name: Some("Dismiss"), ..Condition::default() }];
+        let snapshot = capture(nodes, edges);
+        assert_eq!(resolve(&snapshot, TARGET, &path, &[], || Ok::<_, ()>(())).unwrap(), "icon");
+
+        let unconfirmed = edges.replace(r#""confirmed","targets":["poster","icon"]"#,
+                                        r#""unknown","targets":["poster","icon"]"#);
+        let snapshot = capture(nodes, &unconfirmed);
+        assert!(matches!(resolve(&snapshot, TARGET, &path, &[], || Ok::<_, ()>(())),
+                         Err(Error::Failed { code: "element_not_found", .. })));
+    }
+
+    #[test]
     fn captured_lookup_propagates_the_original_checkpoint_error() {
         let snapshot = capture(
             r#"{"node":"root","values":{"AXRole":"AXWindow"},"fieldStatus":{}}"#,

@@ -154,6 +154,7 @@ async def test_cell_selection_preparation_reinspects_the_original_before_text(of
                 Knowledge.NO,
                 ("receiver",),
                 Knowledge.YES,
+                text_route="prepareOriginalEditor",
             )
             return replace(facts, primitives=(preparation,))
 
@@ -220,7 +221,12 @@ class WindowsTextStreamPort(TextEvidencePort):
 
     async def inspect(self, operation, target, timeout_ms, **options):
         facts = await super().inspect(operation, target, timeout_ms, **options)
-        return replace(facts, input=replace(facts.input, keyboard_surface=self.keyboard_surface))
+        # Older UIA drivers need an independent writable TextPattern sample to qualify these keys.
+        routes = tuple(
+            replace(route, text_route="legacyTextRange") if route.unit in ("key_sequence", "clipboard_paste") else route
+            for route in facts.primitives
+        )
+        return replace(facts, primitives=routes, input=replace(facts.input, keyboard_surface=self.keyboard_surface))
 
 
 @pytest.mark.anyio

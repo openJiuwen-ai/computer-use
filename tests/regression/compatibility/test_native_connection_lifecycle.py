@@ -333,12 +333,7 @@ def test_native_launch_preserves_driver_override_and_platform_transport(
     assert discover.call_count == int(not override and platform != "fixture-os")
 
 
-def test_native_driver_preserves_mapping_values_and_utf16_wire_escapes(tmp_path, monkeypatch):
-    from collections import UserDict
-
-    from contextvars import ContextVar
-
-    from computer_use.diagnostics import set_diagnostic_handler
+def test_native_driver_preserves_utf16_wire_escapes_and_validates_finish_shape(tmp_path, monkeypatch):
     from computer_use.native.connection import Connection
 
     monkeypatch.delenv("COMPUTER_USE_DEMO_FOREGROUND", raising=False)
@@ -365,35 +360,14 @@ with ledger.open("wb") as output:
         {"command": sys.executable, "args": ["-u", "-c", script, SESSION, str(ledger)]},
         allow_global_input=True,
     )
-    context = ContextVar("mapping-context")
-
-    class Mapping(UserDict):
-        def __iter__(self):
-            assert context.get() == "owner"
-            assert asyncio.current_task() is owner
-            return super().__iter__()
-
-    owner = None
-    params = {"operation": "fixture", "plain": "🦀"}
-    mutable = {"operation": "fixture"}
-
     async def scenario():
-        nonlocal owner
-        owner = asyncio.current_task()
-        context.set("owner")
-        def edit(event):
-            if event["kind"] == "command_start":
-                event["params"]["mapping"] = Mapping({"\ud800": ["\udfff", 2.0, True], 3: "三"})
-
         try:
-            assert await session.request("finish", params, {"timeoutMs": 3000}) == {"cleanup": "complete"}
-            set_diagnostic_handler(edit)
-            assert await session.request("finish", mutable, {"timeoutMs": 3000}) == {"cleanup": "complete"}
+            for operation in ("🦀", "三\ud800"):
+                assert await session.request("finish", {"operation": operation}) == {"cleanup": "complete"}
             with pytest.raises(ComputerUseError) as invalid:
-                await session.request("finish", {**params, "bad": float("inf")}, {"timeoutMs": 3000})
-            assert invalid.value.detail.startswith("Out of range float values are not JSON compliant;")
+                await session.request("finish", {"operation": "fixture", "extra": "unrecognized"})
+            assert invalid.value.code == "invalid_request" and invalid.value.effect == "none"
         finally:
-            set_diagnostic_handler(None)
             if session.session_identity is not None:
                 session.close()
             await session.wait_closed()
@@ -401,6 +375,17 @@ with ledger.open("wb") as output:
     asyncio.run(scenario())
     raw = ledger.read_bytes().splitlines()
     assert len(raw) == 2
-    assert b'"plain":"\\ud83e\\udd80"' in raw[0]
-    assert b'"mapping":{"\\ud800":["\\udfff",2.0,true],"3":"\\u4e09"}' in raw[1]
-    assert json.loads(raw[1])["params"]["mapping"] == {"\ud800": ["\udfff", 2.0, True], "3": "三"}
+    assert b'"operation":"\\ud83e\\udd80"' in raw[0]
+    assert b'"operation":"\\u4e09\\ud800"' in raw[1]
+    assert [json.loads(line)["params"]["operation"] for line in raw] == ["🦀", "三\ud800"]
+
+
+def test_native_wire_serialization_preserves_nested_mapping_values():
+    from collections import UserDict
+
+    from computer_use.native.connection import _json
+
+    data = UserDict({"\ud800": ["\udfff", 2.0, True], 3: "三"})
+    assert json.loads(_json({"mapping": data})) == {"mapping": {"\ud800": ["\udfff", 2.0, True], "3": "三"}}
+    with pytest.raises(ValueError):
+        _json({"nonfinite": float("inf")})

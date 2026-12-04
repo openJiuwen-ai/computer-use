@@ -2,10 +2,12 @@
 
 """Check actual app pixels, stacking, idle retention, app switching and session teardown on macOS."""
 
+import argparse
 import asyncio
 import base64
 import json
 import plistlib
+import struct
 import subprocess
 import tempfile
 import time
@@ -153,7 +155,79 @@ async def verify(folder, fixture):
             await asyncio.wait_for(process.wait(), 8)
 
 
+async def verify_viewer(folder):
+    """Sample the shipped AppKit window, including a pixel in its transparent title bar."""
+    from computer_use_agent.cli.macos_preview import viewer_binary
+    from computer_use_mcp.preview import PreviewStream
+
+    source = Path(__file__).with_name("fixtures") / "AgentPreviewWindowProbe.swift"
+    probe = folder / "window-probe"
+    compile_probe = await asyncio.create_subprocess_exec("swiftc", "-parse-as-library", source, "-o", probe)
+    assert await compile_probe.wait() == 0
+
+    async def inspect(*args):
+        proc = await asyncio.create_subprocess_exec(probe, *args, stdout=asyncio.subprocess.PIPE)
+        output, _ = await proc.communicate()
+        assert proc.returncode == 0
+        return json.loads(output)
+
+    demand = []
+    stream = PreviewStream(demand.append)
+    stream.select("fixture")
+    viewer = await asyncio.create_subprocess_exec(await viewer_binary(folder), stdin=asyncio.subprocess.PIPE)
+    writer = None
+    try:
+        viewer.stdin.write((await stream.local_url() + "\n").encode())
+        await viewer.stdin.drain()
+        async with asyncio.timeout(12):
+            while not ((window := await inspect(str(viewer.pid))) and demand):
+                await asyncio.sleep(0.1)
+        assert window["buttons"] == [True] * 3 and window["layer"] == 0, window
+        assert window["front"] != viewer.pid, window
+        size = window["width"], window["height"]
+        image = BytesIO()
+        Image.new("RGB", size, "magenta").save(image, format="JPEG")
+        data = image.getvalue()
+        output = demand[-1]
+        _, writer = await asyncio.open_connection("127.0.0.1", output["port"])
+        writer.write(output["key"].encode() + b"\n" + base64.b64encode(b"Preview fixture") + b"\n")
+        writer.write(struct.pack(">I", len(data)) + data)
+        await writer.drain()
+        async with asyncio.timeout(12):
+            while True:
+                window = await inspect(str(viewer.pid), "--pixels")
+                if all(r > 190 and g < 70 and b > 190 for r, g, b, _ in window["pixels"]):
+                    assert window["front"] != viewer.pid, window
+                    break
+                await asyncio.sleep(0.15)
+        stream.select(None)
+        async with asyncio.timeout(8):
+            while True:
+                window = await inspect(str(viewer.pid), "--pixels")
+                if all(min(r, b) - g < 70 for r, g, b, _ in window["pixels"]):
+                    break
+                await asyncio.sleep(0.15)
+    finally:
+        viewer.stdin.close()
+        await viewer.stdin.wait_closed()
+        try:
+            assert await asyncio.wait_for(viewer.wait(), 5) == 0
+        finally:
+            if viewer.returncode is None:
+                viewer.kill()
+                await viewer.wait()
+            if writer:
+                writer.close()
+                await writer.wait_closed()
+            await stream.close()
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--viewer", action="store_true", help="Also exercise the optional native reference CLI viewer")
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cua-window-preview-") as tmp:
         folder = Path(tmp)
+        if options.viewer:
+            asyncio.run(verify_viewer(folder))
         asyncio.run(verify(folder, build_fixture(folder)))

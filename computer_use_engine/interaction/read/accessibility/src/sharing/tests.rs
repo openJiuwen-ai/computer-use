@@ -21,18 +21,25 @@ fn projection(root: Value, references: &[&str]) -> Projection {
 fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     let help = "Explain the full context for this selected operation and retain the exact native object identity";
     let action = "AXDetailedSourceSpecificOperation";
+    let actions = |key, extra| {
+        let mut actions = vec![map([(key, value(action)), ("kind", value("custom"))])];
+        if extra {
+            actions.insert(0, map([(key, value("AXOtherMenu")), ("kind", value("custom"))]));
+        }
+        Value::Seq(actions)
+    };
     let button = |reference: &str, name: &str| map([
         ("ref", value(reference)), ("role", value("button")), ("name", value(name)),
         ("help", value(help)), ("children", Value::Seq(Vec::new())),
-        ("actions", Value::Seq(vec![map([("name", value(action)), ("kind", value("custom"))])])),
+        ("actions", actions("name", reference == "3")),
     ]);
     let projection = projection(map([
         ("ref", value("1")), ("role", value("window")),
         ("children", Value::Seq(vec![button("2", "One"), button("3", "Two")])),
     ]), &["1", "2", "3"]);
-    let native_button = || map([
+    let native_button = |extra| map([
         ("help", value(help)),
-        ("actions", Value::Seq(vec![map([("key", value(action)), ("kind", value("custom"))])])),
+        ("actions", actions("key", extra)),
     ]);
     let fact = |token: &str| map([
         ("node", value(token)), ("actions", map([("state", value("complete"))])),
@@ -42,7 +49,7 @@ fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     let mut snapshot = FactSnapshot {
         observation: map([
             ("session", value("session")), ("id", value("capture")),
-            ("nodes", map([("root", map([])), ("one", native_button()), ("two", native_button())])),
+            ("nodes", map([("root", map([])), ("one", native_button(false)), ("two", native_button(true))])),
             ("issues", Value::Seq(Vec::new())),
         ]),
         facts: map([("nodes", Value::Seq(vec![fact("one"), fact("two")]))]),
@@ -68,8 +75,8 @@ fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     assert_eq!(declaration.fields[0].source_slots[1].1.facts[0].key.source, NodeId(2));
     assert!(declaration.actions.is_empty());
     assert!(result.omitted_actions.is_empty());
-    assert_eq!(atoms.atoms[&NodeId(1)].actions[0].source, NodeId(1));
-    assert_eq!(atoms.atoms[&NodeId(2)].actions[0].source, NodeId(2));
+    assert_eq!(atoms.atoms[&NodeId(1)].actions[0].name, action);
+    assert_eq!(atoms.atoms[&NodeId(2)].actions[0].name, "AXOtherMenu");
 
     *snapshot.observation.get_mut("issues").unwrap() = json(r#"[
         {"path":["nodes","one","actions",0,"description"],"state":"unsupported","detail":"one-sided evidence"}

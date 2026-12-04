@@ -67,7 +67,7 @@ def test_windowless_app_publishes_its_own_content_and_exact_element_refs():
     port.directory, port.nodes = roots, nodes
     launch = MappingProxyType({"detail": "Started the selected application."})
     result = asyncio.run(
-        InterfaceReadPipeline(controller)._collect(app, "both", False, None, current, launch, None, None)
+        InterfaceReadPipeline(controller).collect_resolved(app, "both", False, None, current, launch, None, None)
     )
     assert "Owned item" in str(result)
     assert "Started the selected application." in str(result)

@@ -169,7 +169,7 @@ def test_public_window_member_uses_bounded_fixed_image_branch(monkeypatch):
     controller = SimpleNamespace(port=port, reader=SimpleNamespace(images=images))
     ui = SimpleNamespace(_instance=SimpleNamespace(directory={"session": "session"}))
     item = dict(instance=TARGET.instance, window="A", surface=TARGET.surface, node=TARGET.node)
-    result = asyncio.run(InterfaceReadPipeline(controller).member(ui, item, "image"))
+    result = asyncio.run(InterfaceReadPipeline(controller).windows.member(ui, item, "image"))
     assert result.target == TARGET and result.image is image and not result.gaps
     assert len(port.opened) == 2
     wait.assert_awaited_once()
@@ -185,7 +185,7 @@ def test_member_preserves_successful_tree_when_image_budget_expires(monkeypatch)
     controller = SimpleNamespace(port=port, reader=reader)
     ui = SimpleNamespace(_instance=SimpleNamespace(directory={"session": "session"}))
     item = dict(instance=TARGET.instance, window="A", surface=TARGET.surface, node=TARGET.node)
-    result = asyncio.run(InterfaceReadPipeline(controller).member(ui, item, "both"))
+    result = asyncio.run(InterfaceReadPipeline(controller).windows.member(ui, item, "both"))
     assert result.tree is tree and result.image is None
     assert len(result.gaps) == 1 and "pixel deadline" in result.gaps[0].detail
     assert len(port.opened) == 1 and not port.calls.retired

@@ -166,16 +166,16 @@ pub(crate) fn plan<'a, B: Copy + Eq + Hash + 'a>(
 mod tests {
     use super::*;
 
-    fn node(reference: &str, role: &str, children: Vec<Value>, empty_page: bool) -> Value {
+    fn node(reference: &str, role: &str, children: Vec<Value>, inspected: Option<i64>) -> Value {
         let mut data = vec![
             ("ref".to_owned(), Value::Text(reference.to_owned())),
             ("role".to_owned(), Value::Text(role.to_owned())),
             ("children".to_owned(), Value::Seq(children)),
         ];
-        if empty_page {
+        if let Some(inspected) = inspected {
             data.extend([
                 ("childrenStart".to_owned(), Value::Int(0)),
-                ("childrenEnd".to_owned(), Value::Int(0)),
+                ("childrenEnd".to_owned(), Value::Int(inspected)),
                 ("childCount".to_owned(), Value::Int(20)),
                 ("partialReason".to_owned(), Value::Text("gap".to_owned())),
             ]);
@@ -187,10 +187,10 @@ mod tests {
     fn nearest_common_ancestor_receives_equivalent_hints_without_menu_boundary_leaks() {
         let aliases = (0..4).map(|id| (id.to_string(), NodeId(id))).collect();
         let source = Projection::prepare(node("0", "window", vec![
-            node("1", "menuItem", vec![], true),
-            node("2", "menuItem", vec![], true),
-            node("3", "menuBarItem", vec![], true),
-        ], false), &aliases, Default::default()).unwrap();
+            node("1", "menuItem", vec![], Some(0)),
+            node("2", "menuItem", vec![], Some(0)),
+            node("3", "menuBarItem", vec![], Some(0)),
+        ], None), &aliases, Default::default()).unwrap();
         let refs = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
         let blocks = [1, 2, 3];
         let atoms = crate::render::atoms::plan_atoms(&source, &Default::default()).unwrap();
@@ -205,5 +205,26 @@ mod tests {
         assert_eq!(plan.by_block[0].0, 0);
         assert_eq!(plan.by_block[0].1[0].refs, [NodeId(1), NodeId(2)]);
         assert_eq!(plan.omitted_refs, HashSet::from([NodeId(1), NodeId(2)]));
+    }
+
+    #[test]
+    fn groups_equal_coverage_with_unavailable_native_slots() {
+        let aliases = (0..4).map(|id| (id.to_string(), NodeId(id))).collect();
+        let source = Projection::prepare(node("0", "window", vec![
+            node("1", "group", vec![], Some(20)),
+            node("2", "group", vec![], Some(20)),
+            node("3", "group", vec![], Some(1)),
+        ], None), &aliases, Default::default()).unwrap();
+        let refs = [NodeId(0), NodeId(1), NodeId(2), NodeId(3)];
+        let children = [1, 2, 3];
+        let atoms = crate::render::atoms::plan_atoms(&source, &Default::default()).unwrap();
+        let result = plan(&source, &atoms, &[0], &refs, |id| {
+            refs.get(id).map(|reference| CoverageBlock {
+                primary: Some(*reference),
+                source_refs: std::slice::from_ref(reference),
+                children: if id == 0 { &children } else { &[] },
+            })
+        }).unwrap();
+        assert_eq!(result.omitted_refs, HashSet::from([NodeId(1), NodeId(2)]));
     }
 }

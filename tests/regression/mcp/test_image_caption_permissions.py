@@ -59,4 +59,4 @@ async def test_stdio_image_captions_reflect_global_input_permission(tmp_path, al
         assert "Window reference: 9" in window
         assert "Image point: p = computer.app('fixture').point((x, y))" in window
         assert "App click: computer.app('fixture').click(at=p)" in window
-        assert ("Global click (explicit): computer.click(target=p)" in window) is allowed
+        assert ("Global click: computer.click(target=p)" in window) is allowed

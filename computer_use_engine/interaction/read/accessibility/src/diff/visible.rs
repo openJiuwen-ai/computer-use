@@ -239,3 +239,32 @@ pub(crate) fn prepare(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunks_reconstruct_the_entire_current_sequence_even_with_duplicate_headings() {
+        // Exhaust every pair of sequences up to length four, including empty
+        // windows, rotations, mixed insert/delete, and repeated identical rows.
+        let mut samples = vec![Vec::new()];
+        for len in 1..=4 {
+            for mask in 0..3usize.pow(len) {
+                let rows = (0..len).map(|i| (mask / 3usize.pow(i) % 3).to_string()).collect();
+                samples.push(rows);
+            }
+        }
+        for before in &samples {
+            for after in &samples {
+                let mut replay = before.clone();
+                let hunks = between(before, after);
+                assert_eq!(hunks.is_empty(), before == after);
+                for h in hunks.into_iter().rev() {
+                    replay.splice(h.previous, after[h.current].iter().cloned());
+                }
+                assert_eq!(&replay, after);
+            }
+        }
+    }
+}

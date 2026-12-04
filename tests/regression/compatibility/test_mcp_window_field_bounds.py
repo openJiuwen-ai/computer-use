@@ -168,8 +168,8 @@ def captured_windows_field(x):
         "session": "session",
         "roots": ["root"],
         "nodes": [
-            node("root", "ControlType.Window", dict(x=0, y=0, width=900, height=700), "RawViewChildren", "field"),
-            node("field", "ControlType.Edit", dict(x=x, y=200, width=120, height=22), "RawViewParent", "root"),
+            node("root", "ControlType.Window", {"x": 0, "y": 0, "width": 900, "height": 700}, "RawViewChildren", "field"),
+            node("field", "ControlType.Edit", {"x": x, "y": 200, "width": 120, "height": 22}, "RawViewParent", "root"),
         ],
         "read": {"intervalNs": [1, 2], "details": [["surface", value("surface")], ["observation_id", value("capture")]]},
     }
@@ -233,7 +233,7 @@ def test_outside_bounds_clue_is_shown_on_the_exact_field(native_read):
     assert CLUE in row, row
 
 
-def test_windows_off_frame_field_keeps_its_existing_diff_without_macos_clue(native_read):
+def test_windows_off_frame_field_reports_changed_bounds_once(native_read):
     source, aliases = Record(), DisplayReferences("session")
     inside = delivery(native_read, captured_windows_field(100), source, aliases)
     outside = delivery(native_read, captured_windows_field(-150), source, aliases)
@@ -245,7 +245,11 @@ def test_windows_off_frame_field_keeps_its_existing_diff_without_macos_clue(nati
         presenter.delivered(inside)
         diff = presenter.text(outside)
         assert "Tree: diff" in diff
-        assert f"~\t{reference} text field" in diff and CLUE not in diff
+        field = f"\t{reference} text field"
+        assert next(s for s in inside["document"].text.splitlines() if s.startswith(field)) == next(
+            s for s in outside["document"].text.splitlines() if s.startswith(field)
+        )
+        assert f"outside: {reference}" in diff and field not in diff and CLUE not in diff
     finally:
         presenter.close()
 

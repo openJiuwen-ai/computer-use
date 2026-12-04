@@ -112,3 +112,70 @@ pub(crate) fn added_recovery_child<'a>(
         && has_recovery_parent(after, child, parent))
     .then_some(child)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::FactSnapshot;
+    use super::{added_recovery_child, has_recovery_parent, recovery_parent};
+    use crate::wire::decode_json;
+
+    fn capture(children: &str, state: &str, other_old_node: bool, parent: &str) -> FactSnapshot {
+        let old_node = if other_old_node {
+            r#", "new": {"role":"group"}"#
+        } else {
+            ""
+        };
+        let total = children.split(',').count();
+        let observation = format!(
+            r#"{{
+            "nodes": {{
+                "web": {{"role":"web_area"}},
+                "click": {{"role":"link"}},
+                "peer": {{"role":"group"}}{old_node}
+            }}
+        }}"#
+        );
+        let facts = format!(
+            r#"{{"relations":[
+            {{"source":"web","kind":"children","state":"{state}","certainty":"confirmed",
+              "total":{total},"offset":0,"targets":[{children}]}},
+            {{"source":"click","kind":"parent","state":"complete","certainty":"confirmed",
+              "total":1,"offset":0,"targets":["web"]}},
+            {{"source":"new","kind":"parent","state":"complete","certainty":"confirmed",
+              "total":1,"offset":0,"targets":["{parent}"]}}
+        ]}}"#
+        );
+        FactSnapshot {
+            observation: decode_json(observation.as_bytes()).unwrap(),
+            facts: decode_json(facts.as_bytes()).unwrap(),
+            metadata: crate::value::Value::Null,
+            query: crate::value::Value::Null,
+        }
+    }
+
+    #[test]
+    fn recovery_requires_proved_web_area_and_one_new_ordered_child() {
+        let old = capture(r#""click","peer""#, "complete", false, "web");
+        let after = capture(r#""click","new","peer""#, "complete", true, "web");
+        assert_eq!(recovery_parent(&old, "click"), Some("web"));
+        assert_eq!(added_recovery_child(&old, &after, "web"), Some("new"));
+        assert!(has_recovery_parent(&after, "new", "web"));
+        assert!(!has_recovery_parent(&after, "new", "peer"));
+        assert!(!has_recovery_parent(&old, "new", "web"));
+
+        for (targets, state, parent) in [
+            (r#""peer","new","click""#, "complete", "web"),
+            (r#""click","peer","new""#, "partial", "web"),
+            (r#""click","peer","new""#, "complete", "peer"),
+            (r#""click","peer","new","other""#, "complete", "web"),
+            (r#""click","click","new""#, "complete", "web"),
+        ] {
+            let after = capture(targets, state, true, parent);
+            assert_eq!(added_recovery_child(&old, &after, "web"), None);
+        }
+        let prior_elsewhere = capture(r#""click","peer""#, "complete", true, "web");
+        assert_eq!(added_recovery_child(&prior_elsewhere, &after, "web"), None);
+        let incomplete = capture(r#""click","peer""#, "partial", false, "web");
+        assert_eq!(recovery_parent(&incomplete, "click"), None);
+    }
+}

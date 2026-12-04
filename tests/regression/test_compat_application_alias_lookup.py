@@ -6,20 +6,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from compat_application_fixtures import directory, ref, setup, surface
+from compat_read_fixtures import snapshot as captured_snapshot
 from computer_use.client.computer import computer_for_controller
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.scope import window_scope
 from computer_use.interaction.query.instances.scope import adopt, display_selection
-from computer_use.interaction.read.views.pipeline import WindowPart, remember
+from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
+from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.publication import publish
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
 from computer_use.native.contracts import Binding
 from computer_use.session.events import observation_delivered, set_observation_handler
 from computer_use.session.interfaces import SurfaceOwner, WindowIdentity
 from computer_use.session.state import AppState
-from compat_application_fixtures import directory, ref, setup, surface
-from compat_read_fixtures import snapshot as captured_snapshot
-from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
-from computer_use.interaction.read.presentation.document import DisplayDocument
 
 
 def observed_query_roots(controller, app):

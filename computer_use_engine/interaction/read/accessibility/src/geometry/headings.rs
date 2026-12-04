@@ -146,3 +146,48 @@ pub(crate) fn discover<'a>(
     }
     agreed.iter().any(Option::is_some).then_some(agreed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duplicated_heading_only_removes_its_column_claim() {
+        let rect = |x, y, width| Box {
+            space: "doc".into(),
+            x,
+            y,
+            width,
+            height: 10.,
+        };
+        let bounds = [
+            rect(0., 0., 30.),
+            rect(30., 0., 30.),
+            rect(60., 0., 30.),
+            rect(30., 0., 30.),
+            rect(0., 15., 90.),
+        ];
+        let mut headers: Vec<_> = bounds.iter().enumerate().map(|(i, b)| (NodeId(12 - i), b)).collect();
+        let cells = [
+            [rect(0., 22., 30.), rect(30., 22., 30.), rect(60., 22., 30.)],
+            [rect(0., 42., 30.), rect(30., 42., 30.), rect(60., 42., 30.)],
+        ];
+        let rows = [rect(0., 22., 90.), rect(0., 42., 90.)];
+        let data: Vec<_> = rows
+            .iter()
+            .zip(&cells)
+            .map(|(bounds, cells)| MeasuredRow {
+                bounds,
+                cells: cells.iter().map(Some).collect(),
+            })
+            .collect();
+        for _ in 0..2 {
+            let chosen = discover(&headers, &data, 32.).unwrap();
+            assert_eq!(
+                chosen.iter().map(|h| h.map(|h| h.0)).collect::<Vec<_>>(),
+                [Some(NodeId(12)), None, Some(NodeId(10))]
+            );
+            assert!(data.iter().all(|r| correspondence(r, &chosen)));
+            headers.reverse();
+        }
+    }
+}

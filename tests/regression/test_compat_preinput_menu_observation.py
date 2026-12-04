@@ -12,18 +12,25 @@ from unittest.mock import AsyncMock
 import pytest
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ActOnElement
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.numbering.references import DisplayReferences
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.write.engine import Engine
 from computer_use.native.contracts import (
-    Channel, Cleanup, Facts, HostPolicy, InputContext, Intent, Knowledge, OpenedOperation, Primitive,
+    Channel,
+    Facts,
+    HostPolicy,
+    InputContext,
+    Intent,
+    Knowledge,
+    Primitive,
 )
-from computer_use.native.lifecycle import CallLifecycle
-from computer_use.native.transport import decode_step_result
+from computer_use.native.transport import ConnectionPort, decode_binding, decode_step_result
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
+
 from regression.test_compat_d34_read_contracts import setup
 from regression.test_compat_dynamic_observation import tree
 
@@ -75,8 +82,10 @@ def test_failed_menu_uses_the_actual_preinput_directory_without_an_extra_query(s
                 tree=tree(item, "Recorded member", references) if item["node"] is not None else None,
             )
 
-        read_pipeline.member = member
-        monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", AsyncMock(return_value=after))
+        read_pipeline.windows.member = member
+        monkeypatch.setattr(
+            "computer_use.interaction.read.views.window_collection.refresh", AsyncMock(return_value=after)
+        )
 
     async def read(owner, view, full, menu_path, *, related):
         permitted = {item["window"]: item for item in after["surfaces"]}
@@ -85,7 +94,7 @@ def test_failed_menu_uses_the_actual_preinput_directory_without_an_extra_query(s
         seen.append((related.new_windows(after), plan.next()))
         if scenario == "new-peer":
             adopt(controller, app, after)
-            return await read_pipeline._collect(owner, view, full, menu_path, after, None, None, related)
+            return await read_pipeline.collect_resolved(owner, view, full, menu_path, after, None, None, related)
         return None  # No further native collection is needed for the planner-only cases.
 
     controller.interfaces.read = AsyncMock(side_effect=read)
@@ -106,7 +115,7 @@ def test_failed_menu_uses_the_actual_preinput_directory_without_an_extra_query(s
     if scenario in ("replaced-origin", "missing-root", "unproved-menu"):
         assert work[0] != original_identity
     else:
-        assert work == (original_identity, "tree")
+        assert work == (original_identity, "tree", False)
     if scenario == "new-peer":
         assert members_read[0] == (original_identity, "tree", 2000)
         assert [identity.window for identity, _, _ in members_read].count("0") == 1
@@ -119,26 +128,32 @@ def test_failed_menu_uses_the_actual_preinput_directory_without_an_extra_query(s
     controller.interfaces.read.assert_awaited_once()
 
 
-def test_recorded_unknown_ax_receipt_carries_its_invoked_target():
-    recorded = decode_step_result(json.loads(FIXTURE.read_text())["33"])
-    route = Primitive("unit", "native_action", Channel.OBJECT, Knowledge.YES, Knowledge.YES,
-                      background_preparation=Knowledge.YES, action="AXShowMenu")
-    offered = Facts(recorded.target, "facts", "target", Knowledge.YES, Knowledge.YES, Knowledge.YES,
-                    (), (route,), InputContext(), platform="macos", native_role="AXButton", actions_complete=True)
-    port = SimpleNamespace(
-        policy=HostPolicy(),
-        begin=AsyncMock(return_value=OpenedOperation("operation", recorded.target)),
-        inspect=AsyncMock(return_value=offered),
-        execute=AsyncMock(return_value=recorded),
-        finish=AsyncMock(return_value=Cleanup.COMPLETE),
+@pytest.mark.parametrize("complete_impact", [True, False])
+def test_legacy_menu_receipt_keeps_its_original_invoked_target_when_proved(complete_impact):
+    receipt = json.loads(FIXTURE.read_text())["33"]
+    if not complete_impact:
+        receipt["impact"]["coverage"] = "partial"
+    target = decode_binding(receipt["target"])
+    route = Primitive(
+        "unit", "native_action", Channel.OBJECT, Knowledge.YES, Knowledge.YES,
+        background_preparation=Knowledge.YES, action="AXShowMenu",
     )
-    port.calls = CallLifecycle(port)
+    offered = Facts(
+        target, "facts", "target", Knowledge.YES, Knowledge.YES, Knowledge.YES, (), (route,),
+        InputContext(), platform="macos", native_role="AXButton", actions_complete=True,
+    )
+    connection = SimpleNamespace(
+        protocol_version=6, platform="macos", capabilities=(), session_identity=(1, target.session),
+        request=AsyncMock(side_effect=[
+            {"operation": "operation", "target": receipt["target"], "remainingMs": 5000},
+            receipt, {"cleanup": "complete"},
+        ]),
+    )
+    port = ConnectionPort(connection, HostPolicy())
+    port.inspect = AsyncMock(return_value=offered)
 
-    async def run():
-        with pytest.raises(ComputerUseError) as caught:
-            await Engine(port).execute(Intent("openMenu", {}), recorded.target)
-        assert caught.value._invoked_menu_target == recorded.target
-        assert caught.value.effect == "possible"
-
-    asyncio.run(run())
-    port.execute.assert_awaited_once()
+    with pytest.raises(ComputerUseError) as caught:
+        asyncio.run(Engine(port).execute(Intent("openMenu", {}), target))
+    assert caught.value._invoked_menu_target == (target if complete_impact else None)
+    assert caught.value.effect == "possible"
+    assert [call.args[0] for call in connection.request.await_args_list] == ["begin", "execute", "finish"]

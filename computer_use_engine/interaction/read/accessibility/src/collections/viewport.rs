@@ -82,9 +82,8 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
         .filter(|bounds| frame.contains(bounds))
         .map(|bounds| bounds.bottom())
         .reduce(f64::min)?;
-    // A complete declaration (including an empty one) owns membership. Some
-    // providers publish only an unsupported placeholder. In that case the
-    // repeated indexed rows below can establish a header strip on their own.
+    // Geometry places declared headers. When the relation is unavailable,
+    // only a native header role establishes the meaning of a viewport sibling.
     let declared = source.relation_targets(reference, "column_headers", false)
         .map(|targets| targets.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
     if declared.is_none() && native.get("relations").and_then(Value::as_map).is_some_and(|relations| {
@@ -101,11 +100,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             let area = geometry.get(&id)?;
             let eligible = match &declared {
                 Some(members) => source.original_tokens.get(&id).is_some_and(|token| members.contains(token)),
-                None => match text(source.native_node(id)?, "role") {
-                    Some("column_header") => source.clean(id, &["role"]),
-                    Some("button" | "static_text" | "group") => source.clean(id, &["role"]) && header_text(source, id).is_some(),
-                    _ => false,
-                },
+                None => text(source.native_node(id)?, "role") == Some("column_header") && source.clean(id, &["role"]),
             };
             (eligible
                 && frame.contains(area)
@@ -138,11 +133,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             }
         }
     }
-    let typed: Vec<_> = candidates.iter().copied().filter(|(id, _)| {
-        declared.is_none() && source.native_node(*id).and_then(|node| text(node, "role")) == Some("column_header")
-    }).collect();
-    let strip = discover(&typed, &measured, first_row_bottom)
-        .or_else(|| discover(&candidates, &measured, first_row_bottom))?;
+    let strip = discover(&candidates, &measured, first_row_bottom)?;
     let header_bottom = strip.iter().flatten().map(|h| h.1.bottom()).reduce(f64::max)?;
     let mut projected = Vec::new();
     let mut selected = HashSet::new();

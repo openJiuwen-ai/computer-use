@@ -23,11 +23,12 @@ from computer_use.client.host import (
 from computer_use.client.images import image_delivery_epoch, image_delivery_required, register_image
 from computer_use.errors import ComputerUseError
 from computer_use.identity import Record, freeze
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import HostPolicy
 from computer_use.native.transport import ConnectionPort
 from computer_use.protocol.png import PNG, png_size
@@ -43,6 +44,7 @@ from computer_use.session.observation import (
 from computer_use_mcp.image_delivery import prepare_image, project_document
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
+
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
 from regression.test_compat_d34_read_contracts import directory, setup, window
 
@@ -202,7 +204,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         result = await self.execute("obs = read()")
         image = next(block for block in result["content"] if block["type"] == "image")
         caption = image["_meta"]["computer-use"]["caption"]
-        self.assertIn("Coordinate space: displayed image pixels.", caption)
+        self.assertIn("Displayed pixels from top-left (x right, y down).", caption)
         self.assertIn("Image point: p = computer.point((x, y))", caption)
         self.assertIn("Global click: computer.click(target=p)", caption)
         self.assertNotIn("coordinate target=Computer", caption)
@@ -241,7 +243,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
             ui._anchor = member["window"]
             computer = computer_for_controller(controller)
         pipeline = InterfaceReadPipeline(controller)
-        pipeline.member = AsyncMock(
+        pipeline.windows.member = AsyncMock(
             return_value=WindowPart(
                 member_target(state, member),
                 gaps=(ObservationGap("image", "observation_unavailable", "window capture failed"),),
@@ -262,7 +264,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.task_namespace.update(
             computer=computer,
             read_window=lambda: self.runtime.executor.run(
-                lambda: pipeline._collect(ui, "both", False, None, catalog, None, None, None)
+                lambda: pipeline.collect_resolved(ui, "both", False, None, catalog, None, None, None)
             ),
             retain_point=points.append,
         )

@@ -114,7 +114,6 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
         text = "\n".join(block["text"] for block in result["content"])
         self.assertEqual(text.count("Action [dispatched]"), 1)
         self.assertIn("Related observation [unavailable]", text)
-        self.assertIn("Action: dispatched", text)
         self.assertNotIn("do not replay", text)
         self.assertNotIn("Choose a current instance", text)
         self.assertIn("Original window: closed", text)
@@ -229,8 +228,9 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(failure.effect, effect)
                 if distinguished:
                     self.assertLess(text.index(requested), text.index("Effect: possible"))
-                    self.assertIn("Attempt 1: input=notDispatched; cleanup=complete.", text)
-                    self.assertIn("Preparation: refresh selected menu branch; close prepared menu", text)
+                    entry, = result["_meta"]["computer-use"]["failure"]["impact"]["attempts"]
+                    self.assertEqual((entry["dispatch"], entry["cleanup"]), ("notDispatched", "complete"))
+                    self.assertEqual(tuple(entry["preparation"]), attempt["preparation"])
 
     async def test_closed_window_reports_proven_no_input_and_preserves_preparation(self):
         actual = {
@@ -288,9 +288,10 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Related window still available", text)
                 self.assertIn("Effect: possible", text)
                 self.assertEqual("Requested input: not dispatched." in text, confirmed)
-                self.assertEqual("Original window: closed." in text, confirmed)
+                self.assertEqual("Original window: closed." in text, lifecycle == "closed")
                 if confirmed:
-                    self.assertIn("Preparation: foreground window activation", text)
+                    entry, = result["_meta"]["computer-use"]["failure"]["impact"]["attempts"]
+                    self.assertEqual(tuple(entry["preparation"]), ("foreground window activation",))
                     self.assertIn("Foreground changed: yes", text)
                     self.assertIn("Foreground restoration: restored", text)
 

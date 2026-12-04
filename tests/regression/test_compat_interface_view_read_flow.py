@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.read.views import observation_preparation, pipeline as views
+from computer_use.interaction.read.views import macos_content, windows_content
+from computer_use.interaction.read.views import pipeline as views
 from computer_use.native.contracts import Binding
 
 ORIGINAL = Binding("session", "instance", "window", "surface")
@@ -23,22 +24,22 @@ def stale_target():
 @pytest.mark.parametrize("foreground", [False, True])
 def test_interface_read_prepares_the_refreshed_fixed_target_in_the_caller(monkeypatch, foreground):
     log = []
-    source, fresh = {"platform": "macos"}, {"platform": "macos", "sample": "fresh"}
+    source, fresh = {"platform": "windows"}, {"platform": "windows", "sample": "fresh"}
     first, receipt, result = object(), {}, object()
     member = {"surface": "surface"}
     new_instance = SimpleNamespace(anchor=None)
     ui = SimpleNamespace(_instance=object(), _anchor="window", _strict_window=True)
-    controller = SimpleNamespace(port=object())
+    controller = SimpleNamespace(port=object(), transport=SimpleNamespace(platform="windows"))
     reader = views.InterfaceReadPipeline(controller)
 
     async def check():
         caller = asyncio.current_task()
         menu_path, callback = ["File"], object()
 
-        async def resolve(actual_controller, handle, view, *, allow_windows_launch=False):
+        async def resolve(actual_controller, handle, view, *, lookup_installed=False):
             assert asyncio.current_task() is caller
             assert actual_controller is controller and handle is ui and view == "both"
-            assert allow_windows_launch is False
+            assert lookup_installed is False
             if not log:
                 log.append("resolve")
                 ui._instance = new_instance
@@ -60,7 +61,7 @@ def test_interface_read_prepares_the_refreshed_fixed_target_in_the_caller(monkey
             log.append("prepare")
             return receipt
 
-        async def collect(handle, view, full, menu, directory, initial, preparation, related, on_observation):
+        async def collect(handle, view, full, menu, directory, initial, preparation, related, on_observation, **flags):
             assert asyncio.current_task() is caller and sys.exception() is None
             assert handle is ui and view == "both" and full is True
             assert menu is menu_path and related is None and on_observation is callback
@@ -72,12 +73,13 @@ def test_interface_read_prepares_the_refreshed_fixed_target_in_the_caller(monkey
             return result
 
         monkeypatch.setattr(views, "resolve", resolve)
-        monkeypatch.setattr(observation_preparation, "resolve", resolve)
-        monkeypatch.setattr(views, "allowed", lambda _ui: {"window": member})
-        monkeypatch.setattr(views, "select_surface", select)
-        monkeypatch.setattr(views, "member_target", member_target)
-        monkeypatch.setattr(views, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare))
-        reader._collect = collect
+        monkeypatch.setattr(windows_content, "allowed", lambda _ui: {"window": member})
+        monkeypatch.setattr(windows_content, "select_surface", select)
+        monkeypatch.setattr(windows_content, "member_target", member_target)
+        monkeypatch.setattr(
+            windows_content, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
+        )
+        reader.collect_resolved = collect
         assert await reader.run(ui, "both", True, menu_path, allow_foreground=foreground, on_observation=callback) is result
         assert log == (["resolve", "select", "prepare", "recheck", "collect"] if foreground else ["resolve", "collect"])
 
@@ -96,7 +98,7 @@ def test_stale_close_family_does_not_chain_a_swallowed_metadata_timeout(monkeypa
     async def check():
         caller = asyncio.current_task()
 
-        async def resolve(*_, allow_windows_launch=False):
+        async def resolve(*_, lookup_installed=False):
             raise original_error
 
         async def applications(*, include_ended):
@@ -112,13 +114,12 @@ def test_stale_close_family_does_not_chain_a_swallowed_metadata_timeout(monkeypa
             return False
 
         controller = SimpleNamespace(
-            transport=SimpleNamespace(session="session"),
+            transport=SimpleNamespace(session="session", platform="macos"),
             interfaces=SimpleNamespace(windows=SimpleNamespace(application_ended=ended)),
             reader=SimpleNamespace(directory=SimpleNamespace(applications=applications)),
         )
         monkeypatch.setattr(views, "resolve", resolve)
-        monkeypatch.setattr(observation_preparation, "resolve", resolve)
-        monkeypatch.setattr(views, "original_lifecycle", lambda *_: "unknown")
+        monkeypatch.setattr(macos_content, "original_lifecycle", lambda *_: "unknown")
         with pytest.raises(ComputerUseError) as raised:
             await views.InterfaceReadPipeline(controller).run(ui, "tree", False, None, related=related)
         assert raised.value.code == "observation_incomplete"
@@ -136,13 +137,13 @@ def test_prepared_collect_can_replace_an_error_with_its_original_cause(monkeypat
     async def check():
         caller = asyncio.current_task()
 
-        async def resolve(*_, allow_windows_launch=False):
-            return {"platform": "macos"}, None
+        async def resolve(*_, lookup_installed=False):
+            return {"platform": "windows"}, None
 
         async def prepare(_):
             return receipt
 
-        async def collect(*_):
+        async def collect(*_, **_flags):
             raise original_error
 
         def annotate(error, preparation):
@@ -151,14 +152,17 @@ def test_prepared_collect_can_replace_an_error_with_its_original_cause(monkeypat
             return annotated_error
 
         monkeypatch.setattr(views, "resolve", resolve)
-        monkeypatch.setattr(observation_preparation, "resolve", resolve)
-        monkeypatch.setattr(views, "allowed", lambda _ui: {"window": member})
-        monkeypatch.setattr(views, "select_surface", lambda *_a, **_kw: SimpleNamespace(surface="surface"))
-        monkeypatch.setattr(views, "member_target", lambda *_: ORIGINAL)
-        monkeypatch.setattr(views, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare))
-        monkeypatch.setattr(views, "annotate_preparation_failure", annotate)
-        reader = views.InterfaceReadPipeline(SimpleNamespace(port=object()))
-        reader._collect = collect
+        monkeypatch.setattr(windows_content, "allowed", lambda _ui: {"window": member})
+        monkeypatch.setattr(windows_content, "select_surface", lambda *_a, **_kw: SimpleNamespace(surface="surface"))
+        monkeypatch.setattr(windows_content, "member_target", lambda *_: ORIGINAL)
+        monkeypatch.setattr(
+            windows_content, "ObservationPreparationPipeline", lambda _port: SimpleNamespace(arun=prepare)
+        )
+        monkeypatch.setattr(windows_content, "annotate_preparation_failure", annotate)
+        reader = views.InterfaceReadPipeline(
+            SimpleNamespace(port=object(), transport=SimpleNamespace(platform="windows"))
+        )
+        reader.collect_resolved = collect
         with pytest.raises(RuntimeError) as raised:
             await reader.run(ui, "tree", False, None, allow_foreground=True)
         assert raised.value is annotated_error

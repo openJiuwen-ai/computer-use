@@ -92,7 +92,16 @@ async def test_action_document_preparation_keeps_one_original_dispatch(
     if background_unavailable:
         observations.append(cold)
         receipts.append(receipt(error_code="input_unavailable", retry_reason="preparationUnavailable"))
-        expected.append(("prepare_receiver", True))
+        port, connection, facts = wire_port(observations, receipts)
+        with pytest.raises(ComputerUseError) as failure:
+            await Engine(port).execute(ACTION, TARGET)
+        assert failure.value.code == "input_unavailable"
+        commands = execute_commands(connection)
+        assert [(c["kind"], c["foreground"], c["target"]) for c in commands] == [
+            ("prepare_receiver", False, encode_target(TARGET))
+        ]
+        assert connection.request.await_args_list[-1].args[0] == "finish"
+        return
     observations.append(ready)
     receipts.extend((receipt(), receipt(dispatched=True)))
     expected.append(("native_action", False))

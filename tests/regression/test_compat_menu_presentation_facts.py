@@ -3,18 +3,20 @@
 """Observed dropdown presentation is not a new native window lifetime."""
 
 import asyncio
-
-import pytest
-from compat_read_fixtures import children as child_relation, element, snapshot
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target
+import pytest
+from compat_read_fixtures import children as child_relation
+from compat_read_fixtures import element, snapshot
+from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.session.interfaces import WindowIdentity
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import deliver_through_runtime, parent_result
-
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -55,7 +57,7 @@ def test_inline_menu_notification_reaches_model_without_new_directory_entry():
     events = []
     related = RelatedRead(member_target(state, form), (WindowIdentity.of(form),))
     asyncio.run(
-        InterfaceReadPipeline(controller)._collect(
+        InterfaceReadPipeline(controller).collect_resolved(
             app,
             "tree",
             False,

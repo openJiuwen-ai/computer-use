@@ -76,7 +76,7 @@ def test_worker_image_click_guidance_respects_global_input_policy(allowed):
                 assert "Image point for window=2: p = computer.app('fixture').point((x, y), window=2)" in window
                 assert "Image point for window=0: p = computer.app('fixture').point((x, y), window=0)" in window
                 assert "App click: computer.app('fixture').click(at=p)" in window
-                assert ("Global click (explicit): computer.click(target=p)" in window) is allowed
+                assert ("Global click: computer.click(target=p)" in window) is allowed
                 assert "Image point: p = computer.point((x, y))" in desktop
                 assert ("Global click: computer.click(target=p)" in desktop) is allowed
                 assert "stale" in stale

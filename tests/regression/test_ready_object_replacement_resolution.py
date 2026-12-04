@@ -17,7 +17,8 @@ from computer_use.interaction.write.model import (
 )
 from computer_use.interaction.write.resolution.pipeline import TargetResolutionPipeline
 from computer_use.interaction.write.routes.policy import choose, route_key
-from computer_use.native.contracts import Actuator, Intent, UnitCommand
+from computer_use.native.contracts import Actuator, Dispatch, Intent, Knowledge, StepResult, UnitCommand
+
 from regression.test_confirmed_text_receiver_evidence import TARGET, TextEvidencePort
 
 
@@ -69,24 +70,18 @@ async def test_resolution_and_route_selection_agree_when_the_contextual_route_is
     resolved = await TargetResolutionPipeline(port).arun(request(history))
     command = choose(resolved.target.facts, REPLACE, port.policy, history)
     assert command.primitive.unit == "native_value_replace" and not command.prepare and not command.foreground
-    assert port.queries == [] and not resolved.target.needs_editing_evidence
+    assert port.queries == [] and resolved.target.facts.binding == TARGET
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "foreground,key_state,prepare", [(False, "ready", False), (True, "ready", False), (True, "preparable", True)]
-)
-async def test_unproven_contextual_preference_does_not_erase_ready_original_value(foreground, key_state, prepare):
+@pytest.mark.parametrize("foreground,key_state", [(False, "ready"), (True, "ready"), (True, "preparable")])
+async def test_unproven_contextual_preference_does_not_erase_ready_original_value(foreground, key_state):
     port = value_port(foreground=foreground, key_state=key_state)
-    facts = await port.inspect("operation", TARGET, 1000)
-    command = choose(facts, REPLACE, port.policy, AttemptView())
-    assert command.primitive.unit == "key_sequence" and command.prepare is prepare
     result = await Engine(port).execute(REPLACE, TARGET)
     assert result["status"] == "dispatched" and port.contents == "replacement"
-    assert port.queries == [TARGET.node, "unrelated-field", "opaque-child"]
+    assert port.queries == []
     assert len(port.commands) == 1 and port.commands[0].primitive.unit == "native_value_replace"
-    assert not port.commands[0].prepare and not port.commands[0].foreground
-    assert len(port.inspections) >= 3
+    assert port.commands[0].target == TARGET and not port.commands[0].prepare and not port.commands[0].foreground
 
 
 @pytest.mark.anyio
@@ -155,6 +150,16 @@ async def test_proven_contextual_preference_keeps_ordinary_input_callbacks(foreg
     port = value_port(foreground=foreground, key_state=key_state)
     port.opaque_child = False
     port.focused = TARGET.node
+    inspect = port.inspect
+
+    async def with_keyboard_contract(*args, **kwargs):
+        facts = await inspect(*args, **kwargs)
+        return replace(facts, primitives=tuple(
+            replace(route, keyboard_editing="replace", global_input=Knowledge.NO) if route.unit == "key_sequence"
+            else route for route in facts.primitives
+        ))
+
+    port.inspect = with_keyboard_contract
     result = await Engine(port).execute(REPLACE, TARGET)
     assert result["status"] == "dispatched" and port.contents == "replacement"
     assert len(port.commands) == prepares + 1
@@ -166,24 +171,25 @@ async def test_proven_contextual_preference_keeps_ordinary_input_callbacks(foreg
 @pytest.mark.parametrize("boundary", ["identity", "scope", "modal", "value-contract"])
 async def test_fallback_refreshes_and_rechecks_the_original_value_contract(boundary):
     port = value_port(foreground=True, key_state="preparable")
-    inspect = port.inspect
+    async def refused(operation, step, command, timeout):
+        assert command.target == TARGET and command.primitive.unit == "native_value_replace"
+        port.commands.append(command)
+        if boundary == "identity":
+            port.identity = Knowledge.NO
+        elif boundary == "scope":
+            port.within_scope = Knowledge.NO
+        elif boundary == "modal":
+            port.blocked_by = ("modal",)
+        else:
+            port.value_route = False
+        return StepResult(TARGET, Dispatch.NOT_DISPATCHED, "original precondition changed",
+                          error_code="input_unavailable", retry_reason="preconditionChanged")
 
-    async def changed(*args, **kwargs):
-        if "opaque-child" in port.queries:
-            if boundary == "identity":
-                port.identity = type(port.identity).NO
-            elif boundary == "scope":
-                port.within_scope = type(port.within_scope).NO
-            elif boundary == "modal":
-                port.blocked_by = ("modal",)
-            else:
-                port.value_route = False
-        return await inspect(*args, **kwargs)
-
-    port.inspect = changed
+    port.execute = refused
     with pytest.raises(ComputerUseError):
         await Engine(port).execute(REPLACE, TARGET)
-    assert port.commands == [] and port.contents == "original"
+    assert len(port.commands) == 1 and port.contents == "original"
+    assert len(port.inspections) >= 2
 
 
 @pytest.mark.anyio
@@ -199,6 +205,7 @@ async def test_fallback_refreshes_and_rechecks_the_original_value_contract(bound
 )
 async def test_contextual_fallback_does_not_swallow_boundary_or_uncertain_errors(code, effect):
     port = value_port(foreground=True, key_state="preparable")
+    port.value_route = False
     nodes = port.query_nodes
 
     async def failed(operation, target, *args):
@@ -217,27 +224,21 @@ async def test_contextual_fallback_does_not_swallow_boundary_or_uncertain_errors
 
 
 @pytest.mark.anyio
-async def test_refreshed_modal_refusal_keeps_the_contextual_provider_error():
+async def test_contextual_provider_error_preserves_its_original_identity_and_effect():
     port = value_port(foreground=True, key_state="preparable")
-    nodes, inspect = port.query_nodes, port.inspect
+    port.value_route = False
+    nodes = port.query_nodes
     provider_error = ComputerUseError(
         {"code": "observation_incomplete", "effect": "none", "target": "original field", "detail": "provider error"}
     )
 
     async def failed(operation, target, *args):
-        reply = await nodes(operation, target, *args)
         if target.node == "opaque-child":
             raise provider_error
-        return reply
+        return await nodes(operation, target, *args)
 
-    async def refreshed(*args, **kwargs):
-        if "opaque-child" in port.queries:
-            port.blocked_by = ("modal",)
-        return await inspect(*args, **kwargs)
-
-    port.query_nodes, port.inspect = failed, refreshed
+    port.query_nodes = failed
     with pytest.raises(ComputerUseError) as caught:
         await TargetResolutionPipeline(port).arun(request())
-    assert caught.value.code == "blocked_by_modal"
-    assert caught.value.__context__ is provider_error
-    assert port.commands == []
+    assert caught.value is provider_error
+    assert port.commands == [] and port.contents == "original"

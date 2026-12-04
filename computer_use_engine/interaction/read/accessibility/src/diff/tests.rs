@@ -46,6 +46,28 @@ fn strings(items: &[&str]) -> HashSet<String> {
 }
 
 #[test]
+fn local_order_delta_keeps_retained_anchors_and_moves_only_changed_runs() {
+    let refs = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+    let before = refs(&["1", "2", "3", "4", "5", "6"]);
+    let after = refs(&["4", "5", "1", "3", "7", "6"]);
+    let change = LayoutOrderChange::between("0", &before, &after);
+    assert_eq!(change.removed, ["2"]);
+    assert_eq!(change.placements, [
+        (None, refs(&["4", "5"])),
+        (Some("3".to_owned()), refs(&["7"])),
+    ]);
+
+    let mut replay = before;
+    replay.retain(|reference| !change.removed.contains(reference));
+    for (anchor, references) in change.placements {
+        replay.retain(|reference| !references.contains(reference));
+        let index = anchor.map_or(0, |anchor| replay.iter().position(|reference| *reference == anchor).unwrap() + 1);
+        replay.splice(index..index, references);
+    }
+    assert_eq!(replay, after);
+}
+
+#[test]
 fn keeps_current_scope_slots_and_requires_one_matching_old_tree() {
     let old = [
         tree("main", vec![node("1", None, 0)]),
@@ -312,3 +334,20 @@ fn signatures_match_python_for_typed_nested_fields_and_unicode_14() {
 }
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/diff.rs"));
+
+#[test]
+fn note_only_edits_and_disappearances_change_the_delivery_mode() {
+    let key = "Text selection [1]".to_owned();
+    let mut before = tree("form", vec![node("1", None, 0)]);
+    Arc::make_mut(&mut before.comparison).model_notes = Arc::new(vec![(key.clone(), "Selected alpha".into())]);
+    for (notes, expected) in [
+        (vec![(key.clone(), "Selected beta".into())], "Selected beta"),
+        (Vec::new(), "Text selection [1]: no longer reported."),
+    ] {
+        let mut after = before.clone();
+        Arc::make_mut(&mut after.comparison).model_notes = Arc::new(notes);
+        let delta = plan(std::slice::from_ref(&before), &[after]);
+        assert_eq!(delta.mode, Mode::Diff);
+        assert_eq!(delta.trees[0].as_ref().unwrap().note_changes, [expected]);
+    }
+}

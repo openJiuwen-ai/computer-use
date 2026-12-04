@@ -199,6 +199,10 @@
             };
             let output = plan(&request).unwrap();
             assert!(output.compact_notes[0].contains(&format!("2@{start}..{end}")));
+            let visible = model_notes(&snapshot, &semantic, &tokens).unwrap();
+            assert_eq!(visible[0].0, "Embedded objects of 0");
+            assert!(visible[0].1.contains(&format!("2@{start}..{end}")));
+            assert_eq!(visible.iter().any(|(key, _)| key == "Reading sequence of 0"), preview);
             assert_eq!(output.compact_notes.len(), if preview { 2 } else { 1 });
             if preview {
                 assert_eq!(output.compact_notes[1], "Reading sequence of 0: \"A\" → element 2 \"😀\" → \"B\"");

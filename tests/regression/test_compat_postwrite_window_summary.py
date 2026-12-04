@@ -6,11 +6,13 @@ import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use.interaction.query.instances.scope import member_target
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import related_window_summary
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.session.interfaces import WindowIdentity
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import deliver_through_runtime, parent_result
 
@@ -73,7 +75,7 @@ def test_same_window_postwrite_summary_reaches_actual_mcp_text():
     controller.reader.read = AsyncMock(return_value=parent_result(state, parent, before, before))
     related = RelatedRead(member_target(state, parent), (WindowIdentity.of(parent),))
     events = []
-    result = asyncio.run(InterfaceReadPipeline(controller)._collect(
+    result = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
         app, "tree", False, None, before, None, None, related, on_observation=events.append,
     ))
     delivered = deliver_through_runtime(events)
