@@ -22,7 +22,7 @@ dependencies = [
 decisions = [
     "anthropic>=0.120.2; python_version < '3.14'",
     "httpx>=0.27,<1; python_version < '3.14'",
-    "openjiuwen>=0.1.21; python_version < '3.14'",
+    "openjiuwen[openai-decisions]>=0.1.21; python_version < '3.14'",
     "openai>=3.57.0; python_version < '3.14'",
 ]
 mcp = ["mcp>=1.30,<2"]
@@ -70,6 +70,10 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use_agent.cli" = ["config.example.json"]
+
+[tool.uv.sources]
+# Use the native client from agent-core PR 4195 until its first PyPI release.
+openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "6b57fc566d0dda0553318d56945608c719587254", extra = "decisions" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

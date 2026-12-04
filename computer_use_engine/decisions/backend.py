@@ -419,6 +419,8 @@ async def open_session(backend):
             client_type = DefaultAsyncHttpxClient
         elif backend.provider == "systemone":
             from .providers.systemone import create_invoker
+        elif backend.provider == "decisions":
+            from .providers.decisions import create_invoker
         else:
             from .providers.openai import create_invoker
     except ImportError as exc:

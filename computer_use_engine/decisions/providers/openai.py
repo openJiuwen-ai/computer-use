@@ -22,8 +22,6 @@ def create_invoker(config, http_client):
         resource = client.chat.completions
     elif config.provider == "responses":
         resource = client.responses
-    elif config.provider == "decisions":
-        resource = client.decisions
     else:
         raise ValueError(f"Unsupported OpenAI protocol: {config.provider}")
 
