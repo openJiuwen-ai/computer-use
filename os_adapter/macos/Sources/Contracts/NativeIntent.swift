@@ -26,7 +26,12 @@ struct NativeIntent {
         let value = try object(raw, keys: Set(["kind", "parameters"] + (hasGlobalInput ? ["globalInput"] : [])))
         kind = try string(value["kind"], label: "intent.kind")
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
-        guard !globalInput || mode == "write" && Self.globalInputKinds.contains(kind),
+        let isolated = (value["parameters"] as? [String: Any])?["isolatedTarget"] != nil
+        guard !isolated || globalInput else {
+            throw DriverError("isolated target requires session-global input", code: .invalidRequest)
+        }
+        let isolatedKind = isolated && ["replace", "focus", "openMenu", "action"].contains(kind)
+        guard !globalInput || mode == "write" && (Self.globalInputKinds.contains(kind) || isolatedKind),
             !["drag_begin", "drag_move", "drag_end"].contains(kind) || globalInput
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }
         guard var parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
@@ -36,7 +41,7 @@ struct NativeIntent {
                         "click", "focus", "insert", "replace", "paste", "key", "openMenu", "action", "scroll", "drag",
                         "launch", "reopen", "drag_begin", "drag_move", "drag_end"
                     ].contains(kind)),
-            !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty
+            !["launch", "reopen", "focus"].contains(kind) || parameters.isEmpty || kind == "focus" && isolated && globalInput
         else { throw DriverError("invalid operation intent or mode", code: .invalidRequest) }
         if kind == "read", !parameters.isEmpty {
             guard Set(parameters.keys) == ["windowVisibility"],
@@ -121,7 +126,6 @@ struct NativeBeginRequest {
         }
         guard !intent.globalInput || globalScope,
             !globalScope || mode == "write" && intent.globalInput && clickContract == nil
-                && NativeIntent.globalInputKinds.contains(intent.kind)
         else { throw DriverError("global input requires an explicit global scope and primitive intent", code: .invalidRequest) }
     }
 }

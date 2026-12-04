@@ -317,11 +317,15 @@ import ApplicationServices
             deadline: min(RequestDiagnostics.deadline ?? .infinity, startedAt + 5), startedAt: startedAt, clock: clock)
         let deadline = budget.collectionDeadline
         if childrenPage == nil, relationPage == nil, root.role == kAXWindowRole {
-            windowRead?.observe(root.scope, preserveRefresh: preserveWindowReadRefresh, target: {
+            func windowIdentity() -> NativeChromiumWindowRead.Input? {
                 guard let id = BackgroundEvents.nativeWindowID(root.element),
                     let process = NativeProcessIdentity.read(root.application.processIdentifier) else { return nil }
                 return .init(process: process, window: id)
-            }) { input in
+            }
+            windowRead?.observeIsolated(root.scope, preserveRefresh: preserveWindowReadRefresh, target: windowIdentity) { hint in
+                NativeChromiumWindowRead.queryIsolated(hint, deadline: deadline, clock: clock)
+            }
+            windowRead?.observe(root.scope, preserveRefresh: preserveWindowReadRefresh, target: windowIdentity) { input in
                 NativeChromiumWindowRead.refresh(input, root: root, deadline: deadline, clock: clock)
             }
         }

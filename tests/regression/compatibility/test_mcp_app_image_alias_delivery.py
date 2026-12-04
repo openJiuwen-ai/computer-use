@@ -31,10 +31,9 @@ from computer_use.interaction.read.acquisition.components.support import Observa
 from computer_use.interaction.read.acquisition.images.capture import WindowImage
 from computer_use.interaction.read.acquisition.images.composite.pipeline import InterfaceImagePipeline
 from computer_use.interaction.read.views.collection import CollectionPlan
-from computer_use.interaction.read.views.pipeline import WindowPart
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.read.views.publication import publish
 from computer_use.interaction.write.request.model import ActionPlan
-from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
 from computer_use.native.contracts import Binding, HostPolicy
 from computer_use.native.scopes import RunningApplication
@@ -281,7 +280,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.controller.engine.execute = AsyncMock(return_value={"status": "dispatched", "detail": "Click sent"})
 
         async def write(request, _control):
-            receipt = await ExecuteNativeWrite(self.controller).arun(
+            receipt = await self.controller.pipeline.write.execute_native.arun(
                 ActionPlan(request, target=request.target), Control()
             )
             action_completed(receipt)

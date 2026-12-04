@@ -9,7 +9,7 @@ from itertools import pairwise
 
 _HISTORY = "computer_use_observations"
 _OMITTED = "[An identical full tree is retained in a later tool reply.]"
-_APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_APP_HEADER = re.compile(r'^(?:\[(?:computer|agent_computer)\] )?(?:App: "|Window \d+[:,])')
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
 

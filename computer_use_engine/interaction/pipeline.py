@@ -19,7 +19,9 @@ from computer_use.pipeline import Pipeline, Select
 if TYPE_CHECKING:
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.requests import InteractionRequest
+    from computer_use.interaction.write.request.model import ActionPlan
     from computer_use.pipeline.core import Step
+    from computer_use.protocol.records import Record
 
 
 class SessionPipeline(Pipeline["InteractionRequest", "InteractionResult"]):
@@ -37,8 +39,8 @@ class SessionPipeline(Pipeline["InteractionRequest", "InteractionResult"]):
         interfaces: Public-handle adapter composing those flows.
     """
 
-    def __init__(self, controller: SessionController) -> None:
-        self.write = ControllerWritePipeline(controller)
+    def __init__(self, controller: SessionController, object_write: Step[ActionPlan, Record]) -> None:
+        self.write = ControllerWritePipeline(controller, object_write)
         self.lookup = QueryPipeline(controller)
         self.interfaces = AgentInterfacePipeline(controller, self.write, self.lookup)
         self.global_input = HostOperation(GlobalInput(controller))

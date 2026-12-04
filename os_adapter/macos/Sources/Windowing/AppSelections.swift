@@ -22,8 +22,8 @@ import AppKit
             throw DriverError(
                 "App id is unknown or expired; window references are not App ids", code: .staleTarget,
                 next: """
-                    pass an exact id from computer.list_apps() to computer.app(id); for a ref shown in \
-                    Windows, use the observed app.window(ref)
+                    use list_apps() and app(id) on the same Computer, then app.read(window=window_ref) \
+                    for a window on that application
                     """)
         }
         try validateOwner(entry.owner)

@@ -6,8 +6,8 @@ import Foundation
 /// the original route, window, process incarnation and event source.
 @MainActor final class PairedInput<Event> {
     private let source: AnyObject?
-    private let post: (Event) -> Void
-    private let postRelease: (Event) -> Void
+    private let post: (Event) throws -> Void
+    private let postRelease: (Event) throws -> Void
     private let canRelease: () -> Bool
     private let skipped: () -> Void
     private let settle: () async -> Void
@@ -17,8 +17,8 @@ import Foundation
     private var releaseUnconfirmed = false
 
     init(
-        source: AnyObject? = nil, post: @escaping (Event) -> Void, canRelease: @escaping () -> Bool,
-        postRelease: ((Event) -> Void)? = nil, skipped: @escaping () -> Void = {}, settleUnpaired: Bool = false,
+        source: AnyObject? = nil, post: @escaping (Event) throws -> Void, canRelease: @escaping () -> Bool,
+        postRelease: ((Event) throws -> Void)? = nil, skipped: @escaping () -> Void = {}, settleUnpaired: Bool = false,
         settle: @escaping () async -> Void = PairedInput.settleDelivery
     ) {
         self.source = source
@@ -32,8 +32,9 @@ import Foundation
 
     func press(_ event: Event, release: Event) throws {
         try requireReleaseKnown()
+        // A route can reject the event immediately before its native post.
+        try post(event)
         held.append(release)
-        post(event)
     }
 
     func release() throws {
@@ -57,7 +58,12 @@ import Foundation
                 skipped()
                 return
             }
-            postRelease(event)
+            do { try postRelease(event) }
+            catch {
+                releaseUnconfirmed = true
+                skipped()
+                return
+            }
             released = true
         }
     }

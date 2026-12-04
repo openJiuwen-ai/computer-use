@@ -94,6 +94,9 @@ binding = obj(
 )
 application_binding = obj(dict(session=identity, application=identity))
 global_target = obj({"session": identity, "global": boolean()})
+isolated_target = obj(
+    {"target": binding, "scope": enum("element", "container", "window", "application", "closeControl")}
+)
 operation_target = union(binding, application_binding, global_target)
 screen_point = obj({"x": number(), "y": number()})
 
@@ -247,7 +250,8 @@ input_impact = obj(
                 stage=enum("preparation", "input", "cleanup"),
                 device=enum("mouse", "keyboard", "focus", "element", "clipboard", "application"),
                 transport=enum(
-                    "globalHID", "process", "accessibility", "activation", "windowServer", "clipboard", "launch"
+                    "globalHID", "sessionEvent", "process", "accessibility", "activation", "windowServer",
+                    "clipboard", "launch"
                 ),
                 mechanism=string(min=1, max=512),
                 state=enum("invoked", "possible", "notInvoked"),
@@ -327,19 +331,47 @@ def decode_capture_request(value):
     return result
 
 
-def decode_begin(value):
+def _validate_isolated_target(parameters, session, kind):
+    locator = isolated_target.parse(parameters["isolatedTarget"])
+    target, scope = locator["target"], locator["scope"]
+    if target["session"] != session or target["instance"] is None or target["surface"] is None:
+        raise ValueError("protocol: isolated target must identify a surface in the same session")
+    if scope in ("element", "container", "closeControl") and target["node"] is None:
+        raise ValueError("protocol: isolated element target must identify its node")
+    if scope in ("window", "closeControl") and target["rootWindow"] is None:
+        raise ValueError("protocol: isolated window input must identify its window")
+    if scope == "closeControl" and (kind != "click" or len(parameters) != 1):
+        raise ValueError("protocol: an isolated close control requires an unmodified click")
+    if scope == "container" and kind not in ("insert", "paste", "key", "focus"):
+        raise ValueError("protocol: isolated container scope requires a forwarded keyboard or focus operation")
+    if scope == "application" and (kind, target["rootWindow"], target["node"]) != ("key", None, None):
+        raise ValueError("protocol: isolated application input requires a windowless application key command")
+
+
+def decode_begin(value, *, isolated_desktop=False):
     """Bind the original payload once, before observing or preparing a route."""
     result = _begin.parse(value)
     intent, mode = result["intent"], result["mode"]
     if "activityScope" in result and (mode != "write" or "global" in result["target"]):
         raise ValueError("protocol: application activity requires a directed write")
+    parameters = intent["parameters"]
+    if not isinstance(parameters, dict):
+        raise ValueError("protocol: native intent parameters must be an object")
+    has_isolated_target = "isolatedTarget" in parameters
+    if has_isolated_target:
+        if not isolated_desktop or result["target"].get("global") is not True:
+            raise ValueError("protocol: isolated target requires the isolated global input channel")
+        _validate_isolated_target(parameters, result["target"]["session"], intent["kind"])
     if "global" in result["target"]:
         explicit_global_write = (
             result["target"]["global"] is True and mode == "write" and intent.get("globalInput") is True
         )
         if (
             not explicit_global_write
-            or intent["kind"] not in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
+            or not (
+                intent["kind"] in ("click", "scroll", "drag", "insert", "paste", "key", *held_drag_intents)
+                or has_isolated_target and intent["kind"] in ("focus", "replace", "openMenu", "action")
+            )
             or "clickContract" in result
         ):
             raise ValueError("protocol: global scope requires an explicit primitive input")
@@ -361,15 +393,12 @@ def decode_begin(value):
             raise ValueError("protocol: action intent offers require an addressed menu or v3 click")
     if "clickContract" in result and (mode != "write" or intent["kind"] != "click"):
         raise ValueError("protocol: click contract requires a write click operation")
-    if not isinstance(intent["parameters"], dict):
-        raise ValueError("protocol: native intent parameters must be an object")
     try:
         json.dumps(intent["parameters"], allow_nan=False)
     except (TypeError, ValueError) as error:
         raise ValueError("protocol: native intent parameters must be JSON values") from error
     if (mode == "read") != (intent["kind"] == "read"):
         raise ValueError("protocol: native intent and operation mode disagree")
-    parameters = intent["parameters"]
     if intent["kind"] == "read" and parameters:
         target = result["target"]
         visibility_read = set(parameters) == {"windowVisibility"} and parameters["windowVisibility"] is True
@@ -379,7 +408,7 @@ def decode_begin(value):
             or any((target.get(key) is not None for key in ("node", "capture")))
         ):
             raise ValueError("protocol: window visibility needs an exact window image read")
-    if intent["kind"] in ("launch", "reopen", "focus") and parameters:
+    if intent["kind"] in ("launch", "reopen", "focus") and parameters.keys() - {"isolatedTarget"}:
         raise ValueError("protocol: this operation intent has no parameters")
     if ("application" in result["target"]) != (intent["kind"] in ("launch", "reopen")):
         raise ValueError("protocol: an application target requires an application lifecycle intent")

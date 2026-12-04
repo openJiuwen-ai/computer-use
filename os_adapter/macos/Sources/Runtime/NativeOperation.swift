@@ -119,6 +119,7 @@ import Foundation
     }
 
     func check(write: Bool = false) throws {
+        try NativeIsolatedDesktop.requireCurrent()
         if now() >= deadline { stop("deadline_exceeded") }
         guard state == .active || state == .returningForeground && busy else {
             if stopReason == Self.sharingStop {

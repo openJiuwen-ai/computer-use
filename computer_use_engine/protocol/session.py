@@ -5,7 +5,7 @@
 
 from ..errors import WINDOW_CLOSE_CONTROL_REPLACED, ComputerUseError, public_error_code
 from .action_context import decode_action_context
-from .primitives import finite, nonempty, record, safe_integer
+from .primitives import finite, json_integer, nonempty, record, safe_integer
 
 NATIVE_PROTOCOL_VERSION = 6  # Public Computer and host setup use the same protocol.
 
@@ -71,7 +71,10 @@ def decode_hello(value, allow_global_input, version=NATIVE_PROTOCOL_VERSION):
     nonempty(reply["session"], "protocol session")
     if error_reply:
         raise failure_error("hello", decode_failure(reply["error"]))
-    result = record(reply["result"], ["platform", "globalInputAllowed", "maxTimeoutMs", "capabilities"])
+    fields = ["platform", "globalInputAllowed", "maxTimeoutMs", "capabilities"]
+    if isinstance(reply["result"], dict) and "isolatedDesktop" in reply["result"]:
+        fields.append("isolatedDesktop")
+    result = record(reply["result"], fields)
     nonempty(result["platform"], "protocol platform")
     if result["globalInputAllowed"] is not allow_global_input:
         raise ValueError("protocol: backend global input permission does not match the requested permission")
@@ -90,10 +93,21 @@ def decode_hello(value, allow_global_input, version=NATIVE_PROTOCOL_VERSION):
     for capability in required:
         if capability not in capabilities:
             raise ValueError(f"protocol: backend is missing {capability}")
-    return dict(
+    hello = dict(
         session=reply["session"],
         platform=result["platform"],
         globalInputAllowed=allow_global_input,
         maxTimeoutMs=result["maxTimeoutMs"],
         capabilities=tuple(capabilities),
     )
+    if "nativeIsolatedDesktopV1" in capabilities:
+        if result["platform"] != "macos":
+            raise ValueError("protocol: isolated desktop identity requires macOS")
+        identity = record(result.get("isolatedDesktop"), ["uid", "securitySession"])
+        for field in identity.values():
+            if not json_integer(field) or not 0 < field <= 0xFFFFFFFF:
+                raise ValueError("protocol: invalid isolated desktop identity")
+        hello["isolatedDesktop"] = identity
+    elif "isolatedDesktop" in result:
+        raise ValueError("protocol: unexpected isolated desktop identity")
+    return hello

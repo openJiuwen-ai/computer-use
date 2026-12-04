@@ -24,6 +24,7 @@ from computer_use.native import driver_exec
 from computer_use.interaction.read.accessibility.frame import NativeReadFrame
 from computer_use.native.preview import get_preview_handler, read_previews
 from computer_use.paths import installed_backend_unavailable_reason, native_driver
+from computer_use.protocol.primitives import json_integer
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.execution import (
     REQUEST_EFFECTS,
@@ -105,6 +106,10 @@ class Connection:
             raise TypeError("allow_global_input must be a bool")
         self.allow_global_input = allow_global_input
         self.invalidate, self.driver = invalidate, driver
+        self._isolated_uid = driver.get("isolatedUID") if driver is not None else None
+        self.isolated_revoked = False
+        self._isolated_grant = driver.get("isolatedGrant") if self.isolated_desktop else None
+        self._grant_monitor = None
         self._child = self._pending = self._hello = self._handshake = self._retiring = None
         self._buffer: bytearray = bytearray()
         self._requesting = self._waiting_for_exit = False
@@ -129,6 +134,10 @@ class Connection:
     @property
     def capabilities(self):
         return frozenset(self._hello["capabilities"]) if self._hello is not None else frozenset()
+
+    @property
+    def isolated_desktop(self):
+        return self._isolated_uid is not None
 
     @property
     def session_identity(self):
@@ -184,8 +193,16 @@ class Connection:
 
     async def _connect(self, deadline=None):
         self._check_retained_session()
+        if self._isolated_grant is not None:
+            from computer_use.native.isolated_screen_sharing import verify
+
+            verify(*self._isolated_grant)
         if self._child is not None:
             return
+        if self.isolated_desktop and self._generation:
+            raise local_failure(
+                "The isolated driver ended; call agent_computer.start() to reattach.", "stale_target", "connection"
+            )
         if self.driver is None and sys.platform not in ("darwin", "linux", "win32"):
             raise local_failure(
                 f"platform {sys.platform} is not implemented",
@@ -249,7 +266,12 @@ class Connection:
             read_fd, write_fd = os.pipe()
         provenance = startup_provenance(command)
         try:
-            env = dict(os.environ)
+            if sys.platform == "darwin":
+                from computer_use.native.macos_app import driver_environment
+
+                env = driver_environment()
+            else:
+                env = dict(os.environ)
             if windows:
                 env.pop("COMPUTER_USE_PREVIEW_FD", None)
                 env.pop("COMPUTER_USE_LIFETIME_FD", None)
@@ -282,7 +304,7 @@ class Connection:
             if write_fd >= 0:
                 os.close(write_fd)
         self._child = child
-        self._child_uses_eof = windows
+        self._child_uses_eof = windows or self.isolated_desktop
         if preview is not None:
             reader = asyncio.StreamReader()
             transport, _ = await asyncio.get_running_loop().connect_read_pipe(
@@ -308,6 +330,19 @@ class Connection:
         self._track(self._read_stdout(child))
         self._stderr_reader = self._track(self._read_stderr(child, self._traces))
         self._track(self._watch(child))
+        if self._isolated_grant is not None:
+            self._grant_monitor = self._track(self._watch_isolated_grant(child))
+
+    async def _watch_isolated_grant(self, child):
+        from computer_use.native.isolated_screen_sharing import wait_lost
+
+        try:
+            await wait_lost(*self._isolated_grant)
+            failure = RuntimeError("B's virtual Screen Sharing connection ended.")
+        except Exception as error:  # noqa: BLE001 - uncertain grant state retires only this B connection
+            failure = error
+        if self._child is child:
+            self.close(failure)
 
     def _on_exit(self):
         child = self._child
@@ -426,10 +461,10 @@ class Connection:
                 confirmed = receipt.get("windows")
                 exact = [{"windowID": window, "pid": pid} for window, pid in windows]
                 count = receipt.get("count")
-                ready = receipt.get("status") == "ready" and type(count) is int and count == len(windows)
+                ready = receipt.get("status") == "ready" and json_integer(count) and count == len(windows)
                 confirmed_windows = ready and self._child is not None and confirmed == exact
                 if not confirmed_windows or any(
-                    (type(item[key]) is not int for item in confirmed for key in ("windowID", "pid"))
+                    (not json_integer(item[key]) for item in confirmed for key in ("windowID", "pid"))
                 ):
                     reason = receipt.get("reason") or "The driver did not confirm every requested window."
                     raise local_failure(str(reason), "execution_failed", "connection")
@@ -466,6 +501,11 @@ class Connection:
         # This future belongs to the caller. Cancellation closes the whole
         # connection; only driver retirement is independent cleanup work.
         await future
+        if self._isolated_grant is not None:
+            from computer_use.native.isolated_screen_sharing import verify
+
+            # The holder can retire while the native driver is starting.
+            verify(*self._isolated_grant)
 
     async def _request(self, method, params, budget, *, decode_response=None):
         if method is not None and method not in REQUEST_EFFECTS:
@@ -474,7 +514,7 @@ class Connection:
             raise local_failure("another system call is in progress")
         if method == "begin":
             try:
-                params = decode_begin(params)
+                params = decode_begin(params, isolated_desktop=self._isolated_uid is not None)
             except (TypeError, ValueError) as error:
                 raise local_failure(str(error), "invalid_request", method) from error
         if method == "inspect":
@@ -943,6 +983,23 @@ class Connection:
                     if self._buffer:
                         raise ValueError("protocol: unsolicited data after hello")
                     self._hello = decode_hello(value, self.allow_global_input, self.protocol_version)
+                    if self.isolated_desktop:
+                        proof = self._hello.get("isolatedDesktop", {})
+                        expected = {"uid": self._isolated_uid, "securitySession": self.driver.get("isolatedSession")}
+                        if (
+                            self._hello["platform"] != "macos"
+                            or "nativeIsolatedDesktopV1" not in self._hello["capabilities"]
+                            or proof != expected
+                        ):
+                            raise local_failure(
+                                "Driver did not attest to the requested isolated macOS desktop.",
+                                "desktop_unavailable", "hello",
+                            )
+                    elif "isolatedDesktop" in self._hello:
+                        raise local_failure(
+                            "The shared desktop received an isolated driver handshake.",
+                            "desktop_unavailable", "hello",
+                        )
                     if (
                         os.environ.get("COMPUTER_USE_DEMO_FOREGROUND") == "1"
                         and "demoForeground" not in self._hello["capabilities"]
@@ -958,7 +1015,11 @@ class Connection:
                     if not handshake["future"].done():
                         handshake["future"].set_result(None)
                     continue
-                response = record(value, ["version", "session", "id", "error" if "error" in value else "result"])
+                fields = ["version", "session", "id", "error" if "error" in value else "result"]
+                revoked = self.isolated_desktop and value.get("isolatedDesktopRevoked") is True
+                if revoked:
+                    fields.append("isolatedDesktopRevoked")
+                response = record(value, fields)
                 invalid_finite = (
                     True
                     if (
@@ -976,6 +1037,10 @@ class Connection:
                     raise ValueError("protocol: unexpected response id")
                 if self._buffer:
                     raise ValueError("protocol: unsolicited data after response")
+                if revoked:
+                    # Let the active request receive its original dispatch and finish receipts.
+                    # Only an explicit lifecycle start is allowed to bind a new desktop.
+                    self.isolated_revoked = True
                 result = error = failure = None
                 if "error" in response:
                     failure = decode_failure(response["error"])
@@ -1064,6 +1129,12 @@ class Connection:
             _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
 
     def close(self, error=None):
+        if self._grant_monitor is not None:
+            if self._grant_monitor is not asyncio.current_task():
+                self._grant_monitor.cancel()
+            self._grant_monitor = None
+        if self._isolated_grant is not None:
+            self._isolated_grant[1].close()
         if self.preview_targets is not None:
             self.preview_targets.retired(self)
         error = error if error is not None else RuntimeError("connection closed")

@@ -68,6 +68,7 @@ class InterfaceHeader:
     windows: tuple[MemberHeading, ...]
     directory_gaps: tuple[str, ...]
     directory: Mapping[str, object]
+    computer_name: str = "computer"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "directory", freeze(self.directory))
@@ -172,7 +173,8 @@ def interface_header(header: InterfaceHeader, *, name_in_body: bool = False) -> 
         if header.directory.get("strictWindow"):
             lines.append(heading + ". Reuse the existing App handle for this exact window.")
         else:
-            lines.append(heading + f"; computer.app({header.directory['application']!r}).read(window={single.ref}).")
+            selector = header.directory["application"]
+            lines.append(heading + f"; {header.computer_name}.app({selector!r}).read(window={single.ref}).")
         relations = [flag for flag in _flags(single) if flag not in ("main", "current", "reports input")]
         if relations:
             lines.append("Window relation: " + ", ".join(relations))

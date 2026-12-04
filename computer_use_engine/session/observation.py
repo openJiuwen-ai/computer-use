@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from computer_use.identity import FrozenRecord
 from computer_use.session.detail_pages import CapturedDetailPages
+from computer_use.session.results import remember_desktop, result_desktop
 
 _UNSET = object()
 
@@ -169,7 +170,10 @@ class LazyObservation(FrozenRecord):
             Captured text, its character count, and an optional next cursor. No native
             read, observation event, or delivery-baseline update occurs.
         """
-        return self._detail_pages.read(element=element, cursor=cursor, length=length)
+        page = self._detail_pages.read(element=element, cursor=cursor, length=length)
+        if desktop := result_desktop(self):
+            remember_desktop(page, desktop)
+        return page
 
     def __contains__(self, key: object) -> bool:
         return key in self._data

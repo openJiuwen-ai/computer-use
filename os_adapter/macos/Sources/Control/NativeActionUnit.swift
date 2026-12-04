@@ -128,7 +128,7 @@ extension NativeElementControl {
         let role = inspection.attribute(target.element, kAXRoleAttribute) as? String
         let actions: [NativeAction.Item]?
         if let explicitRequest {
-            actions = try explicitAction(target.element, request: explicitRequest).map { [$0] } ?? []
+            actions = try Self.explicitAction(target.element, request: explicitRequest).map { [$0] } ?? []
         } else {
             actions = try declaredActions(target.element)
         }

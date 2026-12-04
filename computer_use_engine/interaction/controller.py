@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING, overload
 
 from computer_use.diagnostics import diagnostic, local_failure
@@ -34,12 +35,16 @@ from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget, operation_budget
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from computer_use.interaction.model import ControllerAdapters
     from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot, RetainedElement
     from computer_use.interaction.records import ElementPath as LookupPath
     from computer_use.interaction.requests import InteractionRequest
+    from computer_use.interaction.write.request.model import ActionPlan
     from computer_use.native.contracts import OperationTarget
     from computer_use.native.port import NativePort
+    from computer_use.pipeline.core import Step
     from computer_use.protocol.records import Record
     from computer_use.session.state import AppState
     from computer_use.types import ActionResult, Observation, TextPage, WindowCatalogue
@@ -89,7 +94,13 @@ class SessionController:
     """
 
     def __init__(
-        self, port: NativePort | None = None, *, adapters: ControllerAdapters, allow_global_input: bool = True
+        self,
+        port: NativePort | None = None,
+        *,
+        adapters: ControllerAdapters,
+        object_write: Callable[[SessionController], Step[ActionPlan, Record]],
+        allow_global_input: bool = True,
+        isolated_driver: Record | None = None,
     ) -> None:
         """Create the session services and their shared execution entry.
 
@@ -97,8 +108,12 @@ class SessionController:
             port: Native I/O port to use, or None to create the configured connection.
             adapters: Public-result constructors and image-delivery hooks supplied
                 by the SDK host.
+            object_write: Bind the selected object-input route to this session.
         """
         self.adapters = adapters
+        self.isolated_desktop = isolated_driver is not None
+        self._sdk_closed = False
+        self._isolated_calls = set() if self.isolated_desktop else None
         policy = HostPolicy(allow_global_input=allow_global_input)
         self._observation_state = adapters.observation_state
         self._action_result, self._captured_text = adapters.action_result, adapters.captured_text
@@ -113,14 +128,20 @@ class SessionController:
             port.connection
             if port is not None
             else Connection(
-                self.invalidate, protocol_version=NATIVE_PROTOCOL_VERSION, allow_global_input=policy.allow_global_input
+                self.invalidate, driver=isolated_driver, protocol_version=NATIVE_PROTOCOL_VERSION,
+                allow_global_input=policy.allow_global_input,
             )
         )
         self.port = port or ConnectionPort(self.transport, policy)
         self.reader, self.desktop_reader = NativeAppReader(self.port), NativeDesktopReader(self.port)
-        self.engine, self.pages = Engine(self.port), ContentPages()
-        self.pipeline = SessionPipeline(self)
+        self.pages = ContentPages()
+        self.pipeline = SessionPipeline(self, object_write(self))
         self.interfaces = self.pipeline.interfaces
+
+    @cached_property
+    def engine(self) -> Engine:
+        """Create the directed write engine when this session uses an object route that needs it."""
+        return Engine(self.port)
 
     @overload
     async def run(self, request: ObserveUI | ObserveDesktop | ObserveElement) -> Observation:
@@ -214,7 +235,15 @@ class SessionController:
     def scope(self, owner: object) -> Record:
         return self.bindings.scope(owner)
 
+    def begin_isolated_retirement(self):
+        """Close admission before cancelling calls that belong to this login."""
+        self._sdk_closed = True
+        return tuple(self._isolated_calls)
+
     def invalidate(self) -> None:
+        if self.isolated_desktop:
+            # Reattachment creates a fresh controller. Old handles cannot reach another login.
+            self._sdk_closed = True
         self.desktop.reset()
         if hasattr(self, "interfaces"):
             self.interfaces.windows.clear_lookup_caches()

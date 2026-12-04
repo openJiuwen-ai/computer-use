@@ -39,8 +39,19 @@ be retried blindly.
 """
 
 
-def system_prompt(routing: bool = False) -> str:
+def system_prompt(routing: bool = False, *, agent_desktop: bool = False) -> str:
     prompt = f"{INSTRUCTIONS}\n{ROUTING_INSTRUCTIONS}" if routing else INSTRUCTIONS
+    if agent_desktop:
+        prompt += (
+            "\nUse agent_computer for ordinary desktop work and computer for tasks involving the user's "
+            "current windows. Keep follow-up operations on the selected desktop.\n"
+        )
+        if routing:
+            prompt += (
+                "Pass the selected handle name as desktop on each route_task call, including explicit path choices "
+                "and subtasks. A free GUI fallback uses that desktop. Existing GUI code using computer "
+                "operates on the user's shared desktop.\n"
+            )
     if sys.platform not in ("win32", "darwin"):
         prompt += (
             "\nVisual references are unavailable on this platform. Continue with accessibility facts, "

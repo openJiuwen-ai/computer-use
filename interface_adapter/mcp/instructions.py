@@ -465,6 +465,25 @@ app.click(at=p)
 """
 
 CODE_DESCRIPTION = "Synchronous Python code. Observations, images and action receipts are presented automatically."
+
+AGENT_DESKTOP_INSTRUCTIONS = """
+This session also provides agent_computer, the agent's own macOS desktop. computer still
+addresses the user's shared desktop. Prefer agent_computer for ordinary tasks. Call
+agent_computer.start() to start or attach to its desktop before using its synchronous
+Computer, App and Element methods. Select computer when the task depends on the user's
+current windows or documents. On the agent desktop, use agent_computer wherever an
+example below uses computer, including agent_computer.app(...) and agent_computer.click(...).
+Its input uses the foreground of that login. Keep elements, window references, image points
+and retries on their originating desktop. If the agent desktop is unavailable, report the
+failure. Call agent_computer.stop() when asked to disconnect. Ordinary task completion
+and resetting the script leave the desktop available.
+"""
+
+
+def tool_description(agent_account=None):
+    return f"{AGENT_DESKTOP_INSTRUCTIONS.strip()}\n\n{DESCRIPTION}" if agent_account else DESCRIPTION
+
+
 TITLE_DESCRIPTION = "A short description of this call's intended operation, in the user's language."
 RESET_DESCRIPTION = (
     "Reset this connection's Python execution session and stop its capture streams. "

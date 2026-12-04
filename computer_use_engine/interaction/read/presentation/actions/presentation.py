@@ -59,13 +59,13 @@ class ActionPresentation:
         return [receipt for _, receipt in self._receipts.values()]
 
     @contextmanager
-    def render_for_output(self, receipt: Record) -> Iterator[tuple[int, str]]:
+    def render_for_output(self, receipt: Record, *, desktop: str | None = None) -> Iterator[tuple[int, str]]:
         """Record the action immediately and commit text references when the host accepts the block."""
         number = self._next
         self._next += 1
         self._receipts[id(receipt)] = (None, receipt)
         original = detail = _additional_detail(receipt)
-        previous = self._details.get(original)
+        previous = self._details.get((desktop, original))
         new_desktop = None
         if previous is not None:
             detail = f"Result detail: same as action #{previous}."
@@ -77,15 +77,15 @@ class ActionPresentation:
                     detail = trim_end(detail[: -len(statement)])
             if suffix:
                 facts = " ".join(suffix)
-                identifier = self._desktop.get(facts, len(self._desktop) + 1)
+                identifier = self._desktop.get((desktop, facts), len(self._desktop) + 1)
                 detail += f" Desktop: #{identifier}."
-                if facts not in self._desktop:
+                if (desktop, facts) not in self._desktop:
                     detail += f"\nDesktop #{identifier}: {facts}"
                     new_desktop = (facts, identifier)
         yield number, _receipt_text(receipt, detail, number)
         self._receipts[id(receipt)] = (number, receipt)
         if original and previous is None:
-            self._details[original] = number
+            self._details[desktop, original] = number
         if new_desktop is not None:
             facts, identifier = new_desktop
-            self._desktop[facts] = identifier
+            self._desktop[desktop, facts] = identifier

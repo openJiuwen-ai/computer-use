@@ -21,6 +21,7 @@ class PreviewStream:
         self.generation = 0
         self.image_generation = 0
         self.application = False
+        self.desktop = None
         self.retried = False
         self.sequence = 0
         self.name = ""
@@ -47,14 +48,18 @@ class PreviewStream:
             self.key = secrets.token_hex(24)
             self.configure({"target": self.target, "port": self.server.sockets[0].getsockname()[1], "key": self.key})
 
-    def select(self, target, application=False):
-        if self.target == target or self.closed:
+    def select(self, target, application=False, *, desktop=None):
+        if (self.target == target and self.desktop == desktop) or self.closed:
             return
         # Full-app capture can hold its last labelled frame through an app handoff.
         # A picker grant ends at its own window boundary.
-        hold = self.application and application and target is not None and self.image is not None
+        hold = (
+            self.desktop == desktop and self.application and application
+            and target is not None and self.image is not None
+        )
         self._disarm(clear=not hold)
         self.application = application
+        self.desktop = desktop
         self.target = target
         self._arm()
 
@@ -173,7 +178,7 @@ class PreviewStream:
                 self.image = base64.b64encode(frame).decode("ascii")
                 if first_frame_at is None:
                     first_frame_at = asyncio.get_running_loop().time()
-                self.name = name
+                self.name = f"[{self.desktop}] {name}" if self.desktop is not None else name
                 self.image_generation = self.generation
                 self.sequence += 1
                 self.changed.set()

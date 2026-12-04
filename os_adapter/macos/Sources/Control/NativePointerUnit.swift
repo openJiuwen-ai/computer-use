@@ -1377,7 +1377,7 @@ enum NativePointerDeliveryPolicy {
     }
 
     func deliver(
-        entry: CGEvent? = nil, check: (CGPoint, Bool) throws -> Void, post: @escaping (CGEvent, CGPoint) -> Void,
+        entry: CGEvent? = nil, check: (CGPoint, Bool) throws -> Void, post: @escaping (CGEvent, CGPoint) throws -> Void,
         canRelease: @escaping () -> Bool, skipped: @escaping () -> Void, onDispatch: () throws -> Void,
         onPosted: () -> Void,
         recoverLocalActivity: ((CGPoint, NativePointerActivityRecovery.Missing) async throws -> Void)? = nil,
@@ -1388,6 +1388,8 @@ enum NativePointerDeliveryPolicy {
         onNativePreparation: (NativePreparationEffect) -> Void = { _ in },
         liveWheelGeometry: (() throws -> WheelGeometry)? = nil,
         prepareFirstPress: (() async throws -> Void)? = nil,
+        afterDragMove: (() async throws -> Void)? = nil,
+        beforeDragRelease: (() async throws -> Void)? = nil,
         beforeFirstInput: ((CGPoint, Bool) throws -> Void)? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil,
         beginTracking: ((TimeInterval) throws -> TrackingPreparation?)? = nil,
@@ -1439,7 +1441,7 @@ enum NativePointerDeliveryPolicy {
         let pair = PairedInput<CGEvent>(
             source: source,
             post: {
-                post($0, lastPoint)
+                try post($0, lastPoint)
                 clickTransport?.recordPointerPacket()
             },
             canRelease: {
@@ -1447,7 +1449,7 @@ enum NativePointerDeliveryPolicy {
                 return canRelease()
             }, postRelease: {
                 defer { endReleaseMetric() }
-                post($0, lastPoint)
+                try post($0, lastPoint)
                 clickTransport?.recordPointerPacket()
                 // Cleanup can submit the final paired release after cancellation in its wait.
                 if finalRequiredEventPosted { onPairedGestureDelivered?() }
@@ -1482,7 +1484,7 @@ enum NativePointerDeliveryPolicy {
                 if let clickTrackingWindow {
                     onNativePreparation(.init(kind: .viewport, phase: .willSend, detail: step, window: clickTrackingWindow))
                 }
-                post(event, point)
+                try post(event, point)
                 if let clickTrackingWindow {
                     onNativePreparation(.init(kind: .viewport, phase: .returned, detail: step, window: clickTrackingWindow))
                 }
@@ -1500,7 +1502,7 @@ enum NativePointerDeliveryPolicy {
                     try postPreparation(entry, at: lastPoint, step: "window-directed tracking entry")
                 } else {
                     try onDispatch()
-                    post(entry, lastPoint)
+                    try post(entry, lastPoint)
                     onPosted()
                 }
             }
@@ -1510,6 +1512,7 @@ enum NativePointerDeliveryPolicy {
                 // Mouse-up belongs to the original event route, even when the
                 // down closed its window. Do not require post-action UI state.
                 guard var event = item.event else {
+                    if held { try await beforeDragRelease?() }
                     try pair.release()
                     held = false
                     continue
@@ -1650,10 +1653,11 @@ enum NativePointerDeliveryPolicy {
                     try pair.press(event, release: release)
                     held = true
                 } else {
-                    post(event, lastPoint)
+                    try post(event, lastPoint)
                 }
                 if index == finalRequiredEvent || activeDragImage != nil { finalRequiredEventPosted = true }
                 onPosted()
+                if event.type == .leftMouseDragged { try await afterDragMove?() }
             }
         }
     }

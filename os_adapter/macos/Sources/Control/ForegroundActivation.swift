@@ -60,6 +60,7 @@ enum ForegroundActivation {
         let receipt: Receipt
         do {
             guard arguments.count == 3 else { throw InvalidRequest() }
+            _ = try NativeIsolatedDesktop.bind()
             receipt = perform(try Request.decode(arguments[2]))
         } catch {
             receipt = .init(
@@ -97,6 +98,8 @@ enum ForegroundActivation {
             return rejected("activation precondition changed")
         }
         guard identity(request.pid) == request.identity else { return rejected("process identity changed") }
+        do { try NativeIsolatedDesktop.requireCurrent() }
+        catch { return rejected("dedicated desktop unavailable") }
         let accepted = activate()
         return .init(
             version: 1, invoked: true, accepted: accepted, reason: nil, applicationBefore: initialized,

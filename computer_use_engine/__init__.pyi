@@ -5,12 +5,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Mapping, TypedDict, overload
+from typing import Literal, Mapping, Self, TypedDict, overload
 
 __all__ = [
     "ActionResult",
     "ActionImpact",
     "ActualInputImpact",
+    "AgentComputer",
     "InputAttempt",
     "InputEffect",
     "PreparationImpact",
@@ -83,7 +84,7 @@ ElementSelector = int | str | ElementPath | VisualRef
 class Computer:
     def __init__(self, *, allow_global_input: bool = True) -> None: ...
     def close(self) -> None: ...
-    def __enter__(self) -> Computer: ...
+    def __enter__(self) -> Self: ...
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None: ...
@@ -132,6 +133,11 @@ class DragGesture:
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None: ...
+
+class AgentComputer(Computer):
+    def __init__(self, account: str, *, allow_global_input: bool = True) -> None: ...
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
 
 class Target:
     # 不可变定位值，由 Element.target 或 Computer/App.point() 取得。
@@ -259,7 +265,9 @@ class PreparationImpact:
 class InputEffect:
     stage: Literal["preparation", "input", "cleanup"]
     device: Literal["mouse", "keyboard", "focus", "element", "clipboard", "application"]
-    transport: Literal["globalHID", "process", "accessibility", "activation", "windowServer", "clipboard", "launch"]
+    transport: Literal[
+        "globalHID", "sessionEvent", "process", "accessibility", "activation", "windowServer", "clipboard", "launch"
+    ]
     mechanism: str
     state: Literal["invoked", "possible", "notInvoked"]
 

@@ -65,6 +65,7 @@ def build(value, *, workspace):
     routing = value.get("routing")
     config = AgentConfig(
         allow_global_input=value.get("allow_global_input", True),
+        agent_account=value.get("agent_account"),
         check_desktop=value.get("check_desktop", False),
         pause_on_user_input=value.get("pause_on_user_input", False),
         max_iterations=value.get("max_iterations", 40),

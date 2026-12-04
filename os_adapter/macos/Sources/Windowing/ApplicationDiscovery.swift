@@ -110,7 +110,7 @@ import AppKit
                 data: try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]), encoding: .utf8)!
             throw DriverError(
                 "multiple running instances match \(selector); candidates: \(json)", code: .ambiguousTarget,
-                next: "use computer.list_windows(app_name=...) with the exact display name, then read the intended app_id and window_ref")
+                next: "use list_windows(app_name=...) on the same Computer, then read the intended app_id and window_ref")
         }
         return candidates.first
     }
@@ -126,7 +126,7 @@ import AppKit
             guard let instance = instances.instance(selector) else {
                 throw DriverError(
                     "application instance selector expired or belongs to another session", code: .staleTarget,
-                    next: "use computer.list_apps() to choose a current instance")
+                    next: "use list_apps() on the same Computer to choose a current instance")
             }
             // Never fall through to installed lookup or launch for an instance ID.
             try BackgroundTarget(instance).validate()

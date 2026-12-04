@@ -29,6 +29,7 @@ from computer_use.session.images import (
     register_image as register_session_image,
 )
 
+from .execution import current_operation_controller
 from .host import global_input_allowed
 
 __all__ = [
@@ -49,11 +50,19 @@ if TYPE_CHECKING:
 
 
 def register_image(png, source):
+    if getattr(current_operation_controller.get(), "isolated_desktop", False):
+        source = {**source, "computerName": "agent_computer"}
+
     def summary(image):
         size = png_size(image)
         return png_summary(size["width"], size["height"], len(image))
 
     return register_session_image(png, source, summary)
+
+
+def image_computer_name(png):
+    known = _source(png)
+    return known["source"].get("computerName", "computer") if known is not None else None
 
 
 def _context_text(value: str | DisplayDocument | DisplayText | None) -> str | None:
@@ -144,16 +153,17 @@ def _delivered_regions(source, coordinates, size):
 def _point_hints(source, stale=False) -> ImagePointHints:
     if source is None or stale or not source.get("mappingAvailable", True):
         return ImagePointHints()
+    computer = source.get("computerName", "computer")
     if source["kind"] == "desktop":
-        actions = ("Global click: computer.click(target=p)",) if global_input_allowed() else ()
-        return ImagePointHints(("Image point: p = computer.point((x, y))",), actions)
+        actions = (f"Global click: {computer}.click(target=p)",) if global_input_allowed() else ()
+        return ImagePointHints((f"Image point: p = {computer}.point((x, y))",), actions)
     if source["kind"] != "window":
         return ImagePointHints()
     coordinate_windows = source.get("coordinate_windows")
     refs = coordinate_windows() if callable(coordinate_windows) else ()
     if callable(coordinate_windows) and not refs:
         return ImagePointHints()
-    application = f"computer.app({source['selector']!r})"
+    application = f"{computer}.app({source['selector']!r})"
     points = (
         tuple(f"Image point for window={ref}: p = {application}.point((x, y), window={ref})" for ref in refs)
         if refs
@@ -164,7 +174,7 @@ def _point_hints(source, stale=False) -> ImagePointHints:
     return ImagePointHints(
         points,
         (f"App click: {application}.click(at=p)",)
-        + (("Global click: computer.click(target=p)",) if global_input_allowed() else ()),
+        + ((f"Global click (explicit): {computer}.click(target=p)",) if global_input_allowed() else ()),
         target() if callable(target) else target,
         windows=refs,
         owner=owner() if owner is not None else None,

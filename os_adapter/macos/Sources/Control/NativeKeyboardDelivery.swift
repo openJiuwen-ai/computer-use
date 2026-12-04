@@ -149,7 +149,7 @@ import Carbon
 /// input posts directly to the session without an object or focus contract.
 @MainActor enum NativeKeyboardDelivery {
     case process(BackgroundEvents.KeyboardRecipient)
-    case desktop
+    case desktop(NativeDesktopEventEndpoint)
 
     var processRecipient: BackgroundEvents.KeyboardRecipient? {
         if case .process(let value) = self { return value }
@@ -170,18 +170,16 @@ import Carbon
     func requireAdmission() throws {
         switch self {
         case .process: try BackgroundEvents.requireKeyboardRoute()
-        case .desktop: try Input.requireDesktopInput()
+        case .desktop(let endpoint):
+            try Input.requireDesktopInput()
+            try endpoint.requireCurrent()
         }
     }
 
-    func post(_ event: CGEvent) {
+    func post(_ event: CGEvent) throws {
         switch self {
         case .process(let recipient): BackgroundEvents.postKey(event, to: recipient)
-        case .desktop:
-            let activity = NativeInputActivity.begin(
-                device: .keyboard, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
-            event.post(tap: .cghidEventTap)
-            activity?.returned()
+        case .desktop(let endpoint): try endpoint.post(event, device: .keyboard)
         }
     }
 
@@ -189,7 +187,7 @@ import Carbon
     func canRelease(expectedProcess: NativeProcessIdentity?) -> Bool {
         switch self {
         case .process(let recipient): return NativeProcessIdentity.read(recipient.pid) == expectedProcess
-        case .desktop: return true
+        case .desktop(let endpoint): return endpoint.canRelease
         }
     }
 }

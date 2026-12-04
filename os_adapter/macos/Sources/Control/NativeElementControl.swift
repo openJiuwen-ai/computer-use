@@ -48,7 +48,7 @@ import ApplicationServices
 
     /// An explicit name needs only its own declaration. Localized aliases
     /// additionally need a complete, bounded description catalogue.
-    func explicitAction(_ element: AXUIElement, request: String) throws -> NativeAction.Item? {
+    static func explicitAction(_ element: AXUIElement, request: String) throws -> NativeAction.Item? {
         try RequestDiagnostics.checkCancellation()
         var raw: CFArray?
         let status = AXUIElementCopyActionNames(element, &raw)

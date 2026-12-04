@@ -22,6 +22,16 @@ import ApplicationServices
         self.facts = NativeFactCollector(registry: registry, inspection: inspection)
     }
 
+    // Borrow only a registered document on this completed object's own original path.
+    // This write-side hint performs no AX reads or other desktop operations.
+    func recordIsolatedWebGesture(node: String, scope: String, input: NativeChromiumWindowRead.Input, point: CGPoint) {
+        guard let target = registry.target(node), target.scope == scope,
+              target.application.processIdentifier == input.process.pid,
+              let document = target.context.last(where: { $0.identity.attributes[kAXRoleAttribute] == "AXWebArea" })?.native.element
+        else { return }
+        chromiumWindowReads.recordIsolated(input, scope: scope, document: document, point: point)
+    }
+
     func retainNode(_ ref: String) -> (() -> Void)? { registry.retain(ref) }
 
     /// Consume a directory's positive end-of-lifetime evidence, never a missing

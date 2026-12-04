@@ -53,6 +53,12 @@ import Foundation
         recordPreparation(change)
     }
     func recordAccepted() { acceptedCount += 1 }
+    func recordGlobalEventPosted(_ operation: NativeOperation) {
+        operation.recordInputDispatch()
+        recordAccepted()
+        if dispatch != "dispatched" { dispatch = "partial" }
+        onEffect()
+    }
     func recordCleanupUnknown() { cleanup = "unknown" }
 
     func recordClipboardRestore(_ outcome: PasteboardTransaction.RestoreResult) {

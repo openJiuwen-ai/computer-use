@@ -133,6 +133,96 @@ import ApplicationServices
                      point: { try Self.elementCenter(element) })
     }
 
+    /// Object writes on an isolated desktop retain the original registration. Direct Computer
+    /// input above still describes a screen location and does not inherit these object checks.
+    func isolatedInputTarget(_ raw: Any) throws -> IsolatedObjectTarget {
+        let fields = try object(raw, keys: ["target", "point", "kind"])
+        let ref = try NativeTarget(fields["target"])
+        try ref.requireSession(session)
+        let scope = try string(ref.surface, label: "surface")
+        let instance = try string(ref.instance, label: "instance")
+        if let capture = ref.capture {
+            guard ref.node == nil else {
+                throw DriverError("image pointer cannot mix element and pixel bindings", code: .invalidRequest)
+            }
+            let foreground = try globalClickTarget(["target": ref.wire, "point": fields["point"] ?? NSNull()])
+            return .init(foreground: foreground, geometry: .init(validate: {
+                _ = try self.retainedCapture(ref, id: capture)
+            }))
+        }
+        guard fields["point"] is NSNull else {
+            throw DriverError("original element and window bindings do not carry pixels", code: .invalidRequest)
+        }
+        let read = try ref.node.map { try applications.readRoot($0) }
+        let app = try appSelections.entry(instance).owner
+        if let read, read.scope != scope || !app.isEqual(read.application) {
+            throw DriverError("the original node belongs to another UI scope", code: .staleTarget)
+        }
+        let appRoot = try directory.applicationRootScope(
+            instance: instance, root: ref.rootWindow, surface: scope, containing: read?.element)
+        let surface = try appRoot == nil
+            ? directory.windowScope(instance: instance, root: ref.rootWindow, surface: scope).surface : nil
+        let observedWindow = read?.observedInteractionSurface.map {
+            WindowGeometry.presentedWindow($0, pid: app.processIdentifier)
+        }
+        let original = observedWindow ?? surface?.element
+        let liveLeafWindow = read.flatMap { AXAccess.element($0.element, kAXWindowAttribute) }
+        let liveLeafID = liveLeafWindow.flatMap(BackgroundEvents.nativeWindowID)
+        var window = original ?? liveLeafWindow
+        var id = observedWindow.flatMap(BackgroundEvents.nativeWindowID)
+            ?? surface?.native?.mapping.id ?? window.flatMap(BackgroundEvents.nativeWindowID)
+        if let surface, let read, let liveLeafID, liveLeafID != id, observedWindow == nil {
+            // A real popup can have its own WID even when observed through the document.
+            // Use the registered physical containment path before admitting this different WID.
+            let verified = try inputScope(ref, canonicalize: false, observed: read)
+            window = verified.window ?? surface.element
+            id = window.flatMap(BackgroundEvents.nativeWindowID) ?? id
+            guard id == liveLeafID else {
+                throw DriverError("the element moved outside its bound window", code: .staleTarget)
+            }
+        }
+        let element = read?.element ?? appRoot?.element
+        let windowID = id
+        let scrolling = fields["kind"] as? String == "scroll"
+        let foreground = NativeGlobalClickTarget(application: app, window: id, windowElement: window,
+                                                element: element, point: {
+            guard let element, var frame = AXAccess.frame(element) else {
+                throw DriverError("the original object has no usable pointer geometry", code: .observationIncomplete)
+            }
+            if let windowID, let row = WindowServerInfo.window(windowID).flatMap(NativeInputWindowQuery.row) {
+                frame = frame.intersection(row.frame)
+            }
+            if scrolling, let viewport = try IsolatedObjectGeometry.scrollViewport(element) {
+                frame = frame.intersection(viewport)
+            }
+            guard !frame.isEmpty, !frame.isInfinite else {
+                throw DriverError("the original object is outside its visible viewport", code: .inputUnavailable)
+            }
+            if !scrolling, let point = AXAccess.activationPoint(element), frame.contains(point) { return point }
+            return CGPoint(x: frame.midX, y: frame.midY)
+        })
+        return .init(foreground: foreground, geometry: .init(validate: {
+            if let read {
+                try read.validate()
+                if let liveLeafID, let now = AXAccess.element(read.element, kAXWindowAttribute)
+                    .flatMap(BackgroundEvents.nativeWindowID), liveLeafID != now {
+                    throw DriverError("the original element changed physical windows", code: .staleTarget)
+                }
+            }
+            if appRoot != nil {
+                _ = try self.directory.applicationRootScope(instance: instance, root: ref.rootWindow,
+                                                            surface: scope, containing: read?.element)
+            } else if read == nil, let surface {
+                try self.directory.validateWindow(surface)
+            }
+        }), checkCloseControl: {
+            try self.checkWindowCloseControl(original: ref.wire, target: ref.wire, recoverable: true)
+        }, recordCompletedWebGesture: { point in
+            guard let node = ref.node, let input = self.retainedWindowReadInput(scope), input.window == windowID else { return }
+            self.applications.recordIsolatedWebGesture(node: node, scope: scope, input: input, point: point)
+        })
+    }
+
     func observationSurface(_ binding: [String: Any]) throws -> NativeDirectory.Surface {
         try sharing.checkAvailable()
         return try directory.windowScope(

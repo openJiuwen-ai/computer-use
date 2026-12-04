@@ -5,15 +5,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.native.contracts import Intent, OperationTarget
 from computer_use.native.port import NativePort
+from computer_use.pipeline import Contract, Effect
+from computer_use.pipeline.core import Node
 
 from .call.model import EngineRequest
 from .call.pipeline import EngineCallPipeline
 
 if TYPE_CHECKING:
+    from computer_use.interaction.controller import SessionController
     from computer_use.interaction.records import ElementPath as LookupPath
     from computer_use.interaction.records import Remaining
     from computer_use.pipeline.core import Control
@@ -64,3 +68,29 @@ class Engine:
             ),
             _control,
         )
+
+
+class DirectedObjectWrite(Node["ActionPlan", "Record"]):
+    """Dispatch an addressed action through the session's directed input engine."""
+
+    def __init__(self, controller: SessionController) -> None:
+        self.controller = controller
+        self.children = ()
+        super().__init__("DirectedObjectWrite", Contract(ActionPlan, dict, frozenset(Effect)))
+
+    async def _arun(self, plan: ActionPlan, control: Control) -> Record:
+        request, engine = plan.request, self.controller.engine
+        intent, target = plan.mechanism or request.intent, cast("OperationTarget", plan.target)
+        options: Record = {"path": request.path, "query_timeout_ms": request.query_timeout_ms, "_control": control}
+        if request.forward_current:
+            options["forward_current"] = True
+        self.children = (engine.pipeline,)
+        try:
+            if plan.remaining is not None:
+                return await engine.execute_in_call(intent, target, plan.remaining, **options)
+            return await engine.execute(intent, target, **options)
+        finally:
+            self.children = ()
+
+    def _run(self, value: ActionPlan, control: Control) -> Record:
+        raise TypeError("Writes require arun()")

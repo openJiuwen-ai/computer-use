@@ -7,6 +7,12 @@ import ApplicationServices
 // receiver is substituted; this harness never starts capture or posts input.
 // Cancellation fan-out and NativeOperation's observe/stop/foreground-return
 // methods are copied verbatim by the runner; only OS receiver ports are faked.
+@MainActor enum NativeIsolatedDesktop {
+    static let isConfigured = false
+    static let isRevoked = false
+    static func bind() throws -> [String: Any] { [:] }
+    static func requireCurrent() throws {}
+}
 @MainActor final class WindowSharing {
     let pickerOnly: Bool
     init(pickerOnly: Bool) { self.pickerOnly = pickerOnly }

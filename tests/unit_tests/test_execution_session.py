@@ -155,3 +155,16 @@ def test_execute_can_be_passed_to_asyncio_run():
     session = ExecutionSession()
     session._closed = True
     assert asyncio.run(session.execute("must not run"))["isError"]
+
+
+def test_sdk_accepts_an_embedded_executor_without_optional_host_admission():
+    from types import SimpleNamespace
+
+    from computer_use.client.execution import synchronous
+
+    @synchronous
+    async def observed(handle):
+        return handle._controller
+
+    handle = SimpleNamespace(_controller=object(), _executor=SimpleNamespace(run=lambda start: asyncio.run(start())))
+    assert observed(handle) is handle._controller

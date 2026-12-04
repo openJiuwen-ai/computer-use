@@ -20,12 +20,22 @@ import AppKit
     private var ownedChange: Int?
     private var ownedContents: Contents?
 
-    private func mutate<T>(_ mechanism: String, stage: NativeInputActivity.Stage, _ body: () -> T) -> T {
+    private func mutate<T>(_ mechanism: String, stage: NativeInputActivity.Stage, _ body: () -> T) throws -> T {
         let effect = NativeInputActivity.begin(
             device: .clipboard, transport: .clipboard, mechanism: mechanism, stage: stage)
+        try NativeIsolatedDesktop.requireCurrent(recording: effect)
         let result = body()
         effect?.returned()
         return result
+    }
+
+    private func clear(_ stage: NativeInputActivity.Stage) throws -> Int {
+        if NativeIsolatedDesktop.isConfigured {
+            return try mutate("NSPasteboard.prepareForNewContents.currentHostOnly", stage: stage) {
+                pasteboard.prepareForNewContents(with: .currentHostOnly)
+            }
+        }
+        return try mutate("NSPasteboard.clearContents", stage: stage) { pasteboard.clearContents() }
     }
 
     init(_ pasteboard: NSPasteboard = .general) throws {
@@ -67,7 +77,7 @@ import AppKit
         return pasteboard.changeCount == generation
     }
 
-    func install(_ text: String) throws {
+    func install(_ text: String, onMutation: () -> Void = {}) throws {
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string), let data = item.data(forType: .string) else {
             throw DriverError("could not prepare clipboard text; no paste sent", code: .inputUnavailable)
@@ -79,10 +89,11 @@ import AppKit
         // NSPasteboard has no compare-and-swap operation. Check on both sides
         // of our mutations and never adopt a later generation. A simultaneous
         // external write between the check and clear cannot be made atomic.
-        ownedChange = mutate("NSPasteboard.clearContents", stage: .preparation) { pasteboard.clearContents() }
+        ownedChange = try clear(.preparation)
         ownedContents = []
+        onMutation()
         try validateOwnership()
-        let written = mutate("NSPasteboard.writeObjects", stage: .preparation) { pasteboard.writeObjects([item]) }
+        let written = try mutate("NSPasteboard.writeObjects", stage: .preparation) { pasteboard.writeObjects([item]) }
         if let ownedChange, matches(temporary, generation: ownedChange) { ownedContents = temporary }
         guard written, ownedContents == temporary else {
             throw DriverError("could not place text on the clipboard; no paste sent", code: .inputUnavailable)
@@ -141,14 +152,14 @@ import AppKit
         guard matches(ownedContents, generation: ownedChange) else { return .ownershipLost }
         self.ownedChange = nil
         self.ownedContents = nil
-        let restoreChange = mutate("NSPasteboard.clearContents", stage: .cleanup) { pasteboard.clearContents() }
+        guard let restoreChange = try? clear(.cleanup) else { return .failed }
         guard matches([], generation: restoreChange) else { return .ownershipLost }
         if items.isEmpty { return .restored }
-        let written = mutate("NSPasteboard.writeObjects", stage: .cleanup) {
+        let written = try? mutate("NSPasteboard.writeObjects", stage: .cleanup) {
             writeItems?(items) ?? pasteboard.writeObjects(items)
         }
         guard pasteboard.changeCount == restoreChange else { return .ownershipLost }
-        guard written else { return .failed }
+        guard written == true else { return .failed }
         guard matches(original, generation: restoreChange) else { return .ownershipLost }
         return .restored
     }

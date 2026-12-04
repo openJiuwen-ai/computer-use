@@ -12,6 +12,9 @@ import ApplicationServices
             throw DriverError("another native operation owns the desktop", code: .invalidRequest)
         }
         let mode = begin.mode, request = begin.intent, intent = request.kind
+        if NativeIsolatedDesktop.isConfigured, mode == "write", !request.globalInput, !request.isApplicationLifecycle {
+            throw DriverError("dedicated desktop input requires a foreground gesture", code: .inputUnavailable)
+        }
         if request.globalInput { RequestDiagnostics.lifetime?.preserveGlobalInputOnSharingStop() }
         let budgetStart = ProcessInfo.processInfo.systemUptime
         // Subscribe before waiting for the desktop. A switch out and back

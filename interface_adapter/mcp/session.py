@@ -13,6 +13,7 @@ from collections import deque
 from computer_use.native import driver_exec
 from computer_use.native.preview import is_preview_event
 
+from .desktop_activity import MAX_WAIT_SECONDS
 from .diagnostics import Journal
 from .output import OutputBuffer, is_output
 from .worker_lifecycle import EXIT_SETTLE_SECONDS, READY_ENV, WorkerLifecycle, WorkerStartupFailure
@@ -45,11 +46,13 @@ def completed(value):
 
 class ExecutionSession:
     def __init__(
-        self, timeout_ms=45000, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None
+        self, timeout_ms=45000, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None,
+        agent_account=None,
     ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
+        self.agent_account = agent_account
         self.demo_foreground = demo_foreground
         self._banner = banner
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
@@ -263,6 +266,7 @@ class ExecutionSession:
             cancel=None,
             sent=False,
             userStopped=False,
+            desktopWaits={},
             deadline=loop.time() + self.timeout_ms / 1000,
         )
 
@@ -274,8 +278,10 @@ class ExecutionSession:
                 return
             if pending["timer"] is not None:
                 pending["timer"].cancel()
-            pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
-            pending["deadline"] = loop.time() + self.timeout_ms / 1000
+            # Other commands may make progress while an overlapping A operation waits.
+            latest_wait = max(pending["desktopWaits"].values(), default=0.0)
+            pending["deadline"] = max(loop.time(), latest_wait) + self.timeout_ms / 1000
+            pending["timer"] = loop.call_at(pending["deadline"], stalled)
             try:
                 if on_progress is not None:
                     result = on_progress()
@@ -354,10 +360,13 @@ class ExecutionSession:
             except (RuntimeError, OSError):
                 _LOG.debug("Preview producer disconnected.", exc_info=True)
 
-    def _select_preview(self, target, application=False):
+    def _select_preview(self, target, application=False, desktop=None):
         if self.preview_stream is not None:
             try:
-                self.preview_stream.select(target, application)
+                if desktop is None:
+                    self.preview_stream.select(target, application)
+                else:
+                    self.preview_stream.select(target, application, desktop=desktop)
             except Exception:  # noqa: BLE001 - viewer callbacks do not own execution receipts
                 _LOG.debug("Window preview selection failed.", exc_info=True)
 
@@ -379,6 +388,9 @@ class ExecutionSession:
             COMPUTER_USE_WORKER_PROTOCOL=FRAMED_PROTOCOL,
             **{READY_ENV: "1", PIPELINE_TAG_ENV: "1"},
         )
+        worker_args = ("--allow-global-input" if self.allow_global_input else "--no-allow-global-input",)
+        if self.agent_account is not None:
+            worker_args += ("--agent-account", self.agent_account)
         if os.name == "nt":
             from .windows_worker import WorkerInterpreterOutsideJob, start_windows_worker
 
@@ -399,7 +411,7 @@ class ExecutionSession:
             try:
                 child, self._reader, self._writer, job, listener = await start_windows_worker(
                     env,
-                    module_args=("--allow-global-input" if self.allow_global_input else "--no-allow-global-input",),
+                    module_args=worker_args,
                     stderr=asyncio.subprocess.PIPE,
                     on_spawned=spawned,
                     timeout=worker.remaining(),
@@ -431,7 +443,7 @@ class ExecutionSession:
                 sys.executable,
                 "-m",
                 "computer_use_mcp.runtime",
-                "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
+                *worker_args,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
@@ -502,7 +514,7 @@ class ExecutionSession:
                 elif "previewTarget" in message:
                     target = message["previewTarget"]
                     if target is None or isinstance(target, str):
-                        self._select_preview(target, message.get("applicationPreview") is True)
+                        self._select_preview(target, message.get("applicationPreview") is True, message.get("desktop"))
                 elif "preview" in message:
                     if is_preview_event(message["preview"]):
                         try:
@@ -517,7 +529,14 @@ class ExecutionSession:
                         pending = self._pending
                         if pending is not None and message.get("executionId") == pending["id"]:
                             kind = event.get("kind")
-                            if kind in ("command_start", "command_end"):
+                            if kind == "desktop_paused":
+                                wait_deadline = asyncio.get_running_loop().time() + MAX_WAIT_SECONDS
+                                pending["desktopWaits"][event["waitId"]] = wait_deadline
+                                pending["progress"]()
+                            elif kind == "desktop_wait_end":
+                                pending["desktopWaits"].pop(event["waitId"], None)
+                                pending["progress"]()
+                            elif kind in ("command_start", "command_end"):
                                 pending["progress"]()
                             elif (
                                 kind == "sdk_operation_start" and self._banner is not None
@@ -636,15 +655,16 @@ class ExecutionSession:
             self._last_progress["isError"] = True
         if "failure" in worker_meta:
             failure = worker_meta["failure"]
+            fields = ("code", "target", "effect", "receipt", "scope_cleanup", "desktop")
             self._last_progress["failure"] = {
-                key: failure[key] for key in ("code", "target", "effect", "receipt", "scope_cleanup") if key in failure
+                key: failure[key] for key in fields if key in failure
             }
         result["_meta"] = {
             **result.get("_meta", {}),
             "computer-use": {
                 **self._journal.metadata(),
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
-                **{key: worker_meta[key] for key in ("receipts", "failure") if key in worker_meta},
+                **{key: worker_meta[key] for key in ("receipts", "failure", "desktops") if key in worker_meta},
                 "executionId": pending["id"],
                 "durationMs": duration,
                 "progress": self._last_progress,

@@ -40,6 +40,20 @@ if arguments.contains("--check-permissions") {
     exit(0)
 }
 
+if arguments == ["--request-agent-screen-capture"] {
+    do {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            throw DriverError("screen recording permission must be requested by the Jiuwen CUA app")
+        }
+        let accepted = try NativeIsolatedDesktop.requestScreenCapture()
+        try writeJSON(Driver.permissionStatus().merging(["screenCaptureRequestAccepted": accepted]) { _, new in new })
+    } catch {
+        try? writeJSON(["error": String(describing: error)])
+        exit(1)
+    }
+    exit(0)
+}
+
 if let metadata = try? JSONSerialization.data(
     withJSONObject: [
         "kind": "backend", "version": "0.0.1",

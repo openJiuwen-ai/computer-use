@@ -77,11 +77,16 @@ class ObservationPresenter:
         self._next_source = 0
 
     def source_id(self, observation):
-        id_ = self._sources.get(observation["source"])
+        if "capturedSource" in observation:
+            return observation["capturedSource"]
+        return self.current_source_id(observation["source"])
+
+    def current_source_id(self, source):
+        id_ = self._sources.get(source)
         if id_ is None:
             self._next_source += 1
             id_ = self._next_source
-            self._sources.set(observation["source"], id_)
+            self._sources.set(source, id_)
         return id_
 
     def key(self, observation):
@@ -104,10 +109,12 @@ class ObservationPresenter:
     def invalidate(self, source=None):
         if source is None:
             self._baselines.invalidate()
+            self._sources.clear()
             return
         source_id = self._sources.get(source)
         if source_id is not None:
             self._baselines.invalidate(source_id)
+            self._sources.delete(source)
 
     def close(self):
         self._baselines.close()
@@ -227,6 +234,25 @@ class ObservationOutput:
     def __init__(self, presenter):
         self.presenter = presenter
         self._pending = {}
+        self._writes = {}
+        self._latest_write = {}
+
+    def before_write(self, source, budget):
+        write = {"source": source, "dispatched": False}
+        self._writes[id(source), budget] = self._latest_write[id(source)] = write
+
+    def action(self, source, budget, number, dispatched):
+        write = self._writes.get((id(source), budget))
+        if write is not None:
+            write["dispatched"] = dispatched
+            write["action"] = number
+
+    def attach_write(self, observation, budget):
+        source_id = id(observation["source"])
+        write = self._writes.get((source_id, budget))
+        if write is not None and budget is not None and write.get("action") is not None:
+            observation["capturedAfterAction"] = write["action"]
+        observation["write"] = write if write is not None else self._latest_write.get(source_id)
 
     def observe(self, observation):
         # App/Window aliases and tree/both views can describe the exact same
@@ -257,6 +283,8 @@ class ObservationOutput:
 
     def superseded(self, previous, observation, incoming):
         trees = self.presenter.trees(previous)
+        if self.presenter.source_id(previous) != self.presenter.source_id(observation):
+            return False
         if previous.get("explicitRead") or previous.get("full") or previous["state"].get("preparation"):
             return False
         if previous.get("presentationGap") or observation.get("presentationGap"):
@@ -319,8 +347,18 @@ class ObservationOutput:
         covered = {(replacement_scope[1], item[1], item[0], item[2]) for item in replacement_scope[2]}
         return all((scope[1], item[1], item[0], item[2]) in covered | ended for item in scope[2])
 
+    def absent_transients(self, entries):
+        # Each desktop's latest complete observation can account for its own transient windows.
+        by_source = {}
+        for entry in entries:
+            by_source.setdefault(id(entry["observation"]["source"]), []).append(entry)
+        absent = {}
+        for key, samples in by_source.items():
+            absent.update(self._absent_transients(samples, self._latest_write.get(key)))
+        return absent
+
     @staticmethod
-    def absent_transients(entries, last_write):
+    def _absent_transients(entries, last_write):
         """Reduce earlier automatic transient bodies only with a complete later app sample."""
         if len(entries) < 2 or last_write is None or not last_write["dispatched"]:
             return {}
@@ -358,6 +396,8 @@ class ObservationOutput:
             write = observation["write"]
             if transient is None or entry["pinned"] or entry["superseded"]:
                 continue
+            if observation.get("capturedSource") != latest.get("capturedSource"):
+                continue
             if observation.get("presentationGap") or observation["state"].get("preparation"):
                 continue
             if observation["source"] is not latest["source"] or write is last_write or write is None:
@@ -375,10 +415,6 @@ class ObservationOutput:
             ):
                 absent[id(entry)] = ref
         return absent
-
-    def invalidate(self, source):
-        self.presenter.invalidate(source)
-        self.discard_pending(source)
 
     def discard_pending(self, source):
         for key, observation in list(self._pending.items()):

@@ -108,6 +108,8 @@ computer-use/
 
 - [Build from source: macOS, Windows and Linux dependencies](docs/build-from-source.en.md)
 - [MCP build, installation and integration](docs/mcp.en.md)
+- [Set up a separate agent desktop on the same Mac (Chinese)](docs/macos-agent-desktop.md)
+- [Input routes and module boundaries for the two macOS desktops (Chinese)](docs/design/macos-input-routes.md)
 - [DeepAgent build, installation and integration](docs/deepagent.en.md)
 - [Development packaging](PACKAGING.md)
 

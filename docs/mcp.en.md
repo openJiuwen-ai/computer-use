@@ -98,9 +98,11 @@ execution session.
 
 **3. Reload after source changes.** Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver, then restart the MCP connection.
 
-On macOS, App and Element operations use object or directed input. Call a direct Computer method for global
+On the shared macOS desktop, App and Element operations use object or directed input. Call a direct Computer method for global
 input. Add `--no-allow-global-input` to the connector's `args` to restrict global input. The target computer
 still requires system permissions.
+
+Set `--agent-account cuaagent` to also expose `agent_computer` for a separate local user's virtual desktop. The original `computer` stays bound to the shared desktop. [Account setup, start and stop (Chinese)](macos-agent-desktop.md)
 
 ## 4. Interface reference
 

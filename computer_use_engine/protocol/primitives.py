@@ -63,6 +63,11 @@ def finite(value: Any) -> bool:
         return False
 
 
+def json_integer(value: Any) -> bool:
+    """The JSON integer representation, excluding boolean and floating-point fields."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def safe_integer(value: Any) -> bool:
     return finite(value) and -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER and int(value) == value
 

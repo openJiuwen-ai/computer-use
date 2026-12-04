@@ -50,11 +50,12 @@ import AppKit
                         try background.validate()
                         try op.check(write: true)
                         try RequestDiagnostics.checkCancellation()
+                        let attempt = NativeInputActivity.begin(
+                            device: .application, transport: .launch, mechanism: "NSWorkspace.openApplication")
+                        try NativeIsolatedDesktop.requireCurrent(recording: attempt)
                         dispatch = "unknown"
                         op.recordInputDispatch()
                         launch.recordEffect()
-                        let attempt = NativeInputActivity.begin(
-                            device: .application, transport: .launch, mechanism: "NSWorkspace.openApplication")
                         defer { attempt?.returned() }
                         let opened = try await workspace.openApplication(at: url, configuration: configuration)
                         dispatch = "dispatched"

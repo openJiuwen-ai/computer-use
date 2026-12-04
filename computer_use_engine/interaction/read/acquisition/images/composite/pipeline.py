@@ -30,7 +30,7 @@ from computer_use.session.interface_images import (
     signature,
 )
 from computer_use.session.interfaces import WindowIdentity, WindowLifetime
-from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
+from computer_use.session.operations import OperationDeadlineExceeded, computer_name, current_operation_budget
 from computer_use.session.surface_content import display_host
 from PIL import Image
 
@@ -527,7 +527,7 @@ class InterfaceImagePipeline:
                 None,
             )
         )
-        application_target = "computer.app(" + repr(str(state.selector)) + ")"
+        application_target = f"{computer_name(controller())}.app({str(state.selector)!r})"
         regions = ()
         if len(canvas.pieces) > 1 and not historical:
             boxes = {piece.window: piece.box for piece in canvas.pieces if piece.scope_confirmed}

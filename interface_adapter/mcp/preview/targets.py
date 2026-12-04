@@ -31,11 +31,25 @@ class PreviewTargets:
             owners.update((row["surface"], directory["application"]) for row in directory[kind])
 
     def select(self, connection, surface, application=None):
-        if connection is not None and "nativeApplicationPreviewV1" in getattr(connection, "capabilities", ()):
+        capabilities = getattr(connection, "capabilities", ())
+        unavailable = (
+            getattr(connection, "isolated_desktop", False) is True and "nativeWindowPreviewV1" not in capabilities
+        )
+        if unavailable:
+            surface = application = None
+        elif "nativeApplicationPreviewV1" in capabilities:
             application = application or self._owners.get(connection, {}).get(surface)
         else:
             application = None
         if not application and not surface:
+            if self.connection is not None and (
+                unavailable
+                or getattr(connection, "isolated_desktop", False) != getattr(self.connection, "isolated_desktop", False)
+            ):
+                # An unscoped action on another desktop has no window to show.
+                self.configure(None)
+                self.connection = self.surface = self.application = self.token = None
+                self._publish()
             return
         changed = connection is not self.connection or application != self.application or (
             application is None and surface != self.surface

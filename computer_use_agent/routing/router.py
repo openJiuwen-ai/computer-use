@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .executors import (
     CodeRunner,
@@ -17,10 +17,12 @@ from .executors import (
     execute_cli,
     execute_sdk,
     substitute,
+    template_runners,
     validate_arguments,
 )
 from .metrics import MetricPriors, PathMetricsStore
 from .paths import (
+    GUI_FALLBACK_ID,
     ExecutionStatus,
     FailureClass,
     OutcomeRecord,
@@ -32,6 +34,7 @@ from .paths import (
     TaskPath,
     Verdict,
     VerifySpec,
+    gui_fallback_metric_id,
     gui_fallback_path,
 )
 from .registry import PathRegistry
@@ -88,25 +91,39 @@ class Router:
         arguments: dict | None = None,
         subtasks: list[str] | None = None,
         choose: str | None = None,
+        desktop: str = "computer",
     ) -> RoutePlan:
+        if desktop not in ("computer", "agent_computer"):
+            raise ValueError("desktop must be computer or agent_computer")
         if subtasks:
-            return await self._plan_decomposition(task, app=app, subtasks=subtasks)
-        candidates = await self._candidates(task, app=app, arguments=arguments)
-        return await self._decide(task, candidates, choose, arguments)
+            plan = await self._plan_decomposition(task, app=app, subtasks=subtasks, desktop=desktop)
+        else:
+            candidates = await self._candidates(task, app=app, arguments=arguments, desktop=desktop)
+            plan = await self._decide(task, candidates, choose, arguments, desktop)
+        return replace(plan, desktop=desktop)
 
     async def _decide(
-        self, task: str, candidates: list[RouteCandidate], choose: str | None, arguments: dict | None
+        self, task: str, candidates: list[RouteCandidate], choose: str | None, arguments: dict | None, desktop: str
     ) -> RoutePlan:
         if choose is not None:
-            return await self._resolve_choice(task, candidates, choose, arguments or {})
+            return await self._resolve_choice(task, candidates, choose, arguments or {}, desktop)
         eligible = [candidate for candidate in candidates if candidate.eligible]
         if not eligible:
             return RoutePlan(task=task, decision="refuse", candidates=tuple(candidates), reason="no eligible path")
         chosen = max(eligible, key=lambda candidate: candidate.score)
         if chosen.score >= self.config.policy.min_confidence:
             return RoutePlan(task=task, decision="execute", chosen=chosen, candidates=tuple(candidates))
-        fallback = next((c for c in eligible if c.path.id == gui_fallback_path().id), None)
-        if fallback is not None and await self._fallback_unproven(fallback):
+        fallback = next((c for c in eligible if c.path.id == GUI_FALLBACK_ID), None)
+        if fallback is None:
+            return RoutePlan(
+                task=task,
+                decision="refuse",
+                candidates=tuple(candidates),
+                reason=(f"no path reaches confidence {self.config.policy.min_confidence} "
+                        "and GUI fallback is unavailable"),
+            )
+        attempts = self.store.snapshot(gui_fallback_metric_id(desktop), fallback.path.kind).attempts
+        if self._fallback_unproven(fallback, attempts):
             return RoutePlan(
                 task=task,
                 decision="refuse",
@@ -114,23 +131,15 @@ class Router:
                 reason=(
                     f"best path {chosen.path.id} score {chosen.score:.2f} below confidence "
                     f"{self.config.policy.min_confidence} and GUI fallback success rate is unproven "
-                    f"({fallback.breakdown.get('success', 0):.2f} over "
-                    f"{self.store.snapshot(fallback.path.id, fallback.path.kind).attempts} attempts)"
+                    f"({fallback.breakdown.get('success', 0):.2f} over {attempts} attempts)"
                 ),
-            )
-        if fallback is not None:
-            return RoutePlan(
-                task=task,
-                decision="execute",
-                chosen=fallback,
-                candidates=tuple(candidates),
-                reason=f"no path reaches confidence {self.config.policy.min_confidence}; using GUI fallback",
             )
         return RoutePlan(
             task=task,
-            decision="refuse",
+            decision="execute",
+            chosen=fallback,
             candidates=tuple(candidates),
-            reason=f"no path reaches confidence {self.config.policy.min_confidence} and GUI fallback is unavailable",
+            reason=f"no path reaches confidence {self.config.policy.min_confidence}; using GUI fallback",
         )
 
     async def execute_plan(self, plan: RoutePlan, arguments: dict | None = None) -> RouteResult:
@@ -148,15 +157,25 @@ class Router:
         chosen = plan.chosen
         if chosen is None:
             return RouteResult(plan=plan, success=False, summary="execute decision without a chosen path")
-        if chosen.path.id == gui_fallback_path().id:
+        if chosen.path.id == GUI_FALLBACK_ID:
             return RouteResult(
                 plan=plan,
                 success=None,
-                summary="gui fallback: no registered path justified itself; continue with computer_use",
+                summary=(
+                    "gui fallback: no registered path justified itself; continue with computer_use"
+                    + (" on agent_computer" if plan.desktop == "agent_computer" else "")
+                ),
             )
+        observation = _observation_code(chosen.path.verify, arguments or {})
+        action, observe = template_runners(
+            self._run_code,
+            chosen.path,
+            plan.desktop,
+            keep_locals=chosen.path.sdk is not None and isinstance(observation, str),
+        )
         validation_error = False
         try:
-            execution = await self._dispatch(chosen.path, arguments or {})
+            execution = await self._dispatch(chosen.path, arguments or {}, action)
         except PathArgumentError as error:
             validation_error = True
             execution = RouteExecution(
@@ -166,7 +185,7 @@ class Router:
                 latency_s=0.0,
                 error=str(error),
             )
-        verdict, verdict_detail = await self._verify(chosen.path, execution, arguments or {})
+        verdict, verdict_detail = await self._verify(chosen.path, execution, observation, observe)
         success, verdict = _outcome_success(execution.status, verdict, validation_error)
         execution = RouteExecution(
             **{**execution.__dict__, "verdict": verdict, "detail": f"{execution.detail} {verdict_detail}".strip()}
@@ -199,10 +218,11 @@ class Router:
         arguments: dict | None = None,
         subtasks: list[str] | None = None,
         choose: str | None = None,
+        desktop: str = "computer",
     ) -> RouteResult:
         """Plan and, when the plan decides execution, run it in one call."""
 
-        plan = await self.plan(task, app=app, arguments=arguments, subtasks=subtasks, choose=choose)
+        plan = await self.plan(task, app=app, arguments=arguments, subtasks=subtasks, choose=choose, desktop=desktop)
         if plan.decision == "refuse":
             return RouteResult(plan=plan, success=False, summary=plan.reason)
         return await self.execute_plan(plan, arguments)
@@ -230,7 +250,7 @@ class Router:
         )
 
     async def _resolve_choice(
-        self, task: str, candidates: list[RouteCandidate], choose: str, arguments: dict
+        self, task: str, candidates: list[RouteCandidate], choose: str, arguments: dict, desktop: str
     ) -> RoutePlan:
         """Resolve a model-chosen id even when app/keyword filtering excluded it from candidates."""
 
@@ -245,7 +265,7 @@ class Router:
                 candidates=tuple(candidates),
                 reason=f"no registered path {choose!r}",
             )
-        eligible, reason = await self._eligible(path, arguments)
+        eligible, reason = await self._eligible(path, arguments, desktop)
         breakdown = score_path(path, self.store, self.config.weights).as_dict()
         match = RouteCandidate(
             path=path,
@@ -256,7 +276,7 @@ class Router:
         )
         return self._chosen_plan(task, [*candidates, match], choose)
 
-    async def _plan_decomposition(self, task: str, *, app: str | None, subtasks: list[str]) -> RoutePlan:
+    async def _plan_decomposition(self, task: str, *, app: str | None, subtasks: list[str], desktop: str) -> RoutePlan:
         if not subtasks or len(subtasks) > self.config.policy.max_subtasks:
             return RoutePlan(
                 task=task,
@@ -265,7 +285,7 @@ class Router:
             )
         plans = []
         for index, goal in enumerate(subtasks):
-            sub_plan = await self.plan(goal, app=app)
+            sub_plan = await self.plan(goal, app=app, desktop=desktop)
             if sub_plan.decision == "refuse":
                 return RoutePlan(
                     task=task,
@@ -275,7 +295,9 @@ class Router:
             plans.append(SubtaskPlan(index=index, goal=goal, plan=sub_plan))
         return RoutePlan(task=task, decision="decompose", subtasks=tuple(plans), reason=f"{len(plans)} subtasks routed")
 
-    async def _candidates(self, task: str, *, app: str | None, arguments: dict | None) -> list[RouteCandidate]:
+    async def _candidates(
+        self, task: str, *, app: str | None, arguments: dict | None, desktop: str
+    ) -> list[RouteCandidate]:
         paths = self.registry.query(app=app)
         keywords = tuple(
             word.strip("，。,.!?？!") for word in task.split()[: self.config.policy.task_keywords] if word.strip()
@@ -288,8 +310,9 @@ class Router:
         paths.append(fallback)
         candidates = []
         for path in paths:
-            eligible, reason = await self._eligible(path, arguments or {})
-            breakdown = score_path(path, self.store, self.config.weights).as_dict()
+            eligible, reason = await self._eligible(path, arguments or {}, desktop)
+            metric_path = replace(fallback, id=gui_fallback_metric_id(desktop)) if path is fallback else path
+            breakdown = score_path(metric_path, self.store, self.config.weights).as_dict()
             reasons = () if eligible else (reason,)
             if eligible:
                 candidates.append(
@@ -306,7 +329,12 @@ class Router:
     def _global_input_blocked(self, path: TaskPath) -> bool:
         return path.sdk is not None and path.sdk.requires_global_input and not self.config.global_input_allowed
 
-    async def _eligible(self, path: TaskPath, arguments: dict) -> tuple[bool, str]:
+    async def _eligible(self, path: TaskPath, arguments: dict, desktop: str) -> tuple[bool, str]:
+        uses_gui = path.sdk is not None or path.verify is not None and path.verify.kind == "gui_observe"
+        shared_template = not path.bind_desktop and path.id != GUI_FALLBACK_ID
+        if desktop == "agent_computer" and uses_gui and shared_template:
+            return False, ("this registered GUI template belongs to computer; "
+                           "continue with computer_use on agent_computer")
         ok, reason = self.registry.check_preconditions(path)
         if ok and self._global_input_blocked(path):
             ok, reason = False, "path requires global input, disabled by the host (allow_global_input=False)"
@@ -330,43 +358,42 @@ class Router:
                 return False, "destructive path denied by confirmation"
         return True, ""
 
-    async def _verify(self, path: TaskPath, execution: RouteExecution, arguments: dict) -> tuple[Verdict, str]:
+    async def _verify(self, path: TaskPath, execution: RouteExecution, observation, observe) -> tuple[Verdict, str]:
         spec = path.verify
         if spec is None or spec.kind != "gui_observe":
             return await verify(spec, _evidence(execution))
-        return await self._verify_gui_observe(spec, execution, arguments)
+        return await self._verify_gui_observe(spec, execution, observation, observe)
 
+    @staticmethod
     async def _verify_gui_observe(
-        self, spec: VerifySpec, execution: RouteExecution, arguments: dict
+        spec: VerifySpec, execution: RouteExecution, observation, observe
     ) -> tuple[Verdict, str]:
-        blocked = _gui_observe_block(spec, execution, self._run_code is not None)
+        blocked = _gui_observe_block(spec, execution, observe is not None)
         if blocked is not None:
             return Verdict.UNKNOWN, blocked
+        if isinstance(observation, PathArgumentError):
+            return Verdict.UNKNOWN, f"gui_observe argument error: {observation}"
         try:
-            code = substitute(spec.field, arguments)
-        except PathArgumentError as error:
-            return Verdict.UNKNOWN, f"gui_observe argument error: {error}"
-        try:
-            outcome = await self._run_code(code)
+            outcome = await observe(observation)
         except Exception as error:  # pylint: disable=broad-exception-caught  # transport failure: no evidence either way
             return Verdict.UNKNOWN, f"gui_observe read unavailable: {error}"
         if not outcome.success:
             return Verdict.UNKNOWN, f"gui_observe read failed: {outcome.output[:200]}"
         return _observation_verdict(spec, outcome.output)
 
-    async def _fallback_unproven(self, fallback: RouteCandidate) -> bool:
-        attempts = self.store.snapshot(fallback.path.id, fallback.path.kind).attempts
+    def _fallback_unproven(self, fallback: RouteCandidate, attempts: int) -> bool:
         return (
             attempts >= self.config.policy.refuse_after_attempts
             and fallback.breakdown.get("success", 1.0) < self.config.policy.refuse_floor
         )
 
-    async def _dispatch(self, path: TaskPath, arguments: dict) -> RouteExecution:
+    @staticmethod
+    async def _dispatch(path: TaskPath, arguments: dict, action) -> RouteExecution:
         if path.api is not None:
             return await execute_api(path, arguments)
         if path.cli is not None:
             return await execute_cli(path, arguments)
-        if self._run_code is None:
+        if action is None:
             return RouteExecution(
                 path_id=path.id,
                 status=ExecutionStatus.FAILED,
@@ -374,7 +401,7 @@ class Router:
                 latency_s=0.0,
                 error="no code runner available for sdk/gui path",
             )
-        return await execute_sdk(path, arguments, self._run_code)
+        return await execute_sdk(path, arguments, action)
 
 
 def _evidence(execution: RouteExecution) -> dict:
@@ -398,6 +425,15 @@ def _outcome_success(status: ExecutionStatus, verdict: Verdict, validation_error
     if status is ExecutionStatus.EFFECT_UNKNOWN:
         return None, Verdict.UNKNOWN
     return False, verdict
+
+
+def _observation_code(spec: VerifySpec | None, arguments: dict) -> str | PathArgumentError | None:
+    if spec is not None and spec.kind == "gui_observe" and spec.field:
+        try:
+            return substitute(spec.field, arguments)
+        except PathArgumentError as error:
+            return error
+    return None
 
 
 def _gui_observe_block(spec: VerifySpec, execution: RouteExecution, has_runner: bool) -> str | None:
