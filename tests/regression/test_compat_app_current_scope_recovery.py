@@ -8,23 +8,25 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from compat_application_fixtures import directory, ref, setup, surface
+from compat_read_fixtures import element
+from compat_read_fixtures import snapshot as native_snapshot
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.scope import window_scope
-from computer_use.interaction.query.instances.scope import adopt, display_selection
-from compat_read_fixtures import element, snapshot as native_snapshot
+from computer_use.interaction.query.instances.scope import adopt, display_selection, member_target
 from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, WindowPart, member_target, remember
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import publish
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
 from computer_use.native.contracts import Knowledge
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed
 from computer_use.session.events import observation_delivered, set_observation_handler
 from computer_use.session.interfaces import LookupContext, WindowIdentity, WindowLifetime
-from compat_application_fixtures import directory, ref, setup, surface
+
 from regression.test_compat_d34_read_contracts import directory as read_directory
 from regression.test_compat_d34_read_contracts import setup as read_setup
 from regression.test_compat_d34_read_contracts import window
-
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -63,11 +65,11 @@ def test_app_read_reselects_current_form_after_inner_fixed_launcher_disappears(e
     pipeline = InterfaceReadPipeline(controller)
     target = member_target(state, form)
     tree = native_snapshot(target, nodes=[element(target.node, "AXWindow", "New form controls")])
-    pipeline.member = AsyncMock(return_value=WindowPart(target, tree=tree))
-    result = asyncio.run(pipeline._collect(app, "tree", False, None, before, None, None, None))
+    pipeline.windows.member = AsyncMock(return_value=WindowPart(target, tree=tree))
+    result = asyncio.run(pipeline.collect_resolved(app, "tree", False, None, before, None, None, None))
     assert "New form controls" in result.text
     controller.reader.read.assert_awaited_once()
-    assert pipeline.member.await_count == 1 and pipeline.member.call_args.args[1]["window"] == "Form"
+    assert pipeline.windows.member.await_count == 1 and pipeline.windows.member.call_args.args[1]["window"] == "Form"
     assert state.anchor.root.root_window == "Form"
     assert state.input_context == WindowIdentity.of(form)
     identity = WindowIdentity.of(launcher)

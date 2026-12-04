@@ -231,7 +231,8 @@ async def exercise(case, output):
         assert forced == [(True, True)], (observed, forced)
         if outcome is not None:
             assert outcome[4] == "RuntimeError", outcome
-        assert observed[-1][:3] == ["driver_forced_exit", "after-invalidate-1", "retirement"], observed
+        close_context = next(row[1] for row in observed if row[0] == "invalidate")
+        assert observed[-1][:3] == ["driver_forced_exit", close_context, "retirement"], observed
         assert not process_running(pid), "wait_closed returned before the driver was reaped"
     if case == "hello-timeout":
         assert outcome[:3] == ["execution_failed", "none", "hello"], outcome

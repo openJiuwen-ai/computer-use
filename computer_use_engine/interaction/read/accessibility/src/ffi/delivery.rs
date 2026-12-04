@@ -619,6 +619,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clipping_only_baselines_preserve_their_five_fields() {
+        let legacy = Value::Seq(["3", "scroll_area", "4", "", ""].into_iter().map(text).collect());
+        let note = viewport_note(&legacy).unwrap();
+        let parts: Vec<_> = viewport_note_parts(&note).map(text).collect();
+        assert_eq!(Value::Seq(parts), legacy);
+    }
+
+    #[test]
     fn detached_baseline_keeps_preparation_failure_and_its_exact_encoded_size() {
         for failed in [false, true] {
             let tree = ComparisonTree {

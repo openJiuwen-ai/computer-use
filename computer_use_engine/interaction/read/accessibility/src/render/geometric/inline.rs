@@ -273,3 +273,28 @@ impl<'a> Writer<'a> {
         .rows(self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::numbered_row;
+
+    #[test]
+    fn irregular_rows_label_only_proven_positions_and_keep_spanning_members_once() {
+        let mut number = 0;
+        let span = [(Some(0), "17 caption [across columns 1–2]".to_owned())];
+        assert_eq!(numbered_row(&span, true, &mut number), span[0].1);
+        let cells = [
+            (Some(0), "81 first".into()),
+            (None, "43 other".into()),
+            (Some(2), "52 third".into()),
+        ];
+        assert_eq!(
+            numbered_row(&cells, false, &mut number),
+            "Row 1: C1 81 first | (column unknown) 43 other | C3 52 third"
+        );
+        assert_eq!(
+            numbered_row(&[(Some(1), "28 only".into())], false, &mut number),
+            "Row 2: C2 28 only"
+        );
+    }
+}

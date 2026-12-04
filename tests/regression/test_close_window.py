@@ -67,7 +67,7 @@ def resolve_close_control(query):
         assert root == ROOT and timeout == 30000
         yield SimpleNamespace(token="lease", remaining=lambda: 500)
 
-    controller.port.platform = "macos"
+    controller.transport.platform = "macos"
     controller.port.calls.open = opened
     controller.port.query_relation = query
     with patch("computer_use.interaction.write.request.passes.resolve_window_close.refresh", refresh):
@@ -148,7 +148,7 @@ def test_close_resolves_current_a_proxy_but_retains_window_receipt_and_observati
         adopt(controller, owner, refreshed)
 
     steps = []
-    controller.port.platform = "macos"
+    controller.transport.platform = "macos"
 
     async def resolve():
         task = asyncio.current_task()
@@ -195,7 +195,7 @@ def test_closed_a_does_not_lower_close_to_remaining_b():
     controller, app = setup()
     scope = window_scope(controller, app, ref(app, "a"))
     request = ExecuteAction(scope, Intent("closeWindow"), scope._window_identity)
-    controller.port.platform = "macos"
+    controller.transport.platform = "macos"
     controller.port.query_relation = AsyncMock()
 
     async def refresh(_controller, owner):
@@ -222,7 +222,7 @@ def test_windows_close_dispatches_once_to_exact_window_and_reports_observed_life
         [StepResult(ROOT, Dispatch.DISPATCHED, "Close request sent")],
         policy=HostPolicy(allow_global_input=False),
     )
-    controller.port.platform = "windows"
+    controller.transport.platform = "windows"
     controller.port.calls = port.calls
     controller.transport.retain_session = lambda _: nullcontext()
     controller.engine = Engine(port)
@@ -254,7 +254,7 @@ def test_unimplemented_platform_does_not_fall_back_to_global_close_shortcut():
     controller, app = setup()
     scope = window_scope(controller, app, ref(app, "a"))
     request = ExecuteAction(scope, Intent("closeWindow"), scope._window_identity)
-    controller.port.platform = "linux"
+    controller.transport.platform = "linux"
     with (
         patch(
             "computer_use.interaction.write.request.passes.resolve_window_close.refresh", new_callable=AsyncMock
@@ -279,8 +279,9 @@ def test_unimplemented_platform_does_not_fall_back_to_global_close_shortcut():
 def test_close_uses_exact_application_retirement_after_stale_family_directory(stage, proof, lifecycle):
     from contextlib import nullcontext
 
+    from computer_use.interaction.query.instances.scope import member_target
     from computer_use.interaction.read.acquisition.components.support import ObservationGap
-    from computer_use.interaction.read.views.pipeline import WindowPart, member_target
+    from computer_use.interaction.read.views.window_parts import WindowPart
 
     a, companion, peer = surface("a", accessible=False), surface("child", parent="a"), surface("b")
     controller, app = setup(a, companion, peer)
@@ -316,7 +317,7 @@ def test_close_uses_exact_application_retirement_after_stale_family_directory(st
             gaps=(ObservationGap("tree", "stale_target", stale.detail),),
         )
 
-    controller.interfaces.read_pipeline.member = AsyncMock(side_effect=read_member)
+    controller.interfaces.read_pipeline.windows.member = AsyncMock(side_effect=read_member)
     receipt = {"status": "dispatched", "detail": "AX close invoked."}
     body = SimpleNamespace(contract=SimpleNamespace(effects=frozenset()), arun=AsyncMock(return_value=receipt))
 

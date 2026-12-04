@@ -1,4 +1,4 @@
-"""Raw input survives missing object capabilities; locators never prepare targets."""
+"""Raw input survives missing object capabilities; window clicks retain their exact locator."""
 
 import asyncio
 from dataclasses import replace
@@ -12,14 +12,15 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.global_input import GlobalInput
 from computer_use.interaction.requests import ComputerInput
 from computer_use.native.contracts import Binding, HostPolicy, Intent
-from computer_use.native.transport import ConnectionPort
+from computer_use.native.transport import ConnectionPort, encode_target
 from computer_use.session.desktop_store import DesktopStore
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.results import action_result
 from computer_use.session.windows import WindowReferences
-from regression.test_image_gesture_scope import setup_pipeline
+
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
 from regression.compatibility.test_public_sync_sdk import Controller
+from regression.test_image_gesture_scope import setup_pipeline
 
 
 @pytest.fixture
@@ -127,16 +128,16 @@ def test_raw_public_coordinates_ignore_previous_image_and_keyboard_has_no_target
         assert all(request.points == () for request in controller.actions[1:])
 
 
-def test_global_element_location_has_no_focus_or_membership_checks(primitive_connection):
-    connection = primitive_connection()
+def test_global_element_click_sends_its_original_binding_in_one_native_operation(primitive_connection):
+    connection = primitive_connection(extra_capabilities=("nativeGlobalWindowClickV1",))
     controller = controller_for_connection(connection)
     binding = Binding("session", "app", "window", "surface", "original")
     target = Target(controller, object(), binding, _snapshot={"binding": binding}, _internal=True)
     result = connection.run(GlobalInput(controller).arun(ComputerInput(Intent("click", {}, True), (target,))))
     assert result["status"] == "dispatched"
-    assert [method for method, _ in connection.requests] == ["locatePoint", "begin", "execute", "finish"]
-    assert connection.requests[0][1]["point"] is None
-    assert connection.requests[1][1]["intent"]["parameters"] == {"x": -90, "y": 24}
+    assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+    locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
+    assert locator == {"target": encode_target(binding), "point": None}
 
 
 def test_global_drag_locates_independent_captures_without_same_image_gate(primitive_connection):
@@ -159,12 +160,12 @@ def test_retained_image_locator_uses_delivered_scaling_even_if_scope_is_unconfir
     image.expired = image.unavailable_mapping = True
     image.pieces = tuple(replace(piece, scope_confirmed=False) for piece in image.pieces)
     target = image_target(pipeline.controller, ui, (10, 15))
-    connection = primitive_connection()
+    connection = primitive_connection(extra_capabilities=("nativeGlobalWindowClickV1",))
     controller = controller_for_connection(connection)
     connection.run(GlobalInput(controller).arun(ComputerInput(Intent("click", {}, True), (target,))))
-    assert connection.requests[0][1]["target"]["capture"] == binding.capture
-    assert connection.requests[0][1]["point"] == {"x": 20, "y": 30}
-    assert connection.requests[1][1]["intent"]["parameters"] == {"x": -280, "y": 70}
+    assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
+    locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
+    assert locator["target"]["capture"] == binding.capture and locator["point"] == {"x": 20, "y": 30}
 
 
 @pytest.mark.parametrize("dispatch", ["partial", "unknown", "notDispatched"])
@@ -191,7 +192,8 @@ def test_cleanup_failure_keeps_dispatched_input_and_retires_session(primitive_co
         connection.run(GlobalInput(controller).arun(ComputerInput(Intent("key", {"key": "Return"}, True))))
     assert caught.value.effect == "possible"
     assert caught.value.impact["attempts"][0]["dispatch"] == "dispatched"
-    assert caught.value.impact["attempts"][0]["cleanup"] == "unknown"
+    assert caught.value.impact["attempts"][0]["cleanup"] == "complete"
+    assert caught.value.scope_cleanup == "unknown"
     assert controller.port.calls.retired
 
 

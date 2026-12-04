@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 from computer_use_linux.contracts.input_authority import require_global_input
 from computer_use_linux.contracts.protocol import Failure, fields, finite, integer, require
 from computer_use_linux.control.native_target import NativeTarget
-from computer_use_linux.system.x11_pointer import PointerCallbacks
+from computer_use_linux.system.x11_pointer import PointerCallbacks, PointerPlacementChanged
 
 
 def pointer_intent(value, *, element=False):
@@ -162,11 +162,8 @@ class NativePointer:
                 operation, contract["target"], ctx, local_points=contract["localPoints"]
             )
             gesture = PointerGesture(points, tuple(native.rect) if native is not None else None)
-            require(
-                contract["gesture"] is None or gesture == contract["gesture"],
-                "The window moved after the pointer gesture was frozen.",
-                "stale_target",
-            )
+            if contract["gesture"] is not None and gesture != contract["gesture"]:
+                raise PointerPlacementChanged("The window moved after the pointer gesture was frozen.")
         if selected is not None and not during_drag:
             self.desktop.require_hit(selected, points[0])
         if not during_drag and contract["gesture"] is None:

@@ -11,15 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from PIL import Image
-
 from computer_use.client.images import image_delivery_epoch, image_label, register_image
 from computer_use.identity import Record
 from computer_use.interaction.read.acquisition.images.capture import WindowImage
 from computer_use.interaction.read.acquisition.images.composite.pipeline import InterfaceImagePipeline
 from computer_use.interaction.read.presentation.content import template
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import WindowPart
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import Binding
 from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.image_coordinates import ImageCoordinates
@@ -27,6 +25,7 @@ from computer_use.session.interface_images import signature
 from computer_use.session.interfaces import InstanceState, WindowIdentity
 from computer_use.session.operations import OperationBudget
 from computer_use.session.windows import WindowReferences
+from PIL import Image
 
 
 def member(window, parent=None):
@@ -228,8 +227,9 @@ def test_composite_caption_preserves_independent_window_capture_state_once():
 
 @pytest.mark.parametrize(("scope_changed", "changed_again"), [(False, False), (True, False), (True, True)])
 def test_explicit_window_capture_rechecks_only_a_reported_member_change(monkeypatch, scope_changed, changed_again):
-    from computer_use.interaction.query.instances.scope import adopt
-    from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline, member_target
+    from computer_use.interaction.query.instances.scope import adopt, member_target
+    from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+
     from regression.test_compat_d34_read_contracts import UI, directory, setup, window
 
     original, child = captured_part("A"), captured_part("Child", x=100)
@@ -245,7 +245,7 @@ def test_explicit_window_capture_rechecks_only_a_reported_member_change(monkeypa
     original.image = replace(original.image, scope_changed=scope_changed)
     child.image = replace(child.image, scope_changed=changed_again)
     pipeline = InterfaceReadPipeline(controller)
-    pipeline.member = AsyncMock(side_effect=[original, child])
+    pipeline.windows.member = AsyncMock(side_effect=[original, child])
 
     async def refresh(controller, ui, *, accessibility):
         assert not accessibility
@@ -253,11 +253,11 @@ def test_explicit_window_capture_rechecks_only_a_reported_member_change(monkeypa
         return after
 
     recheck = AsyncMock(side_effect=refresh)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.refresh", recheck)
-    monkeypatch.setattr("computer_use.interaction.read.views.pipeline.remember", lambda *_: None)
-    result = asyncio.run(pipeline._collect(fixed, "image", False, None, before, None, None, None))
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.remember", lambda *_: None)
+    result = asyncio.run(pipeline.collect_resolved(fixed, "image", False, None, before, None, None, None))
     assert recheck.await_count == int(scope_changed)
-    assert pipeline.member.await_count == 1 + int(scope_changed)
+    assert pipeline.windows.member.await_count == 1 + int(scope_changed)
     assert ("Newly attached window" in result.text) is scope_changed
     assert ("Window scope changed again" in result.text) is changed_again
     assert fixed._image.pieces[0].image.target == original.image.target

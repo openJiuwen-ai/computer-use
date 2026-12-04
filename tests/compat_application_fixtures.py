@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from computer_use.client.computer import App
 from computer_use.client.factory import session_controller
 from computer_use.interaction.query.instances.scope import adopt, display_selection
+from computer_use.native.contracts import HostPolicy
 from computer_use.native.scopes import RunningApplication
+from computer_use.native.transport import ConnectionPort
 from computer_use.session.state import AppState
 
 
@@ -44,13 +46,10 @@ def directory(*items, focus="a", partial=False, application="editor", ended=()):
 
 
 def setup(*items):
-    port = SimpleNamespace(
-        connection=SimpleNamespace(
-            session="session", platform="macos", capabilities=(), session_identity=(1, "session")
-        ),
-        calls=SimpleNamespace(retired=False),
+    connection = SimpleNamespace(
+        protocol_version=6, session="session", platform="macos", capabilities=(), session_identity=(1, "session"),
     )
-    controller = session_controller(port)
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
     app = App(
         controller,
         dict(

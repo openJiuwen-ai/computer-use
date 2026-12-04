@@ -105,7 +105,7 @@ def test_public_click_keeps_only_established_dispatch_on_failed_finish(scenario,
         if scenario == "finish_timeout":
             assert error.__cause__ is finish_failure
     else:
-        assert getattr(error, "action_receipt", None) is None and getattr(error, "scope_cleanup", None) is None
+        assert getattr(error, "action_receipt", None) is None and error.scope_cleanup == "unknown"
         assert attempt.dispatch == ("notDispatched" if scenario == "refused" else "unknown")
         assert attempt.cleanup == ("complete" if scenario == "ambiguous" else "unknown")
         assert error.effect == ("none" if scenario == "refused" else "possible")

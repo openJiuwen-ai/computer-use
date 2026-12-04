@@ -110,3 +110,107 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        geometric::{Block, GeometricContext, GeometricPlan},
+        geometry::Geometry,
+        numbering::NodeId,
+        projection::{Projection, ProjectionOptions},
+        render::{
+            atoms::{plan_atoms, AtomOptions},
+            geometric::{render_geometric, WriterOptions},
+        },
+        wire::decode_json,
+    };
+
+    #[test]
+    fn visual_records_show_native_entry_row_and_independent_actions() {
+        let original = decode_json(br#"{
+            "ref":"0", "role":"window", "children":[
+                {"ref":"1", "role":"group", "pressable":true,"children":[
+                    {"ref":"2", "role":"staticText", "name":"North Audit", "children":[]},
+                    {"ref":"3", "role":"staticText", "name":"09:00", "children":[]},
+                    {"ref":"4", "role":"button", "name":"More", "children":[]}
+                ]},
+                {"ref":"5", "role":"group", "pressable":true,"children":[
+                    {"ref":"6", "role":"staticText", "name":"South Audit", "children":[]},
+                    {"ref":"7", "role":"staticText", "name":"10:00", "children":[]},
+                    {"ref":"8", "role":"button", "name":"More", "children":[]}
+                ]},
+                {"ref":"9", "role":"button", "name":"Archive", "children":[]},
+                {"ref":"10", "role":"group", "name":"Unassigned", "children":[]}
+            ]
+        }"#)
+        .unwrap();
+        let aliases = (0..=10).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(original, &aliases,
+            ProjectionOptions { compact: true, ..ProjectionOptions::default() }).unwrap();
+        let context = GeometricContext {
+            projection: &projection,
+            geometry: &Geometry::new(),
+            facts: None,
+            atoms: None,
+        };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let mut records = Vec::new();
+        for entry in [1, 5] {
+            let record = plan.source_block(NodeId(entry)).unwrap();
+            let children = plan.block(record).unwrap().children.clone();
+            let mut row = Block::new(
+                format!("test-record-row:{entry}"),
+                "content",
+                None,
+                children[..2].to_vec(),
+            );
+            row.layout = "record-row";
+            let row = plan.insert(row);
+            let block = plan.block_mut(record).unwrap();
+            block.kind = "record";
+            block.layout = "visual-record";
+            block.record_entry_ref = Some(NodeId(if entry == 1 { 1 } else { 8 }));
+            block.children = vec![row, children[2]];
+            records.push(record);
+        }
+        let no_entry = plan.source_block(NodeId(10)).unwrap();
+        let block = plan.block_mut(no_entry).unwrap();
+        block.kind = "record";
+        block.layout = "visual-record";
+        records.push(no_entry);
+        let mut collection = Block::new("test-records".into(), "collection", None, records);
+        collection.layout = "record-blocks";
+        let collection = plan.insert(collection);
+        let other = plan.source_block(NodeId(9)).unwrap();
+        let root = plan.roots[0];
+        plan.block_mut(root).unwrap().children = vec![collection, other];
+
+        let atoms = plan_atoms(&projection, &AtomOptions::default()).unwrap();
+        let outside = [NodeId(4)].into_iter().collect();
+        let edge = [NodeId(2)].into_iter().collect();
+        let options = WriterOptions {
+            outside_viewport: Some(&outside),
+            intersects_viewport: Some(&edge),
+            ..Default::default()
+        };
+        let section = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+        let body = section.text;
+        assert_eq!(section.nodes.len(), 11);
+        assert!(body.contains("Entry: 1 container"), "{body}");
+        assert!(body.contains("Item [entry 8]:"), "{body}");
+        assert!(body.lines().any(|line| line.contains("Entry: 1 container") && line.contains("4 button More")), "{body}");
+        assert!(body.contains("Item [element 10]: container Unassigned"), "{body}");
+        assert!(!body.lines().any(|line| line.trim_start().starts_with("10 container")), "{body}");
+        assert!(
+            body.lines().any(|line| line.contains("North Audit | 3 ") && line.contains("09:00")),
+            "{body}",
+        );
+        assert!(
+            body.contains("4 button More") && body.contains("8 button More") && body.contains("9 button Archive"),
+            "{body}",
+        );
+        assert!(body.contains("Viewport (reported bounds): outside 4. crosses edge 2"), "{body}");
+        let member = section.nodes.iter().find(|node| node.reference == "6").unwrap();
+        assert!(member.layout.iter().any(|(_, heading)| heading.contains("Item [entry 8]")));
+    }
+}

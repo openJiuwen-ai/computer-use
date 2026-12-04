@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from computer_use.interaction.read.views.observation_preparation import ObservationPreparationPipeline
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.windows_content import ObservationPreparationPipeline
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import FixedWindowInvalidated
 from computer_use.protocol.execution import decode_execution_result, decode_observation_preparation_request
@@ -44,16 +44,20 @@ def setup(monkeypatch):
 
     port = SimpleNamespace(calls=SimpleNamespace(open=open_scope), prepare_observation=AsyncMock(return_value=RECEIPT))
     item = {"instance": "instance", "window": "root", "surface": "surface", "node": "node"}
-    directory = {"platform": "macos", "session": "session", "application": "application", "surfaces": [item]}
+    directory = {"platform": "windows", "session": "session", "application": "application", "surfaces": [item]}
     instance = SimpleNamespace(anchor=SimpleNamespace(root=TARGET), directory=directory)
     ui = SimpleNamespace(_instance=instance, _anchor=None)
     resolve = AsyncMock(return_value=(directory, None))
     monkeypatch.setattr(MODULE + ".resolve", resolve)
-    monkeypatch.setattr("computer_use.interaction.read.views.observation_preparation.resolve", resolve)
-    monkeypatch.setattr(MODULE + ".allowed", lambda _: {"root": item})
-    monkeypatch.setattr(MODULE + ".select_surface", lambda *_: SimpleNamespace(surface="surface"))
-    pipeline = InterfaceReadPipeline(SimpleNamespace(port=port, transport=SimpleNamespace(capabilities=())))
-    pipeline._collect = AsyncMock(return_value="observation")
+    monkeypatch.setattr("computer_use.interaction.read.views.windows_content.allowed", lambda _: {"root": item})
+    monkeypatch.setattr(
+        "computer_use.interaction.read.views.windows_content.select_surface",
+        lambda *_: SimpleNamespace(surface="surface"),
+    )
+    pipeline = InterfaceReadPipeline(
+        SimpleNamespace(port=port, transport=SimpleNamespace(platform="windows", capabilities=()))
+    )
+    pipeline.collect_resolved = AsyncMock(return_value="observation")
     return pipeline, ui, port, resolve, calls, directory
 
 
@@ -62,7 +66,7 @@ def test_default_observation_does_not_prepare_or_add_a_directory_query(monkeypat
     assert asyncio.run(pipeline.run(ui, "image", False, None)) == "observation"
     port.prepare_observation.assert_not_awaited()
     assert not calls and resolve.await_count == 1
-    assert pipeline._collect.call_args.args[6] is None
+    assert pipeline.collect_resolved.call_args.args[6] is None
 
 
 def test_explicit_preparation_refreshes_original_scope_before_observing(monkeypatch):
@@ -72,7 +76,7 @@ def test_explicit_preparation_refreshes_original_scope_before_observing(monkeypa
     assert asyncio.run(pipeline.run(ui, "both", False, None, allow_foreground=True)) == "observation"
     assert calls == [(TARGET, 3000)]
     port.prepare_observation.assert_awaited_once_with("operation", TARGET, 2800)
-    args = pipeline._collect.call_args.args
+    args = pipeline.collect_resolved.call_args.args
     assert args[4] is fresh_directory and args[5] is None and args[6] is RECEIPT
     assert ui._instance.anchor.root == TARGET
 
@@ -85,7 +89,7 @@ def test_later_window_closure_preserves_lifetime_error_and_preparation_effect(mo
         asyncio.run(pipeline.run(ui, "image", False, None, allow_foreground=True))
     assert failure.value is error and error.binding == TARGET
     assert error.effect == "possible" and error.observation_preparation["redraw"] == "unknown"
-    pipeline._collect.assert_not_awaited()
+    pipeline.collect_resolved.assert_not_awaited()
 
 
 def test_cleanup_failure_keeps_returned_preparation_receipt():

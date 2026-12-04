@@ -69,7 +69,7 @@ def test_menu_title_and_cursor_keep_distinct_whitespace_and_length_rules():
     ],
 )
 def test_key_encoding_preserves_named_keys_modifiers_and_macos_glyphs(key, macos, expected):
-    assert normalize_key(key, allow_macos_glyphs=macos) == expected
+    assert normalize_key(key, macos=macos) == expected
 
 
 @pytest.mark.parametrize("key", ["CTRL+a", "ctrl+ctrl+a", "ctrl+", "?", "+", "ctrl+super", "A", " Return "])

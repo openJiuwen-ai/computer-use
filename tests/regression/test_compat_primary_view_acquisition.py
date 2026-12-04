@@ -6,9 +6,12 @@ import asyncio
 import sys
 
 import pytest
-from computer_use.interaction.read.views import pipeline as views
+from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.scopes import FixedWindowUnconfirmed, window_binding
 from computer_use.session.observation_data import observation_data
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 from regression.test_compat_dynamic_observation import tree
 
@@ -19,8 +22,8 @@ def test_unconfirmed_primary_can_still_collect_its_exact_scheduled_member():
     item = window("A")
     current = directory(item, focused="A", reasons=("provider scan was partial",))
     controller, app, instance = setup(current)
-    target = views.member_target(instance, item)
-    pipeline = views.InterfaceReadPipeline(controller)
+    target = member_target(instance, item)
+    pipeline = InterfaceReadPipeline(controller)
     body = tree(item, "exact member")
 
     async def execute():
@@ -38,11 +41,11 @@ def test_unconfirmed_primary_can_still_collect_its_exact_scheduled_member():
             assert ui is app and selected is item and view == "tree"
             assert options["component_budget_ms"] is None
             calls.append("member")
-            return views.WindowPart(target, tree=body)
+            return WindowPart(target, tree=body)
 
         controller.reader.read = read
-        pipeline.member = member
-        result = await pipeline._collect(app, "tree", False, None, current, None, None, None)
+        pipeline.windows.member = member
+        result = await pipeline.collect_resolved(app, "tree", False, None, current, None, None, None)
         assert calls == ["app", "member"]
         assert "exact member" in result.text
         assert observation_data(result)["window_coverage"][0]["captured"] == ("tree",)

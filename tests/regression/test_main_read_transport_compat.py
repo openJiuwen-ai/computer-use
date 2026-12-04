@@ -130,40 +130,25 @@ async def wire_connection(directory, capabilities, exchanges, *, diagnostic=None
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("tail", ["tail", 7])
-async def test_command_start_mutations_preserve_wire_values_and_order(tmp_path, tail):
-    params = {
-        "operation": "fixture",
-        "reorder": "initial text",
-        "nested": {"values": ["old", 2, 3], "removed": {"stale": True}},
-        "removed": False,
-    }
-    expected = {
-        "operation": "fixture",
-        "nested": {"values": ["changed", {"added": None}], "added": True},
-        "reorder": ["new shape"],
-        str(tail): "new field",
-    }
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_command_start_reports_the_validated_finish_parameters_sent_on_wire(tmp_path, handoff):
+    params = {"operation": "fixture"}
+    if handoff:
+        params["afterObservation"] = True
     seen = []
 
     def on_event(event):
         if event["kind"] == "command_start":
-            actual = event["params"]
-            seen.append(actual is params)
-            del actual["reorder"], actual["removed"], actual["nested"]["removed"]
-            actual["nested"]["values"][:] = ["changed", {"added": None}]
-            actual["nested"]["added"] = True
-            actual["reorder"] = ["new shape"]
-            actual[tail] = "new field"
+            seen.append(dict(event["params"]))
 
-    step = exchange(1, "finish", expected, envelope(1, {"cleanup": "complete"}))
-    async with wire_connection(tmp_path, CAPS, [step], diagnostic=on_event) as (connection, _):
+    step = exchange(1, "finish", params, envelope(1, {"cleanup": "complete"}))
+    async with wire_connection(tmp_path, (*CAPS, "nativePostwriteForegroundReturn"), [step], diagnostic=on_event) as (
+        connection,
+        _,
+    ):
         assert await connection.request("finish", params) == {"cleanup": "complete"}
 
-    assert seen == [True]
-    written = request_ledger(tmp_path)[-1]["params"]
-    assert list(written) == list(expected)
-    assert list(written["nested"]) == list(expected["nested"])
+    assert seen == [request_ledger(tmp_path)[-1]["params"]] == [params]
 
 
 async def wait_for(path, pending=None):
@@ -676,7 +661,7 @@ async def test_change_replies_are_admitted_before_command_success(tmp_path, kind
         assert not invalidated
         with pytest.raises(ComputerUseError) as failure:
             await connection.request("inspect", params)
-        assert (failure.value.code, failure.value.effect) == ("execution_unknown", "possible")
+        assert (failure.value.code, failure.value.effect) == ("execution_failed", "none")
         assert type(failure.value.__cause__) is ValueError
         assert str(failure.value.__cause__) == detail
         assert invalidated == [None] and connection.session_identity is None
@@ -711,7 +696,7 @@ async def test_launch_reply_admits_primitive_before_checking_launch_unit(tmp_pat
         assert not invalidated
         with pytest.raises(ComputerUseError) as failure:
             await connection.request("inspect", params)
-        assert (failure.value.code, failure.value.effect) == ("execution_unknown", "possible")
+        assert (failure.value.code, failure.value.effect) == ("execution_failed", "none")
         assert type(failure.value.__cause__) is ValueError
         assert str(failure.value.__cause__) == "protocol: native unit cannot implement the declared channel"
         assert invalidated == [None] and connection.session_identity is None

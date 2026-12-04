@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 from compat_application_fixtures import directory, setup, surface
 from compat_read_fixtures import snapshot
-
 from computer_use.client.host import (
     set_action_handler,
     set_diagnostic_handler,
@@ -18,13 +17,12 @@ from computer_use.client.host import (
     set_text_page_handler,
 )
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.session import images
-from computer_use.interaction.read.views.pipeline import WindowPart, member_target, remember
 from computer_use.interaction.read.views.publication import publish
-
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
+from computer_use.session import images
 
 pytestmark = pytest.mark.usefixtures("native_read")
 

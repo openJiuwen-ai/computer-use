@@ -563,3 +563,108 @@ fn describe_panes(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> R
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        facts::FactSnapshot,
+        projection::{Elision, ElisionKind, Projection, ProjectionOptions},
+        wire::decode_json,
+    };
+
+    #[test]
+    fn elided_panes_group_contiguous_sources_without_rebinding_or_crossing_unknown_members() {
+        let value = |text: &str| decode_json(text.as_bytes()).unwrap();
+        let aliases = (0..12).map(|id| (id.to_string(), NodeId(id))).collect();
+        let mut projection = Projection::prepare(value(r#"{
+            "ref":"0", "role":"window", "children":[
+                {"ref":"5", "role":"group", "name":"Left one", "children":[
+                    {"ref":"10", "role":"button", "name":"Inside A", "children":[]},
+                    {"ref":"11", "role":"button", "name":"Inside B", "children":[]}
+                ]},
+                {"ref":"6", "role":"button", "name":"Left two", "children":[]},
+                {"ref":"4", "role":"button", "name":"Between", "children":[]},
+                {"ref":"8", "role":"button", "name":"Left interrupted", "children":[]},
+                {"ref":"7", "role":"button", "name":"Right one", "children":[]},
+                {"ref":"9", "role":"button", "name":"Ambiguous", "children":[]}
+            ]
+        }"#), &aliases, ProjectionOptions::default()).unwrap();
+        for (source, destinations) in [(2, vec![5, 6, 8]), (3, vec![7])] {
+            projection.elisions.push(Elision {
+                source: NodeId(source),
+                kind: ElisionKind::Splice,
+                destinations: destinations.into_iter().map(NodeId).collect(),
+                rule: "fixture elision",
+                evidence: Vec::new(),
+            });
+        }
+        let snapshot = FactSnapshot {
+            observation: value(r#"{"nodes":{
+                "0":{"role":"window"}, "1":{"role":"group"}, "2":{"role":"group"}, "3":{"role":"group"},
+                "4":{"role":"button"}, "5":{"role":"button"}, "6":{"role":"button"},
+                "7":{"role":"button"}, "8":{"role":"button"}, "9":{"role":"button"},
+                "10":{"role":"button"}, "11":{"role":"button"}
+            }}"#),
+            facts: value(r#"{"relations":[
+                {"source":"0", "kind":"children", "state":"complete", "certainty":"confirmed", "targets":["1","4"]},
+                {"source":"1", "kind":"children", "state":"complete", "certainty":"confirmed", "targets":["2","3"]},
+                {"source":"2", "kind":"children", "state":"complete", "certainty":"confirmed", "targets":["5","6","8","9"]},
+                {"source":"3", "kind":"children", "state":"complete", "certainty":"confirmed", "targets":["7","9"]},
+                {"source":"5", "kind":"children", "state":"complete", "certainty":"confirmed", "targets":["10","11"]}
+            ]}"#),
+            metadata: Value::Null,
+            query: Value::Null,
+        };
+        let geometry = [
+            (0, 0., 0., 1000., 600.), (1, 0., 20., 1000., 580.),
+            (2, 0., 20., 450., 580.), (3, 450., 20., 550., 580.),
+            (4, 250., 5., 60., 20.), (5, 10., 80., 60., 20.), (6, 10., 110., 60., 20.),
+            (7, 475., 80., 60., 20.), (8, 10., 140., 60., 20.), (9, 475., 120., 60., 20.),
+            (10, 15., 80., 25., 20.), (11, 40., 80., 30., 20.),
+        ].into_iter().map(|(source, x, y, width, height)| {
+            (NodeId(source), Box { space: "window".into(), x, y, width, height })
+        }).collect();
+        let context = GeometricContext {
+            projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None,
+        };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let inner = plan.source_block(NodeId(5)).unwrap();
+        plan.regions.record(inner, HashMap::from([(NodeId(10), 0), (NodeId(11), 1)]));
+        let root = plan.roots[0];
+        let original_order = plan.block_sources(root);
+        restore_elided_panes(&mut plan, &context).unwrap();
+        let plan = plan.freeze().unwrap();
+        let members = &plan.block(root).unwrap().children;
+        assert_eq!(members.len(), 5);
+        assert_eq!(plan.block_sources(root), original_order);
+        for (index, position, refs) in [(0, "left", vec![5, 10, 11, 6]), (3, "right", vec![7])] {
+            let region = plan.block(members[index]).unwrap();
+            assert_eq!(region.position.as_deref(), Some(position));
+            assert!(region.primary_ref.is_none() && region.source_refs.is_empty());
+            assert_eq!(plan.block_sources(members[index]), refs.into_iter().map(NodeId).collect::<Vec<_>>());
+        }
+        for (index, original) in [(1, 4), (2, 8), (4, 9)] {
+            assert_eq!(plan.block(members[index]).unwrap().primary_ref, Some(NodeId(original)));
+        }
+
+        let mut mixed = GeometricPlan::seed(&context, true).unwrap();
+        let root = mixed.roots[0];
+        let left = mixed.source_block(NodeId(5)).unwrap();
+        let ambiguous = mixed.source_block(NodeId(9)).unwrap();
+        mixed.block_mut(left).unwrap().children.push(ambiguous);
+        mixed.block_mut(root).unwrap().children.retain(|&child| child != ambiguous);
+        restore_elided_panes(&mut mixed, &context).unwrap();
+        assert_eq!(mixed.block(root).unwrap().children[0], left);
+        assert_eq!(mixed.block_sources(left), [NodeId(5), NodeId(10), NodeId(11), NodeId(9)]);
+
+        let mut overlapping = geometry.clone();
+        overlapping.get_mut(&NodeId(3)).unwrap().x = 430.;
+        let context = GeometricContext { geometry: &overlapping, ..context };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let root = plan.roots[0];
+        restore_elided_panes(&mut plan, &context).unwrap();
+        assert_eq!(plan.block(root).unwrap().children.len(), 6);
+        assert_eq!(plan.block_sources(root), original_order);
+    }
+}

@@ -86,6 +86,10 @@ def test_permission_requires_an_explicit_boolean(value):
 def test_denied_global_permission_preserves_addressed_route_and_activation(preparation):
     addressed = click_route("surface_pointer", "preparationRequired" if preparation else "ready", preparation)
     physical = click_route("desktop_pointer")
+    if preparation == ("foreground",):
+        with pytest.raises(ComputerUseError, match="explicit Computer"):
+            choose(facts(physical, addressed), CLICK, HostPolicy(False), Attempts())
+        return
     selected = choose(facts(physical, addressed), CLICK, HostPolicy(False), Attempts())
     assert selected.primitive == addressed
     assert selected.foreground == (preparation == ("foreground",))

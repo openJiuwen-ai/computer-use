@@ -237,6 +237,39 @@ mod tests {
     }
 
     #[test]
+    fn windowless_content_advertises_only_its_declared_object_click() {
+        let features = ["nativeActionIntents", "nativeKeyboardIntents"].map(str::to_owned);
+        let button = row(r#"{
+            "node":"b","values":{"AXRole":"AXButton","AXEnabled":true,"settable.AXFocused":true},
+            "fieldStatus":{},"actions":{"state":"complete","items":[{"name":"AXPress"}]}
+        }"#);
+        let caps = observed_capabilities(&button, &features, Some("applicationContent")).unwrap();
+        assert_eq!(caps.click, Support::Available);
+        assert_eq!(caps.focus, Support::Unavailable);
+        assert_eq!(caps.type_text, Support::Unavailable);
+        assert_eq!(caps.replace_text, Support::Unavailable);
+    }
+
+    #[test]
+    fn a_display_field_press_is_deferred_while_its_editing_remains_disabled() {
+        let features = ["nativeActionIntents"].map(str::to_owned);
+        for extra in ["", r#","AXFocused":false,"AXPlaceholderValue":"Start""#, r#","AXFocused":true,"AXPlaceholderValue":"""#] {
+            let field = row(&format!(r#"{{
+                "node":"f", "values":{{"AXRole":"AXTextField","AXEnabled":0{extra}}},
+                "fieldStatus":{{}}, "actions":{{"state":"complete","items":[{{"name":"AXPress"}}]}}
+            }}"#));
+            let caps = observed_capabilities(&field, &features, Some("window")).unwrap();
+            assert_eq!(caps.click, Support::Unknown);
+            assert_eq!(caps.type_text, Support::Unavailable);
+        }
+        let button = row(r#"{
+            "node":"b", "values":{"AXRole":"AXButton","AXEnabled":false},
+            "fieldStatus":{}, "actions":{"state":"complete","items":[{"name":"AXPress"}]}
+        }"#);
+        assert_eq!(observed_capabilities(&button, &features, Some("window")).unwrap().click, Support::Unavailable);
+    }
+
+    #[test]
     fn a_partial_menu_catalogue_and_a_known_menu_action_remain_distinct() {
         let features = ["nativeActionIntents", "nativeMenuActions"].map(str::to_owned);
         let item = row(r#"{

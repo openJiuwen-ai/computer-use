@@ -148,13 +148,13 @@ def test_preflight_window_loss_is_inside_observation_boundary():
         current["endedWindows"] = [{"window": old.window, "surface": old.surface, "instance": old.instance}]
         retain_observation_data(observation, (), (), directory=current)
 
-        async def close_during_refresh(_controller, owner):
+        async def close_during_refresh(_controller, owner, **kwargs):
             assert owner is app
             instance.reconcile(current, DirectoryMembership(True, (), (old,)))
 
         with (
             patch(
-                "computer_use.interaction.write.request.passes.validate_element_scope.refresh",
+                "computer_use.interaction.query.instances.scope.refresh",
                 side_effect=close_during_refresh,
             ) as refresh,
             pytest.raises(ComputerUseError) as caught,
@@ -248,7 +248,7 @@ def test_fixed_window_retained_descendant_number_fails_inside_observed_action(re
         assert retained["binding"] == snapshot["binding"]
         with (
             patch(
-                "computer_use.interaction.write.request.passes.validate_element_scope.refresh", new_callable=AsyncMock
+                "computer_use.interaction.query.instances.scope.refresh", new_callable=AsyncMock
             ),
             pytest.raises(ComputerUseError) as caught,
         ):
@@ -359,10 +359,10 @@ def test_unrelated_window_update_uses_original_binding_with_one_refresh():
     async def run():
         controller, app, _, snapshot, _ = scenario()
         with patch(
-            "computer_use.interaction.write.request.passes.validate_element_scope.refresh", new_callable=AsyncMock
+            "computer_use.interaction.query.instances.scope.refresh", new_callable=AsyncMock
         ) as refresh:
             await controller.run(ActOnElement(app, snapshot, "click", {}))
-        refresh.assert_awaited_once_with(controller, app)
+        refresh.assert_awaited_once_with(controller, app, accessibility=False)
         assert controller.engine.execute.call_args.args[1] is snapshot["binding"]
         controller.engine.execute.assert_awaited_once()
 
@@ -376,7 +376,7 @@ def test_temporary_unknown_membership_recovers_in_one_action_without_new_referen
         instance.unconfirm(original)
         retained = await controller.run(ResolveElement(app, 7, 0))
 
-        async def recover(_controller, owner):
+        async def recover(_controller, owner, **kwargs):
             assert owner is app
             instance.reconcile(
                 directory(window("original")),
@@ -384,7 +384,7 @@ def test_temporary_unknown_membership_recovers_in_one_action_without_new_referen
             )
 
         with patch(
-            "computer_use.interaction.write.request.passes.validate_element_scope.refresh", side_effect=recover
+            "computer_use.interaction.query.instances.scope.refresh", side_effect=recover
         ) as refresh:
             await controller.run(ActOnElement(app, retained, "click", {}))
         assert retained is snapshot

@@ -87,12 +87,12 @@ def test_initial_app_read_publishes_available_partial_and_never_acknowledges_raw
     controller.reader.read = AsyncMock(return_value=observed)
     pipeline = InterfaceReadPipeline(controller)
     pipeline.preparation.run = Mock(side_effect=AssertionError("Unnumbered facts cannot be prepared as public refs"))
-    pipeline.member = AsyncMock(side_effect=AssertionError("An expired suffix cannot begin another component"))
+    pipeline.windows.member = AsyncMock(side_effect=AssertionError("An expired suffix cannot begin another component"))
 
     events = []
     set_observation_handler(events.append)
     try:
-        result = asyncio.run(pipeline._collect(app, "both", False, None, current, None, None, None))
+        result = asyncio.run(pipeline.collect_resolved(app, "both", False, None, current, None, None, None))
     finally:
         set_observation_handler(None)
     metadata = observation_data(result)
@@ -104,7 +104,7 @@ def test_initial_app_read_publishes_available_partial_and_never_acknowledges_raw
     assert record["treeCollection"] == {"session": "session", "observation": "read", "intervalNs": (1, 2)}
     assert not state.refs and controller.state(state.owners["A"]).query_snapshot is observed.tree
     assert (result.screenshot is not None) is with_image
-    assert not pipeline.preparation.run.called and not pipeline.member.called
+    assert not pipeline.preparation.run.called and not pipeline.windows.member.called
     if with_image:
         assert result.screenshot is image.image
         delivered = deliver_through_runtime(event["observation"] for event in events)
@@ -118,11 +118,11 @@ def test_explicit_cancellation_after_capture_still_propagates(monkeypatch):
 
 
 def test_fixed_window_numbering_cutoff_keeps_raw_tree_and_independent_pixels(monkeypatch):
-    from regression.test_compat_dynamic_observation import tree
-
     from computer_use.interaction.query.instances.scope import adopt
-    from computer_use.interaction.read.views.pipeline import remember
+    from computer_use.interaction.read.views.window_parts import remember
     from computer_use.session.operations import OperationDeadlineExceeded
+
+    from regression.test_compat_dynamic_observation import tree
 
     item = window("A")
     current = directory(item)
@@ -132,10 +132,10 @@ def test_fixed_window_numbering_cutoff_keeps_raw_tree_and_independent_pixels(mon
     controller.reader.reader.read = AsyncMock(return_value=snapshot)
     controller.reader.number_snapshots = Mock(side_effect=OperationDeadlineExceeded("Original deadline"))
     monkeypatch.setattr(
-        "computer_use.interaction.read.views.pipeline.FixedWindowImagePipeline.arun",
+        "computer_use.interaction.read.views.window_reader.FixedWindowImagePipeline.arun",
         AsyncMock(return_value=SimpleNamespace(image=image, gap=None)),
     )
-    part = asyncio.run(InterfaceReadPipeline(controller).member(app, item, "both", component_budget_ms=2000))
+    part = asyncio.run(InterfaceReadPipeline(controller).windows.member(app, item, "both", component_budget_ms=2000))
     assert part.tree is snapshot and part.image is image and not part.snapshots_numbered
     assert any(gap.component == "presentation" for gap in part.gaps)
     remember(controller, app, part)

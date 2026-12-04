@@ -531,3 +531,10 @@ pub(super) fn document(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn tree_part(
+    snapshot: &RenderedSnapshot, depth: usize, details: bool, plan: Option<&DeltaPlan>, tree_index: usize,
+) -> (String, bool) {
+    tree_part_with_budget(snapshot, depth, details, plan, tree_index, &mut NoteBudget::default())
+}

@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use super::super::diff::{Change, DeltaPlan, Mode, Reason, TreeDelta};
+use super::super::compact::ViewportNote;
+use super::super::diff::{Change, DeltaPlan, Mode, Reason, TreeDelta, ViewportChange};
+use super::super::geometry::ViewportKind;
 use super::super::value::Value;
 use super::details::{detail_slice, element_details, DetailSource};
 use super::text::{float, json, JsonFormat};
@@ -17,6 +19,46 @@ fn formats_compact_fields_and_python_lines() {
     assert_eq!(field("a\u{85}b"), "\"a\\u0085b\"");
     assert_eq!(field("\u{feff}x"), "\"\u{feff}x\"");
     assert_eq!(detail_slice("中😀a\r\n", 1, 2), Some(("😀a", 3, 5)));
+}
+
+#[test]
+fn incremental_viewport_notes_follow_their_rendered_root_and_keep_other_suffixes() {
+    let original = |reference: &str, outside: &str| ViewportNote {
+        owner: reference.to_owned(), kind: ViewportKind::ScrollArea, outside: outside.to_owned(),
+        intersecting_edge: String::new(), unknown: String::new(), page_text: String::new(),
+    };
+    let note = original("1", "2");
+    let other = original("4", "5");
+    let mut delta = TreeDelta::default();
+    delta.viewport_notes.insert("1".to_owned(), vec![ViewportChange::Updated(note.clone())]);
+    delta.viewport_notes.insert("4".to_owned(), vec![ViewportChange::Updated(other.clone())]);
+    let plan = DeltaPlan {
+        mode: Mode::Diff,
+        trees: vec![Some(delta)],
+        not_observed: HashSet::new(),
+        retained: HashSet::new(),
+        reason: Reason::ComparedNativeScopes,
+    };
+
+    let mut snapshot = RenderedSnapshot::default();
+    let context = Value::Seq(vec![Value::Seq(vec![Value::Text("0".to_owned()), Value::Text("related".to_owned())])]);
+    fallback::append_scoped(&mut snapshot.parts, RenderedSection {
+        text: format!("1 scroll area\n{}", note.text()),
+        viewport_root: Some(("1".to_owned(), 0)),
+        ..Default::default()
+    }, Some(&context), None).unwrap();
+    fallback::append_scoped(&mut snapshot.parts, RenderedSection {
+        text: "4 native element\nFallback coverage".to_owned(),
+        suffix: "Fallback coverage".to_owned(),
+        refresh: true,
+        ..Default::default()
+    }, None, Some(&context)).unwrap();
+
+    let (result, refreshed) = tree_part(&snapshot, 1, false, Some(&plan), 0);
+    assert!(refreshed);
+    assert_eq!(result.lines().find(|line| line.ends_with(&note.text())), Some(format!("\t\t{}", note.text()).as_str()), "{result:?}");
+    assert!(!result.contains(&other.text()));
+    assert!(result.contains("\n\tFallback coverage"));
 }
 
 #[test]
@@ -362,6 +404,90 @@ fn geometric_row_preserves_independent_target_and_region_context() {
 }
 
 #[test]
+fn geometric_writer_compacts_offscreen_indexed_leaves_with_no_other_payload() {
+    use super::super::{geometric::{GeometricContext, GeometricPlan}, numbering::NodeId, projection::Projection};
+    use super::atoms::{plan_atoms, AtomOptions};
+    use super::geometric::{render_geometric, WriterOptions};
+
+    let children = (2..=11).map(|id| {
+        let mut node = vec![
+            ("ref".to_owned(), v(&id.to_string())),
+            ("role".to_owned(), v(if id <= 5 { "group" } else { "list" })),
+            ("enabled".to_owned(), Value::Bool(false)),
+            ("index".to_owned(), Value::Int(id + 2)),
+            ("children".to_owned(), Value::Seq(vec![])),
+        ];
+        if id <= 5 {
+            node.push(("actionsUnavailable".to_owned(), Value::Bool(true)));
+        } else {
+            node.push(("actions".to_owned(), Value::Seq(vec![map(&[
+                ("name", v("Scroll to visible")), ("kind", v("scroll_into_view")),
+            ])])));
+        }
+        if id == 5 {
+            node.push(("name".to_owned(), v("Loaded card")));
+        }
+        Value::Map(node)
+    }).collect();
+    let root = map(&[("ref", v("0")), ("role", v("window")), ("children", Value::Seq(vec![map(&[
+        ("ref", v("1")), ("role", v("list")), ("children", Value::Seq(children)),
+    ])]))]);
+    let ids = (0..=11).map(|id| (id.to_string(), NodeId(id))).collect();
+    let projection = Projection::prepare(root, &ids, Default::default()).unwrap();
+    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, captured_details: true, ..Default::default() }).unwrap();
+    let geometry = Default::default();
+    let plan = GeometricPlan::seed(&GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None }, true).unwrap().freeze().unwrap();
+    let outside = (2..=10).map(NodeId).collect();
+    let mut options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
+    options.outside_viewport = Some(&outside);
+    let rendered = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+    let text = &rendered.text;
+    assert!(text.lines().any(|line| line.contains("2–4; Indices (0-based) 4–6") && line.contains("Secondary Actions: <unavailable>")), "{text}");
+    assert!(text.lines().any(|line| line.contains("6–10; Indices (0-based) 8–12") && line.ends_with("Scroll into view reported")), "{text}");
+    assert!(text.lines().any(|line| line.trim_start().starts_with("5 ") && line.contains("Loaded card")), "{text}");
+    assert!(text.lines().any(|line| line.trim_start().starts_with("11 ") && line.contains("Index (0-based): 13")), "{text}");
+    assert_eq!(rendered.nodes.len(), 12);
+    assert!(rendered.nodes.iter().find(|node| node.reference == "3").unwrap().text.contains("Index (0-based): 5"));
+}
+
+#[test]
+fn geometric_writer_shares_unavailable_actions_without_changing_individual_facts() {
+    use super::super::{
+        geometric::{GeometricContext, GeometricPlan},
+        numbering::NodeId,
+        projection::Projection,
+    };
+    use super::atoms::{plan_atoms, AtomOptions};
+    use super::geometric::{render_geometric, WriterOptions};
+
+    let child = |reference: &str, unavailable: bool| {
+        map(&[
+            ("ref", v(reference)), ("role", v("group")), ("index", Value::Int(reference.parse().unwrap())),
+            ("actionsUnavailable", Value::Bool(unavailable)), ("children", Value::Seq(vec![])),
+        ])
+    };
+    let root = map(&[("ref", v("0")), ("role", v("window")), ("children", Value::Seq(vec![
+        child("1", true), child("2", true), child("3", true), child("4", false), child("5", true),
+    ]))]);
+    let ids = (0..=5).map(|id| (id.to_string(), NodeId(id))).collect();
+    let projection = Projection::prepare(root, &ids, Default::default()).unwrap();
+    let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..Default::default() }).unwrap();
+    let geometry = Default::default();
+    let plan = GeometricPlan::seed(&GeometricContext {
+        projection: &projection, geometry: &geometry, facts: None, atoms: None,
+    }, true).unwrap().freeze().unwrap();
+    let options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
+    let section = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
+
+    assert!(section.text.contains("Secondary Actions [elements 1–3, 5]: <unavailable>"), "{}", section.text);
+    assert!(!section.text.contains("Secondary Actions: <unavailable>"));
+    assert_eq!(section.nodes.len(), 6);
+    for node in section.nodes.iter().filter(|node| node.reference != "0") {
+        assert_eq!(node.content.contains("Secondary Actions: <unavailable>"), node.reference != "4");
+    }
+}
+
+#[test]
 fn atom_finalization_uses_complete_captions_for_same_url_peers() {
     use std::collections::{HashMap, HashSet};
 
@@ -644,4 +770,138 @@ fn common_role_alias_requires_exact_same_capture_evidence() {
         );
         assert_eq!(detail.destinations.len(), usize::from(!restricted));
     }
+}
+
+#[test]
+fn named_toolbar_activation_stays_on_its_available_native_source() {
+    use crate::{numbering::NodeId, projection::Projection, wire::decode_json};
+    use super::atoms::{plan_atoms, AtomOptions};
+    let root = decode_json(br#"{"ref":"0","role":"window","children":[
+        {"ref":"1","role":"toolbar","children":[
+            {"ref":"2","role":"checkBox","actions":[{"name":"AXPress","kind":"invoke","description":"press"}],"children":[]},
+            {"ref":"3","role":"checkBox","enabled":false,"actions":[{"name":"AXPress","kind":"invoke"}],"children":[]}]},
+        {"ref":"4","role":"checkBox","actions":[{"name":"AXPress","kind":"invoke"}],"children":[]}]}"#).unwrap();
+    let ids = (0..=4).map(|id| (id.to_string(), NodeId(id))).collect();
+    let p = Projection::prepare(root, &ids, Default::default()).unwrap();
+    let a = plan_atoms(&p, &AtomOptions { compact: true, ..Default::default() }).unwrap();
+    let commands = &a.atoms[&NodeId(2)].actions;
+    assert_eq!(commands.len(), 1);
+    assert_eq!((&commands[0].label[..], commands[0].source, commands[0].catalogue_index), ("AXPress", NodeId(2), 0));
+    for id in [3,4] { assert!(a.atoms[&NodeId(id)].actions.is_empty()); }
+}
+
+#[test]
+fn visual_grid_shares_prefix_and_unavailable_actions_but_keeps_individual_facts() {
+    use crate::{
+        geometric::{GeometricContext, GeometricPlan},
+        geometry::Box,
+        numbering::NodeId,
+        projection::Projection,
+        render::{
+            atoms::{plan_atoms, AtomOptions},
+            geometric::{render_geometric, WriterOptions},
+        },
+    };
+    let items = (1..=6)
+        .map(|i| {
+            map(&[
+                ("ref", v(&i.to_string())),
+                ("role", v("button")),
+                ("name", v(&format!("Item {i}"))),
+                ("enabled", Value::Bool(false)),
+                ("actionsUnavailable", Value::Bool(true)),
+                ("children", Value::Seq(vec![])),
+            ])
+        })
+        .collect();
+    let root = map(&[
+        ("ref", v("0")),
+        ("role", v("list")),
+        ("children", Value::Seq(items)),
+    ]);
+    let ids = (0..=6).map(|i| (i.to_string(), NodeId(i))).collect();
+    let p = Projection::prepare(root, &ids, Default::default()).unwrap();
+    let g = (0..6)
+        .map(|i| {
+            (
+                NodeId(i + 1),
+                Box {
+                    space: "s".into(),
+                    x: (i % 3) as f64 * 50.,
+                    y: (i / 3) as f64 * 30.,
+                    width: 20.,
+                    height: 12.,
+                },
+            )
+        })
+        .collect();
+    let atoms = plan_atoms(
+        &p,
+        &AtomOptions {
+            compact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan = GeometricPlan::build(
+        &GeometricContext {
+            projection: &p,
+            geometry: &g,
+            facts: None,
+            atoms: None,
+        },
+        true,
+    )
+    .unwrap();
+    let opts = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
+    let body = render_geometric(&plan, &p, &atoms, &opts, &mut Default::default()).unwrap().section;
+    assert!(
+        (1..=6).all(|i| body.text.contains(&format!("{i} button (disabled) Item {i}"))),
+        "{}",
+        body.text
+    );
+    assert_eq!(
+        body.text.matches("<unavailable>").count(),
+        1,
+        "{}",
+        body.text
+    );
+    assert!(body
+        .nodes
+        .iter()
+        .filter(|n| n.reference != "0")
+        .all(|n| n.content.contains("<unavailable>")));
+}
+
+#[test]
+fn annotation_budget_bounds_each_physical_line_and_marks_overflow_once() {
+    let mut budget = NoteBudget::default();
+    let mut text = String::new();
+    let multiline = format!("selection\r\n{}\u{2028}end", "界😀".repeat(200));
+    for _ in 0..8 { budget.append(&mut text, &multiline, 5); }
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[..3].iter().all(|line| line.chars().count() == 160 && line.ends_with('…')));
+    assert!(!text.contains(['\r', '\u{2028}']));
+    assert_eq!(lines[3], "More in captured details.");
+}
+
+#[test]
+fn comparison_uses_the_printed_note_excerpt_and_remaining_document_slots() {
+    let frame = |tail: &str| RenderedSnapshot {
+        model_notes: std::sync::Arc::new(vec![
+            ("selection".to_owned(), format!("{}{tail}", "x".repeat(190))),
+            ("another".to_owned(), tail.to_owned()),
+        ]),
+        ..Default::default()
+    };
+    let before = frame("old");
+    let after = frame("new");
+    assert_ne!(before.comparison_notes(1, 0), after.comparison_notes(1, 0));
+    let (visible, hidden) = after.comparison_notes(1, 2);
+    assert!(hidden.contains("another"));
+    assert_eq!(before.comparison_notes(1, 2).0, visible);
+    let full = after.compact_text(1, &mut NoteBudget(2));
+    assert_eq!(visible.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), full.lines().collect::<Vec<_>>());
+    assert!(after.comparison_notes(1, 4).0.is_empty());
 }

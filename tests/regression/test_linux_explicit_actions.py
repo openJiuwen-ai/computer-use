@@ -391,7 +391,8 @@ def test_ignoring_role_text_keeps_native_liveness_validation(scene, loss):
 
     receipt, _ = scene.dispatch(operation, primitive)
 
-    assert receipt["dispatch"] == "notDispatched" and receipt["errorCode"] == "stale_target"
+    assert receipt["dispatch"] == "notDispatched"
+    assert receipt["errorCode"] == ("stale_target" if loss == "native_enum_invalid" else "observation_incomplete")
     assert scene.sent == []
 
 

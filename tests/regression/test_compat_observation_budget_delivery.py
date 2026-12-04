@@ -4,15 +4,15 @@
 
 import asyncio
 import base64
-from io import BytesIO
 from dataclasses import replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from PIL import Image
 from compat_read_fixtures import children, element, snapshot
 from computer_use.client.images import image_label
+from computer_use.interaction.read.accessibility.frame import NativeReadCapture
 from computer_use.interaction.read.acquisition.components.support import collect_component
 from computer_use.interaction.read.acquisition.directory.model import DirectoryRequest
 from computer_use.interaction.read.acquisition.directory.pipeline import DirectoryReadPipeline
@@ -22,15 +22,15 @@ from computer_use.interaction.read.acquisition.images.composite.pipeline import 
 from computer_use.interaction.read.acquisition.images.desktop.model import DesktopReadRequest
 from computer_use.interaction.read.acquisition.images.desktop.pipeline import DesktopReadPipeline
 from computer_use.interaction.read.app import NativeAppReader
-from computer_use.interaction.read.views.pipeline import WindowPart
+from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import Binding, Cleanup, OpenedOperation
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, WorkingWindow
-from computer_use.interaction.read.accessibility.frame import NativeReadCapture
 from computer_use.protocol.captures import decode_capture
 from computer_use.protocol.session import failure_error
-from regression.test_compat_d34_read_contracts import directory, setup, window
+from PIL import Image
 
+from regression.test_compat_d34_read_contracts import directory, setup, window
 
 pytestmark = pytest.mark.usefixtures("native_read")
 

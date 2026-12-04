@@ -12,7 +12,7 @@ import time
 from computer_use_linux.contracts.input_authority import require_global_input
 from computer_use_linux.contracts.protocol import Failure, finite, integer, now, require, token
 from computer_use_linux.objects.registry import Window
-from computer_use_linux.system.x11_pointer import PointerCallbacks
+from computer_use_linux.system.x11_pointer import PointerCallbacks, PointerPlacementChanged
 
 _RESOURCE_UNQUERIED = object()
 
@@ -328,7 +328,7 @@ class X11:
             if not child or not hasattr(child, "id") or child.id == window.id:
                 break
             window = child
-        raise Failure("Target point is covered or outside its window; no click was sent.", "stale_target")
+        raise PointerPlacementChanged("Target point is covered or outside its window; no click was sent.")
 
     def require_idle_input(self):
         keys = self.d.query_keymap()

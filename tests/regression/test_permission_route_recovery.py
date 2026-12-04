@@ -53,7 +53,9 @@ async def test_late_permission_discovery_selects_independent_editor_in_same_call
 
 @pytest.mark.anyio
 async def test_late_denied_preparation_closes_delivery_instead_of_trying_foreground():
-    keys = replace(KEYS, readiness=Knowledge.NO, pending=("receiver",))
+    keys = replace(
+        KEYS, readiness=Knowledge.NO, pending=("receiver",), keyboard_editing="replace", global_input=Knowledge.NO
+    )
     value = Primitive("value", "native_value_replace", Channel.OBJECT, Knowledge.YES, Knowledge.YES)
     current = observed(keys, value, input=InputContext(foreground_surface=TARGET.surface))
     port = RecordingPort([current], [denied(), StepResult(TARGET, Dispatch.DISPATCHED, "value replaced")])

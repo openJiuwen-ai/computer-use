@@ -11,12 +11,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from compat_application_fixtures import directory, ref, setup, surface
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.scope import window_scope
-from computer_use.interaction.query.instances.scope import adopt, display_selection
+from computer_use.interaction.query.instances.scope import adopt, display_selection, member_target
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import WindowPart, member_target, remember
 from computer_use.interaction.read.views.publication import publish
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
 from computer_use.native.contracts import Binding
 from computer_use.native.query.path import TargetQuery
 from computer_use.native.scopes import QueryRootUnavailable
@@ -24,8 +25,8 @@ from computer_use.protocol.observation.adapters import decode_query_facts
 from computer_use.session.events import observation_delivered, set_observation_handler
 from computer_use.session.interfaces import WindowIdentity, WindowLifetime
 from computer_use.session.operations import current_operation_budget, operation_budget
+
 from regression.test_compat_app_current_scope_recovery import rendered_tree
-from compat_application_fixtures import directory, ref, setup, surface
 
 
 def popup_context():

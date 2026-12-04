@@ -23,13 +23,15 @@ from computer_use.native.contracts import (
     Facts,
     HostPolicy,
     InputContext,
-    InputEffect,
     Intent,
     Knowledge,
-    NativeImpact,
     Primitive,
     StepResult,
+    UnitCommand,
 )
+from computer_use.native.legacy_intents import legacy_macos_observation_intent
+from computer_use.native.transport import decode_step_result, encode_target
+
 from regression.test_text_input_routes import RecordingPort
 
 
@@ -122,16 +124,29 @@ async def test_only_complete_native_menu_invocation_attaches_original_binding(
     kind, mechanism, state, coverage, omitted, duplicates, invoked
 ):
     case = next(case for case in CASES if case[0] == kind)
-    effects = (InputEffect("input", "element", "accessibility", mechanism, state),) * duplicates
-    receipt = StepResult(
-        case[4], Dispatch.UNKNOWN, "Native action returned an error", error_code="execution_unknown",
-        impact=NativeImpact(coverage, effects, Knowledge.NO, "notUsed", omitted_effects=omitted),
-    )
+    command = UnitCommand(primitive(case), case[4], Intent(kind, case[3]))
+    effect = {
+        "stage": "input",
+        "device": "element",
+        "transport": "accessibility",
+        "mechanism": mechanism,
+        "state": state,
+    }
+    raw = {
+        "target": encode_target(case[4]), "dispatch": "unknown", "detail": "Native action returned an error",
+        "errorCode": "execution_unknown", "retryReason": None, "confirmation": "unavailable",
+        "cleanup": "complete", "preparation": [], "context": None,
+        "impact": {
+            "coverage": coverage, "effects": [effect] * duplicates, "foregroundChanged": "no",
+            "clipboardRestoration": "notUsed", "omittedEffects": omitted,
+        },
+    }
+    receipt = decode_step_result({**raw, "observationIntent": legacy_macos_observation_intent(command, raw)})
     port = RecordingPort([facts(case, primitive(case))], [receipt])
     with pytest.raises(ComputerUseError) as caught:
         await Engine(port).execute(Intent(kind, case[3]), case[4])
     assert caught.value.effect == "possible"
-    assert caught.value._invoked_menu_target is (case[4] if invoked else None)
+    assert caught.value._invoked_menu_target == (case[4] if invoked else None)
     assert len(port.commands) == 1
 
 
@@ -186,7 +201,11 @@ async def test_requested_input_never_reenters_preparation_or_another_route(case,
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case[0])
 async def test_foreground_preparation_follows_background_unavailability(case):
-    cold = facts(case, primitive(case, ready=False, pending=("receiver",)))
+    role = "ControlType.Button"
+    if case[0] == "openMenu":
+        case = (*case[:5], "ExpandCollapse.Expand")
+        role = "ControlType.MenuItem"
+    cold = facts(case, primitive(case, ready=False, pending=("receiver",)), platform="windows", native_role=role)
     results = [
         StepResult(
             case[4],
@@ -198,7 +217,9 @@ async def test_foreground_preparation_follows_background_unavailability(case):
         StepResult(case[4], Dispatch.NOT_DISPATCHED, "foreground prepared"),
         StepResult(case[4], Dispatch.DISPATCHED, "sent"),
     ]
-    port = RecordingPort([cold, cold, facts(case, primitive(case))], results, HostPolicy())
+    port = RecordingPort(
+        [cold, cold, facts(case, primitive(case), platform="windows", native_role=role)], results, HostPolicy()
+    )
     result = await Engine(port).execute(Intent(case[0], case[3]), case[4])
     assert result["status"] == "dispatched"
     assert [(c.prepare, c.foreground) for c in port.commands] == [(True, False), (True, True), (False, False)]

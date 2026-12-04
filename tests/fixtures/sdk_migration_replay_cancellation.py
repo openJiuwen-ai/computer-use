@@ -235,32 +235,28 @@ async def exercise_sdk(source, out):
         pending = asyncio.create_task(asyncio.to_thread(read))
         hold = await wait_path(out / "native-hold.json", pending)
         assert hold == {"request": 2, "activeLease": "catalogue"} and not pending.done(), hold
+        original_generation = computer._controller.transport.session_identity
         cancellation.cancel()
         cancelled = await asyncio.wait_for(pending, 10)
         assert cancelled["name"] == "CancelledError", cancelled
         eof = await wait_path(out / "sdk-hold.eof.json")
         assert eof == {"consumed": 4, "expected": 4, "activeLease": False}, eof
-        try:
-            computer.list_apps()
-        except RuntimeError as error:
-            retired = {"name": type(error).__name__, "message": str(error)}
-        else:
-            raise AssertionError("The retired direct SDK instance unexpectedly accepted a new call")
-        assert retired == {
-            "name": "RuntimeError",
-            "message": "Native session is retired; prior admission or cleanup was unconfirmed",
-        }, retired
-        assert opened_arms == ["sdk-hold"], opened_arms
-    with Computer(allow_global_input=False) as fresh_computer:
-        recovered = fresh_computer.list_apps()
-        assert recovered == [], recovered
-        # Closing a POSIX SDK instance can send TERM. The fake driver defers it
-        # and lets stdin EOF finish its own resource cleanup.
+        assert opened_arms == ["sdk-hold"]
+        assert computer._controller.transport.session_identity is None
+        recovered = computer.list_apps()
+        assert recovered == [] and opened_arms == ["sdk-hold", "recover"]
+        assert computer._controller.transport.session_identity != original_generation
     recovery_eof = await wait_path(out / "recover.eof.json")
     assert recovery_eof == {"consumed": 4, "expected": 4, "activeLease": False}, recovery_eof
     write(
         out / "proof.json",
-        {"cancelled": cancelled, "hold": eof, "retired": retired, "recovered": recovered, "recover": recovery_eof},
+        {
+            "cancelled": cancelled,
+            "hold": eof,
+            "retiredGeneration": original_generation,
+            "recovered": recovered,
+            "recover": recovery_eof,
+        },
     )
 
 

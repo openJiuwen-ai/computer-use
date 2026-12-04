@@ -476,3 +476,112 @@ pub(super) fn rtl(value: &str) -> bool {
             .is_ok()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{facts::FactSnapshot, geometry::Geometry, projection::{Projection, ProjectionOptions}, wire::decode_json};
+
+    #[test]
+    fn reading_scope_keeps_explicit_boundaries_and_local_parent_uncertainty() {
+        let source = decode_json(br#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"group","children":[]},
+            {"ref":"2","role":"scrollArea","children":[
+             {"ref":"3","role":"button","children":[]},
+             {"ref":"4","role":"button","children":[]}]},
+            {"ref":"5","role":"menu","children":[{"ref":"6","role":"menuItem","children":[]}]}]}"#).unwrap();
+        let aliases = (0..7).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::new();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let mut plan = GeometricPlan::seed(&context, true).unwrap();
+        let scope = |plan: &GeometricPlan, id| reading_scope(plan, &context, NodeId(id));
+        assert_eq!(scope(&plan, 0), scope(&plan, 1));
+        assert_eq!(scope(&plan, 2), scope(&plan, 3));
+        assert_ne!(scope(&plan, 3), scope(&plan, 0));
+        assert!(scope(&plan, 6).resolved());
+
+        // Captured edges can contain a conflicting cycle. A descendant has
+        // the same unresolved scope as its entry point into that cycle.
+        plan.parent_reports.insert(NodeId(2), ParentReport::Confirmed(NodeId(5)));
+        plan.parent_reports.insert(NodeId(5), ParentReport::Confirmed(NodeId(2)));
+        plan.reading_scopes = reading_scopes(&plan, &context);
+        assert_eq!(scope(&plan, 2), scope(&plan, 4));
+        assert_eq!(scope(&plan, 5), scope(&plan, 6));
+        assert_ne!(scope(&plan, 4), scope(&plan, 6));
+        assert!(!scope(&plan, 4).resolved());
+        assert!(scope(&plan, 1).resolved());
+
+        plan.parent_reports.insert(NodeId(2), ParentReport::Unknown);
+        plan.reading_scopes = reading_scopes(&plan, &context);
+        assert_eq!(scope(&plan, 2), scope(&plan, 4));
+        assert_ne!(scope(&plan, 4), scope(&plan, 6));
+        assert!(!scope(&plan, 6).resolved());
+    }
+
+    #[test]
+    fn partial_parent_keeps_captured_siblings_in_the_same_partition() {
+        let source = decode_json(br#"{"ref":"0","role":"window","partialReason":"time budget",
+            "childCount":3,"childrenRead":2,"children":[
+             {"ref":"1","role":"button","name":"Run","children":[]},
+             {"ref":"2","role":"button","name":"Cancel","children":[]}]}"#).unwrap();
+        let aliases = (0..3).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::new();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let plan = GeometricPlan::seed(&context, true).unwrap();
+        assert_eq!(source_partition(&plan, &context, NodeId(1)), Some(NodeId(0)));
+        assert_eq!(source_partition(&plan, &context, NodeId(2)), Some(NodeId(0)));
+    }
+
+    #[test]
+    fn unsupported_reading_flow_has_no_layout_endpoint() {
+        let json = |s: &str| decode_json(s.as_bytes()).unwrap();
+        let aliases = [("0".into(), NodeId(0)), ("1".into(), NodeId(1))].into_iter().collect();
+        let projection = Projection::prepare(json(r#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"button","children":[]}]}"#), &aliases, ProjectionOptions::default()).unwrap();
+        let snapshot = FactSnapshot {
+            observation: json(r#"{"nodes":{"a":{},"b":{}}}"#),
+            facts: json(r#"{"relations":[
+                {"source":"a","kind":"flows_to","state":"unsupported","targets":[]},
+                {"source":"b","kind":"flows_from","state":"unsupported","targets":[]},
+                {"source":"a","kind":"flows_to","state":"partial","certainty":"confirmed","targets":["b"]},
+                {"source":"b","kind":"flows_from","state":"partial","certainty":"confirmed","targets":["unresolved"]}
+            ]}"#),
+            metadata: Value::Null, query: Value::Null,
+        };
+        let geometry = Geometry::new();
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None };
+        let (relations, _) = capture(&context);
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].targets, [NodeId(1)]);
+        assert!(!relations[0].complete);
+    }
+
+    #[test]
+    fn sampled_children_establish_ownership_for_confirmed_targets_only() {
+        fn value(json: &str) -> Value { decode_json(json.as_bytes()).unwrap() }
+        let aliases = (0..3).map(|id| (id.to_string(), NodeId(id))).collect();
+        let projection = Projection::prepare(value(r#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"button","children":[]},
+            {"ref":"2","role":"button","children":[]}]}"#), &aliases, ProjectionOptions::default()).unwrap();
+        let geometry = Geometry::new();
+        let snapshot = FactSnapshot {
+            observation: value(r#"{"nodes":{"a":{},"b":{},"c":{}}}"#),
+            facts: value(r#"{"relations":[
+                {"source":"a","kind":"children","state":"partial","certainty":"confirmed",
+                 "enumeration":"sampled","targets":["b"],"total":2,"positions":[0]},
+                {"source":"b","kind":"parent","state":"unavailable","targets":[]},
+                {"source":"a","kind":"children","state":"partial","certainty":"candidate",
+                 "enumeration":"sampled","targets":["c"],"total":2,"positions":[1]}
+            ]}"#),
+            metadata: Value::Null,
+            query: Value::Null,
+        };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None };
+        let (relations, parents) = capture(&context);
+        assert!(matches!(parents[&NodeId(1)], ParentReport::Confirmed(NodeId(0))));
+        assert!(matches!(parents[&NodeId(2)], ParentReport::Unknown));
+        assert!(relations.iter().all(|relation| !relation.complete));
+    }
+}

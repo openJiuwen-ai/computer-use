@@ -67,7 +67,9 @@ def test_global_input_keeps_task_context_and_dispatch_through_cleanup(monkeypatc
             return StepResult(scope, Dispatch.DISPATCHED, "delivered")
 
         calls = SimpleNamespace(claim=claim, operation=operation, retired=False)
-        port = SimpleNamespace(calls=calls, platform="macos", connect=connect, execute_global=execute, policy=HostPolicy())
+        port = SimpleNamespace(
+            calls=calls, capabilities=(), platform="macos", connect=connect, execute_global=execute, policy=HostPolicy()
+        )
         controller = SimpleNamespace(port=port, _action_result=action_result)
         monkeypatch.setattr(events, "_observation_handler", lambda event: record(event["kind"]))
         monkeypatch.setattr(events, "_action_handler", lambda receipt: record(receipt["status"]))
@@ -88,5 +90,6 @@ def test_global_input_keeps_task_context_and_dispatch_through_cleanup(monkeypatc
             asyncio.run(run())
         assert caught.value.__cause__ is cleanup_failure and caught.value.effect == "possible"
         attempt = caught.value.impact["attempts"][0]
-        assert attempt["dispatch"] == "dispatched" and attempt["cleanup"] == "unknown"
+        assert attempt["dispatch"] == "dispatched" and attempt["cleanup"] == "complete"
+        assert caught.value.scope_cleanup == "unknown"
     assert seen == [*expected, ("release", "dispatch-context")]

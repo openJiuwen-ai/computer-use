@@ -65,17 +65,18 @@ def setup_pipeline(monkeypatch, *, target_size=(100, 80), members=(ROOT, CHILD),
         return capture("root", *target_size)
 
     reader = SimpleNamespace(images=SimpleNamespace(window=window))
-    controller = SimpleNamespace(reader=reader, adapters=SimpleNamespace(image_delivery_required=lambda: False))
-    write = SimpleNamespace(arun=AsyncMock(return_value="dispatched"))
-    monkeypatch.setattr(MODULE + ".validate_session", lambda *args: None)
-    monkeypatch.setattr(MODULE + ".refresh", AsyncMock())
-    monkeypatch.setattr(
-        MODULE + ".allowed",
-        lambda ui: {
-            item[0]: dict(zip(("window", "surface", "parent", "parentState", "modal"), item)) for item in members
-        },
+    controller = SimpleNamespace(
+        port=SimpleNamespace(platform="macos"), reader=reader,
+        adapters=SimpleNamespace(image_delivery_required=lambda: False),
     )
-    ui = SimpleNamespace(_image=image, _anchor="root", _instance=SimpleNamespace(window_images={}))
+    write = SimpleNamespace(arun=AsyncMock(return_value="dispatched"))
+    fields = ("window", "surface", "parent", "parentState", "modal")
+    current = {row[0]: dict(zip(fields, row, strict=True)) for row in members}
+    directory = {"session": "session", "surfaces": list(current.values())}
+    instance = SimpleNamespace(window_images={}, evidence={}, members=current, directory=directory, session=None)
+    ui = SimpleNamespace(_image=image, _anchor="root", _instance=instance)
+    monkeypatch.setattr(MODULE + ".validate_session", lambda *args: None)
+    monkeypatch.setattr(MODULE + ".refresh_input_scope", AsyncMock(return_value=directory))
     return InterfacePointerPipeline(controller, write), ui, write, queried, root.target
 
 
@@ -123,7 +124,7 @@ def test_addressed_member_or_its_original_ancestor_cannot_be_replaced(monkeypatc
     with pytest.raises(ComputerUseError, match="original window binding changed"):
         asyncio.run(pipeline.run(ui, "click", ((120, 30),), {}, None))
     write.arun.assert_not_awaited()
-    assert not queried and ui._image.expired
+    assert not queried and not ui._image.expired
 
 
 @pytest.mark.parametrize("size", [(101, 80), (100, 81)])

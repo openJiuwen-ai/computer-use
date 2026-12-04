@@ -87,6 +87,7 @@ def popup_fixture(failure=None, *, capture_parent=False, transient=False, image_
         }
 
     class Port:
+        platform = "macos"
         def __init__(self):
             self.connection = SimpleNamespace(
                 session="session",
@@ -101,6 +102,7 @@ def popup_fixture(failure=None, *, capture_parent=False, transient=False, image_
             self.suffix_budgets = []
             self.clicked = self.popup_visible = False
             self.popup_read = False
+            self.connection.close = lambda: setattr(self.connection, "session_identity", None)
             self.opened = self.finished = 0
             self.partial = self.fail_next_write = False
             self.version = 0

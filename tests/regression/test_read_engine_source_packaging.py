@@ -7,7 +7,7 @@ import subprocess
 import sys
 import sysconfig
 from pathlib import Path
-from types import ModuleType
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -181,7 +181,7 @@ def test_runtime_admits_the_installed_read_engine(monkeypatch):
     from computer_use.interaction.read import accessibility
     from computer_use.interaction.read.accessibility import _native
 
-    extension = ModuleType("computer_use.interaction.read.accessibility._ax_read")
+    extension = SimpleNamespace(NATIVE_READ_CONTRACT=5)
     monkeypatch.setattr(accessibility, "_ax_read", extension, raising=False)
     assert _native.require_read_engine.__wrapped__() is extension
 

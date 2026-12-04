@@ -78,6 +78,9 @@ def test_documented_visual_types_match_the_public_interface():
             for member in classes["Observation"].body
             if isinstance(member, ast.AnnAssign) and ast.unparse(member.target) == "visual"
         )
+        for member in classes["Observation"].body:
+            if isinstance(member, ast.AnnAssign) and ast.unparse(member.target) in ("text", "screenshot"):
+                shapes["Observation." + ast.unparse(member.target)] = ast.dump(member)
         return shapes
 
     reference = api_reference(DESCRIPTION)

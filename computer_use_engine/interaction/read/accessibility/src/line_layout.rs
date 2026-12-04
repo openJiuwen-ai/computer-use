@@ -6525,6 +6525,11 @@ mod tests {
             "\t\t3 text field",
             "4 window",
         ]);
+        let (spans, actions) = (HashMap::new(), HashMap::new());
+        let mut public = frame(original.clone(), &roots, &spans, &actions);
+        public.mode = LayoutMode::Full;
+        public.public_api = true;
+        assert_eq!(pack(public).unwrap().lines, original);
         let packed = compact_tree_chains(&original, &layout_nodes(&roots), false).unwrap();
         assert_eq!(
             packed,

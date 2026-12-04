@@ -378,7 +378,8 @@ async def test_app_port_uses_session_read_scope_and_preserves_application_and_wa
     port = app_port(reply)
     target = Binding("session", None, None, None)
     options = {"after": "generation:4", "delay_ms": 400} if wait else {}
-    assert await port.app_changes("read", target, application, 900, **options) == reply
+    expected = {**reply, "windowLifecycleChanged": True} if wait else reply
+    assert await port.app_changes("read", target, application, 900, **options) == expected
     method, parameters, timeout = port.connection.request.await_args.args
     assert method == "inspect"
     assert parameters["operation"] == "read"

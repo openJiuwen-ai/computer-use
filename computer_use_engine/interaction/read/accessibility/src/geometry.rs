@@ -487,10 +487,52 @@ mod tests {
                 "child":{"geometry":{"bounds":{"space":"s","x":0,"y":0,"width":1,"height":1}}}
             }
         }"#);
-        let boxes = collect_bounds(&capture).0;
+        let boxes = collect_geometry(&capture);
         assert_eq!(boxes.len(), 1);
         assert!(boxes.contains_key(&NodeId(0)));
     }
 
+    #[test]
+    fn unknown_nested_clip_only_permits_proven_exclusion() {
+        let capture = json(r#"{"nodes":{
+          "w":{"role":"window","relations":{"children":{"kind":"children","evidence":"reported","targets":["v"]}}},
+          "v":{"role":"scroll_area","relations":{"children":{"kind":"children","evidence":"reported","targets":["edge","out"]}}},
+          "edge":{},"out":{}}}"#);
+        let rect = |x| Box {space:"screen".into(), x, y:0., width:100., height:100.};
+        let geom = HashMap::from([(NodeId(0),rect(0.)),(NodeId(2),rect(95.)),(NodeId(3),rect(105.))]);
+        let ranges = viewport_ranges(&capture,&geom,&Geometry::new(),&(0..4).map(NodeId).collect::<Vec<_>>());
+        assert_eq!(ranges[&NodeId(1)].unknown, [NodeId(2)]);
+        assert_eq!(ranges[&NodeId(1)].outside, [NodeId(3)]);
+        assert!(ranges[&NodeId(1)].intersects_edge.is_empty());
+    }
+
+    #[test]
+    fn reported_ancestries_can_agree_on_a_clip_without_agreeing_on_an_immediate_parent() {
+        let capture = json(r#"{
+            "nodes":{
+                "window":{"role":"window", "relations":{"children":{"kind":"children", "evidence":"reported", "targets":["group", "button", "popup", "popup_item"]}}},
+                "group":{"role":"group"},
+                "button":{"role":"button", "relations":{"parent":{"kind":"parent", "evidence":"reported", "targets":["group"]}}},
+                "popup":{"role":"popover", "relations":{"children":{"kind":"children", "evidence":"verified", "targets":["popup_item"]}}},
+                "popup_item":{"role":"button"}
+            }
+        }"#);
+        let bounds = |width, x| Box { space: "screen".into(), x, y: 0.0, width, height: 20.0 };
+        let geometry = HashMap::from([
+            (NodeId(0), bounds(100.0, 0.0)),
+            (NodeId(1), bounds(90.0, 0.0)),
+            (NodeId(2), bounds(20.0, 200.0)),
+            (NodeId(3), bounds(100.0, 110.0)),
+            (NodeId(4), bounds(20.0, 120.0)),
+        ]);
+        let members = (0..5).map(NodeId).collect::<Vec<_>>();
+        let ranges = viewport_ranges(&capture, &geometry, &Geometry::new(), &members);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[&NodeId(0)].outside, [NodeId(2)]);
+        assert!(ranges[&NodeId(0)].unknown.is_empty());
+    }
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/geometry.rs"));
 }
+
+#[cfg(test)]
+fn collect_geometry(observation: &Value) -> Geometry { collect_bounds(observation).0 }

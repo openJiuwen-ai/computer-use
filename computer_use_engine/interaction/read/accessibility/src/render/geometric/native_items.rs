@@ -134,3 +134,92 @@ impl<'a> Writer<'a> {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geometric::{GeometricContext, GeometricPlan},
+        projection::Projection,
+        render::{
+            atoms::{plan_atoms, AtomOptions},
+            geometric::{render_geometric, WriterOptions},
+            RenderedSection,
+        },
+        wire::decode_json,
+    };
+
+    fn without_geometry(raw: &str, count: usize) -> RenderedSection {
+        let refs = (0..count).map(|i| (i.to_string(), NodeId(i))).collect();
+        let projection = Projection::prepare(decode_json(raw.as_bytes()).unwrap(), &refs, Default::default()).unwrap();
+        let atoms = plan_atoms(
+            &projection,
+            &AtomOptions {
+                compact: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let context = GeometricContext {
+            projection: &projection,
+            geometry: &Default::default(),
+            facts: None,
+            atoms: None,
+        };
+        let plan = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
+        render_geometric(&plan, &projection, &atoms, &WriterOptions::default(), &mut Default::default())
+            .unwrap()
+            .section
+    }
+
+    #[test]
+    fn item_caption_and_independent_invocations_stay_with_their_original_refs() {
+        let capture = r#"{"ref":"0","role":"row","children":[
+          {"ref":"1","role":"cell","name":"Inbox","actions":[{"kind":"invoke","name":"AXPress"}],"children":[
+            {"ref":"2","role":"button","name":"Inbox","actions":[{"kind":"invoke","name":"AXPress"}],"children":[]}]},
+          {"ref":"3","role":"button","name":"Archive","children":[]}]}"#;
+        let section = without_geometry(capture, 4);
+        assert_eq!(section.text.matches("Inbox").count(), 1, "{}", section.text);
+        for id in ["1", "2"] {
+            let line = section
+                .text
+                .lines()
+                .find(|line| line.trim_start().starts_with(id))
+                .unwrap();
+            assert!(line.contains("AXPress"), "{line}");
+            let record = section.nodes.iter().find(|node| node.reference == id).unwrap();
+            assert!(record.content.contains("Inbox"));
+        }
+        assert!(section.text.contains("3 button Archive"));
+        let distinct = capture.replace(
+            r#""role":"button","name":"Inbox""#,
+            r#""role":"button","name":"Unread""#,
+        );
+        assert!(without_geometry(&distinct, 4).text.contains("Unread"));
+    }
+
+    #[test]
+    fn reported_outline_levels_survive_a_missing_level_and_keep_per_row_records() {
+        let raw = r#"{"ref":"0","role":"outline","children":[
+          {"ref":"1","role":"row","name":"A","disclosureLevel":2,"children":[]},
+          {"ref":"2","role":"row","name":"B","disclosureLevel":3,"children":[]},
+          {"ref":"3","role":"row","name":"C","disclosureLevel":2,"children":[]},
+          {"ref":"4","role":"row","name":"Unknown","children":[]},
+          {"ref":"5","role":"row","name":"Other","disclosureLevel":1,"children":[]}]}"#;
+        let section = without_geometry(raw, 6);
+        assert!(
+            section.text.contains("Outline rows (indent from level 2)"),
+            "{}",
+            section.text
+        );
+        assert!(section.text.contains("\n\t\t1 row A\n\t\t\t2 row B\n\t\t3 row C"));
+        assert!(section.text.contains("\n\t4 row Unknown") && section.text.contains("Outline level: 1"));
+        assert!(section
+            .nodes
+            .iter()
+            .find(|node| node.reference == "2")
+            .unwrap()
+            .content
+            .contains("Outline level: 3"));
+    }
+}

@@ -124,6 +124,8 @@ class ControllerBudgetTests(IsolatedAsyncioTestCase):
 
     async def test_partial_collection_does_not_qualify_as_complete_under_the_deadline(self):
         controller = SessionController.__new__(SessionController)
+        controller.port = SimpleNamespace()
+        controller.port.calls = CallLifecycle(controller.port)
         captured = Record(text="already captured")
         retain_observation_data(
             captured,
@@ -158,6 +160,8 @@ class ControllerBudgetTests(IsolatedAsyncioTestCase):
 
     async def test_diagnostic_summary_failure_cannot_replace_a_completed_receipt(self):
         controller = SessionController.__new__(SessionController)
+        controller.port = SimpleNamespace()
+        controller.port.calls = CallLifecycle(controller.port)
         captured = Record(text="already captured")
 
         class UnreadableGap:
@@ -182,6 +186,8 @@ class ControllerBudgetTests(IsolatedAsyncioTestCase):
 
     async def test_nested_controller_work_shares_clock_and_late_receipt_remains_successful(self):
         controller = SessionController.__new__(SessionController)
+        controller.port = SimpleNamespace()
+        controller.port.calls = CallLifecycle(controller.port)
         outer, inner = object(), object()
         clock = Clock()
         budget = OperationBudget(1000, clock=clock)
@@ -213,6 +219,8 @@ class ControllerBudgetTests(IsolatedAsyncioTestCase):
 
     async def test_operation_end_retains_the_requesting_task_and_active_error(self):
         controller = SessionController.__new__(SessionController)
+        controller.port = SimpleNamespace()
+        controller.port.calls = CallLifecycle(controller.port)
         owner = asyncio.current_task()
         error = ComputerUseError({"code": "execution_unknown", "target": "probe", "effect": "possible", "detail": "lost"})
         events = []

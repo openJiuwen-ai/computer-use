@@ -2,13 +2,13 @@
 
 """Logical menu content stays in its form without forged physical ancestry."""
 
-from computer_use.interaction.query.instances.scope import allowed, display_selection
+from computer_use.interaction.query.instances.scope import allowed, display_selection, member_target
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.views.pipeline import member_target
 from computer_use.interaction.read.views.publication import capture_header
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.protocol.directory import decode_directory
 from computer_use.session.interfaces import WindowIdentity
+
 from regression.test_compat_d34_read_contracts import directory, setup, window
 
 

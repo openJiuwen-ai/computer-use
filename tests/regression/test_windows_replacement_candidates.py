@@ -47,7 +47,10 @@ def intent(shape):
 
 def contextual(shape, *routes):
     return observed(
-        *routes,
+        *(
+            replace(route, text_route="contextualReplacement") if route.unit == "key_sequence" else route
+            for route in routes
+        ),
         platform="windows",
         native_role="ControlType.Spinner" if shape == "date-spinner" else "ControlType.ComboBox",
         input=InputContext(editor="owned-editor", editor_owner=TARGET.node),
@@ -83,7 +86,7 @@ def signature(port, shape):
 @pytest.mark.parametrize("shape", SHAPES)
 def test_contextual_preference_does_not_remove_declared_setter_candidates(shape):
     candidates = enumerate_candidates(contextual(shape, VALUE, COLD_KEYS), intent(shape), HostPolicy())
-    assert VALUE in candidates and COLD_KEYS in candidates
+    assert VALUE in candidates and replace(COLD_KEYS, text_route="contextualReplacement") in candidates
 
 
 @pytest.mark.anyio
@@ -160,7 +163,7 @@ def test_ineligible_keyboard_cannot_erase_independent_setter(shape, reason):
     (("ControlType.Edit", "replacement"), ("ControlType.Spinner", "42.50")),
 )
 def test_noncontextual_replacement_keeps_existing_object_priority(role, text):
-    facts = replace(contextual("owned-combo", VALUE, KEYS), native_role=role)
+    facts = observed(VALUE, KEYS, platform="windows", native_role=role)
     command = choose(facts, Intent("replace", {"text": text}), HostPolicy(), Attempts())
     assert command.primitive == VALUE and not command.prepare and not command.foreground
 

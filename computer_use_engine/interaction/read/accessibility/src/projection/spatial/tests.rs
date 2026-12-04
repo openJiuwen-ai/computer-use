@@ -96,3 +96,28 @@ fn passive_caption_keeps_its_identity_and_ambiguous_targets_veto_assignment() {
     assert_eq!(ambiguous.node(NodeId(2)).unwrap().field("visualLabelRef"), None);
     assert!(ambiguous.changes.is_empty());
 }
+
+#[test]
+fn symmetric_field_neighbors_keep_a_label_independent_until_one_is_clearly_closer() {
+    let raw = br#"{"ref":"win","role":"window","children":[
+        {"ref":"a","role":"textField","name":"First","children":[]},
+        {"ref":"l","role":"staticText","value":"Label","_completeTextValues":["value"],"children":[]},
+        {"ref":"b","role":"textField","name":"Second","children":[]}]}"#;
+    for (left, right, expected) in [(0., 70., None), (-20., 70., Some("l")), (0., 170., None)] {
+        let mut p = projection(raw, &["win", "a", "l", "b"]);
+        let g = geometry(&[
+            (1, [left, 0., 40., 20.]),
+            (2, [45., 0., 20., 20.]),
+            (3, [right, 0., 40., 20.]),
+        ]);
+        association::associate_labels(&mut p, &g, &CompressionEvidence::default()).unwrap();
+        assert_eq!(
+            p.node(NodeId(3))
+                .unwrap()
+                .field("visualLabelRef")
+                .and_then(Value::as_str),
+            expected
+        );
+        assert!(p.node(NodeId(1)).unwrap().field("visualLabelRef").is_none());
+    }
+}

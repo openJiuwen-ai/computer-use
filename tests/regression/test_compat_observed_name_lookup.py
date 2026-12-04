@@ -12,17 +12,16 @@ from unittest.mock import AsyncMock
 import pytest
 from compat_application_fixtures import directory, ref, setup, surface
 from compat_read_fixtures import snapshot
-
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.scope import window_scope
-from computer_use.interaction.query.instances.scope import adopt
+from computer_use.interaction.query.instances.scope import adopt, member_target
+from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.numbering.references import DisplayReferences
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
-from computer_use.interaction.read.views.pipeline import WindowPart, member_target, remember
 from computer_use.interaction.read.views.publication import publish
+from computer_use.interaction.read.views.window_parts import WindowPart, remember
 from computer_use.native.contracts import Binding
 from computer_use.native.query.observed import LookupFactsUnavailable, ObservedTargetQuery, capture_lookup_facts
 from computer_use.native.query.path import TargetQuery
@@ -31,7 +30,6 @@ from computer_use.native.semantics import PROPERTIES, RELATIONS
 from computer_use.session.events import observation_delivered, set_observation_handler
 from computer_use.session.lookup_continuation import current_lookup_continuation, lookup_continuation_scope
 from computer_use.session.observed_lookup import captured_lookup_scopes, merge_lookup_scopes, scope_key
-
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
