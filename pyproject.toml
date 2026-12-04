@@ -19,6 +19,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+decisions = [
+    "anthropic>=0.120.2; python_version < '3.14'",
+    "httpx>=0.27,<1; python_version < '3.14'",
+    "openjiuwen[openai-decisions]>=0.1.21; python_version < '3.14'",
+    "openai>=3.57.0; python_version < '3.14'",
+]
 mcp = ["mcp>=1.30,<2"]
 agent = [
     "anyio>=4.5",
@@ -31,6 +37,9 @@ agent = [
 [dependency-groups]
 test = [
     "mcp>=1.30,<2",
+    # Installing Agent Core also enables the reference-agent tests and their DeepAgent imports.
+    "openjiuwen-computeruse[agent,decisions]; python_version < '3.14'",
+    "opentelemetry-exporter-otlp-proto-common>=1.25.0; python_version < '3.14'",
     "pytest>=8.3.5",
     "pytest-html>=4.1.1",
     "pytest-cov>=7.0.0",
@@ -62,6 +71,10 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
 "computer_use_agent.cli" = ["config.example.json"]
+
+[tool.uv.sources]
+# Use the native client from agent-core PR 4195 until its first PyPI release.
+openjiuwen = { url = "https://github.com/openJiuwen-ai/agent-core/archive/6b57fc566d0dda0553318d56945608c719587254.tar.gz", extra = "decisions" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
