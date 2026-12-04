@@ -61,7 +61,12 @@ def test_windows_platform_wheel_build_reuses_verified_bundle(installed, monkeypa
     executable = resources / WINDOWS_DRIVER
     executable.parent.mkdir(parents=True)
     files = {}
-    for name in (executable.name, "computer-use-capture.exe", "Interop.NativeUIA.dll"):
+    for name in (
+        executable.name,
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    ):
         path = executable.with_name(name)
         path.write_bytes(name.encode())
         files[path.relative_to(resources).as_posix()] = {

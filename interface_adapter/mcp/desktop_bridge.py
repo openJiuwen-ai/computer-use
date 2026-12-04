@@ -101,7 +101,7 @@ async def _retire(child, job):
             job.close()
 
 
-async def _relay(reader, writer):
+async def _relay(reader, writer, worker_args=()):
     job = None
     if os.name == "nt":
         from .windows_worker import WindowsJob, resume_suspended
@@ -112,6 +112,7 @@ async def _relay(reader, writer):
             sys.executable,
             "-m",
             "computer_use_mcp",
+            *worker_args,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=sys.stderr,
@@ -164,7 +165,7 @@ async def _relay(reader, writer):
         await _retire(child, job)
 
 
-async def serve(port=DEFAULT_PORT, folder=None):
+async def serve(port=DEFAULT_PORT, folder=None, worker_args=()):
     session = _interactive_session()
     folder = state_directory(folder)
     token = secrets.token_hex(32)
@@ -192,7 +193,7 @@ async def serve(port=DEFAULT_PORT, folder=None):
                 writer.write(b"ERROR: cleanup incomplete\n" if failures else b"OK\n")
                 await writer.drain()
             elif request.get("mode") == "connect" and not stopping.is_set():
-                await _relay(reader, writer)
+                await _relay(reader, writer, worker_args)
             else:
                 raise ValueError("Desktop bridge is stopping or the request is invalid.")
         except asyncio.CancelledError:
@@ -216,6 +217,7 @@ async def serve(port=DEFAULT_PORT, folder=None):
     token_file_local = folder / "token"
     try:
         _private_directory(folder)
+        (folder / "session").write_text(str(session), encoding="ascii")
         temporary = folder / (".token-" + secrets.token_hex(8))
         try:
             temporary.write_text(token, encoding="ascii")
@@ -269,6 +271,12 @@ def _connect(port, folder, mode):
     return connection
 
 
+def stop(port, folder=None):
+    """Ask a running desktop bridge to shut down (best-effort)."""
+    connection = _connect(port, folder, "stop")
+    connection.close()
+
+
 def connect(port=DEFAULT_PORT, folder=None):
     if os.name == "nt":
         import msvcrt
@@ -311,11 +319,12 @@ def cli():
     parser.add_argument("mode", choices=("serve", "connect", "stop"))
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--state-dir")
+    parser.add_argument("--worker-arg", action="append", default=[], help="Argument forwarded to the MCP worker.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
     if args.mode == "serve":
-        asyncio.run(serve(args.port, args.state_dir))
+        asyncio.run(serve(args.port, args.state_dir, tuple(args.worker_arg)))
     elif args.mode == "connect":
         connect(args.port, args.state_dir)
     else:

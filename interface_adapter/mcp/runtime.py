@@ -642,20 +642,27 @@ class Runtime:
         source_matches = prepared is None or prepared[0] == hashlib.sha256(png).digest()
         scope = image_output_scope(png) if source_matches else None
         output_key = (scope if scope is not None else ("source", id(png)), hashlib.sha256(delivery.png).digest())
-        if run is not None and run["active"] and output_key in run["imageOutputs"]:
-            # Output reuse does not merge the native sources. Every exact
-            # capture retains its own acknowledgement after actual delivery.
-            if self.record_image(run, delivery, coalesced=True):
-                run["imageOutputs"][output_key]["deliveries"].append(delivery)
-            return
-        data = prepared[2] if prepared is not None else base64.b64encode(delivery.png).decode("ascii")
-        identifier = f"{run['id']}.{len(run['imageOutputs']) + 1}" if run is not None else "standalone"
         context_shown = run is not None and run["imageContexts"].has(png)
         # Mutated bytes cannot borrow their replacement's provenance or map.
         # The immutable encoded output still depicts the originally printed image.
         caption_source = png if source_matches else delivery.png
         caption = image_caption(caption_source, context_shown, delivery.coordinates)
         label = caption if context_shown else image_caption(caption_source, True, delivery.coordinates)
+        if run is not None and run["active"] and output_key in run["imageOutputs"]:
+            # Prefer a later identical bitmap that carries richer OCR evidence so
+            # auto's escalate capture is not lost to pixel-only deduplication.
+            existing = run["imageOutputs"][output_key]
+            if self._caption_has_visual_refs(caption) and not self._caption_has_visual_refs(existing["caption"]):
+                existing["caption"] = caption
+                existing["label"] = label
+                identifier = existing["metadata"]["imageId"]
+                existing["text"].update({"type": "text", "text": f"Image {identifier}\n{caption.render()}"})
+                existing["metadata"]["caption"] = label.render()
+            if self.record_image(run, delivery, coalesced=True):
+                existing["deliveries"].append(delivery)
+            return
+        data = prepared[2] if prepared is not None else base64.b64encode(delivery.png).decode("ascii")
+        identifier = f"{run['id']}.{len(run['imageOutputs']) + 1}" if run is not None else "standalone"
         text = {"type": "text", "text": f"Image {identifier}\n{caption.render()}"}
         metadata = {"imageId": identifier, "caption": label.render()}
         if scope is not None:
@@ -700,6 +707,11 @@ class Runtime:
             }
         )
         return True
+
+    @staticmethod
+    def _caption_has_visual_refs(caption):
+        visual = getattr(caption, "facts", {}).get("visualText")
+        return isinstance(visual, dict) and bool(visual.get("lines"))
 
     @staticmethod
     def reconcile_image_hints(run, acknowledged, pending_point=None):

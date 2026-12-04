@@ -208,7 +208,12 @@ def bundle_wheel_backend(root: Path, output: Path, platform_tag: str) -> None:
         destination.mkdir(parents=True, exist_ok=True)
         paths = [
             Path(shutil.copy2(driver.parent / name, destination / name))
-            for name in (driver.name, "computer-use-capture.exe", "Interop.NativeUIA.dll")
+            for name in (
+                driver.name,
+                "computer-use-capture.exe",
+                "computer-use-child-session.exe",
+                "Interop.NativeUIA.dll",
+            )
         ]
     else:
         destination = output / LINUX_RUNTIME
@@ -433,7 +438,24 @@ def build_windows(root=None):
         ],
         native,
     )
-    report(output)
+    report(capture)
+    child = output.with_name("computer-use-child-session.exe")
+    child_refs = ("System.dll", "System.Core.dll", "System.Drawing.dll", "System.Windows.Forms.dll")
+    run(
+        compiler,
+        [
+            "/nologo",
+            "/target:exe",
+            "/platform:x64",
+            "/optimize+",
+            "/warnaserror+",
+            f"/out:{child}",
+            *(f"/reference:{framework / name}" for name in child_refs),
+            native / "Workers/ChildSession/Program.cs",
+        ],
+        native,
+    )
+    report(child)
     return output
 
 

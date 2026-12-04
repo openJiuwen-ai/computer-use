@@ -215,3 +215,82 @@ const view = ComputerUsePreview.mount(sidebarElement, mcpPreview(client));
 `await preview.local_url()` 交给同机前端的 `mediaPreview(url)`，或从 `preview.frames()`
 异步读取最新帧，通过宿主自己的已授权连接交付给远端用户。观看地址在该上下文存续期间有效。
 macOS 使用系统窗口选择器授权时，预览只显示获准共享的窗口。Windows 使用 WGC 采集所选窗口。
+
+## 5. 独立桌面模式（Windows）
+
+独立桌面使用 Windows child session：CUA 的 worker、SDK 和原生驱动都运行在独立会话里，
+键鼠焦点和截图与主桌面隔离；主桌面只显示一个缩略预览，不会抢焦点。Windows 当前只允许
+一个活动 child session，因此独立桌面同一时间只能跑一个任务；需要多个互不干扰的窗口时，
+请使用虚拟机（每个 VM 一个桌面），不要依赖多个 child session。
+
+独立桌面首次需要录入一次 Windows 登录密码。Windows 的 RDP 默认凭据 SSO 只能通过 NLA 认证，
+本地账户的交互登录仍需要明文密码，因此无法直接复用主桌面已登录的凭据。密码用 **当前用户作用域的
+DPAPI** 保护后保存在该用户配置下，之后启动不会再询问；**同一 Windows 用户下的其他进程也能解密**，
+因此这不是跨用户保险箱。推荐用专用的非管理员本地账户完成 enroll，用完执行
+`computer-use-isolated clean` 清除。child session 会忽略自定义 `StartProgram` 宿主，因此
+`setup` 会安装一个**一次性** SYSTEM 计划任务：在 RemoteConnect / 会话登录时启动
+`isolated_launcher` 把 `desktop_bridge` 注入子会话后退出，**不再常驻内存 broker**。
+
+### 5.1 一次性准备
+
+在**管理员终端**中运行一次（需要 `WTSEnableChildSessions` 提权，并注册一次性启动任务）。
+录入的登录密码应属于将运行独立桌面的账户；尽量避免用日常管理员账户的口令做 enroll：
+
+```powershell
+uv run --no-sync computer-use-isolated setup
+# 或未安装 console script 时：
+.venv\Scripts\python.exe -m computer_use_mcp.isolated setup
+```
+
+按提示输入一次 Windows 登录密码。之后可检查：
+
+```powershell
+computer-use-isolated status
+```
+
+如果之后只修改了 Windows 密码，无需管理员，运行：
+
+```powershell
+computer-use-isolated enroll
+# 或强制重新录入：
+computer-use-isolated enroll --force
+```
+
+`clean` 会删除已保存的凭据、会话状态、一次性启动任务，以及旧版本残留的常驻 broker。
+
+### 5.2 接入别的 Agent
+
+在 MCP 客户端配置中新增一个连接器，命令仍是本项目的 MCP 入口，只增加 `--desktop isolated`：
+
+```json
+{
+  "mcpServers": {
+    "computer-use-isolated": {
+      "command": "C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe",
+      "args": ["--desktop", "isolated"],
+      "env": {
+        "PYTHONSAFEPATH": "1"
+      }
+    }
+  }
+}
+```
+
+客户端看到的仍然是 `computer_use` 和 `computer_use_reset` 两个工具，调用方式不变。
+需要预览时默认会在主桌面右下角显示缩略窗口；可用 `--isolated-preview hidden` 隐藏，
+`--isolated-topmost` 置顶，`--isolated-size 1872x1248` 指定独立桌面尺寸。
+
+child session 是单实例的：第二个 `ConnectToChildSession` 连接会停在“连接中”，不会建立，
+因此不要为并行任务同时启动多个隔离桌面实例。需要并行且互不干扰时，使用多个虚拟机，
+每个 VM 运行一个 MCP 服务实例。单实例内部仍遵循原有的一次一个执行会话约束。
+
+### 5.3 边界
+
+- child session 是**输入/桌面隔离**，不是安全边界：worker 仍以当前用户身份访问同样的文件、网络和
+  已保存凭据。要隔离不可信应用，请使用虚拟机。
+- 存储的登录密码仅受当前用户 DPAPI 保护：同用户下的模型代码或其他软件可读出并复用该口令。
+  使用专用低权限账户 enroll，不用时 `computer-use-isolated clean`。
+- `--desktop isolated` 必须由交互登录会话中的客户端启动；如果 MCP 服务运行在 session 0
+  （例如 SSH 服务会话），无法显示预览，也不应创建交互 child session。
+- 创建失败时先运行 `computer-use-isolated status` 确认密码仍被接受，再检查
+  `~/.computer-use/isolated/session-*/creator.log` 和 `bridge.log`。

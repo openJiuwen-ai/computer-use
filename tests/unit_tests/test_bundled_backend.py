@@ -87,7 +87,12 @@ def test_windows_frozen_app_uses_its_driver_when_user_cache_is_inaccessible(inst
     resources, _ = installed
     executable = resources / WINDOWS_DRIVER
     executable.parent.mkdir(parents=True)
-    for name in (executable.name, "computer-use-capture.exe", "Interop.NativeUIA.dll"):
+    for name in (
+        executable.name,
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    ):
         executable.with_name(name).touch()
     app = resources.parents[2] / "app.exe"
     monkeypatch.setattr(paths, "sys", SimpleNamespace(platform="win32", frozen=True, executable=str(app)))
@@ -111,7 +116,12 @@ def test_windows_frozen_long_cache_checks_bundle_directory(installed, monkeypatc
     resources, home = installed
     driver = resources / WINDOWS_DRIVER
     driver.parent.mkdir(parents=True)
-    driver_files = ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")
+    driver_files = (
+        "computer-use-driver.exe",
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    )
     manifest = {"format": 1, "target": "windows-x86_64", "protocol": native.NATIVE_PROTOCOL_VERSION, "files": {}}
     for name in driver_files:
         path = driver.with_name(name)
@@ -365,6 +375,7 @@ def test_windows_source_wheel_only_bundles_runtime_files(
     driver_files = (
         WINDOWS_DRIVER,
         "os_adapter/windows/.build/computer-use-capture.exe",
+        "os_adapter/windows/.build/computer-use-child-session.exe",
         "os_adapter/windows/.build/Interop.NativeUIA.dll",
     )
     payload = {
@@ -424,6 +435,7 @@ def test_unavailable_source_wheel_explains_startup_failure(installed, monkeypatc
 @pytest.mark.parametrize(("system", "files"), [
     ("darwin", (MAC_DRIVER,)),
     ("win32", (WINDOWS_DRIVER, "os_adapter/windows/.build/computer-use-capture.exe",
+               "os_adapter/windows/.build/computer-use-child-session.exe",
                "os_adapter/windows/.build/Interop.NativeUIA.dll")),
     ("linux", (str(paths.LINUX_RUNTIME / "__main__.py"),)),
     ("linux", (LINUX_WHEEL,)),

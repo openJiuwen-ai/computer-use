@@ -231,3 +231,78 @@ Enter `async with window_preview(computer) as preview` before the first action.
 Pass `await preview.local_url()` to `mediaPreview(url)` in a co-located frontend,
 or forward the async iterator `preview.frames()` over the host's authenticated
 connection. The read-only URL expires when the context closes.
+
+## 5. Isolated desktop (Windows)
+
+The isolated desktop runs the worker, SDK, and native driver in a Windows child session. Keyboard,
+mouse focus, and screenshots stay in that session; the main desktop only shows a small preview and
+never takes focus. Windows allows only one active child session, so the isolated desktop runs one
+task at a time. For several independent windows, use one virtual machine per task instead of
+multiple child sessions.
+
+The first run requires the Windows password once. RDP default-credential SSO authenticates NLA but
+cannot complete an interactive logon for a local account, so the already-signed-in desktop credential
+cannot be reused directly. The password is stored under **current-user DPAPI** and is not requested
+again; **any process running as that same Windows user can decrypt it**, so this is not a cross-user
+vault. Prefer a dedicated non-admin local account for enroll, and run `computer-use-isolated clean`
+when finished. Child sessions ignore a custom RDP `StartProgram` host, so `setup` installs a
+**one-shot** SYSTEM scheduled task: on RemoteConnect / session logon it runs `isolated_launcher` to
+inject `desktop_bridge`, then exits. No resident broker process stays in memory.
+
+### 5.1 One-time setup
+
+Run once from an **elevated terminal** (needed for `WTSEnableChildSessions` and the one-shot task).
+Enroll the password of the account that will own the isolated desktop; avoid using a day-to-day
+administrator password when possible:
+
+```powershell
+uv run --no-sync computer-use-isolated setup
+# If the console script is not installed yet:
+.venv\Scripts\python.exe -m computer_use_mcp.isolated setup
+```
+
+Enter the Windows password once, then verify with `computer-use-isolated status`. After a Windows
+password change, rerun without elevation:
+
+```powershell
+computer-use-isolated enroll
+# Or force a new prompt while the stored credential is still accepted:
+computer-use-isolated enroll --force
+```
+
+`clean` removes the credential, session state, the one-shot launch task, and any leftover resident
+broker from older installs.
+
+### 5.2 Connect another agent
+
+Add another MCP connector; the command is unchanged except for `--desktop isolated`:
+
+```json
+{
+  "mcpServers": {
+    "computer-use-isolated": {
+      "command": "C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe",
+      "args": ["--desktop", "isolated"],
+      "env": {"PYTHONSAFEPATH": "1"}
+    }
+  }
+}
+```
+
+The client still sees `computer_use` and `computer_use_reset`. A preview appears in the lower-right
+corner by default; use `--isolated-preview hidden`, `--isolated-topmost`, and
+`--isolated-size 1872x1248` to change it. A second child session does not connect, so do not run
+parallel isolated tasks through child sessions; use one virtual machine per parallel task.
+
+### 5.3 Boundaries
+
+- The child session isolates input and the desktop; it is not a security boundary. The worker keeps
+  the same user's files, network, and saved credentials. Use a VM for untrusted applications.
+- The stored password is only protected by current-user DPAPI: other software or model-run code under
+  that user can decrypt and reuse it. Prefer a dedicated low-privilege account and run
+  `computer-use-isolated clean` when done.
+- The MCP client must start the server in the interactive session; a session 0 service cannot show
+  the preview.
+- On failure, check `computer-use-isolated status`, then
+  `~/.computer-use/isolated/session-*/creator.log` and `bridge.log`.
+

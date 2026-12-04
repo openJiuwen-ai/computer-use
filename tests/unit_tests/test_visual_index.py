@@ -258,7 +258,7 @@ def test_render_legend_lists_only_visual_only_regions():
     assert 'v1 "Export" source=windowsOCR' in legend
     assert 'v2 "Q3 Report" source=windowsOCR' in legend
     assert 'app.element("label")' in legend
-    assert "app.element(VisualRef(n))" in legend
+    assert "VisualRef(n)" in legend
     assert "new read invalidates" in legend
     assert "Cancel" not in legend
     assert "20, 20, 60, 20" not in legend
@@ -493,6 +493,46 @@ def test_app_read_default_keeps_image_read_unchanged(monkeypatch):
     assert calls == []
 
 
+def test_auto_visual_skips_a_complete_named_form():
+    from types import SimpleNamespace
+
+    from computer_use.client.computer import App
+
+    index = SimpleNamespace(elements=(object(),))
+    # Content-like labels (multi-word / long) prove AX coverage; short chrome names do not.
+    text = "\n".join(f'{number} 文本 (clickable) 表单字段标签 {number}' for number in range(3))
+    assert App._auto_visual(SimpleNamespace(text=text), index) is False
+
+
+def test_auto_visual_attaches_for_a_structural_surface():
+    from types import SimpleNamespace
+
+    from computer_use.client.computer import App
+
+    index = SimpleNamespace(elements=(object(),))
+    text = '0 window "腾讯会议"\n1 container (clickable) Value: ""\n2 文本 (clickable) 暂无会议'
+    assert App._auto_visual(SimpleNamespace(text=text), index) is True
+
+
+def test_auto_visual_attaches_for_a_chromium_legacy_bridge():
+    from types import SimpleNamespace
+
+    from computer_use.client.computer import App
+
+    index = SimpleNamespace(elements=(object(),))
+    text = '0 window "Code"\n1 Chrome Legacy Window\n2 文本 (clickable) Settings'
+    assert App._auto_visual(SimpleNamespace(text=text), index) is True
+
+
+def test_auto_visual_skips_readable_document_text():
+    from types import SimpleNamespace
+
+    from computer_use.client.computer import App
+
+    index = SimpleNamespace(elements=(object(),))
+    assert App._auto_visual(SimpleNamespace(text="Document text: body"), index) is False
+
+
 def test_app_read_auto_skips_readable_document_body(monkeypatch):
     index = VisualIndex(
         frame_id="capture-body",
@@ -564,6 +604,22 @@ def test_app_element_string_falls_back_to_visual_label(monkeypatch):
     assert isinstance(handle, VisualHandle)
     assert handle.ref == 1
     assert handle.label == "预定会议"
+
+
+def test_app_element_visual_fallback_matches_casefold_when_unique(monkeypatch):
+    from computer_use.client.visual import VisualElement as VisualHandle
+
+    index = VisualIndex(
+        frame_id="frame-casefold",
+        elements=(VisualElementRecord(ref=1, label="Export", rect=(10, 10, 50, 20), frame_id="frame-casefold"),),
+    )
+    app = _fake_app_with_visual(monkeypatch, index, window=0)
+
+    handle = app.element("export", window=0)
+
+    assert isinstance(handle, VisualHandle)
+    assert handle.ref == 1
+    assert handle.label == "Export"
 
 
 def test_app_element_visual_fallback_requires_the_same_window(monkeypatch):

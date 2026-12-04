@@ -382,30 +382,39 @@ starts fresh; applications, files and completed effects persist.
 
 ## Visual references
 
-Use `visual="auto"` on a both/image read when the accessibility tree is empty, only exposes
-structural containers, or lacks a named control for visible text. It adds a visual reference
-table and marks the screenshot. These references are recognized OCR text regions, not icon
-detection; an icon without text must use an exposed accessibility element or explicit image
-coordinates. Auto is the normal route; `visual="always"` is a diagnostic override for a
-table that auto suppresses. If an app-scope
-read reports several windows and selects none, pass the chosen `window=ref` to the read; a
-visual table belongs to one delivered window. Visual references require Windows OCR or
-macOS Vision and are collected only for a read that requests them; on other platforms `auto`
-adds no table and `always` reports an empty table without requesting an extra image. Example:
+`view="tree"` returns accessibility text only and ignores `visual` (no OCR). Prefer this path.
+OCR applies only to `view="image"` or `view="both"`: `visual="never"` (default) keeps the image
+without OCR; `visual="auto"` must not change the off path—first observe without OCR, and only
+if a *collected* tree looks incomplete (unavailable / sparse names / Chromium legacy) pay for
+OCR and attach a table. Image-only reads omit the tree on purpose, so `view="image"` with
+`visual="auto"` stays off-like and does not invent OCR; escalate with `view="both"` after an
+observed AX miss. `visual="always"` forces OCR for diagnostics. Prefer AX/coordinates over
+VisualRef; use VisualRef only when a table is present. These references are OCR text regions,
+not icon detection; an icon without text must use an exposed accessibility element or explicit
+image coordinates. If an app-scope read reports several windows and selects none, pass the
+chosen `window=ref` to the read; a visual table belongs to one delivered window. Visual
+references require Windows OCR or macOS Vision; on other platforms `auto` adds no table and
+`always` reports an empty table. Example:
 
 ```text
 Visual elements (marked on the image; coordinates in image pixels):
     v1 "Export" source=windowsOCR
 ```
 
-Use `app.element(VisualRef(n))` for pointer actions. Import it explicitly:
+Prefer grounding by label after an OCR-enhanced read: `app.element("Export")` tries AX
+first and falls through to the current visual table. Use `VisualRef(n)` only when the same
+label is ambiguous. Import it explicitly when needed:
 
 ```python
 from computer_use import VisualRef
 
+obs = app.read(view="tree", full=True)  # default: no OCR
+# only after that tree shows the visible target text has no named AX control:
 obs = app.read(view="both", visual="auto")
-print([(item.ref, item.label) for item in obs.visual.elements])
-app.element(VisualRef(1)).click()
+if obs.visual:
+    print([(item.ref, item.label) for item in obs.visual.elements])
+    app.element("Export").click()  # AX miss → unique OCR label on this window
+    # app.element(VisualRef(1)).click()  # only if the label appears more than once
 ```
 
 Visual references are frame-scoped: they have no accessibility identity or keyboard receiver,

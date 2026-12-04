@@ -70,7 +70,7 @@ def test_windows_installed_driver_prefers_verified_bundle(
     driver = "computer-use-driver.exe"
     capture = "computer-use-capture.exe"
     files = {}
-    for name in (driver, capture, "Interop.NativeUIA.dll"):
+    for name in (driver, capture, "computer-use-child-session.exe", "Interop.NativeUIA.dll"):
         data = name.encode()
         (bundle / name).write_bytes(data)
         files[(build / name).as_posix()] = {"sha256": hashlib.sha256(data).hexdigest(), "mode": 0o755}

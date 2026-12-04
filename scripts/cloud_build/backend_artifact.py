@@ -24,7 +24,12 @@ MAC_BUNDLE = "os_adapter/macos/.build/Jiuwen CUA.app"
 MAC_DRIVER = f"{MAC_BUNDLE}/Contents/MacOS/computer-use-driver"
 WINDOWS_FILES = {
     f"os_adapter/windows/.build/{name}"
-    for name in ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")
+    for name in (
+        "computer-use-driver.exe",
+        "computer-use-capture.exe",
+        "computer-use-child-session.exe",
+        "Interop.NativeUIA.dll",
+    )
 }
 LINUX_LOCK = "os_adapter/linux/requirements.lock"
 LINUX_WHEEL = re.compile(r"os_adapter/linux/\.build/openjiuwen_computeruse_linux-[\w.+!-]+-py3-none-any\.whl")
