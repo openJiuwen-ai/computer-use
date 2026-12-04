@@ -7,12 +7,14 @@
 1. 在本机创建 B 的账号，启用系统「屏幕共享」，允许 B 访问。先完成 B 的账号初始化，再回到 A 的图形登录会话。连接器使用系统的虚拟登录选项。
 2. 在本目录用 Xcode 命令行工具构建。长期使用时选择固定的代码签名身份，使更新后的程序继续使用 A 钥匙串中的同一个凭据。
 
+下文用 `Jiuwen-CUA` 举例。执行命令时请使用 B 的实际账号短名称。
+
 ```sh
 CONNECTOR_SIGN_IDENTITY='Apple Development: 你的签名身份' ./build.sh
 mkdir -p "$HOME/Applications"
 ditto '.build/Desktop Connector.app' "$HOME/Applications/Desktop Connector.app"
 ctl="$HOME/Applications/Desktop Connector.app/Contents/MacOS/DesktopConnector"
-"$ctl" configure cuaagent
+"$ctl" configure Jiuwen-CUA
 ```
 
 只在配置窗口输入 B 的密码。它保存在 A 的登录钥匙串中，服务名为 `org.openjiuwen.ScreenSharingConnector`，账号为 B 的短名称。密码变更后重新配置。更新应用时先断开现有实例。开发者可省略签名变量进行临时签名构建，跨版本使用钥匙串时请保持原签名身份。
@@ -23,7 +25,7 @@ ctl="$HOME/Applications/Desktop Connector.app/Contents/MacOS/DesktopConnector"
 
 | 命令 | 行为 |
 | --- | --- |
-| `"$ctl" connect cuaagent` | 后台启动菜单栏进程，等到系统确认 B 的独立登录后返回 `connected`、`account`、`pid` 和 `connectionID`。并发请求复用同一个连接，已有其他账号的连接时返回错误。 |
+| `"$ctl" connect Jiuwen-CUA` | 后台启动菜单栏进程，等到系统确认 B 的独立登录后返回 `connected`、`account`、`pid` 和 `connectionID`。并发请求复用同一个连接，已有其他账号的连接时返回错误。 |
 | `"$ctl" status` | 读取当前状态，空闲时返回 `{"state":"disconnected"}`。无响应的进程可由 `unresponsive` 和连接 ID 识别。 |
 | `"$ctl" disconnect UUID` | 传入该连接的 `connectionID`。等待匹配的进程退出，无响应时核实进程身份后强制结束。重复关闭已断开的连接可安全返回，过期 ID 无法关闭后建的连接。 |
 
@@ -47,7 +49,7 @@ ctl="$HOME/Applications/Desktop Connector.app/Contents/MacOS/DesktopConnector"
 
 ```sh
 swift test
-python3 Tests/verify_lifecycle.py "$ctl" cuaagent
+python3 Tests/verify_lifecycle.py "$ctl" Jiuwen-CUA
 ```
 
 实机脚本从连接器已断开的状态开始，使用已配置的 B 凭据，对测试实例执行并发连接、进程终止、无响应清理与过期 ID 检查，最后释放连接。
