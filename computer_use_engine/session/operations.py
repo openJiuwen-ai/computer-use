@@ -20,11 +20,17 @@ _revision = 0
 _active = 0
 # Set by a host that knows its real turn boundary. Direct SDK clients use their connection lifetime.
 application_activity_scope = ContextVar("computer_use_application_activity_scope", default=None)
+current_operation_controller = ContextVar("computer_use_operation_controller", default=None)
 _budget = ContextVar("computer_use_operation_budget", default=None)
 _cancellation_source = ContextVar("computer_use_operation_cancellation", default=None)
 OPERATION_TARGET_MS = 1000
 _NATIVE_CLOCK = time.monotonic
 _EVENT_IS_SET = Event.is_set
+
+
+def computer_name(controller):
+    """The SDK receiver to use when presenting facts from this controller."""
+    return "agent_computer" if getattr(controller, "isolated_desktop", False) is True else "computer"
 
 
 class OperationDeadlineExceeded(TimeoutError):

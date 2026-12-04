@@ -191,10 +191,12 @@ import CoreGraphics
         var failures = [CGDirectDisplayID: String](), captured = Set<CGDirectDisplayID>()
         var screenshot: CapturedImage?
         let interval = CaptureInterval()
-        if permission {
+        if try NativeIsolatedDesktop.mayEnumerateForCapture(requested: true, preflight: { permission }) {
             do {
                 try RequestDiagnostics.checkObservationBudget()
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await NativeIsolatedDesktop.capture("display enumeration") {
+                    try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                }
                 try RequestDiagnostics.checkObservationBudget()
                 guard
                     let canvas = CGContext(
@@ -223,8 +225,9 @@ import CoreGraphics
                     let filter = SCContentFilter(display: native, excludingWindows: decorations)
                     if #available(macOS 14.2, *) { filter.includeMenuBar = true }
                     try RequestDiagnostics.checkObservationBudget()
-                    let image = try await SCScreenshotManager.captureImage(
-                        contentFilter: filter, configuration: configuration)
+                    let image = try await NativeIsolatedDesktop.capture("display screenshot") {
+                        try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+                    }
                     try RequestDiagnostics.checkObservationBudget()
                     guard image.width == configuration.width, image.height == configuration.height else {
                         throw DriverError("unexpected display image dimensions")
@@ -305,7 +308,7 @@ import CoreGraphics
         }
         var catalogueNotes = [String]()
         if let inputIssue { catalogueNotes.append(inputIssue) }
-        if !permission { catalogueNotes.append("window titles may be unavailable without screen recording permission") }
+        if !permission && screenshot == nil { catalogueNotes.append("window titles may be unavailable without screen recording permission") }
         if !catalogueNotes.isEmpty { observation["catalogError"] = catalogueNotes.joined(separator: " ") }
         // Pixels and their retained mapping have one opaque identity. A
         // catalogue-only observation still has a reference but no image.

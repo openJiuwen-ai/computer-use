@@ -561,9 +561,9 @@ import Carbon
         var activeDelivery = delivery
         let pair = PairedInput<CGEvent>(
             source: source,
-            post: { activeDelivery.post($0) },
+            post: { try activeDelivery.post($0) },
             canRelease: { activeDelivery.canRelease(expectedProcess: process) },
-            postRelease: { activeDelivery.post($0) },
+            postRelease: { try activeDelivery.post($0) },
             skipped: onCleanupUnknown)
         func checkOriginalEndpoint() throws {
             guard recipient.map({ NativeProcessIdentity.read($0.pid) == process }) ?? true else {

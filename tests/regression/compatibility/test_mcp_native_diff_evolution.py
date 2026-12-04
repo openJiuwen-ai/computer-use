@@ -25,6 +25,10 @@ from computer_use_mcp.runtime import Runtime
 from regression.compatibility.test_mcp_default_diff_delivery import fixture
 
 
+def provider_details(pairs):
+    return [[key, {"nativeType": "provider", "data": value}] for key, value in pairs]
+
+
 @pytest.fixture
 def observe(native_read):
     capture, _ = fixture()
@@ -309,6 +313,7 @@ def test_observation_diagnostics_do_not_force_full_text(observe, materialized):
     original = observation["state"].text if materialized else None
     events = []
     runtime = object.__new__(Runtime)
+    runtime.agent_account = None
     runtime.send = events.append
     run = {"id": "fixture", "observationLogs": deque((observation,))}
     assert peek_observation_text(observation["state"]) == original
@@ -376,16 +381,13 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
         )
         result["read"] = {
             "complete": True,
-            "details": [
-                [key, {"nativeType": "provider", "data": value}]
-                for key, value in (
+            "details": provider_details((
                     ("relation", True),
                     ("certainty", "confirmed"),
                     ("state", "complete"),
                     ("offset", 0),
                     ("total", len(targets)),
-                )
-            ],
+            )),
         }
         return result
 
@@ -415,15 +417,12 @@ def test_lost_redundant_row_query_does_not_publish_unchanged_cells(presenter, na
         if rows_timeout:
             rows["read"] = {
                 "complete": False,
-                "details": [
-                    [key, {"nativeType": "provider", "data": value}]
-                    for key, value in (
+                "details": provider_details((
                         ("relation", True),
                         ("certainty", "inferred"),
                         ("state", "timeout"),
                         ("total", 2),
-                    )
-                ],
+                )),
             }
         nodes = [
             entity("window", "AXWindow", "Table window", relation("AXChildren", "outline")),

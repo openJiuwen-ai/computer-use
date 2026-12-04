@@ -33,9 +33,18 @@ import ApplicationServices
                     }
                     if kind == "global_input" {
                         do {
-                            try await NativeGlobalInputUnit.run(
-                                op, receipt: receipt, drags: access.drags,
-                                resolveWindow: access.scopes.globalClickTarget, onEffect: access.recordEffect)
+                            let gesture = try NativeGlobalGesture(
+                                operation: op, receipt: receipt, endpoint: NativeIsolatedDesktop.eventEndpoint())
+                            var parameters = op.request.parameters
+                            if let descriptor = parameters.removeValue(forKey: "isolatedTarget") {
+                                try await IsolatedTargetInput.run(
+                                    descriptor, kind: op.request.kind, parameters: parameters,
+                                    gesture: gesture, resolve: access.scopes.isolatedInputTarget)
+                            } else {
+                                try await NativeGlobalInputUnit.run(
+                                    kind: op.request.kind, parameters: parameters, gesture: gesture, drags: access.drags,
+                                    resolveWindow: access.scopes.globalClickTarget)
+                            }
                         }
                         catch { receipt.recordFailure(error) }
                         AgentPointer.current?.recordOutcome(success: receipt.succeeded)

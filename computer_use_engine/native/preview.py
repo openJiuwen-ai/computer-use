@@ -37,9 +37,12 @@ def follow_input_preview(connection, requested, admitted, intent):
     elif isinstance(admitted, ApplicationBinding) and intent["kind"] == "reopen":
         viewer.select(connection, None, admitted.application)
     elif isinstance(admitted, GlobalTarget):
-        location = intent["parameters"].get("windowPoint")
+        parameters = intent["parameters"]
+        location = parameters.get("isolatedTarget") or parameters.get("windowPoint")
         if location:
             viewer.select(connection, location["target"]["surface"])
+        else:
+            viewer.select(connection, None)
 
 
 def set_preview_handler(handler):

@@ -56,6 +56,7 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
 
     from computer_use.errors import ComputerUseError
     from computer_use.identity import FrozenRecord
+    from computer_use.interaction.write.engine import DirectedObjectWrite
     from computer_use.interaction.write.request.model import ActionPlan
     from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
     from computer_use.pipeline import Control
@@ -67,7 +68,7 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
     request = ExecuteAction(owner, Intent("closeWindow"), target, query_timeout_ms=57, forward_current=True)
     mechanism, control = Intent("click"), Control(call_id="call")
     remaining = lambda: 125  # noqa: E731 - borrowed callback identity matters
-    plan = ActionPlan(request, remaining=remaining, target=target, mechanism=mechanism)
+    plan = ActionPlan(request, remaining=remaining if borrowed else None, target=target, mechanism=mechanism)
     receipt = {"status": "dispatched", "detail": "sent exactly once", "target": "raw", "intent": "click"}
     cause = RuntimeError("transport ended after dispatch")
     error = ComputerUseError({
@@ -84,7 +85,7 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
 
         async def dispatch(*args, **kwargs):
             assert asyncio.current_task() is caller and context.get() == "same-write"
-            assert node.children == (pipeline,)
+            assert node.children == (directed,) and directed.children == (pipeline,)
             calls.append((args, kwargs))
             await asyncio.sleep(0)
             if failed:
@@ -93,7 +94,9 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
 
         engine = SimpleNamespace(pipeline=pipeline)
         setattr(engine, "execute_in_call" if borrowed else "execute", dispatch)
-        node = ExecuteNativeWrite(SimpleNamespace(engine=engine), borrowed=borrowed)
+        controller = SimpleNamespace(engine=engine)
+        directed = DirectedObjectWrite(controller)
+        node = ExecuteNativeWrite(controller, directed)
         if failed:
             with pytest.raises(ComputerUseError) as caught:
                 await node.arun(plan, control)
@@ -106,7 +109,7 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
         assert dict(result) == {
             "status": "dispatched", "detail": "sent exactly once", "target": "Window 0", "intent": "closeWindow",
         }
-        assert node.children == ()
+        assert directed.children == ()
         (args, kwargs), = calls
         assert args == ((mechanism, target, remaining) if borrowed else (mechanism, target))
         assert kwargs["path"] is None and kwargs["query_timeout_ms"] == 57 and kwargs["forward_current"] is True

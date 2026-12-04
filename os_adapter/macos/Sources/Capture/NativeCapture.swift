@@ -116,7 +116,7 @@ import ApplicationServices
         let declaredWindowID = confirmRetainedWindow ? nil : selected.declaredCaptureWindowID
         let captured = try await screen.captureWindow(
             native?.application ?? selected.owner, target: selected.element, nativeTarget: mapping,
-            maxDimension: maxDimension, declaredWindowID: declaredWindowID,
+            maxDimension: maxDimension, declaredWindowID: declaredWindowID, requestedPixels: true,
             validateWindowScope: validateWindowScope,
             validateDelivery: { window, validateOriginalWindow in
                 // Validate the exact window and operation while the sharing

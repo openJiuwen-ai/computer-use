@@ -3,6 +3,7 @@
 
 """Computer Use SDK: public Python API and cross-platform desktop semantics."""
 
+from .client.agent_computer import AgentComputer
 from .client.computer import App, Computer, DragGesture, Element
 from .client.targets import Target
 from .client.visual import VisualElement
@@ -36,6 +37,7 @@ __all__ = [
     "ActionResult",
     "ActionImpact",
     "ActualInputImpact",
+    "AgentComputer",
     "InputAttempt",
     "InputEffect",
     "PreparationImpact",

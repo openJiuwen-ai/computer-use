@@ -138,7 +138,8 @@ import ApplicationServices
                 return true
             }
         }
-        let activity = mode == "write" && !op.request.isApplicationLifecycle ? state.pointer.begin() : nil
+        let activity = mode == "write" && !op.request.isApplicationLifecycle && !NativeIsolatedDesktop.isConfigured
+            ? state.pointer.begin() : nil
         pointerActivity = activity
         let use = op.activityUse
         op.onClose = { [weak self] success in

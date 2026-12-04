@@ -2,15 +2,17 @@
 
 import Foundation
 
-/// Concurrent preparation and pixels with one structured lifetime. A failed
-/// branch cancels its sibling and waits for its actual completion; publication
-/// remains outside this join, after both successes and original-scope checks.
+/// A shared-desktop window screenshot joins its pixels and user-stop indicator.
+///
+/// A dedicated-desktop screenshot retains only the pixels: a per-window
+/// ScreenCaptureKit indicator can cover the original window's controls.
 @MainActor enum WindowCaptureJoin {
     private enum Result<Value: Sendable>: Sendable {
         case sharingReady
         case pixels(Value)
     }
     static func run<Value: Sendable>(
+        retainWindowIndicator: Bool,
         check: @MainActor @Sendable @escaping () throws -> Void,
         include: @MainActor @Sendable @escaping () async throws -> Void,
         pixels: @MainActor @Sendable @escaping () async throws -> Value
@@ -18,13 +20,15 @@ import Foundation
         try RequestDiagnostics.checkObservationBudget()
         try check()
         let image = try await withThrowingTaskGroup(of: Result<Value>.self) { group in
-            group.addTask {
-                try RequestDiagnostics.checkObservationBudget()
-                try await check()
-                try await include()
-                try RequestDiagnostics.checkCancellation()
-                try await check()
-                return .sharingReady
+            if retainWindowIndicator {
+                group.addTask {
+                    try RequestDiagnostics.checkObservationBudget()
+                    try await check()
+                    try await include()
+                    try RequestDiagnostics.checkCancellation()
+                    try await check()
+                    return .sharingReady
+                }
             }
             group.addTask {
                 try RequestDiagnostics.checkObservationBudget()

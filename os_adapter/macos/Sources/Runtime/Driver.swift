@@ -22,7 +22,7 @@ import CoreGraphics
     }
 
     func preparePickerCapture(_ setup: PickerCaptureStartup) {
-        guard setup.enabled, !setup.windows.isEmpty, closePickerSetup == nil else { return }
+        guard !NativeIsolatedDesktop.isConfigured, setup.enabled, !setup.windows.isEmpty, closePickerSetup == nil else { return }
         if #available(macOS 15.2, *) {
             let picker = PickerCaptureSetup(sharing: state.sharing)
             closePickerSetup = { await picker.close() }
@@ -66,7 +66,9 @@ import CoreGraphics
 
     private func reply(_ id: Int64, _ payload: [String: Any], remember: Bool = false) {
         do {
-            let value = payload.merging(["version": wireVersion, "session": session, "id": id]) { _, envelope in envelope }
+            var value = payload.merging(["version": wireVersion, "session": session, "id": id]) { _, envelope in envelope }
+            // Generation state is independent of the original request's effects and cleanup.
+            if NativeIsolatedDesktop.isRevoked { value["isolatedDesktopRevoked"] = true }
             var data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
             data.append(10)
             try send(id, data, remember: remember)
@@ -105,7 +107,8 @@ import CoreGraphics
                 let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { throw DriverError("invalid UTF-8 or JSON object") }
             if raw.keys.contains("preview") {
-                if handshaken, raw["session"] as? String == session, raw["version"] as? Int == wireVersion {
+                if !NativeIsolatedDesktop.isConfigured, handshaken,
+                   raw["session"] as? String == session, raw["version"] as? Int == wireVersion {
                     native.preview.configure(raw["preview"], directory: native.directory, sharing: state.sharing)
                 }
                 return
@@ -150,6 +153,13 @@ import CoreGraphics
                 }
                 let params = try object(raw["params"], keys: ["globalInputAllowed"])
                 let globalInputAllowed = try boolean(params["globalInputAllowed"], label: "globalInputAllowed")
+                let isolated: [String: Any]
+                do { isolated = try NativeIsolatedDesktop.bind() }
+                catch {
+                    reply(id, failure("desktop_unavailable", detail: String(describing: error),
+                                      next: "start the agent desktop in its configured graphical login"))
+                    return
+                }
                 state.configureInputAuthorization(globalInputAllowed: globalInputAllowed)
                 handshaken = true
                 reply(
@@ -158,7 +168,6 @@ import CoreGraphics
                         "result": [
                             "platform": "macos", "globalInputAllowed": globalInputAllowed, "maxTimeoutMs": 120_000,
                             "capabilities": [
-                                "nativeWindowPreviewV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
                                 "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
                                 "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
@@ -191,8 +200,9 @@ import CoreGraphics
                                 "nativeControlParts", "nativeTableFacts", "nativeBusyFacts", "nativeVirtualFocus",
                                 "nativeFocusMembers", "nativeFocusScopes", "nativeCurrentReceiver",
                                 "nativeAdvertisedFields", "nativeFollowRelations", "nativeLaunch", "nativeScroll"
-                            ] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"])
-                        ]
+                            ] + (NativeIsolatedDesktop.isConfigured ? ["nativeIsolatedDesktopV1"]
+                                 : ["nativeWindowPreviewV1"] + (state.sharing.pickerOnly ? [] : ["nativeApplicationPreviewV1"]))
+                        ].merging(isolated) { _, value in value }
                     ])
                 return
             }
@@ -209,7 +219,17 @@ import CoreGraphics
             guard (1...120_000).contains(timeout), timeout.rounded() == timeout else {
                 throw DriverError("timeoutMs must be an integer in 1...120000")
             }
-            _ = try string(raw["method"], label: "method")
+            let method = try string(raw["method"], label: "method")
+            if ["inspect", "capture", "locatePoint"].contains(method) {
+                // Cached observations also belong to this login. A cached write
+                // receipt still describes an event submitted before a disconnect.
+                do { try NativeIsolatedDesktop.requireCurrent() }
+                catch {
+                    reply(id, failure("desktop_unavailable", detail: String(describing: error),
+                                      next: "reconnect to the configured agent desktop"))
+                    return
+                }
+            }
             let canonical = try JSONSerialization.data(
                 withJSONObject: raw, options: [.sortedKeys, .withoutEscapingSlashes])
             switch ledger.begin(id: id, request: canonical) {
@@ -300,12 +320,16 @@ import CoreGraphics
         }
         do {
             try RequestDiagnostics.checkCancellation()
+            if method != "finish" && method != "endActivityScope" { try NativeIsolatedDesktop.requireCurrent() }
             // Native units own their availability checks. A session never
             // enters the retired high-level read/input strategy, and finish
             // remains callable to release resources when desktop access is lost.
             try DriverPipeline.validate(method)
             let remaining = max(1, Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000))
             let result = try await native.perform(method, raw["params"], timeoutMs: remaining)
+            // A collection can suspend across logout, lock or a console handoff.
+            // Release resources and deliver completed write receipts independently.
+            if ["inspect", "capture", "locatePoint"].contains(method) { try NativeIsolatedDesktop.requireCurrent() }
             // A returned execute receipt may still describe failure. Metrics
             // report that failure, never an application-effect confirmation.
             if case .fields(let fields) = result,

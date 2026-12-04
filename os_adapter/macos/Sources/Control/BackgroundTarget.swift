@@ -44,6 +44,7 @@ import ApplicationServices
     var capturedProcessIdentity: NativeProcessIdentity? { nativeIdentity }
 
     static func validateDesktop(input: Bool = false) throws {
+        if NativeIsolatedDesktop.isConfigured { return try NativeIsolatedDesktop.requireCurrent() }
         try validateSession(CGSessionCopyCurrentDictionary() as? [String: Any], input: input)
     }
 

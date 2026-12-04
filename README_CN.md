@@ -108,6 +108,8 @@ computer-use/
 
 - [从源码构建：macOS、Windows 和 Linux 依赖](docs/build-from-source.md)
 - [MCP 构建、安装与接入](docs/mcp.md)
+- [在一台 Mac 上配置共享桌面和 Agent 独立桌面](docs/macos-agent-desktop.md)
+- [macOS 双桌面的输入路线与模块边界](docs/design/macos-input-routes.md)
 - [DeepAgent 构建、安装与接入](docs/deepagent.md)
 - [开发打包说明](PACKAGING.md)
 - [DeepAgent 接入](computer_use_agent/agent.py)：Agent 构建、标准调用与会话生命周期。

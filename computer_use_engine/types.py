@@ -136,7 +136,9 @@ class InputEffect(Protocol):
 
     stage: Literal["preparation", "input", "cleanup"]
     device: Literal["mouse", "keyboard", "focus", "element", "clipboard", "application"]
-    transport: Literal["globalHID", "process", "accessibility", "activation", "windowServer", "clipboard", "launch"]
+    transport: Literal[
+        "globalHID", "sessionEvent", "process", "accessibility", "activation", "windowServer", "clipboard", "launch"
+    ]
     mechanism: str
     state: Literal["invoked", "possible", "notInvoked"]
 

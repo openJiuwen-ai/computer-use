@@ -128,6 +128,16 @@ local session idle time on [macOS Core Graphics](https://developer.apple.com/doc
 [Windows GetLastInputInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo), and
 the [X11 Screen Saver Extension](https://www.x.org/releases/X11R7.7/doc/scrnsaverproto/saver.pdf).
 
+With `AgentConfig(agent_account="cuaagent")`, pass `desktop="computer"` (A) or `desktop="agent_computer"` (B) to
+`route_task`. Existing GUI templates belong to A. To run a template on either desktop, register the path with
+`"bind_desktop": true` and use the supplied handle, for example `desktop.app(...)`. Its `gui_observe` verifier
+can use the same app or element created by the template. GUI fallback names the selected desktop. The router tracks
+direct GUI success rates per desktop using calls attributable to a single desktop. Existing metrics belong to A. [Setup guide](macos-agent-desktop.md)
+
+With both desktops enabled, activity checks run at each A SDK operation. B operations can proceed while the user
+types on A. If a mixed script pauses at an A operation, its completed B actions and receipts are retained. Observe
+the A target again before continuing.
+
 ## 6. Update the source
 
 Follow the [source build guide](build-from-source.en.md#local-development) to update Python, Rust, or the driver. If the host project uses a separate environment, update its installation too. Then restart the application or recreate the Agent/Toolkit session.

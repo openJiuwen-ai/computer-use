@@ -59,7 +59,7 @@ def _input_and_desktop_effects(error):
         desktop_events.update(
             event["state"]
             for event in actual.get("effects", ())
-            if event["stage"] == "input" and event["transport"] == "globalHID"
+            if event["stage"] == "input" and event["transport"] in ("globalHID", "sessionEvent")
         )
         if actual.get("foreground_changed") == "yes":
             yield "Foreground changed: yes."

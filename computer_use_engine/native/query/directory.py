@@ -11,6 +11,7 @@ from enum import Enum
 
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
+from computer_use.session.operations import computer_name, current_operation_controller
 
 WINDOWS_APPLICATION_LOOKUP = "nativeWindowsApplicationLookup"
 
@@ -170,8 +171,9 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
             )
         detail = "Application selector has no unique match: " + selector
         if matches and directory.get("platform") == "macos":
+            receiver = computer_name(current_operation_controller.get())
             detail += (
-                ". Use computer.list_windows(app_name=...) with the exact display name, "
+                f". Use {receiver}.list_windows(app_name=...) with the exact display name, "
                 "then read the intended app_id and window_ref."
             )
         _refuse("ambiguous_target" if matches else "element_not_found", detail, "application")

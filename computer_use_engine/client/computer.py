@@ -94,7 +94,6 @@ class Computer:
             controller = session_controller(allow_global_input=allow_global_input and global_input_allowed())
             # Client construction binds this controller to its owning session executor.
             # pylint: disable-next=protected-access
-            controller._executor = self._executor
             self._executor.register(controller)
             return controller
 
@@ -809,9 +808,6 @@ def executor_for_controller(controller):
     executor = getattr(controller, "_executor", None)
     if executor is None:
         executor = session_executor()
-        # Handle construction shares the controller's existing session executor.
-        # pylint: disable-next=protected-access
-        controller._executor = executor
         executor.register(controller)
     return executor
 

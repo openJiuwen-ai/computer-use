@@ -31,6 +31,7 @@ from computer_use.session.events import observation_completed, register_observat
 from computer_use.session.interfaces import ApplicationEntry, LookupContext, WindowIdentity, WindowLifetime
 from computer_use.session.observation import lazy_observation
 from computer_use.session.observation_data import component_delivered, retain_observation_data
+from computer_use.session.operations import computer_name
 from computer_use.session.surface_content import content_host, content_kind, transient_content
 
 from .related import original_lifecycle
@@ -680,6 +681,7 @@ def capture_header(
         tuple(windows),
         tuple(dict.fromkeys(directory["stopReasons"])),
         strict_public_directory(directory, ui.identity) if strict else directory,
+        computer_name=computer_name(controller),
     )
 
 

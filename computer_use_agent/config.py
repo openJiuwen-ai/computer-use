@@ -4,7 +4,7 @@
 """Desktop configuration independent of the model's native configuration."""
 
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -44,6 +44,7 @@ class RoutingConfig:
 @dataclass(frozen=True, kw_only=True)
 class AgentConfig:
     allow_global_input: bool = True
+    agent_account: str | None = None
     mcp: McpConfig | None = None
     max_iterations: int = 40
     context_window: int = 1_000_000
@@ -61,7 +62,7 @@ class AgentConfig:
             raise ValueError("max_iterations and context_window must be positive")
 
     def mcp_config(self) -> McpConfig:
-        return self.mcp or McpConfig(
+        config = self.mcp or McpConfig(
             command=sys.executable,
             args=(
                 "-m",
@@ -69,3 +70,9 @@ class AgentConfig:
                 "--allow-global-input" if self.allow_global_input else "--no-allow-global-input",
             ),
         )
+        if self.agent_account is None:
+            return config
+        env = config.env
+        if self.pause_on_user_input:
+            env = {**env, "COMPUTER_USE_PAUSE_SHARED_DESKTOP": "1"}
+        return replace(config, args=(*config.args, "--agent-account", self.agent_account), env=env)

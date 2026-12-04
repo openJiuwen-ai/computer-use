@@ -19,7 +19,12 @@ from contextvars import ContextVar
 from dataclasses import replace
 
 from computer_use import Computer
-from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
+from computer_use.client.execution import (
+    ExecutionCancellation,
+    SessionExecutor,
+    current_operation_controller,
+    execution_scope,
+)
 from computer_use.client.host import (
     disable_global_input_for_process,
     lookup_continuation_scope,
@@ -32,6 +37,7 @@ from computer_use.client.host import (
 )
 from computer_use.client.images import (
     image_caption,
+    image_computer_name,
     image_delivered,
     image_label,
     image_metadata,
@@ -62,9 +68,12 @@ from computer_use.session.observation import (
 from computer_use.session.operations import (
     OperationDeadlineExceeded,
     application_activity_scope,
+    computer_name,
     current_operation_budget,
 )
+from computer_use.session.results import remember_desktop, result_desktop
 
+from .desktop_activity import DesktopPause, build_idle_probe
 from .image_delivery import prepare_image, project_document
 from .image_presentation import PresentationImages
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer
@@ -79,16 +88,26 @@ _runs = ContextVar("computer_use_execution", default=None)
 _LOG = logging.getLogger(__name__)
 
 
+def _desktop_label(desktop):
+    return f"[{desktop}] " if desktop is not None else ""
+
+
 class Runtime:
-    def __init__(self, send, computer_factory=Computer, *, send_observation=None, send_pipeline=None):
+    def __init__(
+        self, send, computer_factory=Computer, *, send_observation=None, send_pipeline=None, agent_account=None
+    ):
         self.send, self.computer_factory = send, computer_factory
+        self.agent_account = agent_account
         self.send_observation = send_observation
         self.send_pipeline = send_pipeline
         self.executor = SessionExecutor(loop=asyncio.get_running_loop())
+        self._shared_pause = None
+        if agent_account:
+            self.executor.before_operation = self.before_desktop_operation
+            if os.environ.get("COMPUTER_USE_PAUSE_SHARED_DESKTOP") == "1":
+                self._shared_pause = DesktopPause(build_idle_probe())
         if os.environ.get("COMPUTER_USE_WINDOW_PREVIEW") == "1":
-            self.executor.preview_targets = PreviewTargets(
-                lambda target, application: self.send({"previewTarget": target, "applicationPreview": application})
-            )
+            self.executor.preview_targets = PreviewTargets(self.publish_preview_target)
         self.presenter = ObservationPresenter()
         self.presentation_images = PresentationImages()
         self.command_runs = {}
@@ -97,6 +116,7 @@ class Runtime:
         self._next_captured_observation = 0
         self._captured_observations = deque()
         self._text_page_labels = WeakIdentityMap()
+        self._remote_preview_sink = self._remote_preview_owner = None
         require_image_delivery()
         set_execution_guard(self.guard)
         handler = self.diagnostic
@@ -113,15 +133,77 @@ class Runtime:
             async def preview(event):
                 self.send(dict(preview=event))
 
-            set_preview_handler(latest_preview_sink(preview))
+            sink = latest_preview_sink(preview)
+
+            def scoped_preview(event):
+                # The pipe reader retains the opening controller's context even
+                # after the model selects another desktop or stops this session.
+                producer = current_operation_controller.get()
+                desktop = self.desktop_name(producer)
+                if producer is not self._remote_preview_owner:
+                    return
+                if desktop is not None:
+                    sink(dict(event, desktop=desktop, name=_desktop_label(desktop) + event.get("name", "")))
+
+            if self.agent_account is not None:
+                self._remote_preview_sink = sink
+            set_preview_handler(sink if self.agent_account is None else scoped_preview)
         with execution_scope(self.executor):
             self.task_namespace = self.namespace()
 
-    @staticmethod
-    def guard():
+    async def before_desktop_operation(self, controller):
+        run = _runs.get()
+        if run is None:
+            return
+        desktop = computer_name(controller)
+        run["desktops"].add(desktop)
+        if desktop != "computer" or self._shared_pause is None:
+            return
+
+        waiting = False
+        token = id(asyncio.current_task())
+
+        def notify(kind, data):
+            nonlocal waiting
+            if kind == "desktop_paused":
+                waiting = True
+            self.diagnostic(dict(kind=kind, waitId=token, **data))
+
+        try:
+            advisory = await self._shared_pause.wait(notify, operation="This shared desktop operation")
+        finally:
+            if waiting:
+                self.diagnostic({"kind": "desktop_wait_end", "waitId": token})
+        if advisory is not None:
+            raise RuntimeError(advisory)
+
+    def desktop_name(self, controller):
+        if self.agent_account is None or controller is None:
+            return None
+        return computer_name(controller)
+
+    def operation_desktop(self):
+        return self.desktop_name(current_operation_controller.get())
+
+    def publish_preview_target(self, target, application):
+        message = {"previewTarget": target, "applicationPreview": application}
+        desktop = self.desktop_name(self.executor.preview_targets.connection)
+        if desktop is not None:
+            message["desktop"] = desktop
+        self.send(message)
+
+    def select_remote_preview(self, controller):
+        if self._remote_preview_owner is not controller:
+            if self._remote_preview_owner is not None:
+                self._remote_preview_sink({"kind": "reset"})
+            self._remote_preview_owner = controller
+
+    def guard(self):
         run = _runs.get()
         if run is None or not run["active"] or run["phase"] != "code":
             raise RuntimeError("Tool execution ended. Command dispatch: not sent.")
+        if self._remote_preview_sink is not None and (controller := current_operation_controller.get()) is not None:
+            self.select_remote_preview(controller)
         pending = asyncio.get_running_loop().create_future()
         run["pending"].add(pending)
 
@@ -145,16 +227,21 @@ class Runtime:
             return
         run = _runs.get()
         execution_id = run["id"] if run is not None else None
+        desktop = self.operation_desktop()
         trace = event.get("traceId")
         if isinstance(trace, str):
             if event["kind"] == "command_start":
-                self.command_runs[trace] = execution_id
+                self.command_runs[trace] = (execution_id, desktop)
                 if len(self.command_runs) > 1024:
                     self.command_runs.pop(next(iter(self.command_runs)))
             else:
-                execution_id = self.command_runs.get(trace)
+                execution_id, desktop = self.command_runs.get(trace, (None, None))
         elif event["kind"] == "backend_diagnostic":
-            execution_id = None
+            execution_id = desktop = None
+        if self._shared_pause is not None and desktop == "computer" and event["kind"] == "backend_diagnostic":
+            self._shared_pause.record_macos_packet(event.get("value"))
+        if desktop is not None:
+            event = dict(event, desktop=desktop)
         message = dict(diagnostic=event, **({"executionId": execution_id} if execution_id is not None else {}))
         if observation_json is None:
             self.send(message)
@@ -212,7 +299,7 @@ class Runtime:
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
-        absent = run["observations"].absent_transients(run["observationEntries"], run["lastWrite"]) if complete else {}
+        absent = run["observations"].absent_transients(run["observationEntries"]) if complete else {}
 
         def text_cost(entry):
             if entry["kind"] == "block" and entry["block"]["type"] == "text":
@@ -236,6 +323,7 @@ class Runtime:
                             f"Window {absent_ref} was observed earlier and is absent from the latest "
                             "complete application observation."
                         )
+                        note = _desktop_label(self.desktop_name(entry["observation"]["source"])) + note
                         if len(utf8(note)) <= run["output"].remaining_text_bytes - reserved:
                             self.emit({"type": "text", "text": note})
                     elif not entry["superseded"]:
@@ -268,7 +356,13 @@ class Runtime:
 
     def publish_observation(self, run, observation, reserved):
         gap = observation.get("presentationGap")
-        text = gap or self.presenter.text(observation)
+        historical = "capturedSource" in observation and (
+            getattr(observation["source"], "_sdk_closed", False) is True
+            or observation["capturedSource"] != self.presenter.current_source_id(observation["source"])
+        )
+        text = gap or self.presenter.text(dict(observation, full=True) if historical else observation)
+        prefix = _desktop_label(self.desktop_name(observation["source"]))
+        historical_note = "Historical observation. References belong to the retired session.\n" if historical else ""
         delivery = observation.get("imageDelivery")
         available = run["output"].remaining_text_bytes - reserved
         caption_bytes = 0
@@ -278,15 +372,16 @@ class Runtime:
             index = len(run["imageOutputs"]) + 1
             for offset, member in enumerate(delivery.members or (delivery,)):
                 label = image_label(member.source, False, member.coordinates)
-                caption_bytes += len(utf8(f"Image {run['id']}.{index + offset}\n{label}"))
+                caption_bytes += len(utf8(f"{prefix}Image {run['id']}.{index + offset}\n{label}"))
         remaining = available - caption_bytes
-        deferred = len(utf8(text)) > remaining
+        deferred = len(utf8(prefix + historical_note + text)) > remaining
         if deferred:
             text = self.defer_observation(observation)
+        text = prefix + historical_note + text
         fits = not deferred or len(utf8(text)) <= remaining
         if fits:
             self.emit({"type": "text", "text": text})
-            if not gap and not deferred:
+            if not gap and not deferred and not historical:
                 self.presenter.delivered(observation)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
         if delivery is not None and caption_bytes <= available:
@@ -306,15 +401,18 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        with run["actions"].render_for_output(receipt) as (number, text):
-            write = run["lastWrite"]
-            if write is not None:
-                write["dispatched"] = receipt["status"] == "dispatched"
-                write["action"] = (current_operation_budget(), number) if write["dispatched"] else None
+        source = current_operation_controller.get()
+        desktop = self.desktop_name(source)
+        with run["actions"].render_for_output(receipt, desktop=desktop) as (number, text):
+            summary = _receipt_summary(receipt)
+            if desktop is not None:
+                run["receiptDesktops"][id(receipt)] = desktop
+                summary["desktop"] = desktop
+            run["observations"].action(source, current_operation_budget(), number, receipt["status"] == "dispatched")
             self.emit(
-                {"type": "text", "text": text},
+                {"type": "text", "text": _desktop_label(desktop) + text},
                 True,
-                receipt={"number": number, **_receipt_summary(receipt)},
+                receipt={"number": number, **summary},
             )
 
     def text_page(self, source, page):
@@ -327,7 +425,7 @@ class Runtime:
         self.flush_observations(run)
         ref = source.get("ref")
         label = "Captured text." if ref is None else f"Captured text from element {ref}."
-        self._text_page_labels.set(page, label)
+        self._text_page_labels.set(page, _desktop_label(self.operation_desktop()) + label)
 
     def observation(self, event):
         if not self.executor.is_owner:
@@ -335,9 +433,11 @@ class Runtime:
             return
         run = _runs.get()
         if event["kind"] == "invalidate":
+            if self._remote_preview_sink is not None and event["source"] is self._remote_preview_owner:
+                self.select_remote_preview(None)
             self.presenter.invalidate(event["source"])
-            if run is not None:
-                run["observations"].invalidate(event["source"])
+            if run is not None and self.agent_account is None:
+                run["observations"].discard_pending(event["source"])
                 for entry in run["outputEntries"]:
                     if entry["kind"] == "observation" and entry["observation"]["source"] is event["source"]:
                         entry["superseded"] = True
@@ -346,7 +446,7 @@ class Runtime:
             return
         if event["kind"] == "before-write":
             self.flush_observations(run)
-            run["lastWrite"] = {"source": event["source"], "dispatched": False}
+            run["observations"].before_write(event["source"], current_operation_budget())
             return
         if event["kind"] == "action-observation":
             result = event["result"]
@@ -367,16 +467,16 @@ class Runtime:
                 )
             if gap.get("session_usable") is False:
                 message += "\nRead the app again for current window and element references."
-            self.emit(dict(type="text", text=message), True)
+            self.emit(dict(type="text", text=_desktop_label(self.operation_desktop()) + message), True)
             return
-        write = run["lastWrite"]
-        observation = dict(event["observation"], write=write)
+        observation = dict(event["observation"])
         self.flush_observations(run)
         budget = current_operation_budget()
-        action = write.get("action") if write is not None and write["source"] is observation["source"] else None
-        if action is not None and budget is not None and action[0] is budget:
-            # An explicit read after the write has a different operation budget.
-            observation["capturedAfterAction"] = action[1]
+        run["observations"].attach_write(observation, budget)
+        if desktop := self.desktop_name(observation["source"]):
+            observation["capturedSource"] = self.presenter.current_source_id(observation["source"])
+            if isinstance(observation["state"], LazyObservation):
+                remember_desktop(observation["state"], desktop)
         failure = None
         try:
             if budget is not None:
@@ -415,6 +515,8 @@ class Runtime:
         run["observations"].observe(presented)
         run["observationLogs"].append(observation)
         data = dict(kind="observation_captured", scope=observation["scope"], view=observation["view"])
+        if desktop := self.desktop_name(observation["source"]):
+            data["desktop"] = desktop
         if budget is not None:
             data.update(
                 operationId=budget.operation_id,
@@ -446,6 +548,8 @@ class Runtime:
                 scope=observation["scope"],
                 view=observation["view"],
             )
+            if desktop := self.desktop_name(observation["source"]):
+                data["desktop"] = desktop
             if materialized is not None:
                 data["text"] = materialized
             else:
@@ -564,7 +668,8 @@ class Runtime:
 
         for value in values:
             if isinstance(value, ComputerUseError):
-                ordinary.append(failure_text(value))
+                desktop = getattr(value, "desktop", None) if self.agent_account is not None else None
+                ordinary.append(_desktop_label(desktop) + failure_text(value))
                 continue
             label = self._text_page_labels.get(value)
             if label is not None or isinstance(value, CapturedDetailPage):
@@ -572,6 +677,8 @@ class Runtime:
                 text = value.text or "Empty text."
                 if label is not None:
                     text = f"{label}\n{text}"
+                elif self.agent_account is not None:
+                    text = _desktop_label(result_desktop(value)) + text
                 if value.next is not None:
                     text += f"\nNext cursor: {value.next!r}"
                 ordinary.append(text)
@@ -580,7 +687,8 @@ class Runtime:
             if receipt is not None:
                 summary = run["actions"].for_print(receipt, standalone=len(values) == 1)
                 if summary is not None:
-                    ordinary.append(summary)
+                    desktop = result_desktop(value) if self.agent_account is not None else None
+                    ordinary.append(_desktop_label(desktop) + summary)
                 continue
             captured = (
                 value
@@ -610,7 +718,9 @@ class Runtime:
                     ):
                         entry["pinned"] = True
             elif not any(state is captured for state in run["deliveredObservations"]):
-                self.emit(dict(type="text", text="Retained observation: previously delivered or superseded."), True)
+                desktop = result_desktop(captured) if self.agent_account is not None else None
+                text = _desktop_label(desktop) + "Retained observation: previously delivered or superseded."
+                self.emit({"type": "text", "text": text}, True)
         if not values:
             self.emit(dict(type="text", text="" if end in (None, "\n") else end), True)
         emit_ordinary()
@@ -637,15 +747,24 @@ class Runtime:
                 self.emit_image(member, captured_after_action=captured_after_action)
             return
         run = _runs.get()
+        if run is not None and captured_after_action is None and any(
+            previous is delivery for previous in run["images"]
+        ):
+            # An explicit print of the same delivered capture retains its original action label.
+            return
         png = delivery.source
         prepared = run["preparedDeliveries"][id(delivery)] if run is not None else None
         source_matches = prepared is None or prepared[0] == hashlib.sha256(png).digest()
         scope = image_output_scope(png) if source_matches else None
-        output_key = (scope if scope is not None else ("source", id(png)), hashlib.sha256(delivery.png).digest())
+        caption_source = png if source_matches else delivery.png
+        desktop = image_computer_name(caption_source) if self.agent_account is not None else None
+        source_key = scope if scope is not None else ("source", id(png))
+        # Identical pixels captured after different writes are separate evidence.
+        output_key = (desktop, source_key, captured_after_action, hashlib.sha256(delivery.png).digest())
         context_shown = run is not None and run["imageContexts"].has(png)
         # Mutated bytes cannot borrow their replacement's provenance or map.
         # The immutable encoded output still depicts the originally printed image.
-        caption_source = png if source_matches else delivery.png
+        prefix = _desktop_label(desktop)
         caption = image_caption(caption_source, context_shown, delivery.coordinates)
         label = caption if context_shown else image_caption(caption_source, True, delivery.coordinates)
         if run is not None and run["active"] and output_key in run["imageOutputs"]:
@@ -656,21 +775,25 @@ class Runtime:
                 existing["caption"] = caption
                 existing["label"] = label
                 identifier = existing["metadata"]["imageId"]
-                existing["text"].update({"type": "text", "text": f"Image {identifier}\n{caption.render()}"})
-                existing["metadata"]["caption"] = label.render()
+                existing["text"].update({"type": "text", "text": f"{prefix}Image {identifier}\n{caption.render()}"})
+                existing["metadata"]["caption"] = prefix + label.render()
             if self.record_image(run, delivery, coalesced=True):
                 existing["deliveries"].append(delivery)
             return
         data = prepared[2] if prepared is not None else base64.b64encode(delivery.png).decode("ascii")
         identifier = f"{run['id']}.{len(run['imageOutputs']) + 1}" if run is not None else "standalone"
-        text = {"type": "text", "text": f"Image {identifier}\n{caption.render()}"}
-        metadata = {"imageId": identifier, "caption": label.render()}
+        text = {"type": "text", "text": f"{prefix}Image {identifier}\n{caption.render()}"}
+        metadata = {"imageId": identifier, "caption": prefix + label.render()}
+        if desktop is not None:
+            metadata["desktop"] = desktop
         if scope is not None:
             # Only native, coordinate-bound captures can replace earlier images.
             # A desktop capture's coordinate scope holds a weak reference.
             metadata["observationScope"] = (
                 "desktop" if scope[0] == "desktop" else hashlib.sha256(utf8(repr(scope))).hexdigest()
             )
+            if desktop is not None:
+                metadata["observationScope"] = f"{desktop}/{metadata['observationScope']}"
         if captured_after_action is not None:
             metadata["capturedAfterAction"] = captured_after_action
         block = {"type": "image", "mimeType": "image/png", "data": data, "_meta": {"computer-use": metadata}}
@@ -678,11 +801,12 @@ class Runtime:
             return
         # An interrupted worker can return the images already streamed, but
         # only the completed response can say which coordinate maps survived.
-        passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
+        passive_text = dict(text, text=f"{prefix}Image {identifier}\n{caption.render(set())}")
         self.emit(text, progress=passive_text)
         text_block = run["output"].content[-1]
         try:
-            self.emit(block, progress=dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))}))
+            passive = dict(metadata, caption=prefix + label.render(set()))
+            self.emit(block, progress=dict(block, _meta={"computer-use": passive}))
         except Exception:
             text_block.update(passive_text)
             raise
@@ -751,8 +875,9 @@ class Runtime:
                     # The final caption must fit the budget reserved for its original hints.
                     notes.append("\n" + note)
             note = "".join(notes)
-            image["text"]["text"] = f"Image {metadata['imageId']}\n{caption.render(eligible)}{note}"
-            metadata["caption"] = label.render(eligible) + note
+            prefix = _desktop_label(metadata.get("desktop"))
+            image["text"]["text"] = f"{prefix}Image {metadata['imageId']}\n{caption.render(eligible)}{note}"
+            metadata["caption"] = prefix + label.render(eligible) + note
         if pending_image is None:
             return ""
         return (
@@ -796,17 +921,26 @@ class Runtime:
         point_hint = self.reconcile_image_hints(run, acknowledged, pending_point)
         run["active"] = False
         run["phase"] = "finished"
-        result = dict(
-            content=run["output"].content.copy(),
-            _meta={"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
-        )
+        receipts = []
+        for item in run["actions"].receipts():
+            evidence = receipt_evidence(item)
+            if desktop := run["receiptDesktops"].get(id(item)):
+                evidence["desktop"] = desktop
+            receipts.append(evidence)
+        result = dict(content=run["output"].content.copy(), _meta={"computer-use": {"receipts": receipts}})
+        if run["desktops"]:
+            result["_meta"]["computer-use"]["desktops"] = sorted(run["desktops"])
         message = None
         if isinstance(error, _ExecutionCancelled):
             # The supervising host supplies the user-facing stop notice.
             result["isError"] = True
         elif error is not None:
+            desktop = getattr(error, "desktop", None) if self.agent_account is not None else None
             if isinstance(error, ComputerUseError):
-                result["_meta"]["computer-use"]["failure"] = failure_evidence(error)
+                evidence = failure_evidence(error)
+                if desktop is not None:
+                    evidence["desktop"] = desktop
+                result["_meta"]["computer-use"]["failure"] = evidence
             menu_hint = ""
             if (
                 isinstance(error, ComputerUseError)
@@ -820,15 +954,16 @@ class Runtime:
             hints = menu_hint + point_hint
             if not run.get("evaluationStarted"):
                 hints += "\nCode execution: not started."
-            limit = 4096 - len(hints)
+            prefix = _desktop_label(desktop)
+            limit = 4096 - len(hints) - len(prefix)
             if isinstance(error, ComputerUseError):
-                message = failure_text(error, limit=limit) + hints
+                message = failure_text(error, limit=limit)
             else:
                 reason = str(error)
                 if isinstance(error, StopIteration) and not reason:
                     reason = "no next item."
-                message = (type(error).__name__ + ": " + reason)[:limit] + hints
-            result["content"].append(dict(type="text", text=message))
+                message = (type(error).__name__ + ": " + reason)[:limit]
+            result["content"].append({"type": "text", "text": prefix + message + hints})
             result["isError"] = True
         elif not result["content"]:
             result["content"].append(
@@ -847,14 +982,18 @@ class Runtime:
         return result
 
     def namespace(self):
-        computer = self.computer_factory()
-        return dict(
+        namespace = dict(
             __name__="__computer_use__",
             __builtins__=builtins,
-            computer=computer,
+            computer=self.computer_factory(),
             print=self.print,
             print_image=self.print_image,
         )
+        if self.agent_account is not None:
+            from computer_use import AgentComputer
+
+            namespace["agent_computer"] = AgentComputer(self.agent_account)
+        return namespace
 
     def evaluate(self, compiled, run):
         """Run ordinary synchronous Python away from the event-loop owner.
@@ -940,7 +1079,6 @@ class Runtime:
             output=OutputBuffer(),
             outputEntries=[],
             observationEntries=[],
-            lastWrite=None,
             publishing=False,
             observations=ObservationOutput(self.presenter),
             images=[],
@@ -948,6 +1086,8 @@ class Runtime:
             pending=set(),
             observationLogs=deque(),
             actions=ActionPresentation(),
+            receiptDesktops={},
+            desktops=set(),
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},
@@ -1024,6 +1164,7 @@ class ConsoleWriter(io.TextIOBase):
 async def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--allow-global-input", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--agent-account")
     args = parser.parse_args(argv)
     from .worker_transport import worker_connection
 
@@ -1039,6 +1180,7 @@ async def main(argv=None):
         messages.send,
         send_observation=messages.send_observation,
         send_pipeline=messages.send_pipeline if canonical_pipeline else None,
+        agent_account=args.agent_account,
     )
     sys.stdout = sys.stderr = ConsoleWriter(runtime)
     builtins.print = runtime.print

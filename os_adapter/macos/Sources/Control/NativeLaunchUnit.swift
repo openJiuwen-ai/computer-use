@@ -39,9 +39,15 @@ import AppKit
             let configuration = Self.backgroundConfiguration()
             try check()
             try installation.validate()
-            try onDispatch()
             let activity = NativeInputActivity.begin(
                 device: .application, transport: .launch, mechanism: "NSWorkspace.openApplication")
+            do {
+                try NativeIsolatedDesktop.requireCurrent()
+                try onDispatch()
+            } catch {
+                activity?.returned(nativeInvoked: false)
+                throw error
+            }
             defer { activity?.returned() }
             app = try await NSWorkspace.shared.openApplication(at: installation.url, configuration: configuration)
             launched = true

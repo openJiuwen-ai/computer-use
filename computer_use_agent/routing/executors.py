@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
+from uuid import uuid4
 
 from .paths import ExecutionStatus, RouteExecution, TaskPath
 
@@ -30,6 +31,34 @@ class CodeOutcome(NamedTuple):
 
 
 CodeRunner = Callable[[str], Awaitable[CodeOutcome]]
+
+
+def template_runners(run_code: CodeRunner | None, path: TaskPath, desktop: str, *, keep_locals: bool):
+    """Pass the selected handle to a reusable template and retain only its own locals for verification."""
+    if not path.bind_desktop or run_code is None:
+        return run_code, run_code
+    scope = f"_route_{uuid4().hex}"
+    initialize = f"dict(desktop={desktop}, print=print, print_image=globals().get('print_image'))"
+    start = "agent_computer.start()\n" if desktop == "agent_computer" else ""
+
+    def execute(code, namespace):
+        # Keep cooperative cancellation on the same script filename as ordinary MCP calls.
+        return f"exec(compile({code!r}, 'computer-use-agent.py', 'exec'), {namespace})"
+
+    async def action(code):
+        if not keep_locals:
+            return await run_code(start + execute(code, initialize))
+        return await run_code(
+            f"{start}{scope} = {initialize}\ntry:\n    {execute(code, scope)}\n"
+            f"except BaseException:\n    del {scope}\n    raise"
+        )
+
+    async def observe(code):
+        if not keep_locals:
+            return await run_code(start + execute(code, initialize))
+        return await run_code(execute(code, f"globals().pop({scope!r})"))
+
+    return action, observe
 
 
 class PathArgumentError(ValueError):

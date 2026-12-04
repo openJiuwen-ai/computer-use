@@ -18,6 +18,7 @@ def render_desktop(
     value: Record,
     applications: Mapping[str, int] | None = None,
     windows: Mapping[str, int] | None = None,
+    computer_name: str = "computer",
 ) -> str:
     "Format desktop displays, capture geometry, and observation provenance."
 
@@ -34,7 +35,7 @@ def render_desktop(
         if applications is None:
             return separator + "app=" + json_string(selector)
         ref = applications.get(selector)
-        return separator + f"computer.app({ref})" if ref is not None else ""
+        return separator + f"{computer_name}.app({ref})" if ref is not None else ""
 
     captured = sum(bool(d["captured"]) for d in value["displays"])
     front = value["frontmost"]

@@ -160,4 +160,5 @@ def path_from_dict(raw: dict[str, Any]) -> TaskPath:
         sdk=SdkSpec(**sdk) if sdk else None,
         verify=VerifySpec(**verify) if verify else None,
         enabled=raw.get("enabled", True),
+        bind_desktop=raw.get("bind_desktop", False),
     )

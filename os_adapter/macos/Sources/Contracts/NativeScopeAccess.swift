@@ -22,6 +22,7 @@ import ApplicationServices
 /// Live scope facts and last-moment checks; no operation journal or input unit.
 @MainActor protocol NativeScopeAccess: AnyObject {
     func globalClickTarget(_ raw: Any) throws -> NativeGlobalClickTarget
+    func isolatedInputTarget(_ raw: Any) throws -> IsolatedObjectTarget
     func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)?
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)?
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input?
@@ -48,6 +49,9 @@ import ApplicationServices
 }
 
 extension NativeScopeAccess {
+    func isolatedInputTarget(_ raw: Any) throws -> IsolatedObjectTarget {
+        throw DriverError("isolated foreground object resolution unavailable", code: .unsupportedOperation)
+    }
     func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)? { nil }
     func retainedWriteActivity(_ binding: [String: Any]) -> (any NativeApplicationContextInput)? { nil }
     func retainedWindowReadInput(_ scope: String) -> NativeChromiumWindowRead.Input? { nil }

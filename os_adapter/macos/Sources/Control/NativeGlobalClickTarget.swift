@@ -5,10 +5,10 @@ import ApplicationServices
 
 /// A destination retained for one explicit global click. WindowServer still routes the physical events.
 @MainActor final class NativeGlobalClickTarget {
-    private let application: NSRunningApplication
-    private let window: CGWindowID?
-    private let windowElement: AXUIElement?
-    private let element: AXUIElement?
+    let application: NSRunningApplication
+    let window: CGWindowID?
+    let windowElement: AXUIElement?
+    let element: AXUIElement?
     let point: () throws -> CGPoint
 
     init(application: NSRunningApplication, window: CGWindowID?, windowElement: AXUIElement?,
@@ -35,7 +35,7 @@ import ApplicationServices
         return at
     }
 
-    private func originalWindow(_ id: CGWindowID) -> AXUIElement? {
+    func originalWindow(_ id: CGWindowID) -> AXUIElement? {
         if let windowElement, BackgroundEvents.nativeWindowID(windowElement) == id { return windowElement }
         let root = AXUIElementCreateApplication(application.processIdentifier)
         AXMessaging.configure(root, timeout: 0.1)

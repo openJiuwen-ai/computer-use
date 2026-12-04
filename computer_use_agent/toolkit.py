@@ -6,10 +6,11 @@
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
-from computer_use_mcp.instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from computer_use_mcp.instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, tool_description
 from openjiuwen.core.foundation.tool import Tool, ToolCard
 from openjiuwen.core.foundation.tool.base import render_payload_text
 from openjiuwen.core.foundation.tool.mcp.base import extract_mcp_tool_result_content
@@ -21,7 +22,6 @@ from .config import AgentConfig
 from .connection import McpConnection
 from .prompt import system_prompt
 from .routing import (
-    GUI_FALLBACK_ID,
     OutcomeRecord,
     PathKind,
     PathMetricsStore,
@@ -33,7 +33,7 @@ from .routing import (
     render_plan,
 )
 from .routing.executors import CodeOutcome
-from .routing.paths import ExecutionStatus
+from .routing.paths import ExecutionStatus, gui_fallback_metric_id
 
 
 def _meta_receipts(raw):
@@ -52,7 +52,7 @@ def _gui_disturbance_cost(receipts):
     None so the caller records only the neutral per-op prior."""
     charged = 0.0
     for receipt in receipts or ():
-        if not isinstance(receipt, dict):
+        if not isinstance(receipt, dict) or receipt.get("desktop") == "agent_computer":
             continue
         impact = receipt.get("impact")
         if not isinstance(impact, dict):
@@ -124,14 +124,19 @@ class ComputerUseToolkit:
         self._closing = None
         self._desktop_checked = False
         self._desktop_check_lock = asyncio.Lock()
-        self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
-        self._route_depth = 0
+        # The dual-desktop worker pauses at the first actual shared SDK call, including
+        # aliases from an earlier script. Single-desktop sessions retain their pre-dispatch gate.
+        self._pause = (
+            DesktopPause(build_idle_probe())
+            if self.config.pause_on_user_input and not self.config.agent_account else None
+        )
+        self._in_route = ContextVar("computer_use_routed_operation", default=False)
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
                 self,
                 name="computer_use",
-                description=DESCRIPTION,
+                description=tool_description(self.config.agent_account),
                 properties={
                     "title": {"type": "string", "description": TITLE_DESCRIPTION},
                     "code": {"type": "string", "description": CODE_DESCRIPTION},
@@ -148,6 +153,10 @@ class ComputerUseToolkit:
                     description=ROUTE_TASK_DESCRIPTION,
                     properties={
                         "task": {"type": "string", "description": "The task to route, in the user's language."},
+                        **({"desktop": {
+                            "type": "string", "enum": ["computer", "agent_computer"],
+                            "description": "Target desktop for GUI execution, verification and fallback.",
+                        }} if self.config.agent_account else {}),
                         "app": {"type": "string", "description": "Optional target app hint."},
                         "arguments": {
                             "type": "object",
@@ -163,7 +172,7 @@ class ComputerUseToolkit:
                             "description": "Optional path id from a previous candidate list; overrides the top score.",
                         },
                     },
-                    required=["task"],
+                    required=["task", "desktop"] if self.config.agent_account else ["task"],
                 )
             )
 
@@ -206,7 +215,7 @@ class ComputerUseToolkit:
 
     @property
     def system_prompt(self):
-        return system_prompt(routing=self.routing is not None)
+        return system_prompt(routing=self.routing is not None, agent_desktop=self.config.agent_account is not None)
 
     def emit(self, kind, data):
         if self.on_event is not None:
@@ -264,16 +273,16 @@ class ComputerUseToolkit:
             result = await self.connection.call(name, inputs)
         except asyncio.CancelledError:
             self.emit("tool_cancelled", {"name": name, "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            self._record_gui_sample(name, inputs, started, None)
             raise
         except Exception as error:
             logger.exception("Computer Use tool transport failed")
             self.emit("tool_error", {"name": name, "error": str(error), "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            self._record_gui_sample(name, inputs, started, None)
             raise
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        self._record_gui_sample(name, inputs, started, result.isError is False, _meta_receipts(raw))
+        self._record_gui_sample(name, inputs, started, result.isError is False, raw)
         self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
@@ -286,7 +295,7 @@ class ComputerUseToolkit:
             # images forwarded in a separate multimodal message.
             label = f"Image {identifier}"
             after_action = metadata.get("capturedAfterAction")
-            if type(after_action) is int and after_action > 0:
+            if isinstance(after_action, int) and not isinstance(after_action, bool) and after_action > 0:
                 label += f"\nCaptured after Action #{after_action}."
             item["source_path"] = label + (f"\n{caption}" if caption else "")
             scope = metadata.get("observationScope")
@@ -296,39 +305,46 @@ class ComputerUseToolkit:
         data = {**data, "mcp_result": raw}
         tool_metadata = raw.get("_meta", {}).get("computer-use")
         progress = tool_metadata.get("progress") if isinstance(tool_metadata, dict) else None
-        if isinstance(progress, dict) and type(progress.get("executionId")) is int:
+        execution_id = progress.get("executionId") if isinstance(progress, dict) else None
+        if isinstance(execution_id, int) and not isinstance(execution_id, bool):
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
         return ToolOutput(success=not result.isError, data=data, error=getattr(converted, "error", None))
 
-    def _record_gui_sample(self, name, inputs, started, success, receipts):
+    def _record_gui_sample(self, name, inputs, started, success, raw=None):
         routing = self.routing
-        if routing is None or name != "computer_use" or self._route_depth > 0:
+        if routing is None or name != "computer_use" or self._in_route.get():
             return
         if not self.config.routing.auto_record_gui:
             return
+        desktop = "computer"
+        if self.config.agent_account:
+            desktops = (raw or {}).get("_meta", {}).get("computer-use", {}).get("desktops")
+            if desktops not in (["computer"], ["agent_computer"]):
+                return
+            desktop = desktops[0]
         # Charge on top of the neutral per-op prior so disturbed samples cost more than quiet
         # ones; quiet samples still record the base prior, keeping the EMA unbiased.
         base = routing.store.priors.cost_prior.get(PathKind.GUI, 0.0)
         routing.store.record(
             OutcomeRecord(
-                path_id=GUI_FALLBACK_ID,
+                path_id=gui_fallback_metric_id(desktop),
                 task=str(inputs.get("title") or "")[:200],
                 latency_s=time.monotonic() - started,
                 success=success,
-                cost=base + (_gui_disturbance_cost(receipts) or 0.0),
+                cost=base + (_gui_disturbance_cost(_meta_receipts(raw)) or 0.0),
                 detail="operation-level sample of free computer_use",
             ),
             PathKind.GUI,
         )
 
     async def _run_routed_code(self, code):
-        self._route_depth += 1
+        token = self._in_route.set(True)
         try:
             output = await self.call("computer_use", {"title": "Routed path execution", "code": code})
         finally:
-            self._route_depth -= 1
+            self._in_route.reset(token)
         data = output.data if isinstance(output.data, dict) else {}
         mcp_result = data.get("mcp_result")
         receipts = _meta_receipts(mcp_result) if isinstance(mcp_result, dict) else ()
@@ -339,6 +355,11 @@ class ComputerUseToolkit:
         task = str(inputs.get("task") or "")
         if router is None:
             return ToolOutput(success=False, data={"content": "Routing is disabled."}, error="routing disabled")
+        desktop = inputs.get("desktop") if self.config.agent_account else inputs.get("desktop", "computer")
+        desktops = ("computer", "agent_computer") if self.config.agent_account else ("computer",)
+        if desktop not in desktops:
+            detail = f"Select a desktop for this route: {', '.join(desktops)}."
+            return ToolOutput(success=False, data={"content": detail}, error=detail)
         subtasks = inputs.get("subtasks")
         if subtasks is not None:
             subtasks = [str(item) for item in subtasks]
@@ -349,11 +370,14 @@ class ComputerUseToolkit:
                 arguments=inputs.get("arguments"),
                 subtasks=subtasks,
                 choose=inputs.get("choose"),
+                desktop=desktop,
             )
         except Exception as error:
             logger.exception("Routing failed")
             return ToolOutput(success=False, data={"content": f"Routing failed: {error}"}, error=str(error))
         lines = [render_plan(result.plan)]
+        if self.config.agent_account:
+            lines.insert(0, f"desktop: {result.plan.desktop}")
         for execution in result.executions:
             state = execution.status
             lines.append(
@@ -370,7 +394,8 @@ class ComputerUseToolkit:
         success = result.success is True or (result.plan.decision == "execute" and result.success is None)
         return ToolOutput(
             success=success,
-            data={"content": "\n".join(lines), "route": _route_payload(result)},
+            data={"content": "\n".join(lines),
+                  "route": _route_payload(result, include_desktop=bool(self.config.agent_account))},
             error=None if success else result.summary,
         )
 
@@ -408,7 +433,7 @@ class ComputerUseToolkit:
             logger.exception("Computer Use cleanup failed while handling %s", exc_type.__name__)
 
 
-def _route_payload(result):
+def _route_payload(result, *, include_desktop=False):
     plan = result.plan
 
     def candidate_payload(candidate):
@@ -422,6 +447,7 @@ def _route_payload(result):
         }
 
     return {
+        **({"desktop": plan.desktop} if include_desktop else {}),
         "decision": plan.decision,
         "reason": plan.reason,
         "chosen": plan.chosen.path.id if plan.chosen else None,

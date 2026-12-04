@@ -4,9 +4,9 @@ import AppKit
 import ApplicationServices
 import Darwin
 
-/// One admitted execute step owns its audit. No input, AX queries, waits or
-/// admission decisions originate here. A returned post is submission evidence,
-/// never proof of application consumption or an exclusive lock on human input.
+/// One admitted execute step owns its audit. Mutation wrappers recheck their
+/// existing authority after sampling, immediately before invoking the native
+/// call. A returned post records submission, independent of app consumption.
 @MainActor final class NativeInputActivity {
     @TaskLocal static var current: NativeInputActivity?
     @TaskLocal static var stage = Stage.input
@@ -17,7 +17,10 @@ import Darwin
 
     enum Stage: String, Hashable { case preparation, input, cleanup }
     enum Device: String, Hashable { case mouse, keyboard, focus, element, clipboard, application }
-    enum Transport: String, Hashable { case globalHID, process, accessibility, activation, windowServer, clipboard, launch }
+    enum Transport: String, Hashable {
+        case globalHID, sessionEvent, process, accessibility, activation, windowServer, clipboard, launch
+        var desktopEvent: Bool { self == .globalHID || self == .sessionEvent }
+    }
     enum WindowOrderScope { case addressedWindow, applicationWindows, hostedPointer(presenterWindow: CGWindowID) }
 
     private struct ImpactEffect: Hashable {
@@ -210,7 +213,7 @@ import Darwin
 
     private static func resources(device: Device, transport: Transport, pid: pid_t?, desktop: [String: Any]) -> [String]
     {
-        if transport == .globalHID { return device == .mouse ? ["mouse"] : device == .keyboard ? ["keyboard"] : [] }
+        if transport.desktopEvent { return device == .mouse ? ["mouse"] : device == .keyboard ? ["keyboard"] : [] }
         if device == .clipboard { return ["clipboard"] }
         if transport == .activation || transport == .windowServer { return ["focus"] }
         if device == .focus {
@@ -270,7 +273,7 @@ import Darwin
         let ordered = summaries.sorted {
             // Keep every possible global-input category before lower-impact
             // detail if a future adapter introduces additional combinations.
-            if ($0.transport == .globalHID) != ($1.transport == .globalHID) { return $0.transport == .globalHID }
+            if $0.transport.desktopEvent != $1.transport.desktopEvent { return $0.transport.desktopEvent }
             return $0.sortKey < $1.sortKey
         }
         // Completeness covers SDK mutation invocations during this execute
@@ -412,6 +415,8 @@ import Darwin
             effect?.returned(nativeInvoked: false)
             return .cannotComplete
         }
+        do { try NativeIsolatedDesktop.requireCurrent(recording: effect) }
+        catch { return .cannotComplete }
         let status = body()
         effect?.returned(status: Int(status.rawValue))
         return status

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.identity import FrozenRecord
+from computer_use.identity import FrozenRecord, freeze
 from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope, retained_window_node
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
@@ -26,7 +26,6 @@ from computer_use.interaction.query.instances.scope import (
 )
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.identity import freeze
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import publish, strict_public_directory
 from computer_use.interaction.records import instance_state
@@ -52,7 +51,7 @@ from computer_use.session.interfaces import (
     WindowIdentity,
     WindowLifetime,
 )
-from computer_use.session.operations import OperationDeadlineExceeded, current_operation_budget
+from computer_use.session.operations import OperationDeadlineExceeded, computer_name, current_operation_budget
 from computer_use.session.windows import WindowReferences
 
 from .requests import (
@@ -236,6 +235,7 @@ class AgentInterfacePipeline:
             Desktop observation assembled from the requested view.
         """
         screenshot, lines = None, []
+        receiver = computer_name(self.controller)
         if view != "tree":
             try:
                 self.controller.port.capture_references = self.windows.capture_references()
@@ -262,7 +262,7 @@ class AgentInterfacePipeline:
                 replace(
                     document,
                     parts=tuple(
-                        replace(part, values=(*part.values, freeze(applications), freeze(window_refs)))
+                        replace(part, values=(*part.values, freeze(applications), freeze(window_refs), receiver))
                         if isinstance(part, DisplayText) and part.kind == "desktop"
                         else part
                         for part in document.parts
@@ -274,10 +274,11 @@ class AgentInterfacePipeline:
             lines.append("Desktop application directory (not a recursive system tree):")
             lines.extend(
                 template(
-                    "{0} {1!r} ({2}); computer.app({0})",
+                    "{0} {1!r} ({2}); {3}.app({0})",
                     app.id,
                     app.display_name,
                     "running" if app.is_running else "installed",
+                    receiver,
                 )
                 for app in apps
             )
@@ -893,6 +894,9 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
 
     async def _arun(self, request: InterfaceRequest, control: Control) -> AgentResult:
         api = self.interfaces
+        # A different desktop owns its own preview, even for directory-only reads
+        # or when it cannot produce a live window stream.
+        follow_window_preview(getattr(api.controller, "transport", None), None)
         owner = getattr(request, "owner", None)
         if (
             isinstance(request, (ObserveUI, ResolveElement, CloseWindow, UIKeyboard, UIPointer))
@@ -929,6 +933,8 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             return await api.list_windows(request.app_name)
         if isinstance(request, ResolveElement):
             snapshot = await api.element(owner, request.target, request.timeout_ms, control, fresh=request.fresh)
+            # This overload uses a plain SDK reference; bool and typed integral selectors take their original paths.
+            # pylint: disable-next=unidiomatic-typecheck
             if type(request.target) is int:
                 if getattr(owner, "_strict_window", False):
                     api.validate_snapshot(owner, snapshot, allow_unknown=True)

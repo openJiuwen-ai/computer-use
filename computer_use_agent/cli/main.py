@@ -26,6 +26,7 @@ def parser():
     result.add_argument("--config", type=Path)
     result.add_argument("--init-config", action="store_true", help="Create a model configuration file.")
     result.add_argument("--model")
+    result.add_argument("--agent-account", help="Separate macOS local account for the optional agent desktop.")
     result.add_argument("--provider")
     result.add_argument("--api-base")
     result.add_argument(
@@ -140,6 +141,7 @@ async def main(argv=None):
                 "provider": args.provider,
                 "api_base": args.api_base,
                 "allow_global_input": args.allow_global_input,
+                "agent_account": args.agent_account,
                 "check_desktop": args.desktop_check,
                 "pause_on_user_input": args.pause_on_user_input,
                 "max_iterations": args.max_iterations,

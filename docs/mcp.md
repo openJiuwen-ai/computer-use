@@ -89,8 +89,10 @@ print(computer.list_apps())
 
 **3. 更新源码后重新加载。** 按[源码构建指南](build-from-source.md#本地开发)更新 Python、Rust 或驱动，再重启 MCP 连接。
 
-macOS 的 App 和 Element 操作使用对象或定向输入。需要全局输入时，显式使用 Computer 的直接输入方法。
+macOS 共享桌面的 App 和 Element 操作使用对象或定向输入。需要全局输入时，显式使用 Computer 的直接输入方法。
 在连接器的 `args` 加上 `--no-allow-global-input` 可限制全局输入。系统权限仍需在目标电脑授权。
+
+可选参数 `--agent-account cuaagent` 在原有 `computer` 旁提供 `agent_computer`，用于操作另一个本地账号的前台桌面。[双账号设置与启停](macos-agent-desktop.md)
 
 ## 4. 接口使用参考
 

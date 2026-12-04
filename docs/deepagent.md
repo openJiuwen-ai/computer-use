@@ -127,6 +127,10 @@ Agent 在需要时获取应用目录。用 `--desktop-check` 或 `AgentConfig(ch
 [Windows GetLastInputInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getlastinputinfo)
 和 [X11 Screen Saver Extension](https://www.x.org/releases/X11R7.7/doc/scrnsaverproto/saver.pdf)。
 
+配置 `AgentConfig(agent_account="cuaagent")` 后，`route_task` 需要显式传 `desktop="computer"`（A）或 `desktop="agent_computer"`（B）。原有 GUI 模板归 A。需要在两个桌面复用的模板在路径注册中设置 `"bind_desktop": true`，用 `desktop.app(...)` 操作传入的 Computer。其 `gui_observe` 验证可以直接引用模板创建的 `app` 或元素。没有合格模板时，Agent 按返回的桌面继续 GUI 操作。路由器按桌面统计直接 GUI 操作的成功率，只采纳能够归属到单个桌面的调用。既有统计归 A。[双桌面设置](macos-agent-desktop.md)
+
+双桌面下，启用活动暂停后，B 操作可以在用户使用 A 键鼠时继续。混合脚本在即将执行 A 的 SDK 操作时才检查 A 的活动。已经完成的 B 操作及其回执保留；收到重新观察提示后，重新读取 A 上的目标再决定下一步。
+
 ## 6. 更新源码
 
 按[源码构建指南](build-from-source.md#本地开发)更新 Python、Rust 或驱动。若宿主项目通过独立的环境引用本仓库，也需在该环境更新安装，再重启应用或重新创建 Agent／Toolkit 会话。

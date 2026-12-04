@@ -122,14 +122,22 @@ class TaskPath:
     sdk: SdkSpec | None = None
     verify: VerifySpec | None = None
     enabled: bool = True
+    bind_desktop: bool = False  # reusable SDK/GUI verifier templates receive the selected Computer as desktop
 
     def __post_init__(self):
+        if not isinstance(self.bind_desktop, bool):
+            raise TypeError("bind_desktop must be a boolean")
         provided = [spec is not None for spec in (self.api, self.cli, self.sdk)]
         if sum(provided) != 1:
             raise ValueError(f"TaskPath {self.id!r} needs exactly one of api/cli/sdk spec")
 
 
 GUI_FALLBACK_ID = "gui://fallback"
+
+
+def gui_fallback_metric_id(desktop: str) -> str:
+    # Existing records come from the shared desktop.
+    return GUI_FALLBACK_ID if desktop == "computer" else f"{GUI_FALLBACK_ID}/{desktop}"
 
 
 def gui_fallback_path() -> TaskPath:
@@ -180,6 +188,7 @@ class RoutePlan:
     candidates: tuple[RouteCandidate, ...] = ()
     subtasks: tuple[SubtaskPlan, ...] = ()
     reason: str = ""
+    desktop: Literal["computer", "agent_computer"] = "computer"
 
 
 @dataclass(frozen=True, kw_only=True)

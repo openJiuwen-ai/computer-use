@@ -9,37 +9,38 @@ import Foundation
 /// crosses threads; window/preview/audit callbacks remain on MainActor.
 final class NativeDragPair: @unchecked Sendable {
     private let lock = NSLock()
-    private let postRelease: @Sendable (CGEvent) -> Void
+    private let postRelease: @Sendable (CGEvent) throws -> Void
     private var pending: CGEvent?
     private var point = CGPoint.zero
     private var closed = false
+    private var cleanupFailure: Error?
     private var timer: DispatchSourceTimer?
     private var releasedAt: TimeInterval?
 
-    init(postRelease: @escaping @Sendable (CGEvent) -> Void) { self.postRelease = postRelease }
+    init(postRelease: @escaping @Sendable (CGEvent) throws -> Void) { self.postRelease = postRelease }
 
     var isClosed: Bool { lock.withLock { closed } }
 
-    @MainActor func send(_ event: CGEvent, post: (CGEvent) -> Void) throws {
+    @MainActor func send(_ event: CGEvent, post: (CGEvent) throws -> Void) throws {
         try lock.withLock {
             try requireOpen()
-            point = event.location
             event.timestamp = DispatchTime.now().uptimeNanoseconds
-            post(event)
+            try post(event)
+            point = event.location
         }
     }
 
     @MainActor func press(
         _ event: CGEvent, release: CGEvent, timeout: TimeInterval,
-        post: (CGEvent) -> Void, onExpiry: @escaping @Sendable () -> Void
+        post: (CGEvent) throws -> Void, onExpiry: @escaping @Sendable () -> Void
     ) throws {
         try lock.withLock {
             try requireOpen()
-            pending = release
-            point = event.location
             let pressedAt = DispatchTime.now()
             event.timestamp = pressedAt.uptimeNanoseconds
-            post(event)
+            try post(event)
+            pending = release
+            point = event.location
             let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
             timer.setEventHandler { @Sendable [weak self] in
                 guard let self, self.release() else { return }
@@ -53,11 +54,11 @@ final class NativeDragPair: @unchecked Sendable {
 
     /// Both explicit release and the independent deadline use this transition.
     /// A deadline already queued for an old pair can only close that same pair.
-    @MainActor @discardableResult func release(post: (CGEvent) -> Void) -> Bool { releaseUsing(post) }
+    @MainActor @discardableResult func release(post: (CGEvent) throws -> Void) -> Bool { releaseUsing(post) }
 
     @discardableResult func release() -> Bool { releaseUsing(postRelease) }
 
-    private func releaseUsing(_ post: (CGEvent) -> Void) -> Bool {
+    private func releaseUsing(_ post: (CGEvent) throws -> Void) -> Bool {
         lock.withLock {
             guard !closed else { return false }
             closed = true
@@ -67,9 +68,18 @@ final class NativeDragPair: @unchecked Sendable {
             pending = nil
             event.location = point
             event.timestamp = DispatchTime.now().uptimeNanoseconds
-            post(event)
-            releasedAt = ProcessInfo.processInfo.systemUptime
+            do {
+                try post(event)
+                releasedAt = ProcessInfo.processInfo.systemUptime
+            } catch { cleanupFailure = error }
             return true
+        }
+    }
+
+    func checkRelease(onFailure: () -> Void = {}) throws {
+        if let failure = lock.withLock({ cleanupFailure }) {
+            onFailure()
+            throw failure
         }
     }
 

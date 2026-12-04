@@ -30,8 +30,8 @@ from computer_use.pipeline.core import Node
 from computer_use.session.events import observations_before_write, publish_cancelled_action
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
     from contextlib import AbstractAsyncContextManager
-    from typing import AsyncIterator, Callable
 
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.requests import ExecuteAction
@@ -41,42 +41,25 @@ if TYPE_CHECKING:
 
 
 class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
-    """Execute a prepared controller action through the write engine.
+    """Run the selected object route and publish the original target and intent on its receipt."""
 
-    Pass the selected target and lookup options to the engine, borrowing the
-    reconciliation budget when one has already been claimed. Return its native
-    write receipt for event publication and public-result assembly.
-
-    Attributes:
-        controller: Supplies the engine used for this session's action.
-        borrowed: Whether the action runs within the plan's existing call claim.
-    """
-
-    def __init__(self, controller: SessionController, borrowed: bool = False) -> None:
-        (self.controller, self.borrowed) = (controller, borrowed)
-        self.children = ()
+    def __init__(self, controller: SessionController, object_write: Step[ActionPlan, Record]) -> None:
+        self.controller, self.object_write = controller, object_write
+        self.children = (object_write,)
         super().__init__("ExecuteNativeWrite", Contract(ActionPlan, dict, frozenset(Effect)))
 
     async def _arun(self, plan: ActionPlan, control: Control) -> Record:
-        """Execute the action using either its reconciled call claim or a new engine claim."""
-        (engine, request) = (self.controller.engine, plan.request)
-        self.children = (engine.pipeline,)
+        request = plan.request
         label = _target_label(request, plan.target)
-        intent = plan.mechanism or request.intent
-        options: Record = dict(path=request.path, query_timeout_ms=request.query_timeout_ms, _control=control)
-        if request.forward_current:
-            options["forward_current"] = True
 
         async def dispatch(target):
-            if self.borrowed:
-                return await engine.execute_in_call(intent, target, cast("Remaining", plan.remaining), **options)
-            return await engine.execute(intent, target, **options)
+            return await self.object_write.arun(replace(plan, target=target), control)
 
         try:
             receipt = (
                 await execute_window_close(plan, self.controller.port, dispatch)
                 if plan.close_recovery_root is not None
-                else await dispatch(cast("OperationTarget", plan.target))
+                else await self.object_write.arun(plan, control)
             )
             receipt["intent"] = request.intent.kind
             if label:
@@ -97,8 +80,6 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                 else:
                     error.action_receipt = bound
             raise
-        finally:
-            self.children = ()
 
     def _run(self, value: ActionPlan, control: Control) -> Record:
         raise TypeError("Writes require arun()")
@@ -185,7 +166,8 @@ class ControllerWritePipeline(HostOperation):
     receipt into the ActionResult returned to the caller.
     """
 
-    def __init__(self, controller: SessionController) -> None:
+    def __init__(self, controller: SessionController, object_write: Step[ActionPlan, Record]) -> None:
+        self.execute_native = ExecuteNativeWrite(controller, object_write)
 
         @asynccontextmanager
         async def claim(plan: ActionPlan, control: Control) -> AsyncIterator[ActionPlan]:
@@ -194,8 +176,8 @@ class ControllerWritePipeline(HostOperation):
 
         super().__init__(self.build(controller, claim))
 
-    @staticmethod
     def build(
+        self,
         controller: SessionController,
         claim: Callable[[ActionPlan, Control], AbstractAsyncContextManager[ActionPlan]],
     ) -> Step[ExecuteAction, ActionResult]:
@@ -203,7 +185,7 @@ class ControllerWritePipeline(HostOperation):
             name="AppScopeOrDirectWrite",
             selector=select_write_scope(),
             branches={
-                False: ExecuteNativeWrite(controller),
+                False: self.execute_native,
                 True: Scope(
                     name="ReconciledWriteCallScope",
                     using=claim,
@@ -211,7 +193,7 @@ class ControllerWritePipeline(HostOperation):
                         name="ReconciledWrite",
                         steps=[
                             AppScopeReconciliation(controller, lambda plan: True),
-                            ExecuteNativeWrite(controller, borrowed=True),
+                            self.execute_native,
                         ],
                     ),
                 ),
@@ -250,5 +232,4 @@ class ControllerWritePipeline(HostOperation):
 
 
 if TYPE_CHECKING:
-    from computer_use.interaction.records import Remaining
     from computer_use.native.contracts import OperationTarget

@@ -40,7 +40,7 @@ import Foundation
         let source: CGEventSource
         let group = Int64.random(in: 1...Int64(Int16.max))
         let releaseDesktop: () -> Void
-        let post: (CGEvent) -> Void
+        let post: (CGEvent) throws -> Void
         let onEnded: (CGPoint) -> Void
         var point: CGPoint
         let origin: CGPoint
@@ -48,7 +48,7 @@ import Foundation
         let pair: NativeDragPair
 
         init(request: Request, source: CGEventSource, releaseDesktop: @escaping () -> Void,
-             post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
+             post: @escaping (CGEvent) throws -> Void, postRelease: @escaping @Sendable (CGEvent) throws -> Void,
              onEnded: @escaping (CGPoint) -> Void) {
             id = request.id
             point = request.point!
@@ -78,6 +78,7 @@ import Foundation
 
     private var held: Held?
     private var lastEndedID: String?
+    private var lastEndedPair: NativeDragPair?
     private var ending: Task<Void, Never>?
     private let now: () -> TimeInterval
 
@@ -108,8 +109,9 @@ import Foundation
 
     func begin(parameters: [String: Any], source: CGEventSource, takeDesktop: () throws -> (() -> Void),
                check: () throws -> Void, onDispatch: () throws -> Void,
-               post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
-               onEnded: @escaping (CGPoint) -> Void = { _ in }, onPosted: () -> Void) async throws {
+               post: @escaping (CGEvent) throws -> Void, postRelease: @escaping @Sendable (CGEvent) throws -> Void,
+               onEnded: @escaping (CGPoint) -> Void = { _ in }, onPosted: () -> Void,
+               onCleanupUnknown: () -> Void = {}) async throws {
         _ = try admit(kind: "drag_begin", parameters: parameters, globalInput: true, writable: true)
         let request = try Request(kind: "drag_begin", parameters: parameters)
         // Construct the complete press/release pair before transferring the
@@ -144,12 +146,13 @@ import Foundation
             onPosted()
         } catch {
             await finish(value)
+            try? value.pair.checkRelease(onFailure: onCleanupUnknown)
             throw error
         }
     }
 
     func move(parameters: [String: Any], check: () throws -> Void,
-              onDispatch: () throws -> Void, onPosted: () -> Void) async throws {
+              onDispatch: () throws -> Void, onPosted: () -> Void, onCleanupUnknown: () -> Void = {}) async throws {
         _ = try admit(kind: "drag_move", parameters: parameters, globalInput: true, writable: true)
         let request = try Request(kind: "drag_move", parameters: parameters)
         guard let value = held, value.id == request.id else {
@@ -186,21 +189,29 @@ import Foundation
             }
         } catch {
             await finish(value)
+            try? value.pair.checkRelease(onFailure: onCleanupUnknown)
             throw error
         }
     }
 
     /// Returns false for an already released id. It cannot release a different
     /// gesture, even if a delayed continuation arrives after a new begin.
-    func end(parameters: [String: Any], onDispatch: () throws -> Void, onPosted: () -> Void) async throws -> Bool {
+    func end(parameters: [String: Any], onDispatch: () throws -> Void, onPosted: () -> Void,
+             onCleanupUnknown: () -> Void = {}) async throws -> Bool {
         _ = try admit(kind: "drag_end", parameters: parameters, globalInput: true, writable: true)
         let request = try Request(kind: "drag_end", parameters: parameters)
         guard let value = held, value.id == request.id, !value.closing else {
             await ending?.value
+            try lastEndedPair?.checkRelease(onFailure: onCleanupUnknown)
             return false
         }
-        do { try onDispatch() } catch { await finish(value); throw error }
+        do { try onDispatch() } catch {
+            await finish(value)
+            try? value.pair.checkRelease(onFailure: onCleanupUnknown)
+            throw error
+        }
         await finish(value)
+        try value.pair.checkRelease(onFailure: onCleanupUnknown)
         onPosted()
         return true
     }
@@ -228,13 +239,14 @@ import Foundation
     func stop() {
         guard let value = held, !value.closing else { return }
         value.closing = true
-        value.pair.release(post: value.post) // Global delivery has no receiver liveness gate.
+        value.pair.release(post: value.post)
         value.onEnded(value.point)
         ending = Task { @MainActor [weak self] in
             await value.pair.settle()
             value.releaseDesktop()
             guard let self, self.held === value else { return }
             self.lastEndedID = value.id
+            self.lastEndedPair = value.pair
             self.held = nil
             self.ending = nil
         }

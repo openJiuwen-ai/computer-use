@@ -9,6 +9,50 @@ import ApplicationServices
         let window: CGWindowID
     }
     private var pending: [String: [CGWindowID: NativeProcessIdentity]] = [:]
+    struct IsolatedHint {
+        let input: Input
+        let document: AXUIElement
+        let point: CGPoint
+        var deferredAutomaticSample = false
+    }
+    private var isolated = [String: IsolatedHint]()
+
+    func recordIsolated(_ input: Input, scope: String, document: AXUIElement, point: CGPoint) {
+        isolated[scope] = IsolatedHint(input: input, document: document, point: point)
+    }
+
+    func observeIsolated(_ scope: String, preserveRefresh: Bool, target: () -> Input?, sample: (IsolatedHint) -> Outcome) {
+        guard let hint = isolated[scope], !(preserveRefresh && hint.deferredAutomaticSample),
+              let current = target(), current.window == hint.input.window, current.process == hint.input.process else { return }
+        if sample(hint) == .deferred, preserveRefresh {
+            // The automatic suffix could not query. Keep one opportunity for the next explicit read.
+            isolated[scope]?.deferredAutomaticSample = true
+        } else {
+            isolated.removeValue(forKey: scope)
+        }
+    }
+
+    /// A foreground Chromium renderer can publish its AX tree after this application-local hit.
+    /// Fresh content is acquired from the original window once the query returns.
+    static func queryIsolated(_ hint: IsolatedHint, deadline: TimeInterval, clock: () -> TimeInterval) -> Outcome {
+        let pid = hint.input.process.pid
+        guard !Task.isCancelled, deadline - clock() > minimumBudget else { return .deferred }
+        guard BackgroundEvents.accessibilityProcessID(hint.document) == pid else { return .inapplicable }
+        let cutoff = min(deadline, clock() + 0.025)
+        guard let response = try? AXMessaging.read(hint.document, until: cutoff, {
+            AXAccess.read(hint.document, "ChromeAXNodeId")
+        }) else { return .deferred }
+        if case .unavailable = response { return .deferred }
+        guard NativeProviderTextValueEvidence.nodeID(response.value as? String) != nil else { return .inapplicable }
+        guard BackgroundEvents.inputWindow(at: hint.point) == hint.input.window,
+              deadline - clock() > minimumBudget else { return .deferred }
+        let app = AXUIElementCreateApplication(pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.025) == .success else { return .deferred }
+        let hit = NativeInputWindowQuery.pointHit(at: hint.point, in: app)
+        // Each caller collects from its original window. The optional hit alone never confirms the app outcome.
+        return hit.status == .success ? .queried : .deferred
+    }
+
     let recentPaste = NativeRecentWindowPaste()
 
     func record(_ input: Input, scope: String) {
@@ -27,6 +71,7 @@ import ApplicationServices
 
     func retire(_ scope: String) {
         pending.removeValue(forKey: scope)
+        isolated.removeValue(forKey: scope)
         recentPaste.retire(scope)
     }
 

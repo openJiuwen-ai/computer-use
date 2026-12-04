@@ -20,7 +20,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
-from .instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .instructions import CODE_DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION, tool_description
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
@@ -53,10 +53,11 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
+    def __init__(self, *, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME, agent_account=None):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
+        self.agent_account = agent_account
         self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
@@ -77,7 +78,7 @@ class ComputerUseServer:
                 types.Tool(
                     name="computer_use",
                     _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
-                    description=DESCRIPTION,
+                    description=tool_description(self.agent_account),
                     inputSchema=dict(
                         type="object",
                         properties=dict(
@@ -192,6 +193,7 @@ class ComputerUseServer:
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
                 allow_global_input=self.allow_global_input,
+                agent_account=self.agent_account,
                 banner=self._banner,
             )
             self.session.preview_stream = self.preview
@@ -227,8 +229,10 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
-    host = ComputerUseServer(allow_global_input=allow_global_input, agent_display_name=agent_display_name)
+async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME, agent_account=None):
+    host = ComputerUseServer(
+        allow_global_input=allow_global_input, agent_display_name=agent_display_name, agent_account=agent_account,
+    )
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -244,6 +248,7 @@ async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISP
 
 def cli(argv=None):
     parser = argparse.ArgumentParser(description="Computer Use stdio MCP host")
+    parser.add_argument("--agent-account", help="Expose agent_computer for this separate macOS local account")
     parser.add_argument(
         "--allow-global-input",
         action=argparse.BooleanOptionalAction,
@@ -308,7 +313,8 @@ def cli(argv=None):
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name))
+    options = {"agent_account": args.agent_account} if args.agent_account is not None else {}
+    asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name, **options))
 
 
 if __name__ == "__main__":

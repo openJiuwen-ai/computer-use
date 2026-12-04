@@ -13,7 +13,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
-from computer_use.session.operations import cancellation_scope, operation
+from computer_use.errors import ComputerUseError
+from computer_use.session.operations import cancellation_scope, computer_name, current_operation_controller, operation
 
 _executor = ContextVar("computer_use_executor", default=None)
 _cancellation = ContextVar("computer_use_cancellation", default=None)
@@ -101,6 +102,7 @@ class SessionExecutor:
         self._resources = {}
         self.preview_targets = None
         self._held_drags = {}
+        self.before_operation = None  # optional host admission, outside the native operation budget
         self._resource_cleanup = asyncio.Lock()
         self._early_activity_reports = {}
         _executors.add(self)
@@ -195,6 +197,9 @@ class SessionExecutor:
     def register(self, controller):
         if self._closed or self._closing:
             raise RuntimeError("Computer session is closed")
+        # The session executor owns all handles derived from this controller.
+        # pylint: disable-next=protected-access
+        controller._executor = self
         transport = getattr(controller, "transport", None)
         if self.preview_targets is not None and hasattr(transport, "configure_preview"):
             transport.preview_targets = self.preview_targets
@@ -347,7 +352,8 @@ class SessionExecutor:
                 failure.update(driverGeneration=identity[0], driverSession=identity[1])
             reports.append(failure)
 
-    async def drain(self, cancellation):
+    @staticmethod
+    async def drain(cancellation):
         await cancellation.drain()
 
     async def aclose(self):
@@ -406,6 +412,11 @@ class SessionExecutor:
         finally:
             self.close_if_owned()
 
+    async def retire_client(self, controller):
+        """Release one generation without disposing its executor or other desktops."""
+        async with self._resource_cleanup:
+            await self._close_resource(controller)
+
     def close_if_owned(self):
         if not self._external:
             self.close()
@@ -423,17 +434,42 @@ class SessionExecutor:
         self._closed = True
 
 
+@contextmanager
+def _bound_call(handle, *, asynchronous):
+    # Bind delivery callbacks and cancellation to the controller that owns this handle.
+    # pylint: disable-next=protected-access
+    controller = handle._controller
+    if getattr(controller, "_sdk_closed", False):
+        raise RuntimeError("Computer session is closed")
+    token = current_operation_controller.set(controller)
+    pending = getattr(controller, "_isolated_calls", None)
+    task = asyncio.current_task() if asynchronous and pending is not None else None
+    if task is not None:
+        pending.add(task)
+    try:
+        yield
+    except ComputerUseError as error:
+        error.desktop = computer_name(controller)
+        raise
+    finally:
+        if task is not None:
+            pending.discard(task)
+        current_operation_controller.reset(token)
+
+
 def synchronous(function):
     """A public method returns a value, never a coroutine or a Future."""
 
     @wraps(function)
     def invoke(self, *args, **kwargs):
         async def invoke_method():
-            # This decorator implements the handle method on its owning controller.
-            # pylint: disable-next=protected-access
-            if getattr(self._controller, "_sdk_closed", False):
-                raise RuntimeError("Computer session is closed")
-            return await function(self, *args, **kwargs)
+            with _bound_call(self, asynchronous=True):
+                # The decorator runs on the handle's owning executor and controller.
+                # pylint: disable=protected-access
+                before = getattr(self._executor, "before_operation", None)
+                if before is not None:
+                    await before(self._controller)
+                return await function(self, *args, **kwargs)
 
         # Dispatch the decorated handle through its bound executor.
         # pylint: disable-next=protected-access
@@ -446,11 +482,8 @@ def on_session(function):
     @wraps(function)
     def invoke(self, *args, **kwargs):
         def call():
-            # This decorator implements the handle method on its owning controller.
-            # pylint: disable-next=protected-access
-            if getattr(self._controller, "_sdk_closed", False):
-                raise RuntimeError("Computer session is closed")
-            return function(self, *args, **kwargs)
+            with _bound_call(self, asynchronous=False):
+                return function(self, *args, **kwargs)
 
         # Dispatch the decorated handle through its bound executor.
         # pylint: disable-next=protected-access

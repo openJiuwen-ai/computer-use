@@ -2,24 +2,21 @@
 
 import asyncio
 import json
+from itertools import chain
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use_mcp import desktop_activity as activity
 from mcp.types import CallToolResult, TextContent
 
-from computer_use_agent import AgentConfig, ComputerUseToolkit, activity, create_agent
+from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
 
 from .conftest import answer, tool_call
 
 
 def _images(request):
-    return [
-        block
-        for message in request["messages"]
-        if isinstance(message["content"], list)
-        for block in message["content"]
-        if block.get("type") == "image_url"
-    ]
+    content = (message["content"] for message in request["messages"] if isinstance(message["content"], list))
+    return [block for block in chain.from_iterable(content) if block.get("type") == "image_url"]
 
 
 def test_agent_elides_only_superseded_screenshots_between_tool_calls(model_server, tmp_path):
@@ -102,6 +99,22 @@ raise error
 
 def _mcp_text(*texts, is_error=False):
     return CallToolResult(isError=is_error, content=[TextContent(type="text", text=text) for text in texts])
+
+
+def test_history_compacts_identical_trees_only_within_the_original_desktop():
+    from openjiuwen.core.foundation.llm.schema.message import ToolMessage
+
+    from computer_use_agent.history import compact_observations, remember_observations
+
+    history = []
+    for desktop in ("computer", "agent_computer", "computer"):
+        tree = f'[{desktop}] Window 0, App: "Editor"\nTree: full\n1 text field: Hello'
+        message = ToolMessage(tool_call_id=str(len(history)), content=tree)
+        remember_observations(message, {"content": [{"type": "text", "text": tree}]})
+        history.append(message)
+    assert compact_observations(history)
+    assert "Hello" not in history[0].content
+    assert "Hello" in history[1].content and "Hello" in history[2].content
 
 
 def test_agent_keeps_distinct_tree_baselines_and_diffs(model_server, tmp_path):
@@ -218,7 +231,7 @@ def test_pause_refreshes_after_user_activity_without_dispatching_stale_code(monk
 
 def test_pause_timeout_leaves_code_unsent(monkeypatch):
     monkeypatch.setattr("computer_use_agent.toolkit.build_idle_probe", lambda: lambda: 0.2)
-    monkeypatch.setattr(activity, "_MAX_WAIT", 0.0)
+    monkeypatch.setattr(activity, "MAX_WAIT_SECONDS", 0.0)
 
     async def run():
         async with ComputerUseToolkit(AgentConfig(pause_on_user_input=True)) as toolkit:

@@ -206,15 +206,8 @@ def bundle_wheel_backend(root: Path, output: Path, platform_tag: str) -> None:
         driver = build_windows(root)
         destination = output / driver.parent.relative_to(root)
         destination.mkdir(parents=True, exist_ok=True)
-        paths = [
-            Path(shutil.copy2(driver.parent / name, destination / name))
-            for name in (
-                driver.name,
-                "computer-use-capture.exe",
-                "computer-use-child-session.exe",
-                "Interop.NativeUIA.dll",
-            )
-        ]
+        names = (driver.name, "computer-use-capture.exe", "computer-use-child-session.exe", "Interop.NativeUIA.dll")
+        paths = [Path(shutil.copy2(driver.parent / name, destination / name)) for name in names]
     else:
         destination = output / LINUX_RUNTIME
         stage_linux_runtime(root, destination)
@@ -459,10 +452,14 @@ def build_windows(root=None):
     return output
 
 
-def read_permissions(request=False, root=None, timeout=None, *, protocol_version=NATIVE_PROTOCOL_VERSION):
+def read_permissions(
+    request=False, root=None, timeout=None, *, protocol_version=NATIVE_PROTOCOL_VERSION, request_screen_capture=False,
+):
     _protocol_version(protocol_version)
     native = native_driver(root=root)
     executable = Path(native["command"])
+    if request_screen_capture and (sys.platform != "darwin" or not executable.match("*.app/Contents/MacOS/*")):
+        raise ValueError("请在 macOS 独立桌面 B 的终端中用 Jiuwen CUA 应用申请屏幕录制权限。")
     if sys.platform == "darwin" and executable.match("*.app/Contents/MacOS/*"):
         from computer_use.native.macos_app import open_permission_guide
         from computer_use.native.macos_app import read_permissions as read_mac_permissions
@@ -470,7 +467,7 @@ def read_permissions(request=False, root=None, timeout=None, *, protocol_version
         if not executable.is_file():
             raise RuntimeError("Jiuwen CUA 尚未构建，请先运行 computer-use-build。")
         bundle = executable.parents[2]
-        status = read_mac_permissions(bundle, timeout=timeout)
+        status = read_mac_permissions(bundle, timeout=timeout, request_screen_capture=request_screen_capture)
         if request and not permission_state(status, "darwin")[0]:
             open_permission_guide(bundle, timeout=timeout)
         return status
@@ -513,7 +510,12 @@ def permissions(argv=None):
     parser = argparse.ArgumentParser(
         description="在目标电脑的图形桌面会话检查权限。--request 为 macOS 独立应用打开授权引导。"
     )
-    parser.add_argument("--request", action="store_true")
+    consent = parser.add_mutually_exclusive_group()
+    consent.add_argument("--request", action="store_true")
+    consent.add_argument(
+        "--request-screen-capture", action="store_true",
+        help="在 macOS 独立桌面 B 中，由签名的 Jiuwen CUA 应用向系统申请屏幕录制权限。",
+    )
     parser.add_argument(
         "--protocol-version",
         type=int,
@@ -526,7 +528,9 @@ def permissions(argv=None):
         ),
     )
     args = parser.parse_args(argv)
-    status = read_permissions(args.request, protocol_version=args.protocol_version)
+    status = read_permissions(
+        args.request, protocol_version=args.protocol_version, request_screen_capture=args.request_screen_capture,
+    )
     report(json.dumps(status, ensure_ascii=False, separators=(",", ":")))
     ready, missing = permission_state(status)
     if not ready:
@@ -560,6 +564,8 @@ def permissions(argv=None):
             if args.request
             else "运行 computer-use-permissions --request 打开授权引导。"
         )
+        if args.request_screen_capture:
+            message = "请在 B 完成系统授权，然后重新启动 agent_computer，并运行 computer-use-permissions 检查。"
         _LOG.warning("Jiuwen CUA 缺少%s权限。%s", "、".join(groups), message)
         bundle = executable.parents[2]
         _LOG.warning("列表里如果没有 Jiuwen CUA，请拖入应用，或点＋后按 ⇧⌘G 粘贴此路径。\n%s", bundle)

@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en" translate="no">
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>__PROBE_TITLE__</title>
+<style>
+  body { font: 18px system-ui; margin: 40px; }
+  button { font: inherit; padding: 12px; }
+  #actions { display: flex; gap: 70px; margin: 28px 0; }
+  #actions button { width: 160px; height: 100px; }
+</style>
+<h1>Shipping desk</h1>
+<button id="choose" aria-expanded="false" aria-haspopup="menu">Delivery options</button>
+<div id="options" role="menu" aria-label="Service options" hidden>
+  <button id="express" role="menuitem">Express shipping</button>
+</div>
+<div id="actions">
+  <button id="parcel" draggable="true">Parcel seven</button><button id="dock">Dispatch bay</button>
+  <button id="overlay" hidden>Returns bay</button>
+</div>
+<label>Probe result <input id="effects" readonly size="65"></label>
+<script>
+  const node = id => document.getElementById(id);
+  const state = { opened: 0, selected: 0, start: 0, drop: 0, end: 0 };
+  const coverDrop = __COVER_DROP__;
+  const pointerDrag = __POINTER_DRAG__;
+  if (coverDrop) state.wrongDrop = 0;
+  let sequence = 0;
+  if (__DELAY_DRAG__) node("parcel").addEventListener("pointerdown", () => {
+    // Simulate one busy renderer task after it receives the physical press.
+    const began = performance.now();
+    while (performance.now() - began < 650) {}
+    state.busyDurationMs = Math.round(performance.now() - began);
+  }, {once: true});
+
+  function report(event, kind, facts) {
+    node("effects").value = JSON.stringify(state);
+    const row = {
+      sequence: ++sequence, time: performance.now(), timeOrigin: performance.timeOrigin, state: {...state},
+      eventTime: event?.timeStamp, epochMs: performance.timeOrigin + performance.now(),
+      event: typeof kind === "string" ? kind : event?.type ?? "ready", target: event?.target.id,
+      trusted: event?.isTrusted, screen: event && [event.screenX, event.screenY],
+      dropEffect: event?.dataTransfer?.dropEffect
+    };
+    if (coverDrop) {
+      const bounds = node("dock").getBoundingClientRect();
+      row.dockConnected = node("dock").isConnected;
+      row.atDockCenter = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)?.id;
+    }
+    if (facts) Object.assign(row, facts);
+    fetch("./evidence", {method: "POST", body: JSON.stringify(row), keepalive: true});
+  }
+  node("choose").onclick = event => {
+    state.opened++;
+    node("options").hidden = false;
+    node("choose").setAttribute("aria-expanded", "true");
+    report(event);
+  };
+  node("express").onclick = event => {
+    state.selected++;
+    node("options").hidden = true;
+    node("choose").setAttribute("aria-expanded", "false");
+    report(event);
+  };
+  node("parcel").ondragstart = event => {
+    event.dataTransfer.setData("text/plain", "parcel-seven");
+    state.start++;
+    report(event);
+  };
+  for (const id of ["dock", "overlay"]) {
+    node(id).ondragover = event => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; };
+    node(id).ondrop = event => {
+      event.preventDefault();
+      if (event.dataTransfer.getData("text/plain") === "parcel-seven") {
+        if (id === "dock") state.drop++;
+        else state.wrongDrop++;
+      }
+      report(event);
+    };
+  }
+  function coverDock(event) {
+    const bounds = node("dock").getBoundingClientRect();
+    const overlay = node("overlay");
+    Object.assign(overlay.style, {position: "fixed", left: bounds.left + "px", top: bounds.top + "px",
+                                  width: bounds.width + "px", height: bounds.height + "px", zIndex: 1});
+    overlay.hidden = false;
+    state.covering = document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)?.id;
+    report(event, "coverShown");
+  }
+  if (coverDrop && !pointerDrag) document.addEventListener("dragover", coverDock, {once: true, capture: true});
+  if (coverDrop) {
+    for (const type of ["dragenter", "dragover"]) document.addEventListener(type, report);
+  }
+  node("parcel").ondragend = event => { state.end++; report(event); };
+  if (pointerDrag) {
+    const parcel = node("parcel");
+    parcel.draggable = false;
+    parcel.style.userSelect = "none";
+    let origin, pressScreen;
+    if (coverDrop) document.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.preventDefault(); report(event, "ignoredEscape"); }
+    });
+    parcel.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      origin = [event.clientX, event.clientY];
+      pressScreen = [event.screenX, event.screenY];
+      parcel.setPointerCapture(event.pointerId);
+    });
+    parcel.addEventListener("pointermove", event => {
+      if (!origin || state.start || Math.hypot(event.clientX - origin[0], event.clientY - origin[1]) < 4) return;
+      state.start++;
+      report(event, "pointerDragStart");
+      if (coverDrop) coverDock(event);
+    });
+    parcel.addEventListener("pointerup", event => {
+      if (!origin || !state.start) return;
+      const facts = {sourceAtPress: document.elementFromPoint(...origin)?.id, sourceConnected: parcel.isConnected,
+                     pressScreen, releaseClient: [event.clientX, event.clientY]};
+      origin = undefined;
+      state.pointerDestination = document.elementFromPoint(event.clientX, event.clientY)?.id;
+      if (state.pointerDestination === "dock") state.drop++;
+      if (state.pointerDestination === "overlay") state.wrongDrop++;
+      state.end++;
+      report(event, "pointerCommit", facts);
+    });
+  }
+  for (const type of ["pointerdown", "pointerup"]) document.addEventListener(type, report, true);
+  report();
+</script>
+</html>

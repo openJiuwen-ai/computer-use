@@ -66,7 +66,7 @@ def format_failure(failure: Mapping[str, Any], method: str | None = None) -> str
             effects = [
                 f"{effect['stage']}/{effect['device']}={effect['state']}"
                 for effect in actual.get("effects", ())
-                if effect["transport"] == "globalHID"
+                if effect["transport"] in ("globalHID", "sessionEvent")
             ]
             if effects:
                 lines.append("Global input: " + "; ".join(effects))

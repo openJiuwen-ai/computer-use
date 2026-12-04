@@ -81,6 +81,7 @@ import ApplicationServices
     func captureWindow(
         _ app: NSRunningApplication, target: AXUIElement? = nil, nativeTarget: WindowMapping? = nil,
         maxDimension: Int? = nil, declaredWindowID: CGWindowID? = nil, maximumAttempts: Int? = nil,
+        requestedPixels: Bool = false,
         validateWindowScope: @MainActor () throws -> Void,
         validateDelivery: @MainActor (WindowMapping, @MainActor () throws -> Void) throws -> Void
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
@@ -96,7 +97,7 @@ import ApplicationServices
         if !pickerOnly {
             let metric = RequestDiagnostics.metrics?.start(.capturePermissionPreflight)
             defer { metric?.end() }
-            guard CGPreflightScreenCaptureAccess() else {
+            guard try NativeIsolatedDesktop.mayEnumerateForCapture(requested: requestedPixels) else {
                 throw DriverError(
                     "screen recording permission denied", code: .desktopUnavailable, captureAccessUnavailable: true)
             }
@@ -248,7 +249,9 @@ import ApplicationServices
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureEnumeration)
             defer { metric?.end() }
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            content = try await NativeIsolatedDesktop.capture("window enumeration") {
+                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            }
         }
         try RequestDiagnostics.checkObservationBudget()
         var windows = content.windows.filter {
@@ -368,10 +371,10 @@ import ApplicationServices
                 diagnose(["kind": "window_capture_join", "phase": "joined", "window": mapping.id,
                           "outcome": outcome, "durationMs": (ProcessInfo.processInfo.systemUptime - began) * 1000])
             }
-            // Both branches consume this same fresh SCWindow on MainActor.
-            // They share no pixels/filter result, and their intervals overlap:
-            // captureJoin is elapsed time; sharing + pixels must not be summed.
-            image = try await WindowCaptureJoin.run(check: {
+            // Any shared-desktop indicator and the screenshot observe the same fresh SCWindow.
+            // The dedicated login already owns its Screen Sharing session. Its explicit
+            // screenshot needs only the one-shot ScreenCaptureKit result.
+            image = try await WindowCaptureJoin.run(retainWindowIndicator: !NativeIsolatedDesktop.isConfigured, check: {
                 try self.sharing?.checkAvailable()
             }, include: {
                 let metric = RequestDiagnostics.metrics?.start(.captureSharing)
@@ -398,8 +401,10 @@ import ApplicationServices
                     diagnose(["kind": "window_capture_join", "phase": "pixelsEnded", "window": mapping.id,
                               "uptime": ProcessInfo.processInfo.systemUptime, "outcome": outcome])
                 }
-                let pixels = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+                let pixels = try await NativeIsolatedDesktop.capture("window screenshot") {
+                    try await SCScreenshotManager.captureImage(
+                        contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+                }
                 outcome = "ok"
                 return pixels
             })

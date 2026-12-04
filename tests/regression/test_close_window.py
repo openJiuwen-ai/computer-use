@@ -18,7 +18,6 @@ from computer_use.interaction.write.engine import Engine
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.observation import WriteWithObservation
 from computer_use.interaction.write.request.passes.resolve_window_close import create
-from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.native.contracts import (
     Binding,
     Channel,
@@ -186,7 +185,7 @@ def test_close_resolves_current_a_proxy_but_retains_window_receipt_and_observati
     assert plan.request is request and request.target.node is None
     assert plan.target == replace(ROOT, node="hidden-close") and plan.mechanism == Intent("click")
     controller.engine.execute = AsyncMock(return_value={"status": "dispatched", "detail": "click sent"})
-    receipt = asyncio.run(ExecuteNativeWrite(controller).arun(plan, Control()))
+    receipt = asyncio.run(controller.pipeline.write.execute_native.arun(plan, Control()))
     assert controller.engine.execute.await_args.args == (Intent("click"), plan.target)
     assert receipt["intent"] == "closeWindow" and receipt["target"] == "Window 0"
 

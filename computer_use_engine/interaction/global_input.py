@@ -94,7 +94,7 @@ def input_parameters(request, points):
     return parameters
 
 
-def global_impact(port, step=None, error=None, *, entered=False, window_click=False):
+def global_impact(port, step=None, error=None, *, entered=False, foreground_requested=False):
     """Keep actual native effects and uncertainty without inventing a selected route."""
     actual = asdict(step.impact) if step is not None and step.impact is not None else None
     if actual is not None:
@@ -116,7 +116,7 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
                 "route": "global_input",
                 "declared_global_input": "yes",
                 "preparation_potential": None,
-                "foreground_requested": window_click,
+                "foreground_requested": foreground_requested,
                 "preparation_only": False,
                 "preparation": step.preparation if step is not None else None,
                 "dispatch": dispatch,
@@ -127,6 +127,74 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
         if entered
         else (),
     }
+
+
+def empty_text_input(intent):
+    return intent.kind in ("insert", "paste") and intent.parameters["text"] == ""
+
+
+async def execute_global_receipt(port, scope, intent, remaining, *, foreground_requested, accepts_confirmed_noop):
+    """Execute one bound foreground primitive and preserve its receipt across failures."""
+    step, entered = None, False
+    receipt = None
+    try:
+        async with port.calls.operation(scope, remaining, intent=intent) as operation:
+            entered = True
+            step = await port.execute_global(operation.token, scope, intent, remaining())
+            confirmed_noop = (
+                step.dispatch == Dispatch.NOT_DISPATCHED and step.confirmation == Confirmation.CONFIRMED
+                and accepts_confirmed_noop(step)
+            )
+            input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
+            if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
+                raise failure(
+                    step.error_code or "execution_unknown",
+                    "Computer",
+                    step.detail,
+                    step.dispatch,
+                    step.preparation,
+                )
+            receipt = {
+                "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
+                "detail": step.detail,
+                "target": "Computer",
+                "intent": intent.kind,
+                "impact": global_impact(port, step, entered=True, foreground_requested=foreground_requested),
+            }
+    except asyncio.CancelledError as caught:
+        caught.impact = global_impact(port, step, caught, entered=entered, foreground_requested=foreground_requested)
+        if receipt is not None:
+            publish_cancelled_action(caught, freeze_result(receipt))
+        raise
+    except BaseException as caught:
+        # Never replay: a lost or partial receipt may already have changed
+        # the desktop. Cleanup errors also retain known dispatch evidence.
+        if isinstance(caught, ComputerUseError):
+            error = caught
+            if step is not None:
+                error.effect = failure(
+                    error.code, error.target, error.detail, step.dispatch, step.preparation, error.effect
+                ).effect
+        else:
+            error = failure(
+                "execution_unknown" if entered else "execution_failed",
+                "Computer",
+                str(caught),
+                step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
+                step.preparation if step is not None else (),
+            )
+        error.impact = global_impact(port, step, error, entered=entered, foreground_requested=foreground_requested)
+        if receipt is not None and port.calls.retired:
+            # Finish can fail independently of the completed native unit.
+            error.action_receipt = freeze_result(receipt)
+            error.scope_cleanup = "unknown"
+        # The execution boundary supplies the public-method name for error formatting.
+        # pylint: disable-next=protected-access
+        error._method = intent.kind
+        if error is caught:
+            raise
+        raise error from caught
+    return receipt
 
 
 class GlobalInput(Node):
@@ -150,73 +218,12 @@ class GlobalInput(Node):
     async def _primitive(self, request, scope, remaining):
         port = self.controller.port
         parameters = await global_parameters(port, request, remaining)
-        window_click = "windowPoint" in parameters
         intent = Intent(request.intent.kind, parameters, global_input=True)
-        step, entered = None, False
-        receipt = None
-        try:
-            async with port.calls.operation(scope, remaining, intent=intent) as operation:
-                entered = True
-                step = await port.execute_global(operation.token, scope, intent, remaining())
-                confirmed_noop = (
-                    intent.kind in ("insert", "paste")
-                    and intent.parameters["text"] == ""
-                    and step.dispatch == Dispatch.NOT_DISPATCHED
-                    and step.confirmation == Confirmation.CONFIRMED
-                ) or (
-                    intent.kind == "drag_end"
-                    and step.dispatch == Dispatch.NOT_DISPATCHED
-                    and step.confirmation == Confirmation.CONFIRMED
-                )
-                input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
-                if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
-                    raise failure(
-                        step.error_code or "execution_unknown",
-                        "Computer",
-                        step.detail,
-                        step.dispatch,
-                        step.preparation,
-                    )
-                receipt = {
-                    "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
-                    "detail": step.detail,
-                    "target": "Computer",
-                    "intent": intent.kind,
-                    "impact": global_impact(port, step, entered=True, window_click=window_click),
-                }
-        except asyncio.CancelledError as caught:
-            caught.impact = global_impact(port, step, caught, entered=entered, window_click=window_click)
-            if receipt is not None:
-                publish_cancelled_action(caught, freeze_result(receipt))
-            raise
-        except BaseException as caught:
-            # Never replay: a lost or partial receipt may already have changed
-            # the desktop. Cleanup errors also retain known dispatch evidence.
-            if isinstance(caught, ComputerUseError):
-                error = caught
-                if step is not None:
-                    error.effect = failure(
-                        error.code, error.target, error.detail, step.dispatch, step.preparation, error.effect
-                    ).effect
-            else:
-                error = failure(
-                    "execution_unknown" if entered else "execution_failed",
-                    "Computer",
-                    str(caught),
-                    step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
-                    step.preparation if step is not None else (),
-                )
-            error.impact = global_impact(port, step, error, entered=entered, window_click=window_click)
-            if receipt is not None and port.calls.retired:
-                # Finish can fail independently of the completed native unit.
-                error.action_receipt = freeze_result(receipt)
-                error.scope_cleanup = "unknown"
-            # The execution boundary supplies the public-method name for error formatting.
-            # pylint: disable-next=protected-access
-            error._method = intent.kind
-            if error is caught:
-                raise
-            raise error from caught
+        receipt = await execute_global_receipt(
+            port, scope, intent, remaining,
+            foreground_requested="windowPoint" in parameters,
+            accepts_confirmed_noop=lambda _: empty_text_input(intent) or intent.kind == "drag_end",
+        )
         try:
             action_completed(receipt)
             # The global route uses the session-owned result constructor without object routing.
