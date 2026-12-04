@@ -280,7 +280,13 @@ def _encode_message(message, protocol, *, observation_json=None, canonical_pipel
         if observation_json is not None:
             event = message["diagnostic"]
             message = {**message, "diagnostic": {**event, "result": loads(observation_json)}}
-        payload = dumps(message).encode("utf-8", "backslashreplace")
+        if isinstance(message, dict) and "structuredContent" in message:
+            # Acceptance binds the exact JSON inputs. The display formatter
+            # renders 1.0 as 1 and -0.0 as 0, changing a verified input digest.
+            serialized = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        else:
+            serialized = dumps(message)
+        payload = serialized.encode("utf-8", "backslashreplace")
         return _message_size(len(payload)) + payload
     header, result = observation
     return b"".join((_message_size(len(header) + len(result)), header, result))

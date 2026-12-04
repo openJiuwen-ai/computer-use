@@ -9,16 +9,30 @@ import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
+
+from rich.console import Console
 
 from computer_use_agent.cli.config import initialize, load
 from computer_use_agent.cli.input import MessageInput
 from computer_use_agent.cli.journal import Journal
 from computer_use_agent.cli.main import main
 from computer_use_agent.cli.terminal import Terminal
-from rich.console import Console
 
 from .conftest import answer, tool_call
+
+
+def _cli_command(config, *args):
+    # A pytest monkeypatch does not cross a process boundary. Invoke the CLI module
+    # normally under the same private home for journals, workspace and Compile.
+    script = (
+        "import runpy, sys\n"
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        "test_home = Path(sys.argv.pop(1))\n"
+        "with patch.object(Path, 'home', return_value=test_home):\n"
+        "    runpy.run_module('computer_use_agent.cli', run_name='__main__', alter_sys=True)\n"
+    )
+    return [sys.executable, "-c", script, str(config.parent), "--config", str(config), *args]
 
 
 def test_cli_configuration_and_overrides(tmp_path, monkeypatch):
@@ -60,6 +74,16 @@ def test_cli_startup_error_uses_stderr(tmp_path, capsys):
     assert str(path) in output.err
 
 
+def test_interactive_cli_starts_with_default_agent_dependencies(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"model": "startup-test", "api_base": "http://127.0.0.1/v1", "api_key": "unused"}))
+    result = subprocess.run(
+        _cli_command(config), input="/exit\n", text=True, capture_output=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "对话 ID" in result.stdout
+
+
 def test_journal_saves_images_and_redacts_secrets(tmp_path):
     import base64
 
@@ -87,10 +111,16 @@ def test_terminal_titles_and_debug_do_not_duplicate_final_answer():
     output = io.StringIO()
     terminal = Terminal(console=Console(file=output, color_system=None))
     terminal.event("tool_call", {"name": "computer_use", "arguments": {"title": "Open form", "code": "secret_code"}})
+    terminal.event("tool_call", {"name": "computer_use", "arguments": {"code": "computer.list_apps()"}})
+    terminal.event("tool_call", {"name": "computer_use", "arguments": {"code": "editor.type_text('private text')"}})
     terminal.chunk(SimpleNamespace(type="llm_output", payload={"content": "Done"}))
     terminal.chunk(SimpleNamespace(type="answer", payload={"content": "Done"}), already_streamed=True)
     terminal.finish()
     assert "Open form" in output.getvalue()
+    assert "列出应用" in output.getvalue()
+    assert "输入文字" in output.getvalue()
+    assert "● computer_use" not in output.getvalue()
+    assert "private text" not in output.getvalue()
     assert "secret_code" not in output.getvalue()
     assert output.getvalue().count("Done") == 1
 
@@ -105,18 +135,23 @@ def test_redirected_multiturn_input():
 
 
 def test_cli_single_task(model_server, tmp_path, monkeypatch, capsys):
-    server = model_server([tool_call("print('cli evidence')"), answer("CLI task complete")])
+    reply = tool_call("print('cli evidence')")
+    reply["tool_calls"][0]["function"]["arguments"] = json.dumps({"code": "print('cli evidence')"})
+    server = model_server([reply, answer("CLI task complete")])
     path = tmp_path / "config.json"
     path.write_text(
         json.dumps(
             {"model": "test-model", "api_key": "test-only", "api_base": server.model().model_client_config.api_base}
         )
     )
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("API_BASE", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     assert asyncio.run(main(["--config", str(path), "--no-desktop-check", "Run the CLI test"])) == 0
-    assert "CLI task complete" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "CLI task complete" in output
+    assert "执行桌面脚本" in output
+    tools = {tool["function"]["name"]: tool["function"] for tool in server.requests[0]["tools"]}
+    assert tools["computer_use"]["parameters"]["required"] == ["code"]
     records = list((tmp_path / ".computer-use/agent/runs").glob("*/events.jsonl"))
     assert len(records) == 1
     assert "cli evidence" in records[0].read_text()
@@ -138,7 +173,6 @@ def test_cli_iteration_limit_reports_failure_after_streamed_output(model_server,
             }
         )
     )
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
         monkeypatch.delenv(key, raising=False)
     result = asyncio.run(main(["--config", str(path), "Execute a tool and report the result"]))
@@ -168,18 +202,18 @@ def test_interactive_commands_preserve_execution_session(model_server, tmp_path,
             }
         )
     )
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL"):
         monkeypatch.delenv(key, raising=False)
     result = subprocess.run(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path)],
-        input="/debug\nInitialize counter\n/normal\nIncrement counter\n/compact\n/new\n/exit\n",
+        _cli_command(path),
+        input="/compile\n/debug\nInitialize counter\n/normal\nIncrement counter\n/compact\n/new\n/exit\n",
         text=True,
         capture_output=True,
         timeout=40,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "No completed desktop task was found for Compile" in result.stdout
     assert "Counter is 8" in result.stdout
     assert "已开始新对话" in result.stdout
     assert "Python 会话保持" in result.stdout
@@ -246,7 +280,7 @@ def test_cli_cancel_does_not_repeat_tool(model_server, tmp_path, monkeypatch):
     for key in ("API_BASE", "OPENAI_BASE_URL", "MODEL_NAME", "OPENAI_MODEL", "MODEL_PROVIDER", "API_KEY", "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
     process = subprocess.Popen(
-        [sys.executable, "-m", "computer_use_agent.cli", "--config", str(path), "Wait until cancelled"],
+        _cli_command(path, "Wait until cancelled"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

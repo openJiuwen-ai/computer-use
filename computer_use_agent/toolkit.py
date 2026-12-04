@@ -1,9 +1,9 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -17,6 +17,8 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 from openjiuwen.core.runner.runner import Runner
 
 from .activity import DesktopPause, build_idle_probe
+from .compile.calc import ACCEPTANCE as CALC_ACCEPTANCE
+from .compile.compiler import Compiler, describe_result
 from .config import AgentConfig
 from .connection import McpConnection
 from .prompt import system_prompt
@@ -75,12 +77,12 @@ def _gui_disturbance_cost(receipts):
 
 logger = logging.getLogger(__name__)
 
-ROUTE_TASK_DESCRIPTION = """Rank every known way to accomplish a task — registered app API routes, shell CLI
+ROUTE_TASK_DESCRIPTION = """For tasks outside the offered compiled methods, rank registered app API routes, shell CLI
 routes, and direct GUI operation — by learned success rate, expected time and cost, then act on the best
 eligible path. Call this before manipulating the UI when the task might be achievable through an API or shell
 route. It executes the chosen registered path itself and reports the outcome. If it chooses gui://fallback,
-no GUI task has been executed; continue with computer_use. If the decision is refuse, explain the reason and ask
-the user instead of forcing operations. Pass subtasks to split the task into independently routed subtasks.
+use a matching offered run_compiled method or continue with computer_use. If the decision is refuse,
+explain the reason and ask the user. Pass subtasks to split the task into independently routed subtasks.
 Pass choose to execute a specific path id from the returned candidate list (eligibility rules still apply).
 Never retry a route whose effect is unknown."""
 
@@ -116,7 +118,7 @@ class DesktopTool(Tool):
 class ComputerUseToolkit:
     """Pass tools to create_deep_agent; retain the toolkit for the conversation."""
 
-    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None):
+    def __init__(self, config: AgentConfig | None = None, *, on_event=None, stderr=None, compile_task=None):
         self.id = uuid4().hex
         self.config = config or AgentConfig()
         self.connection = McpConnection(self.config.mcp_config(), stderr=stderr)
@@ -126,6 +128,16 @@ class ComputerUseToolkit:
         self._desktop_check_lock = asyncio.Lock()
         self._pause = DesktopPause(build_idle_probe()) if self.config.pause_on_user_input else None
         self._route_depth = 0
+        self._compile_task = compile_task
+        self.compiler = (
+            Compiler(
+                Path(self.config.compile_dir or Path.home() / ".computer-use" / "agent" / "compile"),
+                self._run_program_code,
+                self.emit,
+            )
+            if self.config.compile_enabled
+            else None
+        )
         self.routing = self._build_router()
         self.tools = [
             DesktopTool(
@@ -166,6 +178,51 @@ class ComputerUseToolkit:
                     required=["task"],
                 )
             )
+        if self.compiler is not None:
+            self.tools.append(
+                DesktopTool(
+                    self,
+                    name="run_compiled",
+                    description="Run an offered compiled method for the user's task or one of its steps.",
+                    properties={
+                        "program_id": {"type": "string", "description": "Program ID from the offered catalog."},
+                        "parameters": {
+                            "type": "object",
+                            "description": "Use the offered input schema. Supply {} for a function without inputs.",
+                        },
+                        "reply_language": {
+                            "type": "string",
+                            "enum": ["zh", "en"],
+                            "description": "Language for the verified Calc reply when scope is whole_task.",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["subtask", "whole_task"],
+                            "description": (
+                                "whole_task can deliver the verified answer directly. Choose subtask when more work "
+                                "remains. With no scope the model receives the result and continues."
+                            ),
+                        },
+                    },
+                    required=["program_id", "parameters"],
+                )
+            )
+            if self._compile_task is not None:
+                self.tools.append(
+                    DesktopTool(
+                        self,
+                        name="compile_task",
+                        description=(
+                            "On explicit request, compile the last completed desktop task or a specified part. "
+                            "The compiler receives the user's request directly. "
+                            "To revise a method, pass its offered program_id."
+                        ),
+                        properties={
+                            "program_id": {"type": "string", "description": "Existing method or draft to revise."},
+                        },
+                        required=[],
+                    )
+                )
 
     def _build_router(self) -> Router | None:
         routing = self.config.routing
@@ -235,7 +292,64 @@ class ComputerUseToolkit:
                     self.emit("desktop_check_failed", {"error": detail[-1000:] or "Application catalogue unavailable."})
             self._desktop_checked = True
 
-    async def call(self, name, inputs):
+    async def call(self, name, inputs, *, _program=False):
+        if name == "compile_task":
+            self.emit("tool_call", {"name": name, "arguments": inputs})
+            source = self.compiler.turn.get() if self.compiler is not None else None
+            chinese = source is not None and any("\u4e00" <= char <= "\u9fff" for char in source.query)
+            try:
+                if source is None or not source.can_compile or self._compile_task is None:
+                    raise ValueError("No completed desktop task was found in this conversation")
+                result = await self._compile_task(
+                    conversation_id=source.conversation_id,
+                    program_id=inputs.get("program_id"),
+                    instruction=source.query,
+                )
+                text = describe_result(result, chinese=chinese)
+                success = True
+            except (OSError, ValueError, RuntimeError) as error:
+                success, text = False, str(error)
+            self.emit(
+                "tool_result",
+                {
+                    "name": name,
+                    "result": {
+                        "isError": not success,
+                        "content": [{"type": "text", "text": text}],
+                    },
+                },
+            )
+            return ToolOutput(success=success, data={"content": text}, error=None if success else text)
+        if name == "run_compiled":
+            self.emit("tool_call", {"name": name, "arguments": inputs})
+            source = self.compiler.turn.get() if self.compiler is not None else None
+            result = await self._run_offered(source, inputs["program_id"], inputs["parameters"])
+            success = result["status"] == "succeeded"
+            text = result["detail"]
+            answer = None
+            if success and "value" in result:
+                value = result["value"]
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            if "publication" in result:
+                chinese = source is not None and any("\u4e00" <= char <= "\u9fff" for char in source.query)
+                text += "\n" + describe_result(result["publication"], chinese=chinese)
+            if success and result.get("definition", {}).get("acceptance") == CALC_ACCEPTANCE:
+                text = "The saved workbook was independently verified. " + text
+                if inputs.get("scope") == "whole_task":
+                    answer = _compiled_answer(result["parameters"], inputs.get("reply_language"))
+            elif success and "value" in result and inputs.get("scope") == "whole_task":
+                answer = text
+            if result["fallback_allowed"]:
+                text += "\nThe program sent no desktop input. Continue with the regular task workflow."
+            elif not success:
+                text += "\nObserve the original target and determine the remaining work before making changes."
+            self.emit(
+                "tool_result",
+                {"name": name, "result": {"isError": not success, "content": [{"type": "text", "text": text}]}},
+            )
+            return ToolOutput(
+                success=success, data={"content": text, "program_result": result, "verified_answer": answer}
+            )
         if name == "route_task":
             self.emit("tool_call", {"name": name, "arguments": inputs})
             output = await self.route_task(inputs)
@@ -258,22 +372,29 @@ class ComputerUseToolkit:
             if advisory is not None:
                 result = {"isError": True, "content": [{"type": "text", "text": advisory}]}
                 self.emit("tool_result", {"name": name, "result": result})
-                return ToolOutput(success=False, data={"content": advisory}, error=advisory)
+                return ToolOutput(
+                    success=False,
+                    data={"content": advisory, "execution_progress": {"completion": "not_started"}},
+                    error=advisory,
+                )
         started = time.monotonic()
         try:
             result = await self.connection.call(name, inputs)
         except asyncio.CancelledError:
             self.emit("tool_cancelled", {"name": name, "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            if not _program:
+                self._record_gui_sample(name, inputs, started, None, ())
             raise
         except Exception as error:
             logger.exception("Computer Use tool transport failed")
             self.emit("tool_error", {"name": name, "error": str(error), "effect": "possible"})
-            self._record_gui_sample(name, inputs, started, None, ())
+            if not _program:
+                self._record_gui_sample(name, inputs, started, None, ())
             raise
         completed = time.monotonic()
         raw = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        self._record_gui_sample(name, inputs, started, result.isError is False, _meta_receipts(raw))
+        if not _program:
+            self._record_gui_sample(name, inputs, started, result.isError is False, _meta_receipts(raw))
         self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
@@ -301,6 +422,42 @@ class ComputerUseToolkit:
             if pause is not None:
                 pause.record_input(started, completed, progress)
         return ToolOutput(success=not result.isError, data=data, error=getattr(converted, "error", None))
+
+    async def _run_program_code(self, title, code):
+        return await self.call("computer_use", {"title": title, "code": code}, _program=True)
+
+    async def run_program(self, program_id, parameters, *, version=None):
+        if self.compiler is None:
+            raise RuntimeError("Compile is disabled")
+        return await self.compiler.run(program_id, parameters, version=version)
+
+    async def _run_offered(self, source, program_id, parameters):
+        if source is None:
+            return await self.run_program(program_id, parameters)
+        entry = next((item for item in source.offered or () if item["program_id"] == program_id), None)
+        if entry is None:
+            return {
+                "status": "refused",
+                "effect": "none",
+                "fallback_allowed": True,
+                "detail": "This method was not found among the matching methods for this request.",
+            }
+        key = (program_id, json.dumps(parameters, sort_keys=True))
+        if key in source.unconfirmed:
+            return {
+                "status": "unconfirmed",
+                "effect": "unknown",
+                "fallback_allowed": False,
+                "detail": "The earlier call with these arguments may have changed the target. Inspect its state.",
+            }
+        result = await self.run_program(program_id, parameters, version=entry.get("version"))
+        if result.get("effect") == "unknown":
+            source.unconfirmed.add(key)
+        if result.get("status") == "succeeded" or result.get("effect") == "unknown":
+            definition = result.get("publication") or result.get("definition") or {}
+            focused_id = definition.get("id") if result.get("publication") else program_id
+            self.compiler.history.discuss(source.conversation_id, focused_id, definition.get("version"))
+        return result
 
     def _record_gui_sample(self, name, inputs, started, success, receipts):
         routing = self.routing
@@ -366,7 +523,16 @@ class ComputerUseToolkit:
                 lines.append(f"  output: {execution.output[:2000]}")
             if execution.status is ExecutionStatus.EFFECT_UNKNOWN:
                 lines.append("  effect unknown: do not retry blindly; observe before deciding")
-        lines.append(f"result: {result.summary or result.plan.reason}")
+        summary = result.summary or result.plan.reason
+        if result.plan.chosen and result.plan.chosen.path.id == GUI_FALLBACK_ID and self.compiler:
+            source = self.compiler.turn.get()
+            if source and source.offered:
+                ids = ", ".join(entry["program_id"] for entry in source.offered)
+                summary = (
+                    f"GUI execution is pending. Use run_compiled if an offered method fits ({ids}), "
+                    "or computer_use for other work."
+                )
+        lines.append(f"result: {summary}")
         success = result.success is True or (result.plan.decision == "execute" and result.success is None)
         return ToolOutput(
             success=success,
@@ -406,6 +572,22 @@ class ComputerUseToolkit:
             if exc_type is None:
                 raise
             logger.exception("Computer Use cleanup failed while handling %s", exc_type.__name__)
+
+
+def _compiled_answer(parameters, language):
+    file = Path(parameters["document"]).name
+    sheet, cells, decimals = parameters["sheet"], parameters["range"], parameters["decimals"]
+    if language == "zh":
+        return (
+            f"已回读 {file}，确认 {sheet} 工作表的 {cells} 已保存为显示 {decimals} 位小数。"
+            "原值和范围外的数字格式均保留。"
+        )
+    if language == "en":
+        return (
+            f"Verified the saved workbook {file}. {sheet}!{cells} displays {decimals} decimal places. "
+            "Cell values and other number formats were preserved."
+        )
+    return None
 
 
 def _route_payload(result):

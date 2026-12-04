@@ -77,3 +77,33 @@ def test_rust_snapshot_preserves_host_bindings_page_scope_and_captured_lookup():
     lookup.release()
     with pytest.raises(LookupFactsUnavailable):
         asyncio.run(lookup.resolve(path, remaining))
+
+
+def test_action_selector_comes_only_from_the_exact_captured_snapshot():
+    from computer_use.session.observed_lookup import ObservedLookupScope, captured_element_selector
+
+    snap = {"binding": TARGET}
+    view = Mock(return_value={"role": "text_area", "identifier": "First Text View"})
+    facts = SimpleNamespace(capture=SimpleNamespace(node_view=view))
+    scope = ObservedLookupScope(TARGET, facts, {"root": snap}, 1, ())
+    state = SimpleNamespace(lookup_captures={scope})
+    assert captured_element_selector(state, snap) == {"role": "text_area", "identifier": "First Text View"}
+    assert captured_element_selector(state, dict(snap)) is None
+    scope.release()
+    assert captured_element_selector(state, snap) is None
+    assert view.call_count == 1
+
+
+def test_capture_links_an_editable_leaf_to_its_immediate_identified_parent():
+    from computer_use.session.observed_lookup import ObservedLookupScope, captured_element_selector
+
+    snap = {"binding": TARGET}
+    parent = {"source": {"ref": "12"}}
+    fields = {
+        "root": {"role": "text_area", "name": "A1", "relations": {"parent": {"targets": ["picker"]}}},
+        "picker": {"role": "combo_box", "identifier": "position", "name": "A1"},
+    }
+    capture = SimpleNamespace(node_view=lambda node, keys: {k: fields[node][k] for k in keys if k in fields[node]})
+    scope = ObservedLookupScope(TARGET, SimpleNamespace(capture=capture), {"root": snap, "picker": parent}, 1, ())
+    result = captured_element_selector(SimpleNamespace(lookup_captures={scope}), snap)
+    assert result["parent"] == {"ref": "12", "identifier": "position", "role": "combo_box"}

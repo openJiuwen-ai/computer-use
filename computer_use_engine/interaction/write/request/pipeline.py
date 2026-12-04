@@ -28,6 +28,7 @@ from computer_use.native.contracts import Binding
 from computer_use.pipeline import Contract, Effect, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
 from computer_use.session.events import observations_before_write, publish_cancelled_action
+from computer_use.session.observed_lookup import captured_element_selector
 
 if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
@@ -62,6 +63,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
         (engine, request) = (self.controller.engine, plan.request)
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
+        selector = captured_element_selector(getattr(request.owner, "_instance", None), request.snapshot)
         intent = plan.mechanism or request.intent
         options: Record = dict(path=request.path, query_timeout_ms=request.query_timeout_ms, _control=control)
         if request.forward_current:
@@ -81,6 +83,8 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
             receipt["intent"] = request.intent.kind
             if label:
                 receipt["target"] = label
+                if selector:
+                    receipt["selector"] = selector
             return receipt
         except (ComputerUseError, asyncio.CancelledError) as error:
             if isinstance(error, ComputerUseError):
