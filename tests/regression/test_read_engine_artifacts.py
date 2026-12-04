@@ -15,7 +15,12 @@ from computer_use_native_tools import backend_artifacts, read_engine_build, sdk_
 ROOT = Path(__file__).resolve().parents[2]
 MAC_DRIVER = backend_artifacts.MAC_DRIVER
 WINDOWS_DIR = "os_adapter/windows/.build"
-WINDOWS_PAYLOADS = ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")
+WINDOWS_PAYLOADS = (
+    "computer-use-driver.exe",
+    "computer-use-capture.exe",
+    "computer-use-child-session.exe",
+    "Interop.NativeUIA.dll",
+)
 LINUX_DRIVER = "os_adapter/linux/.build/driver-0.0.1-py3-none-any.whl"
 
 

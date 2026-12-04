@@ -255,7 +255,59 @@ def cli(argv=None):
         "--agent-display-name", default=DEFAULT_AGENT_DISPLAY_NAME,
         help="Name shown in the Windows activity banner (default: %(default)s)",
     )
+    isolated = parser.add_argument_group("isolated desktop")
+    isolated.add_argument(
+        "--desktop", choices=("main", "isolated"), default="main",
+        help="Run the worker on the main desktop (default) or in a Windows child session.",
+    )
+    isolated.add_argument(
+        "--isolated-preview", choices=("visible", "hidden"), default="visible",
+        help="Show a live preview of the isolated desktop (default: visible).",
+    )
+    isolated.add_argument(
+        "--isolated-size",
+        default="1872x1248",
+        help="Isolated desktop size (default: %(default)s).",
+    )
+    isolated.add_argument(
+        "--isolated-topmost",
+        action="store_true",
+        help="Keep the isolated preview above other windows.",
+    )
+    isolated.add_argument(
+        "--isolated-timeout",
+        type=int,
+        default=120,
+        help="Seconds to wait for the isolated desktop (default: %(default)s).",
+    )
     args = parser.parse_args(argv)
+    if args.desktop == "isolated":
+        from .isolated import run_isolated
+
+        try:
+            width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
+        except ValueError:
+            parser.error("--isolated-size must look like 1872x1248")
+        if width < 320 or height < 240:
+            parser.error("--isolated-size must be at least 320x240")
+        if args.isolated_timeout < 10:
+            parser.error("--isolated-timeout must be at least 10 seconds")
+        worker_args = [
+            "--allow-global-input" if args.allow_global_input else "--no-allow-global-input",
+            "--agent-display-name",
+            args.agent_display_name,
+        ]
+        try:
+            run_isolated(
+                preview=args.isolated_preview == "visible",
+                size=(width, height),
+                topmost=args.isolated_topmost,
+                worker_args=tuple(worker_args),
+                timeout=args.isolated_timeout,
+            )
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from error
+        return
     asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name))
 
 

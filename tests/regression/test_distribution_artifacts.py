@@ -175,7 +175,15 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
     (checkout / "local/build").mkdir(parents=True)
     output = checkout / "os_adapter/windows/.build"
     output.mkdir()
-    files = [output / name for name in ("computer-use-driver.exe", "computer-use-capture.exe", "Interop.NativeUIA.dll")]
+    files = [
+        output / name
+        for name in (
+            "computer-use-driver.exe",
+            "computer-use-capture.exe",
+            "computer-use-child-session.exe",
+            "Interop.NativeUIA.dll",
+        )
+    ]
     for path in files:
         path.write_bytes(b"test binary")
     archive = tmp_path / (artifacts.artifact_name(checkout, target) + ".zip")
@@ -196,6 +204,8 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
             kwargs["env"]["COMPUTER_USE_SDK_NATIVE_ARCHIVE"],
         )
         assert driver["target"] == target and engine["wheel_tag"][0] == "cp312"
+        outdir = Path(command[command.index("--outdir") + 1])
+        (outdir / "computer_use-0-py3-none-any.whl").write_bytes(b"wheel")
 
     monkeypatch.setenv("COMPUTER_USE_BACKEND_DIR", str(tmp_path / "cloud-payload"))
     monkeypatch.setattr(subprocess, "run", check_staged_source)
@@ -221,8 +231,10 @@ def test_wheels_choose_exact_native_read_abi(checkout, tmp_path, distribution, m
     second = engine_archive(checkout, archive_dir, target, "cp313")
     assembled = []
 
-    def assemble(_command, *, env, **_kwargs):
+    def assemble(command, *, env, **_kwargs):
         assembled.append((Path(env["COMPUTER_USE_BACKEND_ARCHIVE"]), Path(env["COMPUTER_USE_SDK_NATIVE_ARCHIVE"])))
+        outdir = Path(command[command.index("--outdir") + 1])
+        (outdir / "computer_use-0-py3-none-any.whl").write_bytes(b"wheel")
 
     def build(tag):
         distribution["build_wheels"](
@@ -277,6 +289,8 @@ def test_read_engine_wheel_pairs_current_extension_with_retained_driver(checkout
         archived_driver, archived_sdk = sdk_native.inspect_pair(Path(command[-1]), retained, extension)
         assert archived_driver["target"] == target and archived_sdk["wheel_tag"][0] == "cp311"
         assembled.append((retained, extension))
+        outdir = Path(command[command.index("--outdir") + 1])
+        (outdir / "computer_use-0-py3-none-any.whl").write_bytes(b"wheel")
 
     build = distribution["build_wheels"]
     monkeypatch.setitem(build.__globals__, "GitCodeArtifacts", RetainedDriver)

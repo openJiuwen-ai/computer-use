@@ -102,6 +102,7 @@ def payload_allowed(name, target):
         return name in {
             "os_adapter/windows/.build/computer-use-driver.exe",
             "os_adapter/windows/.build/computer-use-capture.exe",
+            "os_adapter/windows/.build/computer-use-child-session.exe",
             "os_adapter/windows/.build/Interop.NativeUIA.dll",
         }
     return PurePosixPath(name).parent.as_posix() == "os_adapter/linux/.build" and name.endswith(".whl")
@@ -165,8 +166,10 @@ def inspect_archive(path, *, root=None, target=None):
         }.get(TARGETS[actual_target][0])
         if not manifest["files"] or (required and required not in manifest["files"]):
             raise ValueError("Backend artifact has no driver.")
-        if actual_target.startswith("windows-") and len(manifest["files"]) != 3:
-            raise ValueError("Windows backend requires driver, capture helper and UIA interop DLL.")
+        if actual_target.startswith("windows-") and len(manifest["files"]) != 4:
+            raise ValueError(
+                "Windows backend requires driver, capture helper, child-session host and UIA interop DLL."
+            )
         if required and actual_target.startswith("macos-"):
             if MAC_INFO not in manifest["files"]:
                 raise ValueError("macOS backend requires an application bundle with an executable driver.")

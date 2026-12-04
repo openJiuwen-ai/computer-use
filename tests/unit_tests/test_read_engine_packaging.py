@@ -37,6 +37,7 @@ def driver_archive(directory, target, member):
     elif target == "windows-x86_64":
         members.extend((
             "os_adapter/windows/.build/computer-use-capture.exe",
+            "os_adapter/windows/.build/computer-use-child-session.exe",
             "os_adapter/windows/.build/Interop.NativeUIA.dll",
         ))
     manifest = {

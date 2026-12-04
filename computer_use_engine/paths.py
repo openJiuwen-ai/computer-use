@@ -23,7 +23,8 @@ MACOS_PARENT_DRIVER = Path("os_adapter/macos/.build/parent/computer-use-driver")
 _WINDOWS_BUILD = Path("os_adapter/windows/.build")
 _WINDOWS_DRIVER = "computer-use-driver.exe"
 _WINDOWS_CAPTURE = "computer-use-capture.exe"
-_WINDOWS_FILES = (_WINDOWS_DRIVER, _WINDOWS_CAPTURE, "Interop.NativeUIA.dll")
+_WINDOWS_CHILD_SESSION = "computer-use-child-session.exe"
+_WINDOWS_FILES = (_WINDOWS_DRIVER, _WINDOWS_CAPTURE, _WINDOWS_CHILD_SESSION, "Interop.NativeUIA.dll")
 # The bundled .NET Framework executables exit before Main at 253 UTF-16 units.
 _WINDOWS_FRAMEWORK_PATH_MAX = 252
 
@@ -149,7 +150,7 @@ def _installed_runtime_target(assets):
 
 
 def _windows_executables_fit(directory):
-    for name in (_WINDOWS_DRIVER, _WINDOWS_CAPTURE):
+    for name in (_WINDOWS_DRIVER, _WINDOWS_CAPTURE, _WINDOWS_CHILD_SESSION):
         path = directory / name
         try:
             path = path.resolve()
