@@ -39,7 +39,9 @@ ctl="$HOME/Applications/Desktop Connector.app/Contents/MacOS/DesktopConnector"
 
 构建目标为 macOS 14 及以上，Apple silicon 上已实测 macOS 26.6.1。Apple 虚拟登录扩展和 Security 框架中的 `SecDH` 符号随系统提供，后者没有包含在当前公开 SDK 头文件内。其他系统版本需实机验证。[Apple 的 SecDH 源码](https://github.com/apple-oss-distributions/Security/blob/main/OSX/sec/Security/SecDH.h)
 
-在 A、B 都已登录的情况下，已实测断开最后一条连接后可以无人值守地重新连接。B 完全注销或整机重启后的首次连接仍待验证。若要通过其他程序操作 B 桌面上的应用，需要在 B 的图形会话中为该程序授予所需的辅助功能或屏幕录制权限。
+在 macOS 26.6.1 上，B 已登录时可以断开后重新连接。B 正常注销、系统只剩 A 登录时，在 A 执行一次 `connect` 也能使用钥匙串凭据登录 B。实测约 2.9 秒返回 `connected`，B 获得新的图形登录会话，A 始终位于物理控制台。整机重启后的首次连接仍待验证。
+
+如果其他程序需要操作 B 的应用，请在 B 的图形会话中为该程序授予所需的辅助功能或屏幕录制权限。多个调用方可以复用同一个 `connectionID`。单个调用方退出时只释放自己的资源，显式执行 `disconnect` 会关闭这条共用的屏幕共享连接。
 
 ## 验证
 
