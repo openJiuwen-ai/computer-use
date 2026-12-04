@@ -244,16 +244,13 @@ import ApplicationServices
     ) async throws -> (image: CapturedImage, window: WindowMapping) {
         try RequestDiagnostics.checkObservationBudget()
         let interval = CaptureInterval()
-        let content: SCShareableContent
+        var windows: [MediaWindow]
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureEnumeration)
             defer { metric?.end() }
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            windows = try await MediaWindow.windows(of: app)
         }
         try RequestDiagnostics.checkObservationBudget()
-        var windows = content.windows.filter {
-            $0.owningApplication?.processID == app.processIdentifier && $0.frame.width > 1 && $0.frame.height > 1
-        }
         if let retainedWindow { windows = windows.filter { $0.windowID == retainedWindow } }
         if let nativeTarget {
             guard nativeTarget.pid == app.processIdentifier else {
@@ -332,22 +329,10 @@ import ApplicationServices
         }
         let windowState = CapturedImage.WindowState(
             sampledAt: CaptureClock.now(), onScreen: onScreen, ownerForeground: ownerForeground)
-        let configuration = SCStreamConfiguration()
         let dimensions = Self.pixelDimensions(window.frame.size, maxDimension: maxDimension)
-        configuration.width = dimensions.width
-        configuration.height = dimensions.height
-        configuration.showsCursor = false
-        configuration.scalesToFit = true
-        configuration.ignoreShadowsSingleWindow = true
-        configuration.ignoreGlobalClipSingleWindow = true
-        if #available(macOS 14.2, *) {
-            // Otherwise a sheet may be rendered together with its parent, scaled
-            // into the sheet-sized PNG. That would silently corrupt click coordinates.
-            configuration.includeChildWindows = false
-        }
         let mapping = WindowMapping(
             id: window.windowID, pid: app.processIdentifier, frame: window.frame, title: window.title,
-            width: configuration.width, height: configuration.height)
+            width: dimensions.width, height: dimensions.height)
         selected(mapping.id)
         try RequestDiagnostics.checkObservationBudget()
         do {
@@ -358,6 +343,31 @@ import ApplicationServices
             try observation.prepareForPixels(nativeTarget: nativeTarget, queryTiming: queryTiming)
         }
         try RequestDiagnostics.checkObservationBudget()
+        if let native = window.native {
+            let image = try await Self.readPixels(native, mapping: mapping, sharing: sharing)
+            return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+        }
+        var fields = MediaWindowMapping.encode(mapping)
+        fields["catalogue"] = window.catalogue
+        fields["claim"] = sharing?.claimForRemotePixels()
+        let result = try await CaptureServiceChannel.shared.call("window.pixels", fields)
+        guard let png = result["png"] as? String else { throw DriverError("capture service returned no window image") }
+        return try finishWindowImage(png: png, mapping: mapping, interval: interval, windowState: windowState)
+    }
+
+    static func readPixels(_ window: SCWindow, mapping: WindowMapping, sharing: WindowSharing?) async throws -> CGImage {
+        let configuration = SCStreamConfiguration()
+        configuration.width = mapping.width
+        configuration.height = mapping.height
+        configuration.showsCursor = false
+        configuration.scalesToFit = true
+        configuration.ignoreShadowsSingleWindow = true
+        configuration.ignoreGlobalClipSingleWindow = true
+        if #available(macOS 14.2, *) {
+            // Otherwise a sheet may be rendered together with its parent, scaled
+            // into the sheet-sized PNG. That would silently corrupt click coordinates.
+            configuration.includeChildWindows = false
+        }
         let image: CGImage
         do {
             let metric = RequestDiagnostics.metrics?.start(.captureJoin)
@@ -372,7 +382,7 @@ import ApplicationServices
             // They share no pixels/filter result, and their intervals overlap:
             // captureJoin is elapsed time; sharing + pixels must not be summed.
             image = try await WindowCaptureJoin.run(check: {
-                try self.sharing?.checkAvailable()
+                try sharing?.checkAvailable()
             }, include: {
                 let metric = RequestDiagnostics.metrics?.start(.captureSharing)
                 let began = ProcessInfo.processInfo.systemUptime
@@ -384,7 +394,7 @@ import ApplicationServices
                     diagnose(["kind": "window_capture_join", "phase": "sharingEnded", "window": mapping.id,
                               "uptime": ProcessInfo.processInfo.systemUptime, "outcome": outcome])
                 }
-                try await self.sharing?.include(window)
+                try await sharing?.include(window)
                 outcome = "ok"
             }, pixels: {
                 try RequestDiagnostics.checkObservationBudget()
@@ -398,14 +408,25 @@ import ApplicationServices
                     diagnose(["kind": "window_capture_join", "phase": "pixelsEnded", "window": mapping.id,
                               "uptime": ProcessInfo.processInfo.systemUptime, "outcome": outcome])
                 }
-                let pixels = try await SCScreenshotManager.captureImage(
+                let pixels = try await ScreenCaptureReply.image(
                     contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
                 outcome = "ok"
                 return pixels
             })
             outcome = "ok"
         }
-        return try finishWindowImage(image, mapping: mapping, interval: interval, windowState: windowState)
+        return image
+    }
+
+    private func finishWindowImage(
+        png: String, mapping: WindowMapping, interval: CaptureInterval, windowState: CapturedImage.WindowState
+    ) throws -> (image: CapturedImage, window: WindowMapping) {
+        try RequestDiagnostics.checkCancellation()
+        try observation.validate(mapping)
+        return (
+            CapturedImage(png: png, width: mapping.width, height: mapping.height, interval: interval, windowState: windowState),
+            mapping
+        )
     }
 
     private func finishWindowImage(
