@@ -8,6 +8,7 @@ import inspect
 import typing
 from copy import deepcopy
 from importlib.resources import files
+from itertools import chain
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -37,7 +38,7 @@ def test_public_sdk_declarations_and_exports(stub):
     assert all(hasattr(sdk, name) for name in sdk.__all__)
     scope = {**vars(sdk), "Literal": typing.Literal}
     for item in stub.body:
-        if isinstance(item, ast.Assign) and item.targets[0].id != "__all__":
+        if isinstance(item, ast.Assign) and not item.targets[0].id.startswith("_"):
             name = item.targets[0].id
             assert getattr(sdk, name) == eval(ast.unparse(item.value), scope), name
 
@@ -56,11 +57,17 @@ def test_sync_handle_methods_and_defaults_match_declarations(stub, name):
             isinstance(decorator, ast.Name) and decorator.id == "property" for decorator in item.decorator_list
         )
         assert isinstance(member, property) == is_property, (name, item.name)
+        is_classmethod = any(
+            isinstance(decorator, ast.Name) and decorator.id == "classmethod" for decorator in item.decorator_list
+        )
+        assert isinstance(member, classmethod) == is_classmethod, (name, item.name)
         method = member.fget if is_property else member
+        if is_classmethod:
+            method = member.__func__
         assert not inspect.iscoroutinefunction(method), (name, item.name)
-        # Computer.app implements its two public overloads with a single dispatch signature.
+        # Computer.app implements its public overloads with a single dispatch signature.
         if name == "Computer" and item.name == "app":
-            expected = "(self, selector=None, *, window_title=None)"
+            expected = "(self, selector=None, *, window_title=None, app_class=None)"
         else:
             args = deepcopy(item.args)
             for parameter in ast.walk(args):
@@ -103,8 +110,7 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
             definitions.append(declarations["_ActionReceipt"])
         expected = {
             item.target.id: eval(ast.unparse(item.annotation), scope)
-            for definition in definitions
-            for item in definition.body
+            for item in chain.from_iterable(definition.body for definition in definitions)
             if isinstance(item, ast.AnnAssign)
         }
         fields = typing.get_type_hints(actual_type)
@@ -158,7 +164,7 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
         "Computer": {"list_apps", "list_windows", "app", "read", "point", "begin_drag"} | pointer | keyboard,
-        "App": {"element", "close_window", "reopen", "read", "point"} | pointer | keyboard,
+        "App": {"from_app", "element", "close_window", "reopen", "read", "point"} | pointer | keyboard,
         "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
@@ -205,7 +211,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     refs = ApplicationReferences()
     apps = asyncio.run(ApplicationDiscoveryPipeline(directory, refs, Mock()).run())
     assert [str(app) for app in apps] == ["app=0 'Editor' (running)", "app=1 'Other'"]
-    assert dict(apps[0]) == {"id": 0, "display_name": "Editor", "is_running": True}
+    assert dict(apps[0]) == {"id": 0, "display_name": "Editor", "is_running": True, "identifier": None, "aliases": ()}
 
     directory.window_catalogue = AsyncMock(
         return_value={

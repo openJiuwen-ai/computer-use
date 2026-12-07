@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 from weakref import WeakSet
@@ -28,6 +28,7 @@ class ApplicationEntry:
     selector: str
     display_name: str
     running: bool
+    identifier: str | None = None
 
     @property
     def key(self):
@@ -48,6 +49,9 @@ class ApplicationReferences:
             ref = self._next
             self._next += 1
             self._aliases[key] = ref
+        previous = self._entries.get(ref)
+        if previous is not None and previous.identifier and not entry.identifier:
+            entry = replace(entry, identifier=previous.identifier)
         self._entries[ref] = entry
         self._entries.move_to_end(ref)
         return ref

@@ -35,10 +35,10 @@ def test_open_panel_timeline_pairs_only_overlapping_native_calls_from_the_same_a
                {"event": "activation", "pid": 20}, {"event": "sample", "sampledAtNs": 12}]
     stages = [{"stage": "read", "startNs": 10, "endNs": 14}, {"stage": "click", "startNs": 15, "endNs": 45}]
     fixture = {"lastElsewhereNs": 16, "firstForegroundNs": 22}
+    events = [("early", 13, "willCall"), ("early", 15, "didReturn"), ("click", 18, "willCall"),
+              ("click", 23, "didReturn"), ("open", 21, "willCall"), ("late", 30, "willCall")]
     calls = [{"activityId": activity, "effectId": 1, "monotonicNs": at, "phase": phase}
-             for activity, at, phase in [("early", 13, "willCall"), ("early", 15, "didReturn"),
-                                         ("click", 18, "willCall"), ("click", 23, "didReturn"),
-                                         ("open", 21, "willCall"), ("late", 30, "willCall")]]
+             for activity, at, phase in events]
     result = interval(20, fixture, desktop, stages, calls)
     assert (result["lastObservedElsewhereNs"], result["firstObservedHostNs"]) == (16, 22)
     assert result["intersectingStages"] == ["click"]
@@ -133,10 +133,10 @@ def test_open_panel_preserves_field_outcome_and_stops_new_input_on_interference(
 
     client.app.side_effect = connect
     field = {"kind": "field", "rect": [20, 10, 40, 10]}
+    initially_written = None if condition == "unknownInitialText" else condition == "existingMarker"
     observations = [json.dumps([{"kind": "sheet", "rect": [0, 0, 200, 100]},
                                 {**field, "focused": focused, "appFocusMatch": focused, "hasTestText": written}])
-                    for focused, written in ((False, None if condition == "unknownInitialText" else condition == "existingMarker"),
-                                             (True, False), (True, True))]
+                    for focused, written in ((False, initially_written), (True, False), (True, True))]
     monkeypatch.setitem(run.__globals__, "subprocess", SimpleNamespace(run=launch,
                                                                       check_output=Mock(side_effect=observations)))
     monkeypatch.setitem(run.__globals__, "Computer", Mock(return_value=client))
@@ -205,6 +205,7 @@ def test_maps_search_can_submit_a_complete_query_with_an_empty_results_table(dir
     ))
     maps = Mock()
     maps.read.return_value = query
+
     def observe(label, check):
         return check(place if label == "maps-library-directions" else query)
     maps.until.side_effect = observe
@@ -1672,7 +1673,7 @@ def test_background_gate_verifies_the_attachment_and_preserves_the_existing_canv
 
 def test_background_selection_has_no_agent_arguments():
     expected = {
-        Computer: "(*, allow_global_input=True)",
+        Computer: "(*, allow_global_input=True, app_provider=None)",
         App.read: "(self, *, view='tree', full=False, menu_path=None, allow_foreground=False, window=None, visual='never')",
         App.click: "(self, options=None, *, at, window=None, force_pointer=False)",
         App.paste: "(self, text, *, window=None)",
