@@ -11,7 +11,6 @@ from computer_use.diagnostics import local_failure
 from computer_use.identity import FrozenRecord
 from computer_use.session.interfaces import ApplicationEntry
 
-
 if TYPE_CHECKING:
     from computer_use.interaction.read.acquisition.directory.service import NativeDirectory
     from computer_use.session.interfaces import ApplicationReferences
@@ -38,12 +37,22 @@ class ApplicationDiscoveryPipeline:
         result = []
         for application in directory["applications"]:
             entry = ApplicationEntry(
-                directory["session"], application["id"], application["displayName"], application["isRunning"]
+                directory["session"],
+                application["id"],
+                application["displayName"],
+                application["isRunning"],
+                application.get("identifier"),
             )
             ref = self.references.publish(entry)
             result.append(
                 FrozenRecord(
-                    {"id": ref, "display_name": entry.display_name, "is_running": entry.running},
+                    {
+                        "id": ref,
+                        "display_name": entry.display_name,
+                        "is_running": entry.running,
+                        "identifier": entry.identifier,
+                        "aliases": tuple(application.get("aliases", ())),
+                    },
                     display=f"app={ref} {entry.display_name!r}" + (" (running)" if entry.running else ""),
                 )
             )

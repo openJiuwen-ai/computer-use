@@ -20,7 +20,9 @@ from computer_use when needed. Result classes show the fields used to choose the
 ```python
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Literal, TypedDict, overload
+from typing import Literal, Self, TypedDict, TypeVar, overload
+
+_AppT = TypeVar("_AppT", bound="App")
 
 Point = tuple[float, float]
 View = Literal["tree", "image", "both"]
@@ -60,10 +62,14 @@ class Computer:
     # Windows: list_apps covers running windows. A first App.read can look up and open a named
     # Start menu app, an exact application ID, or an absolute .exe path. Confirm the resulting window.
     @overload
-    def app(self, selector: int | str) -> App: ...
+    def app(self, selector: int | str, *, app_class: None = None) -> App: ...
+    @overload
+    def app(self, selector: int | str, *, app_class: type[_AppT]) -> _AppT: ...
     # Windows: first read binds a unique, exact, case-sensitive visible title; retain the App after renames.
     @overload
-    def app(self, *, window_title: str) -> App: ...
+    def app(self, *, window_title: str, app_class: type[_AppT]) -> _AppT: ...
+    @overload
+    def app(self, *, window_title: str, app_class: None = None) -> App: ...
     def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
 
     # Retain a point in the desktop image actually delivered to this Computer.
@@ -100,6 +106,8 @@ class DragGesture:
     def release(self) -> ActionResult: ...
 
 class App:
+    @classmethod
+    def from_app(cls, app: App) -> Self: ...
     # Application scope; window=ref limits this call to one window. No Window object is needed.
     # Retain coordinates from the selected window's image, or the App's latest delivered image.
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
@@ -190,6 +198,8 @@ class AppInfo:
     id: int
     display_name: str
     is_running: bool
+    identifier: str | None  # Application identity when supplied by the platform.
+    aliases: tuple[str, ...]
 
 class WindowChoice:
     app_id: int

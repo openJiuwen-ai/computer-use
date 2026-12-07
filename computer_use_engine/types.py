@@ -60,6 +60,14 @@ class AppInfo(Protocol):
     """Discovered application with a public ID, display name, and running state."""
 
     @property
+    def identifier(self) -> str | None:
+        pass
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        pass
+
+    @property
     def id(self) -> int:
         pass
 
