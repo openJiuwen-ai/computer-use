@@ -87,6 +87,8 @@ ElementPath = list[str | ElementMatch]
 ElementSelector = int | str | ElementPath | VisualRef
 
 class Computer:
+    @staticmethod
+    def document(topic: Literal["compile"]) -> str: ...
     def __init__(
         self, *, allow_global_input: bool = True, app_provider: Callable[[str], type[App] | None] | None = None
     ) -> None: ...

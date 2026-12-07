@@ -3,9 +3,40 @@
 
 "Host delivery callbacks; these records do not execute computer operations."
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from computer_use.identity import WeakIdentityMap
 
 _observation_deliveries = WeakIdentityMap()
+_read_listener = ContextVar("computer_use_read_listener", default=None)
+_action_listeners = ContextVar("computer_use_action_listeners", default=())
+
+
+@contextmanager
+def listen_to_actions(listener):
+    """Observe the receipts of this invocation, including SDK work on its owning loop."""
+    token = _action_listeners.set((*_action_listeners.get(), listener))
+    try:
+        yield
+    finally:
+        _action_listeners.reset(token)
+
+
+@contextmanager
+def listen_to_reads(listener):
+    """Observe completed reads in this execution, including calls dispatched onto its SDK loop."""
+    token = _read_listener.set(listener)
+    try:
+        yield
+    finally:
+        _read_listener.reset(token)
+
+
+def read_completed(kind):
+    listener = _read_listener.get()
+    if listener is not None:
+        listener(kind)
 
 
 def register_observation_delivery(observation, callback):
@@ -32,20 +63,21 @@ def set_action_handler(handler):
 
 
 def action_completed(receipt):
-    try:
-        if _action_handler:
-            _action_handler(receipt)
-    except Exception as error:
+    listeners = _action_listeners.get()
+    if _action_handler:
+        listeners = (_action_handler, *listeners)
+    first_error = None
+    for deliver in listeners:
+        try:
+            deliver(receipt)
+        except Exception as error:  # noqa: BLE001 - deliver the action to every host before reporting a callback error
+            if first_error is None:
+                first_error = error
+    if first_error is not None:
         raise RuntimeError(
-            (
-                f"Action completed, but its receipt could not be displayed: "
-                f"{error}"
-                f"\nEffect: "
-                f"{receipt['target']}"
-                f": "
-                f"{receipt['detail']}"
-            )
-        ) from error
+            f"Action completed, but its receipt could not be displayed: {first_error}"
+            f"\nEffect: {receipt['target']}: {receipt['detail']}"
+        ) from first_error
 
 
 def publish_cancelled_action(error, receipt):
@@ -104,6 +136,7 @@ def observation_completed(observation):
 
 def explicit_observation_completed(observation):
     """Preserve the capture position requested by one explicit read."""
+    read_completed("ui.read")
     observation_completed({**observation, "explicitRead": True})
 
 

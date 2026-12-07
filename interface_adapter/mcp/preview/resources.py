@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from importlib.resources import files
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from mcp import types
 from mcp.server.lowlevel.helper_types import ReadResourceContents
@@ -15,9 +15,10 @@ UI_URI = "ui://computer-use/preview.html"
 UI_MIME = "text/html;profile=mcp-app"
 FRAME_URI = "computer-use-preview://session/frame"
 SOURCE_URI = "computer-use-preview://session/source"
+CATALOG_URI = "computer-use://experience/catalog"
 
 
-def register(server, stream):
+def register(server, stream, *, experiences=None):
     async def local_media():
         if os.environ.get("COMPUTER_USE_PREVIEW_LOCAL_MEDIA") == "1":
             try:
@@ -36,6 +37,10 @@ def register(server, stream):
     @server.read_resource()
     async def read(uri):
         address = str(uri)
+        if experiences is not None and address.partition("?")[0] == CATALOG_URI:
+            query = parse_qs(urlsplit(address).query).get("text", [""])[0]
+            catalog = json.dumps(experiences.mentioned(query), ensure_ascii=False)
+            return [ReadResourceContents(catalog, "application/json")]
         if address == UI_URI:
             package = files(__package__)
             scripts = "\n".join(package.joinpath(name).read_text("utf-8") for name in ("player.js", "app.js"))
@@ -57,3 +62,14 @@ def register(server, stream):
         after = parsed.query.removeprefix("after=")
         sequence = int(after) if after.isascii() and after.isdigit() and len(after) < 20 else None
         return [ReadResourceContents(json.dumps(await stream.snapshot(sequence)), "application/json")]
+
+    if experiences is not None:
+        @server.list_resource_templates()
+        async def templates():
+            return [
+                types.ResourceTemplate(
+                    uriTemplate=CATALOG_URI + "{?text}",
+                    name="Published methods for named applications",
+                    mimeType="application/json",
+                )
+            ]
