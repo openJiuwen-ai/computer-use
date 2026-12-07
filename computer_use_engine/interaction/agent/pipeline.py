@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.identity import FrozenRecord
+from computer_use.identity import FrozenRecord, freeze
 from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope, retained_window_node
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
@@ -26,7 +26,6 @@ from computer_use.interaction.query.instances.scope import (
 )
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.identity import freeze
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.publication import publish, strict_public_directory
 from computer_use.interaction.records import instance_state
@@ -129,7 +128,7 @@ class AgentInterfacePipeline:
         state = AppState(entry.selector)
         if entry.running:
             state.running = RunningApplication(entry.selector, entry.display_name, entry.session)
-        return dict(selector=entry.selector, _nativeState=state)
+        return dict(selector=entry.selector, _nativeState=state, _identifier=entry.identifier)
 
     async def list_applications(self) -> list[AppInfo]:
         return await self.discovery.run()
@@ -929,6 +928,8 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             return await api.list_windows(request.app_name)
         if isinstance(request, ResolveElement):
             snapshot = await api.element(owner, request.target, request.timeout_ms, control, fresh=request.fresh)
+            # Published element references are exact integers, matching the public selector contract.
+            # pylint: disable-next=unidiomatic-typecheck
             if type(request.target) is int:
                 if getattr(owner, "_strict_window", False):
                     api.validate_snapshot(owner, snapshot, allow_unknown=True)

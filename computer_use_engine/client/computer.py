@@ -9,6 +9,7 @@ import math
 import re
 import sys
 import weakref
+from functools import wraps
 from uuid import uuid4
 
 from computer_use.diagnostics import local_failure
@@ -81,13 +82,25 @@ def _window(window):
         parameters.reference(window, "window reference")
 
 
+def _app_type(candidate):
+    if candidate is None:
+        return App
+    if not isinstance(candidate, type) or not issubclass(candidate, App):
+        raise TypeError("app_class must be an App subclass")
+    return candidate
+
+
 class Computer:
-    def __init__(self, *, allow_global_input=True):
-        """Create a session. On macOS only direct Computer input methods use global events."""
+    def __init__(self, *, allow_global_input=True, app_provider=None):
+        """Create a session. app_provider may return an App subclass for a selector or catalogue identifier.
+
+        On macOS only direct Computer input methods use global events.
+        """
         from .factory import session_controller
 
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
+        self._app_provider = app_provider
         self._executor = session_executor()
 
         def create():
@@ -115,7 +128,8 @@ class Computer:
         self.close()
 
     @on_session
-    def app(self, selector=None, *, window_title=None):
+    def app(self, selector=None, *, window_title=None, app_class=None):
+        """Bind a handle using the explicit App subclass or, for an app selector, the configured provider."""
         if window_title is not None:
             if selector is not None:
                 raise local_failure("select either an application or an exact window title")
@@ -125,7 +139,8 @@ class Computer:
                 raise local_failure(str(error)) from error
             if len(window_title.encode("utf-16-le", errors="surrogatepass")) > 8188:
                 raise local_failure("window_title exceeds 4094 UTF-16 units")
-            return App(self._controller, {"selector": window_title}, _internal=True, window_title=window_title)
+            cls = _app_type(app_class)
+            return cls(self._controller, {"selector": window_title}, _internal=True, window_title=window_title)
         # Exact types preserve scalar validation and identity contracts.
         # pylint: disable-next=unidiomatic-typecheck
         if type(selector) is int:
@@ -141,6 +156,12 @@ class Computer:
             raise local_failure(
                 "app expects an integer reference or application selector string",
             )
+        if app_class is None and self._app_provider is not None:
+            identity = selector if isinstance(selector, str) else scope.get("_identifier")
+            if identity:
+                app_class = self._app_provider(identity)
+        cls = _app_type(app_class)
+        key = (*key, cls)
         app = self._apps.get(key)
         # A new lookup may outlive the prior driver or process. Previously
         # returned handles keep their original identity.
@@ -153,7 +174,7 @@ class Computer:
                 ):
                     app = None
         if app is None:
-            app = App(self._controller, scope, _internal=True)
+            app = cls(self._controller, scope, _internal=True)
             self._apps[key] = app
         return app
 
@@ -296,7 +317,36 @@ class DragGesture:
             exc_value.add_note(f"Drag release also failed: {type(cleanup_error).__name__}: {cleanup_error}")
 
 
+def _app_operation(method):
+    """Keep native operations, their results and retained targets on the original handle."""
+    dispatch = synchronous(method)
+
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        # This decorator dispatches the base App API on its owning handle.
+        # pylint: disable-next=protected-access
+        bound = self._bound_app
+        if bound is not None:
+            return getattr(bound, method.__name__)(*args, **kwargs)
+        return dispatch(self, *args, **kwargs)
+
+    return invoke
+
+
 class App:
+    _bound_app = None
+
+    @classmethod
+    def from_app(cls, app):
+        """Use this subclass's methods on the same live App, including its window and observations."""
+        if not isinstance(app, App):
+            raise TypeError("from_app requires an App handle")
+        if isinstance(app, cls):
+            return app
+        view = object.__new__(cls)
+        view._bound_app = app
+        return view
+
     def __init__(self, controller=None, scope=None, *, _internal=False, window_title=None):
         if not _internal:
             raise TypeError("App requires an application binding")
@@ -322,20 +372,20 @@ class App:
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
 
-    @synchronous
+    @_app_operation
     def reopen(self):
         """Ask this running macOS app to open a window in the background."""
         if self._window_title is not None:
             raise local_failure("reopen requires an application scope")
         return operation(lambda: self._controller.run(ReopenApplication(self)))
 
-    @synchronous
+    @_app_operation
     def close_window(self, window):
         """Request the selected window's normal close; return any confirmation UI."""
         parameters.reference(window, "window reference")
         return operation(lambda: self._controller.run(CloseWindow(self, window)))
 
-    @synchronous
+    @_app_operation
     def element(self, target, *, timeout_ms=3000, window=None, fresh=False):
         """Locate a name/path in the latest observation, or explicitly query fresh facts.
 
@@ -416,7 +466,7 @@ class App:
             )
         return VisualElement(self._controller, self, matches[0], window=window, _internal=True)
 
-    @synchronous
+    @_app_operation
     async def read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
                    visual="never"):
         """Observe the app or window, with optional visual references.
@@ -634,7 +684,7 @@ class App:
                 count += 1
         return count
 
-    @synchronous
+    @_app_operation
     def click(self, options=None, *, at, window=None, force_pointer=False):
         """Click an image location or retained element; force_pointer requires an image location."""
         _window(window)
@@ -648,7 +698,7 @@ class App:
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))
 
-    @synchronous
+    @_app_operation
     def scroll(self, direction, *, at, pages=1, window=None):
         _window(window)
         parameters.scroll(direction, pages)
@@ -658,7 +708,7 @@ class App:
         request = UIPointer(self, "scroll", (at,), {"direction": direction, "pages": pages}, window)
         return operation(lambda: self._controller.run(request))
 
-    @synchronous
+    @_app_operation
     def drag(self, start, end, *, window=None):
         _window(window)
         if isinstance(start, Target) or isinstance(end, Target):
@@ -668,25 +718,25 @@ class App:
             raise local_failure("drag start and end must differ")
         return operation(lambda: self._controller.run(UIPointer(self, "drag", (start, end), {}, window)))
 
-    @synchronous
+    @_app_operation
     def type_text(self, text, *, window=None):
         _window(window)
         _text(text)
         return operation(lambda: self._controller.run(UIKeyboard(self, "type_text", dict(text=text), window)))
 
-    @synchronous
+    @_app_operation
     def paste(self, text, *, window=None):
         _window(window)
         _text(text, paste=True)
         return operation(lambda: self._controller.run(UIKeyboard(self, "paste", dict(text=text), window)))
 
-    @synchronous
+    @_app_operation
     def press_key(self, key, *, window=None):
         _window(window)
         key = _key(key, self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
 
-    @synchronous
+    @_app_operation
     def point(self, at, *, window=None):
         """Retain a point in this App's or the selected window's delivered image."""
         from computer_use.interaction.agent.scope import request_scope
@@ -821,5 +871,5 @@ def computer_for_controller(controller):
     computer._controller, computer._apps = controller, weakref.WeakValueDictionary()
     # This factory initializes the same private handle state as Computer.__init__.
     # pylint: disable-next=protected-access
-    computer._executor = executor_for_controller(controller)
+    computer._executor, computer._app_provider = executor_for_controller(controller), None
     return computer

@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Mapping, TypedDict, overload
+from typing import Literal, Self, TypedDict, TypeVar, overload
+
+_AppT = TypeVar("_AppT", bound=App)
 
 __all__ = [
     "ActionResult",
@@ -81,7 +84,9 @@ ElementPath = list[str | ElementMatch]
 ElementSelector = int | str | ElementPath | VisualRef
 
 class Computer:
-    def __init__(self, *, allow_global_input: bool = True) -> None: ...
+    def __init__(
+        self, *, allow_global_input: bool = True, app_provider: Callable[[str], type[App] | None] | None = None
+    ) -> None: ...
     def close(self) -> None: ...
     def __enter__(self) -> Computer: ...
     def __exit__(
@@ -90,9 +95,13 @@ class Computer:
     def list_apps(self) -> list[AppInfo]: ...
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
     @overload
-    def app(self, selector: int | str) -> App: ...
+    def app(self, selector: int | str, *, app_class: None = None) -> App: ...
     @overload
-    def app(self, *, window_title: str) -> App: ...
+    def app(self, selector: int | str, *, app_class: type[_AppT]) -> _AppT: ...
+    @overload
+    def app(self, *, window_title: str, app_class: type[_AppT]) -> _AppT: ...
+    @overload
+    def app(self, *, window_title: str, app_class: None = None) -> App: ...
     def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
 
     # 所有截图取点均使用显示图片像素，左上角为原点，无需换算：
@@ -139,6 +148,8 @@ class Target:
     ...
 
 class App:
+    @classmethod
+    def from_app(cls, app: App) -> Self: ...
     # (x, y) 是图上看到的像素；SDK 负责缩放和窗口偏移，随后 app.click(at=p)。
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # 正常请求关闭指定窗口，不自动确认保存、丢弃或关闭其他窗口。
@@ -221,6 +232,8 @@ class AppInfo:
     id: int
     display_name: str
     is_running: bool
+    identifier: str | None
+    aliases: tuple[str, ...]
 
 class WindowChoice:
     app_id: int
