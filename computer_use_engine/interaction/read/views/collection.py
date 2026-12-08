@@ -21,6 +21,7 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_host, transient_content
 
 from .capture_companions import sharing_control_context
+from .presentations import CLOSED_MENU_GAP, captured_menu_closed
 from .related import RelatedRead, window_lifecycle
 from .source import observation_source
 
@@ -89,6 +90,7 @@ class CollectionPlan:
     reused_content: dict[WindowIdentity, dict] = field(default_factory=dict)
     reused_images: dict[WindowIdentity, dict] = field(default_factory=dict)
     menu_origin: WindowIdentity | None = None
+    refreshed_menu_hosts: set[WindowIdentity] = field(default_factory=set)
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
     capture_access_unavailable: bool = False
     capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
@@ -223,6 +225,21 @@ class CollectionPlan:
     def available_components(self, requested: frozenset[str]) -> frozenset[str]:
         """Stop new pixel requests within this read after authority refuses access."""
         return requested - {"image"} if self.capture_access_unavailable else requested
+
+    def refresh_closed_menu_hosts(self, directory, parts, members) -> None:
+        """Re-read a contradicted host tree once, within the same observation budget."""
+        for part in parts:
+            identity = part.identity
+            if identity not in self.order or CLOSED_MENU_GAP in part.gaps:
+                continue
+            if "tree" not in self.requested[identity] or not captured_menu_closed(part, directory, members):
+                continue
+            # If the refresh fails or another menu closes, keep the earlier
+            # tree with its timing gap. A successful replacement clears the gap.
+            part.gaps += (CLOSED_MENU_GAP,)
+            if identity not in self.refreshed_menu_hosts:
+                self.refreshed_menu_hosts.add(identity)
+                self.changed(identity, self.changed_components.get(identity, frozenset()) | {"tree"})
 
     def reuse_attached_content(self, parts, members) -> None:
         """Avoid rereading a menu that is fully present in the same host capture."""

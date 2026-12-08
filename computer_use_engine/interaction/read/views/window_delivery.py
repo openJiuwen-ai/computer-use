@@ -20,6 +20,7 @@ from computer_use.session.interfaces import LookupContext, WindowIdentity
 from computer_use.session.operations import OperationDeadlineExceeded
 
 from .menus import remember_menu
+from .presentations import CLOSED_MENU_GAP
 from .publication import capture_header, publish, tree_document, window_focus_summary
 from .related import window_lifecycle
 from .window_parts import WindowPart, _collection_gap, _gap_line, _part_gap_lines
@@ -98,7 +99,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
     live_name_windows = frozenset()
     presentation_exhausted = any(not part.snapshots_numbered for _, part in displayed_parts)
     tree_heading = len(lines)
-    if any(part.tree is not None for _, part in displayed_parts):
+    if any(part.tree is not None and CLOSED_MENU_GAP not in part.gaps for _, part in displayed_parts):
         lines.append("Tree: full")
     elif window_family_only and not permitted:
         lines.append("Tree: not expanded; directory only.")
@@ -145,7 +146,12 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                     ),
                 )
             )
-        if part.tree is not None and id(part) in summarized_history:
+        if part.tree is not None and CLOSED_MENU_GAP in part.gaps:
+            lines.append(template(
+                "Historical AX capture {0}, intervalNs={1}.",
+                captured_metadata(part.tree).id, captured_metadata(part.tree).interval_ns,
+            ))
+        elif part.tree is not None and id(part) in summarized_history:
             lines.append(template(
                 "Captured AX source retained: {0}, intervalNs={1}; outside current read scope, tree not expanded.",
                 captured_metadata(part.tree).id, captured_metadata(part.tree).interval_ns,

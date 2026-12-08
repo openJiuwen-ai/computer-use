@@ -121,6 +121,7 @@ async def read_initial_window(controller, ui, plan, directory, member_view, firs
                 observed.target, observed.tree, observed.image,
                 observed.menus, observed.gaps, observed,
                 image_directory=observed.source_directory if observed.image is not None else None,
+                tree_directory=observed.source_directory if observed.tree is not None else None,
                 snapshots_numbered=observed.snapshots_numbered, display_identity=WindowIdentity.of(item),
             )
             parts.append(part)

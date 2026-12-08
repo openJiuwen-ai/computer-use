@@ -19,6 +19,7 @@ from computer_use.session.interfaces import WindowIdentity
 
 from .capture_companions import CapturedSharingControl
 from .collection import CollectionPlan
+from .presentations import CLOSED_MENU_GAP
 from .related import RelatedRead
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ class WindowPart:
     display_identity: WindowIdentity | None = None
     local_detail: bool = False
     capture_status: CapturedSharingControl | None = None
+    tree_directory: NativeDirectory | None = None
 
     @property
     def identity(self) -> WindowIdentity:
@@ -201,8 +203,15 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
     if previous is None:
         parts.append(part)
         return part
+    outdated = CLOSED_MENU_GAP in previous.gaps
+    same_scope = window_binding(previous.target) == window_binding(part.target)
+    if outdated and same_scope and part.tree is not None and previous.tree is not None and (
+        part.tree.id, part.tree.interval_ns
+    ) == (previous.tree.id, previous.tree.interval_ns):
+        # An alias of the contradicted capture adds no new observation.
+        part.tree = None
     retain_tree = (
-        recollecting and window_binding(previous.target) == window_binding(part.target)
+        recollecting and same_scope and not outdated
         and prefer_earlier_budget_capture(previous.tree, part.tree)
     )
     if retain_tree:
@@ -214,7 +223,7 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         ),)
     # A late discovery may add image work to an already captured tree.
     resolved = {name for name in ("tree", "image") if getattr(part, name) is not None}
-    upgraded_tree_attempt = not retain_tree and upgraded_tree
+    upgraded_tree_attempt = not retain_tree and upgraded_tree and not (outdated and part.tree is None)
     if upgraded_tree_attempt:
         # A fresh-root attempt supersedes the old no-root failure
         # even if its new failure is local (for example its budget).
@@ -226,6 +235,7 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         # retain the old no-root target or its source observation's
         # collection gaps as this new tree's source.
         previous.target, previous.source = part.target, part.source
+        previous.tree_directory = part.tree_directory
         previous.snapshots_numbered = part.snapshots_numbered
     previous.tree = part.tree if part.tree is not None else previous.tree
     previous.image = part.image if part.image is not None else previous.image

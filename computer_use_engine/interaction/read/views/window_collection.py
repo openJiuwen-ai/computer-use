@@ -182,6 +182,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     change_directory = directory
     layout_baseline = directory
     while True:
+        plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(parts, permitted)
         work = plan.next()
         if work is None:
