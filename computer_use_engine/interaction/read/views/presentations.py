@@ -15,6 +15,14 @@ CLOSED_MENU_GAP = ObservationGap(
 )
 
 
+def menus_sampled_with_host(part):
+    """Native menu lifetimes associated with this host in its tree's source catalogue."""
+    if part.tree is not None and part.tree_directory is not None:
+        for item in part.tree_directory["surfaces"]:
+            if content_kind(item) == "menu" and content_host(item) == part.identity.window:
+                yield item
+
+
 def captured_menu_closed(part, directory, members):
     """Does a later catalogue contradict a menu node from this exact host capture?"""
     sampled = part.tree_directory
@@ -27,9 +35,7 @@ def captured_menu_closed(part, directory, members):
         return False
     if not any(WindowIdentity.of(item) == part.identity for item in sampled["surfaces"]):
         return False
-    for menu in sampled["surfaces"]:
-        if content_kind(menu) != "menu" or content_host(menu) != host["window"]:
-            continue
+    for menu in menus_sampled_with_host(part):
         if window_lifecycle(WindowIdentity.of(menu), directory) == "closed":
             node = captured_node(part.tree, menu["content"].get("hostNode"), "role")
             if field(node, "role") == "menu":

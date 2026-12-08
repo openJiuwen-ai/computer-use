@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from compat_read_fixtures import children, element, snapshot
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.requests import ResolveElement
 from computer_use.interaction.query.instances.scope import adopt, member_target
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
@@ -42,7 +44,6 @@ def test_host_tree_tracks_menu_lifetime_in_same_read(monkeypatch, entry, transit
     adopt(controller, app, before)
     target = member_target(state, form)
     related = RelatedRead(target, (WindowIdentity.of(form), WindowIdentity.of(menu)))
-    app._anchor = "Form" if entry == "window" else None
 
     def host_tree(expanded, *, capture=None):
         root = element(form["node"], "AXWindow", "Form")
@@ -55,7 +56,22 @@ def test_host_tree_tracks_menu_lifetime_in_same_read(monkeypatch, entry, transit
             nodes.append(element("menu-node", "AXMenu", "Device options"))
         return snapshot(target, nodes=nodes, observation_id=capture or ("old" if expanded else "fresh"))
 
-    initial = replace(parent_result(state, form, before, intermediate), scope_confirmed=True, tree=host_tree(True))
+    # Use the real session numbering path for both the prior delivery and
+    # the intermediate capture whose menu reference may never be delivered.
+    old, = controller.reader.number_snapshots((host_tree(True),))
+    if transition in {"budget", "old_capture", "second_closed"}:
+        prior, = controller.reader.number_snapshots((host_tree(False, capture="previously-delivered"),))
+        clean = directory(form)
+        original = replace(parent_result(state, form, clean, clean), scope_confirmed=True, tree=prior)
+        observation = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
+            app, "tree", True, None, clean, original, None, None,
+        ))
+        assert "Selected projector" in str(observation.text)
+        prior_ref = next(ref for ref, node in prior.refs.items() if node == "field")
+        previous_binding = asyncio.run(controller.run(ResolveElement(app, int(prior_ref), 0)))
+        adopt(controller, app, before)
+    app._anchor = "Form" if entry == "window" else None
+    initial = replace(parent_result(state, form, before, intermediate), scope_confirmed=True, tree=old)
     controller.reader.read = AsyncMock(return_value=initial)
     calls = []
 
@@ -114,3 +130,53 @@ def test_host_tree_tracks_menu_lifetime_in_same_read(monkeypatch, entry, transit
         assert not observation_data(result)["refs"]
         assert any(source.facts is None and source.target.root_window == "Form"
                    for source in state.lookup_observations.values())
+        assert asyncio.run(controller.run(ResolveElement(app, int(prior_ref), 0))) is previous_binding
+        owner = controller.state(state.owners["Form"])
+        assert owner.query_snapshot is None and owner.query_target == target
+    if transition in {"budget", "old_capture", "second_closed", "ended", "late_end"}:
+        menu_ref = next(ref for ref, node in old.refs.items() if node == "menu-node")
+        with pytest.raises(ComputerUseError, match="was not observed") as failure:
+            asyncio.run(controller.run(ResolveElement(app, int(menu_ref), 0)))
+        assert failure.value.code == "stale_target"
+
+
+def test_expanded_historical_host_keeps_numbered_element_binding(monkeypatch):
+    form, menu = window("Form"), window("Menu", parent="Form")
+    menu["content"] = {"kind": "menu", "host": "Form", "hostNode": "menu-node", "evidence": "AXChildren"}
+    before = directory(form, menu)
+    controller, app, state = setup(before)
+    adopt(controller, app, before)
+    app._anchor = None
+    target = member_target(state, form)
+    root = element(form["node"], "AXWindow", "Form")
+    root["properties"].append(children(["field", "menu-node"]))
+    tree, = controller.reader.number_snapshots((snapshot(target, nodes=[
+        root, element("field", "AXButton", "Choose device"), element("menu-node", "AXMenu", "Options"),
+    ]),))
+    initial = replace(parent_result(state, form, before, before), scope_confirmed=False, tree=tree)
+    controller.reader.read = AsyncMock(return_value=initial)
+
+    async def read_member(binding, **options):
+        return snapshot(binding)
+
+    async def refresh(*args, **kwargs):
+        partial = directory(reasons=("unconfirmed",))
+        adopt(controller, app, partial)
+        return partial
+
+    controller.reader.reader.read = read_member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
+    related = RelatedRead(target, (WindowIdentity.of(form), WindowIdentity.of(menu)))
+    result = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
+        app, "tree", True, None, before, None, None, related,
+    ))
+    assert "Choose device" in str(result.text)
+    assert not state.members and state.input_context is None
+    assert controller.state(state.owners["Form"]).query_snapshot is None
+    assert any(source.target == target and source.facts is None for source in state.lookup_observations.values())
+    ref = next(ref for ref, node in tree.refs.items() if node == "field")
+    assert ref in observation_data(result)["refs"]
+    adopt(controller, app, before)
+    observed = asyncio.run(controller.run(ResolveElement(app, int(ref), 0)))
+    assert observed["binding"] == replace(target, node="field")
+    assert observed["window_identity"] == WindowIdentity.of(form)

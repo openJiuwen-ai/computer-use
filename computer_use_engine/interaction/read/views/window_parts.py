@@ -152,16 +152,16 @@ def remember(controller: SessionController, ui: UIHandle, part: WindowPart) -> N
     # native window; lookup still validates its node when it is used.
     if part.target.node is not None or not same_window:
         state.query_target = member_target(instance, item) if part.local_detail else part.target
+    tree = None if CLOSED_MENU_GAP in part.gaps else part.tree
     if part.tree is not None or not same_window:
-        state.query_snapshot = part.tree
+        state.query_snapshot = tree
     state.query_scope_kind = "window"
     # The interface branch reconciles membership itself; an old current-modal
     # observation must not retarget a fixed member during a semantic lookup.
     state.selection, state.observation = None, None
-    if part.tree is not None and part.snapshots_numbered:
-        # pylint: disable-next=protected-access
-        controller.remember_observation(state, part.target, part.tree)
-        for element_ref in part.tree.refs:
+    if tree is not None and part.snapshots_numbered:
+        controller.remember_observation(state, part.target, tree)
+        for element_ref in tree.refs:
             instance.refs[element_ref]["window_identity"] = identity
     # An explicit bounded window read observes its identity even if AX and
     # pixels are unavailable. Native keyboard routing still proves the current
@@ -205,11 +205,11 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         return part
     outdated = CLOSED_MENU_GAP in previous.gaps
     same_scope = window_binding(previous.target) == window_binding(part.target)
-    if outdated and same_scope and part.tree is not None and previous.tree is not None and (
-        part.tree.id, part.tree.interval_ns
-    ) == (previous.tree.id, previous.tree.interval_ns):
-        # An alias of the contradicted capture adds no new observation.
-        part.tree = None
+    if outdated and same_scope and part.tree is not None:
+        earlier = previous.tree
+        if earlier is not None and (part.tree.id, part.tree.interval_ns) == (earlier.id, earlier.interval_ns):
+            # An alias of the contradicted capture adds no new observation.
+            part.tree = None
     retain_tree = (
         recollecting and same_scope and not outdated
         and prefer_earlier_budget_capture(previous.tree, part.tree)
@@ -223,14 +223,14 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         ),)
     # A late discovery may add image work to an already captured tree.
     resolved = {name for name in ("tree", "image") if getattr(part, name) is not None}
-    upgraded_tree_attempt = not retain_tree and upgraded_tree and not (outdated and part.tree is None)
-    if upgraded_tree_attempt:
+    replacing_missing_tree = upgraded_tree and previous.tree is None
+    if replacing_missing_tree:
         # A fresh-root attempt supersedes the old no-root failure
         # even if its new failure is local (for example its budget).
         # Keep the current reason alongside the retained pixels.
         resolved.add("tree")
     previous.gaps = tuple(gap for gap in previous.gaps if gap.component not in resolved)
-    if part.tree is not None or upgraded_tree_attempt:
+    if part.tree is not None or replacing_missing_tree:
         # The replacement attempt uses the current root. Do not
         # retain the old no-root target or its source observation's
         # collection gaps as this new tree's source.

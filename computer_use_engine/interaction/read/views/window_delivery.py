@@ -20,7 +20,7 @@ from computer_use.session.interfaces import LookupContext, WindowIdentity
 from computer_use.session.operations import OperationDeadlineExceeded
 
 from .menus import remember_menu
-from .presentations import CLOSED_MENU_GAP
+from .presentations import CLOSED_MENU_GAP, menus_sampled_with_host
 from .publication import capture_header, publish, tree_document, window_focus_summary
 from .related import window_lifecycle
 from .window_parts import WindowPart, _collection_gap, _gap_line, _part_gap_lines
@@ -192,6 +192,13 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
             else:
                 trees.append((part.target, part.tree))
                 member_trees[part.identity] = part.tree
+                if not member.current and any(menus_sampled_with_host(part)):
+                    evidence = instance.evidence.get(part.identity)
+                    if evidence is not None:
+                        controller.remember_observation(
+                            controller.state(ui), part.target, part.tree, historical_window=evidence,
+                        )
+                        live_name_windows |= {part.identity}
                 recovery_prefix = prepared.recovery_units
                 same_action_window = (
                     related is not None and part.target.session == related.original.session
@@ -214,7 +221,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                 if supplemental_window:
                     # An observed branch defeats the first tree's name authority even if the
                     # root is no longer confirmed and the branch cannot be presented.
-                    live_name_windows = frozenset({part.identity})
+                    live_name_windows |= {part.identity}
                 if supplemental_window and current_root is not None and current_root == part.target.node:
                     try:
                         branch = render.run(
