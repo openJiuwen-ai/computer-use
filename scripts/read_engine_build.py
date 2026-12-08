@@ -5,6 +5,7 @@
 import hashlib
 import io
 import json
+import logging
 import os
 import platform
 import runpy
@@ -18,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
+
+_LOG = logging.getLogger(__name__)
 
 HOST_REQUIREMENT = (
     "The Rust SDK requires a CPython 3.11–3.15 release ABI on macOS ARM64/x86_64, "
@@ -123,7 +126,7 @@ def _standard_dependency_notice(cache, package, checksum, filename):
         return notice.read().decode("utf-8")
 
 
-def _read_engine_notice(crate, build, environment, toolchain):
+def _read_engine_notice(crate, build, environment, toolchain, cargo):
     def run(*command):
         return subprocess.check_output(command, cwd=crate, env=environment, text=True, encoding="utf-8")
 
@@ -143,7 +146,7 @@ def _read_engine_notice(crate, build, environment, toolchain):
         sections.append(section(package, filename, _standard_dependency_notice(cache, package, checksum, filename)))
 
     metadata = json.loads(
-        run("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", build.target)
+        run(cargo, "metadata", "--locked", "--format-version", "1", "--filter-platform", build.target)
     )
     for package in sorted(metadata["packages"], key=lambda item: (item["name"], item["version"])):
         if package["id"] in metadata["workspace_members"]:
@@ -162,6 +165,29 @@ def _read_engine_notice(crate, build, environment, toolchain):
         for path in sorted(notices):
             sections.append(section(owner, path.name, path.read_text(encoding="utf-8")))
     return "\n".join(sections)
+
+
+def _rust_commands(crate, environment, toolchain):
+    fallback = environment.get("RUSTC", "rustc"), "cargo"
+    rustup = shutil.which("rustup")
+    if rustup is None:
+        return fallback
+    try:
+        sysroot = subprocess.check_output(
+            [rustup, "run", "--install", toolchain, "rustc", "--print", "sysroot"],
+            cwd=crate,
+            env=environment,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (getattr(error, "stderr", None) or str(error)).strip()
+        _LOG.warning("Could not select Rust %s with Rustup. Trying the configured compiler.\n%s", toolchain, detail)
+        return fallback
+    bin_directory = Path(sysroot.strip()) / "bin"
+    suffix = ".exe" if sys.platform == "win32" else ""
+    return str(bin_directory / f"rustc{suffix}"), str(bin_directory / f"cargo{suffix}")
 
 
 def build_read_engine(root, output):
@@ -183,7 +209,6 @@ def build_read_engine(root, output):
     environment = {
         **os.environ,
         "PYO3_PYTHON": sys.executable,
-        "RUSTC": os.environ.get("RUSTC", "rustc"),
     }
     if build.backend_target.startswith("macos-"):
         environment["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
@@ -193,18 +218,20 @@ def build_read_engine(root, output):
         )
         environment.pop("CARGO_ENCODED_RUSTFLAGS", None)
     try:
-        compiler = subprocess.check_output([environment["RUSTC"], "--version"], cwd=crate, env=environment, text=True)
+        rustc, cargo = _rust_commands(crate, environment, toolchain)
+        environment["RUSTC"] = rustc
+        compiler = subprocess.check_output([rustc, "--version"], cwd=crate, env=environment, text=True)
     except FileNotFoundError as error:
-        raise RuntimeError(f"Install Rust {toolchain} and make rustc and cargo available on PATH.") from error
+        raise RuntimeError(f"Could not run the Rust {toolchain} toolchain. {error}") from error
     if not compiler.startswith(f"rustc {toolchain} "):
         raise RuntimeError(f"The read accelerator requires Rust {toolchain}, got {compiler.strip()}.")
     subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--target", build.target, "--target-dir", str(target_dir)],
+        [cargo, "build", "--release", "--locked", "--target", build.target, "--target-dir", str(target_dir)],
         cwd=crate,
         env=environment,
         check=True,
     )
-    notice = _read_engine_notice(crate, build, environment, toolchain)
+    notice = _read_engine_notice(crate, build, environment, toolchain, cargo)
     output.parent.mkdir(parents=True, exist_ok=True)
     destination = notice_path(output)
     destination.parent.mkdir(exist_ok=True)
