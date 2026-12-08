@@ -64,9 +64,13 @@ class _ScrollRegionQuery(NativeGraph):
             self.fail("input_unavailable", "The selected scrolling control is disabled.")
 
     async def nearest_region(self) -> str | None:
-        """Walk ancestors to the nearest scroll area or scroll bar within the window boundary."""
+        """Return the nearest scroll area or scroll bar within the window boundary."""
+        region, _ = await self._region_and_path()
+        return region
+
+    async def _region_and_path(self) -> tuple[str | None, set[str]]:
+        """Keep the traversed parent identities together with the region they established."""
         current, visited = self.root.node, set()
-        region = None
         while current is not None:
             if current in visited or len(visited) >= self.max_depth:
                 self.fail("observation_incomplete", "Scrolling ancestors are cyclic or exceed the query budget.")
@@ -76,12 +80,11 @@ class _ScrollRegionQuery(NativeGraph):
                 self.fail("observation_incomplete", "The nearest scrolling region cannot be identified.")
             role = role_name(self.platform, role)
             if role in ("scrollArea", "scrollBar"):
-                region = current
-                break
+                return current, visited
             if role in ("window", "sheet", "application"):
-                return None
+                break
             current = await self._one(current, "parent")
-        return region
+        return None, visited
 
     async def _web_wheel_anchor(self, region: str) -> str | None:
         """Find a local boundary for an addressed landmark or plain text inside it."""
@@ -320,7 +323,7 @@ class ScrollPointerQuery(_ScrollRegionQuery):
         """
         if self.platform not in ("macos", "linux"):
             return None
-        region = await self.nearest_region()
+        region, original_path = await self._region_and_path()
         # Some providers expose a scrolling widget as an ordinary container.
         # An explicitly requested container supplies its own wheel area; this
         # does not invent a scrolling ancestor for an arbitrary descendant.
@@ -363,10 +366,13 @@ class ScrollPointerQuery(_ScrollRegionQuery):
             # The hit's original viewport, roles and parent chain establish wheel
             # ownership. Invokable actions on its content are independent of scrolling.
             if role in self._LAYOUT_ROLES:
-                # A generic wrapper may conceal an independent editor. In a
-                # declared document/collection, however, writable value/focus
-                # or selection is normal and says nothing about wheel routing.
-                for field in ("editable", "focusWritable", "valueWritable", "textWritable"):
+                # An AX group on the addressed path may accept keyboard focus while its
+                # enclosing scroll area handles the wheel. Keep concrete editing evidence
+                # and the existing independent-layout checks for a hit on another branch.
+                fields = ("editable", "valueWritable", "textWritable")
+                if not (self.platform == "macos" and role == "group" and current in original_path):
+                    fields += ("focusWritable",)
+                for field in fields:
                     value = await self._field(current, field)
                     if value is True or value is UNKNOWN:
                         return None
