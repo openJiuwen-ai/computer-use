@@ -454,6 +454,15 @@ class ConnectionPort:
             reports.append(report)
         return reports
 
+    async def drag_state(self, gesture_id, timeout_ms=2000):
+        """Sample the original connection; the owning handle retains its generation."""
+        value = await self.connection.request(
+            "dragState", {"gestureId": gesture_id}, {"timeoutMs": timeout_ms},
+        )
+        if value["gestureId"] != gesture_id:
+            raise ValueError("Native drag state belongs to a different gesture")
+        return value
+
     async def locate_point(self, target, point, timeout_ms):
         value = await self.connection.request(
             "locatePoint",
@@ -483,6 +492,21 @@ class ConnectionPort:
         if decode_binding(value["target"]) != target or "click" in value:
             self.calls.retired = True
             raise ValueError("Native global input changed its session or added an object click contract")
+        return decode_step_result(value)
+
+    async def execute_app_drag(self, operation, target, intent, timeout_ms):
+        if self._check(operation) != intent_key(self._intent_payload(intent, target)):
+            raise local_failure("The App drag intent is already bound", "invalid_request", "execute")
+        value = await self.connection.request(
+            "execute",
+            {"operation": operation, "step": 1,
+             "command": {"kind": "app_drag", "primitiveId": "app_drag",
+                         "target": encode_target(target), "foreground": False}},
+            {"timeoutMs": timeout_ms},
+        )
+        if decode_binding(value["target"]) != target or "click" in value:
+            self.calls.retired = True
+            raise ValueError("Native App drag changed its window or added an object click contract")
         return decode_step_result(value)
 
     async def inspect(

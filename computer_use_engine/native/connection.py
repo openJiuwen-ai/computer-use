@@ -497,6 +497,13 @@ class Connection:
                 params = decode_point_location_request(params)
             except (TypeError, ValueError) as error:
                 raise local_failure(str(error), "invalid_request", method) from error
+        if method == "dragState":
+            from computer_use.protocol.drag import decode_drag_state_request
+
+            try:
+                params = decode_drag_state_request(params)
+            except (TypeError, ValueError) as error:
+                raise local_failure(str(error), "invalid_request", method) from error
         if method == "execute":
             try:
                 params = {**params, "command": decode_unit_command(params.get("command"))}
@@ -578,7 +585,9 @@ class Connection:
             self.close(error)
             raise error
         capability = (
-            "nativePostwriteForegroundReturn"
+            "nativeHeldDragStateV1"
+            if method == "dragState"
+            else "nativePostwriteForegroundReturn"
             if method == "finishForegroundReturn" or method == "finish" and "afterObservation" in params
             else "nativeClosedActivityHandoffV1"
             if method == "compactActivityScope"

@@ -42,6 +42,13 @@ import ApplicationServices
                         receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
                         return receipt.wire
                     }
+                    if kind == "app_drag" {
+                        do { try await NativeAppDragUnit.run(op, target: decoded.target, receipt: receipt, access: access) }
+                        catch { receipt.recordFailure(error) }
+                        AgentPointer.current?.recordOutcome(success: receipt.succeeded)
+                        receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
+                        return receipt.wire
+                    }
                     do {
                         let resolved = try ResolveNativeTargetPass.run(decoded, op: op, access: access)
                         let boundary = try NativeUnitBoundary.make(

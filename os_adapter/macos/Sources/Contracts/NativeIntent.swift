@@ -26,8 +26,7 @@ struct NativeIntent {
         let value = try object(raw, keys: Set(["kind", "parameters"] + (hasGlobalInput ? ["globalInput"] : [])))
         kind = try string(value["kind"], label: "intent.kind")
         globalInput = hasGlobalInput ? try boolean(value["globalInput"], label: "intent.globalInput") : false
-        guard !globalInput || mode == "write" && Self.globalInputKinds.contains(kind),
-            !["drag_begin", "drag_move", "drag_end"].contains(kind) || globalInput
+        guard !globalInput || mode == "write" && Self.globalInputKinds.contains(kind)
         else { throw DriverError("global input requires an explicit input intent", code: .invalidRequest) }
         guard var parameters = value["parameters"] as? [String: Any], JSONSerialization.isValidJSONObject(parameters),
             (mode == "read" && kind == "read")

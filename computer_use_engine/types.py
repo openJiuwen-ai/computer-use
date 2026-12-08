@@ -3,8 +3,9 @@
 
 """Small public values; native identities and wire options stay private."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, Mapping, Protocol, TypeAlias, TypedDict
+from typing import Literal, NotRequired, Protocol, TypeAlias, TypedDict
 
 from .visual.model import VisualIndex, VisualRef
 
@@ -128,6 +129,35 @@ class ObservationError(Protocol):
     code: str
     detail: str
     session_usable: bool
+
+
+class DragState(TypedDict):
+    """Native lifecycle at sampledAtUptimeMs, not a promise about later input."""
+
+    gestureId: str
+    scope: NotRequired[Literal["global", "app"] | None]
+    releaseDispatch: NotRequired[Literal["dispatched", "notDispatched"] | None]
+    state: Literal["holding", "released", "expired", "unknown"]
+    remainingMs: int | None
+    timeoutMs: int | None
+    endReason: str | None
+    position: Mapping[str, float] | None
+    sampledAtUptimeMs: float
+
+
+@dataclass(frozen=True)
+class DragFeedback:
+    """An executed move, its observation and independently sampled native state.
+
+    A later failure also carries this value as ``error.drag_feedback``. That
+    preserves the already executed move without turning the failure into success.
+    """
+
+    action: ActionResult | None
+    observation: Observation | None
+    gesture: DragState | None
+    observation_error: BaseException | None = None
+    gesture_error: BaseException | None = None
 
 
 class PreparationImpact(Protocol):

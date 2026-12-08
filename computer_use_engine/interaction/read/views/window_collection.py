@@ -11,42 +11,62 @@ from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import (
     adopt,
+    member_target,
     refresh,
 )
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
-from computer_use.native.queries import optional_observation_budget, remaining_observation_budget_ms
+from computer_use.native.queries import (
+    OptionalObservationBudgetExceeded,
+    optional_observation_budget,
+    remaining_observation_budget_ms,
+)
 from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.operations import OperationDeadlineExceeded
 
 from .capture_companions import (
     SHARING_CONTROL_BUDGET_MS,
     SHARING_CONTROL_FIELDS,
     CapturedSharingControl,
     captured_parent,
+    optional_classification_exhausted,
 )
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
 from .initial_window import read_initial_window
-from .window_parts import CollectedWindowScope, WindowBatch, _collection_gap, merge_member_capture, remember
+from .window_parts import (
+    _OPTIONAL_COMPANION_IMAGE_GAP,
+    CollectedWindowScope,
+    WindowBatch,
+    WindowPart,
+    _collection_gap,
+    merge_member_capture,
+    remember,
+)
 
 
-def raise_unrecoverable_probe_error(controller, session, error):
+def raise_unrecoverable_probe_error(controller, session, generation, error):
     """Only a local, effect-free observation failure may fall back to pixels."""
-    if controller.port.calls.retired or controller.transport.session != session:
+    if isinstance(error, OperationDeadlineExceeded):
+        raise error
+    if (
+        controller.port.calls.retired or controller.transport.session != session
+        or controller.port.connection.session_identity != generation
+    ):
         raise error
     if isinstance(error, ComputerUseError):
         local = error.code in (
             "observation_incomplete", "execution_failed", "stale_target", "snapshot_expired",
             "unsupported_operation",
         )
-        if error.effect != "none" or not local:
+        if error.effect != "none" or error.scope_cleanup == "unknown" or not local:
             raise error
 
 
 async def probe_capture_status(reader, ui, request, plan, directory, permitted, identity, parts):
-    """Use a short native budget for optional classification, preserving pixel fallback."""
+    """Classify an optional child without turning incomplete evidence into a pixel request."""
     controller = reader.controller
     supports_budget = "nativeOptionalObservationBudgetV1" in controller.transport.capabilities
     item = permitted[identity.window]
@@ -54,12 +74,37 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
     if parent is None:
         return directory, permitted, None
     session = directory["session"]
+    generation = controller.port.connection.session_identity
+
+    def ensure_current_session():
+        if (
+            controller.port.calls.retired or controller.transport.session != session
+            or controller.port.connection.session_identity != generation
+        ):
+            raise ComputerUseError({
+                "code": "connection", "effect": "none", "target": "read",
+                "detail": "Native session changed during optional child classification.",
+            })
+
+    def defer_image(probe=None):
+        current = permitted.get(identity.window)
+        if current is None or WindowIdentity.of(current) != identity or identity.window == plan.principal:
+            return None
+        if captured_parent(current, directory, parts) is None:
+            return None
+        if probe is None:
+            probe = WindowPart(member_target(instance_state(ui), current))
+        probe.gaps += (_OPTIONAL_COMPANION_IMAGE_GAP,)
+        plan.defer_companion_image(identity, current, directory)
+        return probe
+
     try:
         with optional_observation_budget(SHARING_CONTROL_BUDGET_MS) if supports_budget else nullcontext():
             if request.view == "image" and item.get("node") is None:
                 # A visual catalogue may omit AX. Enrichment and the exact
                 # child's probe consume one allowance, not two fresh budgets.
                 directory = await refresh(controller, ui, accessibility=True)
+                ensure_current_session()
                 permitted = scoped_members(ui, request.related, directory)
                 plan.update(directory, permitted)
                 item = permitted.get(identity.window)
@@ -74,8 +119,13 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 fields=None if request.full else list(SHARING_CONTROL_FIELDS),
             )
     except (ComputerUseError, TimeoutError) as error:
-        raise_unrecoverable_probe_error(controller, session, error)
+        raise_unrecoverable_probe_error(controller, session, generation, error)
+        if isinstance(error, OptionalObservationBudgetExceeded) or (
+            isinstance(error, ComputerUseError) and optional_classification_exhausted(error.code, error.detail)
+        ):
+            return directory, permitted, defer_image()
         return directory, permitted, None
+    ensure_current_session()
     matches_window = probe.tree is not None and probe.snapshots_numbered and probe.identity == identity
     if matches_window and probe.target.session == session and probe.target.node == item["node"]:
         signature = probe.tree.capture.sharing_control_signature(probe.target.node)
@@ -83,6 +133,9 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
             probe.capture_status = CapturedSharingControl(parent.identity, *signature)
             plan.fold_capture_status(identity, item, directory)
             return directory, permitted, probe
+    same_source = probe.identity == identity and probe.target.session == session and probe.target.node == item["node"]
+    if same_source and any(optional_classification_exhausted(gap.code, gap.detail) for gap in probe.gaps):
+        return directory, permitted, defer_image(probe)
     return directory, permitted, None
 
 

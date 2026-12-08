@@ -9,6 +9,7 @@ import base64
 import builtins
 import hashlib
 import io
+import json
 import logging
 import os
 import pprint
@@ -25,6 +26,7 @@ from computer_use.client.host import (
     lookup_continuation_scope,
     set_action_handler,
     set_diagnostic_handler,
+    set_drag_result_handler,
     set_execution_guard,
     set_observation_handler,
     set_preview_handler,
@@ -64,7 +66,9 @@ from computer_use.session.operations import (
     application_activity_scope,
     current_operation_budget,
 )
+from computer_use.types import DragFeedback
 
+from .drag_presentation import drag_result_record
 from .image_delivery import prepare_image, project_document
 from .image_presentation import PresentationImages
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer
@@ -106,6 +110,7 @@ class Runtime:
         if send_pipeline is not None:
             _register_pipeline_transport(handler, self.pipeline_transport)
         set_action_handler(self.action)
+        set_drag_result_handler(self.drag_result)
         set_text_page_handler(self.text_page)
         set_observation_handler(self.observation)
         if os.environ.get("COMPUTER_USE_REMOTE_PREVIEW") == "1":
@@ -538,6 +543,23 @@ class Runtime:
         run["presentations"][id(original)] = presented
         return presented
 
+    def drag_result(self, result, **context):
+        """Publish each exact SDK result once per execution, independent of Python syntax."""
+        if not self.executor.is_owner:
+            self.executor.call(self.drag_result, result, **context)
+            return
+        run = _runs.get()
+        if run is None or not run["active"]:
+            return
+        if any(original is result for original, _record in run["dragResults"]):
+            return
+        self.flush_observations(run)
+        action = result_receipt(result.action) if isinstance(result, DragFeedback) else None
+        number = run["actions"].number_for(action) if action is not None else None
+        record = drag_result_record(result, action_number=number, **context)
+        run["dragResults"].append((result, record))
+        self.emit({"type": "text", "text": "Drag feedback: " + json.dumps(record, ensure_ascii=False)}, True)
+
     def print(self, *values, sep=" ", end="\n", file=None, flush=False):
         if not self.executor.is_owner:
             self.executor.call(self.print, *values, sep=sep, end=end, file=file, flush=flush)
@@ -563,7 +585,15 @@ class Runtime:
             ordinary.clear()
 
         for value in values:
+            if isinstance(value, DragFeedback) or any(original is value for original, _record in run["dragResults"]):
+                emit_ordinary()
+                self.drag_result(value)
+                continue
             if isinstance(value, ComputerUseError):
+                feedback = getattr(value, "drag_feedback", None)
+                if isinstance(feedback, DragFeedback):
+                    emit_ordinary()
+                    self.drag_result(feedback, error=value)
                 ordinary.append(failure_text(value))
                 continue
             label = self._text_page_labels.get(value)
@@ -773,6 +803,9 @@ class Runtime:
                 )
             await asyncio.gather(*list(run["pending"]), return_exceptions=True)
         try:
+            feedback = getattr(error, "drag_feedback", None)
+            if isinstance(feedback, DragFeedback):
+                self.drag_result(feedback, error=error)
             self.flush_observations(run)
             self.publish_output(run, complete=error is None)
         except Exception as failure:
@@ -800,6 +833,8 @@ class Runtime:
             content=run["output"].content.copy(),
             _meta={"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
         )
+        if run["dragResults"]:
+            result["_meta"]["computer-use"]["dragResults"] = [record for _original, record in run["dragResults"]]
         message = None
         if isinstance(error, _ExecutionCancelled):
             # The supervising host supplies the user-facing stop notice.
@@ -848,13 +883,14 @@ class Runtime:
 
     def namespace(self):
         computer = self.computer_factory()
-        return dict(
+        namespace = dict(
             __name__="__computer_use__",
             __builtins__=builtins,
             computer=computer,
             print=self.print,
             print_image=self.print_image,
         )
+        return namespace
 
     def evaluate(self, compiled, run):
         """Run ordinary synchronous Python away from the event-loop owner.
@@ -948,6 +984,7 @@ class Runtime:
             pending=set(),
             observationLogs=deque(),
             actions=ActionPresentation(),
+            dragResults=[],
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},
@@ -997,6 +1034,7 @@ class Runtime:
         finally:
             self.presenter.close()
             self.presentation_images.clear()
+            set_drag_result_handler(None)
 
 
 _original_print = builtins.print

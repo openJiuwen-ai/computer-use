@@ -200,10 +200,10 @@ class SessionExecutor:
             transport.preview_targets = self.preview_targets
         self._resources[id(controller)] = controller
 
-    def register_held_drag(self, controller, gesture_id):
+    def register_held_drag(self, controller, gesture_id, *, send_input=None):
         transport = controller.transport
         self._held_drags[id(controller)] = (
-            controller, gesture_id, transport, getattr(transport, "session_identity", None),
+            controller, gesture_id, transport, getattr(transport, "session_identity", None), send_input,
         )
 
     def forget_held_drag(self, controller, gesture_id):
@@ -215,7 +215,7 @@ class SessionExecutor:
         """Release cancelled holds via the original bounded driver shutdown."""
         async with self._resource_cleanup:
             for key, held in tuple(self._held_drags.items()):
-                controller, _, transport, identity = held
+                controller, _, transport, identity, _ = held
                 self._held_drags.pop(key, None)
                 if (controller.transport is not transport
                         or getattr(transport, "session_identity", None) != identity):
@@ -228,7 +228,7 @@ class SessionExecutor:
         held = self._held_drags.get(id(controller))
         if held is None:
             return
-        _, gesture_id, transport, identity = held
+        _, gesture_id, transport, identity, send_input = held
         if (controller.transport is not transport
                 or getattr(transport, "session_identity", None) != identity):
             self.forget_held_drag(controller, gesture_id)
@@ -240,9 +240,12 @@ class SessionExecutor:
         # End only its owned mouse pair through the ordinary execution spine,
         # under the existing cancellation checks and original generation.
         with transport.retain_session(identity):
-            await operation(lambda: controller.run(ComputerInput(
-                Intent("drag_end", {"gestureId": gesture_id}, global_input=True), (),
-            )))
+            if send_input is not None:
+                await send_input("drag_end", {"gestureId": gesture_id})
+            else:
+                await operation(lambda: controller.run(ComputerInput(
+                    Intent("drag_end", {"gestureId": gesture_id}, global_input=True), (),
+                )))
         self.forget_held_drag(controller, gesture_id)
 
     @staticmethod

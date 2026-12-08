@@ -19,7 +19,7 @@ from computer_use.interaction.read.acquisition.reader import (
 from computer_use.interaction.read.app import NativeAppReader
 from computer_use.interaction.read.pages import ContentPages
 from computer_use.interaction.records import ElementSnapshot
-from computer_use.interaction.requests import ComputerInput, ExecuteAction, FindElement
+from computer_use.interaction.requests import AppDragInput, ComputerInput, ExecuteAction, FindElement
 from computer_use.interaction.write.engine import Engine
 from computer_use.native.connection import Connection
 from computer_use.native.contracts import Binding, HostPolicy, Intent
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from computer_use.native.port import NativePort
     from computer_use.protocol.records import Record
     from computer_use.session.state import AppState
-    from computer_use.types import ActionResult, Observation, TextPage, WindowCatalogue
+    from computer_use.types import ActionResult, DragState, Observation, TextPage, WindowCatalogue
 
 
 def _observation_completion(result, error):
@@ -131,6 +131,10 @@ class SessionController:
         pass
 
     @overload
+    async def run(self, request: ObserveDrag) -> DragState:
+        pass
+
+    @overload
     async def run(self, request: FindElement | ResolveElement) -> ElementSnapshot:
         pass
 
@@ -144,7 +148,10 @@ class SessionController:
 
     @overload
     async def run(
-        self, request: ComputerInput | ExecuteAction | ActOnElement | ReopenApplication | UIKeyboard | UIPointer,
+        self,
+        request: (
+            ComputerInput | AppDragInput | ExecuteAction | ActOnElement | ReopenApplication | UIKeyboard | UIPointer
+        ),
     ) -> ActionResult:
         pass
 
@@ -352,6 +359,7 @@ if TYPE_CHECKING:
         DiscoverApps,
         DiscoverWindows,
         ObserveDesktop,
+        ObserveDrag,
         ObserveElement,
         ObserveText,
         ObserveUI,

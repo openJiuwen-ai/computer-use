@@ -63,6 +63,32 @@ def publish_cancelled_action(error, receipt):
 # pylint: disable-next=invalid-name
 _observation_handler = None
 
+# Separate from observation delivery: existing hosts need not understand drag
+# result records. Opting in adds presentation only, never a computer operation.
+_drag_result_handler = None
+
+
+def set_drag_result_handler(handler):
+    global _drag_result_handler
+    _drag_result_handler = handler
+
+
+def drag_result_completed(result, *, error=None, **context):
+    """Publish a sampled result without replacing its original operation failure."""
+    if _drag_result_handler is None:
+        return
+    try:
+        _drag_result_handler(result, error=error, **context)
+    except BaseException as failure:  # Preserve original cancellation/failure and its partial result.
+        if error is not None:
+            error.add_note(f"Drag result presentation failed: {type(failure).__name__}.")
+            return
+        from computer_use.types import DragFeedback
+
+        if isinstance(result, DragFeedback):
+            failure.drag_feedback = result
+        raise
+
 
 def set_observation_handler(handler):
     global _observation_handler
