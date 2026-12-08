@@ -73,7 +73,8 @@ t̂ = 预计时延 / time_scale，ĉ = 预计成本 / cost_scale
 ## 集成
 
 - `AgentConfig.routing: RoutingConfig`（开关、权重、先验、paths/metrics 文件、风险策略）。
-- 新增一个模型工具 `route_task(task, app?, arguments?, subtasks?, choose?)`（`ComputerUseToolkit`）：返回排序后的候选与指标明细、决策与理由；决策为 EXECUTE 时直接执行并回传结果与校验结论。`choose` 把最终选择权显式交还模型，绕开关键词匹配的弱项。刻意保持单工具最小接口。
+- 模型工具 `route_task(task, app?, arguments?, subtasks?, choose?)`（`ComputerUseToolkit`）：返回统一 JSON 合同中的候选、决策、唯一 `selection`、`next` 和 `outcome`；决策为 EXECUTE 时执行注册路径并回传结果与校验结论。兜底仅选路，任务结果为未知且未派发。模型不接收先验打分；分数及分解保留在调用方与 journal 的 `diagnostics`。`choose` 覆盖候选排名，eligibility 仍生效。详见 [route_task 返回合同](route-output-linux-click.md)。
+- `ToolOutput.success` 表示路由工具是否正常形成结果；正常拒绝和路线执行失败仍为 `true`。任务是否完成以 `route.outcome.success` 为准；拒绝或未执行为 `null`，不能当成执行失败或成功。
 - `computer_use` 调用计时并自动累计到兜底指标（路由发起的调用去重）。
 - 系统提示增补：何时调用 route_task、gui_fallback / refuse / decompose 各自如何继续。
 

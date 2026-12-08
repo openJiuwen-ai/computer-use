@@ -26,7 +26,6 @@ from computer_use_agent.routing import (
     TaskPath,
     Verdict,
     gui_fallback_path,
-    render_plan,
     score_path,
 )
 from computer_use_agent.routing.executors import (
@@ -353,7 +352,7 @@ def test_router_fallback_to_gui_when_confidence_unreachable():
     assert result.plan.decision == "execute"
     assert result.plan.chosen.path.id == GUI_FALLBACK_ID
     assert result.success is None
-    assert "gui fallback" in result.summary
+    assert "no GUI task has been dispatched" in result.summary
     assert result.executions == ()
 
 
@@ -367,7 +366,7 @@ def test_router_refuses_when_even_gui_fallback_is_proven_bad():
     assert result.plan.decision == "refuse"
     assert result.success is False
     assert "GUI fallback success rate" in result.plan.reason
-    assert "do not force GUI operations" in render_plan(result.plan)
+    assert "GUI fallback success rate is unproven" in result.plan.reason
 
 
 def test_router_decompose_runs_subtasks_and_stops_at_first_failure():

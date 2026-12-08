@@ -34,8 +34,12 @@ task has been executed; continue with computer_use. If it decides refuse,
 explain the reason to the user and ask how to proceed instead of forcing GUI
 operations. Pass subtasks to split a complex task into independently routed
 subtasks, or choose to execute a specific path id from the returned candidates
-(eligibility rules still apply). A route reported with unknown effect must not
-be retried blindly.
+(eligibility rules still apply). Read the JSON result's selection, outcome and next:
+routing_status=completed means the routing call returned normally; only
+outcome.success=true confirms the routed task under its verifier. A null task
+success is unknown or unexecuted. next.subtask_index, when set, identifies the
+pending goal in subtasks. A route reported with unknown effect must not be retried
+blindly; next.action=observe requires observation before deciding to repeat it.
 """
 
 

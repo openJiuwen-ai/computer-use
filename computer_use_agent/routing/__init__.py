@@ -24,7 +24,7 @@ from .paths import (
     gui_fallback_path,
 )
 from .registry import PathRegistry
-from .router import Router, RouterConfig, RoutingPolicy, render_plan
+from .router import Router, RouterConfig, RoutingPolicy
 from .scorer import ScoreWeights, score_path
 from .verifiers import verify
 
@@ -54,7 +54,6 @@ __all__ = [
     "VerifySpec",
     "Verdict",
     "gui_fallback_path",
-    "render_plan",
     "score_path",
     "verify",
 ]
