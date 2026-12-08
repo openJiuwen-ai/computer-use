@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Build the SDK read engine for one native CPython release ABI."""
+"""Build the SDK read engine for the CPython 3.11 stable ABI."""
 
 import hashlib
 import io
@@ -20,10 +20,11 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 HOST_REQUIREMENT = (
-    "The Rust SDK requires a CPython 3.11–3.15 release ABI on macOS ARM64/x86_64, "
+    "The Rust SDK requires standard CPython 3.11–3.15 on macOS ARM64/x86_64, "
     "Windows x86_64 (MSVC), or glibc Linux ARM64/x86_64."
 )
-_PYTHON_TAGS = ("cp311", "cp312", "cp313", "cp314", "cp315")
+PYTHON_TAG = "cp311"
+ABI_TAG = "abi3"
 _TARGETS = {
     "macos-arm64": "aarch64-apple-darwin",
     "macos-x86_64": "x86_64-apple-darwin",
@@ -48,56 +49,45 @@ class ReadEngineBuild:
     filename: str
     target: str
     wheel_tag: tuple[str, str, str]
-    soabi: str
     library: str
 
 
 def build_for(backend_target, python_tag):
     """Resolve the exact extension and wheel names for a published build identity."""
     target = _TARGETS.get(backend_target)
-    if target is None or python_tag not in _PYTHON_TAGS:
+    if target is None or python_tag != PYTHON_TAG:
         return None
     system, machine = backend_target.split("-", 1)
-    minor = python_tag.removeprefix("cp")
     if system == "macos":
-        soabi, platform_tag = f"cpython-{minor}-darwin", f"macosx_14_0_{machine}"
-        extension, library = "so", "lib_ax_read.dylib"
+        filename, library, platform_tag = "_ax_read.abi3.so", "lib_ax_read.dylib", f"macosx_14_0_{machine}"
     elif system == "windows":
-        soabi, platform_tag = f"{python_tag}-win_amd64", "win_amd64"
-        extension, library = "pyd", "_ax_read.dll"
+        filename, library, platform_tag = "_ax_read.pyd", "_ax_read.dll", "win_amd64"
     else:
-        soabi, platform_tag = f"cpython-{minor}-{machine}-linux-gnu", f"linux_{machine}"
-        extension, library = "so", "lib_ax_read.so"
+        filename, library, platform_tag = "_ax_read.abi3.so", "lib_ax_read.so", f"linux_{machine}"
     return ReadEngineBuild(
         backend_target,
-        f"_ax_read.{soabi}.{extension}",
+        filename,
         target,
-        (python_tag, python_tag, platform_tag),
-        soabi,
+        (PYTHON_TAG, ABI_TAG, platform_tag),
         library,
     )
 
 
 def host_build():
-    """Select a full-API build for this exact interpreter and native host."""
-    system = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
-    if system is None or sys.implementation.name != "cpython":
+    """Select the stable ABI build on a supported CPython host."""
+    if sys.implementation.name != "cpython" or not (3, 11) <= sys.version_info[:2] < (3, 16):
         return None
+    if any(sysconfig.get_config_var(flag) for flag in ("Py_GIL_DISABLED", "Py_DEBUG")):
+        return None
+    system = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     machine = platform.machine().lower()
     machine = {"amd64": "x86_64", "aarch64": "arm64"}.get(machine, machine)
-    if system == "linux" and machine == "arm64":
-        machine = "aarch64"
-    # Windows CPython 3.11 and 3.12 expose EXT_SUFFIX without SOABI.
-    config_key = "EXT_SUFFIX" if system == "windows" else "SOABI"
-    installed_abi = sysconfig.get_config_var(config_key)
-    for tag in _PYTHON_TAGS:
-        build = build_for(f"{system}-{machine}", tag)
-        if build is None:
+    if system == "linux":
+        if not (sysconfig.get_config_var("SOABI") or "").endswith("-linux-gnu"):
             return None
-        expected_abi = build.filename.removeprefix("_ax_read") if system == "windows" else build.soabi
-        if expected_abi == installed_abi:
-            return build
-    return None
+        if machine == "arm64":
+            machine = "aarch64"
+    return build_for(f"{system}-{machine}", PYTHON_TAG)
 
 
 def notice_path(extension):
@@ -170,14 +160,14 @@ def build_read_engine(root, output):
         raise RuntimeError(HOST_REQUIREMENT)
     output = Path(output)
     if output.name != build.filename:
-        raise RuntimeError(f"This interpreter builds {build.filename}. Build the artifact with its target Python ABI.")
+        raise RuntimeError(f"The stable ABI extension must be named {build.filename}.")
     crate = Path(root) / "computer_use_engine/interaction/read/accessibility"
-    # Cargo's library basename omits the Python ABI. Keep Windows linker
-    # outputs close to the checkout root to leave room for Cargo's nesting.
+    # Keep Windows linker outputs close to the checkout root to leave room
+    # for Cargo's nesting.
     target_root = crate.resolve() / "target"
     if build.backend_target == "windows-x86_64":
         target_root = Path(root).resolve() / ".build/rust"
-    target_dir = target_root / build.soabi
+    target_dir = target_root / ABI_TAG
     with (crate / "rust-toolchain.toml").open("rb") as specification:
         toolchain = tomllib.load(specification)["toolchain"]["channel"]
     environment = {

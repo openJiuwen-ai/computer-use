@@ -6,7 +6,7 @@ Build a wheel containing the platform driver and the Rust accessibility read ext
 
 ## 1. Install the toolchain and system dependencies
 
-Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [rustup](https://rustup.rs/). The SDK and MCP use standard CPython 3.11–3.15, and DeepAgent uses 3.11–3.13. The commands below use 3.12. If you choose another minor version, use it for both the build and the installation.
+Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [rustup](https://rustup.rs/). The SDK and MCP use standard CPython 3.11–3.15, and DeepAgent uses 3.11–3.13. The commands below use 3.12. The `cp311-abi3` wheel can be installed on any of these standard CPython versions for the same platform and architecture.
 
 | Target | Build dependencies | Desktop runtime |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ uv pip install --python .build/venv --group build -r pyproject.toml "pip>=23.1"
 rustup run 1.85.1 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-Find the wheel in `dist/`. A complete build has the target CPython and platform tags in the filename, such as `openjiuwen_computeruse-0.0.1-cp312-cp312-macosx_14_0_arm64.whl`. Build separately for each Python minor version and platform architecture.
+Find the wheel in `dist/`. A complete build has the stable ABI and platform tags in the filename, such as `openjiuwen_computeruse-0.0.1-cp311-abi3-macosx_14_0_arm64.whl`. Build once for each platform architecture.
 
 A source build can still produce an installable wheel if a native component fails to build. `Computer Use driver unavailable (native_build_failed)` identifies a driver build failure, and `Rust accessibility engine unavailable (native_build_failed)` identifies a Rust extension build failure. Check the output before the warning. If you only see the warning, check that the tools from step 1 are available in the current shell. Fix the error, rebuild, and read a real window in step 4 to verify the installed wheel.
 

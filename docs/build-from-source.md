@@ -6,7 +6,7 @@
 
 ## 1. 安装工具链和系统依赖
 
-所有平台都需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [rustup](https://rustup.rs/)。SDK 和 MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。下文统一使用 3.12。选择其他小版本时，在构建和安装命令中使用同一版本。
+所有平台都需要 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [rustup](https://rustup.rs/)。SDK 和 MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。下文统一使用 3.12。同一平台和架构的 `cp311-abi3` wheel 可安装到上述任一标准版 CPython。
 
 | 目标系统 | 源码构建依赖 | 桌面运行条件 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ uv pip install --python .build/venv --group build -r pyproject.toml "pip>=23.1"
 rustup run 1.85.1 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-产物在 `dist/`。完整构建的文件名带有目标 CPython 和平台标签，例如 `openjiuwen_computeruse-0.0.1-cp312-cp312-macosx_14_0_arm64.whl`。每个 Python 小版本和平台架构分别构建。
+产物在 `dist/`。完整构建的文件名带有稳定 ABI 和平台标签，例如 `openjiuwen_computeruse-0.0.1-cp311-abi3-macosx_14_0_arm64.whl`。每个平台架构构建一次。
 
 源码打包允许原生组件构建失败时继续生成可安装的 wheel。若终端输出 `Computer Use driver unavailable (native_build_failed)` 或 `Rust accessibility engine unavailable (native_build_failed)`，分别表示驱动或 Rust 扩展构建失败。先查看警告前的构建输出。如果只有警告，重新检查第 1 步的工具链是否在当前终端可用。修复后重建，再按第 4 步实际读取一次窗口。
 
