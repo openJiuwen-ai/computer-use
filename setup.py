@@ -186,7 +186,7 @@ def install_source_backend(build_lib: Path, output: Path, platform_tag: str | No
             ):
                 raise
             (output / "backend.json").unlink(missing_ok=True)
-            _LOG.debug("Could not assemble the source-built Computer Use driver.", exc_info=True)
+            _LOG.warning("Could not assemble the source-built Computer Use driver. %s", error)
             reason = "native_build_failed"
     status_file = "backend-status.json"
     status = json.dumps({"reason": reason}).encode("utf-8")
@@ -281,8 +281,8 @@ class BuildReadEngine(build_ext):
             return
         try:
             READ_ENGINE["build_read_engine"](ROOT, output)
-        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError):
-            _LOG.debug("Could not build the Rust accessibility read engine.", exc_info=True)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+            _LOG.warning("Could not build the Rust accessibility read engine. %s", error)
             self.record_source_failure(output, "native_build_failed")
         else:
             output.with_name("_ax_read_status.json").unlink(missing_ok=True)
