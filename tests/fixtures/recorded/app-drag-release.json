@@ -1,0 +1,232 @@
+{
+  "recipient_alive": [
+    {
+      "method": "begin",
+      "params": {
+        "intent": {
+          "globalInput": false,
+          "kind": "drag_end",
+          "parameters": {
+            "gestureId": "00000000-0000-4000-8000-000000000001"
+          }
+        },
+        "mode": "write",
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        }
+      },
+      "result": {
+        "operation": "recorded-operation",
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        },
+        "remainingMs": 29998,
+        "appChangeBaseline": null
+      }
+    },
+    {
+      "method": "execute",
+      "params": {
+        "operation": "recorded-operation",
+        "step": 1,
+        "command": {
+          "kind": "app_drag",
+          "primitiveId": "app_drag",
+          "target": {
+            "session": "recorded-session",
+            "instance": "recorded-app",
+            "rootWindow": "recorded-window",
+            "surface": "recorded-surface",
+            "node": null,
+            "capture": null
+          },
+          "foreground": false
+        }
+      },
+      "result": {
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        },
+        "dispatch": "dispatched",
+        "detail": "Application drag released.",
+        "preparation": [],
+        "confirmation": "unavailable",
+        "cleanup": "complete",
+        "errorCode": null,
+        "retryReason": null,
+        "context": null,
+        "impact": {
+          "coverage": "complete",
+          "effects": [
+            {
+              "stage": "cleanup",
+              "device": "mouse",
+              "transport": "process",
+              "mechanism": "CGEvent.postToPid",
+              "state": "invoked"
+            }
+          ],
+          "foregroundChanged": "no",
+          "clipboardRestoration": "notUsed",
+          "foregroundRestoration": "notUsed",
+          "omittedEffects": 0
+        }
+      }
+    },
+    {
+      "method": "finish",
+      "params": {
+        "operation": "recorded-operation"
+      },
+      "result": {
+        "cleanup": "complete"
+      }
+    },
+    {
+      "method": "dragState",
+      "params": {
+        "gestureId": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": {
+        "gestureId": "00000000-0000-4000-8000-000000000001",
+        "scope": "app",
+        "releaseDispatch": "dispatched",
+        "state": "released",
+        "remainingMs": 0,
+        "timeoutMs": 30000,
+        "endReason": "explicit_release",
+        "position": {
+          "x": 348,
+          "y": 253
+        },
+        "sampledAtUptimeMs": 413126121.313439
+      }
+    }
+  ],
+  "recipient_exited": [
+    {
+      "method": "begin",
+      "params": {
+        "intent": {
+          "globalInput": false,
+          "kind": "drag_end",
+          "parameters": {
+            "gestureId": "00000000-0000-4000-8000-000000000001"
+          }
+        },
+        "mode": "write",
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        }
+      },
+      "result": {
+        "operation": "recorded-operation",
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        },
+        "remainingMs": 29998,
+        "appChangeBaseline": null
+      }
+    },
+    {
+      "method": "execute",
+      "params": {
+        "operation": "recorded-operation",
+        "step": 1,
+        "command": {
+          "kind": "app_drag",
+          "primitiveId": "app_drag",
+          "target": {
+            "session": "recorded-session",
+            "instance": "recorded-app",
+            "rootWindow": "recorded-window",
+            "surface": "recorded-surface",
+            "node": null,
+            "capture": null
+          },
+          "foreground": false
+        }
+      },
+      "result": {
+        "target": {
+          "session": "recorded-session",
+          "instance": "recorded-app",
+          "rootWindow": "recorded-window",
+          "surface": "recorded-surface",
+          "node": null,
+          "capture": null
+        },
+        "dispatch": "notDispatched",
+        "detail": "Application drag ended; its original recipient is unavailable, so no mouse-up was dispatched.",
+        "preparation": [],
+        "confirmation": "confirmed",
+        "cleanup": "complete",
+        "errorCode": null,
+        "retryReason": null,
+        "context": null,
+        "impact": {
+          "coverage": "complete",
+          "effects": [],
+          "foregroundChanged": "no",
+          "clipboardRestoration": "notUsed",
+          "foregroundRestoration": "notUsed",
+          "omittedEffects": 0
+        }
+      }
+    },
+    {
+      "method": "finish",
+      "params": {
+        "operation": "recorded-operation"
+      },
+      "result": {
+        "cleanup": "complete"
+      }
+    },
+    {
+      "method": "dragState",
+      "params": {
+        "gestureId": "00000000-0000-4000-8000-000000000001"
+      },
+      "result": {
+        "gestureId": "00000000-0000-4000-8000-000000000001",
+        "scope": "app",
+        "releaseDispatch": "notDispatched",
+        "state": "released",
+        "remainingMs": 0,
+        "timeoutMs": 60000,
+        "endReason": "explicit_release",
+        "position": {
+          "x": 348,
+          "y": 253
+        },
+        "sampledAtUptimeMs": 413173482.56481
+      }
+    }
+  ]
+}

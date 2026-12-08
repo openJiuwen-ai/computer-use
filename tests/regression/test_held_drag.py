@@ -238,9 +238,9 @@ def test_release_failure_does_not_hide_original_error(monkeypatch):
         assert "release failed" in original.__notes__[0]
 
 
-def test_held_drag_cannot_become_application_directed():
-    with pytest.raises(ValueError, match="explicit global"):
-        Intent("drag_begin", {"gestureId": "one"})
+def test_held_drag_intent_keeps_its_explicit_input_scope():
+    assert not Intent("drag_begin", {"gestureId": "one"}).global_input
+    assert Intent("drag_begin", {"gestureId": "one"}, global_input=True).global_input
 
 
 @pytest.mark.parametrize("kinds", [("drag_begin",), ("drag_begin", "drag_move"), ("drag_begin", "drag_end")])
