@@ -657,7 +657,7 @@ class ExecutionSession:
 
     def reset(self, reason="Execution reset requested."):
         if self._resetting is not None:
-            return self._resetting
+            return asyncio.shield(self._resetting)
         if self._banner is not None:
             self._banner.reset()
         # Once code was sent, resetting Python state cannot prove how far that
@@ -790,7 +790,9 @@ class ExecutionSession:
                 self._resetting = None
 
         task.add_done_callback(clear)
-        return task
+        # A disconnected caller may stop waiting. The session still owns
+        # worker retirement and the completion receipt for the interrupted call.
+        return asyncio.shield(task)
 
     def close(self):
         self._closed = True
