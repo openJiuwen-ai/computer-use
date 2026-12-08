@@ -14,8 +14,10 @@ from computer_use_linux.control.click.pipeline import NativeClickPipeline
 from computer_use_linux.control.input_context.model import ContextUnits, InputUnits
 from computer_use_linux.control.input_context.pipeline import NativeInputContextPipeline
 from computer_use_linux.control.native_action import NativeAction, action_intent
+from computer_use_linux.control.native_app_drag import NativeAppDrag, app_scope
 from computer_use_linux.control.native_current_receiver import NativeCurrentReceiver
 from computer_use_linux.control.native_desktop_input import NativeDesktopInput
+from computer_use_linux.control.native_drag_session import DRAG_INTENTS
 from computer_use_linux.control.native_element_pointer import NativeElementPointer
 from computer_use_linux.control.native_global_input import INTENT_DECODERS, NativeGlobalInput
 from computer_use_linux.control.native_keyboard import NativeKeyboard, keyboard_intent
@@ -199,6 +201,8 @@ class NativeExecution:
         self.pointer = NativePointer(backend, self.store, self.directory, self.captures)
         self.launch = NativeLaunch(backend, self.directory)
         self.global_input = NativeGlobalInput(backend)
+        self.drags = self.global_input.drags
+        self.app_drag = NativeAppDrag(backend, self.store, self.directory, self.captures, self.drags)
         self.capabilities = CAPABILITIES + (
             ["nativeCapture", "nativeCaptureKinds"] if getattr(backend.desktop, "can_capture", False) else []
         )
@@ -208,7 +212,8 @@ class NativeExecution:
             self.capabilities += [
                 "nativeGlobalInput",
                 "nativePointLocation",
-                *("nativeGlobalInput:" + kind for kind in INTENT_DECODERS),
+                *("nativeGlobalInput:" + kind for kind in INTENT_DECODERS
+                  if not kind.startswith("drag_") or self.drags.supported),
                 "nativeKeyboardIntents",
                 "nativeElementPointer",
                 "nativeControlParts",
@@ -217,6 +222,10 @@ class NativeExecution:
             ]
             if getattr(backend.desktop, "can_capture", False):
                 self.capabilities += ["nativePointer", "nativeDesktopInput"]
+        if self.drags.supported or self.drags.app_supported:
+            self.capabilities.append("nativeHeldDragStateV1")
+        if self.drags.app_supported:
+            self.capabilities += ["nativeAppHeldDragV1", *("nativeAppInput:" + kind for kind in DRAG_INTENTS)]
         backend.ax.focus_lost = self.keyboard_recipients.focus_lost
         self.resources = NativeResourceScope(
             store=self.store,
@@ -267,7 +276,7 @@ class NativeExecution:
             session=session,
             current=self.resources.current_view,
             finished=self.resources.finished,
-            units=InputUnits(**vars(units), launch=self.launch, global_input=self.global_input),
+            units=InputUnits(**vars(units), launch=self.launch, global_input=self.global_input, app_drag=self.app_drag),
             expire=self.resources.expire,
             decode_binding=partial(binding, allow_global=True),
             click=NativeClickPipeline(self.action, self.pointer, self.element_pointer),
@@ -314,7 +323,10 @@ class NativeExecution:
     def begin_operation(self, target, intent, writable, ctx, click_contract=None, *, action_intent_offers=False):
         self.expire()
         require(self.current is None, "Another native operation is active.")
-        if target.get("surface") is not None:
+        directed_hold = writable and not target.get("global") and intent["kind"] in DRAG_INTENTS
+        self.drags.admit(intent, writable, global_input=target.get("global") is True,
+                         scope=app_scope(target) if directed_hold else None)
+        if target.get("surface") is not None and not (directed_hold and intent["kind"] == "drag_end"):
             if target["capture"] is None:
                 self.b.ax.begin(ctx)
             self.directory.validate(target, ctx)
@@ -326,6 +338,10 @@ class NativeExecution:
     def perform(self, method, params, ctx):
         # Validate the entire frame before touching a provider or taking a
         # scope. The whole session uses v6, including unsupported operations.
+        if method == "dragState":
+            require(self.drags.supported or self.drags.app_supported,
+                    "Held drag state requires an X11 input route.", "unsupported_operation")
+            return self.drags.state(params)
         if method == "finish":
             fields(params, ("operation",))
             string(params["operation"])
@@ -368,6 +384,9 @@ class NativeExecution:
                     "An installation accepts only an explicit launch intent.",
                 )
                 self.launch.installation(target)
+            if writable and not launch and intent["kind"] in DRAG_INTENTS:
+                intent = self.app_drag.begin(intent, target)
+                return self.begin_operation(target, intent, True, ctx)
             if writable and not launch and target["capture"] is not None:
                 require(
                     intent["kind"] in ("click", "scroll", "drag")
@@ -412,6 +431,7 @@ class NativeExecution:
         return self.queries.run(params, ctx)
 
     def close(self):
+        self.drags.close()
         self.keyboard_recipients.clear()
         if getattr(self.b.ax, "focus_lost", None) == self.keyboard_recipients.focus_lost:
             self.b.ax.focus_lost = None

@@ -53,6 +53,7 @@ namespace ComputerUse.Windows
         readonly NativeQueryPipeline queries;
         readonly NativeCapturePipeline captures;
         readonly NativeExecution writer;
+        readonly INativeHeldDrag heldDrag;
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
         readonly Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer;
@@ -99,9 +100,10 @@ namespace ComputerUse.Windows
             string session, INativeReadBackend reader, NativeExecution writer = null,
             INativeCaptureBackend capture = null,
             Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer = null,
-            NativeApplicationLaunch launch = null)
+            NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null)
         {
             this.session = session;
+            this.heldDrag = heldDrag;
             binding = raw => NativeBinding.Resolve(raw, session);
             this.reader = reader;
             this.writer = writer;
@@ -214,6 +216,11 @@ namespace ComputerUse.Windows
         }
         object PerformCore(string method, Dictionary<string, object> p, Request r)
         {
+            if (method == "dragState")
+            {
+                if (heldDrag == null) throw new Failure("unsupported_operation", "held drag state is unavailable");
+                return heldDrag.State(p, r);
+            }
             if (method == "finish")
             {
                 Wire.Keys(p, "operation");
@@ -275,7 +282,8 @@ namespace ComputerUse.Windows
                 if (operation != null)
                     throw new Failure("busy", "another native operation is active");
                 r.Check();
-                if (!installation)
+                bool heldLease = writable && heldDrag != null && heldDrag.Admit(kind, parameters, global, r);
+                if (!installation && !heldLease)
                     NativeResourcePipeline.Acquire(writable, target, r, global ? null : reader,
                                                    writer == null ? null : new Func<Request, IDisposable>(writer.Acquire),
                                                    ref lease, ref retired);

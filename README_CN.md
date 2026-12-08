@@ -77,7 +77,7 @@ DeepAgent 负责模型调用、对话上下文与工具循环。引擎维护目�
 - **无障碍树优先**：元素按十进制 ref 编号，支持 `element(path)` 路径查询、文本分页读取、菜单读取。
 - **可核验回执**：派发结果与写后观察分别返回。观察默认展示 diff，截图通过显式读取获取。
 - **后台优先输入**：App 方法可用 `window=` 指定范围。macOS 的全局输入由 Computer 的直接输入方法触发。
-- **macOS 拖动反馈**：通过窗口定向 `app.begin_drag()` 或全局 `computer.begin_drag()` 按住、观察、调整并松开，通用 MCP 工具交付新图与状态。详见[使用方法与窗口定向拖动限制](docs/mcp.md#macos-拖动与视觉反馈)。
+- **拖动反馈**：通过支持持按能力的 macOS、Windows、Linux X11 驱动，使用全局 `computer.begin_drag()` 或窗口定向 `app.begin_drag()` 按住、观察、调整并松开，通用 MCP 工具交付新图与状态。详见[使用方法与窗口定向拖动限制](docs/mcp.md#拖动与视觉反馈)。
 - **跨平台原生驱动**：macOS、Windows、Linux 各一套，协议一致。
 - **可观测**：每次执行写入 `~/.computer-use/logs` 的 JSONL 日志，含代码、观测与回执。
 

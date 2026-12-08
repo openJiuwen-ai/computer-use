@@ -9,7 +9,12 @@ this leaf never selects another route, retries or acquires another budget.
 
 
 def acquire_native_resources(operation, ctx, coordinate):
-    if operation.writable:
+    # Held input owns a supervised, cross-RPC reference to the same desktop
+    # lease. Taking a second flock here would deadlock our own continuation.
+    held_input = operation.intent["kind"] in (
+        "drag_begin", "drag_move", "drag_end"
+    )
+    if operation.writable and not held_input:
         lease = coordinate(ctx)
         lease.__enter__()
 

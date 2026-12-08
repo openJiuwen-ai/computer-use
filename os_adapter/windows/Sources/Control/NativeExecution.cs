@@ -32,6 +32,10 @@ namespace ComputerUse.Windows
                     .Concat(desktopKeyboard != null && desktopKeyboard.SupportsPaste ? new[] { "nativeGlobalInput:paste" } : new string[0])
                     .Concat(SupportsGlobalPointer ? new[] { "nativeGlobalInput:click", "nativeGlobalInput:scroll",
                                                            "nativeGlobalInput:drag", "nativePointLocation" } : new string[0])
+                    .Concat(heldDrag == null ? new string[0] : new[] { "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move",
+                                                                        "nativeGlobalInput:drag_end", "nativeHeldDragStateV1" })
+                    .Concat(appDrag == null ? new string[0] : new[] { "nativeAppHeldDragV1", "nativeAppInput:drag_begin",
+                                                                        "nativeAppInput:drag_move", "nativeAppInput:drag_end" })
                     .Concat(currentReceiver == null ? new string[0] : new[] { "nativeCurrentReceiver" })
                     .Concat(scroll == null ? new string[0] : new[] { "nativeScrollPattern" })
                     .ToArray();
@@ -46,6 +50,8 @@ namespace ComputerUse.Windows
         readonly NativePointer pointer;
         readonly NativeScroll scroll;
         readonly INativeCurrentReceiverProvider currentReceiver;
+        readonly INativeHeldDrag heldDrag;
+        readonly INativeAppDragEndpoints appDrag;
         bool SupportsGlobalPointer
         {
             get { return pointer != null && pointer.SupportsGlobal; }
@@ -62,8 +68,11 @@ namespace ComputerUse.Windows
         internal NativeExecution(INativeObjectProvider provider, NativeKeyboard keyboard = null,
                                  NativePointer pointer = null, NativeScroll scroll = null,
                                  NativeKeyboard desktopKeyboard = null,
-                                 INativeCurrentReceiverProvider currentReceiver = null)
+                                 INativeCurrentReceiverProvider currentReceiver = null, INativeHeldDrag heldDrag = null,
+                                 INativeAppDragEndpoints appDrag = null)
         {
+            this.heldDrag = heldDrag;
+            this.appDrag = heldDrag is INativeAppHeldDrag ? appDrag : null;
             this.provider = provider;
             this.objects = new NativeObjectPipeline(provider);
             this.keyboard = keyboard;
@@ -76,6 +85,7 @@ namespace ComputerUse.Windows
 
         internal IDisposable Acquire(Request r)
         {
+            if (heldDrag != null) heldDrag.Admit("other", Wire.Obj(), false, r);
             return provider.Acquire(r);
         }
 
@@ -84,11 +94,19 @@ namespace ComputerUse.Windows
             if (NativeBinding.IsGlobal(target))
             {
                 string kind = (string)intent["kind"];
-                if (SupportsGlobalPointer && new[] { "click", "scroll", "drag" }.Contains(kind))
+                if (heldDrag != null && NativeDragRequest.IsHeld(kind))
+                    new NativeDragRequest(kind, Wire.Object(intent["parameters"]));
+                else if (SupportsGlobalPointer && new[] { "click", "scroll", "drag" }.Contains(kind))
                     NativePointer.ValidateParameters(intent, true);
                 else if (desktopKeyboard != null && new[] { "key", "insert", "paste" }.Contains(kind))
                     desktopKeyboard.ValidateIntent(intent);
                 else throw new Failure("unsupported_operation", "the requested Windows desktop input is unavailable");
+            }
+            else if (NativeDragRequest.IsHeld((string)intent["kind"]) && appDrag != null)
+            {
+                if (target["surface"] == null || target["instance"] == null || target["rootWindow"] == null)
+                    throw new Failure("invalid_request", "directed drag requires a bound application window");
+                new NativeDragRequest((string)intent["kind"], Wire.Object(intent["parameters"]), true);
             }
             else if (pointer != null && (NativePointer.Intent(intent, target) || pointer.ElementIntent(intent, target)))
                 pointer.Validate(intent, target);
@@ -520,8 +538,36 @@ namespace ComputerUse.Windows
                     throw new Failure("stale_target", "global input cannot change the original session scope");
                 if (kind != "global_input" || !Equals(command["primitiveId"], "global") || (bool)command["foreground"])
                     throw new Failure("invalid_request", "global input has no object contract or foreground preparation");
+                string intent = (string)operation.Intent["kind"];
+                if (heldDrag != null && NativeDragRequest.IsHeld(intent))
+                {
+                    var receipt = Wire.Object(heldDrag.Execute(intent, Wire.Object(operation.Intent["parameters"]), operation.Original, r));
+                    operation.Dispatched = !Equals(receipt["dispatch"], "notDispatched");
+                    operation.Cleanup = (string)receipt["cleanup"];
+                    r.Dispatched |= operation.Dispatched;
+                    r.Effect |= operation.Dispatched;
+                    return receipt;
+                }
                 return SupportsGlobalPointer && new[] { "click", "scroll", "drag" }.Contains((string)operation.Intent["kind"])
                     ? pointer.ExecuteGlobal(operation, r) : desktopKeyboard.Execute(operation, command, r);
+            }
+            if (kind == "app_drag")
+            {
+                string intent = (string)operation.Intent["kind"];
+                if (appDrag == null || !NativeDragRequest.IsHeld(intent))
+                    throw new Failure("unsupported_operation", "window-directed held input is unavailable");
+                if (!Equals(command["primitiveId"], "app_drag") || (bool)command["foreground"] ||
+                    !NativeWriteOperation.Same(operation.Original, target))
+                    throw new Failure("invalid_request", "application drag cannot change its original target or request activation");
+                var parameters = new Dictionary<string, object>(Wire.Object(operation.Intent["parameters"]));
+                var endpoint = intent == "drag_end" ? null : appDrag.Resolve(target, parameters, r);
+                if (endpoint != null) { parameters["x"] = endpoint["x"]; parameters["y"] = endpoint["y"]; }
+                var receipt = Wire.Object(((INativeAppHeldDrag)heldDrag).ExecuteApp(intent, parameters, target, endpoint, r));
+                operation.Dispatched = !Equals(receipt["dispatch"], "notDispatched");
+                operation.Cleanup = (string)receipt["cleanup"];
+                r.Dispatched |= operation.Dispatched;
+                r.Effect |= operation.Dispatched;
+                return receipt;
             }
             if (operation.ClickV1)
                 return clicks.Execute(operation, command, r, operationId, step);

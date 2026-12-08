@@ -154,11 +154,12 @@ macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 
 macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
 全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
-#### macOS 拖动与视觉反馈
+#### 拖动与视觉反馈
 
 `app.begin_drag(start, window=ref, timeout=30)` 与 `computer.begin_drag(start, timeout=30)`
 同步返回同一种 `DragGesture`。前者将输入定向按下时绑定的原应用、原窗口，后者使用系统全局鼠标。
-本版本的两种分段输入均由 macOS 驱动提供；不支持的驱动会明确拒绝。窗口路线不会自动变成全局输入。
+macOS、Windows、Linux X11 驱动提供这两条分段输入路线；Linux Wayland 尚不支持。
+调用依据驱动能力，不支持的驱动会明确拒绝。窗口路线不会自动变成全局输入。
 
 通过通用 `computer_use` 执行 SDK 代码即可。先读取窗口，让模型收到图片；下面的 `app`、`ref`
 来自该次读取，示例坐标须替换为实际图片中的点。在下一次调用中按住并移动一次：

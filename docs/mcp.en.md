@@ -166,12 +166,13 @@ On macOS, `computer.click(target=p)` accepts an app image point or element and b
 Global keystrokes go to the current system keyboard focus. On Linux, global input depends on the desktop's capabilities.
 Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_input=False)` to restrict the session's global input.
 
-#### Dragging with visual feedback on macOS
+#### Dragging with visual feedback
 
 `app.begin_drag(start, window=ref, timeout=30)` and `computer.begin_drag(start, timeout=30)`
 synchronously return the same `DragGesture` type. The App method directs input to the original application
-and window bound at mouse-down; the Computer method uses the system-wide mouse. Both held-drag routes in
-this version require the macOS driver. Unsupported drivers reject them; App input never silently becomes global input.
+and window bound at mouse-down; the Computer method uses the system-wide mouse. Both routes are implemented
+by capable macOS, Windows and Linux X11 drivers; Wayland is not supported. Calls depend on driver capabilities.
+Unsupported drivers reject them; App input never silently becomes global input.
 
 Use SDK code through the normal `computer_use` tool. First read the window and let the model receive the image.
 In the following call, use the retained `app` and `ref`, replacing the example coordinates with points from that image:

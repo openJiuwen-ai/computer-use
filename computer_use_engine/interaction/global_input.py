@@ -42,7 +42,7 @@ def uses_global_primitive(port, request):
         or any(f"nativeGlobalInput:{intent}" not in port.capabilities for intent in required)
     ):
         raise local_failure(
-            "The current desktop driver does not support held drags. Update the macOS driver.",
+            "The current desktop driver does not support held drags. Update the driver or use a supported desktop.",
             "unsupported_operation", "Computer",
         )
     if port.platform == "windows" and kind == "click":

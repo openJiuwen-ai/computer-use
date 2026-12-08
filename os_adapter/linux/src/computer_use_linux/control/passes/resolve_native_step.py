@@ -31,6 +31,9 @@ def resolve_native_step(params, session, current, finished, decode_binding):
             and command["kind"] == "global_input" and params["step"] == 1,
             "Global input requires one step within the original explicit global scope.",
         )
+    if command["kind"] == "app_drag":
+        require(not operation.target.get("global") and command["target"] == operation.target
+                and params["step"] == 1, "App drag requires its original directed scope.")
     return NativeInputStep(operation, params["step"], command)
 
 

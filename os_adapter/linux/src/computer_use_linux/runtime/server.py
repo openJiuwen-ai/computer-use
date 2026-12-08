@@ -87,8 +87,13 @@ class Server:
                     )
                     integer(raw["cancel"], 1)
                     with self.pending_lock:
-                        for ctx in self.pending.get(raw["cancel"], []):
+                        contexts = self.pending.get(raw["cancel"], [])
+                        for ctx in contexts:
                             ctx.cancelled.set()
+                            # A read or queued request owns no held input. A
+                            # late cancel must not release a newer gesture.
+                            if self.native and ctx.held_gesture is not None:
+                                self.native.drags.interrupt("cancelled", identifier=ctx.held_gesture)
                     continue
                 integer(raw.get("id"))
                 timeout = raw.get("timeoutMs", 30000)
@@ -101,6 +106,8 @@ class Server:
             self.fatal = f"protocol: {error}"
         finally:
             self.stopped.set()
+            if self.native:
+                self.native.drags.interrupt("connection_closed", close=True)
 
     def run(self):
         threading.Thread(target=self._reader, name="stdio-reader", daemon=True).start()

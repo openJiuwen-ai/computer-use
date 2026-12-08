@@ -20,3 +20,4 @@ class ContextUnits:
 class InputUnits(ContextUnits):
     launch: object
     global_input: object
+    app_drag: object = None

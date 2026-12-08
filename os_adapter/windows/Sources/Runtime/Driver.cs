@@ -286,11 +286,12 @@ namespace ComputerUse.Windows
 
         void Execute(long id, string method, Dictionary<string, object> p, Request r)
         {
+            r.NativeRequestId = id;
             object response;
             try
             {
                 r.Check();
-                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish" }.Contains(method))
+                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish", "dragState" }.Contains(method))
                     throw new Failure("invalid_request", "method '" + method + "' is not supported by protocol 6");
                 var result = native.Perform(method, p, r);
                 // Units journal cancellation after possible dispatch in their

@@ -12,6 +12,7 @@ namespace ComputerUse.Windows
         static NativeReadStore workerStore;
         static NativeReadBackend workerReader;
         static NativePointerCaptures workerCaptures;
+        static INativeHeldDrag heldDrag;
         static object[] checkpoint = new object[0];
         static object[] capturesCheckpoint = new object[0];
         static NativeRuntime CreateRuntime(string session, bool globalInputAllowed)
@@ -24,15 +25,17 @@ namespace ComputerUse.Windows
             foreach (object raw in capturesCheckpoint)
                 captures.Retain(NativePointerCapture.Restore(raw, session));
             workerCaptures = captures;
-            var pointer = new NativePointer(new NativeWindowsPointer(reader.Store, captures, globalInputAllowed));
+            var pointerProvider = new NativeWindowsPointer(reader.Store, captures, globalInputAllowed);
+            var pointer = new NativePointer(pointerProvider);
             var clipboard = new NativeWindowsClipboard();
             var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pointer, allowGlobalInput: globalInputAllowed), clipboard);
             var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard);
             var execution = new NativeExecution(new NativeUiaObjects(reader.Store), keyboard, pointer,
                                                 new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard,
-                                                new NativeUiaCurrentReceiver(reader.Store));
+                                                new NativeUiaCurrentReceiver(reader.Store), heldDrag,
+                                                new NativeAppDragEndpoints(reader.Store, pointerProvider));
             return new NativeRuntime(session, reader, execution, new NativeCapture(reader.Store, session, captures),
-                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store));
+                                     AgentPointerFeedback.Point, new NativeApplicationLaunch(session, reader.Store), heldDrag);
         }
 
         [MTAThread]
@@ -61,6 +64,7 @@ namespace ComputerUse.Windows
                     if (line == null)
                         return 0;
                     var bootstrap = Wire.Object(Wire.Serializer().DeserializeObject(line));
+                    heldDrag = new NativeDragProxy(Wire.Str(bootstrap, "heldPipe"), Wire.Str(bootstrap, "session"));
                     checkpoint = Wire.Array(bootstrap["windows"]);
                     capturesCheckpoint = Wire.Array(bootstrap["captures"]);
                     Console.WriteLine(Wire.Json(Wire.Obj("ready", true)));
