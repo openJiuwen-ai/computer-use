@@ -5,6 +5,7 @@
 import hashlib
 import io
 import json
+import logging
 import os
 import platform
 import runpy
@@ -18,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
+
+_LOG = logging.getLogger(__name__)
 
 HOST_REQUIREMENT = (
     "The Rust SDK requires a CPython 3.11–3.15 release ABI on macOS ARM64/x86_64, "
@@ -165,16 +168,23 @@ def _read_engine_notice(crate, build, environment, toolchain, cargo):
 
 
 def _rust_commands(crate, environment, toolchain):
+    fallback = environment.get("RUSTC", "rustc"), "cargo"
     rustup = shutil.which("rustup")
     if rustup is None:
-        return environment.get("RUSTC", "rustc"), "cargo"
-    sysroot = subprocess.check_output(
-        [rustup, "run", "--install", toolchain, "rustc", "--print", "sysroot"],
-        cwd=crate,
-        env=environment,
-        text=True,
-        encoding="utf-8",
-    )
+        return fallback
+    try:
+        sysroot = subprocess.check_output(
+            [rustup, "run", "--install", toolchain, "rustc", "--print", "sysroot"],
+            cwd=crate,
+            env=environment,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        detail = (getattr(error, "stderr", None) or str(error)).strip()
+        _LOG.warning("Could not select Rust %s with Rustup. Trying the configured compiler.\n%s", toolchain, detail)
+        return fallback
     bin_directory = Path(sysroot.strip()) / "bin"
     suffix = ".exe" if sys.platform == "win32" else ""
     return str(bin_directory / f"rustc{suffix}"), str(bin_directory / f"cargo{suffix}")
