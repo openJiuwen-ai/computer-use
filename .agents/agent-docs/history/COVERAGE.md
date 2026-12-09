@@ -1,6 +1,6 @@
 # 编目覆盖与证据范围
 
-本次公共仓快照截止 **2026-12-09T15:19+08:00**。首次编目使用的开发工作树基线是 `9eec51b7`，公共 develop 固定至 `ae1f62dad1d64eb105fb95b72a263a240b3ad84b`。两者的功能与发布状态分别记录。[逐项来源清单](provenance/INDEX.md) · [快照和摘要校验值](provenance/snapshot.json)
+本次公共仓快照截止 **2026-12-09T15:19+08:00**。首次编目使用的开发工作树基线是 `9eec51b7`，公共 develop 固定至 `ae1f62dad1d64eb105fb95b72a263a240b3ad84b`。两者的功能与发布状态分别记录。[逐项来源清单](provenance/INDEX.md) · [快照和摘要校验值](provenance/snapshot.md)
 
 | 来源 | 已对账的范围 | 如何解释 |
 | --- | --- | --- |
@@ -21,6 +21,6 @@
 - 使用已标明的发现时间、有日期的证据或建档日。时间依据写在对应记录中。资料只留下登记时间时保留这一精度。代码提交、合入、发布和验收使用各自的证据。
 - 编目范围覆盖以上可复核的仓库、提交和档案。5 个当前仓和 16 个前身仓 Git 暂存现场对象仅保存工作区状态。截图、原始交互日志和模型提示留在来源，库内记录必要事实和定位信息。
 - 本次工作完成的是历史编目。原卡上的实机通过、候选或待验证结论沿用原证据范围。[原问题号索引](indexes/sources/cua/INDEX.md) · [公共 PR 索引](indexes/sources/public-pr/INDEX.md)
-- `cua_issues` 取自含本地更新的工作目录。`cua-docs` 和 `cua-dataset` 在核对时尚无提交基线。本地原件与涉及的证据索引共 4,490 份有完整字节指纹；Git 对象、远端 PR 和批次原始记录的定位方式见[来源清单](provenance/INDEX.md)。GitHub 配对取自[项目公共仓](https://github.com/openJiuwen-ai/computer-use)的 PR、issue 及其 GitCode 对端，具体采集时间见[快照](provenance/snapshot.json)。
+- `cua_issues` 取自含本地更新的工作目录。`cua-docs` 和 `cua-dataset` 在核对时尚无提交基线。本地原件与涉及的证据索引共 4,490 份有完整字节指纹；Git 对象、远端 PR 和批次原始记录的定位方式见[来源清单](provenance/INDEX.md)。GitHub 配对取自[项目公共仓](https://github.com/openJiuwen-ai/computer-use)的 PR、issue 及其 GitCode 对端，具体采集时间见[快照](provenance/snapshot.md)。
 
 [返回演进档案](INDEX.md)

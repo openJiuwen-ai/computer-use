@@ -23,16 +23,16 @@ relations:
 ---
 ~~~
 
-常用主题见[主题目录](../../history/indexes/topics/INDEX.md)。关系写在新记录中：`investigates` 调查、`fixes` 修复、`verifies` 复验、`revises` 修订、`supersedes` 替代、`reverts` 回退、`follows` 接续、`related` 相关。月目录自动列出正向和反向关联。公共 PR、提交、来源仓及相对路径或批次可作来源；可访问的固定提交、公开差异、实机证据在正文给出定位。公开合入、发布、分支候选及原任务实测分别说明。
+关系写在新记录中。常用关系有 `investigates` 调查、`fixes` 修复、`verifies` 复验、`revises` 修订、`supersedes` 替代、`reverts` 回退、`follows` 接续和 `related` 相关。正文链接原件，并注明公开 PR、固定提交或实机批次，区分候选、合入、发布与实际验证范围。
 
-~~~sh
-uv run --script .agents/tools/history_index.py --find '!81'
-uv run --script .agents/tools/history_index.py --find 'CUA-0415'
-uv run --script .agents/tools/history_index.py --find 2fab78d3
-uv run --script .agents/tools/history_index.py --write
-uv run --script .agents/tools/history_index.py --check
-~~~
+## 追加一条记录
 
-生成的目录与新增档案一起提交。`--check` 校验标识、日期、关联和来源清单，逐个跟随根 `AGENTS.md` 的仓内链接检查缺页及不可达文档。已有[来源快照](../../history/provenance/INDEX.md)保留首次回填时枚举的源键、条数、档案标识和摘要。后续事件用自己的稳定来源和日期追加；后续大批量编目应留下独立的覆盖范围与对账清单。原始图像、模型对话和现场凭据留在各自证据库。
+1. 在对应类型的年月目录新增 Markdown 文件，填写标题、日期、来源、事实和适用范围。
+2. 在所属月目录和相关的主题月目录各加一行。有旧问题号、公共 PR 或 issue 号时，在对应的来源号段也加一行。已有页写满时可新增一页，从本级 `INDEX.md` 链入。出现新月份、主题或号段时再补上一级入口，并同步受影响的条目数。[主题目录](../../history/indexes/topics/INDEX.md) · [编号目录](../../history/indexes/sources/INDEX.md)
+3. 记录调查、修复或复验时，从新记录链接原件，并在原件的月目录或关联明细补上反向链接。提交前，从根指引进入相应目录，打开新记录，再从原问题找到后续结论。记录、相关目录和手册改动一起提交。
+
+## 查找已有证据
+
+例如在 [CUA 0401–0425 号段](../../history/indexes/sources/cua/index-0401.md) 找到 `CUA-0415` 的两行，即可分别打开日历的原始观察和修复。已知提交号或批次时，可在编辑器里全文搜索，或按[来源清单](../../history/provenance/INDEX.md)中的记录链接查阅。首次快照的范围、条数和原件指纹保存在[编目快照](../../history/provenance/snapshot.md)。后续批量编目另行记录采集时间和覆盖范围。
 
 [开发与验证](INDEX.md) · [项目手册](../INDEX.md) · [演进档案](../../history/INDEX.md)
