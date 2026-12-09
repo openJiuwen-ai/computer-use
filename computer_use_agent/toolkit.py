@@ -461,7 +461,7 @@ def _route_payload(task, result=None, *, status="completed", error=None):
         return route, diagnostics
 
     route.update(plan_payload(result.plan))
-    route["reason"] = result.plan.reason or result.summary
+    route["reason"] = result.summary or result.plan.reason
     executions = result.executions
     route["outcome"] = {
         "success": result.success if executions or result.success is True else None,
