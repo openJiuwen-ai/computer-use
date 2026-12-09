@@ -8,7 +8,7 @@ import pytest
 from computer_use import diagnostics
 from computer_use.native import connection as transport
 from computer_use.native.contracts import Binding, HostPolicy
-from computer_use.native.queries import preserve_window_read_refresh
+from computer_use.native.queries import write_result_observation
 from computer_use.native.transport import ConnectionPort
 
 
@@ -122,7 +122,7 @@ def test_related_read_preserves_refresh_without_changing_focus_facts(native_read
         async def read():
             await port.nodes("operation", target, ["AXRole"], 1, 0, 30000, scope_kind="window", focused_element=True)
 
-        with pytest.raises(RuntimeError, match="receipt read failed"), preserve_window_read_refresh():
+        with pytest.raises(RuntimeError, match="receipt read failed"), write_result_observation():
             await read()
             raise RuntimeError("receipt read failed")
         await read()

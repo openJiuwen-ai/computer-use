@@ -89,13 +89,14 @@ import ApplicationServices
             }
             let publication = try await NativeNodeQueryPipeline.collectNodes(
                 p["target"], op: op, access: access, shareAttributeCatalogues: shareAttributeCatalogues
-            ) { node in
+            ) { node, observedInputWindows in
                 try await access.objects.nativeFacts(
                     node, session: access.session, fields: fields, maxNodes: nodes, maxDepth: depth,
                     childrenPage: childrenPage, relationPage: relationPage, advertisedFields: advertisedFields,
                     followRelations: followRelations, textContent: textContent, actionDetail: actionDetail,
                     focusedElement: focusedElement, fullWindowRead: !op.writable && focusedElement,
-                    preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: resultRows)
+                    preserveWindowReadRefresh: preserveWindowReadRefresh, resultRows: resultRows,
+                    observedInputWindows: observedInputWindows)
             }
             return .observation(publication)
         case .inputContext(let within, let actuator, let receiver, let basis, let currentReceiver):

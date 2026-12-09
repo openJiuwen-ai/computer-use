@@ -22,7 +22,7 @@ from computer_use.interaction.write.request.menu_observation import observed_men
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
 from computer_use.native.foreground_return import foreground_return_scope
-from computer_use.native.queries import preserve_window_read_refresh
+from computer_use.native.queries import write_result_observation
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
@@ -280,7 +280,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             with (
                 self.controller.transport.retain_session(session_identity),
                 self.controller.port.calls.limit(POSTWRITE_OBSERVATION_MS),
-                preserve_window_read_refresh(),
+                write_result_observation(),
             ):
                 options = {"related": related} if related is not None and not strict_window else {}
                 try:

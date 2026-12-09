@@ -5,11 +5,14 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
 from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.menus.query import MenuObservation, MenuRead
 from computer_use.interaction.read.presentation.content import render_text
 from computer_use.interaction.read.presentation.document import DisplayDocument
+from computer_use.interaction.read.views import window_delivery
 from computer_use.interaction.read.views.publication import publish
 from computer_use.interaction.read.views.window_parts import WindowPart, _part_gap_lines
 from computer_use.native.contracts import Binding
@@ -129,6 +132,45 @@ def test_shallow_menu_coverage_stays_in_its_section(native_read):
     retained = observation_data(observation)
     assert retained["gaps"][0].detail.endswith("partial native relation: AXChildren")
     assert not retained["window_coverage"][0].get("partial")
+
+
+@pytest.mark.parametrize("reused_slot", [False, True])
+def test_menu_capture_keeps_its_window_when_the_catalogue_changes(native_read, monkeypatch, reused_slot):
+    original = WindowIdentity("0", "old-surface", "old-instance")
+    replacement = {"window": "0", "surface": "fresh-surface", "instance": "fresh-instance", "modal": False}
+    members = {"0": replacement} if reused_slot else {}
+    directory = {"session": "session", "application": "app", "surfaces": list(members.values())}
+    target = Binding("session", original.instance, original.window, original.surface, "window")
+    menu_target = Binding("session", original.instance, original.window, "menu", "menu")
+    menu_tree = _captured_tree(native_read, "menu", "AXMenuBar", (["edit"], 1), scope="applicationMenu")
+    menu = MenuRead(menu_target, (MenuObservation(menu_target, menu_tree, None, ()),))
+    part = WindowPart(target, menus=menu)
+    requests = SimpleNamespace(principal="0", requested={}, reused_content={}, reused_images={})
+    batch = SimpleNamespace(scope=SimpleNamespace(directory=directory, members=members), plan=requests,
+                            gaps=[], supplemental=None)
+    ui = SimpleNamespace(_instance=SimpleNamespace(selector="app", members=members, refs={}), _lookup_scopes=())
+    owners = []
+    controller = SimpleNamespace(
+        interfaces=SimpleNamespace(windows=SimpleNamespace(reference=lambda *_: 1)),
+        reader=SimpleNamespace(number_snapshots=lambda snapshots: snapshots),
+        state=lambda _: SimpleNamespace(running=None),
+        register=lambda owner, options: owners.append(options["_nativeState"]),
+        remember_observation=lambda state, binding, tree: state.refs.update({ref: {} for ref in tree.refs}),
+    )
+    header = SimpleNamespace(scoped=(SimpleNamespace(native_window="0"),), directory_gaps=())
+    monkeypatch.setattr(window_delivery, "capture_header", lambda *args, **kwargs: header)
+    monkeypatch.setattr(window_delivery, "tree_document", lambda *args, **kwargs: "Captured menu tree")
+
+    rendered = window_delivery.render_members(
+        controller, ui, SimpleNamespace(related=None), batch, [("0", part)],
+        SimpleNamespace(notes=(), included_windows=()), None,
+        SimpleNamespace(run=lambda *_: object()), None,
+    )
+
+    assert rendered.trees == [(menu_target, menu_tree)]
+    owner, = owners
+    assert owner.menu_window_identity == original
+    assert all(owner.refs[ref]["menu_window_identity"] == original for ref in menu_tree.refs)
 
 
 def test_menu_path_expression_is_local_to_named_unexpanded_application_bar_items(native_read):

@@ -2,6 +2,7 @@
 
 """Provider field names and capability negotiation for native observation."""
 
+from computer_use.native.queries import reading_write_result
 from computer_use.native.semantics import (
     FIELDS,
     RAW_NODE_METADATA_FIELDS,
@@ -42,6 +43,10 @@ def _uia_fields(fields, features, options):
 
 
 def _ax_fields(fields, request, features, options):
+    if reading_write_result.get():
+        # A provider can change focus or dismiss newly shown controls when a
+        # selection-range getter runs during the automatic result read.
+        fields = [field for field in fields if field != "AXSelectedTextRange"]
     supports_focused_window = request.scope_kind == "window" and "nativeFocusedReadV1" in features
     if supports_focused_window and request.children_page is None and (request.relation_page is None):
         options["focused_element"] = True

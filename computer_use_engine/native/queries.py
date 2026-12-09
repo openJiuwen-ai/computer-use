@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from computer_use.protocol.records import RelationPage
 
 
-preserve_window_refresh = ContextVar("preserve_window_refresh", default=False)
+reading_write_result = ContextVar("reading_write_result", default=False)
 _observation_deadline = ContextVar("optional_observation_deadline", default=None)
 
 
@@ -47,13 +47,13 @@ def remaining_observation_budget_ms() -> int | None:
 
 
 @contextmanager
-def preserve_window_read_refresh() -> Iterator[None]:
-    """Keep a related receipt's observation from consuming the caller's window refresh."""
-    token = preserve_window_refresh.set(True)
+def write_result_observation() -> Iterator[None]:
+    """Identify the automatic observation of a completed or uncertain input."""
+    token = reading_write_result.set(True)
     try:
         yield
     finally:
-        preserve_window_refresh.reset(token)
+        reading_write_result.reset(token)
 
 
 @dataclass(frozen=True)
