@@ -162,6 +162,60 @@ class NativeElementPointer(NativePointer):
                     regions.append((sibling, left, top, right, bottom))
         return regions
 
+    def _selected_branch_hit(self, hit, recipient, point, frame, ctx):
+        """Continue a coarse container hit through its selected original branch.
+
+        Some providers stop at a selection container even though the selected
+        child's own hit query reaches its content. Its label bounds need not
+        describe that content. Selection and ancestry only admit this query;
+        the ordinary exact-hit and window checks still authorize input.
+        """
+        interfaces = self._optional_fact(ctx, "Accessible", "get_interfaces", hit)
+        if not isinstance(interfaces, (list, tuple)) or "Selection" not in interfaces:
+            return hit
+        if self._optional_fact(ctx, "Selection", "get_n_selected_children", hit) != 1:
+            return hit
+        branch = self._optional_fact(ctx, "Selection", "get_selected_child", hit, 0)
+        if branch is None:
+            return hit
+        branch_key, hit_key = self.ax.native_key(branch), self.ax.native_key(hit)
+        current, seen = recipient, set()
+        for _ in range(64):
+            ctx.check()
+            if current is None:
+                return hit
+            self.ax.live(current)
+            key = self.ax.native_key(current)
+            if key in seen or key == hit_key:
+                return hit
+            seen.add(key)
+            parent = self._optional_fact(ctx, "Accessible", "get_parent", current)
+            if key == branch_key:
+                if parent is None or self.ax.native_key(parent) != hit_key:
+                    return hit
+                break
+            current = parent
+        else:
+            return hit
+        if any(
+            left <= point[0] < right
+            and top <= point[1] < bottom
+            and self._optional_fact(ctx, "Component", "contains", sibling, *point, self.ax.atspi.CoordType.SCREEN)
+            is not False
+            for sibling, left, top, right, bottom in self._sibling_regions(branch, frame, ctx)
+        ):
+            return hit
+        refined = self._hit(branch, point, ctx)
+        # Provider callbacks can change the selected page while querying it.
+        current_branch = self._optional_fact(ctx, "Selection", "get_selected_child", hit, 0)
+        if (
+            current_branch is None
+            or self.ax.native_key(current_branch) != branch_key
+            or self._optional_fact(ctx, "Selection", "get_n_selected_children", hit) != 1
+        ):
+            return hit
+        return refined if refined is not None else hit
+
     def query_geometry(self, read, ctx, *, kind, options, recipient=None, fixed_point=None):
         obj, states, interfaces, _, enabled, selected, native = read
         require(
@@ -205,6 +259,8 @@ class NativeElementPointer(NativePointer):
                 continue
             try:
                 hit = self._hit(root, point, ctx)
+                if hit is not None and recipient is not None and self.ax.native_key(hit) != recipient_key:
+                    hit = self._selected_branch_hit(hit, recipient, point, frame, ctx)
             except (Failure, self.ax.glib.Error) as error:
                 ctx.check()
                 if fixed_point is not None or recipient_key is None:
@@ -437,6 +493,7 @@ class NativeElementPointer(NativePointer):
         obj, _, _, role, enabled, selected, native = read
         operation.bind(target, within, self.store)
         hit, points = None, None
+        pointer_failure = None
         try:
             geometry = self._geometry_read(operation, target, selection, ctx, read)
             points, _, hit = self._gesture_geometry(operation, geometry, selection, ctx)
@@ -448,10 +505,19 @@ class NativeElementPointer(NativePointer):
                 "stale_target",
             ):
                 raise
+            pointer_failure = {
+                "code": error.code if isinstance(error, Failure) else "provider_error",
+                "detail": str(error)[:512],
+            }
         member = self._member(operation, target, within, selection, ctx) if selection is not None else obj
         geometry = points is not None
         exact = hit is not None and self.ax.native_key(hit) == self.ax.native_key(member)
         preparable_root = geometry and self.window_root_hit(hit, native) and not native.override_redirect
+        if hit is not None and not exact and not preparable_root:
+            pointer_failure = {
+                "code": "hit_mismatch",
+                "detail": "The current native hit identifies a different accessible object.",
+            }
         ready = exact and self._route(selected, points[0])
         supported = bool(getattr(self.desktop, "can_input", False)) and (
             not exact or ready or not native.override_redirect
@@ -473,6 +539,7 @@ class NativeElementPointer(NativePointer):
             supported=supported,
             elementPointer=True,
             scrollIntoView=reveal,
+            pointerFailure=pointer_failure,
             gesture=None,
             selection=selection,
         )

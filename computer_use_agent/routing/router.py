@@ -112,10 +112,8 @@ class Router:
                 decision="refuse",
                 candidates=tuple(candidates),
                 reason=(
-                    f"best path {chosen.path.id} score {chosen.score:.2f} below confidence "
-                    f"{self.config.policy.min_confidence} and GUI fallback success rate is unproven "
-                    f"({fallback.breakdown.get('success', 0):.2f} over "
-                    f"{self.store.snapshot(fallback.path.id, fallback.path.kind).attempts} attempts)"
+                    f"best path {chosen.path.id} is below the routing threshold "
+                    "and GUI fallback success rate is unproven"
                 ),
             )
         if fallback is not None:
@@ -124,13 +122,13 @@ class Router:
                 decision="execute",
                 chosen=fallback,
                 candidates=tuple(candidates),
-                reason=f"no path reaches confidence {self.config.policy.min_confidence}; using GUI fallback",
+                reason="no path reaches the routing threshold; using GUI fallback",
             )
         return RoutePlan(
             task=task,
             decision="refuse",
             candidates=tuple(candidates),
-            reason=f"no path reaches confidence {self.config.policy.min_confidence} and GUI fallback is unavailable",
+            reason="no path reaches the routing threshold and GUI fallback is unavailable",
         )
 
     async def execute_plan(self, plan: RoutePlan, arguments: dict | None = None) -> RouteResult:
@@ -152,7 +150,7 @@ class Router:
             return RouteResult(
                 plan=plan,
                 success=None,
-                summary="gui fallback: no registered path justified itself; continue with computer_use",
+                summary="GUI fallback selected; no GUI task has been dispatched",
             )
         validation_error = False
         try:
@@ -226,7 +224,7 @@ class Router:
             decision="execute",
             chosen=match,
             candidates=tuple(candidates),
-            reason=f"model chose {choose!r} (score {match.score:.2f})",
+            reason=f"model chose {choose!r}",
         )
 
     async def _resolve_choice(
@@ -433,27 +431,3 @@ async def _maybe_await(value):
     if asyncio.iscoroutine(value) or isinstance(value, Awaitable):
         return await value
     return value
-
-
-def render_plan(plan: RoutePlan) -> str:
-    """Model-facing rendering of a plan with metric evidence."""
-
-    lines = [f"task: {plan.task}", f"decision: {plan.decision}"]
-    if plan.reason:
-        lines.append(f"reason: {plan.reason}")
-    for candidate in sorted(plan.candidates, key=lambda item: item.score, reverse=True):
-        marker = "*" if plan.chosen is candidate else "-"
-        state = "eligible" if candidate.eligible else f"ineligible ({', '.join(candidate.reasons)})"
-        breakdown = candidate.breakdown
-        lines.append(
-            f"{marker} {candidate.path.id} [{candidate.path.kind}] {state} score={candidate.score:.2f} "
-            f"success~{breakdown.get('success', 0):.2f} time~{breakdown.get('expected_latency_s', 0):.1f}s "
-            f"cost~{breakdown.get('expected_cost', 0)}"
-        )
-    for subtask in plan.subtasks:
-        lines.append(f"  subtask {subtask.index}: {subtask.goal} -> {subtask.plan.decision}")
-    if plan.decision == "execute" and plan.chosen is not None:
-        lines.append(f"next: execute {plan.chosen.path.id} (result included when already executed)")
-    elif plan.decision == "refuse":
-        lines.append("next: explain the reason to the user and ask how to proceed; do not force GUI operations")
-    return "\n".join(lines)
