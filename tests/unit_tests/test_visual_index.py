@@ -92,6 +92,19 @@ def test_document_text_does_not_hide_an_ocr_only_control():
     assert [(item.ref, item.label) for item in index.elements] == [(1, "Export")]
 
 
+def test_help_text_does_not_hide_visual_controls_with_the_same_words():
+    metadata = {
+        "id": "capture-1",
+        "visualText": _visual([
+            _line("Help", 5, 5, 20, 10), _line("zoom", 40, 5, 20, 10), _line("Save", 75, 5, 20, 10),
+        ]),
+    }
+    tree = "1 full screen button\n\tHelp: use zoom to enlarge the window\n2 button Save"
+    index = build_visual_index(_png(), tree_text=tree, metadata=metadata)
+    assert index is not None
+    assert [item.label for item in index.elements] == ["Help", "zoom"]
+
+
 def test_addressable_accessibility_row_still_deduplicates_ocr():
     png = _png()
     metadata = {

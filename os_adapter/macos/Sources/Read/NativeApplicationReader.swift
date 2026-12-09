@@ -25,6 +25,7 @@ import ApplicationServices
         let validate: () throws -> Void
         var cellEditorState: NativeCellEditorState? = nil
         var popupOwner: NativePopupOwnerStamp<AXUIElement, NativeProcessIdentity>? = nil
+        var observedChildWindow: String? = nil
     }
 
     func readRoot(_ ref: String) throws -> ReadRoot {
@@ -41,7 +42,8 @@ import ApplicationServices
         return ReadRoot(
             element: target.element, application: target.application, scope: target.scope, ancestors: target.ancestors,
             observedInteractionSurface: target.observedInteractionSurface, validate: validate,
-            cellEditorState: target.cellEditorState, popupOwner: target.popupOwner)
+            cellEditorState: target.cellEditorState, popupOwner: target.popupOwner,
+            observedChildWindow: target.observedChildWindow)
     }
 
     func readText(_ ref: String, offset: Int, length: Int) throws -> [String: Any] {
@@ -246,16 +248,22 @@ import ApplicationServices
             ?? NativeProcessIdentity.read(app.processIdentifier)
         let incarnation = process?.incarnation
         let root = query.application(app.processIdentifier)
+        let visualDeadline = projection == .visualCatalogue && nativeWindows.contains(where: \.onScreen)
+            ? NativeWindowQueryAPI.visualRootDeadline() : nil
+        func rootRead<Value>(_ read: () -> Value?) throws -> Value? {
+            guard let visualDeadline else { return read() }
+            return try AXMessaging.read(root, until: visualDeadline, configureTimeout: query.configureMessaging, read)
+        }
         // Only this synchronous input collector can consume the helper's last
         // actual declaration attempt. Observation and final receiver samples
         // retain their independent reads; no earlier array is fed to helpers.
         let capture: NativeWindowDeclarationCapture? =
             purpose == .inputValidation ? process.map { NativeWindowDeclarationCapture(root: root, process: $0) } : nil
         defer { capture?.close() }
-        let sources: NativeWindowCandidateQuery.Sources<AXUIElement> = NativeWindowCandidateQuery.collect(
+        let sources: NativeWindowCandidateQuery.Sources<AXUIElement> = try NativeWindowCandidateQuery.collect(
             purpose: purpose,
             declared: {
-                let read = queryRead(root, kAXWindowsAttribute)
+                let read = try rootRead { queryRead(root, kAXWindowsAttribute) } ?? .unavailable(.cannotComplete)
                 if projection != .catalogue {
                     guard let raw = read.value, let elements = NativeWindowDeclarationCapture.completeElements(raw)
                     else {
@@ -270,7 +278,7 @@ import ApplicationServices
             hints: {
                 var hints = [AXUIElement]()
                 for key in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-                    if let raw = attribute(root, key), CFGetTypeID(raw) == AXUIElementGetTypeID() {
+                    if let raw = try rootRead({ attribute(root, key) }), CFGetTypeID(raw) == AXUIElementGetTypeID() {
                         hints.append(unsafeDowncast(raw, to: AXUIElement.self))
                     }
                 }
@@ -480,7 +488,7 @@ import ApplicationServices
             return nil
         }
         @MainActor func detachedHiddenModal(_ hint: ModalHint, _ windows: [Window]) -> Bool {
-            guard hint.identity.isSheet, hint.nativePresence == .live, hint.nativeOnScreen == false, hint.nativeParentID == 0,
+            guard hint.nativePresence == .live, hint.nativeOnScreen == false, hint.nativeParentID == 0,
                 let native = hint.identity.native, let original = hint.identity.element
             else { return false }
             for window in windows {
@@ -641,9 +649,9 @@ import ApplicationServices
                 let detachedHidden = detachedHiddenModal(hint, result)
                 // Pixel discovery does not inspect an anchor control's child
                 // relation to rediscover a deeply attached historical modal.
-                // The sole narrow exception reads the exact retained proxy
-                // after fresh CG facts prove hidden + detached. It does not
-                // traverse contents or require any provider-specific AXSheets.
+                // For an ordered-out and detached physical window, check the
+                // exact retained proxy for invalidation. Some providers
+                // retain a native window after replacing its modal dialog.
                 if projection == .visualCatalogue && !detachedHidden { continue }
                 guard let element = hint.identity.element else { continue }
                 let read = queryRead(element, kAXModalAttribute)
@@ -675,7 +683,9 @@ import ApplicationServices
                     else if detachedHidden { markInactive(hint, "exactAXInvalid") }
                 case .forwardAbsent:
                     if hint.identity.native == nil { absentModalHints.insert(hint.identity.window) }
-                    else if detachedHidden { markInactive(hint, "forwardAbsent") }
+                    // Forward membership can prove a sheet detached from its
+                    // owner. A standalone modal requires exact invalidation.
+                    else if hint.identity.isSheet, detachedHidden { markInactive(hint, "forwardAbsent") }
                 case .unknown: break
                 }
                 continue
@@ -689,6 +699,11 @@ import ApplicationServices
                 query.presentedWindow(candidate, app.processIdentifier, timing)
             }
             cursor += 1
+            let collected = result.contains { CFEqual($0.element, element) }
+            // Input boundary facts were collected when this same presented
+            // object was admitted. Focus, sheet and parent candidates may all
+            // supply it again during this one synchronous collection.
+            if projection == .inputBoundary && collected { continue }
             let (pidStatus, pid) = query.pid(element)
             guard pidStatus == .success, pid == app.processIdentifier else {
                 if keyboardBoundary { issue("keyboard surface candidate owner unavailable", .roots) }
@@ -704,7 +719,7 @@ import ApplicationServices
             guard (projection == .inputBoundary || projection == .visualCatalogue || (reportedRole != nil &&
                 ([kAXWindowRole, kAXSheetRole, "AXPopover"].contains(role)
                     || declaredRoots.contains { CFEqual($0, element) }))),
-                !result.contains(where: { CFEqual($0.element, element) })
+                !collected
             else {
                 continue
             }

@@ -46,7 +46,7 @@ import ApplicationServices
             addressedReceiver: NativeAddressedPointerReceiver.Qualification? = nil,
             foregroundHitRequired: Bool = false, captured: Bool = false,
             requiresExactElementHit: Bool = false, requiresPassiveCellMember: Bool = false,
-            qtComboChoice: NativeQtComboChoice? = nil,
+            qtComboChoice: NativeQtComboChoice? = nil, prefersListPointer: Bool = false,
             interiorCandidate: NativeElementHitSelection.Candidate? = nil, exposedButtonCandidate: NativeElementHitSelection.Candidate? = nil,
             textGroupPoint: NativeTextGroupPoint? = nil
         ) throws -> Bool {
@@ -94,11 +94,11 @@ import ApplicationServices
             offer.interiorCandidate = interiorCandidate
             offer.exposedButtonCandidate = exposedButtonCandidate
             offer.qtComboChoice = qtComboChoice
-            if transport, (ready || !preparationOptions.isEmpty), qtComboChoice?.prefersRowPointer == true {
+            if transport, (ready || !preparationOptions.isEmpty), qtComboChoice?.prefersChoicePointer == true {
                 modeledRowHasPointer = true
             }
-            offer.prefersReadyWindowDirected = receiver == .rendererButtonPoint || receiver == .exposedButtonPoint
-                || modeledRowHasPointer
+            offer.prefersReadyWindowDirected = receiver.prefersReadyDirectedClick(ordinaryButton: role == kAXButtonRole)
+                || modeledRowHasPointer || prefersListPointer
             if !captured, role == kAXCellRole, op.request.isPlainAddressedClick, plan.actuator?.relation == "controlPart",
                 !offer.permitsElementPointer(hasActuator: true)
             {
@@ -226,7 +226,8 @@ import ApplicationServices
                             ? .menuAction(action.name, action.description) : .action(action.name, action.description),
                         offer: NativePopupClickPolicy.actionOffer(
                             NativeToggleClickPolicy.actionOffer(
-                                offer, action: action.name, role: role, tabGroup: facts.tabGroup),
+                                offer, action: action.name, role: role, tabGroup: facts.tabGroup,
+                                supportsFallback: op.actionIntentOffers),
                             requiresPointer: popupChoice || modeledRowHasPointer && action.name == kAXPressAction),
                         actionDocument: document, ordinaryElementClick: facts.ordinaryClickAction == action.name)
                 }
@@ -405,17 +406,30 @@ import ApplicationServices
                         declarations.declareClick(.pointer(.click), offer: NativePopupClickPolicy.pointerOffer(proof))
                     } else {
                         let opaqueRowContent: Bool
-                        if plan.actuator == nil, plan.receiver == nil, facts.popupContext == nil, sampled.basis == .exactHit,
-                            let hit = sampled.hit, CFEqual(hit, unit.element), NativePopupClickPolicy.permitsIntent(op.request)
+                        let directListItem: Bool
+                        if plan.actuator == nil, plan.receiver == nil, facts.popupContext == nil,
+                            sampled.basis == .exactHit, let hit = sampled.hit, CFEqual(hit, unit.element),
+                            NativePopupClickPolicy.permitsIntent(op.request)
                         {
                             opaqueRowContent = try NativeOpaqueRowClick.provesPointerReceiver(
                                 unit, role: role, enabled: facts.enabled, focusWritable: facts.focusWritable,
                                 actions: facts.actions)
+                            directListItem = unit.qtComboChoice == nil && sampled.preparation == .geometryReady && facts.enabled == true
+                                ? try NativeDirectListClick.prefersPointer(
+                                    unit.element, role: role, actions: facts.actions?.map(\.name), pid: geometry.mapping.pid)
+                                : false
                         } else {
                             opaqueRowContent = false
+                            directListItem = false
                         }
                         let addressedReceiver: NativeAddressedPointerReceiver.Qualification?
-                        if unit.qtComboChoice != nil || opaqueRowContent || unit.requiresPassiveCellMember {
+                        let exactPopupChoice = unit.qtComboChoice != nil && sampled.basis == .exactHit
+                            && sampled.hit.map { CFEqual($0, unit.element) } == true
+                        if exactPopupChoice || directListItem {
+                            // Exact membership and hit identify the addressed choice.
+                            // A popup does not need a separate key window to receive this click.
+                            addressedReceiver = .originalElementPoint
+                        } else if unit.qtComboChoice != nil || opaqueRowContent || unit.requiresPassiveCellMember {
                             addressedReceiver = .declaredInteraction
                         } else if role == kAXStaticTextRole || role == kAXCheckBoxRole, let member = unit.member,
                             plan.actuator?.relation == "controlPart"
@@ -433,7 +447,8 @@ import ApplicationServices
                         } else if plan.actuator == nil, unit.member == nil {
                             let exact = sampled.hit.map { CFEqual($0, unit.element) } == true
                             let local = op.request.isPlainAddressedClick && plan.receiver == nil && facts.popupContext == nil
-                                && sampled.basis == .exactHit && exact && sampled.preparation == .geometryReady
+                                && (sampled.basis == .exactHit && exact || sampled.recreatedOriginalHit)
+                                && sampled.preparation == .geometryReady
                                 && BackgroundEvents.accessibilityProcessID(unit.element) == geometry.mapping.pid
                             let receiver = !local && sampled.basis == .exactHit
                                 ? NativeAddressedPointerReceiver.query(
@@ -445,7 +460,8 @@ import ApplicationServices
                                 exactOriginalHit: exact,
                                 popup: facts.popupContext != nil,
                                 mouseButton: op.request.parameters["button"] as? String ?? "left",
-                                coveredUIKitActivation: sampled.coveredUIKitActivation, singleLocalClick: local) {
+                                coveredUIKitActivation: sampled.coveredUIKitActivation, singleLocalClick: local,
+                                recreatedOriginalHit: sampled.recreatedOriginalHit) {
                                     guard plan.receiver == nil else { return false }
                                     let proof = try NativeSelectedTextProviderQualification.sampleChromiumWeb(element: unit.element)
                                     return proof?.actualPID == geometry.mapping.pid
@@ -454,10 +470,10 @@ import ApplicationServices
                         let ready = try pointerOffers(
                             pointer, at: geometry.point, addressedReceiver: addressedReceiver,
                             foregroundHitRequired: sampled.preparation == .foreground,
-                            requiresExactElementHit: opaqueRowContent || addressedReceiver == .exposedButtonPoint
+                            requiresExactElementHit: exactPopupChoice || directListItem || opaqueRowContent || addressedReceiver == .exposedButtonPoint
                                 || addressedReceiver == .exactLocalElementPoint,
                             requiresPassiveCellMember: unit.requiresPassiveCellMember,
-                            qtComboChoice: unit.qtComboChoice,
+                            qtComboChoice: unit.qtComboChoice, prefersListPointer: directListItem,
                             interiorCandidate: geometry.candidate.isInterior ? geometry.candidate : nil,
                             exposedButtonCandidate: addressedReceiver == .exposedButtonPoint ? geometry.candidate : nil)
                         return ready && opaqueRowContent

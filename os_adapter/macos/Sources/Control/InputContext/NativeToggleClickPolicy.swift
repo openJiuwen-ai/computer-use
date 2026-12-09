@@ -3,8 +3,9 @@
 import Foundation
 import ApplicationServices
 
-/// Tab buttons select their page through AXPress. A generic check or radio
-/// can instead expose a state-only toggle, insufficient for an ordinary click.
+/// Tab buttons select their page through AXPress. Other check and radio
+/// controls can expose their primary action without a usable mouse target.
+/// Keep a qualified mouse route first, since it can have additional effects.
 enum NativeToggleClickPolicy {
     static func containsTab(
         _ tab: AXUIElement, tabs: [AXUIElement]?, subrole: @autoclosure () -> String?,
@@ -27,20 +28,25 @@ enum NativeToggleClickPolicy {
     }
 
     static func actionOffer(
-        _ original: NativeClickContract, action: String, role: String?, tabGroup: AXUIElement? = nil
+        _ original: NativeClickContract, action: String, role: String?, tabGroup: AXUIElement? = nil,
+        supportsFallback: Bool
     ) -> NativeClickContract {
         guard action == kAXPressAction, [kAXCheckBoxRole, kAXRadioButtonRole].contains(role ?? ""),
             original.delivery == .objectAction,
             [.ready, .preparationRequired].contains(original.admission)
         else { return original }
+        var supported = original
         if role == kAXRadioButtonRole, let tabGroup {
-            var supported = original
             supported.actionRequirement = .tabGroup(tabGroup)
-            return supported
+        } else {
+            guard supportsFallback else {
+                return .init(
+                    routeFamily: original.routeFamily, delivery: original.delivery, admission: .insufficientEvidence,
+                    reason: "This click contract cannot rank AXPress as a fallback for the control.",
+                    preparationOptions: [])
+            }
+            supported.fallbackOnly = true
         }
-        return .init(
-            routeFamily: original.routeFamily, delivery: original.delivery, admission: .insufficientEvidence,
-            reason: "Full click activation through AXPress is unconfirmed for this check or radio control; mouse routes remain independent.",
-            preparationOptions: [])
+        return supported
     }
 }

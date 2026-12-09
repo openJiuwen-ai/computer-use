@@ -197,6 +197,47 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertNil(NativeAddressedPointerReceiver.Qualification.unconfirmed.requirement(captured: false))
     }
 
+    func testExactOriginalButtonCanPreferAnAlreadyReadyMouseRoute() throws {
+        let button = NativeAddressedPointerReceiver(role: kAXButtonRole, actions: [kAXPressAction])
+        let exact = try XCTUnwrap(button.retainedElementQualification(
+            basis: .exactHit, preparation: .geometryReady, exactOriginalHit: true, popup: false,
+            mouseButton: "left", singleLocalClick: true))
+        XCTAssertEqual(exact.requirement(captured: false), .addressedWindow)
+        XCTAssertFalse(exact.prefersReadyDirectedClick())
+        XCTAssertFalse(NativeAddressedPointerReceiver.Qualification.declaredInteraction.prefersReadyDirectedClick(
+            ordinaryButton: true))
+
+        var offer = NativeClickContract(routeFamily: "macos.windowDirected.v1", delivery: .windowDirected,
+            admission: .ready, reason: nil, preparationOptions: [])
+        offer.prefersReadyWindowDirected = exact.prefersReadyDirectedClick(ordinaryButton: true)
+        XCTAssertEqual(offer.wire["preferenceProfile"] as? String, "windowDirectedPreferred")
+    }
+
+    func testRecreatedOpaqueElementPrefersReadyPointerOnlyWithOriginalSlotProof() throws {
+        func qualification(
+            _ receiver: NativeAddressedPointerReceiver, recreated: Bool = true, popup: Bool = false,
+            preparation: NativeElementHitSelection.Preparation = .geometryReady, mouseButton: String = "left"
+        ) -> NativeAddressedPointerReceiver.Qualification? {
+            receiver.retainedElementQualification(
+                basis: .ownedControlPart, preparation: preparation, exactOriginalHit: false,
+                popup: popup, mouseButton: mouseButton, singleLocalClick: true, recreatedOriginalHit: recreated,
+                rendererButton: { false })
+        }
+        let group = NativeAddressedPointerReceiver(role: kAXGroupRole, actions: [kAXPressAction])
+        let original = try XCTUnwrap(qualification(group))
+        XCTAssertEqual(original, .recreatedOriginalPoint)
+        XCTAssertEqual(original.requirement(captured: false), .addressedWindow)
+        XCTAssertTrue(original.prefersReadyDirectedClick())
+        XCTAssertEqual(qualification(group, recreated: false), .originalElementPoint)
+        XCTAssertEqual(qualification(group, preparation: .foreground), .originalElementPoint)
+        XCTAssertEqual(qualification(group, mouseButton: "right"), .originalElementPoint)
+        XCTAssertNil(qualification(group, popup: true))
+        let toggle = NativeAddressedPointerReceiver(role: kAXCheckBoxRole, actions: [kAXPressAction])
+        XCTAssertEqual(qualification(toggle), .declaredInteraction)
+        let custom = NativeAddressedPointerReceiver(role: kAXGroupRole, actions: [kAXPressAction, kAXShowMenuAction])
+        XCTAssertEqual(qualification(custom), .originalElementPoint)
+    }
+
     func testOwnedPartRetainsElementBindingWithoutDesktopExposure() throws {
         let control = NativeAddressedPointerReceiver(role: nil, actions: [])
         let qualification = try XCTUnwrap(control.retainedElementQualification(

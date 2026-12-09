@@ -7,7 +7,8 @@ import ApplicationServices
 /// facts. A messaging failure is neither an empty point nor window occlusion.
 struct NativeElementHitEvidence {
     enum Relation: String {
-        case target, ownedControlPart, tabDragContextOverHeader, windowRoot, coarseAncestorWindow, otherWindow
+        case target, ownedControlPart, recreatedOriginal, localChildRegion, tabDragContextOverHeader
+        case windowRoot, coarseAncestorWindow, otherWindow
         case serviceAncestor, otherControl, unknownOwner
         case noElement, unsupported, queryFailed
     }
@@ -58,7 +59,7 @@ enum NativeElementHitSelection {
         var queryTimeout: Float? { source == .center ? nil : 0.05 }
     }
     enum Basis: String {
-        case exactHit, ownedControlPart, nativeTabGroupCenter, coarseAncestorGeometry, backgroundGeometry
+        case exactHit, ownedControlPart, localChildRegion, nativeTabGroupCenter, coarseAncestorGeometry, backgroundGeometry
         case serviceAncestorGeometry, unsupportedForegroundGeometry, directDragChildGeometry, rejected
     }
     enum Preparation { case geometryReady, foreground, unavailable }
@@ -80,7 +81,7 @@ enum NativeElementHitSelection {
         let basis: Basis
     }
 
-    static func uniqueDirectDragChild(
+    static func uniqueChildRegion(
         at point: CGPoint, selected: CGRect, siblings: [CGRect]
     ) -> Bool {
         selected.contains(point) && siblings.allSatisfy { frame in
@@ -93,20 +94,20 @@ enum NativeElementHitSelection {
         avoiding siblings: [CGRect], in bounds: CGRect, coveredCenter: CGPoint, toward destination: CGPoint
     ) -> Candidate? {
         guard bounds.contains(coveredCenter),
-            !uniqueDirectDragChild(at: coveredCenter, selected: bounds, siblings: siblings)
+            !uniqueChildRegion(at: coveredCenter, selected: bounds, siblings: siblings)
         else { return nil }
         return exposedCandidates(in: bounds, avoiding: siblings, toward: destination).first {
-            uniqueDirectDragChild(at: $0.point, selected: bounds, siblings: siblings)
+            uniqueChildRegion(at: $0.point, selected: bounds, siblings: siblings)
         }
     }
 
     static func refinedDragDestination(
         center: CGPoint, in bounds: CGRect, avoiding siblings: [CGRect], confirms: (CGPoint) throws -> Bool
     ) rethrows -> CGPoint? {
-        guard bounds.contains(center), !uniqueDirectDragChild(at: center, selected: bounds, siblings: siblings)
+        guard bounds.contains(center), !uniqueChildRegion(at: center, selected: bounds, siblings: siblings)
         else { return nil }
         for candidate in exposedCandidates(in: bounds, avoiding: siblings, toward: center)
-            where uniqueDirectDragChild(at: candidate.point, selected: bounds, siblings: siblings)
+            where uniqueChildRegion(at: candidate.point, selected: bounds, siblings: siblings)
         {
             if try confirms(candidate.point) { return candidate.point }
         }
@@ -131,7 +132,7 @@ enum NativeElementHitSelection {
             if fixed != nil && !requiresConfirmation { return point }
             guard let layout = try windowLayout(point) else { return requiresConfirmation ? nil : point }
             if fixed != nil {
-                return uniqueDirectDragChild(at: point, selected: layout.frame, siblings: layout.siblings) ? point : nil
+                return uniqueChildRegion(at: point, selected: layout.frame, siblings: layout.siblings) ? point : nil
             }
             return try refinedDragDestination(
                 center: point, in: bounds.intersection(layout.frame), avoiding: layout.siblings
@@ -148,7 +149,7 @@ enum NativeElementHitSelection {
                 case .target: return true
                 case .window:
                     guard let layout = try windowLayout(candidate) else { return false }
-                    return uniqueDirectDragChild(at: candidate, selected: layout.frame, siblings: layout.siblings)
+                    return uniqueChildRegion(at: candidate, selected: layout.frame, siblings: layout.siblings)
                 default: return false
                 }
             }) { return safer }
@@ -253,6 +254,7 @@ enum NativeElementHitSelection {
     static func select<Hit>(
         _ candidates: [Candidate], canContinue: (Candidate) throws -> Bool,
         siblingSearchBounds: CGRect? = nil, interiorSearchBounds: CGRect? = nil,
+        competingFrame: ((Hit) throws -> CGRect?)? = nil,
         searchPastOwnedPart: (() throws -> Bool)? = nil,
         query: (Candidate) throws -> Observation<Hit>
     ) rethrows -> Selection<Hit>? {
@@ -276,7 +278,8 @@ enum NativeElementHitSelection {
             case .windowRoot where observation.uniqueDirectDragChild
                 && (candidate.source == .center || candidate.source == .exposedStrip):
                 basis = .directDragChildGeometry
-            case .ownedControlPart: basis = .ownedControlPart
+            case .ownedControlPart, .recreatedOriginal: basis = .ownedControlPart
+            case .localChildRegion: basis = .localChildRegion
             case .tabDragContextOverHeader: basis = .nativeTabGroupCenter
             case .serviceAncestor where foregroundGeometry: basis = .serviceAncestorGeometry
             case .coarseAncestorWindow where foregroundGeometry: basis = .coarseAncestorGeometry
@@ -287,7 +290,7 @@ enum NativeElementHitSelection {
                     && observation.evidence.permitsBackgroundGeometry ? .backgroundGeometry : .rejected
             }
             let result = Selection(candidate: candidate, observation: observation, basis: basis)
-            if basis == .exactHit || basis == .directDragChildGeometry { return result }
+            if basis == .exactHit || basis == .localChildRegion || basis == .directDragChildGeometry { return result }
             if ownedPart != nil {
                 if [.unsupported, .queryFailed].contains(observation.evidence.relation) { break }
                 continue
@@ -346,9 +349,20 @@ enum NativeElementHitSelection {
             relation == .otherControl || relation == .windowRoot,
             preparable == nil || preparable?.observation.evidence.relation == .windowRoot
         {
-            for point in interiorPoints(in: bounds) where !candidates.contains(where: { $0.point == point }) {
+            var hints = interiorPoints(in: bounds)
+            if relation == .otherControl, let hit = representative?.observation.hit,
+                let cover = try competingFrame?(hit)
+            {
+                // A child can cover every ordinary sample while leaving a thin
+                // region that still hits the original element. Geometry only
+                // suggests where to query. The live hit authorizes the point.
+                hints.insert(contentsOf: exposedCandidates(in: bounds, avoiding: [cover]).map(\.point), at: 0)
+            }
+            var attempted = candidates.map(\.point)
+            for point in hints where !attempted.contains(point) {
                 let candidate = Candidate(point: point, source: .interior)
                 guard try canContinue(candidate) else { break }
+                attempted.append(point)
                 let observation = try query(candidate)
                 switch observation.evidence.relation {
                 case .target: return Selection(candidate: candidate, observation: observation, basis: .exactHit)
@@ -398,6 +412,43 @@ enum NativeElementHitSelection {
 }
 
 /// Classify one exact native hit without turning a child into a new actuator.
+/// Some item views create a fresh AX reference whenever the same child is
+/// read. Confirm the retained live control and the hit against one current
+/// parent slot that demonstrably produces those alternate references.
+enum NativeRecreatedChildHit {
+    struct Control: Equatable {
+        let role: String
+        let title: String
+        let frame: CGRect
+    }
+
+    static func matches<Object>(
+        _ target: Object, hit: Object, at point: CGPoint, same: (Object, Object) -> Bool,
+        control: (Object) throws -> Control?, parent: (Object) throws -> Object?,
+        children: (Object) throws -> [Object]?, childAtIndex: (Object, Int) throws -> Object?,
+        frame: (Object) throws -> CGRect?
+    ) rethrows -> Bool {
+        guard let original = try control(target), !original.title.isEmpty, original.frame.contains(point),
+              try control(hit) == original, let owner = try parent(target), let hitOwner = try parent(hit),
+              same(owner, hitOwner), let siblings = try children(owner)
+        else { return false }
+        var slot: Int?
+        for (index, child) in siblings.enumerated() {
+            guard let bounds = try frame(child) else { return false }
+            if bounds.contains(point) {
+                guard slot == nil, bounds == original.frame else { return false }
+                slot = index
+            }
+        }
+        guard let slot, let firstOwner = try parent(siblings[slot]), same(firstOwner, owner),
+              try control(siblings[slot]) == original,
+              let fresh = try childAtIndex(owner, slot), !same(fresh, siblings[slot]),
+              let freshOwner = try parent(fresh), same(freshOwner, owner), try control(fresh) == original
+        else { return false }
+        return try control(target) == original
+    }
+}
+
 enum NativeOwnedElementHit {
     enum Part { case passiveContent, directRowCell }
 

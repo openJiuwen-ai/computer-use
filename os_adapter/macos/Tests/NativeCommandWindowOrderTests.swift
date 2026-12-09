@@ -33,6 +33,7 @@ import XCTest
         var windows: [NativeWindowOrder.Window]
         var available = true
         var owned = true
+        var confirmsRaise = true
         var events = [String]()
 
         init() { windows = [user, doc] }
@@ -43,8 +44,8 @@ import XCTest
                     guard (try? check()) != nil else { return nil }
                     onCall()
                     self.events.append("AXRaise")
-                    self.windows = prefix
-                    return true
+                    if self.confirmsRaise { self.windows = prefix }
+                    return self.confirmsRaise
                 })
         }
     }
@@ -111,6 +112,37 @@ import XCTest
         XCTAssertEqual(status, .cannotComplete)
         XCTAssertEqual(invokes, 0)
         XCTAssertEqual(records.last?["nativeInvoked"] as? Bool, false)
+    }
+
+    func testUnconfirmedWindowOrderDoesNotInvalidateACompletedInputPair() async throws {
+        let desktop = Desktop(), owner = NativeForegroundResponsibility(watchActivation: false)
+        let intent = try NativeIntent(["kind": "key", "parameters": ["key": "super+p"], "globalInput": false], mode: "write")
+        let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                                 foregroundResponsibility: owner, release: {}, cancelActive: {})
+        owner.commandOrder = desktop.capture()
+        desktop.windows = [desktop.doc, desktop.user]
+        desktop.confirmsRaise = false
+
+        let completed = try await op.execute(step: 1, payload: Data([1])) {
+            let activity = NativeInputActivity(operation: op.token, step: 1,
+                command: "key_sequence", intent: "key", target: [:], globalInputAllowed: false,
+                snapshot: { ["foregroundPID": desktop.user.pid] }, emit: { _ in })
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+            return await NativeInputActivity.$current.withValue(activity) {
+                op.recordInputDispatch()
+                desktop.events += ["P down", "P up"]
+                receipt.dispatch = "dispatched"
+                await owner.finishCommandWindowOrder(keepForKey: false, deadline: op.deadline, receipt: receipt)
+                receipt.impact = activity.finish(dispatch: receipt.dispatch, cleanup: receipt.cleanup)
+                return receipt.wire
+            }
+        }
+
+        XCTAssertEqual(completed["dispatch"] as? String, "dispatched")
+        XCTAssertEqual(completed["cleanup"] as? String, "complete")
+        XCTAssertEqual((completed["impact"] as? [String: Any])?["foregroundRestoration"] as? String, "unknown")
+        XCTAssertEqual(desktop.events, ["P down", "P up", "AXRaise"])
+        XCTAssertEqual(op.finish(), "complete")
     }
 
     func testMissingPreKeySampleDoesNotEraseWitnessedInterference() async {

@@ -6,14 +6,26 @@ import Carbon
 
 /// A call-local proposal. It is not an input permission or a text-client proof.
 @MainActor struct NativeKeyboardDeliveryProposal {
+    enum UnicodeClient { case foreground, localEditingHost }
     let interpreter: NativeKeyboardInterpreterEvidence.Observation<AXUIElement>
     var qualifiedLocalEditor: AXUIElement?
     var layoutText: Input.LayoutText?
-    var requiresForegroundTextClient = false
+    var unicodeClient: UnicodeClient?
+    var requiresForegroundTextClient: Bool { unicodeClient == .foreground }
     var layoutRefusal: String?
     var permitsQualifiedLocalInsertion: Bool { qualifiedLocalEditor != nil }
     var processTextUnavailable: Bool { interpreter.kind == .localWeb && !permitsQualifiedLocalInsertion }
     var unavailable: Bool { interpreter.kind == .observedWebOwnershipUnknown }
+
+    static func isElectronEditingHost(_ editor: AXUIElement, _ area: AXUIElement, _ pid: pid_t) -> Bool {
+        guard let fieldID = NativeProviderTextValueEvidence.nodeID(AXAccess.read(editor, "ChromeAXNodeId").value as? String),
+            let areaID = NativeProviderTextValueEvidence.nodeID(AXAccess.read(area, "ChromeAXNodeId").value as? String),
+            fieldID != areaID, BackgroundEvents.accessibilityProcessID(editor) == pid,
+            BackgroundEvents.accessibilityProcessID(area) == pid,
+            let process = NativeProcessIdentity.read(pid), NativeMappedInputProvider.electron.isLoaded(in: process)
+        else { return false }
+        return NativeChromiumRangeReplacement.ownsEditor(editor)
+    }
 
     var refusalReason: String? {
         if let layoutRefusal { return layoutRefusal }

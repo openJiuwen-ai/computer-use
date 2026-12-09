@@ -69,6 +69,30 @@ import XCTest
         XCTAssertTrue(gecko.processTextUnavailable, "marker-debug metadata does not identify a process-local Unicode interpreter")
     }
 
+    func testBackgroundUnicodeInsertionIntoAnIdentifiedEditingHost() throws {
+        let window = AXUIElementCreateApplication(901), editor = AXUIElementCreateApplication(902)
+        let area = AXUIElementCreateApplication(903)
+        let state = NativeReceiverSnapshot(windowRoute: "yes", focus: editor, ancestors: [], foreground: false,
+            window: window, surface: window, scopeRoute: "yes", rawFocus: editor, rawFocusOwner: window,
+            rawLocalFocus: true, localReceiverWindowID: 17, localApplicationActive: true)
+        for addressed in [true, false] {
+            var unit = NativeKeyboardUnit(application: .current, window: window, element: addressed ? editor : nil)
+            unit.originalAddressedElement = addressed
+            func proposal(_ kind: NativeKeyboardIntent.Kind, supported: Bool) throws -> NativeKeyboardDeliveryProposal {
+                try XCTUnwrap(unit.textProposal(kind: kind, text: "天坛🙂", state: state, textEditor: { _ in true },
+                    backgroundEditingHost: { field, web, _ in
+                        supported && CFEqual(field, editor) && CFEqual(web, area)
+                    }, layoutPlan: { _ in nil },
+                    read: { _, _, _, _ in .init(interpreter: .init(kind: .localWeb, area: area, complete: true)) }))
+            }
+            let insertion = try proposal(.insert, supported: true)
+            XCTAssertEqual(insertion.unicodeClient, .localEditingHost)
+            XCTAssertEqual(insertion.qualifiedLocalEditor, editor)
+            XCTAssertTrue(try proposal(.insert, supported: false).processTextUnavailable)
+            XCTAssertTrue(try proposal(.replace, supported: true).processTextUnavailable)
+        }
+    }
+
     private func asciiLayout(_ text: String) -> Input.LayoutText? {
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
         return Input.LayoutText.plan(text, source: Input.LayoutText.Source.read(source))

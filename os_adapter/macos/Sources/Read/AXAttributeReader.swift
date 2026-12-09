@@ -2,9 +2,8 @@
 
 import ApplicationServices
 
-/// QUERY only: one batch, or one individual getter per requested attribute when
-/// the batch mechanism is unavailable. Both strategies consume the caller's
-/// deadline; neither retries a getter or performs accessibility actions.
+/// Query the requested properties within the caller's deadline. Specific
+/// properties may require sampling the object's role and state first.
 @MainActor enum AXAttributeReader {
     struct API {
         var batch: (AXUIElement, [String]) -> (AXError, CFArray?) = { element, fields in
@@ -35,17 +34,22 @@ import ApplicationServices
         let status: AXError
         let queried: Bool
         let raw: CFArray?
+        let batchFields: [String]
         let fields: [Field]
     }
 
     static func read(
         _ element: AXUIElement, fields requestedFields: [String], batchOnlyFields: [String] = [], api: API = API(),
+        deferStaticTextRange: Bool = false,
         withinBudget: () throws -> Bool
     ) throws -> Result {
+        let range = kAXSelectedTextRangeAttribute as String
+        let deferredRange = deferStaticTextRange && requestedFields.contains(range)
+        let firstFields = deferredRange ? requestedFields.filter { $0 != range } : requestedFields
         // Opportunistic relation slots share an existing batch. The relation
         // reader owns their independent fallback when no typed value arrives.
-        let extras = requestedFields.isEmpty ? [] : batchOnlyFields.filter { !requestedFields.contains($0) }
-        let fields = requestedFields + extras
+        let extras = firstFields.isEmpty ? [] : batchOnlyFields.filter { !requestedFields.contains($0) }
+        let fields = firstFields + extras
         let queried = try !fields.isEmpty && withinBudget()
         let (status, raw) =
             fields.isEmpty
@@ -63,7 +67,7 @@ import ApplicationServices
                     Field(
                         name: name, value: values![index] as CFTypeRef, status: .success, batchIndex: index,
                         timedOut: false))
-            } else if index >= requestedFields.count {
+            } else if index >= firstFields.count {
                 result.append(
                     Field(name: name, value: nil, status: status == .success ? .failure : status, batchIndex: nil,
                           timedOut: false))
@@ -80,6 +84,19 @@ import ApplicationServices
                         timedOut: !queried || fallback))
             }
         }
-        return Result(status: status, queried: queried, raw: raw, fields: result)
+        if deferredRange, status != .invalidUIElement {
+            let role = result.first { $0.name == kAXRoleAttribute }?.value as? String
+            let focused = result.first { $0.name == kAXFocusedAttribute }?.value as? Bool
+            // Some providers invoke control behavior when a passive label's
+            // selection range is requested, even when they advertise the field.
+            if role != kAXStaticTextRole || focused != false {
+                let ready = try withinBudget()
+                let (error, value) = ready ? api.single(element, range) : (.cannotComplete, nil)
+                result.append(Field(
+                    name: range, value: error == .success ? value : nil,
+                    status: error == .success && value == nil ? .noValue : error, batchIndex: nil, timedOut: !ready))
+            }
+        }
+        return Result(status: status, queried: queried, raw: raw, batchFields: fields, fields: result)
     }
 }

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Observe one public button click that opens an owned NSMenu while its AXPress handler is still pending."""
+"""Observe an owned NSMenu while its explicit AXPress handler is still pending."""
 
 import argparse
 import json
@@ -65,7 +65,7 @@ def run(directory, live, quick):
             button = app.element("Open timed choices")
             report["startNs"] = stamp()
             try:
-                receipt = button.click()
+                receipt = button.perform_action("AXPress")
                 report["receipt"] = json.loads(json.dumps(receipt, default=dict))
             except ComputerUseError as error:
                 report["failureReceipt"] = {

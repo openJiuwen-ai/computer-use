@@ -35,7 +35,7 @@ import XCTest
                 }
                 if event.type == .leftMouseUp { ups += 1 }
             }, canRelease: { true }, skipped: { XCTFail("missing release") }, onDispatch: {}, onPosted: {},
-            prepareFirstPress: {
+            preparePointerContext: {
                 XCTAssertEqual(NativeInputActivity.stage, .preparation)
                 preparations += 1
                 XCTAssertFalse(active)
@@ -57,7 +57,7 @@ import XCTest
                 }, post: { _, _ in XCTFail("input reached a replacement") },
                 canRelease: { true }, skipped: { XCTFail("no held button") },
                 onDispatch: { XCTFail("no original receiver") }, onPosted: {},
-                prepareFirstPress: { originalExists = false })
+                preparePointerContext: { originalExists = false })
             XCTFail("expected original receiver loss")
         } catch let error as DriverError {
             XCTAssertEqual(error.code, .staleTarget)
@@ -72,7 +72,7 @@ import XCTest
             try await click(global: global).deliver(
                 check: { _, _ in checks += 1 }, post: { event, _ in events.append(event.type) },
                 canRelease: { true }, skipped: { XCTFail("missing release") }, onDispatch: {}, onPosted: {},
-                prepareFirstPress: { preparations += 1 })
+                preparePointerContext: { preparations += 1 })
             XCTAssertEqual(preparations, global ? 0 : 1)
             XCTAssertEqual(checks, 2)
             XCTAssertEqual(events, global ? [.mouseMoved, .leftMouseDown, .leftMouseUp] : [.leftMouseDown, .leftMouseUp])

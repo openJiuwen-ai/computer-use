@@ -18,7 +18,9 @@ import ApplicationServices
             throw DriverError("click execution requires a negotiated selected click contract", code: .invalidRequest)
         }
         if op.actionIntentOffers, offer.delivery != .windowDirected {
-            let equivalence = command.target["capture"] is String ? "capturedPointClick" : "elementClick"
+            let equivalence: String
+            if command.target["capture"] is String { equivalence = "capturedPointClick" }
+            else { equivalence = offer.fallbackOnly ? "fallbackOnly" : "elementClick" }
             guard contract.clickEquivalence == equivalence else {
                 throw DriverError("the selected native action does not implement the requested click", code: .invalidRequest)
             }

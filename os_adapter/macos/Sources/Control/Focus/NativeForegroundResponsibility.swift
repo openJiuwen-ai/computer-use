@@ -159,9 +159,10 @@ import ApplicationServices
     func state(target: NativeProcessIdentity?) -> NativeForegroundRestorationScope.State {
         let current = snapshot()
         observeForeground(current.foregroundPID)
+        let focusedWindow = originalWindow != nil && current.foregroundPID == original?.pid
+            ? current.foregroundPID.flatMap(window) : nil
         let originalWindowCurrent = originalWindow.map { originalWindow in
-            guard current.foregroundPID == original?.pid else { return false }
-            return originalWindow.matches(current.foregroundPID.flatMap(window))
+            originalWindow.matches(focusedWindow)
         } ?? true
         if touched, current.foregroundPID == original?.pid, !originalWindowCurrent,
             targets.contains(where: { $0.pid == current.foregroundPID }) {
@@ -176,7 +177,7 @@ import ApplicationServices
             originalCurrent: original.map { process($0.pid) == $0 } ?? false,
             targetCurrent: target.map { process($0.pid) == $0 } ?? false,
             activity: current.activity, externalActivation: foregroundObligation && ownershipLost,
-            originalWindowCurrent: originalWindowCurrent)
+            originalWindowCurrent: originalWindowCurrent, focusedWindow: focusedWindow)
     }
 
     /// The requested-input barrier remains purely local, with no desktop or
@@ -196,17 +197,14 @@ import ApplicationServices
             self.commandOrder = nil
             if !inputStarted { commandOrder.observeBeforeInput() }
             if receipt.cleanup == "complete" {
-                let outstanding = commandOrder.hasOutstandingCrossing
-                var invoked = false
                 outcome = await commandOrder.finish(deadline: deadline, check: checkRestoration) {
-                    invoked = true
                     receipt.recordPreparation("return focused user window above the background command document")
                 }
-                if (invoked || outstanding) && outcome == .unknown { receipt.recordCleanupUnknown() }
             } else { outcome = .unknown }
         }
         diagnose(["kind": "command_window_order", "phase": keepForKey ? "preparation" : "cleanup",
                   "window": commandOrder.window, "userPID": commandOrder.user, "outcome": outcome.rawValue])
+        // The window order has its own outcome. Settling it releases no input resources.
         NativeInputActivity.current?.recordForegroundRestoration(outcome.rawValue,
             originalPID: commandOrder.user, targetPID: commandOrder.owner, windowOrderOnly: true)
     }

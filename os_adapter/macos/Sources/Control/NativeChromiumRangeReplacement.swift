@@ -37,7 +37,7 @@ import ApplicationServices
         attributes?.contains("AXEditableAncestor") == true && ancestor == element && highest == element
     }
 
-    private static func ownsEditor(_ element: AXUIElement) -> Bool {
+    static func ownsEditor(_ element: AXUIElement) -> Bool {
         var names: CFArray?
         guard AXUIElementCopyAttributeNames(element, &names) == .success, let attributes = names as? [String],
             attributes.contains("AXEditableAncestor"),
@@ -106,16 +106,22 @@ import ApplicationServices
         return CFEqual(start, end) ? first : selectionOwnership(start: first, end: owns(end))
     }
 
-    static func ready(element: AXUIElement, window: AXUIElement, application: NSRunningApplication) throws -> Bool {
+    static func ownsFocusedSelection(element: AXUIElement, window: AXUIElement, root: AXUIElement) throws -> Bool {
         try RequestDiagnostics.checkCancellation()
-        let pid = application.processIdentifier
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-        let root = AXUIElementCreateApplication(pid)
         guard let id = BackgroundEvents.nativeWindowID(window),
             let focusedWindow = AXAccess.element(root, kAXFocusedWindowAttribute),
             BackgroundEvents.nativeWindowID(focusedWindow) == id,
             ownsEditor(element), documentSelectionOwnership(element) == true,
             let focused = AXAccess.element(root, kAXFocusedUIElementAttribute), CFEqual(focused, element)
+        else { return false }
+        return true
+    }
+
+    static func ready(element: AXUIElement, window: AXUIElement, application: NSRunningApplication) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        let pid = application.processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            try ownsFocusedSelection(element: element, window: window, root: AXUIElementCreateApplication(pid))
         else { return false }
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }

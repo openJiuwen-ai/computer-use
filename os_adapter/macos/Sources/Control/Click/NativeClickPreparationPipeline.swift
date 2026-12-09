@@ -84,10 +84,10 @@ import ApplicationServices
         default: return nil
         }
         var preparedClick: NativePointerRecipient.PreparedClick?
-        var prepareFirstPress: (@MainActor () async throws -> Void)?
+        var preparePointerContext: (@MainActor () async throws -> Void)?
         var preparedBusinessPoint = false
         func prepareReceiver(_ preparation: NativeClickWindowPreparation) async throws {
-            prepareFirstPress = nil
+            preparePointerContext = nil
             if preparation.kind == .click { preparedBusinessPoint = true }
             if !preparation.needed {
                 // A ready window address says nothing about first-click handling.
@@ -99,8 +99,8 @@ import ApplicationServices
                         let context = preparation.pointer.clickApplicationContext
                         if preparation.pointer.pointerRequirement == .addressedWindow {
                             // The window can accept the pair even when its content consumes a cold first press.
-                            // Sample optional activity after positioning, when the first down is ready.
-                            prepareFirstPress = {
+                            // Activity can change the receiving window's initial pointer position.
+                            preparePointerContext = {
                                 if try await NativeApplicationContextUnit.prepareObjectWrite(
                                     context, op: plan.operation, receipt: receipt) == .posted {
                                     _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
@@ -167,7 +167,7 @@ import ApplicationServices
                 description: "selected click delivery remains unprepared; requested input was not sent")
         }
         current?.preparedClick = preparedClick
-        current?.prepareFirstPress = prepareFirstPress
+        current?.preparePointerContext = preparePointerContext
         return current
     }
 

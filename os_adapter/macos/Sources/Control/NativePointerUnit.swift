@@ -1096,9 +1096,10 @@ enum NativePointerDeliveryPolicy {
         }
         var trackingExitUnconfirmed = false
         func deliverSequence() async throws {
+            // Some controls select their press target from the last hover.
+            // Position the window-local pointer before delivering the click.
             let sequence = try NativePointerEvents(
                 request: request, from: start, to: end, viewport: viewport, source: source, windowID: eventWindow.id,
-                positionBeforeGesture: requirement != .addressedWindow || request.kind == .scroll,
                 capturedDrag: capturedDrag)
             let beginTracking: ((TimeInterval) throws -> NativePointerEvents.TrackingPreparation?)?
             if windowBoundDrag, !foregroundRecoveredDrag, requirement == .addressedWindow, !recipient.isRemote,
@@ -1136,12 +1137,18 @@ enum NativePointerDeliveryPolicy {
                 bufferedSecondPress: recipient.isRemote ? nil : bufferedSecondPress, validateSecondDown: secondDown,
                 willPostPointerPreparation: willPostPointerPreparation,
                 onNativePreparation: onNativePreparation, liveWheelGeometry: liveWheelGeometry,
-                prepareFirstPress: clickPreparation?.prepareFirstPress, beforeFirstInput: recheckBeforeInput,
+                preparePointerContext: clickPreparation?.preparePointerContext, beforeFirstInput: recheckBeforeInput,
                 onPairedGestureDelivered: pairedDelivery,
                 beginTracking: beginTracking, onUnconfirmedTrackingExit: {
                     trackingExitUnconfirmed = true
                     onCleanupUnknown()
-                }, dragImages: dragImages, waitForCoveredDragArming: waitForCoveredDragArming)
+                }, dragImages: dragImages, waitForCoveredDragArming: waitForCoveredDragArming,
+                physicalPointer: { CGEvent(source: nil)?.location },
+                physicalMotion: {
+                    [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].reduce(0) { count, type in
+                        count &+ CGEventSource.counterForEventType(.hidSystemState, eventType: type)
+                    }
+                })
         }
         if !foregroundRecoveredDrag, let sampleForegroundDrag {
             try await NativePointerRecipient.deliverWithCapturedDragRecovery(
@@ -1387,13 +1394,15 @@ enum NativePointerDeliveryPolicy {
         willPostPointerPreparation: ((String) throws -> Void)? = nil,
         onNativePreparation: (NativePreparationEffect) -> Void = { _ in },
         liveWheelGeometry: (() throws -> WheelGeometry)? = nil,
-        prepareFirstPress: (() async throws -> Void)? = nil,
+        preparePointerContext: (() async throws -> Void)? = nil,
         beforeFirstInput: ((CGPoint, Bool) throws -> Void)? = nil,
         onPairedGestureDelivered: (() -> Void)? = nil,
         beginTracking: ((TimeInterval) throws -> TrackingPreparation?)? = nil,
         onUnconfirmedTrackingExit: (() -> Void)? = nil,
         dragImages: (() -> DragImages?)? = nil,
         waitForCoveredDragArming: Bool = false,
+        physicalPointer: () -> CGPoint? = { nil },
+        physicalMotion: () -> UInt32 = { 0 },
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws {
@@ -1490,6 +1499,8 @@ enum NativePointerDeliveryPolicy {
         }
         try await pair.run {
             var held = false
+            var pendingContextPreparation = preparePointerContext
+            var initialHover: (event: CGEvent, point: CGPoint, cursor: CGPoint?, motion: UInt32)?
             if let entry {
                 do { try validate(lastPoint, false) }
                 catch let missing as NativePointerActivityRecovery.Missing {
@@ -1553,14 +1564,20 @@ enum NativePointerDeliveryPolicy {
                         try validate(item.point, held)
                     }
                 }
-                if isClick, trackingWindow != nil, !requestedMouseDownAttempted, item.release != nil, let prepareFirstPress {
-                    try await NativeInputActivity.$stage.withValue(.preparation) { try await prepareFirstPress() }
-                    // Even a warm press can query the user's focused window. Re-arm the original
-                    // point check after desktop observation, optional activity and any handback.
-                    try beforeFirstInput?(item.point, positioned)
+                if isClick, trackingWindow != nil, let prepare = pendingContextPreparation,
+                    event.type == .mouseMoved || item.release != nil
+                {
+                    pendingContextPreparation = nil
+                    // Activation can resample the physical pointer in the target.
+                    // Establish that context before positioning at the requested point.
+                    try await NativeInputActivity.$stage.withValue(.preparation) { try await prepare() }
+                    if item.release != nil { try beforeFirstInput?(item.point, positioned) }
                     try validate(item.point, held)
                 }
                 if item.positionsPointer || clickTrackingWindow != nil && event.type == .mouseMoved {
+                    if clickTrackingWindow != nil {
+                        initialHover = (event, item.point, physicalPointer(), physicalMotion())
+                    }
                     try postPreparation(event, at: item.point, step: "window-directed hover")
                     positioned = true
                     continue
@@ -1625,6 +1642,14 @@ enum NativePointerDeliveryPolicy {
                                 }
                             }
                         }
+                    }
+                }
+                if item.release != nil, !requestedMouseDownAttempted, let hover = initialHover, hover.point == point {
+                    let cursorChanged = hover.cursor.flatMap { initial in physicalPointer().map { $0 != initial } } ?? false
+                    // An intervening HID move can replace the receiver's hover even when
+                    // the physical pointer ends up at its original coordinates.
+                    if cursorChanged || physicalMotion() != hover.motion {
+                        try postPreparation(hover.event, at: point, step: "refresh window-directed hover")
                     }
                 }
                 try onDispatch()

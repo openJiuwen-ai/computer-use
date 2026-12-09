@@ -45,7 +45,7 @@ from computer_use.native.foreground_return import ForegroundReturnReceipt, curre
 from computer_use.native.legacy_intents import legacy_macos_observation_intent, legacy_text_route
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.preview import follow_input_preview
-from computer_use.native.queries import NativeNodeQuery, preserve_window_refresh, remaining_observation_budget_ms
+from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.primitives import utf16_length
 from computer_use.protocol.records import relation_end, relation_slots
@@ -793,7 +793,7 @@ class ConnectionPort:
             query["focusedElement"] = focused_element
             if (
                 focused_element
-                and preserve_window_refresh.get()
+                and reading_write_result.get()
                 and "nativePreservedWindowReadRefresh" in self.capabilities
             ):
                 query["preserveWindowReadRefresh"] = True

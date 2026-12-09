@@ -109,8 +109,21 @@ import ApplicationServices
             }
         }
         return .dispatch {
+            let windowHandoff = try NativeKeyboardWindowHandoff.candidate(
+                unit, kind: keyboard.kind,
+                windowScoped: unconstrained && bound["rootWindow"] is String && bound["capture"] is NSNull)
+            let handoffScope = windowHandoff != nil ? NativeForegroundRestorationScope.current : nil
+            let preparedState: NativeKeyboardUnit.State?
+            if let windowHandoff, let handoffScope {
+                preparedState = try await NativeInputActivity.$stage.withValue(.preparation) {
+                    try await windowHandoff.prepare(unit, in: handoffScope, check: checkBoundary,
+                                                    onPreparation: receipt.recordPreparation)
+                }
+                handoffScope.willDispatchInput()
+            } else { preparedState = nil }
             var routeFacts: NativeKeyboardBoundaryRouteFacts?
-            let delivery = try unit.selectedDelivery(keyboard, textPolicy: textPolicy, onSelection: { routeFacts = $0 })
+            let delivery = try unit.selectedDelivery(
+                keyboard, textPolicy: textPolicy, state: preparedState, onSelection: { routeFacts = $0 })
             let anchor: NativeKeyboardBoundaryAnchor?
             if unconstrained, routeFacts?.localProcess == true, routeFacts?.localBoundaryEvidence == true,
                 routeFacts?.sameKeyboardSurface == true
@@ -166,8 +179,12 @@ import ApplicationServices
             let outcome: Result<Bool, Error>
             do {
                 outcome = .success(try await dispatchUnit.deliver(
-                    keyboard, delivery: delivery, replacement: replacement, prepared: op.preparationConfirmed(id),
-                    check: boundary.check,
+                    keyboard, delivery: delivery, replacement: replacement,
+                    prepared: preparedState != nil || op.preparationConfirmed(id),
+                    check: {
+                        try boundary.check()
+                        try handoffScope?.validateLocalWindowSelection(requireSelected: true)
+                    },
                     onDispatch: markDispatch, onPosted: receipt.recordAccepted, onPreparation: receipt.recordPreparation,
                     onClipboardRestore: receipt.recordClipboardRestore, onCleanupUnknown: receipt.recordCleanupUnknown,
                     earlierMenu: op.conflictingKeyMenu, allowsAttachedEditorHandoff: keyboard.kind == .insert && unconstrained && unit.windowCommandScope
