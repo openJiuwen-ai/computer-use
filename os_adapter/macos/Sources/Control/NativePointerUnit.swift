@@ -1142,7 +1142,13 @@ enum NativePointerDeliveryPolicy {
                 beginTracking: beginTracking, onUnconfirmedTrackingExit: {
                     trackingExitUnconfirmed = true
                     onCleanupUnknown()
-                }, dragImages: dragImages, waitForCoveredDragArming: waitForCoveredDragArming)
+                }, dragImages: dragImages, waitForCoveredDragArming: waitForCoveredDragArming,
+                physicalPointer: { CGEvent(source: nil)?.location },
+                physicalMotion: {
+                    [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].reduce(0) { count, type in
+                        count &+ CGEventSource.counterForEventType(.hidSystemState, eventType: type)
+                    }
+                })
         }
         if !foregroundRecoveredDrag, let sampleForegroundDrag {
             try await NativePointerRecipient.deliverWithCapturedDragRecovery(
@@ -1395,12 +1401,8 @@ enum NativePointerDeliveryPolicy {
         onUnconfirmedTrackingExit: (() -> Void)? = nil,
         dragImages: (() -> DragImages?)? = nil,
         waitForCoveredDragArming: Bool = false,
-        physicalPointer: () -> CGPoint? = { CGEvent(source: nil)?.location },
-        physicalMotion: () -> UInt32 = {
-            [CGEventType.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged].reduce(0) { count, type in
-                count &+ CGEventSource.counterForEventType(.hidSystemState, eventType: type)
-            }
-        },
+        physicalPointer: () -> CGPoint? = { nil },
+        physicalMotion: () -> UInt32 = { 0 },
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws {
