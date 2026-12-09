@@ -8,12 +8,12 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from computer_use.protocol.captures import capture_metadata
+from computer_use.protocol.captures import MAX_VISUAL_LINES, capture_metadata
 from computer_use.protocol.png import png_size
 
 from .model import VisualElement, VisualIndex
 
-DEFAULT_MAX_LINES = 64
+DEFAULT_MAX_LINES = MAX_VISUAL_LINES
 
 
 def visual_frame_id(png) -> str:
