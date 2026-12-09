@@ -30,4 +30,4 @@ Computer Use 让 Agent 观察和操作桌面。Agent 决定下一步，SDK 负�
 ## 验证与提交
 
 - 缺陷修复附最小回归，确认修前失败、修后通过，再验证相邻正常行为和原任务链。改动原生派发时，在对应平台核对实际接收者和输入次数。[测试与实机验证](.agents/agent-docs/project/development/INDEX.md)
-- PR 写明问题、修改位置、验证命令和实际结果。编码 Agent 文档使用 Markdown。追加历史记录时同步更新相关目录，并从根指引或原问题号验证能打开新记录。[编目约定](.agents/agent-docs/project/development/history.md)
+- PR 写明问题、修改位置、验证命令和实际结果。`.agents/` 下只存放 Markdown 文件，索引和来源清单也直接在文档中维护。追加历史记录时同步更新相关目录，并从根指引或原问题号验证能打开新记录。[编目约定](.agents/agent-docs/project/development/history.md)
