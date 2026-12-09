@@ -1,13 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A protocol-6 peer exercising global input without touching the desktop."""
+"""A protocol-6 peer exercising input without touching the desktop."""
 
 import json
 import sys
 
 
 def run(journal, configuration):
-    platform, dispatch, cleanup, confirmation, global_input, extra_capabilities, held_drag = json.loads(configuration)
+    (platform, dispatch, cleanup, confirmation, global_input, extra_capabilities,
+     held_drag, impact, drag_state) = json.loads(configuration)
     capabilities = ["cancel", "requestDedup", "nativeOperations", *extra_capabilities]
     if global_input:
         capabilities.extend(("nativeGlobalInput", "nativePointLocation"))
@@ -42,8 +43,12 @@ def run(journal, configuration):
                 "errorCode": None if dispatch == "dispatched" or confirmation == "confirmed" else "execution_unknown",
                 "retryReason": None,
             }
+            if impact is not None:
+                result["impact"] = impact
         elif method == "finish":
             result = {"cleanup": cleanup}
+        elif method == "dragState" and drag_state is not None:
+            result = {**drag_state, "gestureId": params["gestureId"]}
         elif method == "locatePoint":
             point = params["point"]
             result = {"point": {"x": -90, "y": 24} if point is None else {"x": point["x"] - 300, "y": point["y"] + 40}}
