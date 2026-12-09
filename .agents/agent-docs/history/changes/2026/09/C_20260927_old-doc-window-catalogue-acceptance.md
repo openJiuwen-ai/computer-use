@@ -1,0 +1,18 @@
+---
+topics: ["window-observation"]
+sources: ["cua-programmatic-toolkit:docs/window-catalogue-acceptance.zh-CN.md", "document-revision:ed51a162e0f712572b328aff6cdc9dd8cad609e4"]
+---
+
+# 窗口存在性查询一致性（2026-09-27）
+
+研发或验收记录。日期 2026-09-27 采用Git 提交日期。
+
+在 OSWorld 第 1 题的新原始副本上运行 ReAct，GIMP 的“打开位置”对话框可以观察和截图，但点击、文字输入及 Escape 都被拒绝：foreground target window disappeared or changed owner。21 次工具调用后停止重复尝试；没有生成输出，不能算通过。完整轨迹保存在 .artifacts/osworld-assist-20260927/gimp-fresh/react/。
+
+直接查询同一个原生窗口确认：CGWindowListCopyWindowInfo(.optionIncludingWindow, id) 返回空数组，但 .optionAll 返回相同编号、原进程 PID、标题与矩形。它并未消失。旧截图校验已经处理这类缺失，后加入的前台准备和 popup 层级查询却各自直接使用单窗口查询，导致观察与操作对同一对象得出矛盾结论。
+
+原件 `cua-programmatic-toolkit:docs/window-catalogue-acceptance.zh-CN.md`。 版本 `ed51a162e0f712572b328aff6cdc9dd8cad609e4`。 内容摘要 `d64f549c5fed3404`。
+
+[查阅来源文件](https://gitcode.com/xutuo/cua-programmatic-toolkit/blob/ed51a162e0f712572b328aff6cdc9dd8cad609e4/docs/window-catalogue-acceptance.zh-CN.md)
+
+[同月目录](INDEX.md)

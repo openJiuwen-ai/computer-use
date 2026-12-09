@@ -1,0 +1,2 @@
+agent-docs/history/provenance/*.tsv text eol=lf
+agent-docs/history/provenance/source-files.sha256 text eol=lf
