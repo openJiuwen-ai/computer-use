@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 import sys
@@ -14,12 +15,14 @@ from uuid import uuid4
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.identity import freeze_result
 from computer_use.interaction.agent.requests import (
     ActOnElement,
     CloseWindow,
     DiscoverApps,
     DiscoverWindows,
     ObserveDesktop,
+    ObserveDrag,
     ObserveElement,
     ObserveText,
     ObserveUI,
@@ -34,7 +37,9 @@ from computer_use.protocol.captures import discard_visual_text
 from computer_use.protocol.primitives import nonempty
 from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
 from computer_use.session.capture_options import visual_text_scope
+from computer_use.session.events import drag_result_completed
 from computer_use.session.operations import operation
+from computer_use.types import DragFeedback
 
 from ..visual.index import build_visual_index, visual_frame_id
 from ..visual.model import VisualIndex, VisualRef
@@ -45,6 +50,8 @@ from .handles import handle_created
 from .host import global_input_allowed
 from .targets import Target, as_target, image_target, retained_window_ref, target_request
 from .visual import VisualElement
+
+_DRAG_STATE_TIMEOUT_SECONDS = 2
 
 
 def observation_state(state=None, *, document=None):
@@ -262,11 +269,12 @@ class Computer:
 
 
 class DragGesture:
-    """One bounded, desktop-wide left-button hold; observation remains available."""
+    """One bounded global or window-directed left-button pair; observation remains available."""
 
-    def __init__(self, controller=None, gesture_id=None, input_point=None, send_input=None, *, _internal=False):
+    def __init__(self, controller=None, gesture_id=None, input_point=None, send_input=None, *,
+                 app=None, window=None, _internal=False):
         if not _internal:
-            raise TypeError("DragGesture requires Computer.begin_drag()")
+            raise TypeError("DragGesture requires Computer.begin_drag() or App.begin_drag()")
         self._controller = controller
         self._executor = executor_for_controller(controller)
         # Computer owns target resolution and input dispatch; the handle owns
@@ -278,15 +286,113 @@ class DragGesture:
         self._session_identity = self._transport.session_identity
         self._released = False
         self._release_result = None
+        self._app, self._window = app, window
 
     @synchronous
     async def move_to(self, target):
         """Move with the left button held; target is the pointer endpoint, not object position."""
+        return await self._move(target)
+
+    async def _move(self, target):
         if self._released:
             raise local_failure("this drag gesture has already been released")
         with self._retain_session():
             point = self._input_point(target)
             return await self._send_input("drag_move", {"gestureId": self._gesture_id}, (point,))
+
+    @synchronous
+    async def status(self):
+        """Read original native lifecycle and remaining time; never renew the hold."""
+        state = await self._status()
+        drag_result_completed(state, scope="app" if self._app is not None else "global", window=self._window)
+        return state
+
+    async def _status(self):
+        # Bound pipeline setup and native sampling together, on the original
+        # connection. A state read never reconnects or renews the gesture.
+        async with asyncio.timeout(_DRAG_STATE_TIMEOUT_SECONDS):
+            with self._retain_session():
+                return await operation(lambda: self._controller.run(ObserveDrag(self._gesture_id)))
+
+    @synchronous
+    async def move_and_observe(self, target, *, app=None, window=None):
+        """Move once, read the same session's app image, then sample native state.
+
+        This does not release or renew the gesture. A failed suffix preserves
+        the executed move in ``error.drag_feedback`` and does not replay input.
+        """
+        if self._app is not None:
+            if app is not None and app is not self._app and getattr(app, "_bound_app", None) is not self._app:
+                raise local_failure("App drag observation must use its original App", "stale_target")
+            if window is not None and window != self._window:
+                raise local_failure("App drag observation must use its original window", "stale_target")
+            app, window = self._app, self._window
+        # These handles share this module's controller binding, not a public accessor.
+        # pylint: disable-next=protected-access
+        if not isinstance(app, App) or app._controller is not self._controller:
+            raise local_failure("drag observation requires an App from this Computer session")
+        _window(window)
+        action = observation = None
+        stage = "move"
+        try:
+            with self._retain_session():
+                action = await self._move(target)
+                stage = "observation"
+                # Compose on the current executor without re-entering App's public wrapper.
+                # pylint: disable-next=protected-access
+                observation = await app._read(view="image", window=window)
+                stage = "state"
+                state = await self._status()
+                gap = None if observation.screenshot is not None else local_failure(
+                    "The move completed, but the observation contains no image; do not replay the move",
+                    "observation_incomplete",
+                )
+                feedback = DragFeedback(action, observation, state, observation_error=gap)
+        except BaseException as error:
+            if action is None:
+                action = getattr(error, "action_receipt", None)
+            state = None
+            state_error = error if stage == "state" else None
+            # Recover one bounded sample after an ordinary move/read failure.
+            # Cancellation must not add another query or delay native cleanup.
+            if isinstance(error, Exception) and stage != "state":
+                try:
+                    state = await self._status()
+                except (Exception, asyncio.CancelledError) as recovery_error:  # noqa: BLE001
+                    state_error = recovery_error
+            error.drag_feedback = DragFeedback(
+                action, observation, state,
+                observation_error=error if stage == "observation" else None,
+                gesture_error=state_error,
+            )
+            if isinstance(error, ComputerUseError) and action is not None:
+                if error.action_receipt is None:
+                    error.action_receipt = action
+                if stage != "move":
+                    # The read suffix failed, but the preceding move remains
+                    # part of this public call. Do not report it as effect-free.
+                    if error.effect == "none":
+                        error.effect = "possible"
+                    move_impact = action.get("impact")
+                    if move_impact is not None:
+                        suffix_impact = error.impact
+                        error.impact = move_impact if suffix_impact is None else freeze_result({
+                            **suffix_impact,
+                            "attempts": (*move_impact["attempts"], *suffix_impact["attempts"]),
+                        })
+            self._publish_feedback(error.drag_feedback, target, window, error=error)
+            raise
+        # Presentation is outside the operation try: a host delivery failure
+        # must not replay the move or be misreported as a failed state sample.
+        self._publish_feedback(feedback, target, window)
+        return feedback
+
+    def _publish_feedback(self, feedback, target, window, *, error=None):
+        target_space = "native_screen" if self._app is None and isinstance(target, tuple) else "bound_target"
+        if self._app is not None and isinstance(target, tuple):
+            target_space = "app_window_image_pixels"
+        drag_result_completed(feedback, scope="app" if self._app is not None else "global",
+                              window=window, target_space=target_space, error=error)
 
     @synchronous
     async def release(self):
@@ -482,6 +588,13 @@ class App:
         Attached references are numbered on a display-only image copy; the
         retained source screenshot stays unmarked for input mapping.
         """
+        return await self._read(
+            view=view, full=full, menu_path=menu_path, allow_foreground=allow_foreground, window=window, visual=visual,
+        )
+
+    async def _read(self, *, view="tree", full=False, menu_path=None, allow_foreground=False, window=None,
+                    visual="never"):
+        """Share the original read path with composed SDK operations."""
         _window(window)
         parameters.view(view, full, menu_path)
         if allow_foreground is not True and allow_foreground is not False:
@@ -735,6 +848,36 @@ class App:
         _window(window)
         key = _key(key, self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
+
+    @_app_operation
+    async def begin_drag(self, start, *, window=None, timeout=30):
+        """Begin a directed pair in one window. No fallback to global mouse input.
+
+        On macOS directed events do not set system-wide pressed-button state;
+        controls that require that state may not accept this input transport.
+        """
+        return await self._begin_app_drag(start, window=window, timeout=timeout)
+
+    async def _begin_app_drag(self, start, *, window=None, timeout=30):
+        from computer_use.interaction.app_drag import require_app_drag
+
+        from .app_drag import AppDragScope
+
+        _window(window)
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout) or not 1 <= timeout <= 60):
+            raise local_failure("drag timeout must be a finite number from 1 to 60 seconds")
+        port = self._controller.port
+        with port.calls.claim(30000) as remaining:
+            await port.connect(remaining())
+        require_app_drag(port)
+        transport = self._controller.transport
+        with transport.retain_session(transport.session_identity):
+            scope, point = await AppDragScope.create(self._controller, self, start, window)
+            gesture_id = str(uuid4())
+            await scope.send_input("drag_begin", {"gestureId": gesture_id, "timeoutMs": int(timeout * 1000)}, (point,))
+            self._executor.register_held_drag(self._controller, gesture_id, send_input=scope.send_input)
+            return DragGesture(self._controller, gesture_id, scope.input_point, scope.send_input,
+                               app=self, window=scope.window, _internal=True)
 
     @_app_operation
     def point(self, at, *, window=None):

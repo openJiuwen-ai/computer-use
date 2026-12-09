@@ -9,7 +9,7 @@ import ApplicationServices
         Any]
     {
         let initial = resolved.initial
-        if resolved.globalInput || resolved.runningApplication { return initial }
+        if resolved.globalInput || resolved.runningApplication || resolved.heldDragCleanup { return initial }
         if let popup = resolved.presentedPopupPress {
             try popup.requireCurrent(initial)
             return initial

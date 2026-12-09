@@ -107,11 +107,11 @@ import Foundation
         if current != nil { inputWorkspace = coordinator }
     }
 
-    /// Only a staged global press transfers the desktop lease beyond this
+    /// Only a staged press transfers the desktop lease beyond this
     /// operation. The connection's gesture owner then guarantees its release.
     func takeDesktopLease() throws -> DesktopLease {
         try check(write: true)
-        guard request.globalInput, request.kind == "drag_begin", let lease = transferDesktop?() else {
+        guard request.kind == "drag_begin", let lease = transferDesktop?() else {
             throw DriverError("drag press has no transferable desktop lease", code: .invalidRequest)
         }
         transferDesktop = nil

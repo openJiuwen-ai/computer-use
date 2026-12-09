@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Self, TypedDict, TypeVar, overload
+from typing import Literal, NotRequired, Self, TypedDict, TypeVar, overload
 
 _AppT = TypeVar("_AppT", bound=App)
 
@@ -24,6 +24,9 @@ __all__ = [
     "Computer",
     "ComputerUseError",
     "Direction",
+    "DragFeedback",
+    "DragGesture",
+    "DragState",
     "Element",
     "ElementMatch",
     "ElementPath",
@@ -134,13 +137,37 @@ class Computer:
     def paste(self, text: str) -> ActionResult: ...
 
 class DragGesture:
-    # 由 Computer.begin_drag 创建；不自动置前。目标表示鼠标落点，不是控件最终位置。
+    # 由 Computer/App.begin_drag 创建；目标表示鼠标落点，不是控件最终位置。
+    # App 创建的手势固定原窗口；move_and_observe 可省略 app/window。
     def move_to(self, target: Point | Element | Target) -> ActionResult: ...
+    def move_and_observe(
+        self, target: Point | Element | Target, *, app: App | None = None, window: int | None = None,
+    ) -> DragFeedback: ...
+    def status(self) -> DragState: ...
     def release(self) -> ActionResult: ...
     def __enter__(self) -> DragGesture: ...
     def __exit__(
         self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
     ) -> None: ...
+
+class DragState(TypedDict):
+    gestureId: str
+    scope: NotRequired[Literal["global", "app"] | None]
+    releaseDispatch: NotRequired[Literal["dispatched", "notDispatched"] | None]
+    state: Literal["holding", "released", "expired", "unknown"]
+    remainingMs: int | None
+    timeoutMs: int | None
+    endReason: str | None
+    position: Mapping[str, float] | None
+    sampledAtUptimeMs: float
+
+@dataclass(frozen=True)
+class DragFeedback:
+    action: ActionResult | None
+    observation: Observation | None
+    gesture: DragState | None
+    observation_error: BaseException | None = None
+    gesture_error: BaseException | None = None
 
 class Target:
     # 不可变定位值，由 Element.target 或 Computer/App.point() 取得。
@@ -172,6 +199,10 @@ class App:
     ) -> ActionResult: ...
     def scroll(self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None) -> ActionResult: ...
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    # 驱动支持时定向持按；不回退全局输入。macOS 不改变系统全局按钮状态。
+    def begin_drag(
+        self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
+    ) -> DragGesture: ...
     # macOS process-directed drag 的 dispatched 仅证明派发；需观察控件实际位置/值。
 
     # 省略 window 使用最近明确交付的输入上下文；提供 window 则固定接收窗口。

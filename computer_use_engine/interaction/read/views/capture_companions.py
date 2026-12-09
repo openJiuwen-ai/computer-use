@@ -28,6 +28,18 @@ SHARING_CONTROL_FIELDS = (
 SHARING_CONTROL_BUDGET_MS = 100
 
 
+def optional_classification_exhausted(code: str, detail: str) -> bool:
+    """Recognize the negotiated soft time budget, not generic or node/depth incompleteness.
+
+    Older native replies expose this optional-budget reason through their
+    observation_incomplete detail; a general partial tree is not this signal.
+    """
+    return code == "observation_incomplete" and detail in (
+        "optional observation budget exhausted; retain the window's pixels",
+        "Observation budget exhausted: Optional observation collection budget exhausted",
+    )
+
+
 @dataclass(frozen=True)
 class SharingControlContext:
     """Window relationships and AX facts that justify a cached sharing classification."""

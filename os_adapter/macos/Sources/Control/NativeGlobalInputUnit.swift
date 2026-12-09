@@ -14,11 +14,14 @@ import CoreGraphics
             try operation.check(write: true)
             try Input.requireDesktopInput()
         }
-        let dispatched: @MainActor () throws -> Void = {
-            try check()
+        let recordDispatch: @MainActor () -> Void = {
             operation.recordInputDispatch()
             receipt.dispatch = "unknown"
             onEffect()
+        }
+        let dispatched: @MainActor () throws -> Void = {
+            try check()
+            recordDispatch()
         }
         let posted: @MainActor () -> Void = { receipt.recordAccepted() }
         func cleanupUnknown() { receipt.recordCleanupUnknown() }
@@ -56,7 +59,8 @@ import CoreGraphics
                 parameters: operation.request.parameters, check: check, onDispatch: dispatched, onPosted: posted)
         case "drag_end":
             let sent = try await drags.end(
-                parameters: operation.request.parameters, onDispatch: dispatched, onPosted: posted)
+                parameters: operation.request.parameters, onDispatch: check, onPosted: posted,
+                onRelease: recordDispatch)
             if !sent {
                 receipt.detail = "Drag gesture already released; no input events were sent."
                 receipt.confirmation = "confirmed"

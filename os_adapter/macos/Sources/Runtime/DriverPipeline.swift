@@ -44,6 +44,7 @@ enum NativeCommandResult {
         launch: NativeLaunchAccess
     ) async throws -> NativeCommandResult {
         switch method {
+        case "dragState": return try .fields(resource.drags.state(raw))
         case "compactActivityScope":
             let fields = try object(raw, keys: ["activityScope", "coveredBy"])
             let scope = try NativeApplicationUse.scopeID(fields["activityScope"])

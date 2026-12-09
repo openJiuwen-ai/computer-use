@@ -92,6 +92,7 @@ class CollectionPlan:
     focused_editor: tuple[WindowIdentity, WindowIdentity] | None = None
     capture_access_unavailable: bool = False
     capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
+    deferred_images: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
 
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
         anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor
@@ -178,6 +179,12 @@ class CollectionPlan:
                 # A sharing child can become a real dialog during this same
                 # read. Its earlier status tree no longer fulfils the request.
                 self.changed_components[identity] = components(self.view)
+            if (
+                identity in self.deferred_images
+                and self.deferred_images[identity] != sharing_control_context(item, directory, self.principal)
+            ):
+                del self.deferred_images[identity]
+                self.changed_components[identity] = components(self.view)
             requested = components(self.view)
             if self.view != "tree" and self.related is not None and not preserve_images:
                 needs_both = identity not in self.related.known_windows or (
@@ -201,6 +208,8 @@ class CollectionPlan:
             if identity in self.pending_upgrades and "tree" in self.requested[identity]:
                 missing |= {"tree"}
             missing = self.available_components(missing)
+            if identity in self.deferred_images:
+                missing -= {"image"}
             if missing:
                 if identity == self.menu_origin and "tree" in missing:
                     missing = frozenset({"tree"})
@@ -263,6 +272,15 @@ class CollectionPlan:
         self.requested[identity] = frozenset({"tree"})
         self.capture_status[identity] = sharing_control_context(item, directory, self.principal)
         self.attempted[identity] = self.attempted.get(identity, frozenset()) & {"tree"}
+
+    def defer_companion_image(self, identity: WindowIdentity, item: SurfaceInfo, directory: NativeDirectory) -> None:
+        """Keep an unclassified automatic child's image missing, not captured or attempted.
+
+        This is local to the current collection and exact relationship context.
+        An explicit later read or a changed window context keeps its normal image path.
+        """
+        self.deferred_images[identity] = sharing_control_context(item, directory, self.principal)
+        self.attempted[identity] = self.attempted.get(identity, frozenset()) - {"image"}
 
     def captured(self, item, part) -> None:
         """An inner collector may already have captured the newly selected modal."""

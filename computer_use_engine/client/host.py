@@ -3,7 +3,7 @@
 
 from computer_use.diagnostics import record_structured_observations, set_diagnostic_handler
 from computer_use.native.preview import set_preview_handler
-from computer_use.session.events import set_action_handler, set_observation_handler
+from computer_use.session.events import set_action_handler, set_drag_result_handler, set_observation_handler
 from computer_use.session.lookup_continuation import lookup_continuation_scope
 from computer_use.session.operations import set_execution_guard
 from computer_use.session.results import set_text_page_handler
@@ -18,6 +18,7 @@ __all__ = [
     "record_structured_observations",
     "set_action_handler",
     "set_diagnostic_handler",
+    "set_drag_result_handler",
     "set_execution_guard",
     "set_handle_handler",
     "set_observation_handler",

@@ -7,6 +7,17 @@ import ApplicationServices
 @MainActor enum ResolveNativeResourceTargetPass {
     static func run(_ begin: NativeBeginRequest, access: NativeResourceAccess) throws -> NativeResourceTarget {
         let p = begin.value, mode = begin.mode, intent = begin.intent.kind
+        if intent == "drag_end", !begin.intent.globalInput {
+            // Releasing an already-owned pair must not depend on a still-live
+            // screenshot, AX element or window. Session admission below checks
+            // the immutable gesture and application/window owner before cleanup.
+            let target = try NativeTarget(p["target"])
+            try access.scopes.requireSession(target.session)
+            _ = try NativeDragSession.Scope(globalInput: false, target: target.wire)
+            return NativeResourceTarget(
+                initial: target.wire, releaseNode: {}, installation: false, discovery: false,
+                visual: false, windowScope: false, heldDragCleanup: true)
+        }
         if intent == "reopen" {
             let target = try nativeOperationTarget(p["target"], application: true)
             let session = try string(target["session"], label: "session")
@@ -46,6 +57,7 @@ import ApplicationServices
             releaseNode = {}
         } else if visualTarget != nil {
             guard mode == "write", NativePointerIntent.Kind(rawValue: intent) != nil
+                || ["drag_begin", "drag_move"].contains(intent)
             else {
                 throw DriverError(
                     "window image input supports pointer intents",

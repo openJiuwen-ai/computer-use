@@ -4,5 +4,5 @@ import Foundation
 
 /// The existing wire method set, independent of a live executor instance.
 enum NativeMethods {
-    static let values: Set<String> = ["begin", "locatePoint", "inspect", "capture", "reopenApplication", "execute", "finish", "finishForegroundReturn", "endActivityScope", "compactActivityScope"]
+    static let values: Set<String> = ["begin", "locatePoint", "dragState", "inspect", "capture", "reopenApplication", "execute", "finish", "finishForegroundReturn", "endActivityScope", "compactActivityScope"]
 }

@@ -11,6 +11,7 @@ from .action_context import decode_action_context
 from .captures import capture_metadata, decode_capture, decode_stamp
 from .desktop import decode_desktop_observation
 from .directory import _application, app_change, decode_directory
+from .drag import decode_drag_state
 from .observation.adapters import validate_driver_payload
 from .primitives import required_item
 from .schema import array, boolean, enum, identity, number, obj, string, union, unknown
@@ -37,6 +38,7 @@ REQUEST_EFFECTS = {
     "inspect": _READ,
     "capture": _READ,
     "locatePoint": _READ,
+    "dragState": _READ,
     "prepareObservation": LostReply(True, "window preparation is unconfirmed"),
     "reopenApplication": LostReply(True, "application reopen is unconfirmed"),
     "execute": LostReply(True, "command may have partially executed"),
@@ -298,7 +300,10 @@ _begin = obj(
 )
 _unit_command = obj(
     dict(
-        kind=enum(*unit_contracts, "global_input"), primitiveId=identity, target=operation_target, foreground=boolean()
+        kind=enum(*unit_contracts, "global_input", "app_drag"),
+        primitiveId=identity,
+        target=operation_target,
+        foreground=boolean(),
     )
 )
 _capture_request = obj(
@@ -346,7 +351,9 @@ def decode_begin(value):
     if intent.get("globalInput") and result["target"].get("global") is not True:
         raise ValueError("protocol: explicit global input requires the global session scope")
     if intent["kind"] in held_drag_intents and result["target"].get("global") is not True:
-        raise ValueError("protocol: held drags require explicit global input")
+        target = result["target"]
+        if mode != "write" or any(target.get(key) is None for key in ("instance", "rootWindow", "surface")):
+            raise ValueError("protocol: an App held drag requires an exact window binding")
     if "intentEvidence" in result:
         if (
             mode != "write"
@@ -397,6 +404,11 @@ def decode_unit_command(value):
         direct_global_input = result["target"].get("global") is True and result["kind"] == "global_input"
         if not direct_global_input or result["primitiveId"] != "global" or result["foreground"]:
             raise ValueError("protocol: global input has no object selection or foreground preparation")
+        return result
+    if result["kind"] == "app_drag":
+        if (result["primitiveId"] != "app_drag" or result["foreground"]
+                or any(result["target"].get(key) is None for key in ("instance", "rootWindow", "surface"))):
+            raise ValueError("protocol: App drag requires its exact window and directed primitive")
         return result
     installation = "application" in result["target"]
     if installation != (result["kind"] == "launch_application"):
@@ -879,6 +891,8 @@ _desktop_capture = obj(
 
 
 def decode_execution_result(method, value, *, retain_observation=False):
+    if method == "dragState":
+        return decode_drag_state(value)
     if method == "inspect" and isinstance(value, dict) and value.get("kind") == "appChanges":
         result = _app_changes.parse(value)
         if result["available"] and any(result[key] is None for key in ("incarnation", "token")):
