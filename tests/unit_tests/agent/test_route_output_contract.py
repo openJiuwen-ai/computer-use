@@ -59,7 +59,7 @@ def invoke(toolkit, inputs):
     return output, route
 
 
-def test_flash01_fallback_is_json_with_unknown_task_outcome_and_no_dispatch(tmp_path, monkeypatch):
+def test_gui_fallback_is_json_with_unknown_task_outcome_and_no_dispatch(tmp_path, monkeypatch):
     events = []
     toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)), on_event=lambda *event: events.append(event))
 
@@ -67,8 +67,8 @@ def test_flash01_fallback_is_json_with_unknown_task_outcome_and_no_dispatch(tmp_
         pytest.fail("A fallback plan must not dispatch MCP/GUI work")
 
     monkeypatch.setattr(toolkit.connection, "call", forbidden)
-    task = 'In Gedit, change the first line to "Launch note final" and save.'
-    output, route = invoke(toolkit, {"task": task, "app": "gedit"})
+    task = "Edit the first line of the document and save it."
+    output, route = invoke(toolkit, {"task": task, "app": "text-editor"})
     assert output.success is True
     assert route["routing_status"] == "completed" and route["decision"] == "execute"
     assert route["task"] == task
