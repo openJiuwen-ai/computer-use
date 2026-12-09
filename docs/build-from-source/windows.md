@@ -9,7 +9,7 @@
 - 使用 Windows 10 1903（Build 18362）或以上版本，或 Windows 11。驱动使用 .NET Framework 4.8 或 4.8.1 及系统自带的 64 位 C# 编译器。[Microsoft 系统要求](https://learn.microsoft.com/en-us/dotnet/framework/get-started/system-requirements)
 - 在 Visual Studio Build Tools 中安装「使用 C++ 的桌面开发」工作负载，包含 x64 MSVC 工具和 Windows SDK。[Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio)
 - 安装 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [Rustup](https://rustup.rs/)。使用 Rustup 的 `x86_64-pc-windows-msvc` 主机工具链，构建按 [`rust-toolchain.toml`](../../computer_use_engine/interaction/read/accessibility/rust-toolchain.toml) 选择版本，缺少时自动安装。日常使用的全局 Rust 版本保持原设置。
-- 下文使用 x64 标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。换用其他小版本时，构建与安装使用同一版本。
+- 下文使用 x64 标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。同一平台和架构的 `cp311-abi3` wheel 可用于 SDK 和 MCP 支持的标准版 CPython。
 
 打开 Visual Studio 的 **x64 Developer PowerShell**，检查命令和编译器。`Test-Path` 应输出 `True`。
 
@@ -34,7 +34,7 @@ uv pip install --python .build\venv --group build -r pyproject.toml
 uv run --no-project --python .build\venv python -m build --wheel --no-isolation
 ```
 
-产物在 `dist`。CPython 3.12 的完整 wheel 文件名以 `cp312-cp312-win_amd64.whl` 结尾。原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
+产物在 `dist`。完整 wheel 文件名以 `cp311-abi3-win_amd64.whl` 结尾。原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
 
 ## 3. 安装 wheel
 
@@ -95,5 +95,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - 修改 Python 后重启宿主。修改依赖或入口时重跑 `uv sync`。
-- 修改 Rust 或更换 Python 小版本后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
+- 修改 Rust 后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
 - 修改 C# 驱动后重跑 `computer-use-build`，再重启宿主。

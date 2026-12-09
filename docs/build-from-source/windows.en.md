@@ -9,7 +9,7 @@ Build on Windows x64 to produce a wheel containing the Windows driver and the Ru
 - Use Windows 10 version 1903 (build 18362) or later, or Windows 11. The driver needs .NET Framework 4.8 or 4.8.1 and its 64-bit C# compiler. [Microsoft system requirements](https://learn.microsoft.com/en-us/dotnet/framework/get-started/system-requirements)
 - In Visual Studio Build Tools, install the Desktop development with C++ workload, including the x64 MSVC tools and Windows SDK. [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio)
 - Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [Rustup](https://rustup.rs/). Use the `x86_64-pc-windows-msvc` Rustup host. The build selects the version in [`rust-toolchain.toml`](../../computer_use_engine/interaction/read/accessibility/rust-toolchain.toml) and installs it if needed. Your global Rust default stays the same.
-- These steps use standard x64 CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. Use the same Python minor version to build and install the wheel.
+- These steps use standard x64 CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. The same `cp311-abi3` wheel supports these standard CPython versions on a matching platform and architecture.
 
 Open Visual Studio's **x64 Developer PowerShell** and check the tools. `Test-Path` should print `True`.
 
@@ -34,7 +34,7 @@ uv pip install --python .build\venv --group build -r pyproject.toml
 uv run --no-project --python .build\venv python -m build --wheel --no-isolation
 ```
 
-Find the wheel in `dist`. For CPython 3.12, the complete wheel ends in `cp312-cp312-win_amd64.whl`. A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Find the wheel in `dist`. A complete wheel ends in `cp311-abi3-win_amd64.whl`. A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -95,5 +95,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code or changing the Python minor version, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
 - After editing the C# driver, rerun `computer-use-build` and restart the host.

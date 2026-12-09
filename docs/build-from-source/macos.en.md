@@ -9,7 +9,7 @@ Build and install the wheel on the target Mac. A complete wheel includes `Jiuwen
 - Use macOS 14 or later. On Apple silicon, use ARM64 Python and Rust. On Intel Macs, use x86_64. Build a separate wheel for each architecture.
 - Install Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [Rustup](https://rustup.rs/). The build selects the Rust version in [`rust-toolchain.toml`](../../computer_use_engine/interaction/read/accessibility/rust-toolchain.toml) and installs it if needed. Your global Rust default stays the same.
 - Install Xcode or Command Line Tools with Swift 6 or later, the macOS SDK, the linker, and `codesign`. [Apple installation instructions](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools)
-- These steps use standard CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. Use the same Python minor version to build and install the wheel.
+- These steps use standard CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. The same `cp311-abi3` wheel supports these standard CPython versions on a matching platform and architecture.
 
 Check the active developer tools in your terminal.
 
@@ -36,7 +36,7 @@ uv pip install --python .build/venv --group build -r pyproject.toml
 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-Find the wheel in `dist/`. For CPython 3.12, the complete wheel ends in `cp312-cp312-macosx_14_0_arm64.whl` or `cp312-cp312-macosx_14_0_x86_64.whl`. A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-macosx_14_0_arm64.whl` or `cp311-abi3-macosx_14_0_x86_64.whl`. A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -102,7 +102,7 @@ uv run --python 3.12 --no-sync computer-use-permissions --request
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code or changing the Python minor version, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
 - After editing Swift code, rerun `computer-use-build` and restart the host.
 
 ### Reuse a local signing identity

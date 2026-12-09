@@ -229,7 +229,7 @@ def main(argv=None):
     wheels = commands.add_parser("wheels", help="Assemble SDK wheels without native compilation or publishing.")
     wheels.add_argument("--target", choices=TARGETS, action="append")
     wheels.add_argument("--backend-dir", type=Path)
-    wheels.add_argument("--python-tag", choices=("cp311", "cp312", "cp313", "cp314", "cp315"), default=DEFAULT_PYTHON_TAG)
+    wheels.add_argument("--python-tag", choices=(DEFAULT_PYTHON_TAG,), default=DEFAULT_PYTHON_TAG)
     wheels.add_argument(
         "--repository", default=os.environ.get("GITCODE_REPOSITORY") or os.environ.get("ATOMGIT_REPOSITORY")
     )
