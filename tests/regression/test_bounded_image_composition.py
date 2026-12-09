@@ -97,18 +97,20 @@ def recognized(*labels):
     }
 
 
-@pytest.mark.parametrize("overlay", ["white", (0, 0, 0, 0)])
-def test_composite_ocr_keeps_only_text_visible_at_its_original_receiver(overlay):
+@pytest.mark.parametrize(("overlay", "popup_ocr", "overlap_labels"), [
+    ("white", recognized(("Popup", 4)), [("Popup", "child", (10, 9))]),
+    ("white", None, []),
+    ((0, 0, 0, 0), None, [("Under popup", "root", (36, 9))]),
+])
+def test_composite_ocr_keeps_only_text_visible_at_its_original_receiver(overlay, popup_ocr, overlap_labels):
     ui, _, pipeline = fixture()
     main = captured_part("root", visual=recognized(("Visible", 2), ("Under popup", 30)))
-    popup = captured_part("child", x=24, color=overlay,
-                          visual=recognized(("Popup", 4)) if overlay == "white" else None)
+    popup = captured_part("child", x=24, color=overlay, visual=popup_ocr)
     canvas, _ = pipeline.run(ui, [popup, main])
     index = build_visual_index(canvas.png)
     assert index is not None
     assert index.frame_id == capture_metadata(canvas.png)["id"]
-    expected = [("Visible", "root", (8, 9))]
-    expected += [("Popup", "child", (10, 9))] if overlay == "white" else [("Under popup", "root", (36, 9))]
+    expected = [("Visible", "root", (8, 9)), *overlap_labels]
     actual = []
     for item in index.elements:
         piece, point = canvas.hit(item.center)

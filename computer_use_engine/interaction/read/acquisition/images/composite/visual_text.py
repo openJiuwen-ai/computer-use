@@ -20,12 +20,13 @@ class CanvasText:
         """Later layers cover earlier labels even when the new layer has no OCR."""
         left, top, width, height = piece.box
         visual = stamp.get("visualText")
-        if self.lines or (visual and visual["lines"] and piece.scope_confirmed):
+        source_lines = visual["lines"] if visual and piece.scope_confirmed else ()
+        if self.lines or source_lines:
             with fitted.getchannel("A") as alpha:
                 self.lines = [line for line in self.lines if not _covered(line[1], left, top, alpha)]
-                if visual and piece.scope_confirmed:
+                if source_lines:
                     sx, sy = width / stamp["width"], height / stamp["height"]
-                    for line in visual["lines"]:
+                    for line in source_lines:
                         rect = line["rect"]
                         x, y = rect["x"] * sx, rect["y"] * sy
                         w, h = rect["width"] * sx, rect["height"] * sy
