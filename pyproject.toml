@@ -4,7 +4,7 @@ requires = [
     "wheel>=0.41.2",
     "pillow>=12.3,<13",
     "regex>=2024.11.6",
-    "pip>=23.1; sys_platform == 'linux'",
+    "pip>=23.1",
 ]
 build-backend = "setuptools.build_meta"
 

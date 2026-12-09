@@ -21,14 +21,16 @@ MAC_TAG = "macosx_14_0_arm64"
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(tmp_path, monkeypatch):
+@pytest.mark.parametrize("architecture", ["arm64", "x86_64"])
+def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(tmp_path, monkeypatch, architecture):
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(native.platform, "machine", lambda: architecture)
     monkeypatch.setenv("COMPUTER_USE_MACOS_DRIVER", "parent")
     package = tmp_path / "os_adapter/macos/Package.swift"
     package.parent.mkdir(parents=True)
     package.touch()
     (tmp_path / "pyproject.toml").touch()
-    binary = package.parent / ".build/arm64-apple-macosx/debug/computer-use-driver"
+    binary = package.parent / f".build/{architecture}-apple-macosx/debug/computer-use-driver"
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"native driver")
     binary.chmod(0o755)
@@ -47,8 +49,8 @@ def test_macos_source_parent_build_publishes_the_executable_selected_by_the_sdk(
     assert output.read_bytes() == binary.read_bytes() and os.access(output, os.X_OK)
     assert paths.native_driver(root=tmp_path) == {"command": str(output), "args": []}
     assert commands == [
-        ("swift", ["build", "-c", "debug"], package.parent),
-        ("swift", ["build", "-c", "debug", "--show-bin-path"], package.parent),
+        ("swift", ["build", "-c", "debug", "--arch", architecture], package.parent),
+        ("swift", ["build", "-c", "debug", "--arch", architecture, "--show-bin-path"], package.parent),
     ]
 
     monkeypatch.delenv("COMPUTER_USE_MACOS_DRIVER")

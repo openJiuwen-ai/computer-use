@@ -163,6 +163,7 @@ def build_backend(root, target, directory):
 
 def build_wheels(
     root, targets, directory, *, backend_directory=None, repository=None, token=None, python_tag=DEFAULT_PYTHON_TAG,
+    stage_linux_runtime=False,
 ):
     root, directory = Path(root), Path(directory).resolve()
     if backend_directory is None and not repository:
@@ -206,6 +207,8 @@ def build_wheels(
             environment.pop("COMPUTER_USE_BACKEND_DIR", None)
             environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
             environment["COMPUTER_USE_SDK_NATIVE_ARCHIVE"] = str(engine.resolve())
+            if stage_linux_runtime and target.startswith("linux-"):
+                environment["COMPUTER_USE_STAGE_LINUX_RUNTIME"] = "1"
             with tempfile.TemporaryDirectory(dir=directory) as pending:
                 subprocess.run(
                     [sys.executable, "-m", "build", "--wheel", "--outdir", pending, str(source)],
@@ -230,6 +233,7 @@ def main(argv=None):
     wheels.add_argument("--target", choices=TARGETS, action="append")
     wheels.add_argument("--backend-dir", type=Path)
     wheels.add_argument("--python-tag", choices=("cp311", "cp312", "cp313", "cp314", "cp315"), default=DEFAULT_PYTHON_TAG)
+    wheels.add_argument("--stage-linux-runtime", action="store_true", help="Include the Linux desktop runtime offline.")
     wheels.add_argument(
         "--repository", default=os.environ.get("GITCODE_REPOSITORY") or os.environ.get("ATOMGIT_REPOSITORY")
     )
@@ -254,6 +258,7 @@ def main(argv=None):
                 repository=args.repository,
                 python_tag=args.python_tag,
                 token=os.environ.get("GITCODE_TOKEN") or os.environ.get("ATOMGIT_TOKEN"),
+                stage_linux_runtime=args.stage_linux_runtime,
             )
     except urllib.error.HTTPError as error:
         parser.exit(

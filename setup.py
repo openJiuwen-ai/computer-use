@@ -47,6 +47,7 @@ elif BACKEND_ARCHIVE:
     BACKEND_TARGET = ARCHIVED_BACKEND["target"]
 
 ENGINE_ARCHIVE = None if PACKAGE_ONLY else os.environ.get("COMPUTER_USE_SDK_NATIVE_ARCHIVE")
+STAGE_LINUX_RUNTIME = os.environ.get("COMPUTER_USE_STAGE_LINUX_RUNTIME") == "1"
 if ENGINE_ARCHIVE:
     SDK_NATIVE = runpy.run_path(str(ROOT / "scripts/sdk_native.py"))
     ENGINE_MANIFEST = SDK_NATIVE["inspect_archive"](ROOT, ENGINE_ARCHIVE)
@@ -222,6 +223,8 @@ class BuildWithResources(build_py):
         manifest = {} if windows_wheel else self.copy_source_resources(output)
         if BACKEND_ARCHIVE:
             backend = BACKENDS["unpack_archive"](BACKEND_ARCHIVE, output, root=ROOT)
+            if STAGE_LINUX_RUNTIME and BACKEND_TARGET.startswith("linux-"):
+                self.stage_archived_linux_runtime(resolved, output, backend)
             for name in ["backend.json", *backend["files"]]:
                 manifest[name] = hashlib.sha256((output / name).read_bytes()).hexdigest()
         elif not PACKAGE_ONLY:
@@ -229,6 +232,26 @@ class BuildWithResources(build_py):
         (output / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True, separators=(",", ":")), encoding="utf-8"
         )
+
+    @staticmethod
+    def stage_archived_linux_runtime(build_lib, output, backend):
+        if ENGINE_TAG is None:
+            raise ValueError("Staging the Linux desktop runtime requires a target Python ABI")
+        destination = output / "os_adapter/linux/.build/runtime"
+        subprocess.run(
+            [
+                sys.executable, "-m", "computer_use_native_tools.native", "stage-linux",
+                str(ROOT), str(destination), BACKEND_TARGET, ENGINE_TAG[0],
+            ],
+            cwd=build_lib,
+            check=True,
+        )
+        for item in sorted(destination.rglob("*")):
+            if item.is_file():
+                backend["files"][item.relative_to(output).as_posix()] = {
+                    "mode": 0o644, "sha256": hashlib.sha256(item.read_bytes()).hexdigest(),
+                }
+        (output / "backend.json").write_bytes(BACKENDS["canonical"](backend))
 
     @staticmethod
     def copy_source_resources(output):
