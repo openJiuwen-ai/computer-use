@@ -108,7 +108,8 @@ def _expose_runtime(runtime: Path | None):
     for finder in sys.meta_path:
         if isinstance(finder, _RuntimeFinder) and finder.runtime == runtime:
             return
-    sys.meta_path.insert(0, _RuntimeFinder(runtime))
+    # Resolve bundled SDK packages before the default finders without altering sys.path.
+    sys.meta_path[:0] = [_RuntimeFinder(runtime)]
 
 
 def load_runtime():

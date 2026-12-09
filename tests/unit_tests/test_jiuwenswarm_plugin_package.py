@@ -5,7 +5,7 @@
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
@@ -61,12 +61,10 @@ def test_one_archive_covers_each_platform_and_python(universal):
 def test_selects_only_the_matching_wheel_and_reuses_it(universal, platform, monkeypatch):
     tag = f"cp313-cp313-{platform}"
     monkeypatch.setattr(backend, "sys_tags", lambda: iter(parse_tag(tag)))
-    monkeypatch.setattr(backend, "ROOT", universal)
     runtime = backend._runtime_path(universal)
     assert (runtime / "computer_use/interaction/read/accessibility/_ax_read.test.so").read_text() == tag
     assert len(list((universal / ".runtimes").iterdir())) == 1
     assert (runtime.parent / "manifest.json").exists()
-    assert backend.worker_environment()["WORKSWARM_EXTENSION_RUNTIME_PATH"] == str(runtime)
     backend._runtime_path.cache_clear()
     assert backend._runtime_path(universal) == runtime
 
@@ -101,14 +99,23 @@ def test_runtime_finder_only_exposes_bundled_sdk_packages(tmp_path, monkeypatch)
 
 
 def test_linux_desktop_python_can_differ_from_the_host(universal, monkeypatch):
+    from computer_use import paths
+
     host_tag = "cp313-cp313-manylinux_2_28_aarch64"
+    monkeypatch.setattr(backend, "ROOT", universal)
+    monkeypatch.setattr(backend, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(backend, "sys_tags", lambda: iter(parse_tag(host_tag)))
     monkeypatch.setattr(backend.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(paths, "linux_python", lambda: "/usr/bin/python3")
     monkeypatch.setattr(backend.subprocess, "check_output", lambda *args, **kwargs: "cpython-312\n")
     host = backend._runtime_path(universal)
     desktop = backend._linux_driver(universal, "/usr/bin/python3")
     assert not desktop.is_relative_to(host)
     assert (desktop / "__main__.py").read_text() == "linux-aarch64"
+    environment = backend.worker_environment()
+    assert environment["WORKSWARM_EXTENSION_RUNTIME_PATH"] == str(host)
+    assert environment["COMPUTER_USE_PYTHON"] == "/usr/bin/python3"
+    assert environment["COMPUTER_USE_LINUX_RUNTIME"] == str(desktop)
     assert len(list((universal / ".runtimes").iterdir())) == 2
 
 
