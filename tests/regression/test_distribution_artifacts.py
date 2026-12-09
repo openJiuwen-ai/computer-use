@@ -195,7 +195,7 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
         path.write_bytes(b"test binary")
     archive = tmp_path / (artifacts.artifact_name(checkout, target) + ".zip")
     artifacts.write_archive(checkout, target, files, archive, source_commit="test-commit")
-    engine_archive(checkout, tmp_path, target, "cp312")
+    engine_archive(checkout, tmp_path, target, "cp311")
     stages = []
 
     def check_staged_source(command, **kwargs):
@@ -210,7 +210,7 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
             kwargs["env"]["COMPUTER_USE_BACKEND_ARCHIVE"],
             kwargs["env"]["COMPUTER_USE_SDK_NATIVE_ARCHIVE"],
         )
-        assert driver["target"] == target and engine["wheel_tag"][0] == "cp312"
+        assert driver["target"] == target and engine["wheel_tag"][:2] == ["cp311", "abi3"]
         write_staged_wheel(command)
 
     monkeypatch.setenv("COMPUTER_USE_BACKEND_DIR", str(tmp_path / "cloud-payload"))
@@ -219,13 +219,13 @@ def test_windows_wheel_preserves_native_build_sources(checkout, tmp_path, distri
         checkout,
         [target],
         tmp_path / "wheels",
-        python_tag="cp312",
+        python_tag="cp311",
         backend_directory=tmp_path,
     )
     assert len(stages) == 1
 
 
-def test_wheels_choose_exact_native_read_abi(checkout, tmp_path, distribution, monkeypatch):
+def test_wheels_require_the_stable_abi_archive(checkout, tmp_path, distribution, monkeypatch):
     target = "linux-aarch64"
     archive_dir = tmp_path / "downloaded"
     payload = checkout / "os_adapter/linux/.build/driver-0.0.1-py3-none-any.whl"
@@ -233,36 +233,27 @@ def test_wheels_choose_exact_native_read_abi(checkout, tmp_path, distribution, m
     payload.write_bytes(b"unchanged driver wheel")
     archive = archive_dir / (artifacts.artifact_name(checkout, target) + ".zip")
     artifacts.write_archive(checkout, target, [payload], archive, source_commit="test-commit")
-    first = engine_archive(checkout, archive_dir, target, "cp311")
-    second = engine_archive(checkout, archive_dir, target, "cp313")
+    engine = engine_archive(checkout, archive_dir, target, "cp311")
+    legacy = engine.with_name(engine.name.replace("-cp311-abi3-", "-cp311-"))
+    assert legacy != engine
+    engine.rename(legacy)
     assembled = []
 
     def assemble(command, *, env, **_kwargs):
         assembled.append((Path(env["COMPUTER_USE_BACKEND_ARCHIVE"]), Path(env["COMPUTER_USE_SDK_NATIVE_ARCHIVE"])))
         write_staged_wheel(command)
 
-    def build(tag):
-        distribution["build_wheels"](
-            checkout,
-            [target],
-            tmp_path / "wheels",
-            python_tag=tag,
-            backend_directory=archive_dir,
-        )
+    def build():
+        distribution["build_wheels"](checkout, [target], tmp_path / "wheels", backend_directory=archive_dir)
 
     monkeypatch.setattr(subprocess, "run", assemble)
-    build("cp311")
-    build("cp313")
-    assert assembled == [(archive, first), (archive, second)]
-    assembled.clear()
-    second.unlink()
     with pytest.raises(FileNotFoundError):
-        build("cp313")
+        build()
     assert not assembled
-    shutil.copy2(first, second)
-    with pytest.raises(ValueError, match="requested target and ABI"):
-        build("cp313")
-    assert not assembled
+
+    legacy.rename(engine)
+    build()
+    assert assembled == [(archive, engine)]
 
 
 def test_read_engine_wheel_pairs_current_extension_with_retained_driver(checkout, tmp_path, distribution, monkeypatch):
@@ -335,7 +326,7 @@ def test_backend_rejects_invalid_payload(checkout, tmp_path, corruption):
 @pytest.mark.parametrize("kind", ["driver", "sdk"])
 def test_gitcode_paginates_fuzzy_matches_and_downloads_exact_archive(checkout, tmp_path, distribution, kind):
     target = "macos-arm64"
-    archive = backend(checkout, tmp_path) if kind == "driver" else engine_archive(checkout, tmp_path, target, "cp312")
+    archive = backend(checkout, tmp_path) if kind == "driver" else engine_archive(checkout, tmp_path, target, "cp311")
     name = archive.stem
     container = io.BytesIO()
     with zipfile.ZipFile(container, "w") as output:
@@ -360,7 +351,7 @@ def test_gitcode_paginates_fuzzy_matches_and_downloads_exact_archive(checkout, t
     if kind == "driver":
         downloaded = client.download(checkout, target, tmp_path / "downloads")
     else:
-        downloaded = client.download_engine(checkout, target, "cp312", tmp_path / "downloads")
+        downloaded = client.download_engine(checkout, target, "cp311", tmp_path / "downloads")
     assert downloaded.read_bytes() == archive.read_bytes()
     assert "page=2" in requests[1].full_url
     assert requests[2].full_url.endswith("/actions/artifacts/build-42/zip")
@@ -458,11 +449,11 @@ def test_cross_platform_wheel_installs_backend_and_restores_executable(checkout,
     archives, wheels, installed = tmp_path / "archives", tmp_path / "wheels", tmp_path / "installed"
     archive = backend(checkout, archives)
     engine_archive(checkout, archives, "macos-arm64", "cp311")
-    extension = "interaction/read/accessibility/_ax_read.cpython-311-darwin.so"
+    extension = "interaction/read/accessibility/_ax_read.abi3.so"
     (checkout / "computer_use_engine" / extension).write_bytes(b"stale editable extension")
     distribution["build_wheels"](checkout, ["macos-arm64"], wheels, backend_directory=archives)
     (wheel,) = wheels.glob("*.whl")
-    assert wheel.name.endswith("-cp311-cp311-macosx_14_0_arm64.whl")
+    assert wheel.name.endswith("-cp311-abi3-macosx_14_0_arm64.whl")
     with zipfile.ZipFile(wheel) as packaged_wheel:
         assert packaged_wheel.read(f"computer_use/{extension}") == READ_ENGINE
         assert not any(

@@ -188,9 +188,9 @@ def _assemble_platform(source, archive, staging, target, *, python_tag="cp311"):
     environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
     sdk = runpy.run_path(str(source / "scripts/sdk_native.py"))
     engine = archive.with_name(sdk["artifact_name"](source, target, python_tag) + ".zip")
-    sdk["check_archive"](source, engine, target, python_tag)
+    engine_manifest = sdk["check_archive"](source, engine, target, python_tag)
     environment["COMPUTER_USE_SDK_NATIVE_ARCHIVE"] = str(engine.resolve())
-    tag_prefix = f"{python_tag}-{python_tag}"
+    tag_prefix = "-".join(engine_manifest["wheel_tag"][:2])
     subprocess.run(
         [
             sys.executable,
@@ -278,7 +278,7 @@ def main():
     wheels.add_argument("--backend-dir", type=Path, required=True)
     wheels.add_argument("--output", type=Path, default=Path("dist"))
     wheels.add_argument("--version")
-    wheels.add_argument("--python-tag", choices=("cp311", "cp312", "cp313", "cp314", "cp315"), default="cp311")
+    wheels.add_argument("--python-tag", choices=("cp311",), default="cp311")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     try:

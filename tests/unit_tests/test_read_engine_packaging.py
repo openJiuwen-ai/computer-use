@@ -88,7 +88,7 @@ def test_source_rust_build_failure_keeps_wheel_installable(capture_wheel, monkey
 ])
 def test_wheel_uses_archived_read_engine_abi(capture_wheel, monkeypatch, tmp_path, target, member, platform_tag):
     sdk_native = runpy.run_path(str(ROOT / "scripts/sdk_native.py"))
-    build = read_engine_build.build_for(target, "cp312")
+    build = read_engine_build.build_for(target, "cp311")
     extension = tmp_path / build.filename
     extension.write_bytes(b"read engine fixture")
     notice = read_engine_build.notice_path(extension)
@@ -102,7 +102,8 @@ def test_wheel_uses_archived_read_engine_abi(capture_wheel, monkeypatch, tmp_pat
 
     distribution, wheel = capture_wheel()
     assert not wheel.root_is_pure
-    assert wheel.get_tag() == ("cp312", "cp312", platform_tag)
+    assert wheel.get_tag() == ("cp311", "abi3", platform_tag)
+    assert build.filename == ("_ax_read.pyd" if target.startswith("windows") else "_ax_read.abi3.so")
     command = distribution.get_command_obj("build_ext")
     command.ensure_finalized()
     command.build_lib = str(tmp_path / "build")

@@ -321,10 +321,7 @@ class BackendWheel(bdist_wheel):
         if ENGINE_TAG is None or not command.extensions:
             driver_platform = BACKENDS["TARGETS"][BACKEND_TARGET][2] if BACKEND_TARGET else self.native_platform
             return "py3", "none", driver_platform or "any"
-        tag = super().get_tag()
-        if tag != ENGINE_TAG:
-            raise ValueError(f"Wheel has tag {tag}, expected {ENGINE_TAG} for its Rust read engine.")
-        return tag
+        return ENGINE_TAG
 
 
 setup(

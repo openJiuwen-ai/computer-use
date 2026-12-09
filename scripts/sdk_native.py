@@ -23,7 +23,7 @@ MANIFEST = "sdk-native.json"
 NOTICE = BUILD["NOTICE_FILENAME"]
 
 
-DEFAULT_PYTHON_TAG = "cp311"
+DEFAULT_PYTHON_TAG = BUILD["PYTHON_TAG"]
 
 
 def _source_fingerprint(root, build):
@@ -44,7 +44,7 @@ def artifact_name(root, target, python_tag):
     build = BUILD["build_for"](target, python_tag)
     if build is None:
         raise ValueError(f"Unsupported native SDK target or Python ABI: {target}/{python_tag}.")
-    return f"sdk-native-{target}-{python_tag}-{_source_fingerprint(root, build)}"
+    return f"sdk-native-{target}-{python_tag}-{BUILD['ABI_TAG']}-{_source_fingerprint(root, build)}"
 
 
 def file_digest(filename):
@@ -204,7 +204,7 @@ def main(argv=None):
     build.add_argument("--output", type=Path, default=Path("dist/native"))
     name = commands.add_parser("name", help="Print the exact SDK artifact name for a target and Python ABI.")
     name.add_argument("--target", required=True, choices=BUILD["_TARGETS"])
-    name.add_argument("--python-tag", required=True, choices=BUILD["_PYTHON_TAGS"])
+    name.add_argument("--python-tag", choices=(DEFAULT_PYTHON_TAG,), default=DEFAULT_PYTHON_TAG)
     wheel = commands.add_parser("wheel")
     wheel.add_argument("--driver", type=Path, required=True)
     wheel.add_argument("--engine", type=Path, required=True)
