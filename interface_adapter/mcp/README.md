@@ -2,6 +2,8 @@
 
 MCP 接入层将宿主发来的 Python 代码交给独立 worker 执行，并管理输出、取消和进程退出。它不实现控件查找、输入选路或原生动作，这些由 `computer_use` SDK 与平台驱动负责。
 
+示范时从观察编号取得的控件，可以通过 `app.element(ref, window=w).get_path()` 导出已在该窗口核对的路径。下次选择相应窗口，用 `app.element(path, window=w)` 重新定位。
+
 ## 进程关系
 
 ```text

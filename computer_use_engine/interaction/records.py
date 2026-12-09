@@ -104,6 +104,10 @@ WriteArguments: TypeAlias = (
 """Existing write entry tuples; the final flag requests current-target input."""
 
 if TYPE_CHECKING:
-    AgentResult: TypeAlias = Observation | ActionResult | TextPage | ElementSnapshot | list[AppInfo] | WindowCatalogue
+    from computer_use.types import ElementPath as PublicElementPath
+
+    AgentResult: TypeAlias = (
+        Observation | ActionResult | TextPage | ElementSnapshot | PublicElementPath | list[AppInfo] | WindowCatalogue
+    )
     QueryResult: TypeAlias = ElementSnapshot
     InteractionResult: TypeAlias = AgentResult | ActionResult | QueryResult

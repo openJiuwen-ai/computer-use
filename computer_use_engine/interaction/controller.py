@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     from computer_use.native.port import NativePort
     from computer_use.protocol.records import Record
     from computer_use.session.state import AppState
-    from computer_use.types import ActionResult, Observation, TextPage, WindowCatalogue
+    from computer_use.types import ActionResult, ElementPath, Observation, TextPage, WindowCatalogue
 
 
 def _observation_completion(result, error):
@@ -132,6 +132,10 @@ class SessionController:
 
     @overload
     async def run(self, request: FindElement | ResolveElement) -> ElementSnapshot:
+        pass
+
+    @overload
+    async def run(self, request: GetElementPath) -> ElementPath:
         pass
 
     @overload
@@ -351,6 +355,7 @@ if TYPE_CHECKING:
         ActOnElement,
         DiscoverApps,
         DiscoverWindows,
+        GetElementPath,
         ObserveDesktop,
         ObserveElement,
         ObserveText,

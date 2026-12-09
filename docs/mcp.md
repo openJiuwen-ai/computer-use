@@ -122,6 +122,10 @@ with Computer() as computer:
 已有元素和图像定位值保留原绑定。名称和路径可复用最近交付的观察，使用 `app.element(name, fresh=True)`
 明确现场查询。
 
+编写可复用操作时，优先直接使用控件名或具名路径。如果通过观察编号找到了控件，
+`path = app.element(ref, window=w).get_path()` 会导出已在该范围内唯一匹配原控件的路径。
+新会话重新选定对应窗口后，用 `app.element(path, window=w)` 查找。对于随输入变化的选项，用业务参数构造选项名。
+
 macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名查找同名实例的窗口。
 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。

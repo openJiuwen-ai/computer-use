@@ -59,6 +59,7 @@ from .requests import (
     CloseWindow,
     DiscoverApps,
     DiscoverWindows,
+    GetElementPath,
     ObserveDesktop,
     ObserveElement,
     ObserveText,
@@ -894,7 +895,7 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
         api = self.interfaces
         owner = getattr(request, "owner", None)
         if (
-            isinstance(request, (ObserveUI, ResolveElement, CloseWindow, UIKeyboard, UIPointer))
+            isinstance(request, (ObserveUI, ResolveElement, GetElementPath, CloseWindow, UIKeyboard, UIPointer))
             or getattr(owner, "_window_title", None) is not None
         ):
             from .scope import request_scope
@@ -926,6 +927,18 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             return await api.list_applications()
         if isinstance(request, DiscoverWindows):
             return await api.list_windows(request.app_name)
+        if isinstance(request, GetElementPath):
+            from computer_use.native.query.export import export_element_path
+
+            api.validate_snapshot(owner, request.snapshot, allow_unknown=True)
+
+            async def lookup(path):
+                selected = await api.element(owner, path, 0, control, fresh=True)
+                return selected["binding"]
+
+            # Alternate selectors and ancestors share one ordinary lookup budget.
+            with api.controller.port.calls.limit(30000):
+                return await export_element_path(api.controller.port, request.snapshot["binding"], lookup)
         if isinstance(request, ResolveElement):
             snapshot = await api.element(owner, request.target, request.timeout_ms, control, fresh=request.fresh)
             # Published element references are exact integers, matching the public selector contract.

@@ -19,6 +19,7 @@ from computer_use.interaction.agent.requests import (
     CloseWindow,
     DiscoverApps,
     DiscoverWindows,
+    GetElementPath,
     ObserveDesktop,
     ObserveElement,
     ObserveText,
@@ -430,7 +431,7 @@ class App:
                 if visual is not None:
                     return visual
                 raise
-            return Element(self._controller, self, snapshot, _internal=True)
+            return Element(self._controller, self, snapshot, window=window, _internal=True)
 
         return resolve()
 
@@ -775,15 +776,21 @@ class App:
 
 
 class Element:
-    def __init__(self, controller=None, owner=None, snapshot=None, *, _internal=False):
+    def __init__(self, controller=None, owner=None, snapshot=None, *, window=None, _internal=False):
         if not _internal:
             raise TypeError("Element requires an App element binding")
         self._controller, self._owner, self._snapshot = controller, owner, snapshot
+        self._lookup_window = window
         self._executor = executor_for_controller(controller)
         handle_created(self, dict(kind="Element", controller=controller, owner=owner, snapshot=snapshot, query=None))
 
     def _act(self, intent, args=None):
         return operation(lambda: self._controller.run(ActOnElement(self._owner, self._snapshot, intent, args or {})))
+
+    @synchronous
+    def get_path(self):
+        """Export an App.element() path verified in the scope where this element was obtained."""
+        return operation(lambda: self._controller.run(GetElementPath(self._owner, self._snapshot, self._lookup_window)))
 
     @property
     @on_session

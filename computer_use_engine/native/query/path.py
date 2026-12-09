@@ -114,17 +114,21 @@ class TargetQuery(NativeGraph):
         value = await self._field(label, "value")
         return "" if value is None else value
 
+    async def _match_value(self, token, key):
+        if key == "name":
+            return await self._name(token)
+        value = await self._field(token, key)
+        return role_name(self.platform, value) if key == "role" and value is not UNKNOWN else value
+
     async def _matches(self, token, condition):
         unknown = False
         for key in ("role", "identifier", "name"):
             if key not in condition:
                 continue
-            value = await self._name(token) if key == "name" else await self._field(token, key)
+            value = await self._match_value(token, key)
             if value is UNKNOWN:
                 unknown = True
                 continue
-            if key == "role":
-                value = role_name(self.platform, value)
             if value != condition[key]:
                 return False
         return None if unknown else True
@@ -242,6 +246,8 @@ class TargetQuery(NativeGraph):
                     fields.extend(("name", "description", "value"))
                 if "identifier" in path[0]:
                     fields.append("identifier")
+                # NativeGraph initializes fields before the query narrows them for this path.
+                # pylint: disable-next=attribute-defined-outside-init
                 self.fields = tuple(fields)
         selected = self.root.node
         anchors = [selected]
