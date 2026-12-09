@@ -15,6 +15,7 @@ import pytest
 from compat_read_fixtures import scalar, snapshot_from_wire
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import member_target
+from computer_use.interaction.read.acquisition.components.support import ObservationGap
 from computer_use.interaction.read.acquisition.reader import NativeReader
 from computer_use.interaction.read.views.source import WindowSource
 from computer_use.interaction.read.views.window_collection import collect_window_batch
@@ -26,6 +27,7 @@ from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.queries import remaining_observation_budget_ms
 from computer_use.native.transport import ConnectionPort
 from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.operations import OperationDeadlineExceeded
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -61,7 +63,8 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
              visual_only=False, rootless=False, modal=False, focused=None, explicit_child=False,
              stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
              probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True,
-             probe_wait=None):
+             probe_wait=None, child_pixel_error=None, probe_transition=None, probe_gap=None, wrong_node=False,
+             refresh_error=None):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
@@ -74,7 +77,7 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                    "provider": {"status": "notRequested", "attribute": None, "writeStatus": None}}
     state = SimpleNamespace(directory=catalog, members={w["window"]: w for w in catalog["surfaces"]}, anchor=None)
     ui = SimpleNamespace(_instance=state, _anchor="C" if explicit_child else "A", _strict_window=False)
-    port = SimpleNamespace()
+    port = SimpleNamespace(connection=SimpleNamespace(session_identity=(1, "session")))
     port.calls = CallLifecycle(port)
     capabilities = ("nativeDirectory", "nativeOptionalObservationBudgetV1") if soft_budget else ("nativeDirectory",)
     if native_requests is not None:
@@ -88,7 +91,7 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                     return {**catalog, "surfaces": [a, child]}
                 await asyncio.sleep(params.get("observationBudgetMs", 0) / 1000)
                 raise ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
-                                        "detail": "optional collection allowance exhausted"})
+                                        "detail": "optional observation budget exhausted; retain the window's pixels"})
             assert method == "finish"
             return {"cleanup": "complete"}
 
@@ -119,6 +122,12 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
             return WindowPart(member_target(state, a), image=None if no_parent_pixels else image(a))
         target = member_target(state, item)
         if kwargs.get("max_nodes") == 8:
+            if probe_transition == "retired":
+                port.calls.retired = True
+            elif probe_transition == "generation":
+                port.connection.session_identity = (2, "session")
+            elif probe_transition == "session":
+                controller.transport.session = "replacement"
             if native_requests is not None:
                 return await WindowReader(controller).member(owner, item, requested, **kwargs)
             if probe_error is not None:
@@ -129,11 +138,21 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                 target = replace(target, instance="old-instance")
             if wrong_session:
                 target = replace(target, session="old-session")
-            return WindowPart(target, tree=snapshot)
+            if wrong_node:
+                target = replace(target, node="old:node")
+            return WindowPart(target, tree=snapshot, gaps=(probe_gap,) if probe_gap else ())
+        if requested != "tree" and child_pixel_error is not None:
+            raise child_pixel_error
         return WindowPart(target, tree=snapshot if requested != "image" else None,
                           image=image(item) if requested != "tree" else None)
 
     async def refresh(*args, **kwargs):
+        if probe_transition == "refresh_generation":
+            port.connection.session_identity = (2, "session")
+        elif probe_transition == "refresh_session":
+            controller.transport.session = "replacement"
+        if refresh_error is not None:
+            raise refresh_error
         if native_requests is not None:
             async with port.calls.open(member_target(state, a), 30000) as lease:
                 await port.directory(lease.token, lease.target, {"kind": "surfaces", "application": "application"},
@@ -160,6 +179,128 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     batch = asyncio.run(collect_window_batch(reader, ui, request, catalog, None, WindowSource, started=time.monotonic()))
     assert remaining_observation_budget_ms() is None
     return batch, calls, remembered, child
+
+
+def test_exhausted_optional_child_never_starts_its_blocking_pixel_capture(monkeypatch):
+    error = ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
+                              "detail": "optional observation budget exhausted; retain the window's pixels"})
+    batch, calls, _, child = scenario(
+        monkeypatch, probe_error=error,
+        child_pixel_error=AssertionError("optional child pixel capture would block"),
+    )
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert batch.parts[0].image is not None
+    assert captured.image is None and captured.capture_status is None
+    assert any(gap.component == "image" and gap.code == "observation_incomplete" for gap in captured.gaps)
+    assert not any(key == "C" and view != "tree" for key, view, _ in calls)
+    batch.plan.update(batch.scope.directory, batch.scope.members)
+    assert batch.plan.next() is None
+    coverage = {row["window"]: row for row in batch.plan.coverage(batch.scope.directory, batch.parts)}
+    assert "image" in coverage["C"]["missing"] and "image" not in coverage["C"]["attempted"]
+
+
+@pytest.mark.parametrize("transition", ["retired", "generation", "session"])
+@pytest.mark.parametrize("failed_probe", [False, True])
+def test_optional_probe_does_not_hide_lost_native_generation(monkeypatch, transition, failed_probe):
+    error = ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
+                              "detail": "optional observation budget exhausted; retain the window's pixels"})
+    with pytest.raises(ComputerUseError):
+        scenario(monkeypatch, probe_transition=transition, probe_error=error if failed_probe else None)
+
+
+@pytest.mark.parametrize("transition", ["refresh_generation", "refresh_session"])
+def test_optional_root_enrichment_does_not_hide_session_changes(monkeypatch, transition):
+    with pytest.raises(ComputerUseError, match="Native session changed"):
+        scenario(monkeypatch, view="image", visual_only=True, probe_transition=transition)
+
+
+@pytest.mark.parametrize("failure", ["permission_required", "connection", "unknown_cleanup", "possible_effect",
+                                      "operation_deadline"])
+def test_optional_probe_preserves_global_failures_and_hard_timeouts(monkeypatch, failure):
+    if failure == "operation_deadline":
+        error = OperationDeadlineExceeded("SDK operation deadline exhausted")
+    else:
+        error = ComputerUseError({
+            "code": failure if failure in ("permission_required", "connection") else "observation_incomplete",
+            "effect": "possible" if failure == "possible_effect" else "none", "target": "read",
+            "detail": "optional observation budget exhausted; retain the window's pixels",
+        })
+        if failure == "unknown_cleanup":
+            error.scope_cleanup = "unknown"
+    with pytest.raises(type(error)):
+        scenario(monkeypatch, probe_error=error)
+
+
+@pytest.mark.parametrize("phase", ["probe", "refresh"])
+def test_local_probe_timeout_keeps_parent_and_ordinary_child_pixels(monkeypatch, phase):
+    error = TimeoutError("local observation component timed out")
+    options = {"probe_error": error} if phase == "probe" else {"visual_only": True, "refresh_error": error}
+    batch, calls, _, child = scenario(monkeypatch, view="image", ordinary=True, **options)
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert batch.parts[0].image is not None
+    assert captured.image is not None and captured.capture_status is None
+    assert not any(gap.component == "image" for gap in captured.gaps)
+    assert [(key, view) for key, view, _ in calls].count(("C", "image")) == 1
+
+
+@pytest.mark.parametrize("transition", ["retired", "generation", "session", "refresh_generation", "refresh_session"])
+def test_probe_timeout_does_not_start_pixels_after_native_session_loss(monkeypatch, transition):
+    error = TimeoutError("native request timed out")
+    options = ({"visual_only": True, "refresh_error": error}
+               if transition.startswith("refresh_") else {"probe_error": error})
+    with pytest.raises(TimeoutError) as caught:
+        scenario(monkeypatch, view="image", probe_transition=transition, **options,
+                 child_pixel_error=AssertionError("must not capture after native session loss"))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("phase", ["probe", "refresh"])
+def test_probe_cancellation_does_not_fall_back_to_pixels(monkeypatch, phase):
+    error = asyncio.CancelledError("host cancelled observation")
+    options = {"probe_error": error} if phase == "probe" else {"visual_only": True, "refresh_error": error}
+    with pytest.raises(asyncio.CancelledError) as caught:
+        scenario(monkeypatch, view="image", **options,
+                 child_pixel_error=AssertionError("must not capture after cancellation"))
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("mismatch", ["stale_probe", "wrong_session", "wrong_node"])
+def test_budget_gap_from_another_probe_identity_does_not_defer_current_pixels(monkeypatch, mismatch):
+    gap = ObservationGap("tree", "observation_incomplete",
+                         "optional observation budget exhausted; retain the window's pixels")
+    batch, calls, _, child = scenario(monkeypatch, ordinary=True, probe_gap=gap, **{mismatch: True})
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None
+    assert calls[-1][0:2] == ("C", "both")
+
+
+@pytest.mark.parametrize("detail", ["node limit reached", "depth limit reached", "AX content unavailable"])
+def test_non_time_collection_gaps_keep_normal_business_pixels(monkeypatch, detail):
+    gap = ObservationGap("tree", "observation_incomplete", detail)
+    batch, calls, _, child = scenario(monkeypatch, ordinary=True, incomplete=True, probe_gap=gap)
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None
+    assert calls[-1][0:2] == ("C", "both")
+
+
+@pytest.mark.parametrize("transition", ["modal", "focused", "parent"])
+def test_changed_deferred_child_context_restores_current_pixels(monkeypatch, transition):
+    error = ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
+                              "detail": "optional observation budget exhausted; retain the window's pixels"})
+    batch, calls, _, child = scenario(monkeypatch, probe_error=error, transition=transition)
+    captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert captured.image is not None and captured.capture_status is None
+    assert not any(gap.component == "image" for gap in captured.gaps)
+    assert calls[-1][0:2] == ("C", "both")
+
+
+def test_deferred_window_number_does_not_reuse_an_old_lifetime(monkeypatch):
+    error = ComputerUseError({"code": "observation_incomplete", "effect": "none", "target": "read",
+                              "detail": "optional observation budget exhausted; retain the window's pixels"})
+    batch, _, _, child = scenario(monkeypatch, probe_error=error)
+    replacement = {**child, "instance": "replacement", "surface": "replacement-surface"}
+    directory = {**batch.scope.directory, "surfaces": [batch.scope.members["A"], replacement]}
+    batch.plan.update(directory, {"A": batch.scope.members["A"], "C": replacement})
+    identity, view, _ = batch.plan.next()
+    assert identity == WindowIdentity.of(replacement) and view == "both"
 
 
 @pytest.mark.parametrize(("view", "full", "visual_only"), [("both", False, False), ("image", False, True),
@@ -207,7 +348,7 @@ def test_changed_companion_context_restores_current_window_pixels(monkeypatch, t
 
 
 @pytest.mark.parametrize("rootless_refresh", [False, True])
-def test_optional_classification_has_short_budget_and_keeps_pixels(monkeypatch, rootless_refresh):
+def test_optional_classification_has_short_budget_and_keeps_parent_pixels(monkeypatch, rootless_refresh):
     clock = SimpleNamespace(now=0.0)
     waits = []
     # Replace only the soft-budget module's clock. Event-loop scheduling and
@@ -222,18 +363,20 @@ def test_optional_classification_has_short_budget_and_keeps_pixels(monkeypatch, 
         clock.now = delay
         with pytest.raises(TimeoutError, match="Optional observation collection budget exhausted"):
             remaining_observation_budget_ms()
-        # delayed_query checks the real budget again and propagates its
-        # TimeoutError through the production pixel-fallback path.
+        # delayed_query checks the soft budget again; this must not turn
+        # optional classification into a new child pixel request.
 
     batch, calls, _, child = scenario(
         monkeypatch, view="image", ordinary=True, visual_only=rootless_refresh,
         probe_delay=0 if rootless_refresh else .160, refresh_delay=.160 if rootless_refresh else 0,
         probe_wait=advance_probe_clock,
+        child_pixel_error=AssertionError("optional child pixel capture would block"),
     )
     assert waits == pytest.approx([.102])
     captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
-    assert captured.image is not None and captured.capture_status is None
-    assert calls[-1][0:2] == ("C", "image")
+    assert batch.parts[0].image is not None and captured.image is None and captured.capture_status is None
+    assert any(gap.component == "image" and gap.code == "observation_incomplete" for gap in captured.gaps)
+    assert not any(key == "C" and view == "image" for key, view, _ in calls)
 
 
 def test_optional_classification_preserves_user_cancellation(monkeypatch):
@@ -243,7 +386,8 @@ def test_optional_classification_preserves_user_cancellation(monkeypatch):
 
 def test_optional_probe_budget_reaches_native_query_and_finishes_its_lease(monkeypatch):
     native_requests = []
-    batch, _, _, child = scenario(monkeypatch, view="image", native_requests=native_requests)
+    batch, _, _, child = scenario(monkeypatch, view="image", native_requests=native_requests,
+                                  child_pixel_error=AssertionError("optional child pixel capture would block"))
     assert [method for method, _, _ in native_requests] == ["begin", "inspect", "finish"]
     begin, query, finish = native_requests
     assert 0 < query[1]["observationBudgetMs"] <= 100
@@ -251,17 +395,20 @@ def test_optional_probe_budget_reaches_native_query_and_finishes_its_lease(monke
     assert query[1]["query"]["kind"] == "nodes"
     assert finish[2]["timeoutMs"] == 1000  # cleanup retains its ordinary independent grace
     captured = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
-    assert captured.image is not None and captured.capture_status is None
+    assert batch.parts[0].image is not None and captured.image is None and captured.capture_status is None
+    assert any(gap.component == "image" for gap in captured.gaps)
 
 
 def test_optional_directory_and_nodes_share_soft_budget_without_shortening_rpc(monkeypatch):
     requests = []
-    batch, _, _, child = scenario(monkeypatch, view="image", visual_only=True, native_requests=requests)
+    batch, _, _, child = scenario(monkeypatch, view="image", visual_only=True, native_requests=requests,
+                                  child_pixel_error=AssertionError("optional child pixel capture would block"))
     reads = [(params, options) for method, params, options in requests if method == "inspect"]
     assert [params["query"]["kind"] for params, _ in reads] == ["surfaces", "nodes"]
     assert 0 < reads[1][0]["observationBudgetMs"] < reads[0][0]["observationBudgetMs"] - 30
     assert all(options["timeoutMs"] > 1000 for _, options in reads)
-    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is None
+    assert batch.parts[0].image is not None
 
 
 @pytest.mark.parametrize("ordinary", [False, True])
@@ -278,4 +425,4 @@ def test_older_driver_receives_no_optional_budget_field_or_short_hard_deadline(m
     batch, _, _, child = scenario(monkeypatch, view="image", soft_budget=False, native_requests=requests)
     assert all("observationBudgetMs" not in params for _, params, _ in requests)
     assert all(options["timeoutMs"] > 1000 for method, _, options in requests if method != "finish")
-    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is not None
+    assert next(part for part in batch.parts if part.identity == WindowIdentity.of(child)).image is None

@@ -6,6 +6,7 @@ import ast
 import asyncio
 import inspect
 import typing
+from collections.abc import Mapping
 from copy import deepcopy
 from importlib.resources import files
 from itertools import chain
@@ -85,7 +86,7 @@ def test_sync_handle_methods_and_defaults_match_declarations(stub, name):
 def test_runtime_return_fields_and_literals_match_public_types(stub):
     # Resolve stub annotations in the real SDK namespace, so aliases and
     # forward references compare as types on each supported Python version.
-    scope = {**vars(sdk), "Literal": typing.Literal, "Mapping": typing.Mapping}
+    scope = {**vars(sdk), "Literal": typing.Literal, "Mapping": Mapping}
     declarations = {item.name: item for item in stub.body if isinstance(item, ast.ClassDef)}
     for name in (
         "Observation",
@@ -164,16 +165,16 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
         "Computer": {"list_apps", "list_windows", "app", "read", "point", "begin_drag"} | pointer | keyboard,
-        "App": {"from_app", "element", "close_window", "reopen", "read", "point"} | pointer | keyboard,
+        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
         "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
-        "DragGesture": {"move_to", "release"},
+        "DragGesture": {"move_to", "move_and_observe", "status", "release"},
         "VisualIndex": {"element"},
         "VisualElementInfo": {"center"},
         "VisualElement": {"ref", "label", "rect", "confidence", "target", "click", "scroll", "read_text"},
     }
-    record_types = {"AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage"}
+    record_types = {"AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage", "DragState", "DragFeedback"}
     assert set(documented) == {
         *methods_by_handle, *record_types, "ClickOption", "ElementMatch", "Target", "ActionResult", "ComputerUseError", "VisualRef",
     }

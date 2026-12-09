@@ -28,6 +28,8 @@ enum WindowSharing {
         let session: NativeDragSession
         let id = UUID().uuidString
         let source = CGEventSource(stateID: .privateState)!
+        let scope: NativeDragSession.Scope
+        let windowID: UInt32?
         let log = EventLog()
         var events: [CGEvent] { log.events }
         var leasesTaken = 0
@@ -36,8 +38,11 @@ enum WindowSharing {
         var dispatches = 0
         var accepted = 0
 
-        init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+             scope: NativeDragSession.Scope = .global, windowID: UInt32? = nil) {
             session = NativeDragSession(now: now)
+            self.scope = scope
+            self.windowID = windowID
         }
 
         var downs: Int { events.filter { $0.type == .leftMouseDown }.count }
@@ -59,15 +64,16 @@ enum WindowSharing {
                 },
                 check: { try Task.checkCancellation() }, onDispatch: { self.dispatches += 1 },
                 post: { self.log.append($0) }, postRelease: { [log] in log.append($0) },
-                onPosted: { self.accepted += 1 })
+                onPosted: { self.accepted += 1 }, scope: scope, windowID: windowID)
         }
         func move(x: Double, y: Double = 20.5) async throws {
             try await session.move(parameters: parameters(x: x, y: y), check: { try Task.checkCancellation() },
-                                   onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 })
+                                   onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 },
+                                   scope: scope, windowID: windowID)
         }
         func end(_ id: String? = nil) async throws -> Bool {
             try await session.end(parameters: ["gestureId": id ?? self.id],
-                                  onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 })
+                                  onDispatch: { self.dispatches += 1 }, onPosted: { self.accepted += 1 }, scope: scope)
         }
         func requireDeliverySettled() {
             let ups = log.times.filter { $0.0 == .leftMouseUp }.map { $0.1 }
@@ -85,6 +91,7 @@ enum WindowSharing {
     }
 
     @MainActor static func main() async throws {
+        try await failedBeforePressHasNoKnownGesture()
         try await heldObservationAdjustmentAndRelease()
         try await expiredAndStaleHandles()
         try await cancellationAndShutdown()
@@ -93,10 +100,115 @@ enum WindowSharing {
         try await absoluteTimer()
         try await blockedMainActorDeadline()
         try await deadlineRacesWithMoveAndRelease()
+        try await deadlineWinsDuringReleasePreflight()
         try await endedTimerCannotReleaseNextGesture()
         try await malformedRequests()
+        try await authoritativeStateIsReadOnly()
+        try await stateRetainsTerminalReasons()
+        try await applicationScopeOwnsPair()
+        try await applicationReceiverAndSharingChanges()
+        try await unavailableApplicationReleaseIsNotDispatched()
+        try applicationEventCoordinates()
         try addressedEndpointContracts()
         print("NativeDragSession: held observation, adjustment, release, stale handles, TTL, cancellation and validation passed")
+    }
+
+    @MainActor static func applicationEventCoordinates() throws {
+        let source = CGEventSource(stateID: .privateState)!
+        for point in [CGPoint(x: 148, y: 253), CGPoint(x: -800.25, y: -120.5), CGPoint(x: 0, y: 867)] {
+            for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                let event = try NativeAppDragEvents.event(type, at: point, source: source, window: 41)
+                precondition(event.location == point,
+                             "NSEvent's bottom-origin bridge must not change the planned screen point")
+                precondition(event.type == type && event.getIntegerValueField(CGEventField(rawValue: 51)!) == 41)
+                precondition(event.getIntegerValueField(.mouseEventSubtype) == 3)
+            }
+        }
+    }
+
+    @MainActor static func applicationScopeOwnsPair() async throws {
+        let owner = NativeDragSession.Scope(session: "session", instance: "app", rootWindow: "window", surface: "surface")
+        let scene = Scene(scope: owner, windowID: 41)
+        try await scene.begin()
+        precondition(scene.downs == 1 && scene.ups == 0)
+        require(try scene.session.state(["gestureId": scene.id])["scope"] as? String == "app")
+        var newerCapture = owner.target!
+        newerCapture["capture"] = "new-observation"
+        require(try scene.session.admit(kind: "drag_move", parameters: scene.parameters(), globalInput: false,
+                                        writable: true, target: newerCapture))
+        expectFailure {
+            _ = try scene.session.admit(kind: "drag_move", parameters: scene.parameters(), globalInput: true, writable: true)
+        }
+        for key in ["session", "instance", "rootWindow", "surface"] {
+            var other = owner.target!
+            other[key] = "other"
+            expectFailure {
+                _ = try scene.session.admit(kind: "drag_end", parameters: ["gestureId": scene.id],
+                                            globalInput: false, writable: true, target: other)
+            }
+        }
+        require(try !scene.session.admit(kind: "read", parameters: [:], globalInput: false, writable: false))
+        try await scene.move(x: 95)
+        try await scene.move(x: 91)
+        precondition(scene.downs == 1 && scene.ups == 0)
+        require(try await scene.end())
+        precondition(scene.ups == 1 && scene.leasesReleased == 1)
+        require(try await !scene.end())
+        require(try scene.session.state(["gestureId": scene.id])["scope"] as? String == "app")
+        expectFailure {
+            _ = try scene.session.admit(kind: "drag_end", parameters: ["gestureId": scene.id],
+                                        globalInput: true, writable: true)
+        }
+        scene.requireDeliverySettled()
+    }
+
+    @MainActor static func applicationReceiverAndSharingChanges() async throws {
+        let owner = NativeDragSession.Scope(session: "session", instance: "app", rootWindow: "window", surface: "surface")
+        let scene = Scene(scope: owner, windowID: 41)
+        try await scene.begin()
+        do {
+            try await scene.session.move(parameters: scene.parameters(x: 30), check: {}, onDispatch: {}, onPosted: {},
+                                         scope: owner, windowID: 42)
+            preconditionFailure("a new native window cannot inherit an earlier press")
+        } catch {}
+        precondition(scene.downs == 1 && scene.ups == 1 && scene.leasesReleased == 1)
+        precondition(scene.events.filter { $0.type == .leftMouseDragged }.count == 1,
+                     "different-window continuation must not send a move")
+        let revoked = Scene(scope: owner, windowID: 41)
+        try await revoked.begin()
+        revoked.session.operationClosed(success: false, reason: "sharing_stopped")
+        await revoked.session.finish()
+        precondition(revoked.ups == 1 && revoked.leasesReleased == 1,
+                     "capture revocation must close an image-bound application drag")
+    }
+
+    @MainActor static func unavailableApplicationReleaseIsNotDispatched() async throws {
+        let scope = NativeDragSession.Scope(session: "s", instance: "a", rootWindow: "w", surface: "surface")
+        for expires in [false, true] {
+            let scene = Scene(scope: scope, windowID: 12)
+            var parameters = scene.parameters()
+            parameters["timeoutMs"] = expires ? 1_000 : 30_000
+            try await scene.session.begin(
+                parameters: parameters, source: scene.source,
+                takeDesktop: { scene.leasesTaken += 1; return { scene.leasesReleased += 1 } },
+                check: {}, onDispatch: {}, post: scene.log.append,
+                postRelease: { [log = scene.log] in log.append($0) }, onPosted: {},
+                scope: scope, windowID: 12, releaseEvent: { _, _ in false }, deadlineRelease: { _ in false })
+            let before = scene.events.count
+            var accepted = 0
+            if expires {
+                try await Task.sleep(for: .milliseconds(1100))
+                await scene.session.finish()
+            } else {
+                require(try await scene.session.end(parameters: ["gestureId": scene.id], onDispatch: {},
+                                                    onPosted: { accepted += 1 }, scope: scope))
+            }
+            let state = try scene.session.state(["gestureId": scene.id])
+            precondition(state["state"] as? String == (expires ? "expired" : "released"))
+            precondition(state["releaseDispatch"] as? String == "notDispatched")
+            precondition(scene.events.count == before && scene.ups == 0 && accepted == 0)
+            precondition(scene.leasesReleased == 1, "a gone receiver must not leak the gesture lease")
+        }
     }
 
     @MainActor static func heldObservationAdjustmentAndRelease() async throws {
@@ -135,6 +247,100 @@ enum WindowSharing {
         require(try await !scene.end())
         precondition(scene.events.count == afterEnd && scene.leasesReleased == 1)
         scene.requireDeliverySettled()
+    }
+
+    @MainActor static func failedBeforePressHasNoKnownGesture() async throws {
+        let scene = Scene()
+        var parameters = scene.parameters()
+        parameters["timeoutMs"] = 30_000
+        do {
+            try await scene.session.begin(
+                parameters: parameters, source: scene.source,
+                takeDesktop: { scene.leasesTaken += 1; return { scene.leasesReleased += 1 } },
+                check: {}, onDispatch: { throw DriverError("pre-press failure", code: .inputUnavailable) },
+                post: scene.log.append, postRelease: { [log = scene.log] in log.append($0) }, onPosted: {})
+            preconditionFailure("expected begin to fail before mouse-down")
+        } catch {}
+        let state = try scene.session.state(["gestureId": scene.id])
+        precondition(scene.events.isEmpty && scene.leasesReleased == 1)
+        precondition(state["state"] as? String == "unknown", "an unpressed pair is not a released gesture")
+        for key in ["remainingMs", "timeoutMs", "position", "endReason"] {
+            precondition(state[key] is NSNull, "unknown gesture must have no fabricated \(key)")
+        }
+    }
+
+    @MainActor static func authoritativeStateIsReadOnly() async throws {
+        let scene = Scene()
+        func state(_ id: String? = nil) throws -> [String: Any] {
+            let result = try scene.session.state(["gestureId": id ?? scene.id])
+            precondition(Set(result.keys) == Set([
+                "gestureId", "state", "remainingMs", "timeoutMs", "endReason", "position", "sampledAtUptimeMs",
+                "scope", "releaseDispatch",
+            ]))
+            precondition(JSONSerialization.isValidJSONObject(result))
+            return result
+        }
+        let unknown = try state()
+        precondition(unknown["state"] as? String == "unknown")
+        precondition(unknown["remainingMs"] is NSNull && unknown["position"] is NSNull)
+        expectFailure { _ = try scene.session.state(["gestureId": "not-a-uuid"]) }
+        expectFailure { _ = try scene.session.state(["gestureId": scene.id, "timeoutMs": 60_000]) }
+        precondition(scene.events.isEmpty && scene.leasesTaken == 0)
+
+        try await scene.begin(timeoutMs: 3_000)
+        let before = scene.events.count
+        let first = try state()
+        try await Task.sleep(for: .milliseconds(50))
+        let second = try state()
+        precondition(first["state"] as? String == "holding" && first["timeoutMs"] as? Int == 3_000)
+        precondition(first["endReason"] is NSNull)
+        precondition((second["remainingMs"] as! Int) < (first["remainingMs"] as! Int))
+        precondition((second["sampledAtUptimeMs"] as! Double) > (first["sampledAtUptimeMs"] as! Double))
+        precondition(scene.events.count == before, "state sampling must not dispatch or renew input")
+        try await scene.move(x: 31.25, y: 42.5)
+        let moved = try state()
+        let point = moved["position"] as! [String: Double]
+        precondition(point == ["x": 31.25, "y": 42.5])
+        require(try await scene.end())
+        let ended = try state()
+        precondition(ended["state"] as? String == "released" && ended["remainingMs"] as? Int == 0)
+        precondition(ended["endReason"] as? String == "explicit_release")
+
+        let next = UUID().uuidString
+        try await scene.begin(id: next)
+        let beforeOldQuery = scene.events.count
+        require(try state()["state"] as? String == "released")
+        require(try state(next)["state"] as? String == "holding")
+        precondition(scene.events.count == beforeOldQuery && scene.ups == 1)
+        require(try await scene.end(next))
+        require(try state()["state"] as? String == "unknown")
+        require(try state(next)["state"] as? String == "released")
+
+        var admissionTime = 100.0
+        let overdueAdmission = Scene(now: { admissionTime })
+        try await overdueAdmission.begin(timeoutMs: 1_000)
+        admissionTime += 2
+        let beforeQuery = overdueAdmission.events.count
+        let stillPhysical = try overdueAdmission.session.state(["gestureId": overdueAdmission.id])
+        precondition(stillPhysical["state"] as? String == "holding")
+        precondition(overdueAdmission.events.count == beforeQuery,
+                     "status must not invoke admission expiry or synthesize a release")
+        await overdueAdmission.session.finish()
+    }
+
+    @MainActor static func stateRetainsTerminalReasons() async throws {
+        for reason in [NativeDragPair.EndReason.cancelled, .operationFailed, .connectionClosed] {
+            let scene = Scene()
+            try await scene.begin()
+            scene.session.stop(reason: reason)
+            let state = try scene.session.state(["gestureId": scene.id])
+            precondition(state["state"] as? String == "released")
+            precondition(state["endReason"] as? String == reason.rawValue)
+            await scene.session.finish()
+            let count = scene.events.count
+            require(try scene.session.state(["gestureId": scene.id])["endReason"] as? String == reason.rawValue)
+            precondition(scene.events.count == count && scene.ups == 1)
+        }
     }
 
     @MainActor static func expiredAndStaleHandles() async throws {
@@ -211,7 +417,14 @@ enum WindowSharing {
         let up = times.first { $0.0 == .leftMouseUp }?.1
         precondition(up != nil, "deadline mouse-up remained queued behind a synchronous AX read")
         precondition(up! - down < 1.3, "absolute drag timeout exceeded while MainActor was blocked")
+        // The independent pair has posted mouse-up; MainActor expiry bookkeeping
+        // has not resumed yet. Query the physical outcome, not the stale Held flag.
+        let count = scene.events.count
+        let state = try scene.session.state(["gestureId": scene.id])
+        precondition(state["state"] as? String == "expired" && state["remainingMs"] as? Int == 0)
+        precondition(state["endReason"] as? String == "expired" && scene.events.count == count)
         await scene.session.finish()
+        require(try scene.session.state(["gestureId": scene.id])["endReason"] as? String == "expired")
         require(try await !scene.end())
         precondition(scene.ups == 1 && scene.leasesReleased == 1,
                      "deadline and explicit release must share exactly one mouse-up and lease return")
@@ -294,8 +507,26 @@ enum WindowSharing {
         try await failedRead.begin()
         failedRead.session.operationClosed(success: false, reason: "deadline_exceeded")
         precondition(failedRead.ups == 1, "failed observation must release the held input immediately")
+        require(try failedRead.session.state(["gestureId": failedRead.id])["endReason"] as? String == "operation_failed")
         await failedRead.session.finish()
         precondition(failedRead.leasesReleased == 1)
+    }
+
+    @MainActor static func deadlineWinsDuringReleasePreflight() async throws {
+        let scene = Scene()
+        try await scene.begin(timeoutMs: 1_000)
+        let accepted = scene.accepted
+        var releaseDispatches = 0
+        let released = try await scene.session.end(
+            parameters: ["gestureId": scene.id],
+            onDispatch: { Thread.sleep(forTimeInterval: 1.1) },
+            onPosted: { scene.accepted += 1 }, onRelease: { releaseDispatches += 1 })
+        precondition(!released && releaseDispatches == 0 && scene.accepted == accepted,
+                     "the deadline's mouse-up must not be attributed to explicit release")
+        precondition(scene.ups == 1 && scene.leasesReleased == 1)
+        let state = try scene.session.state(["gestureId": scene.id])
+        precondition(state["state"] as? String == "expired")
+        precondition(state["releaseDispatch"] as? String == "dispatched")
     }
 
     @MainActor static func malformedRequests() async throws {

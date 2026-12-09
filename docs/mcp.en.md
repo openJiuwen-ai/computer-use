@@ -168,40 +168,82 @@ Use the object's `paste()` method for Linux paste. Set `Computer(allow_global_in
 
 #### Dragging with visual feedback on macOS
 
-`computer.begin_drag(start, timeout=30)` returns a synchronous `DragGesture` that holds the left button across
-`move_to(target)` calls and explicit reads. This is global input; it does not bring a window forward.
-Make the control visible and unobstructed first. `start` and `endpoint` below are image points created with
-`app.point(..., window=ref)` from the actual delivered screenshot, including the pointer's offset within the control.
+`app.begin_drag(start, window=ref, timeout=30)` and `computer.begin_drag(start, timeout=30)`
+synchronously return the same `DragGesture` type. The App method directs input to the original application
+and window bound at mouse-down; the Computer method uses the system-wide mouse. Both held-drag routes in
+this version require the macOS driver. Unsupported drivers reject them; App input never silently becomes global input.
+
+Use SDK code through the normal `computer_use` tool. First read the window and let the model receive the image.
+In the following call, use the retained `app` and `ref`, replacing the example coordinates with points from that image:
 
 ```python
-gesture = computer.begin_drag(start, timeout=60)
-gesture.move_to(endpoint)
-app.read(window=ref, view="image")
+gesture = app.begin_drag((120, 240), window=ref, timeout=60)
+feedback = gesture.move_and_observe((260, 240))
 ```
 
-After this image is delivered, compare the control's actual position with the target. If correction is needed,
-derive `corrected_endpoint` from that observation and call `gesture.move_to(corrected_endpoint)` in the next MCP call.
-Measure the control's response; do not assume that it follows every pointer pixel or reuse a fixed compensation.
-Finish with:
+MCP automatically presents the action receipt, fresh image, coordinate provenance and native gesture state,
+including the remaining lifetime, even when the result is only assigned to a variable and not printed.
+An App gesture observes its original window by default. Subsequent tuple coordinates refer to that window's
+latest delivered image; an `app.point(..., window=ref)` retains the image mapping from when it was created.
+Do not mix in screen coordinates or coordinates from another window's image.
+
+After the tool call ends and the model receives the new image, compare the control's actual position with its target.
+If a correction is needed, make it in the next call:
+
+```python
+feedback = gesture.move_and_observe((252, 240))
+```
+
+Choose the correction from the new image. Do not assume one-to-one motion between the control and pointer,
+or reuse a fixed offset. The existing `move_to()` followed by an explicit `app.read()` remains available.
+MCP does not pause or reorder code: a script that reads an image and immediately releases will still do both,
+without a new model decision between them. When ready to release, use another call:
 
 ```python
 gesture.release()
 app.read(window=ref, view="image")
 ```
 
-The timeout is an absolute lifetime of 1–60 seconds from press, including reads and model latency; moves do not
-extend it. An expired gesture cannot continue. A local SDK feedback loop can use
-`with computer.begin_drag(start) as gesture:` to release on exit. A `dispatched` receipt does not establish alignment
-or a saved result; verify the UI after release. If you enlarge a crop for inspection, map its coordinates back to
-the delivered full image, including any crop offset and scaling. A custom PNG does not supply that mapping.
+When the task permits global input, choose it explicitly. Global gestures do not foreground the window;
+the control must be visible and unobstructed:
 
-`app.drag(start, end, window=ref)` remains window-directed. On macOS, a control that polls the session-wide mouse
-button state can see the button released despite receiving drag events, even when its window is in front.
-Check its actual position or value. The caller may explicitly choose global dragging when the task permits it;
-App dragging does not switch to global input automatically.
+```python
+gesture = computer.begin_drag(app.point((120, 240), window=ref), timeout=60)
+feedback = gesture.move_and_observe(app.point((260, 240), window=ref), app=app, window=ref)
+```
 
-See the [SDK API](../computer_use_engine/__init__.pyi) for complete signatures. To install the SDK alone, use
-`uv sync --no-dev`. See the [packaging guide](../PACKAGING.md) for development packages.
+`timeout` is an absolute lifetime of 1–60 seconds from mouse-down, including reads and model response time.
+Moves do not renew it, and an expired gesture cannot continue. Local SDK loops can use
+`with app.begin_drag(start, window=ref) as gesture:` to release on exit; global gestures also support context management.
+`dispatched` does not mean the control is aligned or a result is saved: verify the UI after release.
+If you crop or scale an image for analysis, map its coordinates back to the delivered full image using the crop offset
+and scale. A custom PNG does not automatically provide that mapping.
+
+`print(gesture.status())` reads the native state through the connection that created the gesture, without sending input,
+renewing the deadline or reconnecting. `holding` means the native down/up pair was still open at sampling time;
+`expired` means it ended at its deadline, and `released` indicates another terminal state. `unknown` means the driver
+cannot confirm the gesture state. `remainingMs` and `timeoutMs` are milliseconds; `sampledAtUptimeMs` uses the driver's
+monotonic clock. `position` is the last dispatched native screen point, not an image-pixel coordinate.
+The deadline continues while images are delivered and the model responds; a sample does not guarantee the gesture
+is still held when the result arrives. App `holding` does not promise a system-wide pressed-button state.
+When the original recipient disappears, a terminal gesture can carry `releaseDispatch=notDispatched`; it does not
+confirm that the control received mouse-up. See [window-directed drag semantics](app-drag.md).
+
+`move_and_observe()` returns `DragFeedback(action, observation, gesture, ...)`: move, read, then sample native state.
+Direct SDK callers consume those fields themselves; MCP automatically presents the available parts in its normal tool result.
+If reading or querying state fails after movement, the original exception is raised with the completed parts in
+`drag_feedback`, and the feedback identifies the missing stage. The move is never automatically replayed.
+An observation without an image returns `observation_error`; check what already happened before issuing input again.
+Older drivers without the state capability fail explicitly instead of synthesizing state from a local timer.
+Ordinary `begin_drag()`, `status()` and `release()` calls do not add screenshots; release receipts are delivered as usual.
+
+`app.drag(start, end, window=ref)` remains a window-directed, one-shot drag. On macOS, controls that poll the system's
+pressed-button state may receive directed drag events while still reading the left button as up, even in a foreground window.
+`App.begin_drag()` has the same compatibility boundary. Verify the control's actual position or value, and choose global input
+explicitly when the task permits it; App dragging never switches routes automatically.
+
+See the [SDK API](../computer_use_engine/__init__.pyi) for full signatures. To install only the SDK, use `uv sync --no-dev`.
+For development packages, see [packaging](../PACKAGING.md).
 
 ### Embed the live window preview in an MCP Apps host
 
