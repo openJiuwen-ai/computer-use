@@ -65,11 +65,13 @@ class CuaReplTool(Tool):
             return self._error(
                 "This exact code failed three times. Observe and correct the request; no code was replayed."
             )
+        dispatched = False
         try:
             async with desktop_lane().acquire():
                 await self.wait_for_idle()
                 started = time.monotonic()
                 try:
+                    dispatched = True
                     result = convert_result(await self.runtime.execute(code, title))
                 finally:
                     self.last_input = (started - 1.5, time.monotonic() + 1.5)
@@ -77,6 +79,8 @@ class CuaReplTool(Tool):
             await asyncio.shield(self.runtime.close())
             raise
         except Exception as error:
+            if not dispatched:
+                return self._error(str(error))
             result = self._error(
                 str(error) + " Earlier actions may have executed; observe before continuing. No automatic retry."
             )

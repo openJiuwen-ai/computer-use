@@ -38,9 +38,8 @@ def _wheel_info(wheel: Path, session: bytes) -> tuple[set[str], str]:
             raise ValueError(f"Duplicate members in {wheel.name}")
         for entry in entries:
             path = PurePosixPath(entry.filename)
-            if path.is_absolute() or ".." in path.parts or any(c in entry.filename for c in "\\:") or (
-                stat.S_ISLNK(entry.external_attr >> 16)
-            ):
+            invalid_path = path.is_absolute() or ".." in path.parts or any(c in entry.filename for c in "\\:")
+            if invalid_path or stat.S_ISLNK(entry.external_attr >> 16):
                 raise ValueError(f"Invalid wheel path: {entry.filename}")
         (wheel_metadata,) = (
             path for path in members if path.count("/") == 1 and path.endswith(".dist-info/WHEEL")
@@ -48,10 +47,8 @@ def _wheel_info(wheel: Path, session: bytes) -> tuple[set[str], str]:
         metadata = BytesParser().parsebytes(runtime.read(wheel_metadata.replace("/WHEEL", "/METADATA")))
         wheel_headers = BytesParser().parsebytes(runtime.read(wheel_metadata))
         tags = {tag for value in wheel_headers.get_all("Tag", []) for tag in parse_tag(value)}
-        if (
-            not tags or tags != filename_tags or canonicalize_name(metadata.get("Name", "")) != name
-            or metadata.get("Version") != str(version)
-        ):
+        identity = (canonicalize_name(metadata.get("Name", "")), metadata.get("Version"))
+        if tags != filename_tags or identity != (name, str(version)):
             raise ValueError(f"Wheel metadata does not match its filename: {wheel.name}")
         if runtime.read("computer_use_mcp/session.py").replace(b"\r\n", b"\n") != session:
             raise ValueError(f"Rebuild {wheel.name} from the same plugin revision")
@@ -79,11 +76,13 @@ def build_plugin(wheels: Iterable[Path], output: Path) -> None:
     for wheel in sorted(wheels):
         tags, version = _wheel_info(wheel, session)
         versions.add(version)
-        if overlap := tags & runtimes.keys():
+        overlap = tags & runtimes.keys()
+        if overlap:
             raise ValueError(f"Duplicate wheel tags: {', '.join(sorted(overlap))}")
         runtimes.update(dict.fromkeys(tags, wheel))
     expected = {f"{abi}-{abi}-{platform}" for abi in PYTHON_TAGS for platform in PLATFORMS}
-    if missing := expected - runtimes.keys():
+    missing = expected - runtimes.keys()
+    if missing:
         raise ValueError(f"Missing plugin wheel tags: {', '.join(sorted(missing))}")
     if len(versions) != 1:
         raise ValueError("Plugin wheels must have the same SDK version")

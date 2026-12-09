@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from uuid import uuid4
 
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 from openjiuwen.harness.tools.cua.rails import CuaProgressRail
 
-from .tool import CuaReplTool
 from .runtime import ReplRuntime
+from .tool import CuaReplTool
 
 
 class DesktopProgressRail(CuaProgressRail):
@@ -71,8 +70,7 @@ class CuaExtensionRail(AgentRail):
         await self.runtime.close()
 
     def uninit(self, agent):
-        self.runtime.request_close()
         try:
-            asyncio.get_running_loop().create_task(self.close())
+            self.runtime.start_close()
         except RuntimeError:
             pass  # Task resource cleanup owns shutdown before the loop exits.

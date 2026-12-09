@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 from functools import cache
+from importlib.abc import MetaPathFinder
+from importlib.machinery import PathFinder
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
@@ -18,10 +20,23 @@ from packaging.tags import Tag, sys_tags
 
 ROOT = Path(__file__).resolve().parent.parent
 _LOG = logging.getLogger(__name__)
+_RUNTIME_PACKAGES = frozenset({"computer_use", "computer_use_mcp"})
 
 
 class UnsupportedRuntime(ValueError):
     """The package has no wheel compatible with this interpreter."""
+
+
+class _RuntimeFinder(MetaPathFinder):
+    """Prefer the bundled SDK for its top-level packages only."""
+
+    def __init__(self, runtime: Path):
+        self.runtime = runtime
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname in _RUNTIME_PACKAGES:
+            return PathFinder.find_spec(fullname, [str(self.runtime)], target)
+        return None
 
 
 def _unpack_runtime(root: Path, payload: dict) -> Path:
@@ -65,7 +80,8 @@ def _runtime_path(root: Path) -> Path | None:
         return None  # The development extension can use an installed SDK.
     runtimes = _runtime_index(root)
     for tag in sys_tags():
-        if (payload := runtimes.get(str(tag))) is not None:
+        payload = runtimes.get(str(tag))
+        if payload is not None:
             return _unpack_runtime(root, payload)
     raise UnsupportedRuntime("No matching prebuilt Computer Use runtime")
 
@@ -73,24 +89,33 @@ def _runtime_path(root: Path) -> Path | None:
 def _runtime_status() -> tuple[Path | None, str]:
     try:
         runtime = _runtime_path(ROOT)
+        if runtime is not None:
+            for name in _RUNTIME_PACKAGES.intersection(sys.modules):
+                file = getattr(sys.modules[name], "__file__", None)
+                if file is None or not Path(file).resolve().is_relative_to(runtime):
+                    return None, "runtime_restart_required"
     except UnsupportedRuntime:
         return None, "unsupported_platform"
     except (AttributeError, BadZipFile, KeyError, OSError, TypeError, ValueError):
         _LOG.warning("Could not load the bundled Computer Use runtime", exc_info=True)
         return None, "backend_missing"
-    if runtime is not None:
-        for name in ("computer_use", "computer_use_mcp"):
-            loaded = sys.modules.get(name)
-            if loaded is not None and not Path(loaded.__file__).resolve().is_relative_to(runtime):
-                return None, "runtime_restart_required"
     return runtime, ""
+
+
+def _expose_runtime(runtime: Path | None):
+    if runtime is None:
+        return
+    for finder in sys.meta_path:
+        if isinstance(finder, _RuntimeFinder) and finder.runtime == runtime:
+            return
+    sys.meta_path.insert(0, _RuntimeFinder(runtime))
 
 
 def load_runtime():
     """Expose the selected wheel to the host process."""
     runtime, reason = _runtime_status()
-    if runtime is not None and not reason and str(runtime) not in sys.path:
-        sys.path.insert(0, str(runtime))
+    if not reason:
+        _expose_runtime(runtime)
 
 
 @cache
@@ -119,17 +144,16 @@ def _linux_driver(root: Path, interpreter: str) -> Path:
 
 def backend_reason():
     """Probe support without building or starting a driver."""
-    if (
-        sys.platform not in {"darwin", "win32", "linux"}
-        or os.getenv("JIUWENSWARM_RUNTIME_PLATFORM", "").strip().lower() == "harmony"
-        or (sys.platform == "darwin" and int((platform.mac_ver()[0] or "0").split(".")[0]) < 14)
-    ):
+    harmony = os.getenv("JIUWENSWARM_RUNTIME_PLATFORM", "").strip().lower() == "harmony"
+    if sys.platform not in {"darwin", "win32", "linux"} or harmony:
         return "unsupported_platform"
-    runtime, reason = _runtime_status()
-    if reason:
-        return reason
-    load_runtime()
+    if sys.platform == "darwin" and int((platform.mac_ver()[0] or "0").split(".")[0]) < 14:
+        return "unsupported_platform"
     try:
+        runtime, reason = _runtime_status()
+        if reason:
+            return reason
+        _expose_runtime(runtime)
         from computer_use.paths import installed_backend_unavailable_reason, linux_python
         from computer_use_mcp.session import ExecutionSession
 

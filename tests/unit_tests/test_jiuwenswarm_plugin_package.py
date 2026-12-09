@@ -3,7 +3,9 @@
 """Regression coverage for the unified JiuwenSwarm plugin archive."""
 
 import json
+import sys
 from pathlib import Path
+from types import ModuleType
 from zipfile import ZipFile
 
 import pytest
@@ -20,9 +22,8 @@ def _wheel(directory: Path, abi: str, platform: str, *, staged: bool = True) -> 
     target = PLATFORMS[platform]
     files = {"driver": {"mode": 0o755}}
     if target.startswith("linux-") and staged:
-        files.update({f"os_adapter/linux/.build/runtime/{path}": {} for path in (
-            "__main__.py", "computer_use_linux/__main__.py",
-        )})
+        entries = ("__main__.py", "computer_use_linux/__main__.py")
+        files.update({f"os_adapter/linux/.build/runtime/{entry}": {} for entry in entries})
     with ZipFile(path, "w") as runtime:
         runtime.writestr(f"{distribution}.dist-info/WHEEL", f"Tag: {tag}\n")
         runtime.writestr(f"{distribution}.dist-info/METADATA", "Name: openjiuwen-computeruse\nVersion: 0.0.1\n")
@@ -75,6 +76,28 @@ def test_unsupported_interpreter_does_not_extract_a_wheel(universal, monkeypatch
     with pytest.raises(backend.UnsupportedRuntime):
         backend._runtime_path(universal)
     assert not (universal / ".runtimes").exists()
+
+
+def test_loaded_sdk_without_module_file_requires_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend, "_runtime_path", lambda root: tmp_path)
+    monkeypatch.setitem(sys.modules, "computer_use", ModuleType("computer_use"))
+    assert backend._runtime_status() == (None, "runtime_restart_required")
+
+
+def test_runtime_finder_only_exposes_bundled_sdk_packages(tmp_path, monkeypatch):
+    for name in ("computer_use", "packaging"):
+        package = tmp_path / name
+        package.mkdir()
+        (package / "__init__.py").touch()
+    original_path = list(sys.path)
+    monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
+    backend._expose_runtime(tmp_path)
+    finder = sys.meta_path[0]
+    backend._expose_runtime(tmp_path)
+    assert sys.meta_path.count(finder) == 1
+    assert finder.find_spec("computer_use").origin == str(tmp_path / "computer_use/__init__.py")
+    assert finder.find_spec("packaging") is None
+    assert sys.path == original_path
 
 
 def test_linux_desktop_python_can_differ_from_the_host(universal, monkeypatch):

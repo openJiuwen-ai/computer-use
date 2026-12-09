@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import subprocess
 from pathlib import Path
 
 from openjiuwen.core.events import HandlerLevel
@@ -14,7 +15,12 @@ from jiuwenswarm.extensions_v2.webui.models import RenderNode, RenderStatus, UiA
 
 from .backend import backend_reason, load_runtime
 from .preferences import PACKAGE_ID, preferences, update_preference
-from .prompt import build_cua_app_launch_prompt, build_cua_repl_prompt, build_cua_task_prompt, build_cua_unavailable_prompt
+from .prompt import (
+    build_cua_app_launch_prompt,
+    build_cua_repl_prompt,
+    build_cua_task_prompt,
+    build_cua_unavailable_prompt,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +35,7 @@ REASONS = {
 
 
 def _positive_int(value, default):
-    if type(value) is int and value > 0:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     if isinstance(value, str) and value.isdecimal() and int(value) > 0:
         return int(value)
@@ -116,7 +122,8 @@ class ComputerUseExtension:
             managed_cancellation=True,
         ))
 
-    async def settings(self, event, ops, next_handler):
+    @staticmethod
+    async def settings(event, ops, next_handler):
         receipt = await next_handler(event)
         if not receipt.accepted:
             return receipt
@@ -124,13 +131,13 @@ class ComputerUseExtension:
         reason = await asyncio.to_thread(backend_reason)
         if request.event_type == WebUIEvent.CHANGE.value and not reason:
             value = request.payload.get("checked")
-            if type(value) is not bool:
+            if not isinstance(value, bool):
                 return UiActionOutput(accepted=False, status="invalid_payload")
             await asyncio.to_thread(update_preference, "enabled", value)
             if value:
                 try:
                     await asyncio.to_thread(_show_permissions)
-                except (OSError, ValueError):
+                except (ImportError, LookupError, OSError, ValueError, subprocess.SubprocessError):
                     logger.warning("Could not open the desktop permissions guide", exc_info=True)
         root = RenderNode(
             "Switch",

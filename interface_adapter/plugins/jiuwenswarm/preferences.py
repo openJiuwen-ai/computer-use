@@ -7,11 +7,14 @@ _FIELDS = ("enabled", "require_approval", "max_iterations", "snapshot_keep_last_
 
 
 def _legacy(config):
-    return config.get("react", {}).get("subagents", {}).get("cua_agent", {}) or {}
+    react = config.get("react") or {}
+    subagents = react.get("subagents") or {}
+    return subagents.get("cua_agent") or {}
 
 
 def _stored(config):
-    return config.get("plugins", {}).get(PACKAGE_ID, {}) or {}
+    plugins = config.get("plugins") or {}
+    return plugins.get(PACKAGE_ID) or {}
 
 
 def preferences():
@@ -26,12 +29,14 @@ def update_preference(key, value):
         raise ValueError(f"Unknown Computer Use preference: {key}")
 
     def update(config):
-        plugins = config.setdefault("plugins", {})
-        settings = plugins.setdefault(PACKAGE_ID, {})
+        plugins = config.get("plugins") or {}
+        settings = plugins.get(PACKAGE_ID) or {}
         for name, previous in _legacy(config).items():
             if name in _FIELDS:
                 settings.setdefault(name, previous)
         settings[key] = value
+        plugins[PACKAGE_ID] = settings
+        config["plugins"] = plugins
         return config
 
     update_config(update)

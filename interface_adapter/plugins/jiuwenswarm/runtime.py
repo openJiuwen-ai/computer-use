@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+import logging
 import sys
 import weakref
+from contextlib import asynccontextmanager
 
 from mcp.types import CallToolResult
 
@@ -26,6 +27,7 @@ class DesktopLane:
 
 
 _LANES = weakref.WeakKeyDictionary()
+_LOG = logging.getLogger(__name__)
 
 
 def desktop_lane() -> DesktopLane:
@@ -68,29 +70,41 @@ class ReplRuntime:
                 await asyncio.shield(self.close())
                 raise
 
-    def request_close(self):
-        self.closing = True
-
     async def _close(self):
         try:
-            try:
-                if self.session is not None:
-                    result = await self.session.close()
-                    if result.get("isError"):
-                        detail = "\n".join(part["text"] for part in result["content"] if part["type"] == "text")
-                        raise RuntimeError(detail or "The engine could not confirm native cleanup.")
-            finally:
-                if self._banner is not None:
-                    await self._banner.close()
+            if self.session is not None:
+                result = await self.session.close()
+                if result.get("isError"):
+                    detail = "\n".join(part["text"] for part in result["content"] if part["type"] == "text")
+                    raise RuntimeError(detail or "The engine could not confirm native cleanup.")
         except Exception as error:
             self.cleanup_error = str(error) or type(error).__name__
             desktop_lane().blocker = self.cleanup_error
             raise RuntimeError(
                 "Native cleanup is unconfirmed; desktop input remains blocked: " + self.cleanup_error
             ) from error
+        finally:
+            if self._banner is not None:
+                try:
+                    await self._banner.close()
+                except (OSError, RuntimeError, ValueError):
+                    _LOG.exception("Could not close the desktop progress banner")
+
+    @staticmethod
+    def _observe_cleanup(task):
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                _LOG.error("Desktop cleanup failed", exc_info=error)
+
+    def start_close(self):
+        """Retain the one cleanup task for both synchronous and async callers."""
+        self.closing = True
+        if self.close_task is None:
+            loop = asyncio.get_running_loop()
+            self.close_task = loop.create_task(self._close(), name="cua-repl-cleanup")
+            self.close_task.add_done_callback(self._observe_cleanup)
+        return self.close_task
 
     async def close(self):
-        self.request_close()
-        if self.close_task is None:
-            self.close_task = asyncio.create_task(self._close(), name="cua-repl-cleanup")
-        await asyncio.shield(self.close_task)
+        await asyncio.shield(self.start_close())

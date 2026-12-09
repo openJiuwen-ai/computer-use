@@ -60,8 +60,6 @@ _ACTION_LABELS = {
 }
 
 # The first line is all a collapsed card shows, so it names the actions.
-_LEAD_CN = "**cua_agent 将操作你的桌面"
-_LEAD_EN = "**cua_agent will control your desktop"
 
 _MESSAGE_CN = """\
 **cua_agent 将操作你的桌面：{actions}**
