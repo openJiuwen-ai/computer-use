@@ -370,6 +370,86 @@ import XCTest
         XCTAssertEqual(receipt.acceptedCount, 1)
     }
 
+    func testAddressedClickPositionsAfterActivityChangesItsPointerContext() async throws {
+        let sequence = try click()
+        var posted = [CGEventType]()
+        var receiverPoint = CGPoint.zero
+        var pointsAtButtons = [CGPoint]()
+        var preparations = 0
+        try await sequence.deliver(
+            check: { _, _ in },
+            post: { event, position in
+                posted.append(event.type)
+                if event.type == .mouseMoved { receiverPoint = position }
+                if event.type == .leftMouseDown || event.type == .leftMouseUp { pointsAtButtons.append(receiverPoint) }
+            }, canRelease: { true }, skipped: {}, onDispatch: {}, onPosted: {},
+            willPostPointerPreparation: { _ in },
+            preparePointerContext: {
+                preparations += 1
+                receiverPoint = CGPoint(x: 85, y: 76)
+            }, sleep: { _ in })
+
+        XCTAssertEqual(preparations, 1)
+        XCTAssertEqual(posted, [.mouseMoved, .leftMouseDown, .leftMouseUp])
+        XCTAssertEqual(pointsAtButtons, [point, point])
+    }
+
+    func testAddressedFirstPressRefreshesPositionOnlyAfterPhysicalMotion() async throws {
+        enum Motion { case none, changedPosition, samePosition }
+        let cases: [(Motion, Bool)] = [(.none, true), (.changedPosition, true), (.samePosition, true), (.samePosition, false)]
+        for (motion, prepareActivity) in cases {
+            let sequence = try click(count: 2)
+            var physical = CGPoint(x: 40, y: 60)
+            var motionCount: UInt32 = 0
+            var receiver = CGPoint.zero
+            var firstHoverPosted = false
+            var types = [CGEventType]()
+            let prepare: (() async throws -> Void)? = prepareActivity ? {} : nil
+            try await sequence.deliver(check: { _, held in
+                if !held && firstHoverPosted && motion != .none && !types.contains(.leftMouseDown) {
+                    if motion == .changedPosition { physical = CGPoint(x: 64, y: 83) }
+                    if motion == .samePosition { motionCount &+= 2 }
+                    receiver = physical
+                }
+            }, post: { event, position in
+                if event.type == .mouseMoved {
+                    firstHoverPosted = true
+                    receiver = position
+                }
+                if event.type == .leftMouseDown && !types.contains(.leftMouseDown) {
+                    XCTAssertEqual(receiver, self.point)
+                }
+                types.append(event.type)
+            }, canRelease: { true }, skipped: {}, onDispatch: {}, onPosted: {},
+                willPostPointerPreparation: { _ in }, preparePointerContext: prepare,
+                physicalPointer: { physical }, physicalMotion: { motionCount }, sleep: { _ in })
+            let positionCount = motion == .none ? 1 : 2
+            XCTAssertEqual(types, Array(repeating: .mouseMoved, count: positionCount)
+                + [.leftMouseDown, .leftMouseUp, .leftMouseDown, .leftMouseUp])
+        }
+    }
+
+    func testCapturedClickRefreshesTheReceiverHoverBeforePress() async throws {
+        let request = try NativePointerIntent(
+            unit: "pointer_sequence", kind: "click", parameters: ["x": point.x, "y": point.y], foreground: false)
+        let size = CGSize(width: 100, height: 80)
+        let sequence = try NativePointerEvents(
+            request: request, from: point, to: nil, viewport: size, source: Input.source(), windowID: windowID)
+        let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+        var hovered = CGPoint(x: 6, y: 8)
+        var consumed: CGPoint?
+        try await sequence.deliver(check: { _, _ in }, post: { event, position in
+            if event.type == .mouseMoved { hovered = position }
+            if event.type == .leftMouseDown { consumed = hovered }
+        }, canRelease: { true }, skipped: { XCTFail("missing paired release") },
+            onDispatch: { receipt.dispatch = "unknown" }, onPosted: receipt.recordAccepted,
+            willPostPointerPreparation: receipt.recordNonRepeatablePreparation,
+            beforeFirstInput: { _, positioned in XCTAssertTrue(positioned) })
+        XCTAssertEqual(consumed, point)
+        XCTAssertEqual(receipt.preparation, ["window-directed hover"])
+        XCTAssertEqual(receipt.acceptedCount, 1)
+    }
+
     private final class CancelledPopupClick: NativePopupPointerInput {
         let sequence: NativePointerEvents
         let releaseAvailable: Bool

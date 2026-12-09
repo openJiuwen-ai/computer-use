@@ -12,17 +12,41 @@ import XCTest
     func testProvenTabButtonCanUseItsPressForAnOrdinaryClick() {
         let group = AXUIElementCreateApplication(901)
         let eligible = NativeToggleClickPolicy.actionOffer(
-            offer, action: kAXPressAction, role: kAXRadioButtonRole, tabGroup: group)
+            offer, action: kAXPressAction, role: kAXRadioButtonRole, tabGroup: group, supportsFallback: true)
         XCTAssertEqual(eligible.admission, .ready)
+        XCTAssertFalse(eligible.fallbackOnly)
         XCTAssertEqual(eligible.actionRequirement, .tabGroup(group))
         XCTAssertNotEqual(eligible.actionRequirement, .tabGroup(AXUIElementCreateApplication(902)))
     }
 
-    func testOrdinaryRadioAndCheckboxStillNeedFullClickDelivery() {
-        let radio = NativeToggleClickPolicy.actionOffer(offer, action: kAXPressAction, role: kAXRadioButtonRole)
-        XCTAssertEqual(radio.admission, .insufficientEvidence)
-        let checkbox = NativeToggleClickPolicy.actionOffer(offer, action: kAXPressAction, role: kAXCheckBoxRole)
+    func testOrdinaryRadioAndCheckboxKeepTheirDeclaredPressAvailableForClickFallback() {
+        let radio = NativeToggleClickPolicy.actionOffer(
+            offer, action: kAXPressAction, role: kAXRadioButtonRole, supportsFallback: true)
+        XCTAssertEqual(radio.admission, .ready)
+        XCTAssertTrue(radio.fallbackOnly)
+        let checkbox = NativeToggleClickPolicy.actionOffer(
+            offer, action: kAXPressAction, role: kAXCheckBoxRole, supportsFallback: true)
+        XCTAssertEqual(checkbox.admission, .ready)
+        XCTAssertTrue(checkbox.fallbackOnly)
+    }
+
+    func testUnavailableAndUnrelatedPressOffersKeepTheirExistingAdmission() {
+        let disabled = NativeClickContract(
+            routeFamily: "macos.axAction.AXPress", delivery: .objectAction, admission: .unavailable,
+            reason: "disabled", preparationOptions: [])
+        XCTAssertEqual(NativeToggleClickPolicy.actionOffer(
+            disabled, action: kAXPressAction, role: kAXCheckBoxRole, supportsFallback: true), disabled)
+        XCTAssertEqual(NativeToggleClickPolicy.actionOffer(
+            offer, action: kAXShowMenuAction, role: kAXCheckBoxRole, supportsFallback: true), offer)
+        XCTAssertEqual(NativeToggleClickPolicy.actionOffer(
+            offer, action: kAXPressAction, role: kAXButtonRole, supportsFallback: true), offer)
+    }
+
+    func testContractWithoutFallbackPriorityCannotAdvertiseThePressAsPrimary() {
+        let checkbox = NativeToggleClickPolicy.actionOffer(
+            offer, action: kAXPressAction, role: kAXCheckBoxRole, supportsFallback: false)
         XCTAssertEqual(checkbox.admission, .insufficientEvidence)
+        XCTAssertFalse(checkbox.fallbackOnly)
     }
 
     func testGroupsTabMembershipAndNativeTabSubroleAreIndependentEvidence() {

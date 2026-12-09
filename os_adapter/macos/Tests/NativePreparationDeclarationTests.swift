@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import ApplicationServices
 import XCTest
 @testable import ComputerUseDriver
 
@@ -54,5 +55,28 @@ final class NativePreparationDeclarationTests: XCTestCase {
         let unresolved = NativeReadiness([("geometry", "unknown")]).awaitingReceiver()
         XCTAssertFalse(unresolved.preparationAllowed)
         XCTAssertEqual(unresolved.pending, ["geometry", "receiver"])
+    }
+
+    @MainActor func testContextualReplacementPublishesItsOriginalEditorPreparation() throws {
+        let target = try NativeTarget(["session": "session", "instance": "app", "rootWindow": "window",
+            "surface": "scope", "node": "editor", "capture": NSNull()]).wire
+        let intent = try NativeIntent(["kind": "replace", "parameters": ["text": "new value"]], mode: "write")
+        let scope = NativeInputQueryScope(binding: (target, [], "editor"),
+            selection: NativeSelectionBasis(access: NativeApplicationAccess()), scope: "scope")
+        let entry = NativeKeyboardTextEntry(role: kAXTextFieldRole, subrole: nil)
+        for (negotiated, contextual, supported) in [(true, true, true), (true, false, true), (false, true, true), (true, true, false)] {
+            let op = NativeOperation(timeoutMs: 1000, writable: true, intent: intent, target: target,
+                intentEvidence: negotiated, release: {}, cancelActive: {})
+            let declarations = NativePrimitiveDeclarations(previous: [], op: op, query: scope, within: [],
+                actuator: nil, receiver: nil, basis: [])
+            declarations.declare(.keyboard(.replace, .keyboardSelectAll(entry, contextualValue: contextual)),
+                supported: supported, enabled: true) { _ in
+                NativeReadiness([("receiver", "unknown")], preparationOptions: [.background])
+            }
+            let offer = try XCTUnwrap(declarations.primitives.first)
+            XCTAssertEqual(offer["textRoute"] as? String, negotiated && contextual && supported ? "contextualReplacement" : nil)
+            XCTAssertEqual(offer["preparationOptions"] as? [String], supported ? ["background"] : [])
+            XCTAssertEqual(offer["readiness"] as? String, "unknown")
+        }
     }
 }

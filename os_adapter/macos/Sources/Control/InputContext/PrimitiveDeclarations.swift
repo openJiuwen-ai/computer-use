@@ -144,6 +144,9 @@ import ApplicationServices
             keyboardInsertion != nil || replacement?.keyboardEntry != nil
         {
             wire["keyboardEditing"] = kind.rawValue
+            if op.intentEvidence, supported, kind == .replace, case .keyboardSelectAll(_, contextualValue: true) = replacement {
+                wire["textRoute"] = "contextualReplacement"
+            }
         }
         primitives.append(wire)
     }
@@ -162,6 +165,7 @@ import ApplicationServices
         let prior = previous.first {
             $0.node == binding.node && $0.within == within && $0.actuator == actuator && $0.receiver == receiver
                 && $0.unit == unit && $0.click?.routeFamily == sampled.routeFamily
+                && $0.click?.fallbackOnly == sampled.fallbackOnly
                 && $0.click?.pointerRequirement == sampled.pointerRequirement
                 && $0.click?.requiresForegroundGeometry == sampled.requiresForegroundGeometry
                 && $0.click?.coveringSibling == sampled.coveringSibling
@@ -183,7 +187,7 @@ import ApplicationServices
                 if case .selection = unit {
                     equivalence = "elementClick"
                 } else if ordinaryElementClick || offer == .presentedPopupPress {
-                    equivalence = "elementClick"
+                    equivalence = offer.fallbackOnly ? "fallbackOnly" : "elementClick"
                 }
             }
         }

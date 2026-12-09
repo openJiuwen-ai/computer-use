@@ -6,6 +6,7 @@ import ApplicationServices
 struct NativeUnitBoundary {
     typealias Dispatch = @MainActor (_ finalReceiverCheck: @MainActor () throws -> Void) throws -> Void
     let checkConditions: @MainActor () throws -> Void
+    var checkInitialConditions: (@MainActor () throws -> Void)? = nil
     /// Parent route supplies only this dispatch's explicit scope query.
     var keyboardDispatchCheck:
         @MainActor (@escaping @MainActor () throws -> [String]) -> (@MainActor () throws -> Void) = { _ in
@@ -39,6 +40,7 @@ struct NativeUnitBoundary {
             try RequestDiagnostics.checkCancellation()
         }
         let sampleScope: @MainActor () throws -> [String]
+        var checkInitialConditions: (@MainActor () throws -> Void)?
         if let popup = op.presentedPopupPress {
             sampleScope = {
                 try popup.requireCurrent(bound)
@@ -52,6 +54,11 @@ struct NativeUnitBoundary {
             let addressedAction: Bool
             if case .action = contract.unit { addressedAction = true } else { addressedAction = false }
             sampleScope = { try access.scopes.inputBinding(bound, input: true, addressedAction: addressedAction).blocked }
+            if op.clickContract != nil, case .pointer(.click) = contract.unit, bound["capture"] is String {
+                // Resolution just sampled this exact image scope on the same
+                // actor. Preparation and packet delivery still sample it live.
+                checkInitialConditions = { try checkBoundaryScope { resolved.binding.blocked } }
+            }
         }
         let checkBoundary: @MainActor () throws -> Void = { try checkBoundaryScope(sampleScope) }
         let checkSelection: @MainActor () throws -> Void = {
@@ -76,7 +83,8 @@ struct NativeUnitBoundary {
             try markDispatch {}
         }
         return NativeUnitBoundary(
-            checkConditions: checkBoundary, keyboardDispatchCheck: { sample in { try checkBoundaryScope(sample) } },
+            checkConditions: checkBoundary, checkInitialConditions: checkInitialConditions,
+            keyboardDispatchCheck: { sample in { try checkBoundaryScope(sample) } },
             checkSelection: checkSelection, markDispatchCheckingReceiver: markDispatch,
             beforeDispatch: beforeDispatch, checkHeldCapturedDrag: {
                 try checkBoundaryScope { try access.captures.inputScope(bound, continuingDrag: true).blocked }

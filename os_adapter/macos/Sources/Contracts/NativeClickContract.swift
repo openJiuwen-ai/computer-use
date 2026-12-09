@@ -42,6 +42,7 @@ struct NativeClickContract: Equatable {
     var clippedLeaf: NativeClickClippedLeaf? = nil
     var coveringSibling: CGWindowID? = nil
     var actionRequirement: ActionRequirement? = nil
+    var fallbackOnly = false
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var textGroupPoint: NativeTextGroupPoint? = nil
     var readsSystemCursor = false
@@ -93,6 +94,7 @@ struct NativeClickContract: Equatable {
         return coordinateMatches && comboMatches && popupMatches && lhs.clippedLeaf == rhs.clippedLeaf
             && lhs.coveringSibling == rhs.coveringSibling
             && lhs.actionRequirement == rhs.actionRequirement
+            && lhs.fallbackOnly == rhs.fallbackOnly
             && lhs.routeFamily == rhs.routeFamily && lhs.delivery == rhs.delivery
             && lhs.admission == rhs.admission && lhs.reason == rhs.reason
             && lhs.preparationOptions == rhs.preparationOptions

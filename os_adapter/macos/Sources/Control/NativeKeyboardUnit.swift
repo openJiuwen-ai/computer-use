@@ -106,6 +106,8 @@ import ApplicationServices
         localScope: (@MainActor (AXUIElement, AXUIElement, AXUIElement) throws
             -> NativeKeyboardInterpreterEvidence.LocalScopeFacts?)? = nil,
         textEditor: @MainActor (AXUIElement) -> Bool = { NativeKeyboardTextEntry.read($0)?.isPlainTextControl == true },
+        backgroundEditingHost: @MainActor (AXUIElement, AXUIElement, pid_t) -> Bool =
+            NativeKeyboardDeliveryProposal.isElectronEditingHost,
         layoutPlan: @MainActor (String) -> Input.LayoutText? = { Input.LayoutText.plan($0) },
         read: @MainActor (AXUIElement?, AXUIElement, pid_t, NativeKeyboardInterpreterEvidence.Policy) throws
             -> NativeKeyboardDeliveryProposal = NativeKeyboardDeliveryProposal.read
@@ -164,6 +166,12 @@ import ApplicationServices
                 state.focus.map({ CFEqual($0, editor) }) == true {
                 return .init(interpreter: interpreter, qualifiedLocalEditor: editor)
             }
+            // Keep the insertion bound to the renderer's own focused editing host.
+            // Preparation can establish focus; delivery checks the live caret before every down.
+            if kind == .insert, !state.foreground, receiverRelation == nil, cellEditor == nil,
+                let area = interpreter.area, backgroundEditingHost(editor, area, application.processIdentifier) {
+                return .init(interpreter: interpreter, qualifiedLocalEditor: editor, unicodeClient: .localEditingHost)
+            }
             // Other Unicode interpreters can route through the system's active
             // text input client. Bind those downs to the foreground recipient.
             guard state.foreground, state.scopeRoute == "yes",
@@ -171,7 +179,7 @@ import ApplicationServices
                 return .init(interpreter: interpreter, layoutRefusal:
                     "The active layout cannot type the complete text into the addressed background editor.")
             }
-            return .init(interpreter: interpreter, qualifiedLocalEditor: editor, requiresForegroundTextClient: true)
+            return .init(interpreter: interpreter, qualifiedLocalEditor: editor, unicodeClient: .foreground)
         }
         return .init(interpreter: interpreter)
     }
@@ -310,12 +318,20 @@ import ApplicationServices
                 }
                 recipient.requiresForegroundTextClient = true
             }
-            if originalAddressedElement, let area = proposal?.interpreter.area,
+            let originalWindow = state.window ?? window
+            let ready: (@MainActor () throws -> Bool)?
+            if proposal?.unicodeClient == .localEditingHost {
+                ready = { [application] in
+                    let root = AXUIElementCreateApplication(application.processIdentifier)
+                    return try NativeChromiumRangeReplacement.ownsFocusedSelection(
+                        element: editor, window: originalWindow, root: root)
+                        && AXAccess.read(editor, kAXFocusedAttribute).value as? Bool == true
+                        && AXAccess.read(root, kAXFrontmostAttribute).value as? Bool == true
+                }
+            } else if originalAddressedElement, let area = proposal?.interpreter.area,
                 NativeProviderTextValueEvidence.nodeID(AXAccess.read(editor, "ChromeAXNodeId").value as? String) != nil,
                 NativeProviderTextValueEvidence.nodeID(AXAccess.read(area, "ChromeAXNodeId").value as? String) != nil {
-                let ready: @MainActor () throws -> Bool
                 if recipient.requiresForegroundTextClient {
-                    let originalWindow = state.window ?? window
                     ready = { [application] in
                         try NativeChromiumRangeReplacement.ready(element: editor, window: originalWindow, application: application)
                     }
@@ -324,6 +340,8 @@ import ApplicationServices
                     // descendant of another host can still legitimately own it.
                     ready = { NativeChromiumRangeReplacement.documentSelectionOwnership(editor) != false }
                 }
+            } else { ready = nil }
+            if let ready {
                 guard try ready() else {
                     throw NativeRouteUnavailable(description: "the original field does not own the document's text input client")
                 }
