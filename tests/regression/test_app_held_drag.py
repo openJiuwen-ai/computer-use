@@ -4,10 +4,8 @@
 
 import asyncio
 import hashlib
-import json
 from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,9 +17,9 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.app_drag import APP_DRAG_CAPABILITIES, AppDragInputPipeline
 from computer_use.interaction.requests import AppDragInput
 from computer_use.native.contracts import Binding, HostPolicy, Intent
-from computer_use.native.transport import ConnectionPort, decode_step_result
+from computer_use.native.transport import ConnectionPort
 from computer_use.protocol.drag import decode_drag_state
-from computer_use.protocol.execution import decode_begin, decode_execution_result, decode_unit_command
+from computer_use.protocol.execution import decode_begin, decode_unit_command
 from computer_use.session import events, operations
 from computer_use.session.results import action_result
 
@@ -357,52 +355,63 @@ def test_app_held_move_can_use_transparent_pixels_inside_pressed_window(image_sc
         asyncio.run(AppDragScope.create(app._controller, app, (12, 15), 7))
 
 
-def test_app_native_confirmed_noop_release_preserves_terminal_receipt(tmp_path):
-    capabilities = (*APP_DRAG_CAPABILITIES, "nativeBoundContracts", "desktopCoordination",
-                    "nativeUnitReadinessV2", "nativeWindowScope")
-    connection = PrimitiveConnection(tmp_path / "wire.jsonl", global_input=False,
-                                     extra_capabilities=capabilities, dispatch="notDispatched", confirmation="confirmed")
-    port = ConnectionPort(connection, HostPolicy(allow_global_input=False))
-    controller = SimpleNamespace(port=port, _action_result=action_result)
-    request = AppDragInput(None, Intent("drag_end", {"gestureId": "one"}),
-                           Binding("session", "app", "window", "surface"))
-    result = connection.run(AppDragInputPipeline(controller).arun(request))
-    assert result.status == "verified"
-    assert result.impact["attempts"][0]["dispatch"] == "notDispatched"
-    assert [method for method, _ in connection.requests] == ["begin", "execute", "finish"]
-
-
-@pytest.mark.parametrize("case,dispatch,confirmation", [
-    ("recipient_alive", "dispatched", "unavailable"),
-    ("recipient_exited", "notDispatched", "confirmed"),
+@pytest.mark.parametrize("dispatch,confirmation,status", [
+    pytest.param("dispatched", "unavailable", "dispatched", id="recipient_alive"),
+    pytest.param("notDispatched", "confirmed", "verified", id="recipient_exited"),
 ])
-def test_recorded_app_release_wire_preserves_posted_vs_unavailable_recipient(case, dispatch, confirmation):
-    """Project real macOS MCP request/returns through the unchanged strict decoders.
+def test_app_release_preserves_dispatch_effects_and_terminal_state(tmp_path, monkeypatch, dispatch, confirmation, status):
+    """Exercise App release through the same synthetic driver as global input."""
+    capabilities = (*APP_DRAG_CAPABILITIES, "nativeBoundContracts", "desktopCoordination",
+                    "nativeUnitReadinessV2", "nativeWindowScope", "nativeHeldDragStateV1")
+    effects = [] if dispatch == "notDispatched" else [{
+        "stage": "cleanup", "device": "mouse", "transport": "process",
+        "mechanism": "CGEvent.postToPid", "state": "invoked",
+    }]
+    impact = {"coverage": "complete", "effects": effects, "foregroundChanged": "no",
+              "clipboardRestoration": "notUsed", "foregroundRestoration": "notUsed", "omittedEffects": 0}
+    gesture_id = "00000000-0000-4000-8000-000000000001"
+    terminal = {"scope": "app", "releaseDispatch": dispatch, "state": "released", "remainingMs": 0,
+                "timeoutMs": 30000, "endReason": "explicit_release", "position": {"x": 348, "y": 253},
+                "sampledAtUptimeMs": 1234}
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl", global_input=False,
+                                     extra_capabilities=capabilities, dispatch=dispatch, confirmation=confirmation,
+                                     impact=impact, drag_state=terminal)
+    port = ConnectionPort(connection, HostPolicy(allow_global_input=False))
+    execute = port.execute_app_drag
+    steps = []
 
-    The fixture replaces machine session/window/operation identities only. A
-    closed native pair is not evidence that mouse-up reached a vanished owner.
-    The native operation's pre-dispatch barrier is covered by its Swift test.
-    """
-    path = Path(__file__).parents[1] / "fixtures" / "recorded" / "app-drag-release.json"
-    records = json.loads(path.read_text(encoding="utf-8"))[case]
-    assert [record["method"] for record in records] == ["begin", "execute", "finish", "dragState"]
-    begin = decode_begin(records[0]["params"])
+    async def record_step(*args):
+        step = await execute(*args)
+        steps.append(step)
+        return step
+
+    monkeypatch.setattr(port, "execute_app_drag", record_step)
+    controller = SimpleNamespace(port=port, _action_result=action_result)
+    request = AppDragInput(None, Intent("drag_end", {"gestureId": gesture_id}),
+                           Binding("session", "app", "window", "surface"))
+
+    async def release_and_sample():
+        result = await AppDragInputPipeline(controller).arun(request)
+        return result, await port.drag_state(gesture_id)
+
+    result, state = connection.run(release_and_sample())
+    step, = steps
+    assert step.confirmation.value == confirmation
+    assert step.error_code is None and step.retry_reason is None
+    assert result.status == status
+    attempt = result.impact["attempts"][0]
+    assert attempt["dispatch"] == dispatch and attempt["cleanup"] == "complete"
+    assert attempt["route"] == "app_drag" and attempt["declared_global_input"] == "no"
+    actual = attempt["actual"]
+    assert actual["coverage"] == "complete" and actual["omitted_effects"] == 0
+    assert actual["foreground_changed"] == "no"
+    assert [dict(effect) for effect in actual["effects"]] == effects
+    assert state == {**terminal, "gestureId": gesture_id}
+    records = connection.requests
+    assert [method for method, _ in records] == ["begin", "execute", "finish", "dragState"]
+    begin = decode_begin(records[0][1])
     assert begin["intent"]["kind"] == "drag_end" and not begin["intent"]["globalInput"]
     assert begin["target"]["capture"] is None and begin["target"]["node"] is None
-    command = decode_unit_command(records[1]["params"]["command"])
+    command = decode_unit_command(records[1][1]["command"])
     assert command["kind"] == "app_drag" and not command["foreground"]
     assert command["target"] == begin["target"]
-    decoded = [decode_execution_result(record["method"], record["result"]) for record in records]
-    step = decode_step_result(decoded[1], platform="macos")
-    assert step.dispatch.value == dispatch and step.confirmation.value == confirmation
-    assert step.cleanup.value == "complete" and step.error_code is None and step.retry_reason is None
-    assert step.impact.coverage == "complete" and step.impact.omitted_effects == 0
-    assert step.impact.foreground_changed.value == "no"
-    effects = [(effect.stage, effect.transport, effect.mechanism, effect.state) for effect in step.impact.effects]
-    assert effects == ([] if case == "recipient_exited" else [
-        ("cleanup", "process", "CGEvent.postToPid", "invoked"),
-    ])
-    assert decoded[2]["cleanup"] == "complete"
-    state = decoded[3]
-    assert state["scope"] == "app" and state["state"] == "released" and state["remainingMs"] == 0
-    assert state["releaseDispatch"] == dispatch and state["endReason"] == "explicit_release"
