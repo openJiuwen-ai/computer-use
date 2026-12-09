@@ -142,8 +142,9 @@ async def finish_window_transition(reader, ui, request, batch, source):
             directory.get("focusedWindow") == principal
             and current_identity == WindowIdentity(target.root_window, target.surface, target.instance)
         )
+        observed_context = related is not None or exact_focused_member
         # pylint: disable-next=protected-access
-        if principal_error is None and (related is not None or ui._anchor is not None or exact_focused_member):
+        if principal_error is None and (observed_context or ui._anchor is not None):
             # pylint: disable-next=protected-access
             ui._context = principal
             # pylint: disable-next=protected-access

@@ -191,11 +191,12 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                     related is not None and part.target.session == related.original.session
                     and part.identity == current_identity == related.original_window
                 )
-                exact_scope = (
-                    part.identity == current_identity and window_context.scope_confirmed
-                    and part.identity == WindowIdentity(part.target.root_window, part.target.surface, part.target.instance)
+                target_identity = WindowIdentity(
+                    part.target.root_window, part.target.surface, part.target.instance
                 )
-                if exact_scope and (related is None or same_action_window) and directory.get("focusedWindow") == key:
+                exact_scope = window_context.scope_confirmed and part.identity == current_identity == target_identity
+                accepts_focus = related is None or same_action_window
+                if exact_scope and accepts_focus and directory.get("focusedWindow") == key:
                     focus = window_focus_summary(part.target, prepared, ref)
                     if focus is not None:
                         lines.append(focus)
