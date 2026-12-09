@@ -43,6 +43,8 @@ def click(monkeypatch):
     )
     state = SimpleNamespace(
         bounds=SimpleNamespace(x=0, y=0, width=100, height=20),
+        bounds_error=None,
+        provider_overrides={},
         target_exists=True,
         sibling_bounds=None,
         sibling_contains=lambda point: True,
@@ -108,10 +110,15 @@ def click(monkeypatch):
         return "A", states, ["Component"], "push button", True
 
     def provider_call(interface, method, obj, *args):
+        override = state.provider_overrides.get((interface, method, obj))
+        if override is not None:
+            return override(*args)
         if method == "scroll_to":
             state.scroll_calls.append((obj, args))
             return state.on_scroll()
         if method == "get_extents":
+            if obj == "A" and state.bounds_error is not None:
+                raise state.bounds_error
             return state.bounds if obj == "A" else state.sibling_bounds
         if method == "contains":
             return state.sibling_contains(args[:2])
@@ -206,6 +213,127 @@ def test_fully_covered_element_has_no_ready_click(click):
     assert run() == "insufficientEvidence"
     assert state.events == []
     assert len(state.sampled) <= 9
+
+
+@pytest.mark.parametrize("bounds", [None, SimpleNamespace(x=0, y=0, width=0, height=20)])
+def test_click_offer_preserves_the_actual_missing_or_invalid_geometry_reason(click, bounds):
+    state, run = click
+    state.bounds = bounds
+    assert run() == "insufficientEvidence"
+    expected = "no native bounds" if bounds is None else "invalid pointer bounds"
+    assert expected in state.offer["reason"]
+    assert "input_unavailable" in state.offer["reason"]
+    assert state.events == []
+
+
+def test_click_offer_preserves_provider_geometry_failure_without_claiming_hit_mismatch(click):
+    state, run = click
+    state.bounds_error = RuntimeError("AT-SPI bounds query failed")
+    assert run() == "insufficientEvidence"
+    assert "AT-SPI bounds query failed" in state.offer["reason"]
+    assert "provider_error" in state.offer["reason"]
+    assert "hit_mismatch" not in state.offer["reason"]
+    assert state.events == []
+
+
+def test_click_offer_distinguishes_a_different_hit_from_missing_geometry(click):
+    state, run = click
+    state.accessible_at = lambda _point: "B"
+    assert run() == "insufficientEvidence"
+    assert "hit_mismatch" in state.offer["reason"]
+    assert "different accessible object" in state.offer["reason"]
+    assert "no native bounds" not in state.offer["reason"]
+    assert state.events == []
+
+
+def selected_branch_scene(state):
+    """Observed Gedit shape: notebook stops; its selected page exposes the body."""
+    state.selected_page = "page"
+    state.accessible_at = lambda _point: "tabs"
+    state.receiver_at = lambda _point: "A"
+    overrides = state.provider_overrides
+    overrides.update({
+        ("Accessible", "get_interfaces", "tabs"): lambda: ["Component", "Selection"],
+        ("Component", "get_accessible_at_point", "tabs"): lambda *_: None,
+        ("Component", "get_accessible_at_point", "page"): lambda *_: "body",
+        ("Component", "get_accessible_at_point", "body"): lambda *_: "A",
+        ("Component", "get_accessible_at_point", "A"): lambda *_: None,
+        ("Component", "get_extents", "page"): lambda *_: SimpleNamespace(x=-1, y=-1, width=-1, height=-1),
+        ("Selection", "get_n_selected_children", "tabs"): lambda: 1,
+        ("Selection", "get_selected_child", "tabs"): lambda _index: state.selected_page,
+        ("Accessible", "get_child_count", "tabs"): lambda: 1,
+        ("Accessible", "get_child_count", "body"): lambda: 1,
+    })
+    for child, parent in (("A", "body"), ("body", "page"), ("page", "tabs"), ("tabs", "root")):
+        overrides["Accessible", "get_parent", child] = lambda parent=parent: parent
+
+
+def test_selected_branch_resumes_native_hit_without_using_invalid_page_bounds(click):
+    state, run = click
+    selected_branch_scene(state)
+    assert run() is None
+    assert state.offer["admission"] == "ready"
+    assert state.events == [("move", (50, 10)), ("down", "w", "A"), ("up", "w", "A")]
+
+
+@pytest.mark.parametrize("change", ["other_page", "body_hits_other_control", "no_selection_interface"])
+def test_coarse_hit_does_not_authorize_a_conflicting_or_unconfirmed_branch(click, change):
+    state, run = click
+    selected_branch_scene(state)
+    if change == "other_page":
+        state.selected_page = "other-page"
+    elif change == "body_hits_other_control":
+        state.provider_overrides["Component", "get_accessible_at_point", "body"] = lambda *_: "B"
+    else:
+        state.provider_overrides["Accessible", "get_interfaces", "tabs"] = lambda: ["Component"]
+    assert run() == "insufficientEvidence"
+    assert state.events == []
+
+
+def test_selected_page_change_after_motion_prevents_button_dispatch(click):
+    state, run = click
+    selected_branch_scene(state)
+    state.hover = lambda: setattr(state, "selected_page", "other-page")
+    assert run() is not None
+    assert state.offer["admission"] == "ready"
+    assert state.events == [("move", (50, 10))]
+
+
+def test_selected_page_change_during_hit_query_does_not_publish_a_ready_offer(click):
+    state, run = click
+    selected_branch_scene(state)
+
+    def change_page(*_):
+        state.selected_page = "other-page"
+        return "A"
+
+    state.provider_overrides["Component", "get_accessible_at_point", "body"] = change_page
+    assert run() == "insufficientEvidence"
+    assert state.selected_page == "other-page"
+    assert state.events == []
+
+
+def test_selected_branch_covered_after_motion_prevents_button_dispatch(click):
+    state, run = click
+    selected_branch_scene(state)
+
+    def cover():
+        state.provider_overrides["Component", "get_accessible_at_point", "body"] = lambda *_: "B"
+
+    state.hover = cover
+    assert run() is not None
+    assert state.offer["admission"] == "ready"
+    assert state.events == [("move", (50, 10))]
+
+
+def test_selected_branch_does_not_bypass_an_observed_overlapping_sibling(click):
+    state, run = click
+    selected_branch_scene(state)
+    state.sibling_bounds = state.bounds
+    state.provider_overrides["Accessible", "get_child_count", "tabs"] = lambda: 2
+    state.provider_overrides["Accessible", "get_child_at_index", "tabs"] = lambda index: ("page", "B")[index]
+    assert run() == "insufficientEvidence"
+    assert state.events == []
 
 
 def test_reveal_scrolls_original_offscreen_element_once_and_clicks_new_geometry(click):

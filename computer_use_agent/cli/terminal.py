@@ -42,17 +42,20 @@ class Terminal:
                 self.line(json.dumps(arguments, ensure_ascii=False, indent=2), style="dim")
         elif kind == "tool_result":
             result = data["result"]
-            failed = result.get("isError", False)
+            failed = result.get("isError", False) or result.get("success") is False
             self.line(
                 f"  {'执行返回错误' if failed else '执行返回'} · {time.monotonic() - self.started:.1f}s",
                 style="red" if failed else "dim",
             )
             if self.debug or failed:
-                for block in result.get("content", []):
-                    if block.get("type") == "text":
-                        self.line(block["text"], style="dim")
-                    elif block.get("type") == "image":
-                        self.line("[截图已交付模型并保存到运行记录]", style="dim")
+                if "route" in result:
+                    self.line(json.dumps(result["route"], ensure_ascii=False, indent=2), style="dim")
+                else:
+                    for block in result.get("content", []):
+                        if block.get("type") == "text":
+                            self.line(block["text"], style="dim")
+                        elif block.get("type") == "image":
+                            self.line("[截图已交付模型并保存到运行记录]", style="dim")
         elif kind in ("tool_error", "tool_cancelled"):
             self.line(data.get("error", "操作已取消；之前的输入可能已发送。"), style="yellow")
         elif kind == "desktop_check":

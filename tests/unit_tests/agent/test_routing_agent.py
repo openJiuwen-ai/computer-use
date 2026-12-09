@@ -32,7 +32,7 @@ def test_route_task_tool_executes_registered_cli_path(tmp_path):
         output = asyncio.run(_tool("route_task", toolkit).invoke({"task": "say hello"}))
         assert output.success
         assert "hello-route" in output.data["content"]
-        assert output.data["route"]["chosen"] == "test.echo"
+        assert output.data["route"]["selection"] == {"id": "test.echo", "kind": "cli"}
         snapshot = toolkit.routing.store.snapshot("test.echo", PathKind.CLI)
         assert snapshot.attempts == 1
         assert snapshot.successes == 1
@@ -117,7 +117,8 @@ def test_metrics_file_override_wins_over_workspace(tmp_path):
         asyncio.run(toolkit.close())
 
 
-def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path):
+@pytest.mark.parametrize("exit_code,expected_success", [(0, True), (2, False), (0, None)])
+def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path, exit_code, expected_success):
     route_call = {
         "role": "assistant",
         "content": None,
@@ -132,7 +133,7 @@ def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path):
             }
         ],
     }
-    server = model_server([route_call, answer("已完成：通过 CLI 路径输出 hello-route。")])
+    server = model_server([route_call, answer("已收到 CLI 执行结果。")])
     events = []
     attempts = []
 
@@ -142,7 +143,14 @@ def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path):
             config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
             on_event=lambda kind, data: events.append((kind, data)),
         ) as agent:
-            agent.toolkit.routing.registry.register(echo_path())
+            agent.toolkit.routing.registry.register(
+                make_cli(
+                    "test.echo",
+                    (sys.executable, "-c", f"print('hello-route'); raise SystemExit({exit_code})"),
+                    intent="say hello",
+                    verify_spec=VerifySpec(kind="exit_code", expect=0) if expected_success is not None else None,
+                )
+            )
             session = create_agent_session(card=agent.card)
             await agent.invoke({"query": "Say hello please"}, session=session)
             attempts.append(agent.toolkit.routing.store.snapshot("test.echo", PathKind.CLI).attempts)
@@ -152,6 +160,15 @@ def test_agent_routes_task_end_to_end_without_mcp(model_server, tmp_path):
     contents = [json.dumps(data, ensure_ascii=False) for kind, data in events if kind == "tool_result"]
     assert any("hello-route" in content for content in contents)
     assert attempts == [1]
+    journal = next(data["result"] for kind, data in events if kind == "tool_result" and data["name"] == "route_task")
+    message = next(
+        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
+    )
+    assert json.loads(message["content"]) == journal["route"]
+    assert "diagnostics" not in message["content"] and "breakdown" not in message["content"]
+    assert journal["success"] is True and journal["route"]["outcome"]["success"] is expected_success
+    expected_action = "done" if expected_success is True else "replan" if expected_success is False else "observe"
+    assert json.loads(message["content"])["next"]["action"] == expected_action
 
 
 def test_agent_refusal_is_reported_to_model(model_server, tmp_path):
@@ -201,8 +218,52 @@ def test_agent_refusal_is_reported_to_model(model_server, tmp_path):
     asyncio.run(run())
     assert not server.replies
     contents = [json.dumps(data, ensure_ascii=False) for kind, data in events if kind == "tool_result"]
-    assert any("decision: refuse" in content for content in contents)
+    results = [data["result"] for kind, data in events if kind == "tool_result"]
+    assert any(result["route"]["decision"] == "refuse" for result in results)
     assert all("gone" not in content for content in contents)  # destructive path never ran
+    message = next(
+        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
+    )
+    assert json.loads(message["content"]) == results[0]["route"]
+    assert results[0]["success"] is True and results[0]["route"]["outcome"]["success"] is None
+
+
+def test_agent_routing_exception_preserves_unknown_effect_in_model_and_journal(model_server, tmp_path, monkeypatch):
+    route_call = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call_route",
+                "type": "function",
+                "function": {"name": "route_task", "arguments": json.dumps({"task": "say hello"})},
+            }
+        ],
+    }
+    server = model_server([route_call, answer("路由异常，需要先观察已有状态。")])
+    events = []
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("test routing exception")
+
+    async def run():
+        async with create_agent(
+            server.model(),
+            config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
+            on_event=lambda kind, data: events.append((kind, data)),
+        ) as agent:
+            monkeypatch.setattr(agent.toolkit.routing, "route", fail)
+            await agent.invoke({"query": "Say hello please"}, session=create_agent_session(card=agent.card))
+
+    asyncio.run(run())
+    journal = next(data["result"] for kind, data in events if kind == "tool_result" and data["name"] == "route_task")
+    message = next(
+        message for request in reversed(server.requests) for message in request["messages"] if message["role"] == "tool"
+    )
+    assert json.loads(message["content"]) == journal["route"]
+    assert journal["success"] is False and journal["error"] == "test routing exception"
+    assert journal["route"]["routing_status"] == "error"
+    assert journal["route"]["outcome"] == {"success": None, "dispatched": None, "executions": []}
 
 
 def test_gui_disturbance_cost_charges_only_desktop_interference():

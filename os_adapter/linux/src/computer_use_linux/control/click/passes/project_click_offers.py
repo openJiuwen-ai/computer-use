@@ -42,6 +42,9 @@ def project_click_offers(operation, result):
                 "insufficientEvidence",
                 "The selected mechanism lacks current geometry or target evidence.",
             )
+            failure = contract.get("pointerFailure")
+            if not action and failure is not None:
+                reason += f" {failure['code']}: {failure['detail']}"
         offer = dict(
             routeFamily="linux.atspi.action" if action else "linux.x11.xtest",
             interaction="semantic" if action else "pointer",

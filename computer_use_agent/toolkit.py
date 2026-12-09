@@ -4,6 +4,7 @@
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
 
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
@@ -30,10 +31,9 @@ from .routing import (
     RouterConfig,
     RoutingPolicy,
     ScoreWeights,
-    render_plan,
 )
 from .routing.executors import CodeOutcome
-from .routing.paths import ExecutionStatus
+from .routing.paths import ExecutionStatus, Verdict
 
 
 def _meta_receipts(raw):
@@ -82,7 +82,9 @@ route. It executes the chosen registered path itself and reports the outcome. If
 no GUI task has been executed; continue with computer_use. If the decision is refuse, explain the reason and ask
 the user instead of forcing operations. Pass subtasks to split the task into independently routed subtasks.
 Pass choose to execute a specific path id from the returned candidate list (eligibility rules still apply).
-Never retry a route whose effect is unknown."""
+The result is JSON: selection identifies the chosen path, outcome records task success and dispatch, and
+next gives the follow-up action/tool. routing_status=completed means routing returned normally, not that the
+task succeeded. outcome.success=null means unknown or unexecuted. Never retry an unknown effect blindly."""
 
 
 class DesktopTool(Tool):
@@ -241,7 +243,15 @@ class ComputerUseToolkit:
             output = await self.route_task(inputs)
             self.emit(
                 "tool_result",
-                {"name": name, "result": {"success": output.success, "content": output.data.get("content", "")}},
+                {
+                    "name": name,
+                    "result": {
+                        "success": output.success,
+                        "route": output.data["route"],
+                        "diagnostics": output.data["diagnostics"],
+                        "error": output.error,
+                    },
+                },
             )
             return output
         self.emit("tool_call", {"name": name, "arguments": inputs})
@@ -337,41 +347,34 @@ class ComputerUseToolkit:
     async def route_task(self, inputs):
         router = self.routing
         task = str(inputs.get("task") or "")
+        result = None
+        status, error = "completed", None
         if router is None:
-            return ToolOutput(success=False, data={"content": "Routing is disabled."}, error="routing disabled")
-        subtasks = inputs.get("subtasks")
-        if subtasks is not None:
-            subtasks = [str(item) for item in subtasks]
-        try:
-            result = await router.route(
-                task,
-                app=inputs.get("app"),
-                arguments=inputs.get("arguments"),
-                subtasks=subtasks,
-                choose=inputs.get("choose"),
-            )
-        except Exception as error:
-            logger.exception("Routing failed")
-            return ToolOutput(success=False, data={"content": f"Routing failed: {error}"}, error=str(error))
-        lines = [render_plan(result.plan)]
-        for execution in result.executions:
-            state = execution.status
-            lines.append(
-                f"execution {execution.path_id}: {state}, verdict={execution.verdict}, "
-                f"latency={execution.latency_s:.1f}s"
-            )
-            if execution.error:
-                lines.append(f"  error: {execution.error}")
-            if execution.output:
-                lines.append(f"  output: {execution.output[:2000]}")
-            if execution.status is ExecutionStatus.EFFECT_UNKNOWN:
-                lines.append("  effect unknown: do not retry blindly; observe before deciding")
-        lines.append(f"result: {result.summary or result.plan.reason}")
-        success = result.success is True or (result.plan.decision == "execute" and result.success is None)
+            status, error = "disabled", "routing disabled"
+        else:
+            try:
+                subtasks = inputs.get("subtasks")
+                if subtasks is not None:
+                    subtasks = [str(item) for item in subtasks]
+                result = await router.route(
+                    task,
+                    app=inputs.get("app"),
+                    arguments=inputs.get("arguments"),
+                    subtasks=subtasks,
+                    choose=inputs.get("choose"),
+                )
+            except Exception as exc:
+                logger.exception("Routing failed")
+                status, error = "error", str(exc) or type(exc).__name__
+        route, diagnostics = _route_payload(task, result, status=status, error=error)
         return ToolOutput(
-            success=success,
-            data={"content": "\n".join(lines), "route": _route_payload(result)},
-            error=None if success else result.summary,
+            success=status == "completed",
+            data={
+                "content": json.dumps(route, ensure_ascii=False, separators=(",", ":")),
+                "route": route,
+                "diagnostics": diagnostics,
+            },
+            error=error,
         )
 
     async def reset(self):
@@ -408,39 +411,96 @@ class ComputerUseToolkit:
             logger.exception("Computer Use cleanup failed while handling %s", exc_type.__name__)
 
 
-def _route_payload(result):
-    plan = result.plan
+def _route_payload(task, result=None, *, status="completed", error=None):
+    """One route contract for caller, model and journal; ranking estimates stay diagnostic."""
 
-    def candidate_payload(candidate):
+    def plan_payload(plan):
         return {
-            "id": candidate.path.id,
-            "kind": str(candidate.path.kind),
-            "eligible": candidate.eligible,
-            "score": candidate.score,
-            "reasons": list(candidate.reasons),
-            "breakdown": candidate.breakdown,
+            "task": plan.task,
+            "decision": plan.decision,
+            "selection": {"id": plan.chosen.path.id, "kind": str(plan.chosen.path.kind)} if plan.chosen else None,
+            "candidates": [
+                {
+                    "id": candidate.path.id,
+                    "kind": str(candidate.path.kind),
+                    "eligible": candidate.eligible,
+                    "reasons": list(candidate.reasons),
+                }
+                for candidate in plan.candidates
+            ],
+            "subtasks": [{"index": subtask.index, **plan_payload(subtask.plan)} for subtask in plan.subtasks],
+            "reason": plan.reason,
         }
 
-    return {
-        "decision": plan.decision,
-        "reason": plan.reason,
-        "chosen": plan.chosen.path.id if plan.chosen else None,
-        "candidates": [candidate_payload(candidate) for candidate in plan.candidates],
-        "subtasks": [
-            {"index": subtask.index, "goal": subtask.goal, "decision": subtask.plan.decision}
-            for subtask in plan.subtasks
-        ],
-        "success": result.success,
-        "summary": result.summary,
+    def plan_diagnostics(plan):
+        return {
+            "candidates": [
+                {"id": candidate.path.id, "score": candidate.score, "breakdown": candidate.breakdown}
+                for candidate in plan.candidates
+            ],
+            "subtasks": [{"index": subtask.index, **plan_diagnostics(subtask.plan)} for subtask in plan.subtasks],
+        }
+
+    route = {
+        "task": task,
+        "routing_status": status,
+        "decision": None,
+        "selection": None,
+        "candidates": [],
+        "subtasks": [],
+        "next": {"action": "observe", "tool": "computer_use", "subtask_index": None},
+        # An exception can occur after dispatch; absence of a result cannot prove no effect.
+        "outcome": {"success": None, "dispatched": None if status == "error" else False, "executions": []},
+        "reason": error or "",
+        "error": error,
+    }
+    diagnostics = {"candidates": [], "subtasks": []}
+    if result is None:
+        if status == "disabled":
+            route["next"].update(action="configure_routing", tool=None)
+        return route, diagnostics
+
+    route.update(plan_payload(result.plan))
+    route["reason"] = result.summary or result.plan.reason
+    executions = result.executions
+    route["outcome"] = {
+        "success": result.success if executions or result.success is True else None,
+        "dispatched": any(execution.dispatched for execution in executions),
         "executions": [
             {
                 "path_id": execution.path_id,
                 "status": str(execution.status),
+                "dispatched": execution.dispatched,
                 "verdict": str(execution.verdict),
                 "latency_s": execution.latency_s,
                 "error": execution.error,
                 "output": execution.output[:2000],
             }
-            for execution in result.executions
+            for execution in executions
         ],
     }
+    diagnostics = plan_diagnostics(result.plan)
+    next_step = route["next"]
+    if result.plan.decision == "refuse":
+        next_step.update(action="ask_user", tool=None)
+    elif result.success is True:
+        next_step.update(action="done", tool=None)
+    elif any(
+        execution.status is ExecutionStatus.EFFECT_UNKNOWN
+        or (execution.dispatched and execution.verdict is Verdict.UNKNOWN)
+        for execution in executions
+    ):
+        # Keep the default read-before-retry instruction whenever effects are uncertain.
+        pass
+    elif result.success is False or (executions and not executions[-1].dispatched):
+        next_step.update(action="replan", tool="route_task")
+    elif result.plan.chosen and result.plan.chosen.path.id == GUI_FALLBACK_ID:
+        next_step.update(action="continue")
+    elif result.plan.decision == "decompose":
+        # Decomposition stops at its first uncompleted subtask. Unknown dispatched
+        # effects were handled above, so the first GUI fallback is the pending goal.
+        for subtask in result.plan.subtasks:
+            if subtask.plan.chosen and subtask.plan.chosen.path.id == GUI_FALLBACK_ID:
+                next_step.update(action="continue", subtask_index=subtask.index)
+                break
+    return route, diagnostics
