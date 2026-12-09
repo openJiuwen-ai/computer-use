@@ -135,6 +135,11 @@ run blocking SDK calls in a worker thread.
 Existing Elements and image points retain their bindings. Name and path lookups can reuse the latest delivered
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
+Prefer a control's name or named path when writing reusable actions. For a control identified by an observation
+number, `path = app.element(ref, window=w).get_path()` exports a path verified to match that control uniquely
+in its lookup scope. In a new session, select the corresponding window and use `app.element(path, window=w)`.
+Build variable option names from the task arguments.
+
 On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
 same-name instances. Select a row from `catalogue.windows` and call `computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.

@@ -116,6 +116,15 @@ class ResolveElement:
 
 
 @dataclass(frozen=True)
+class GetElementPath:
+    """Export a semantic selector in the original App or explicit window scope."""
+
+    owner: UIHandle
+    snapshot: ElementSnapshot
+    window: int | None
+
+
+@dataclass(frozen=True)
 class ActOnElement:
     """Apply an operation to a previously observed element.
 
@@ -187,7 +196,7 @@ class UIPointer:
 
 
 READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText)
-QUERY_REQUESTS = (DiscoverApps, DiscoverWindows, ResolveElement)
+QUERY_REQUESTS = (DiscoverApps, DiscoverWindows, ResolveElement, GetElementPath)
 WRITE_REQUESTS = (ActOnElement, ReopenApplication, CloseWindow, UIKeyboard, UIPointer)
 INTERFACE_REQUESTS = READ_REQUESTS + QUERY_REQUESTS + WRITE_REQUESTS
 
@@ -202,6 +211,7 @@ if TYPE_CHECKING:
         | DiscoverApps
         | DiscoverWindows
         | ResolveElement
+        | GetElementPath
         | ActOnElement
         | ReopenApplication
         | CloseWindow

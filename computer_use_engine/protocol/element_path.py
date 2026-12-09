@@ -4,9 +4,15 @@
 from .primitives import frozen, trim, utf16_length
 from .schema import role
 
+MAX_PATH_SEGMENTS = 16
+
+
+def valid_path_text(value):
+    return isinstance(value, str) and bool(trim(value)) and utf16_length(value) <= 256
+
 
 def element_path(value):
-    if not isinstance(value, list) or not 1 <= len(value) <= 16:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PATH_SEGMENTS:
         raise ValueError("find expects a path of 1–16 name strings or { role?, name?, identifier? } segments")
     result = []
     for segment in value:
@@ -15,7 +21,7 @@ def element_path(value):
             not isinstance(item, dict)
             or not item
             or any(k not in ("role", "name", "identifier") for k in item)
-            or any(not isinstance(text, str) or not trim(text) or utf16_length(text) > 256 for text in item.values())
+            or not all(valid_path_text(text) for text in item.values())
         )
         if not invalid and "role" in item:
             try:
