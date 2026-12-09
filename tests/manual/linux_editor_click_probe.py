@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Inspect the flash01 editor's native click evidence without dispatching input.
+"""Inspect a Linux text editor's native click evidence without dispatching input.
 
-Run inside the isolated benchmark desktop/session with the Linux adapter on
-PYTHONPATH. The opened launch-note fixture must already be visible. This probe
-records provider facts and hit paths, but never calls execute or changes focus.
+Run in the target Linux desktop session with the Linux adapter on PYTHONPATH.
+Use --window-title to identify one open window with one visible editable text
+area. The probe records provider facts and hit paths without changing focus.
 """
 
 import argparse
@@ -22,7 +22,7 @@ def inspect_editor(window_title):
 
     stop = Event()
     backend = NativeBackend(True, stop)
-    native = NativeExecution(backend, "flash01-click-probe")
+    native = NativeExecution(backend, "editor-click-probe")
     try:
         ctx = Request(time.monotonic() + 45, stop, pump=backend.pump)
         ax = backend.ax
@@ -36,7 +36,7 @@ def inspect_editor(window_title):
                     if window_title in row["title"] and row["node"]
                 )
         if len(surfaces) != 1:
-            raise RuntimeError(f"Expected one fixture window, found {len(surfaces)}")
+            raise RuntimeError(f"Expected one matching window, found {len(surfaces)}")
         surface = surfaces[0]
         root = native.store.get(surface["node"], surface["surface"]).obj
 
@@ -65,7 +65,7 @@ def inspect_editor(window_title):
             ):
                 editors.append(obj)
             if len(seen) > 1000:
-                raise RuntimeError("Fixture tree exceeded the bounded probe scope")
+                raise RuntimeError("Accessibility tree exceeded the bounded probe scope")
             stack.extend(ax.children(obj, 128, []))
         if len(editors) != 1:
             raise RuntimeError(f"Expected one editable text target, found {len(editors)}")
@@ -198,7 +198,7 @@ def inspect_editor(window_title):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--window-title", default="launch-note.txt")
+    parser.add_argument("--window-title", required=True, help="Title substring identifying the editor window")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = inspect_editor(args.window_title)

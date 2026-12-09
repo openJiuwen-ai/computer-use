@@ -247,7 +247,7 @@ def test_click_offer_distinguishes_a_different_hit_from_missing_geometry(click):
 
 
 def selected_branch_scene(state):
-    """Observed Gedit shape: notebook stops; its selected page exposes the body."""
+    """Selection container whose selected page exposes the content to native hit queries."""
     state.selected_page = "page"
     state.accessible_at = lambda _point: "tabs"
     state.receiver_at = lambda _point: "A"
