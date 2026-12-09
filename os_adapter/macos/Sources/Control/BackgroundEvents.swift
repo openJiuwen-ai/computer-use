@@ -205,6 +205,32 @@ import ApplicationServices
         }
     }
 
+    /// The held pair's deadline runs independently of the main actor. Capture
+    /// only its original process/window and the pure event-addressing function;
+    /// never perform AX queries, acquire a new recipient, or post global input.
+    static func dragReleasePoster(window: WindowGeometry.WindowMapping) throws -> @Sendable (CGEvent, () -> Void) -> Bool {
+        try requirePointerRoute(window: window)
+        guard let process = NativeProcessIdentity.read(window.pid), let setLocation else {
+            throw DriverError("drag recipient disappeared", code: .staleTarget)
+        }
+        let id = window.id, pid = window.pid
+        return { event, willPost in
+            guard NativeProcessIdentity.read(pid) == process,
+                  let row = WindowServerInfo.window(id),
+                  (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds) else { return false }
+            event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+            event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(id))
+            setLocation(event, CGPoint(x: event.location.x - frame.minX, y: event.location.y - frame.minY))
+            willPost()
+            event.postToPid(pid)
+            return true
+        }
+    }
+
     @MainActor static func post(
         _ event: CGEvent, window: WindowGeometry.WindowMapping, point: CGPoint? = nil,
         presenterPID: pid_t? = nil, presenterWindow: CGWindowID? = nil, sourceTime: CGEventTimestamp? = nil

@@ -12,6 +12,7 @@ struct NativeResourceTarget {
     let windowScope: Bool
     var runningApplication = false
     var globalInput = false
+    var heldDragCleanup = false
     var presentedPopupPress: NativePresentedPopupPress? = nil
 }
 

@@ -18,7 +18,8 @@ struct NativeUnitCommand {
         guard
             [
                 "native_action", "native_selection", "native_text_edit", "native_value_replace", "key_sequence",
-                "clipboard_paste", "pointer_sequence", "native_scroll", "prepare_receiver", "launch_application", "global_input"
+                "clipboard_paste", "pointer_sequence", "native_scroll", "prepare_receiver", "launch_application", "global_input",
+                "app_drag"
             ].contains(kind)
         else { throw DriverError("unknown native unit", code: .invalidRequest) }
         primitiveID = try string(value["primitiveId"], label: "primitiveId")
@@ -28,6 +29,9 @@ struct NativeUnitCommand {
         guard (kind == "global_input") == NativeGlobalTarget.isGlobal(target),
             kind != "global_input" || primitiveID == "global" && !foreground
         else { throw DriverError("global input uses its direct primitive only", code: .invalidRequest) }
+        guard kind != "app_drag" || primitiveID == "app_drag" else {
+            throw DriverError("application drag uses its direct primitive only", code: .invalidRequest)
+        }
         guard !foreground else {
             throw DriverError("object input cannot acquire the user's foreground", code: .invalidRequest)
         }

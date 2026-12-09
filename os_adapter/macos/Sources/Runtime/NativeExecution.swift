@@ -68,7 +68,7 @@ import ApplicationServices
         preview.stop()
         current?.stop("connection_closed")
         stopObservingClicks("connection_closed")
-        await drags.finish()
+        await drags.finish(reason: .connectionClosed)
         discardForegroundContinuation()
         state.pointer.stop()
         NativeWindowTrackingRegion.shared.stop()

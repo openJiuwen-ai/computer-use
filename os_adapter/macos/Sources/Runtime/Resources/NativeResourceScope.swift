@@ -17,20 +17,22 @@ import ApplicationServices
         // Subscribe before waiting for the desktop. A switch out and back
         // while this request waits still invalidates this particular write.
         let scope = begin.activityScope ?? ""
-        let directedWrite = mode == "write" && !request.globalInput && intent != "reopen"
+        let directedWrite = mode == "write" && !request.globalInput && intent != "reopen" && intent != "drag_end"
         let epoch = directedWrite ? try SyntheticFocusCoordinator.shared.admissionEpoch(scope, for: request) : nil
         let resolved = try ResolveNativeResourceTargetPass.run(begin, access: access)
         let releaseNode = resolved.releaseNode
         var admitted = false
         defer { if !admitted { releaseNode() } }
         let borrowed = try access.drags.admit(
-            kind: intent, parameters: request.parameters, globalInput: request.globalInput, writable: mode == "write")
+            kind: intent, parameters: request.parameters, globalInput: request.globalInput, writable: mode == "write",
+            target: resolved.initial)
         var lease = mode == "write" && !borrowed ? try await DesktopLease.acquire() : nil
         do {
             let binding = try CheckNativeResourceBoundaryPass.run(resolved, mode: mode, access: access)
             // Arm before any preparation/input. The returned read suffix can
             // consume events from the write-to-observation gap without an RPC.
-            let appChange = mode == "write" && !resolved.globalInput ? try access.directory.appChangeBaseline(binding) : nil
+            let appChange = mode == "write" && !resolved.globalInput && !resolved.heldDragCleanup
+                ? try access.directory.appChangeBaseline(binding) : nil
             let remaining = timeoutMs - Int((ProcessInfo.processInfo.systemUptime - budgetStart) * 1000)
             guard remaining > 0 else { throw RequestDeadlineExceeded() }
             let selection = NativeSelectionBasis(access: access.objects)

@@ -60,6 +60,7 @@ from .requests import (
     DiscoverApps,
     DiscoverWindows,
     ObserveDesktop,
+    ObserveDrag,
     ObserveElement,
     ObserveText,
     ObserveUI,
@@ -918,6 +919,10 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             )
         if isinstance(request, ObserveDesktop):
             return await api.read_desktop(request.view, request.full)
+        if isinstance(request, ObserveDrag):
+            remaining = control.remaining() if control.remaining is not None else None
+            timeout = min(2000, remaining) if remaining is not None else 2000
+            return await api.controller.port.drag_state(request.gesture_id, timeout_ms=timeout)
         if isinstance(request, ObserveElement):
             return await api.read_element(owner, request.snapshot, request.cursor)
         if isinstance(request, ObserveText):

@@ -159,6 +159,9 @@ class NativePort(Protocol):
     async def execute(self, operation: str, step: int, command: UnitCommand, timeout_ms: int) -> StepResult:
         pass
 
+    async def drag_state(self, gesture_id: str, timeout_ms: int = 2000) -> dict:
+        """Read the lifecycle on this connection without admitting new input."""
+
     async def locate_point(
         self, target: Binding, point: tuple[float, float] | None, timeout_ms: int
     ) -> tuple[float, float]:
@@ -168,6 +171,11 @@ class NativePort(Protocol):
         self, operation: str, target: GlobalTarget, intent: Intent, timeout_ms: int
     ) -> StepResult:
         """Dispatch the session's explicit global primitive without object selection."""
+
+    async def execute_app_drag(
+        self, operation: str, target: Binding, intent: Intent, timeout_ms: int
+    ) -> StepResult:
+        """Dispatch a held step to the retained window without global input."""
 
     async def finish(self, operation: str) -> Cleanup:
         pass

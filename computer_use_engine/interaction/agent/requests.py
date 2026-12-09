@@ -52,6 +52,13 @@ class ObserveDesktop:
 
 
 @dataclass(frozen=True)
+class ObserveDrag:
+    """Sample the held gesture owned by the retained native connection."""
+
+    gesture_id: str
+
+
+@dataclass(frozen=True)
 class ObserveElement:
     """Observe a bound element and its descendant structure.
 
@@ -186,7 +193,7 @@ class UIPointer:
     image: InterfaceImage | None = None
 
 
-READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText)
+READ_REQUESTS = (ObserveUI, ObserveDesktop, ObserveElement, ObserveText, ObserveDrag)
 QUERY_REQUESTS = (DiscoverApps, DiscoverWindows, ResolveElement)
 WRITE_REQUESTS = (ActOnElement, ReopenApplication, CloseWindow, UIKeyboard, UIPointer)
 INTERFACE_REQUESTS = READ_REQUESTS + QUERY_REQUESTS + WRITE_REQUESTS
@@ -197,6 +204,7 @@ if TYPE_CHECKING:
     InterfaceRequest: TypeAlias = (
         ObserveUI
         | ObserveDesktop
+        | ObserveDrag
         | ObserveElement
         | ObserveText
         | DiscoverApps

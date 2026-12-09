@@ -81,6 +81,13 @@ _SELECTED_ITEM_GAP = ObservationGap(
 )
 
 
+_OPTIONAL_COMPANION_IMAGE_GAP = ObservationGap(
+    "image", "observation_incomplete",
+    "Automatic child pixels were not requested because the optional classification time budget was exhausted. "
+    "The captured parent image is retained; the child has not been classified as a sharing indicator.",
+)
+
+
 def _part_gap_lines(
     part: WindowPart, directory: NativeDirectory, reported: set[str], *, window_ref: int | None = None,
 ) -> Iterator[DisplayText]:
@@ -101,6 +108,8 @@ def _part_gap_lines(
                 continue
             reported.add(gap.detail)
         yield _gap_line(gap, concise=True)
+        if gap == _OPTIONAL_COMPANION_IMAGE_GAP and window_ref is not None:
+            yield template('To observe this source explicitly, use app.read(window={0}, view="both").', window_ref)
 
 
 def _collection_gap(component: str, error: Exception) -> ObservationGap:

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
     from computer_use.interaction.records import ElementPath as LookupPath
     from computer_use.interaction.records import ElementSnapshot
-    from computer_use.native.contracts import Intent, OperationTarget
+    from computer_use.native.contracts import Binding, Intent, OperationTarget
     from computer_use.protocol.records import NativeDirectory
     from computer_use.session.interfaces import WindowIdentity
 
@@ -76,11 +76,20 @@ class ComputerInput:
     points: tuple[object, ...] = ()
 
 
-REQUEST_TYPES = INTERFACE_REQUESTS + (FindElement, ExecuteAction, ComputerInput)
+@dataclass(frozen=True)
+class AppDragInput:
+    """A held pointer step directed to one immutable application/window owner."""
+
+    owner: object
+    intent: Intent
+    target: Binding
+
+
+REQUEST_TYPES = INTERFACE_REQUESTS + (FindElement, ExecuteAction, ComputerInput, AppDragInput)
 
 if TYPE_CHECKING:
     from typing import TypeAlias
 
     from .agent.requests import InterfaceRequest
 
-    InteractionRequest: TypeAlias = InterfaceRequest | FindElement | ExecuteAction | ComputerInput
+    InteractionRequest: TypeAlias = InterfaceRequest | FindElement | ExecuteAction | ComputerInput | AppDragInput

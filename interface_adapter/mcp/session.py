@@ -644,7 +644,7 @@ class ExecutionSession:
             "computer-use": {
                 **self._journal.metadata(),
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
-                **{key: worker_meta[key] for key in ("receipts", "failure") if key in worker_meta},
+                **{key: worker_meta[key] for key in ("receipts", "failure", "dragResults") if key in worker_meta},
                 "executionId": pending["id"],
                 "durationMs": duration,
                 "progress": self._last_progress,

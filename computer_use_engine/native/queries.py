@@ -21,6 +21,10 @@ preserve_window_refresh = ContextVar("preserve_window_refresh", default=False)
 _observation_deadline = ContextVar("optional_observation_deadline", default=None)
 
 
+class OptionalObservationBudgetExceeded(TimeoutError):
+    """Only optional collection time expired; the native session was not cancelled."""
+
+
 @contextmanager
 def optional_observation_budget(timeout_ms: int) -> Iterator[None]:
     """Share a soft collection allowance without shortening input/resource lifetimes."""
@@ -42,7 +46,7 @@ def remaining_observation_budget_ms() -> int | None:
         return None
     remaining = math.ceil((deadline - time.monotonic()) * 1000)
     if remaining < 1:
-        raise TimeoutError("Optional observation collection budget exhausted")
+        raise OptionalObservationBudgetExceeded("Optional observation collection budget exhausted")
     return remaining
 
 

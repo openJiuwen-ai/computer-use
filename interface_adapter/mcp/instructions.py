@@ -6,6 +6,13 @@ DESCRIPTION = """Observe and interact with desktop applications through their us
 Inspect accessibility trees or screenshots and control the computer through accessibility
 actions or mouse and keyboard input via Python scripts.
 
+For precise alignment before releasing, retain an App and read its window, then use
+App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
+The tool automatically presents the move, image and sampled native state even when the result
+is assigned to a variable. End the call so the model can inspect that image before deciding the
+next move or release. A known-endpoint App.drag/Computer.drag remains appropriate;
+App input never silently becomes global input.
+
 ## API
 
 Write synchronous Python using the preloaded computer.
@@ -20,7 +27,7 @@ from computer_use when needed. Result classes show the fields used to choose the
 ```python
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Literal, Self, TypedDict, TypeVar, overload
+from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
 
 _AppT = TypeVar("_AppT", bound="App")
 
@@ -100,10 +107,34 @@ class Computer:
     def paste(self, text: str) -> ActionResult: ...
 
 class DragGesture:
-    # Returned by Computer.begin_drag; persists across tool calls in this session.
+    # Returned by Computer/App.begin_drag; persists across tool calls in this session.
+    # App-created gestures keep their original App/window; app/window may be omitted.
     # target is the pointer endpoint, not the object's desired final position.
     def move_to(self, target: Point | Element | Target) -> ActionResult: ...
+    def move_and_observe(
+        self, target: Point | Element | Target, *, app: App | None = None, window: int | None = None,
+    ) -> DragFeedback: ...
+    def status(self) -> DragState: ...
     def release(self) -> ActionResult: ...
+
+class DragState(TypedDict):
+    gestureId: str
+    scope: NotRequired[Literal["global", "app"] | None]
+    releaseDispatch: NotRequired[Literal["dispatched", "notDispatched"] | None]
+    state: Literal["holding", "released", "expired", "unknown"]
+    remainingMs: int | None
+    timeoutMs: int | None
+    endReason: str | None
+    position: Mapping[str, float] | None  # Native screen coordinates, not App image pixels.
+    sampledAtUptimeMs: float
+
+@dataclass(frozen=True)
+class DragFeedback:
+    action: ActionResult | None
+    observation: Observation | None
+    gesture: DragState | None
+    observation_error: BaseException | None = None
+    gesture_error: BaseException | None = None
 
 class App:
     @classmethod
@@ -147,6 +178,11 @@ class App:
     # Scoped drag endpoints must lie in the same captured member window.
     # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    # Window-directed held input where the driver supports it; never a global fallback.
+    # macOS directed events do not change system-wide pressed-button state.
+    def begin_drag(
+        self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
+    ) -> DragGesture: ...
 
     # Input goes to the receiver in the selected window; the SDK prepares that target.
     # Omitting window uses the latest delivered input context, not whichever app happens to gain OS focus.
@@ -350,11 +386,31 @@ space. Never pass screenshot pixel tuples directly to Computer input.
 
 ## Dragging with visual feedback
 
+For window-directed feedback, use `gesture = app.begin_drag((x, y), window=w, timeout=60)`
+and `gesture.move_and_observe((tx, ty))`. The App-created gesture retains its original App/window,
+uses delivered image pixels, and rejects another window; release/status work as on Computer gestures.
+A `holding` state confirms the owned native event pair, not the target control's acceptance.
+macOS directed events do not set system-wide pressed-button state; controls requiring it may ignore them.
+
+`move_and_observe` moves once, captures the app image and samples native state. Its action receipt,
+image and DragFeedback are presented automatically, including assigned or discarded results.
+Partial failure keeps already executed facts and the original error; do not replay input merely
+because a later capture or state query failed. Image capture availability is distinct from actual
+image delivery; use only the attached image and its caption for coordinates. Native gesture.position
+is in screen coordinates. State and remainingMs are historical samples, not a renewed deadline or a
+guarantee that the button remains held at the next call. status() samples without moving or capturing;
+release() releases without capturing. Read afterwards to verify the result.
+
+Python still executes every statement in order. Putting move_and_observe and release in the same
+script releases before the model sees the image. End the call after move_and_observe, inspect the
+image, and decide the next action in the next call. This tool does not judge visual alignment.
+
 For precise visual alignment or controls that reset on release, use a held drag when supported.
 First observe the actual handle and target in a fresh image and ensure the intended window is visible
 and receiving input. Retain points with that image's caption constructor. Start with
-`gesture = computer.begin_drag(start, timeout=60)`, then `gesture.move_to(endpoint)` and
-`app.read(view="image")` in the same tool call. The button remains held while the image is delivered.
+`gesture = computer.begin_drag(start, timeout=60)`, then
+`gesture.move_and_observe(endpoint, app=app, window=w)` in the same tool call.
+The button remains held while the image is delivered, subject to its absolute deadline.
 In the next call, compare the moved object with the target in that same scene; if needed move again
 and read another image before `gesture.release()`. Finally read and verify the saved/result state.
 The session allows observations during the hold; other input and a second drag conflict with it.
