@@ -8,12 +8,12 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from computer_use.protocol.captures import capture_metadata
+from computer_use.protocol.captures import MAX_VISUAL_LINES, capture_metadata
 from computer_use.protocol.png import png_size
 
 from .model import VisualElement, VisualIndex
 
-DEFAULT_MAX_LINES = 64
+DEFAULT_MAX_LINES = MAX_VISUAL_LINES
 
 
 def visual_frame_id(png) -> str:
@@ -58,11 +58,18 @@ def build_visual_index(
     elements: list[VisualElement] = []
     seen: set[tuple[str, float, float]] = set()
 
+    # AX help continuations describe another element, and document prose may
+    # mention controls that the tree does not expose separately.
+    tree_rows = [
+        row.partition("Document text:")[0]
+        for row in tree_text.splitlines()
+        if not row.lstrip().startswith(("Help: ", "Children Help: "))
+    ]
     for line in lines[:max_lines]:
         if not isinstance(line, Mapping):
             continue
         label = _normalize_label(str(line.get("text") or ""))
-        if not label or _covered_by_tree(label, tree_text):
+        if not label or _covered_by_tree(label, tree_rows):
             continue
         rect = line.get("rect") or {}
         try:
@@ -112,7 +119,7 @@ def _normalize_label(text: str) -> str:
     return _CJK_GAP.sub("", " ".join(text.split()))
 
 
-def _covered_by_tree(label: str, tree_text: str) -> bool:
+def _covered_by_tree(label: str, rows: list[str]) -> bool:
     """Skip text already named by an addressable accessibility row.
 
     Only the row declaration counts; captured document prose does not. Windows
@@ -120,13 +127,8 @@ def _covered_by_tree(label: str, tree_text: str) -> bool:
     insufficient. Require a token boundary for multi-character labels while
     keeping one-character OCR digits available for image-only controls.
     """
-    if not tree_text:
+    if not rows:
         return False
-    # A document body is prose, not a row name. Chromium accessibility bridges
-    # can flatten an entire editor into one Document text field; dropping OCR
-    # rows because that prose mentions the label removes the only usable
-    # reference for controls the bridge does not expose separately.
-    rows = [line.split("Document text:", 1)[0] for line in tree_text.splitlines()]
     if any(f'"{label}"' in row or f"'{label}'" in row for row in rows):
         return True
     if len(label) < 2:

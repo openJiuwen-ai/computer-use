@@ -89,7 +89,15 @@ import ApplicationServices
                 try check()
                 return result
             },
-            window: { try related($0, kAXWindowAttribute) })
+            window: { try related($0, kAXWindowAttribute) },
+            nativePopup: { id in
+                try check()
+                guard let window = WindowServerInfo.window(id),
+                    (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                    (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true
+                else { return false }
+                return (window[kCGWindowLayer as String] as? NSNumber)?.int32Value == CGWindowLevelForKey(.popUpMenuWindow)
+            })
     }
 }
 

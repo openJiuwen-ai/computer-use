@@ -92,10 +92,9 @@ import ApplicationServices
                         }
                     }
                 }
-                if let prepare = preparation?.prepareFirstPress {
-                    // This route has no earlier business input. Claim the user's current desktop
-                    // at the press boundary, including a switch made during target resolution.
-                    preparation?.prepareFirstPress = {
+                if let prepare = preparation?.preparePointerContext {
+                    // Claim the current desktop after target resolution and before positioning.
+                    preparation?.preparePointerContext = {
                         observeBeforeInput()
                         try await prepare()
                     }

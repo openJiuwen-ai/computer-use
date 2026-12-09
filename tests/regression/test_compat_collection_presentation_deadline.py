@@ -4,7 +4,6 @@
 
 import asyncio
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -32,6 +31,7 @@ def test_preparation_boundary_preserves_ready_components_and_exact_bindings(monk
     second_tree = tree(b, "Unprepared second body")
     pipeline.windows.member = AsyncMock(return_value=WindowPart(member_target(state, b), tree=second_tree))
     prepared = []
+    prepare_snapshot = pipeline.preparation.run
 
     def prepare(request, control):
         prepared.append(request.snapshot.roots)
@@ -39,7 +39,7 @@ def test_preparation_boundary_preserves_ready_components_and_exact_bindings(monk
             raise asyncio.CancelledError()
         if failure == "first" or len(prepared) == 2:
             raise OperationDeadlineExceeded("original operation deadline")
-        return SimpleNamespace(roots=(), recovery_units=0)
+        return prepare_snapshot(request, control)
 
     pipeline.preparation.run = prepare
     rendered = []

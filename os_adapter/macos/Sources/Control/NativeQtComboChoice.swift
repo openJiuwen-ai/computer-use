@@ -53,10 +53,8 @@ struct NativeQtComboChoice {
         observed != 0 && (observed == popup || observed == owner)
     }
 
-    @MainActor private static func sampleOwner(
-        popup: AXUIElement, list: AXUIElement, pid: pid_t
-    ) throws -> NativePopupOwnerStamp<AXUIElement, NativeProcessIdentity>? {
-        let facts = NativePopupAXFacts(
+    @MainActor private static func popupFacts(pid: pid_t) -> NativePopupFacts<AXUIElement, NativeProcessIdentity> {
+        NativePopupAXFacts(
             pid: pid, until: RequestDiagnostics.deadline ?? .infinity,
             check: {
                 try RequestDiagnostics.checkCancellation()
@@ -64,7 +62,6 @@ struct NativeQtComboChoice {
                     throw RequestDeadlineExceeded()
                 }
             }).facts()
-        return try NativePopupAttachment.observe(popup: popup, list: list, facts: facts, same: { CFEqual($0, $1) })
     }
 
     @MainActor private static func children(_ node: AXUIElement) -> [AXUIElement]? {
@@ -125,15 +122,14 @@ struct NativeQtComboChoice {
             if let direct = AXAccess.element(list, kAXParentAttribute) { candidates.append(direct) }
             candidates += AXAccess.elements(AXUIElementCreateApplication(pid), kAXWindowsAttribute, limit: 64) ?? []
         }
+        let facts = popupFacts(pid: pid)
         var seen = [AXUIElement](), matches = [Self]()
         for popup in candidates where !seen.contains(where: { CFEqual($0, popup) }) {
             seen.append(popup)
-            guard AXAccess.read(popup, kAXRoleAttribute).value as? String == kAXWindowRole,
-                AXAccess.read(popup, kAXSubroleAttribute).value as? String == kAXDialogSubrole,
-                AXAccess.read(popup, kAXModalAttribute).value as? Bool == false,
-                let popupID = BackgroundEvents.nativeWindowID(popup)
+            guard let popupID = BackgroundEvents.nativeWindowID(popup),
+                try NativePopupAttachment.isListSurface(popup, id: popupID, facts: facts)
             else { continue }
-            let ownerStamp = try sampleOwner(popup: popup, list: list, pid: pid)
+            let ownerStamp = try NativePopupAttachment.observe(popup: popup, list: list, facts: facts, same: { CFEqual($0, $1) })
             let ownerID = ownerStamp?.ownerWindowID
                 ?? (capturedPoint != nil ? BackgroundEvents.nativeWindowID(list) : nil) ?? observedWindowID
             var proof = Self(
@@ -195,11 +191,10 @@ struct NativeQtComboChoice {
     @MainActor func confirms() throws -> Bool {
         try RequestDiagnostics.checkCancellation()
         let objects = [element, list, popup, observedWindow] + (row.map { [$0] } ?? [])
+        let facts = Self.popupFacts(pid: pid)
         guard objects.allSatisfy({ Self.owns($0, pid: pid) }),
-            AXAccess.read(popup, kAXRoleAttribute).value as? String == kAXWindowRole,
-            AXAccess.read(popup, kAXSubroleAttribute).value as? String == kAXDialogSubrole,
-            AXAccess.read(popup, kAXModalAttribute).value as? Bool == false,
             BackgroundEvents.nativeWindowID(popup) == popupID,
+            try NativePopupAttachment.isListSurface(popup, id: popupID, facts: facts),
             BackgroundEvents.nativeWindowID(observedWindow) == observedWindowID,
             Self.acceptsObservedWindow(popup: popupID, owner: ownerID, observed: observedWindowID),
             Self.acceptsWindowIDs(
@@ -225,7 +220,7 @@ struct NativeQtComboChoice {
             }
         }
         if let ownerStamp {
-            guard let current = try Self.sampleOwner(popup: popup, list: list, pid: pid),
+            guard let current = try NativePopupAttachment.observe(popup: popup, list: list, facts: facts, same: { CFEqual($0, $1) }),
                 ownerStamp.matches(current, same: { CFEqual($0, $1) })
             else { return false }
         }
@@ -273,18 +268,24 @@ struct NativeQtComboChoice {
     /// A list-model row shared with the popup and its opener has a concrete
     /// mouse receiver. The Cocoa bridge exposes its cell's toggle as AXPress.
     /// Retain an actual AppKit button or a custom action as an independent action.
-    @MainActor var prefersRowPointer: Bool {
-        guard let row, Self.isModelCell(
-            row: row, rows: AXAccess.elements(list, kAXRowsAttribute, limit: 2048),
-            leafChildren: Self.children(element), focus: AXAccess.read(element, "AXFocusableAncestor"),
-            same: { CFEqual($0, $1) }),
-            let opener = AXAccess.element(list, kAXParentAttribute),
+    @MainActor var prefersChoicePointer: Bool {
+        guard let opener = AXAccess.element(list, kAXParentAttribute),
             let openerRole = AXAccess.read(opener, kAXRoleAttribute).value as? String,
             NativeQtPopupOpener.roles.contains(openerRole),
             Self.children(opener)?.contains(where: { CFEqual($0, list) }) == true
         else { return false }
         var names: CFArray?
-        return AXUIElementCopyActionNames(opener, &names) == .success
-            && (names as? [String])?.contains(kAXShowMenuAction) == true
+        guard AXUIElementCopyActionNames(opener, &names) == .success,
+            (names as? [String])?.contains(kAXShowMenuAction) == true else { return false }
+        let children = Self.children(element)
+        if let row {
+            return Self.isModelCell(row: row, rows: AXAccess.elements(list, kAXRowsAttribute, limit: 2048),
+                leafChildren: children, focus: AXAccess.read(element, "AXFocusableAncestor"), same: { CFEqual($0, $1) })
+        }
+        // A list may publish its model item directly, without an AXRow or AXRows.
+        // The enclosing popup, list and opener still establish its mouse receiver.
+        var choiceActions: CFArray?
+        guard AXUIElementCopyActionNames(element, &choiceActions) == .success else { return false }
+        return NativeDirectListClick.pressableLeaf(actions: choiceActions as? [String], hasNoChildren: children?.isEmpty == true)
     }
 }

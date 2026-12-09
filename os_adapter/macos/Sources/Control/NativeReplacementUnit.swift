@@ -8,10 +8,10 @@ import ApplicationServices
 @MainActor struct NativeReplacementUnit {
     enum Selection: Equatable {
         case range, shortcut, structuredScalarShortcut, markers, selectAll
-        case keyboardSelectAll(NativeKeyboardTextEntry)
+        case keyboardSelectAll(NativeKeyboardTextEntry, contextualValue: Bool = false)
 
         var keyboardEntry: NativeKeyboardTextEntry? {
-            if case .keyboardSelectAll(let entry) = self { return entry }
+            if case .keyboardSelectAll(let entry, _) = self { return entry }
             return nil
         }
 
@@ -19,6 +19,16 @@ import ApplicationServices
         var usesWindowCommand: Bool { axContract == .shortcut || self == .selectAll || keyboardEntry != nil }
     }
     let element: AXUIElement
+
+    func selection(preferEditingToValueSetter: Bool, originalEntry: () -> NativeKeyboardTextEntry?) -> Selection? {
+        if !preferEditingToValueSetter, let selection = contract() { return selection }
+        if let entry = originalEntry(), entry.isPlainTextControl, entry.selection(element) != nil {
+            // Select All in the actual editor. Writing its Value or setting an
+            // AX range alone may bypass the editor's editing callbacks.
+            return .keyboardSelectAll(entry, contextualValue: preferEditingToValueSetter)
+        }
+        return preferEditingToValueSetter ? contract() : nil
+    }
 
     func contract() -> Selection? {
         guard AXAccess.read(element, "AXEditable").value as? Bool != false else { return nil }

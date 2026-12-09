@@ -10,9 +10,13 @@ import pytest
 
 from computer_use import diagnostics
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.read.accessibility.frame import NativeReadCapture
+from computer_use.interaction.read.acquisition.facts.model import FactReadRequest
 from computer_use.native import connection as transport
 from computer_use.native.contracts import Binding, HostPolicy
-from computer_use.interaction.read.accessibility.frame import NativeReadCapture
+from computer_use.native.lifecycle import OperationLease
+from computer_use.native.queries import write_result_observation
+from computer_use.native.query.read_profile import read_fields
 from computer_use.native.transport import ConnectionPort
 from computer_use_mcp.worker_transport import WorkerMessageWriter, read_message
 
@@ -88,6 +92,21 @@ def _request(query):
 
 def _nodes():
     return dict(kind="nodes", fields=["AXRole"], maxNodes=1, maxDepth=0)
+
+
+def test_write_observation_preserves_explicit_selection_reads():
+    target = Binding("session", None, None, "surface", node="root")
+    lease = OperationLease("read", target, lambda: 1000)
+    ordinary = FactReadRequest(read=lease, max_nodes=8, scope_kind="window")
+    selected_range = "AXSelectedTextRange"
+    explicit = FactReadRequest(read=lease, max_nodes=1, fields=[selected_range], scope_kind="node")
+
+    with write_result_observation():
+        fields = read_fields(ordinary, "macos", frozenset(), {})
+        assert "AXSelectedText" in fields
+        assert selected_range not in fields
+        assert read_fields(explicit, "macos", frozenset(), {}) == [selected_range]
+    assert selected_range in read_fields(ordinary, "macos", frozenset(), {})
 
 
 @pytest.mark.parametrize("encoded", [False, True])

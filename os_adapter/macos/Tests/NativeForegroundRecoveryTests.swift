@@ -14,6 +14,35 @@ import XCTest
         XCTAssertEqual(scope.restorationDetail, "return original foreground after requested input")
     }
 
+    func testLocalWindowSelectionChecksAndReturnsOnlyItsOwnWindow() async throws {
+        let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let windows = [1, 2, 3].map { NativeForegroundWindow(element: AXUIElementCreateApplication(pid_t($0)), id: UInt32($0)) }
+        let previous = windows[0], selected = windows[1], third = windows[2]
+        var focused = previous
+        let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: app.pid, activity: [0]) },
+            process: { $0 == app.pid ? app : nil }, window: { _ in focused }, watchActivation: false)
+        try await NativeForegroundResponsibility.$current.withValue(owner) {
+            let scope = NativeForegroundRestorationScope(target: app, onPreparation: { _ in XCTFail() },
+                onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .notDispatched }, presentation: { .absent })
+            try scope.claimLocalWindowSelection(previous: previous, selected: selected)
+            XCTAssertThrowsError(try scope.validateLocalWindowSelection(requireSelected: true))
+            focused = selected
+            XCTAssertNoThrow(try scope.validateLocalWindowSelection(requireSelected: true))
+            focused = third
+            XCTAssertThrowsError(try scope.validateLocalWindowSelection())
+            let restored = try await scope.finish()
+            XCTAssertFalse(restored)
+        }
+    }
+
+    func testLocalWindowSelectionSupportsKeysAndLiteralInsertion() {
+        XCTAssertTrue(NativeKeyboardWindowHandoff.supportsInput(.key))
+        XCTAssertTrue(NativeKeyboardWindowHandoff.supportsInput(.insert))
+        XCTAssertFalse(NativeKeyboardWindowHandoff.supportsInput(.focus))
+        XCTAssertFalse(NativeKeyboardWindowHandoff.supportsInput(.paste))
+        XCTAssertFalse(NativeKeyboardWindowHandoff.supportsInput(.replace))
+    }
+
     func testDelayedActivationAfterNestedBackgroundPreparationIsObservedBeforeInput() {
         let identities = [101, 202].map { NativeProcessIdentity(
             pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }

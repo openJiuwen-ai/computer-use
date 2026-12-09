@@ -13,9 +13,10 @@ struct NativePopupFacts<Node, Process: Equatable> {
     let windowID: (Node) throws -> UInt32?
     let process: () throws -> Process?
     var window: (Node) throws -> Node? = { _ in nil }
+    var nativePopup: (UInt32) throws -> Bool = { _ in false }
 }
 
-/// A direct nonmodal dialog/list surface can publish choices whose reverse AX
+/// A direct nonmodal popup surface can publish choices whose reverse AX
 /// parent instead names a document control. These two independently retained
 /// paths constrain identity; they grant no native action or pointer permission.
 enum NativePopupAttachment {
@@ -25,12 +26,22 @@ enum NativePopupAttachment {
         children?.filter { same($0, list) }.count == 1
     }
 
+    static func isListSurface<Node, Process>(
+        _ popup: Node, id: UInt32, facts: NativePopupFacts<Node, Process>
+    ) throws -> Bool {
+        guard try facts.role(popup) == "AXWindow", try facts.modal(popup) == false else { return false }
+        let subrole = try facts.subrole(popup)
+        if subrole == "AXDialog" { return true }
+        guard subrole == nil || subrole == "AXUnknown" else { return false }
+        return try facts.nativePopup(id)
+    }
+
     static func observe<Node, Process>(
         popup: Node, list: Node, facts: NativePopupFacts<Node, Process>, same: (Node, Node) -> Bool
     ) throws -> NativePopupOwnerStamp<Node, Process>? {
-        guard try facts.role(popup) == "AXWindow", try facts.subrole(popup) == "AXDialog",
-            try facts.modal(popup) == false, try facts.role(list) == "AXList",
-            try containsList(list, in: facts.children(popup), same: same), let popupID = try facts.windowID(popup), popupID != 0,
+        guard let popupID = try facts.windowID(popup), popupID != 0,
+            try isListSurface(popup, id: popupID, facts: facts), try facts.role(list) == "AXList",
+            try containsList(list, in: facts.children(popup), same: same),
             let listID = try facts.windowID(list), listID != 0, listID != popupID, let process = try facts.process()
         else { return nil }
         var reverse = [Node](), roles = [String](), current = list
@@ -95,9 +106,9 @@ enum NativePopupAttachment {
         }
         let list = stamp.member
         guard same(stamp.reverse[0], list),
-            try facts.process() == stamp.process, try facts.role(popup) == "AXWindow",
-            try facts.subrole(popup) == "AXDialog", try facts.modal(popup) == false,
+            try facts.process() == stamp.process,
             try facts.windowID(popup) == stamp.popupWindowID,
+            try isListSurface(popup, id: stamp.popupWindowID, facts: facts),
             try facts.windowID(list) == stamp.ownerWindowID, try facts.windowID(leaf) == stamp.ownerWindowID,
             try facts.windowID(currentOwner) == stamp.ownerWindowID,
             try facts.modal(currentOwner) == false,

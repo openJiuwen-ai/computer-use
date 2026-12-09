@@ -293,13 +293,13 @@ import ApplicationServices
             }
         } else if let kind = NativeKeyboardIntent.Kind(rawValue: op.intent) {
             var unit = try keyboardUnit(plan, units: access.units)
-            let documentKey = unit.windowCommandScope && unit.element == nil && binding.node == nil
-            if documentKey || originalAddressedElement, plan.within.isEmpty, actuator == nil, receiver == nil,
+            let documentCommand = unit.windowCommandScope && unit.element == nil && binding.node == nil
+            if documentCommand || originalAddressedElement, plan.within.isEmpty, actuator == nil, receiver == nil,
                 !(binding.wire["capture"] is String) {
                 switch NativePresentedMenuKey.destination(
                     for: kind, key: op.request.parameters["key"] as? String,
                     in: NativePresentedMenu.current(pid: unit.application.processIdentifier), window: unit.window,
-                    element: unit.element, documentCommand: documentKey) {
+                    element: unit.element, documentCommand: documentCommand) {
                 case .popup(let menu):
                     declarations.declare(.presentedMenuKey(menu), supported: true, enabled: nil) { _ in NativeReadiness() }
                     input["windowRoute"] = "yes"
@@ -438,10 +438,8 @@ import ApplicationServices
             }
             if kind == .replace {
                 if let element = unit.element,
-                    let selection = NativeReplacementUnit(element: element).contract()
-                        ?? keyboardEntry().flatMap({
-                            $0.isPlainTextControl && $0.selection(element) != nil ? .keyboardSelectAll($0) : nil
-                        })
+                    let selection = NativeReplacementUnit(element: element).selection(
+                        preferEditingToValueSetter: valueContract?.independent == false, originalEntry: keyboardEntry)
                 {
                     let textPolicy = declarations.keyboardPolicy(
                         kind: kind, selection: selection, observed: observedInterpreter)
@@ -510,6 +508,10 @@ import ApplicationServices
                 {
                     webTypingRefusal = keyboardSupport.webRefusal
                 }
+                let selectsLocalWindow = try NativeKeyboardWindowHandoff.candidate(
+                    unit, kind: kind, windowScoped: documentCommand && binding.wire["rootWindow"] is String
+                        && plan.within.isEmpty && actuator == nil && receiver == nil && binding.wire["capture"] is NSNull,
+                    state: facts) != nil
                 try declarations.declare(
                     .keyboard(kind, nil, textPolicy),
                     supported: keyboardSupport.supported
@@ -517,7 +519,8 @@ import ApplicationServices
                     enabled: enabled, keyboardInsertion: unit.keyboardInsertion, geckoKeyboardInsertion: unit.geckoInsertion,
                     pasteFocus: try NativeChromiumPasteFocus.discover(for: kind, unit: unit, state: facts)
                 ) { prepared in
-                    try unit.readiness(
+                    if selectsLocalWindow { return NativeReadiness() }
+                    return try unit.readiness(
                         kind: kind, key: op.request.parameters["key"] as? String,
                         text: op.request.parameters["text"] as? String, prepared: prepared, state: facts,
                         textPolicy: textPolicy)

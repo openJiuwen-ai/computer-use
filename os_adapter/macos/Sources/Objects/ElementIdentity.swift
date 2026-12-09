@@ -106,7 +106,9 @@ struct ElementIdentity: Equatable {
             // different identifier or advertised position.
             keys = Set(Self.keys)
         } else if role == "AXMenuBar" || inMenu && ["AXMenu", "AXMenuItem", "AXMenuBarItem"].contains(role) {
-            keys = ["AXRole", "AXIdentifier"]
+            // The menu mechanism revalidates the retained native path. The
+            // presentation ID of a parent item can change during preparation.
+            keys = ["AXRole"]
         } else if attributes["AXDocument"] != nil || role == "AXWebArea" && attributes["AXURL"] != nil {
             keys = Set(["AXRole", "AXDocument"])
                 .union(role == "AXWebArea" ? ["AXURL"] : [])

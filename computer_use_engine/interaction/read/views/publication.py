@@ -104,10 +104,10 @@ def related_window_summary(
     return template("After action: {0}; catalogue {1}.{2}", membership, coverage, detail)
 
 
-def related_focus_summary(
+def window_focus_summary(
     target: Binding, prepared: PreparedSnapshot, window_ref: int,
 ) -> DisplayText | None:
-    """Present a scoped AX sample independently of unchanged tree rows."""
+    """Present the window's sampled AX focus independently of local focus flags."""
     snapshot = prepared.snapshot
     collection = snapshot.capture
     if collection is None or collection.surface != target.surface or snapshot.scope_kind != "window":

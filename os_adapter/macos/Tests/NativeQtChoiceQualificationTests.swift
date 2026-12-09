@@ -36,4 +36,24 @@ final class NativeQtChoiceQualificationTests: XCTestCase {
         XCTAssertNil(list(["view"], parents: ["view": "another-opener"]))
         XCTAssertNil(list(["a", "b"], parents: ["a": "opener", "b": "opener"]))
     }
+
+    func testDirectModelChoiceKeepsIndependentActionsAvailable() {
+        XCTAssertTrue(NativeDirectListClick.pressableLeaf(actions: [kAXPressAction], hasNoChildren: true))
+        XCTAssertFalse(NativeDirectListClick.pressableLeaf(actions: [kAXPressAction], hasNoChildren: false))
+        XCTAssertFalse(NativeDirectListClick.pressableLeaf(actions: [kAXPressAction, kAXShowMenuAction], hasNoChildren: true))
+        XCTAssertFalse(NativeDirectListClick.pressableLeaf(actions: nil, hasNoChildren: true))
+    }
+
+    func testDirectListItemIsSeparateFromCaptionsAndIndependentControls() {
+        func item(role: String = kAXStaticTextRole, parentRole: String = kAXListRole,
+                  actions: [String]? = [kAXPressAction], listedOnce: Bool = true) -> Bool {
+            NativeDirectListClick.directItem(role: role, parentRole: parentRole, actions: actions,
+                hasNoChildren: true, listedOnce: listedOnce)
+        }
+        XCTAssertTrue(item())
+        XCTAssertFalse(item(actions: []))
+        XCTAssertFalse(item(role: kAXButtonRole))
+        XCTAssertFalse(item(parentRole: kAXTableRole))
+        XCTAssertFalse(item(listedOnce: false))
+    }
 }
