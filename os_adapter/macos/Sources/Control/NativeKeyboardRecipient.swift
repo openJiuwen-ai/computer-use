@@ -37,6 +37,9 @@ import ApplicationServices
         var matchesRelation: @MainActor (NativeReceiverRelation, AXUIElement, AXUIElement, pid_t) throws -> Bool = {
             try $0.matches(focused: $1, window: $2, pid: $3)
         }
+        var ownsVirtualFocus: @MainActor (AXUIElement, AXUIElement, AXUIElement, Bool) throws -> Bool = {
+            try NativeReceiverRelation.ownsVirtualFocus(editor: $0, focused: $1, window: $2, literalInsertion: $3)
+        }
         var actualPID: @MainActor (AXUIElement) -> pid_t? = BackgroundEvents.accessibilityProcessID
         var belongs: @MainActor (AXUIElement, WindowGeometry.WindowMapping) -> Bool = { element, window in
             WindowGeometry.owningWindow(element, pid: window.pid, within: window).map {
@@ -82,6 +85,7 @@ import ApplicationServices
         let element: AXUIElement
         let window: AXUIElement
         var relation: NativeReceiverRelation? = nil
+        var literalInsertion = false
     }
     /// A compound input may legally change responders. Bind the final endpoint check
     /// to the receiver proved by the semantic check for this down, including an
@@ -311,15 +315,20 @@ import ApplicationServices
         let report = query.focusReport(presenter)
         if let current = report.value, CFEqual(current, editor) { return editor }
 
-        if case .element = report, expected.relation == nil { throw lost }
+        if case .element = report, expected.relation == nil, expectedLocalFocus == nil { throw lost }
         guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
             query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
         let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
         switch report {
         case .element(let focused):
-            guard let relation = expected.relation, case .virtualFocus = relation.selection,
-                CFEqual(relation.editor, editor), sameFocusedWindow != false, query.actualPID(focused) == pid,
-                try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
+            guard sameFocusedWindow != false, query.actualPID(focused) == pid else { throw lost }
+            if let relation = expected.relation {
+                guard case .virtualFocus = relation.selection, CFEqual(relation.editor, editor),
+                    try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
+            } else {
+                // The first character can open the retained text editor's own suggestion list.
+                guard try query.ownsVirtualFocus(editor, focused, owningWindow, expected.literalInsertion) else { throw lost }
+            }
             try validateLocalWindow(focused, using: query, failure: .staleTarget)
             guard let final = query.focus(presenter), CFEqual(final, focused) || CFEqual(final, editor) else { throw lost }
         case .absent:

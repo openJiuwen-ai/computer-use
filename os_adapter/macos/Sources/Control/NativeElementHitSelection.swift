@@ -450,16 +450,31 @@ enum NativeRecreatedChildHit {
 }
 
 enum NativeOwnedElementHit {
-    enum Part { case passiveContent, directRowCell }
+    enum Part { case passiveContent, directRowCell, editorContent }
 
     static func matches<Object>(
-        _ target: Object, hit: Object, frame: CGRect, allowsCellContent: Bool = false, same: (Object, Object) -> Bool,
+        _ target: Object, hit: Object, frame: CGRect, plainClick: Bool = false, same: (Object, Object) -> Bool,
         role: (Object) throws -> String?, parent: (Object) throws -> Object?,
         inWindow: (Object) throws -> Bool, passive: (Object, Part) throws -> Bool,
-        hitFrame: (Object) throws -> CGRect?
+        hitFrame: (Object) throws -> CGRect?, webControlLabel: (Object) -> Object? = { _ in nil },
+        editableOwner: (Object) -> Object? = { _ in nil }
     ) rethrows -> Bool {
-        guard let targetRole = try role(target),
-            targetRole == kAXButtonRole || targetRole == kAXRowRole || (allowsCellContent && targetRole == kAXCellRole),
+        guard let targetRole = try role(target) else { return false }
+        if plainClick, targetRole == kAXTextFieldRole || targetRole == kAXTextAreaRole {
+            guard let partRole = try role(hit), [kAXGroupRole, kAXStaticTextRole].contains(partRole),
+                let owner = editableOwner(hit), same(owner, target)
+            else { return false }
+            return try passive(hit, .editorContent)
+        }
+        if plainClick, targetRole == kAXCheckBoxRole || targetRole == kAXRadioButtonRole {
+            // A wrapping HTML label activates its associated control. An arbitrary
+            // ancestor, or an interactive child hit inside the label, cannot.
+            guard try role(hit) == kAXGroupRole, let owner = try parent(target), same(owner, hit),
+                let label = webControlLabel(target), same(label, hit)
+            else { return false }
+            return try passive(hit, .passiveContent)
+        }
+        guard targetRole == kAXButtonRole || targetRole == kAXRowRole || (plainClick && targetRole == kAXCellRole),
             let hitRole = try role(hit), try inWindow(target), try inWindow(hit)
         else { return false }
         if targetRole == kAXCellRole {

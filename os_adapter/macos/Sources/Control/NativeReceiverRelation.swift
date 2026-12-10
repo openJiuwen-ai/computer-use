@@ -3,7 +3,7 @@
 import ApplicationServices
 
 /// Recheck selected receiver relations under their SelectionBasis. The same
-/// explicit popup-ownership proof can preserve an original editor within one
+/// popup ownership or document selection can preserve an original editor within one
 /// keyboard primitive; it never searches the window for a replacement owner.
 @MainActor struct NativeReceiverRelation {
     let editor: AXUIElement
@@ -98,14 +98,36 @@ import ApplicationServices
         return CFEqual(current, popup)
     }
 
-    /// Only the original editor's explicit relationships may explain a changed
-    /// focus. No window search, editor adoption or cached relatedEditor hint.
-    static func ownsVirtualFocus(editor: AXUIElement, focused: AXUIElement, window: AXUIElement) throws -> Bool {
-        guard
-            [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(
-                AXAccess.read(editor, kAXRoleAttribute).value as? String ?? ""),
-            AXAccess.read(editor, "AXHasPopup").value as? Bool == true
-        else { return false }
+    static func autocompleteSelection(
+        completion: String?, focusedRole: @autoclosure () -> String?, focusWritable: @autoclosure () -> Bool?,
+        selection: () -> Bool?
+    ) -> Bool {
+        ["list", "both"].contains(completion ?? "") && focusedRole() == kAXMenuItemRole
+            && focusWritable() == false && selection() == true
+    }
+
+    /// Revalidate the retained editor against the reported suggestion. A virtual menu item can
+    /// expose its document's live selection even when the field does not publish a popup link.
+    static func ownsVirtualFocus(
+        editor: AXUIElement, focused: AXUIElement, window: AXUIElement, literalInsertion: Bool
+    ) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(
+            AXAccess.read(editor, kAXRoleAttribute).value as? String ?? "") else { return false }
+        if AXAccess.read(editor, "AXHasPopup").value as? Bool != true {
+            guard literalInsertion else { return false }
+            return autocompleteSelection(
+                completion: AXAccess.read(editor, "AXAutocompleteValue").value as? String,
+                focusedRole: AXAccess.read(focused, kAXRoleAttribute).value as? String,
+                focusWritable: AXAccess.writable(focused, kAXFocusedAttribute).value
+            ) {
+                guard AXAccess.read(focused, kAXFocusedAttribute).value as? Bool == true,
+                    [editor, focused].allSatisfy({ node in
+                        AXAccess.element(node, kAXWindowAttribute).map { CFEqual($0, window) } == true
+                    }) else { return false }
+                return NativeTextMarkerSelection.ownership(of: editor, reportedBy: focused)
+            }
+        }
         var pid: pid_t = 0
         guard AXUIElementGetPid(window, &pid) == .success else { return false }
         var seen = [AXUIElement](), matched = [AXUIElement]()
