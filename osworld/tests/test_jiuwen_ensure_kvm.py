@@ -1,6 +1,3 @@
-# coding: utf-8
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-
 """ensure_kvm: a run must not boot a guest without /dev/kvm.
 
 Without KVM the docker provider silently falls back to unaccelerated QEMU and
@@ -13,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from osworld import ensure_kvm as mod
+from jiuwen import ensure_kvm as mod
 
 
 @pytest.fixture

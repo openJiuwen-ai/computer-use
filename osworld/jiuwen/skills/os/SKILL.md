@@ -5,9 +5,8 @@ description: How to do Ubuntu (GNOME) system tasks through the desktop tools and
 # Ubuntu desktop and system tasks
 
 Most OS tasks are checked by running commands after you stop (gsettings, getent, ls, stat, file contents),
-so the usual command-line tools are the reliable way to make and check the change. Run them from your
-`computer_use` code with `subprocess.run(...)`; when the check reads the terminal (see below), type them into
-the open terminal window instead.
+so the usual command-line tools are the reliable way to make and check the change. Run them with `bash`, which
+types into the visible terminal.
 
 ## GNOME settings
 - GNOME stores its settings in dconf; `gsettings get|set <schema> <key> [value]` reads and writes them and the
@@ -133,7 +132,7 @@ GNOME Terminal:
   files you were asked to produce, or the terminal's history and output. The result has to be in that system
   state, not only shown on screen.
 - When a task says to do something in the terminal or from the command line, the check may read the terminal's
-  history; type those commands into the visible terminal window, not in a hidden `subprocess`.
+  history; run those commands with `bash` (it types into the visible terminal), not in a hidden background shell.
 - When an SSH user is limited to one directory, make that directory the user's home (`useradd -d <dir>` or
   `usermod -d <dir>`), so their sessions start there; do not create a separate default home for them unless the
   task asks.
