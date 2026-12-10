@@ -457,8 +457,8 @@ _inspect_queries = {
     "applications": obj(
         {
             "kind": enum("applications"), "path": identity.optional(), "installation": identity.optional(),
-            "includeEnded": boolean().optional(), "windowTitle": identity.optional(), "windowSummary": boolean().optional(),
-            "launchSelector": identity.optional(),
+            "includeEnded": boolean().optional(), "windowTitle": identity.optional(),
+            "windowSummary": boolean().optional(), "launchSelector": identity.optional(),
         }
     ),
     "windowCatalogue": obj(dict(kind=enum("windowCatalogue"), appName=identity)),

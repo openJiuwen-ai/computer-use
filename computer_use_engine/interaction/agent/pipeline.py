@@ -24,7 +24,7 @@ from computer_use.interaction.query.instances.scope import (
     retain_fixed_failure,
     validate_session,
 )
-from computer_use.interaction.read.acquisition.components.support import expired_image_trees
+from computer_use.interaction.read.acquisition.components.support import expired_image_tree_scope, expired_image_trees
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
@@ -210,26 +210,27 @@ class AgentInterfacePipeline:
         explicit_read: bool = False,
         explicit_window: bool = False,
     ) -> Observation:
-        try:
-            return await self.read_pipeline.run(
-                ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
-                on_observation=explicit_observation_completed if explicit_read else None,
-                explicit_read=explicit_read, explicit_window=explicit_window,
-            )
-        except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
-            # A principal read performs its own later directory collection;
-            # consume its exact root evidence just like the initial refresh.
-            # pylint: disable-next=protected-access
-            selection = self.controller.state(ui).selection or ui._instance.anchor
-            if selection is not None:
+        with expired_image_tree_scope(enabled=explicit_read and view == "both"):
+            try:
+                return await self.read_pipeline.run(
+                    ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
+                    on_observation=explicit_observation_completed if explicit_read else None,
+                    explicit_read=explicit_read, explicit_window=explicit_window,
+                )
+            except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
+                # A principal read performs its own later directory collection;
+                # consume its exact root evidence just like the initial refresh.
                 # pylint: disable-next=protected-access
-                retain_fixed_failure(ui._instance, selection, error)
-            raise
-        except (ComputerUseError, TimeoutError) as error:
-            trees = expired_image_trees(error)
-            if explicit_read and view == "both" and trees:
-                return publish_expired_trees(self.controller, error, trees, explicit_observation_completed)
-            raise
+                selection = self.controller.state(ui).selection or ui._instance.anchor
+                if selection is not None:
+                    # pylint: disable-next=protected-access
+                    retain_fixed_failure(ui._instance, selection, error)
+                raise
+            except (ComputerUseError, TimeoutError) as error:
+                trees = expired_image_trees(error)
+                if trees:
+                    return publish_expired_trees(self.controller, error, trees, explicit_observation_completed)
+                raise
 
     async def read_desktop(self, view: str, full: bool) -> Observation:
         """Publish a desktop image or a selectable application directory.

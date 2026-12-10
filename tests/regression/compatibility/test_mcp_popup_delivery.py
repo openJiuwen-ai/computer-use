@@ -88,6 +88,7 @@ def popup_fixture(failure=None, *, capture_parent=False, transient=False, image_
 
     class Port:
         platform = "macos"
+
         def __init__(self):
             self.connection = SimpleNamespace(
                 session="session",
@@ -485,6 +486,31 @@ def test_combined_read_delivers_reference_free_text_when_image_connection_retire
     assert "references expired" in result.text.lower() and result.screenshot is None
     data = observation_data(result)
     assert not data["refs"] and not data["windows"]
+
+
+def test_separate_reads_do_not_share_partial_text_on_the_same_native_error(native_read):
+    from computer_use.errors import ComputerUseError
+
+    failure = ComputerUseError({
+        "code": "execution_failed", "effect": "none", "target": "native", "detail": "connection interrupted",
+    })
+    first = popup_fixture(capture_parent=True)
+    second = popup_fixture(capture_parent=True)
+
+    async def lose_image(*args, **kwargs):
+        first.port.connection.session_identity = None
+        raise failure
+
+    async def lose_directory(*args, **kwargs):
+        second.port.connection.session_identity = None
+        raise failure
+
+    first.port.capture = lose_image
+    second.port.directory = lose_directory
+    assert "Add application" in first.app.read(view="both").text
+    with pytest.raises(ComputerUseError) as next_read:
+        second.app.read(view="both")
+    assert next_read.value is failure
 
 
 @pytest.mark.parametrize(("view", "code"), [("image", "execution_failed"), ("both", "cancelled"), ("both", "permission_denied")])

@@ -175,7 +175,9 @@ class NativeDirectory:
         if window_summary and windows_complete:
             for app_id, app in applications.items():
                 visible = [item.window for item in members.get(app_id, ()) if item.window.mapped]
-                app["windowSummary"] = {"count": len(visible), "titles": [w.title[:512] for w in visible if w.title][:2]}
+                app["windowSummary"] = {
+                    "count": len(visible), "titles": [w.title[:512] for w in visible if w.title][:2],
+                }
         for identifier_local, keys in match_keys.items():
             if len(keys) > 64:
                 gap(notes, "Application window-class identities exceed 64 entries.")
