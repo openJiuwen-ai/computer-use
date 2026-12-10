@@ -72,7 +72,7 @@ most useful tool here.
   workspace file in the window. File > **Save Workspace As...** persists the set
   as a `.code-workspace` file.
 
-## Reliable verification (via shell commands)
+## Reliable verification (via bash)
 
 Most settings/keybinding/workspace tasks are graded by reading the JSON files
 above directly, not by screen state -- so after making a change, `cat` or

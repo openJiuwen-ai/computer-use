@@ -15,15 +15,15 @@ No focus click is needed before keys once a shape or field is active.
 - With no text box in edit mode: `home` = first slide, `end` = last slide,
   `pagedown` / `pageup` = next / previous slide. Ctrl+Home / Ctrl+End move the
   caret inside text, not between slides.
-- The status bar reads `Slide N of M`; find it in the window's tree
-  (`app.read()`) rather than by eye.
+- The status bar reads `Slide N of M`; find it with
+  `get_window_state(query="Slide .* of")` rather than by eye.
 
 ## Menus and dialogs
 
 - Alt+letter opens a menu: Alt+F File, Alt+E Edit, Alt+V View, Alt+I Insert,
   Alt+O Format, Alt+S Slide, Alt+T Tools. Then press the item's underlined
-  letter, or arrow down and Enter. `app.read()` lists the open menu's items, and
-  `app.element("<item>").click()` clicks one, if you prefer to click.
+  letter, or arrow down and Enter. `get_window_state(query="menu|item")` lists the
+  open menu's items and their positions if you prefer to click.
 - Dialogs are separate windows; the canvas behind them goes quiet, which is
   expected. Read the dialog's fields off the returned screenshot, move between
   them with `tab` / Shift+Tab, type values, and press `enter` for OK or `esc`

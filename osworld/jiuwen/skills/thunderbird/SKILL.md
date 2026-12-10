@@ -72,7 +72,7 @@ The "Choose User Profile" picker is a startup dialog: run `thunderbird -P` (or
 Troubleshooting Information); use that when the task asks for the profile page
 inside the app.
 
-## Reliable verification (via shell commands)
+## Reliable verification (via bash)
 
 The profile lives at `~/.thunderbird/<random>.default-release/` (the prefix
 is randomized per install, so glob for it). Useful files, all plain

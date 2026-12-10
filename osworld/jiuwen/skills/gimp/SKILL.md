@@ -27,8 +27,7 @@ use it.
   change, not a way of hiding the docks.
 - Top menus: File, Edit, Select, View, Image, Layer, Colors, Tools, Filters,
   Windows, Help. Reach them with the mouse (read positions from the screenshot)
-  or, once a menu is open, read the window (`app.read()`) and click the item by name
-  (`app.element("<item>").click()`).
+  or, once a menu is open, `get_window_state(query="menu|item")` to click an item.
 - Many dialogs (Scale Image, Canvas Size, Export) are separate windows -- read
   their fields off the screenshot, Tab between them, and confirm on the next
   screenshot that the dialog closed.
