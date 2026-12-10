@@ -170,8 +170,8 @@ def build_wheels(
         raise ValueError("Supply --backend-dir or --repository owner/repo (or GITCODE_REPOSITORY).")
     directory.mkdir(parents=True, exist_ok=True)
     ignore_artifacts = shutil.ignore_patterns(
-        ".git", ".venv", ".build", "build", "dist", "__pycache__", ".artifacts", "target", "_ax_read.*.so", "_ax_read.*.pyd",
-        ".pytest_cache", ".ruff_cache", "outputs", "logs", "report", "*.egg-info",
+        ".git", ".venv", ".build", "build", "dist", "__pycache__", ".artifacts", "target",
+        "_ax_read.*.so", "_ax_read.*.pyd", ".pytest_cache", ".ruff_cache", "outputs", "logs", "report", "*.egg-info",
     )
     windows_sources = root / "os_adapter/windows"
 
@@ -235,7 +235,9 @@ def main(argv=None):
     )
     wheels.add_argument("--output", type=Path, default=Path("dist"))
     for stage in (native, wheels):
-        stage.add_argument("--macos-release-team", help="Require the official Developer ID signature for this Apple Team ID.")
+        stage.add_argument(
+            "--macos-release-team", help="Require the official Developer ID signature for this Apple Team ID.",
+        )
     args = parser.parse_args(argv)
     try:
         if getattr(args, "macos_release_team", None) is not None:

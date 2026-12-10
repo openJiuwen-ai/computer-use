@@ -75,6 +75,22 @@ def test_source_rust_build_failure_is_reported(capture_wheel, monkeypatch, tmp_p
     assert "Python:" in caplog.text and "cargo:" in caplog.text
 
 
+def test_editable_install_leaves_rust_to_explicit_build(capture_wheel, monkeypatch, tmp_path):
+    distribution, _ = capture_wheel()
+    command = distribution.get_command_obj("build_ext")
+    command.ensure_finalized()
+    command.build_lib = str(tmp_path / "build")
+    command.editable_mode = True
+
+    def fail(_root, _destination):
+        raise RuntimeError("Rust compiler unavailable during editable install")
+
+    monkeypatch.setitem(command.build_extension.__globals__["READ_ENGINE"], "build_read_engine", fail)
+    command.run()
+    assert not command.get_outputs()
+    assert distribution.has_ext_modules()
+
+
 @pytest.mark.parametrize(("target", "member", "platform_tag"), [
     ("macos-x86_64", "os_adapter/macos/.build/Jiuwen CUA.app/Contents/MacOS/computer-use-driver", "macosx_14_0_x86_64"),
     ("linux-x86_64", "os_adapter/linux/.build/driver-0.0.1-py3-none-any.whl", "linux_x86_64"),

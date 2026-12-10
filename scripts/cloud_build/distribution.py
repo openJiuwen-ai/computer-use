@@ -70,7 +70,9 @@ def fingerprint(root, target):
     for name in source_names:
         path = native / name
         if path.is_dir():
-            inputs.extend(p for p in path.rglob("*") if p.suffix in (".swift", ".m", ".h", ".cs", ".py") and p.is_file())
+            inputs.extend(
+                p for p in path.rglob("*") if p.suffix in (".swift", ".m", ".h", ".cs", ".py") and p.is_file()
+            )
         else:
             inputs.append(path)
     if system != "linux":

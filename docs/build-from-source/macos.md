@@ -93,7 +93,7 @@ uv pip install --python .venv "$wheel"
 
 ## 本地开发
 
-在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。
+在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。`computer-use-build` 会构建 Rust 扩展并准备平台驱动。
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -102,7 +102,7 @@ uv run --python 3.12 --no-sync computer-use-permissions --request
 ```
 
 - 修改 Python 后重启宿主。修改依赖或入口时重跑 `uv sync`。
-- 修改 Rust 后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
+- 修改 Rust 后重跑 `computer-use-build`，再重启宿主。
 - 修改 Swift 后重跑 `computer-use-build`，再重启宿主。
 
 ### 复用本机开发签名

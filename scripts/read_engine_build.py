@@ -202,14 +202,14 @@ def _rust_commands(crate, environment, toolchain):
     return str(bin_directory / f"rustc{suffix}"), str(bin_directory / f"cargo{suffix}")
 
 
-def build_read_engine(root, output):
+def build_read_engine(root, output=None):
     build = host_build()
     if build is None:
         raise RuntimeError(HOST_REQUIREMENT)
-    output = Path(output)
+    crate = Path(root) / "computer_use_engine/interaction/read/accessibility"
+    output = crate / build.filename if output is None else Path(output)
     if output.name != build.filename:
         raise RuntimeError(f"The stable ABI extension must be named {build.filename}.")
-    crate = Path(root) / "computer_use_engine/interaction/read/accessibility"
     # Keep Windows linker outputs close to the checkout root to leave room
     # for Cargo's nesting.
     target_root = crate.resolve() / "target"

@@ -69,7 +69,9 @@ with report_build_failure("wheel configuration"):
     else:
         ENGINE_BUILD = READ_ENGINE["host_build"]()
         if BACKEND_TARGET is not None and (ENGINE_BUILD is None or ENGINE_BUILD.backend_target != BACKEND_TARGET):
-            raise RuntimeError(READ_ENGINE["HOST_REQUIREMENT"] + " For cross-host wheel assembly, supply its SDK archive.")
+            raise RuntimeError(
+                READ_ENGINE["HOST_REQUIREMENT"] + " For cross-host wheel assembly, supply its SDK archive."
+            )
         ENGINE_TAG = ENGINE_BUILD.wheel_tag if ENGINE_BUILD else None
         ENGINE_FILENAME = ENGINE_BUILD.filename if ENGINE_BUILD else None
 
@@ -256,6 +258,17 @@ class BuildWithResources(build_py):
 
 
 class BuildReadEngine(build_ext):
+    def run(self):
+        # Editable installs link to the source tree. computer-use-build writes the Rust extension there.
+        if not self.editable_mode:
+            super().run()
+
+    def get_outputs(self):
+        return [] if self.editable_mode else super().get_outputs()
+
+    def get_output_mapping(self):
+        return {} if self.editable_mode else super().get_output_mapping()
+
     def get_ext_filename(self, ext_name):
         filename = Path(super().get_ext_filename(ext_name))
         return str(filename.with_name(ENGINE_FILENAME) if ENGINE_FILENAME else filename)
@@ -281,7 +294,7 @@ class BackendWheel(bdist_wheel):
             platform_tag = ENGINE_TAG[2]
             if self.plat_name not in (None, platform_tag):
                 raise ValueError(f"The native build requires wheel platform {platform_tag}.")
-            self.plat_name = platform_tag
+            self.ensure_string("plat_name", platform_tag)
             super().finalize_options()
 
     def get_tag(self):

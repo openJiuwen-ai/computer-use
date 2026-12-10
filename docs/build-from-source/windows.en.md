@@ -86,7 +86,7 @@ The check prints `None` when the native components are available. If the build f
 
 ## Local development
 
-Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed.
+Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` builds the Rust extension and prepares the platform driver.
 
 ```powershell
 uv sync --python 3.12 --no-dev
@@ -95,5 +95,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, rerun `computer-use-build` and restart the host.
 - After editing the C# driver, rerun `computer-use-build` and restart the host.

@@ -76,12 +76,9 @@ def inspect_archive(root, filename):
         manifest = json.loads(archive.read(MANIFEST))
         tag = manifest["wheel_tag"]
         build = BUILD["build_for"](manifest["target"], tag[0]) if len(tag) == 3 else None
-        if (
-            manifest["format"] != FORMAT
-            or build is None
-            or tuple(tag) != build.wheel_tag
-            or manifest["filename"] != build.filename
-        ):
+        if build is None or manifest["format"] != FORMAT:
+            raise ValueError("Invalid native SDK artifact target, ABI or extension name.")
+        if (tuple(tag), manifest["filename"]) != (build.wheel_tag, build.filename):
             raise ValueError("Invalid native SDK artifact target, ABI or extension name.")
         if len(archive.namelist()) != 3 or set(archive.namelist()) != {MANIFEST, build.filename, NOTICE}:
             raise ValueError("Native SDK artifact file list is inconsistent.")
@@ -168,14 +165,9 @@ def assemble_wheel(root, driver_archive, engine_archive, output):
     }
 
     def skip_local_artifacts(_directory, names):
-        return {
-            name
-            for name in names
-            if name in ignored
-            or name.startswith(".")
-            or name.endswith(".egg-info")
-            or (name.startswith("_ax_read.") and name.endswith((".so", ".pyd")))
-        }
+        excluded = {name for name in names if name.startswith(".") or name.endswith(".egg-info")}
+        excluded.update(name for name in names if name.startswith("_ax_read.") and name.endswith((".so", ".pyd")))
+        return excluded | ignored.intersection(names)
 
     with tempfile.TemporaryDirectory(prefix="computer-use-native-wheel-") as temporary:
         staging = Path(temporary)
