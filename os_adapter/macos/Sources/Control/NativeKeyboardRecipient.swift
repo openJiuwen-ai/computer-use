@@ -82,6 +82,7 @@ import ApplicationServices
         let element: AXUIElement
         let window: AXUIElement
         var relation: NativeReceiverRelation? = nil
+        var addressedEditor = false
     }
     /// A compound input may legally change responders. Bind the final endpoint check
     /// to the receiver proved by the semantic check for this down, including an
@@ -103,7 +104,8 @@ import ApplicationServices
             let reported = state.focus ?? (state.relatedEditor == nil ? nil : state.reportedFocus)
             guard let receiver = reported ?? (state.focusReportAbsent ? addressed : nil),
                 !CFEqual(receiver, window), !CFEqual(receiver, state.surface ?? window) else { return }
-            expected = .init(element: receiver, window: window)
+            expected = .init(element: receiver, window: window,
+                             addressedEditor: addressed.map { CFEqual($0, receiver) } == true)
         }
     }
     /// Retained only by a qualified local editor route with an exact receiver.
@@ -304,7 +306,17 @@ import ApplicationServices
         let lost = DriverError("the original local keyboard receiver lost focus; remaining input was not sent",
                                code: .staleTarget)
         guard pid == presenter, let original = localKeyboardWindow, original.id == window, original.pid == presenter,
-            query.actualPID(editor) == pid else { throw lost }
+            let editorPID = query.actualPID(editor) else { throw lost }
+        if editorPID != pid {
+            // A hosted WebView receives keys in the host window, while its addressed
+            // accessibility editor can live in the renderer. Prove this exact route
+            // before rechecking the current field focus below.
+            guard expected.addressedEditor, query.belongs(editor, original),
+                let area = query.webArea(editor, original, editorPID),
+                KeyboardEventRoute.resolve(hostWindow: original.id, focusWindow: query.windowID(editor),
+                                           webAreaWindow: query.windowID(area), hasHostedWebArea: true) == .host
+            else { throw lost }
+        }
         // AX window/containment lookups can re-enter the provider and change focus.
         // Check those first so the last report before an ordinary down is the responder.
         try validateLocalWindow(editor, using: query, failure: .staleTarget)

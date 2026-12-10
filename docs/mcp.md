@@ -99,6 +99,7 @@ SDK 方法同步返回结果。通过 `computer.app(id)` 选应用，用 `app.re
 后续默认返回 diff，可用 `app.read(full=True)` 请求全文。SDK 的 `observation.text` 始终是完整文字。
 
 同次工具调用保留每条动作回执。同一范围的自动观察可合并，独立弹层和显式读取仍分别交付。
+对已编号的控件，结构化回执可在 `observed_control` 中给出原观察里的角色、名称和标识符。编辑框缺少标识符时，可附带当时确认的父控件标识。这些字段用于核对本次输入的目标。
 对象写入可附带相关文字观察，查看 `result.observation`、`observation_status` 和
 `observation_error`。观察失败不抹掉动作回执。需要截图时显式读取，派发回执由调用方结合界面判断。
 

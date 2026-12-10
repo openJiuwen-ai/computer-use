@@ -30,7 +30,7 @@ final class SparseWindow: NSWindow {
     let icon = ImageCell(frame: NSRect(x: 12, y: 12, width: 24, height: 24))
     let poster = ImageCell(frame: NSRect(x: 64, y: 8, width: 210, height: 170))
     var mode = "sparse"
-    override func accessibilityChildren() -> [Any]? { mode == "ordinary" ? [branch] : [] }
+    override func accessibilityChildren() -> [Any]? { ["ordinary", "partial-web"].contains(mode) ? [branch] : [] }
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
         if mode == "empty" { return self }
         let location = convertPoint(fromScreen: point)
@@ -40,7 +40,11 @@ final class SparseWindow: NSWindow {
 
     func display(_ mode: String) {
         self.mode = mode
-        branch.setAccessibilityRole(mode == "nested" ? .sheet : .group)
+        switch mode {
+        case "nested": branch.setAccessibilityRole(.sheet)
+        case "partial-web": branch.setAccessibilityRole(NSAccessibility.Role(rawValue: "AXWebArea"))
+        default: branch.setAccessibilityRole(.group)
+        }
         icon.frame = mode == "separate" ? NSRect(x: 30, y: 10, width: 70, height: 65)
                                        : NSRect(x: 12, y: 12, width: 24, height: 24)
         poster.frame = mode == "separate" ? NSRect(x: 175, y: 8, width: 100, height: 170)
@@ -90,8 +94,11 @@ func update() {
     let mode = (try? String(contentsOf: directory.appendingPathComponent("mode"), encoding: .utf8)) ?? "sparse"
     if mode != previous {
         target.display(mode)
-        target.branch.setAccessibilityChildren(
-            mode == "foreign-child" ? [target.icon, target.poster, sibling.icon] : [target.icon, target.poster])
+        switch mode {
+        case "foreign-child": target.branch.setAccessibilityChildren([target.icon, target.poster, sibling.icon])
+        case "partial-web": target.branch.setAccessibilityChildren([target.icon])
+        default: target.branch.setAccessibilityChildren([target.icon, target.poster])
+        }
         if mode == "covered" {
             sibling.order(.above, relativeTo: target.windowNumber)
         } else if mode == "dismiss" {
