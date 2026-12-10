@@ -169,9 +169,13 @@ def test_linux_global_declares_only_available_intents(runtime):
     x11 = runtime()
     assert "nativeGlobalInputIntentsV1" in x11.capabilities and "nativeGlobalInput" in x11.capabilities
     assert "nativePointLocation" in x11.capabilities
+    assert "nativeHeldDragStateV1" in x11.capabilities
     assert {c.split(":")[1] for c in x11.capabilities if c.startswith("nativeGlobalInput:")} == {
         "click",
         "drag",
+        "drag_begin",
+        "drag_move",
+        "drag_end",
         "scroll",
         "key",
         "insert",
@@ -179,6 +183,7 @@ def test_linux_global_declares_only_available_intents(runtime):
     for desktop in [runtime("wayland", False), runtime(xtest=False)]:
         assert "nativeGlobalInputIntentsV1" in desktop.capabilities
         assert "nativeGlobalInput" not in desktop.capabilities
+        assert "nativeHeldDragStateV1" not in desktop.capabilities
         assert not any(c.startswith("nativeGlobalInput:") for c in desktop.capabilities)
 
 
@@ -512,3 +517,48 @@ def test_element_locator_uses_only_original_bounds_and_freezes_result(runtime):
     engine.b.ax.rect.assert_called_once_with(element)
     with pytest.raises(Failure, match="another surface"):
         engine.perform("locatePoint", {"target": {**target, "surface": "sibling"}, "point": None}, ctx)
+
+
+def test_app_held_capability_requires_a_real_directed_provider_without_xtest(runtime):
+    native = runtime(xtest=False)
+    assert "nativeAppHeldDragV1" not in native.capabilities
+    native.b.desktop.can_app_drag = True
+    # The production X11 class supplies this port independently of XTEST.
+    from computer_use_linux.runtime.native import NativeExecution
+    directed = NativeExecution(native.b, "directed")
+    assert "nativeAppHeldDragV1" in directed.capabilities
+    assert "nativeAppInput:drag_begin" in directed.capabilities
+    assert "nativeHeldDragStateV1" in directed.capabilities
+    assert "nativeGlobalInput:drag_begin" not in directed.capabilities
+    native.b.desktop.session_type = "wayland"
+    assert "nativeAppHeldDragV1" not in NativeExecution(native.b, "wayland").capabilities
+
+
+def test_app_held_end_uses_native_scope_without_a_live_image_or_accessibility(runtime):
+    from uuid import uuid4
+
+    from computer_use_linux.contracts.protocol import Request
+    from computer_use_linux.runtime.native import NativeExecution
+
+    original = runtime(xtest=False)
+    original.b.desktop.can_app_drag = True
+    native = NativeExecution(original.b, "session")
+    identifier = str(uuid4())
+    target = dict(element_binding(), node=None)
+    scope = tuple(target[key] for key in ("session", "instance", "rootWindow", "surface"))
+    native.drags.finished[identifier] = {"state": "released"}
+    native.drags.finished_scopes[identifier] = scope
+    native.directory.validate = Mock(side_effect=AssertionError("cleanup must not query a vanished window"))
+    ctx = Request(time.monotonic() + 5, Event())
+    operation = native.perform("begin", {"mode": "write", "target": target,
+                               "intent": {"kind": "drag_end", "parameters": {"gestureId": identifier}}}, ctx)
+    result = native.perform(
+        "execute",
+        {"operation": operation["operation"], "step": 1,
+         "command": {"kind": "app_drag", "primitiveId": "app_drag", "target": target, "foreground": False}},
+        ctx,
+    )
+    assert result["dispatch"] == "notDispatched" and result["confirmation"] == "confirmed"
+    assert result["impact"]["effects"][0]["transport"] == "process"
+    native.perform("finish", {"operation": operation["operation"]}, ctx)
+    native.directory.validate.assert_not_called()

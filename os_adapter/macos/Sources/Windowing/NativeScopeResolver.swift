@@ -64,7 +64,7 @@ import ApplicationServices
             guard request["point"] is NSNull, let node = target.node else {
                 throw DriverError("element point locator requires an element and no image point", code: .invalidRequest)
             }
-            let element = try applications.pointElement(node, scope: target.surface)
+            let element = try applications.retainedElement(node, scope: target.surface)
             result = try Self.elementCenter(element)
         }
         try RequestDiagnostics.checkCancellation()
@@ -122,7 +122,7 @@ import ApplicationServices
         guard locator["point"] is NSNull, target.capture == nil, let node = target.node else {
             throw DriverError("window click requires an original image point or element", code: .invalidRequest)
         }
-        let element = try applications.pointElement(node, scope: target.surface)
+        let element = try applications.retainedElement(node, scope: target.surface)
         let surface = directory.surface(scope)
         guard let app = surface?.owner ?? directory.applicationRoot(scope)?.owner else {
             throw DriverError("the element's application ended", code: .staleTarget)
@@ -403,6 +403,19 @@ import ApplicationServices
                 entry.owner, nativeWindows: native, purpose: .inputValidation, reportIssue: noteIssue)
         }
         guard windows.contains(where: { $0.ref == root }) else {
+            if discovered.window == root, discovered.element == nil {
+                switch directory.nativeWindowPresence(discovered) {
+                case .live:
+                    throw DriverError(
+                        "the window is open and this input route needs an accessibility receiver. "
+                        + "Use its image to focus it with Computer.click before sending Computer keyboard input.",
+                        code: .inputUnavailable)
+                case .unknown:
+                    throw DriverError("the original window's current availability could not be confirmed",
+                                      code: .observationIncomplete)
+                case .ended, nil: break
+                }
+            }
             throw DriverError("the original working window or surface closed", code: .staleTarget)
         }
         guard windows.contains(where: { $0.ref == discovered.window }) else {
@@ -418,8 +431,15 @@ import ApplicationServices
         }
         let graph = NativeWindowBoundary.inputWindows(windows, native: native)
         let candidate = interactionSurface.flatMap { surface in windows.first { CFEqual($0.element, surface) }?.ref }
-        let window = NativeWindowBoundary.interactionWindow(
-            observed: discovered.window, candidate: candidate, windows: graph)
+        let window: String
+        if let child = observed?.observedChildWindow, candidate == nil {
+            window = try NativeWindowBoundary.witnessedChild(
+                child, of: discovered.window, windows: graph,
+                unknownParents: Set(windows.filter(\.parentUnknown).map(\.ref)))
+        } else {
+            window = NativeWindowBoundary.interactionWindow(
+                observed: discovered.window, candidate: candidate, windows: graph)
+        }
         var ancestor: String? = window, seen = Set<String>()
         while let value = ancestor, value != root, seen.insert(value).inserted {
             ancestor = windows.first { $0.ref == value }?.parent
@@ -546,14 +566,10 @@ import ApplicationServices
         let node = try string(binding["node"], label: "node")
         let read = try applications.readRoot(node)
         if let menu = directory.applicationRoot(read.scope), menu.kind == .menuBar {
-            let anchors = try within.map { try applications.readRoot($0) }
-            guard anchors.allSatisfy({ $0.scope == read.scope && $0.application.isEqual(menu.owner) }) else {
-                throw DriverError("selected menu ancestry belongs to a different scope", code: .staleTarget)
-            }
+            let anchors = try within.map { try applications.retainedElement($0, scope: read.scope) }
             try op.check()
-            if try NativeMenuUnit.membership(anchors.map(\.element) + [read.element], root: menu.element) == .confirmed {
-                return
-            }
+            try NativeMenuUnit.requireMembership(anchors + [read.element], root: menu.element)
+            return
         }
         let anchors = try within.map { ref in
             var anchored = binding
@@ -1222,12 +1238,16 @@ import ApplicationServices
 
     func menuUnit(_ binding: [String: Any], within: [String] = []) throws -> NativeMenuUnit {
         let scope = try inputScope(binding)
-        guard scope.menuRoot != nil, let node = binding["node"] as? String else {
+        guard let root = scope.menuRoot, let node = binding["node"] as? String else {
             throw DriverError("menu unit requires an application-menu element", code: .invalidRequest)
         }
+        let target = try applications.readRoot(node)
+        // The addressed leaf is validated as a target. The retained ancestors
+        // describe a native path that the menu unit checks before dispatch.
+        let anchors = try within.map { try applications.retainedElement($0, scope: target.scope) }
         return NativeMenuUnit(
-            application: scope.application, window: scope.window, element: try applications.readRoot(node).element,
-            root: scope.menuRoot!, path: try (within + [node]).map { try applications.readRoot($0).element },
+            application: scope.application, window: scope.window, element: target.element,
+            root: root, path: anchors + [target.element],
             attachedDialogs: scope.window.flatMap {
                 NativeMenuAttachedDialogs.candidate(root: $0, evidence: scope.windowEvidence,
                                                     pid: scope.application.processIdentifier)
@@ -1253,7 +1273,7 @@ import ApplicationServices
             // The live identity check can retire its registry entry. Keep
             // the auxiliary AX proxy long enough to classify that failure.
             guard ref != requested, ref != region, let scope = binding["surface"] as? String,
-                let retained = try? applications.pointElement(ref, scope: scope),
+                let retained = try? applications.retainedElement(ref, scope: scope),
                 !CFEqual(retained, originalRequested), !CFEqual(retained, originalRegion)
             else { return try object(ref) }
             do { return try object(ref) }

@@ -20,7 +20,8 @@ from computer_use.session.interfaces import LookupContext, WindowIdentity
 from computer_use.session.operations import OperationDeadlineExceeded
 
 from .menus import remember_menu
-from .publication import capture_header, publish, related_focus_summary, tree_document
+from .presentations import CLOSED_MENU_GAP, menus_sampled_with_host
+from .publication import capture_header, publish, tree_document, window_focus_summary
 from .related import window_lifecycle
 from .window_parts import WindowPart, _collection_gap, _gap_line, _part_gap_lines
 
@@ -98,7 +99,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
     live_name_windows = frozenset()
     presentation_exhausted = any(not part.snapshots_numbered for _, part in displayed_parts)
     tree_heading = len(lines)
-    if any(part.tree is not None for _, part in displayed_parts):
+    if any(part.tree is not None and CLOSED_MENU_GAP not in part.gaps for _, part in displayed_parts):
         lines.append("Tree: full")
     elif window_family_only and not permitted:
         lines.append("Tree: not expanded; directory only.")
@@ -145,7 +146,12 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                     ),
                 )
             )
-        if part.tree is not None and id(part) in summarized_history:
+        if part.tree is not None and CLOSED_MENU_GAP in part.gaps:
+            lines.append(template(
+                "Historical AX capture {0}, intervalNs={1}.",
+                captured_metadata(part.tree).id, captured_metadata(part.tree).interval_ns,
+            ))
+        elif part.tree is not None and id(part) in summarized_history:
             lines.append(template(
                 "Captured AX source retained: {0}, intervalNs={1}; outside current read scope, tree not expanded.",
                 captured_metadata(part.tree).id, captured_metadata(part.tree).interval_ns,
@@ -186,18 +192,25 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
             else:
                 trees.append((part.target, part.tree))
                 member_trees[part.identity] = part.tree
+                if not member.current and any(menus_sampled_with_host(part)):
+                    evidence = instance.evidence.get(part.identity)
+                    if evidence is not None:
+                        controller.remember_observation(
+                            controller.state(ui), part.target, part.tree, historical_window=evidence,
+                        )
+                        live_name_windows |= {part.identity}
                 recovery_prefix = prepared.recovery_units
                 same_action_window = (
                     related is not None and part.target.session == related.original.session
                     and part.identity == current_identity == related.original_window
                 )
-                exact_scope = (
-                    same_action_window and window_context.scope_confirmed and part.identity == WindowIdentity(
-                        part.target.root_window, part.target.surface, part.target.instance
-                    )
+                target_identity = WindowIdentity(
+                    part.target.root_window, part.target.surface, part.target.instance
                 )
-                if exact_scope and directory.get("focusedWindow") == key:
-                    focus = related_focus_summary(part.target, prepared, ref)
+                exact_scope = window_context.scope_confirmed and part.identity == current_identity == target_identity
+                accepts_focus = related is None or same_action_window
+                if exact_scope and accepts_focus and directory.get("focusedWindow") == key:
+                    focus = window_focus_summary(part.target, prepared, ref)
                     if focus is not None:
                         lines.append(focus)
                 lines.append(tree_document(controller, part.target, part.tree, prepared=prepared))
@@ -208,7 +221,7 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                 if supplemental_window:
                     # An observed branch defeats the first tree's name authority even if the
                     # root is no longer confirmed and the branch cannot be presented.
-                    live_name_windows = frozenset({part.identity})
+                    live_name_windows |= {part.identity}
                 if supplemental_window and current_root is not None and current_root == part.target.node:
                     try:
                         branch = render.run(
@@ -233,7 +246,8 @@ def render_members(controller, ui, request, batch, displayed_parts, pixels, laun
                         delivered_supplement = (branch_tree,)
         if part.menus is not None and part.snapshots_numbered:
             lines.append("Application menu:")
-            owners, menu_trees = remember_menu(controller, ui, part.menus, key)
+            # A retained capture may outlive its catalogue entry or window slot.
+            owners, menu_trees = remember_menu(controller, ui, part.menus, part.identity)
             ui._lookup_scopes += owners
             for target, tree in menu_trees:
                 prepared = None

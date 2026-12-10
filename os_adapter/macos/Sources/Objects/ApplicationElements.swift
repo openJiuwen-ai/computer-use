@@ -4,6 +4,10 @@ import AppKit
 import ApplicationServices
 
 @MainActor final class ApplicationElements {
+    enum InputWindowWitness: Equatable {
+        case source
+        case attached(String)
+    }
     struct Target {
         let application: NSRunningApplication
         let launched: Date?
@@ -24,6 +28,11 @@ import ApplicationServices
         // window. A retained/partial ancestor list is not removal evidence.
         var contextComplete = false
         var popupOwner: NativePopupOwnerStamp<AXUIElement, NativeProcessIdentity>? = nil
+        var inputWindowWitness: InputWindowWitness? = nil
+        var observedChildWindow: String? {
+            guard case .attached(let window) = inputWindowWitness else { return nil }
+            return window
+        }
         var documentLocation: NativeDocumentLocation? = nil
         // Input ownership follows this exact registered target lifetime. A new
         // observation can refine it, but cannot transfer an editor to a new cell.
@@ -131,6 +140,10 @@ import ApplicationServices
             else { return nil }
         }
         target.popupOwner = previousTarget.popupOwner
+        if let nextWindow = newTarget.inputWindowWitness, nextWindow != previousTarget.inputWindowWitness,
+            newTarget.observedChildWindow != nil || previousTarget.observedChildWindow != nil
+        { return nil }
+        target.inputWindowWitness = newTarget.inputWindowWitness ?? previousTarget.inputWindowWitness
         target.cellEditorState = previousTarget.cellEditorState
         target.identity = identity
         target.role = identity.attributes["AXRole"] ?? newTarget.role

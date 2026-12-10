@@ -22,9 +22,12 @@ class PrimitiveConnection(Connection):
         global_input=True,
         extra_capabilities=(),
         held_drag=False,
+        impact=None,
+        drag_state=None,
     ):
         script = Path(__file__).resolve().parents[2] / "fixtures/global_input_driver.py"
-        configuration = (platform, dispatch, cleanup, confirmation, global_input, extra_capabilities, held_drag)
+        configuration = (platform, dispatch, cleanup, confirmation, global_input, extra_capabilities,
+                         held_drag, impact, drag_state)
         super().__init__(
             lambda: None,
             {"command": sys.executable, "args": [str(script), str(journal), json.dumps(configuration)]},

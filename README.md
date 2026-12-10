@@ -12,13 +12,21 @@ English | [简体中文](README_CN.md)
 
 </div>
 
+## See it in action: Blender
+
+**Give your agent hands for real desktop work.** Watch openJiuwen Computer Use turn basic geometry into a Blender scene with materials and lighting: shape the pedestal, add a sphere and an orbit ring, configure the light, and save the project. Connect your existing agent through [MCP](docs/mcp.en.md), or integrate [DeepAgent](docs/deepagent.en.md), to build your own desktop workflows.
+
+[![16-second Blender highlights: shaping the pedestal, coloring the sphere and adjusting the orbit ring. Click to open the video.](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+
+[▶ View or download the 2-minute demo](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · The GIF shows 16 seconds of selected clips, retaining the video's speed-ups. The two-minute demo is edited and sped up; playback time is not actual task duration. On-screen captions are in Chinese.
+
 ## Introduction
 
 Computer Use is the desktop-operation component of the openJiuwen Agent System Service layer. It reads the accessibility tree and screenshots of desktop applications, operates controls through mouse and keyboard input, and returns operation receipts. It supports macOS, Windows and Linux.
 
 Developers can adopt it in two ways:
 
-**Option 1: integrate the computer_use engine.** Connect an agent through MCP or call the Python SDK directly. The MCP tool `computer_use(title, code)` runs Python against the `Computer → App → Element` interface, with variables retained across calls. Agents use accessibility trees and screenshots to locate controls and verify operation results.
+**Option 1: integrate the computer_use engine.** Connect an agent through MCP or call the Python SDK directly. The MCP tool `computer_use(title, code)` runs Python against the `Computer → App → Element` interface, with variables retained across calls. Agents use accessibility trees and screenshots to locate controls and verify operation results. Call `computer.document("compile")` to learn how to discover, write, verify and publish reusable application methods from a plain Python SDK session.
 
 **Option 2: integrate the Computer Use DeepAgent.** Use the agent assembled on openJiuwen DeepAgent through its standard `invoke()`, `stream()` and `Runner` interfaces. Applications pass natural-language tasks to the agent, which observes the desktop, performs operations and checks their results.
 
@@ -34,7 +42,7 @@ Run Computer Use on the computer you want to control, in a logged-in and unlocke
 | Windows | Windows 10 version 1903 (build 18362) or later, or Windows 11, on x64. The driver requires .NET Framework 4.8 or 4.8.1. |
 | Linux | A glibc-based distribution on x86_64 or ARM64. The driver needs PyGObject, AT-SPI 2, the graphical session's D-Bus, and the X11 and xkbcommon libraries. Debian 13's AT-SPI passed verification. The version shipped with Debian 12 can time out when listing apps. Screenshots and simulated mouse and keyboard input require an X11 session. On Wayland, Computer Use can read the accessibility tree and perform the accessibility actions exposed by the app. The minimum glibc version for a prebuilt wheel depends on the artifact. |
 
-The SDK and MCP use standard CPython 3.11–3.15. DeepAgent uses CPython 3.11–3.13. Choose a prebuilt wheel that matches your Python minor version and system architecture. The Linux driver also needs a system Python 3.11 or later that can load PyGObject. See the [source build guide](docs/build-from-source.en.md) for dependency installation and build steps.
+The SDK and MCP use standard CPython 3.11–3.15. DeepAgent uses CPython 3.11–3.13. Choose a prebuilt wheel that matches your operating system and architecture. The Linux driver also needs a system Python 3.11 or later that can load PyGObject. See the [source build guide](docs/build-from-source.en.md) for dependency installation and build steps.
 
 ### Connect your existing agent with one prompt
 
@@ -77,7 +85,7 @@ DeepAgent manages model calls, conversation context and the tool loop. The engin
 - **Accessibility-tree first**: elements are numbered by decimal refs; `element(path)` queries, paged text reads and menu reads are supported.
 - **Verifiable receipts**: dispatch and post-action observation are reported separately. Observations show diffs by default. Request screenshots explicitly.
 - **Background-first input**: App methods accept an optional `window=` scope. On macOS, direct Computer methods send global input.
-- **Drag feedback on macOS**: hold, observe, adjust and release with `computer.begin_drag()`. See [usage and window-directed drag limits](docs/mcp.en.md#dragging-with-visual-feedback-on-macos).
+- **Drag feedback**: hold, observe, adjust and release with global `computer.begin_drag()` or window-directed `app.begin_drag()` on capable macOS, Windows and Linux X11 drivers. The normal MCP tool delivers the resulting image and state. See [usage and window-directed drag limits](docs/mcp.en.md#dragging-with-visual-feedback).
 - **Cross-platform native drivers**: one each for macOS, Windows and Linux behind the same protocol.
 - **Observable**: every execution is journaled as JSONL under `~/.computer-use/logs`, including code, observations and receipts.
 

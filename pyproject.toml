@@ -4,7 +4,7 @@ requires = [
     "wheel>=0.41.2",
     "pillow>=12.3,<13",
     "regex>=2024.11.6",
-    "pip>=23.1",
+    "pip>=23.1; sys_platform == 'linux'",
 ]
 build-backend = "setuptools.build_meta"
 
@@ -41,6 +41,8 @@ lint = [
 ]
 build = [
     "build>=1.2.2",
+    "packaging>=24",
+    "pip>=23.1",
     "setuptools>=68",
     "wheel>=0.41.2",
 ]
@@ -61,6 +63,7 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 [tool.setuptools.package-data]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
+"computer_use.skills" = ["compile-app/SKILL.md"]
 "computer_use_agent.cli" = ["config.example.json"]
 
 [tool.pytest.ini_options]

@@ -434,6 +434,8 @@ import XCTest
         let input: NativeChromiumWindowRead.Input?
         var original: [String: Any]?
         var activity: (any NativeApplicationContextInput)?
+        var blockedWindows: [String] = []
+        private(set) var inputBindingReads = 0
         private(set) var foregroundScopeReads = 0
         func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)? {
             foregroundScopeReads += 1
@@ -462,7 +464,8 @@ import XCTest
         {
             guard let original, let target = raw as? [String: Any], NSDictionary(dictionary: original).isEqual(to: target)
             else { throw Failure.perform }
-            return (original, [], original["node"] as? String)
+            inputBindingReads += 1
+            return (original, blockedWindows, original["node"] as? String)
         }
         func checkContainment(_ binding: [String: Any], within: [String], op: NativeOperation) throws {}
         func checkActuator(_ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, op: NativeOperation) throws {}
@@ -559,6 +562,39 @@ import XCTest
 }
 
 extension NativeExplicitPressWindowReadTests {
+    func testCapturedClickAdmissionUsesItsResolvedScopeAndLiveCheckSeesANewModal() throws {
+        let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
+                                      cancelForSharingStop: {})
+        let base = runtime.controlAccess
+        let target = try NativeTarget(["session": "session", "instance": "host", "rootWindow": "51",
+                                       "surface": "document", "node": NSNull(), "capture": "image"]).wire
+        let scopes = Scope(input: nil)
+        scopes.original = target
+        let offer = NativeClickContract(routeFamily: "macos.windowDirected.v1", delivery: .windowDirected,
+                                        admission: .ready, reason: nil, preparationOptions: [])
+        let contract = NativePrimitiveContract(id: "pointer", node: nil, within: [], actuator: nil, receiver: nil,
+                                               basis: [], unit: .pointer(.click), click: offer)
+        let access = NativeControlAccess(scopes: scopes, units: base.units, captures: base.captures,
+            desktop: base.desktop, objects: base.objects, accessibilityActivation: base.accessibilityActivation,
+            sharing: base.sharing, contracts: OfferedClick(contract), drags: base.drags, recordEffect: {})
+        let command = try NativeUnitCommand(["kind": "pointer_sequence", "primitiveId": contract.id,
+                                             "target": target, "foreground": false])
+        let intent = try NativeIntent(["kind": "click", "parameters": ["x": 24.0, "y": 30.0]], mode: "write")
+        let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: target,
+                                 clickContract: "v3", release: {}, cancelActive: {})
+        defer { _ = op.finish() }
+        let resolved = try ResolveNativeTargetPass.run(command, op: op, access: access)
+        XCTAssertEqual(scopes.inputBindingReads, 1)
+        let receipt = NativeExecutionReceipt(target: target, onEffect: {})
+        let boundary = try NativeUnitBoundary.make(command, op: op, resolved: resolved, receipt: receipt, access: access)
+        try CheckNativeWriteBoundaryPass.run(boundary)
+        XCTAssertEqual(scopes.inputBindingReads, 1)
+        scopes.blockedWindows = ["new-sheet"]
+        XCTAssertThrowsError(try boundary.checkConditions()) { XCTAssertEqual(($0 as? DriverError)?.code, .blockedByModal) }
+        XCTAssertEqual(scopes.inputBindingReads, 2)
+        XCTAssertEqual(receipt.dispatch, "notDispatched")
+    }
+
     private final class OfferedClick: NativeContractLookup {
         let contract: NativePrimitiveContract
         private let basis = NativeSelectionBasis(access: NativeApplicationAccess())

@@ -12,13 +12,21 @@
 
 </div>
 
+## 演示：让 Agent 动手操作 Blender
+
+**从基础几何体，到带材质与灯光的三维场景。** 这段演示展示了 openJiuwen Computer Use 在 Blender 中调整底座、创建球体与轨道圆环、设置材质和灯光，最后保存工程的操作过程。通过 [MCP](docs/mcp.md) 接入现有 Agent，或集成 [DeepAgent](docs/deepagent.md)，将电脑操作能力用于你自己的桌面工作流。
+
+[![16 秒 Blender 精选动图：底座变形、球体着色与轨道圆环调整，点击查看视频。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+
+[▶ 查看或下载 2 分钟演示](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · 上方为 16 秒精选动图，沿用原视频播放倍率。2 分钟演示视频经过剪辑与加速，并非任务实际执行耗时。
+
 ## 简介
 
 Computer Use 是 openJiuwen 智能体系统服务层（Agent System Service）中的桌面操作组件。它读取桌面应用的无障碍树与截图，通过鼠标键盘操作控件，并返回操作回执。当前支持 macOS、Windows、Linux。
 
 开发者有两种形式可以接入使用：
 
-**方法 1：接入 computer_use 引擎。** 通过 MCP 连接智能体，或直接调用 Python SDK。MCP 工具 `computer_use(title, code)` 提供 `Computer → App → Element` 接口，模型编写 Python 完成操作，变量跨调用保留。智能体结合无障碍树和截图定位控件，并读取界面验证操作结果。
+**方法 1：接入 computer_use 引擎。** 通过 MCP 连接智能体，或直接调用 Python SDK。MCP 工具 `computer_use(title, code)` 提供 `Computer → App → Element` 接口，模型编写 Python 完成操作，变量跨调用保留。智能体结合无障碍树和截图定位控件，并读取界面验证操作结果。在普通 Python SDK 会话中，用 `computer.document("compile")` 查看如何发现、编写、验证和发布可复用的应用方法。
 
 **方法 2：接入 Computer Use DeepAgent。** 使用基于 openJiuwen DeepAgent 组装的电脑操作智能体，通过标准 `invoke()`、`stream()` 和 `Runner` 接口集成到应用中。应用向智能体传入自然语言任务，由智能体观察桌面、执行操作并核对结果。
 
@@ -34,7 +42,7 @@ Computer Use 是 openJiuwen 智能体系统服务层（Agent System Service）�
 | Windows | Windows 10 1903（Build 18362）及以上，或 Windows 11，均为 x64。驱动需要 .NET Framework 4.8 或 4.8.1。 |
 | Linux | 使用 glibc 的 x86_64 或 ARM64 Linux。驱动需要 PyGObject、AT-SPI 2、图形会话的 D-Bus，以及 X11 和 xkbcommon 库。Debian 13 自带的 AT-SPI 已验证，Debian 12 自带的版本可能导致应用枚举超时。截图和模拟鼠标键盘输入需要 X11 会话。Wayland 下可读取应用提供的无障碍树并执行其无障碍动作。预编译包的 glibc 版本要求取决于具体制品。 |
 
-SDK 和 MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 CPython 3.11–3.13。预编译 wheel 须与 Python 小版本和系统架构匹配。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11 或更高版本。依赖安装和构建步骤见[源码构建指南](docs/build-from-source.md)。
+SDK 和 MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 CPython 3.11–3.13。预编译 wheel 须与操作系统和架构匹配。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11 或更高版本。依赖安装和构建步骤见[源码构建指南](docs/build-from-source.md)。
 
 ### 一句话接入现有 Agent
 
@@ -77,7 +85,7 @@ DeepAgent 负责模型调用、对话上下文与工具循环。引擎维护目�
 - **无障碍树优先**：元素按十进制 ref 编号，支持 `element(path)` 路径查询、文本分页读取、菜单读取。
 - **可核验回执**：派发结果与写后观察分别返回。观察默认展示 diff，截图通过显式读取获取。
 - **后台优先输入**：App 方法可用 `window=` 指定范围。macOS 的全局输入由 Computer 的直接输入方法触发。
-- **macOS 拖动反馈**：通过 `computer.begin_drag()` 按住、观察、调整并松开，详见[使用方法与窗口定向拖动限制](docs/mcp.md#macos-拖动与视觉反馈)。
+- **拖动反馈**：通过支持持按能力的 macOS、Windows、Linux X11 驱动，使用全局 `computer.begin_drag()` 或窗口定向 `app.begin_drag()` 按住、观察、调整并松开，通用 MCP 工具交付新图与状态。详见[使用方法与窗口定向拖动限制](docs/mcp.md#拖动与视觉反馈)。
 - **跨平台原生驱动**：macOS、Windows、Linux 各一套，协议一致。
 - **可观测**：每次执行写入 `~/.computer-use/logs` 的 JSONL 日志，含代码、观测与回执。
 

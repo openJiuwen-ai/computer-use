@@ -20,6 +20,17 @@ enum NativeWindowBoundary {
         return observed
     }
 
+    /// An originally witnessed child is part of the target's input binding.
+    /// Check its current attachment without falling back to a different window.
+    static func witnessedChild(
+        _ child: String, of observed: String, windows: [AppSelection.Window], unknownParents: Set<String>
+    ) throws -> String {
+        let known = windows.filter { !unknownParents.contains($0.ref) }
+        if interactionWindow(observed: observed, candidate: child, windows: known) == child { return child }
+        throw DriverError("the observed control window is no longer confirmed within its original scope",
+                          code: .inputUnavailable)
+    }
+
     /// A confirmed modal descendant is the current interaction range even
     /// when the public App remains bound to its original document. Prune only
     /// after proving that live relationship; ordinary panels and unknown or

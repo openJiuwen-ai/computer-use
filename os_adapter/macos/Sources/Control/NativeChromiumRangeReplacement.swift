@@ -37,7 +37,7 @@ import ApplicationServices
         attributes?.contains("AXEditableAncestor") == true && ancestor == element && highest == element
     }
 
-    private static func ownsEditor(_ element: AXUIElement) -> Bool {
+    static func ownsEditor(_ element: AXUIElement) -> Bool {
         var names: CFArray?
         guard AXUIElementCopyAttributeNames(element, &names) == .success, let attributes = names as? [String],
             attributes.contains("AXEditableAncestor"),
@@ -60,15 +60,6 @@ import ApplicationServices
         return selectedTextWritable == false && valueWritable() == false
     }
 
-    static func ownsPosition<Node: Equatable>(_ node: Node, editor: Node, editableAncestor: (Node) -> Node?) -> Bool? {
-        node == editor ? true : editableAncestor(node).map { $0 == editor }
-    }
-
-    static func selectionOwnership(start: Bool?, end: Bool?) -> Bool? {
-        if start == false || end == false { return false }
-        return start == true && end == true ? true : nil
-    }
-
     static func sample(element: AXUIElement, window: AXUIElement, application: NSRunningApplication) throws -> Proof? {
         try RequestDiagnostics.checkCancellation()
         guard let web = try NativeSelectedTextProviderQualification.sampleChromiumWeb(element: element),
@@ -88,34 +79,22 @@ import ApplicationServices
                      editorNodeID: web.elementNodeID, webAreaNodeID: web.webAreaNodeID)
     }
 
-    /// The browser may expose an ARIA active descendant as AX focus. IME uses
-    /// the editing host of the actual document selection, including its caret.
-    static func documentSelectionOwnership(_ element: AXUIElement) -> Bool? {
-        guard let raw = AXAccess.read(element, NativeTextMarkerSelection.selectedAttribute).value,
-            CFGetTypeID(raw) == AXTextMarkerRangeGetTypeID() else { return nil }
-        let range = unsafeDowncast(raw, to: AXTextMarkerRange.self)
-        func owns(_ marker: AXTextMarker) -> Bool? {
-            var owner: CFTypeRef?
-            guard AXUIElementCopyParameterizedAttributeValue(element, "AXUIElementForTextMarker" as CFString, marker, &owner)
-                    == .success, let owner, CFGetTypeID(owner) == AXUIElementGetTypeID() else { return nil }
-            let node = unsafeDowncast(owner, to: AXUIElement.self)
-            return ownsPosition(node, editor: element) { AXAccess.element($0, "AXEditableAncestor") }
-        }
-        let start = AXTextMarkerRangeCopyStartMarker(range), end = AXTextMarkerRangeCopyEndMarker(range)
-        let first = owns(start)
-        return CFEqual(start, end) ? first : selectionOwnership(start: first, end: owns(end))
+    static func ownsFocusedSelection(element: AXUIElement, window: AXUIElement, root: AXUIElement) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        guard let id = BackgroundEvents.nativeWindowID(window),
+            let focusedWindow = AXAccess.element(root, kAXFocusedWindowAttribute),
+            BackgroundEvents.nativeWindowID(focusedWindow) == id,
+            ownsEditor(element), NativeTextMarkerSelection.ownership(of: element) == true,
+            let focused = AXAccess.element(root, kAXFocusedUIElementAttribute), CFEqual(focused, element)
+        else { return false }
+        return true
     }
 
     static func ready(element: AXUIElement, window: AXUIElement, application: NSRunningApplication) throws -> Bool {
         try RequestDiagnostics.checkCancellation()
         let pid = application.processIdentifier
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
-        let root = AXUIElementCreateApplication(pid)
-        guard let id = BackgroundEvents.nativeWindowID(window),
-            let focusedWindow = AXAccess.element(root, kAXFocusedWindowAttribute),
-            BackgroundEvents.nativeWindowID(focusedWindow) == id,
-            ownsEditor(element), documentSelectionOwnership(element) == true,
-            let focused = AXAccess.element(root, kAXFocusedUIElementAttribute), CFEqual(focused, element)
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+            try ownsFocusedSelection(element: element, window: window, root: AXUIElementCreateApplication(pid))
         else { return false }
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }

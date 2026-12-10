@@ -9,6 +9,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(NativeSources)/Control/NativeGlobalPointer.cs" />
+    <Compile Include="$(NativeSources)/Control/NativeDragSession.cs" />
+    <Compile Include="$(NativeSources)/Runtime/NativeRuntime.cs;$(NativeSources)/Runtime/NativeDragBridge.cs" />
+    <Compile Include="$(NativeSources)/Runtime/Resources/**/*.cs;$(NativeSources)/Read/Query/**/*.cs;$(NativeSources)/Read/Preparation/**/*.cs;$(NativeSources)/Capture/Query/**/*.cs" />
     <Compile Include="$(NativeSources)/Contracts/**/*.cs" />
     <Compile Include="$(NativeSources)/Runtime/NativeWriteOperation.cs" />
     <Compile Include="$(NativeSources)/Read/NativeCapturedText.cs;$(NativeSources)/Read/NativeReadValues.cs" />

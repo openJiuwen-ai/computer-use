@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 def remember_menu(
-    controller: SessionController, ui: UIHandle, menu: MenuRead, context: str | None
+    controller: SessionController, ui: UIHandle, menu: MenuRead, window: WindowIdentity | None
 ) -> tuple[tuple[object, ...], tuple[tuple[Binding, ReadSnapshot], ...]]:
     """Retain the native snapshots and bindings for each collected menu source.
 
@@ -42,6 +42,7 @@ def remember_menu(
         controller: Session service owner; this dependency does not create another execution
             route.
         ui: App or request scope whose instance and observation bounds constrain the operation.
+        window: Original captured window identity when the read had a window context.
     """
     owners, trees = [], []
     for part in menu.parts:
@@ -55,9 +56,8 @@ def remember_menu(
             refs=ui._instance.refs,
             query_target=part.target,
             query_scope_kind=tree.scope_kind,
+            menu_window_identity=window,
         )
-        # pylint: disable-next=protected-access
-        state.menu_window_identity = WindowIdentity.of(ui._instance.members[context]) if context is not None else None
         owner = SurfaceOwner(controller, state)
         # pylint: disable-next=protected-access
         controller.remember_observation(state, part.target, tree)
@@ -115,6 +115,7 @@ class InterfaceMenuPipeline:
         )
         state = controller.state(ui)
         lines: list[str | DisplayText | DisplayDocument]
+        menu_window = None
         # pylint: disable-next=protected-access
         if instance.anchor is None and ui._anchor is None and instance.members:
             # An application catalogue can be useful without a preferred
@@ -153,6 +154,7 @@ class InterfaceMenuPipeline:
             # pylint: disable-next=protected-access
             selected = select_surface(instance.directory, ui._anchor or instance.anchor.root.root_window)
             item = next(item for item in instance.members.values() if item["surface"] == selected.surface)
+            menu_window = WindowIdentity.of(item)
             target = Binding(instance.directory["session"], item["instance"], item["window"], item["surface"], None)
             with controller.port.calls.claim(30000) as remaining:
                 menu = await controller.reader.menus.collect(
@@ -162,13 +164,13 @@ class InterfaceMenuPipeline:
                 # menu for an unrelated document.
                 # pylint: disable-next=protected-access
                 await controller.reader._discover(state.selection or instance.anchor, remaining)
-            context = next(key for key, item in instance.members.items() if item["surface"] == target.surface)
+            context = menu_window.window
             # pylint: disable-next=protected-access
             ui._context = context
             lines = directory_text(controller, ui, cast("DirectoryFacts", instance.directory))
         # pylint: disable-next=protected-access
         ui._context = context
-        owners, trees = remember_menu(controller, ui, menu, context)
+        owners, trees = remember_menu(controller, ui, menu, menu_window)
         # pylint: disable-next=protected-access
         ui._lookup_scopes = owners
         # pylint: disable-next=protected-access

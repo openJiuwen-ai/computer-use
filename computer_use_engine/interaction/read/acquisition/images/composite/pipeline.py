@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from computer_use.interaction.query.instances.membership import ancestor
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.images.composite.visual_text import CanvasText
 from computer_use.interaction.read.presentation.content import DisplayText, join, template, text
 from computer_use.interaction.read.presentation.headers import ImageHeader, image_state_notes
 from computer_use.interaction.records import window_anchor
@@ -221,6 +222,7 @@ class InterfaceImagePipeline:
                 checkpoint()
                 with Image.new("RGBA", size, (0, 0, 0, 0)) as pixels:
                     pieces = []
+                    visual = CanvasText()
                     for key, image in images:
                         checkpoint()
                         x, y, w, h = frames[key]
@@ -231,11 +233,13 @@ class InterfaceImagePipeline:
                         right = min(size[0], max(ix + 1, round((x + w - left) * scale)))
                         bottom = min(size[1], max(iy + 1, round((y + h - top) * scale)))
                         iw, ih = right - ix, bottom - iy
+                        piece = ImagePiece(key.window, image, (ix, iy, iw, ih), confirmed[key])
                         with Image.open(BytesIO(image.image)) as original:
                             with original.convert("RGBA").resize((iw, ih), Image.Resampling.LANCZOS) as fitted:
                                 checkpoint()
                                 pixels.alpha_composite(fitted, (ix, iy))
-                        pieces.append(ImagePiece(key.window, image, (ix, iy, iw, ih), confirmed[key]))
+                                visual.draw(piece, capture_metadata(image.image), fitted)
+                        pieces.append(piece)
                     checkpoint()
                     buffer = BytesIO()
                     pixels.save(buffer, format="PNG")
@@ -253,6 +257,7 @@ class InterfaceImagePipeline:
                         width=size[0],
                         height=size[1],
                         png=base64.b64encode(buffer.getvalue()).decode("ascii"),
+                        **visual.metadata(),
                     ),
                     "window",
                     scope,

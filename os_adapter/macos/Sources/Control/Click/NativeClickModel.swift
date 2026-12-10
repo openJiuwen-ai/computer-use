@@ -38,5 +38,5 @@ import ApplicationServices
     var kind: NativePointerIntent.Kind = .click
     var elementGeometry: NativeElementPointerUnit.Geometry? = nil
     var preparedClick: NativePointerRecipient.PreparedClick?
-    var prepareFirstPress: (@MainActor () async throws -> Void)?
+    var preparePointerContext: (@MainActor () async throws -> Void)?
 }

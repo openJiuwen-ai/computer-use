@@ -92,6 +92,27 @@ import ApplicationServices
         }
     }
 
+    static func windowDocumentWitness(
+        observed: AXUIElement?, reported: AXUIElement?,
+        physicalIdentity: @MainActor (AXUIElement) -> (pid: pid_t, id: CGWindowID)? = physicalIdentity(of:)
+    ) -> AXUIElement? {
+        guard let observed, let reported else { return observed }
+        if CFEqual(observed, reported) { return reported }
+        // A control hosted in an attached window can report that window as
+        // AXWindow. Use a fresh proxy only for this observed document boundary.
+        guard let original = physicalIdentity(observed), let live = physicalIdentity(reported),
+              original.pid == live.pid, original.id == live.id else { return observed }
+        return reported
+    }
+
+    private static func physicalIdentity(of window: AXUIElement) -> (pid: pid_t, id: CGWindowID)? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success, pid > 0,
+              let id = BackgroundEvents.nativeWindowID(window)
+        else { return nil }
+        return (pid, id)
+    }
+
     func validateTargetIdentity(_ target: Target) throws {
         let metric = RequestDiagnostics.metrics?.start(.targetValidation)
         defer { metric?.end() }
@@ -139,15 +160,16 @@ import ApplicationServices
                 if context.identity.attributes[kAXRoleAttribute] == kAXWindowRole {
                     // The input scope checks the original physical window and
                     // membership. Do not let a dead AXWindow proxy invalidate a
-                    // live leaf. A declared document constraint still applies,
-                    // sampled from the leaf's current window where available.
+                    // live leaf. A declared document constraint still applies
+                    // to its observed window.
                     guard context.identity.attributes[kAXDocumentAttribute] != nil else {
                         return (.matched, "context[\(index)] window lifetime is checked by the input scope")
                     }
-                    let current = AXAccess.element(target.element, kAXWindowAttribute) ?? context.native.element
+                    let current = Self.windowDocumentWitness(
+                        observed: context.native.element, reported: AXAccess.element(target.element, kAXWindowAttribute))
                     return try current.map {
                         try check(
-                            $0, context.identity, subject: "context[\(index)] current window document", isTarget: false)
+                            $0, context.identity, subject: "context[\(index)] window document", isTarget: false)
                     } ?? (.unavailable, "context[\(index)] window document cannot be obtained")
                 }
                 return try context.native.element.map {

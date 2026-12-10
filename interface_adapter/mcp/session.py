@@ -260,6 +260,7 @@ class ExecutionSession:
             startedAt=loop.time(),
             output=OutputBuffer(),
             receipts=deque(maxlen=8),
+            experienceCalls={},
             future=future,
             timer=None,
             cancel=None,
@@ -521,6 +522,8 @@ class ExecutionSession:
                             kind = event.get("kind")
                             if kind in ("command_start", "command_end"):
                                 pending["progress"]()
+                            elif kind == "experience_call":
+                                pending["experienceCalls"][event["index"]] = event["call"]
                             elif (
                                 kind == "sdk_operation_start" and self._banner is not None
                                 and not pending["userStopped"]
@@ -641,12 +644,21 @@ class ExecutionSession:
             self._last_progress["failure"] = {
                 key: failure[key] for key in ("code", "target", "effect", "receipt", "scope_cleanup") if key in failure
             }
+        calls = [
+            {**call, "status": "unknown"} if call["status"] == "running" else call
+            for call in pending["experienceCalls"].values()
+        ]
         result["_meta"] = {
             **result.get("_meta", {}),
             "computer-use": {
                 **self._journal.metadata(),
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
-                **{key: worker_meta[key] for key in ("receipts", "failure", "dragResults") if key in worker_meta},
+                **{
+                    key: worker_meta[key]
+                    for key in ("receipts", "failure", "dragResults", "verification")
+                    if key in worker_meta
+                },
+                **({"experienceCalls": calls} if calls else {}),
                 "executionId": pending["id"],
                 "durationMs": duration,
                 "progress": self._last_progress,
@@ -659,7 +671,7 @@ class ExecutionSession:
 
     def reset(self, reason="Execution reset requested."):
         if self._resetting is not None:
-            return self._resetting
+            return asyncio.shield(self._resetting)
         if self._banner is not None:
             self._banner.reset()
         # Once code was sent, resetting Python state cannot prove how far that
@@ -792,7 +804,9 @@ class ExecutionSession:
                 self._resetting = None
 
         task.add_done_callback(clear)
-        return task
+        # A disconnected caller may stop waiting. The session still owns
+        # worker retirement and the completion receipt for the interrupted call.
+        return asyncio.shield(task)
 
     def close(self):
         self._closed = True

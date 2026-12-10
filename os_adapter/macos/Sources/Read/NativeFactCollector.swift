@@ -35,7 +35,6 @@ import ApplicationServices
     private struct Acquisition {
         let catalogue: (status: AXError, names: CFArray?)?
         let sampleFields: Set<String>
-        let batchFields: [String]
         let batch: AXAttributeReader.Result
         let prefetched: [AXAttributeReader.Field]
         let identity: AXRead<ElementIdentity.Facts>?
@@ -117,7 +116,7 @@ import ApplicationServices
     private func register(
         _ element: AXUIElement, app: NSRunningApplication, scope: String, parent: Target? = nil,
         diagnosticBudget: (() throws -> Bool)? = nil, observationDeadline: TimeInterval? = nil,
-        identityEvidence: AXRead<ElementIdentity.Facts>? = nil
+        identityEvidence: AXRead<ElementIdentity.Facts>? = nil, inputWindowWitness: ApplicationElements.InputWindowWitness? = nil
     ) throws -> (String, Target) {
         try RequestDiagnostics.checkCancellation()
         AXMessaging.configure(element)
@@ -139,6 +138,7 @@ import ApplicationServices
             context: parent.map(ApplicationElements.childContext) ?? [])
         target.contextComplete = parent?.contextComplete ?? (role == kAXWindowRole)
         target.popupOwner = parent?.popupOwner
+        target.inputWindowWitness = inputWindowWitness
         if role == "AXWebArea", identity.attributes[kAXURLAttribute] != nil, provider.known {
             let until = min(observationDeadline ?? .infinity, clock() + 0.12)
             if let previous, previous.providerKnown, previous.provider == provider.identity {
@@ -231,12 +231,13 @@ import ApplicationServices
     private func related(
         _ element: AXUIElement, app: NSRunningApplication, scope: String, parent: Target? = nil,
         diagnosticBudget: (() throws -> Bool)? = nil, observationDeadline: TimeInterval? = nil,
-        identityEvidence: AXRead<ElementIdentity.Facts>? = nil
+        identityEvidence: AXRead<ElementIdentity.Facts>? = nil, inputWindowWitness: ApplicationElements.InputWindowWitness? = nil
     ) throws -> (String, Target)? {
         do {
             return try register(
                 element, app: app, scope: scope, parent: parent, diagnosticBudget: diagnosticBudget,
-                observationDeadline: observationDeadline, identityEvidence: identityEvidence)
+                observationDeadline: observationDeadline, identityEvidence: identityEvidence,
+                inputWindowWitness: inputWindowWitness)
         } catch let error as DriverError where error.code == .staleTarget { return nil }
     }
 
@@ -302,7 +303,7 @@ import ApplicationServices
         actionDetail: NativeActionDetail = .full, focusedElement: Bool = false,
         windowRead: NativeChromiumWindowRead? = nil, preserveWindowReadRefresh: Bool = false,
         retryBudget: ObservationBudget? = nil, anchoredRoot: Target? = nil,
-        resultRows: NativeResultRowSettling? = nil
+        resultRows: NativeResultRowSettling? = nil, observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
     ) throws -> NativeCollectedObservation {
         var root = try anchoredRoot ?? readTarget(ref)
         // Only the path traversed in this collection is complete. Historical
@@ -353,6 +354,8 @@ import ApplicationServices
         var focusedEditor: AXUIElement?
         let pageProperty = relationPage?.property ?? "AXChildren"
         if rootPage != nil { relations = [pageProperty] + relations.filter { $0 != pageProperty } }
+        var sawWebArea = false
+        var inspectedWindowBranches = false
         var branchDeadline: TimeInterval?
         var nodeLimit = maxNodes
         var ownerSelection = AXOwnerSelectionRead(fields: requested, followed: followed, relations: relations)
@@ -483,6 +486,14 @@ import ApplicationServices
             }
             let sampleSet = unavailable.isEmpty ? readableSet : Set(sampleFields)
             var fields = sampleFields
+            // The default tree visits passive descendants. An exact property
+            // query or the independently resolved focused object keeps its range.
+            let deferStaticTextRange = textContent && includeIdentity
+            if deferStaticTextRange, catalogue?.status == .success,
+                let names = catalogue?.names as? [String], !names.contains(kAXSelectedTextRangeAttribute)
+            {
+                fields.removeAll { $0 == kAXSelectedTextRangeAttribute }
+            }
             let identityFields = includeIdentity ? catalogue.map {
                 AXIdentity.positionRequest(ElementIdentity.keys, status: $0.status, names: $0.names)
             } : nil
@@ -517,7 +528,8 @@ import ApplicationServices
             // The live role ties a descriptive row to the same native object.
             if !prefetched.isEmpty, !liveFields.contains("AXRole") { liveFields.append("AXRole") }
             var batch = try AXAttributeReader.read(
-                element, fields: liveFields, batchOnlyFields: relationSlots, api: attributes, withinBudget: canRead)
+                element, fields: liveFields, batchOnlyFields: relationSlots, api: attributes,
+                deferStaticTextRange: deferStaticTextRange, withinBudget: canRead)
             if !prefetched.isEmpty, let subtree {
                 let identity = Self.sampledIdentity(batch).value
                 let role = identity?.values["AXRole"]
@@ -533,17 +545,17 @@ import ApplicationServices
                     prefetched = []
                     liveFields = fields
                     batch = try AXAttributeReader.read(
-                        element, fields: liveFields, batchOnlyFields: relationSlots, api: attributes, withinBudget: canRead)
+                        element, fields: liveFields, batchOnlyFields: relationSlots, api: attributes,
+                        deferStaticTextRange: deferStaticTextRange, withinBudget: canRead)
                 } else {
                     RequestDiagnostics.metrics?.count(.readPrefetchedRow)
                 }
             }
-            let batchFields = batch.fields.map(\.name)
             var identity: AXRead<ElementIdentity.Facts>?
             var identityConflict = false
             if let identityFields, let catalogue {
                 identity = AXIdentity.fromObservationBatch(
-                    status: batch.status, raw: batch.raw, fields: batchFields,
+                    status: batch.status, raw: batch.raw, fields: batch.batchFields,
                     catalogueStatus: catalogue.status, catalogue: catalogue.names)
                 if identity == nil {
                     let sampled = Self.sampledIdentity(
@@ -560,8 +572,7 @@ import ApplicationServices
                 }
             }
             return Acquisition(
-                catalogue: catalogue, sampleFields: sampleSet, batchFields: batchFields, batch: batch,
-                prefetched: prefetched, identity: identity,
+                catalogue: catalogue, sampleFields: sampleSet, batch: batch, prefetched: prefetched, identity: identity,
                 identityConflict: identityConflict)
         }
         func sample(
@@ -608,10 +619,14 @@ import ApplicationServices
                 relationFailures = AXFactEncoding.advertisedFieldFailures(
                     followRelations, status: status, names: attributes)
             }
-            let keys = acquisition.batchFields
             let batch = acquisition.batch
+            let keys = batch.batchFields
             let raw = batch.raw, status = batch.status
             let canReadFields = batch.queried
+            let range = kAXSelectedTextRangeAttribute as String
+            if acquisition.sampleFields.contains(range), !batch.fields.contains(where: { $0.name == range }) {
+                missing[range] = ["state": "not_read", "detail": "selection range omitted by the ordinary tree profile"]
+            }
             if withinBudget == nil, batch.fields.contains(where: { $0.timedOut }) {
                 reasons.insert("collection time budget")
             }
@@ -901,6 +916,7 @@ import ApplicationServices
         while index < queue.count, try reading() {
             let (target, nodeID, depth) = queue[index]
             index += 1
+            sawWebArea = sawWebArea || target.role == "AXWebArea"
             let preferredChild = focusedListPath.last == nodeID ? focusedListPath.dropLast().last : nil
             var preferredIndex: Int?
             let relationFailures = sampled[nodeID] ?? [:]
@@ -1001,11 +1017,18 @@ import ApplicationServices
                             unresolved = "native identity samples disagreed before registration"
                             return .stop
                         }
+                        // A batched AXWindow is a live observation of this
+                        // child. Only a known descendant of the read scope can
+                        // narrow its original dispatch window.
+                        let windowWitness = property == kAXChildrenAttribute && !observedInputWindows.isEmpty
+                            ? acquisition.batch.fields.first { $0.name == kAXWindowAttribute }?.batchedElement
+                                .flatMap { observedInputWindows[$0] } : nil
                         guard
                             let (life, child) = try related(
                                 element, app: root.application, scope: root.scope,
-                                parent: property == "AXChildren" ? target : nil, diagnosticBudget: reading,
-                                observationDeadline: branchDeadline ?? deadline, identityEvidence: acquisition.identity)
+                                parent: property == kAXChildrenAttribute ? target : nil, diagnosticBudget: reading,
+                                observationDeadline: branchDeadline ?? deadline, identityEvidence: acquisition.identity,
+                                inputWindowWitness: windowWitness)
                         else { return .unavailable }
                         known[nativeKey] = life
                         if queued.insert(life).inserted {
@@ -1047,41 +1070,50 @@ import ApplicationServices
                     }
                 }
             }
-            if nodeID == ref, rootPage == nil, anchoredRoot == nil, queue.count == 1, maxDepth > 0, nodes.count < maxNodes,
+            if index == queue.count, !inspectedWindowBranches, rootPage == nil, anchoredRoot == nil,
+                maxDepth > 0, queue.count < maxNodes,
                 NativeWindowContentBranch.isSurface(role: root.role, subrole: root.identity.attributes[kAXSubroleAttribute],
                                                     modal: nodes[0].values[kAXModalAttribute] as? Bool),
-                NativeWindowContentBranch.hasUnexposedChildren(links)
+                sawWebArea || (queue.count == 1 && NativeWindowContentBranch.hasUnexposedChildren(links))
             {
+                inspectedWindowBranches = true
                 let until = min(deadline, clock() + NativeWindowContentBranch.maxDuration)
-                let pid = root.application.processIdentifier
                 branchDeadline = until
-                nodeLimit = min(maxNodes, 1 + NativeWindowContentBranch.maxNodes)
-                var branches = [String]()
+                nodeLimit = min(maxNodes, queue.count + NativeWindowContentBranch.maxNodes)
+                var branches = [String: [String]]()
+                var depths = Dictionary(uniqueKeysWithValues: queue.map { ($0.1, $0.2) })
+                func reachable(_ element: AXUIElement) -> Bool {
+                    known[key(element)].flatMap { depths[$0] } != nil
+                }
                 do {
                     try NativeWindowContentBranch.discover(
-                        in: root.element, pid: pid, fields: rootAcquisition.batch.fields, until: until
-                    ) { branch in
-                        guard nodes.count < nodeLimit, try reading() else { return }
+                        in: root.element, pid: root.application.processIdentifier, fields: rootAcquisition.batch.fields,
+                        until: until, reachable: reachable
+                    ) { parent, branch in
+                        guard nodes.count < nodeLimit, try reading(),
+                            let parentID = known[key(parent)], let owner = registry.target(parentID),
+                            let parentDepth = depths[parentID], parentDepth < maxDepth else { return }
                         let acquisition = try acquire(branch, includeIdentity: true)
                         guard !acquisition.identityConflict, try reading(),
-                            let parent = try NativeWindowContentBranch.parent(of: branch, until: until),
-                            CFEqual(parent, root.element),
+                            let current = try NativeWindowContentBranch.parent(of: branch, until: until), CFEqual(parent, current),
                             let (life, child) = try related(
-                                branch, app: root.application, scope: root.scope, parent: root,
-                                diagnosticBudget: reading, observationDeadline: until, identityEvidence: acquisition.identity)
-                        else { return }
+                                branch, app: root.application, scope: root.scope, parent: owner,
+                                diagnosticBudget: reading, observationDeadline: until, identityEvidence: acquisition.identity),
+                            queued.insert(life).inserted else { return }
                         if sampled[life] == nil { sampled[life] = try sample(child, nodeID: life, acquisition: acquisition) }
-                        if queued.insert(life).inserted { queue.append((child, life, 1)) }
+                        queue.append((child, life, parentDepth + 1))
+                        depths[life] = parentDepth + 1
                         known[key(branch)] = life
-                        branches.append(life)
+                        branches[parentID, default: []].append(life)
                     }
                 } catch is ObservationBudgetExceeded {
-                    // The original window and any branches already obtained remain readable.
+                    // Keep the normal traversal and any fully witnessed edges.
                 } catch let error as DriverError where [.observationIncomplete, .staleTarget].contains(error.code) {}
-                if branches.isEmpty {
-                    branchDeadline = nil
-                } else {
-                    nodes[0].extra.append(NativeWindowContentBranch.property(branches))
+                if branches.isEmpty { branchDeadline = nil }
+                for (parent, children) in branches {
+                    if let owner = nodes.firstIndex(where: { $0.id == parent }) {
+                        nodes[owner].extra.append(NativeWindowContentBranch.property(children))
+                    }
                 }
             }
             // A focused list needs its contents to be useful. Advance its

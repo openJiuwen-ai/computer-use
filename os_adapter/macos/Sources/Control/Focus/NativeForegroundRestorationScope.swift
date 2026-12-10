@@ -17,6 +17,7 @@ import ApplicationServices
         var activity: [UInt32]
         var externalActivation: Bool
         var originalWindowCurrent: Bool = true
+        var focusedWindow: NativeForegroundWindow? = nil
     }
 
     let target: NativeProcessIdentity?
@@ -33,6 +34,7 @@ import ApplicationServices
     private let presentation: @MainActor () throws -> NativeForegroundResult.Presentation
     private var beforeInputWindows: Set<CGWindowID>?
     private var servicePID: pid_t?
+    private var selectedLocalWindow: NativeForegroundWindow?
     private let visibleWindows: @MainActor (pid_t, pid_t?) -> Set<CGWindowID>?
     private let onPreparation: @MainActor (String) -> Void
     private let onCleanupUnknown: @MainActor () -> Void
@@ -69,6 +71,29 @@ import ApplicationServices
         guard !finished else { return }
         touched = true
         responsibility.recordPotentialForegroundEffect(target: target, foreground: true)
+    }
+
+    func claimLocalWindowSelection(previous: NativeForegroundWindow, selected: NativeForegroundWindow) throws {
+        guard afterInput, !finished, let target else {
+            throw NativePreparationUnavailable(description: "local window selection has no input restoration scope")
+        }
+        responsibility.recordPotentialForegroundEffect(target: target)
+        let current = responsibility.state(target: target)
+        guard responsibility.original == target, previous.matches(responsibility.originalWindow),
+            current.foregroundPID == target.pid, current.originalWindowCurrent
+        else { throw NativePreparationUnavailable(description: "the original foreground window changed") }
+        selectedLocalWindow = selected
+        touched = true
+        try validateLocalWindowSelection()
+    }
+
+    func validateLocalWindowSelection(requireSelected: Bool = false) throws {
+        try responsibility.checkRestoration()
+        let current = state()
+        guard current.originalCurrent, current.targetCurrent, !current.externalActivation,
+            current.foregroundPID == target?.pid, responsibility.activityState(current.activity) == .settled,
+            !requireSelected || selectedLocalWindow?.matches(current.focusedWindow) == true
+        else { throw NativePreparationUnavailable(description: "local window selection lost the keyboard context") }
     }
 
     private var directedBackgroundClick = false
@@ -252,7 +277,12 @@ import ApplicationServices
     }
 
     private func state() -> State {
-        responsibility.state(target: target)
+        var current = responsibility.state(target: target)
+        if let selectedLocalWindow, !current.originalWindowCurrent, let focused = current.focusedWindow,
+            !selectedLocalWindow.matches(focused) {
+            current.externalActivation = true
+        }
+        return current
     }
 
     @discardableResult func finish() async throws -> Bool {
@@ -314,6 +344,13 @@ import ApplicationServices
     }
 
     private func restoreOwnedForeground(_ original: NativeProcessIdentity, _ target: NativeProcessIdentity) async throws -> Bool {
+        if selectedLocalWindow != nil {
+            let current = state()
+            if current.foregroundPID == target.pid, current.focusedWindow == nil {
+                recordOutcome(.unknown)
+                return false
+            }
+        }
         let outcome = await Self.restore(
             originalPID: original.pid, targetPID: target.pid, touched: touched || responsibility.hasForegroundObligation,
             initialActivity: initialActivity, sample: state, check: responsibility.checkRestoration,

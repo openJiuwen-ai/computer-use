@@ -264,6 +264,7 @@ enum NativeAnchoredWheelHit {
         requiresExactElementHit: Bool = false
     ) -> Bool {
         if requiresExactElementHit { return basis == .exactHit && exactOriginalHit && !hasMember }
+        if basis == .localChildRegion { return !hasMember && kind == .click && requirement == .addressedWindow }
         if kind == .click, hasMember { return requirement == .contentReceiver && basis == .exactHit }
         guard requirement != .contentReceiver else { return basis != .rejected }
         return !hasMember && (basis == .exactHit && exactOriginalHit || basis == .ownedControlPart
@@ -345,6 +346,7 @@ enum NativeAnchoredWheelHit {
         let basis: NativeElementHitSelection.Basis
         let preparation: NativeElementHitSelection.Preparation
         var coveredUIKitActivation = false
+        var recreatedOriginalHit = false
         var dispatchGeometryReady: Bool { basis != .rejected }
     }
 
@@ -468,6 +470,14 @@ enum NativeAnchoredWheelHit {
             })
     }
 
+    /// AX can vend a web-process node through its host application. The AX
+    /// window binds an addressed action even when the backing process differs.
+    func ownsPresentedElement(_ object: AXUIElement, in mapping: WindowGeometry.WindowMapping) -> Bool {
+        var presented: pid_t = 0
+        return AXUIElementGetPid(object, &presented) == .success && presented == mapping.pid
+            && AXAccess.element(object, kAXWindowAttribute).map { CFEqual($0, window) } == true
+    }
+
     func inOriginalWindow(_ object: AXUIElement, pid: pid_t) -> Bool {
         var owner: pid_t = 0
         return AXUIElementGetPid(object, &owner) == .success && owner == pid
@@ -479,6 +489,37 @@ enum NativeAnchoredWheelHit {
     /// catalogue queries cannot improve that geometry.
     func controlFrame(_ object: AXUIElement) -> CGRect? {
         AXAccess.frame(object)
+    }
+
+    /// A local control can answer hit testing for its individually focusable regions.
+    /// Resolve the region when the hit is its actual parent and no sibling covers the point.
+    private func localChildRegion(
+        in parent: AXUIElement, at point: CGPoint, frame: CGRect, mapping: WindowGeometry.WindowMapping,
+        until deadline: TimeInterval
+    ) throws -> Bool {
+        func canQuery() throws -> Bool {
+            try RequestDiagnostics.checkCancellation()
+            return ProcessInfo.processInfo.systemUptime < deadline
+        }
+        guard try canQuery(), !CFEqual(parent, window),
+            AXAccess.element(element, kAXParentAttribute).map({ CFEqual($0, parent) }) == true,
+            BackgroundEvents.accessibilityProcessID(element) == mapping.pid,
+            BackgroundEvents.accessibilityProcessID(parent) == mapping.pid,
+            BackgroundEvents.nativeWindowID(element) == mapping.id,
+            AXAccess.writable(element, kAXFocusedAttribute).value == true,
+            let parentFrame = controlFrame(parent), parentFrame.contains(frame),
+            let children = AXAccess.elements(parent, kAXChildrenAttribute, limit: 32),
+            children.filter({ CFEqual($0, element) }).count == 1
+        else { return false }
+        var actions: CFArray?
+        guard try canQuery(), AXUIElementCopyActionNames(element, &actions) == .success,
+            (actions as? [String])?.contains(kAXPressAction) == true else { return false }
+        var siblingFrames = [CGRect]()
+        for sibling in children where !CFEqual(sibling, element) {
+            guard try canQuery(), let siblingFrame = controlFrame(sibling) else { return false }
+            siblingFrames.append(siblingFrame)
+        }
+        return try canQuery() && NativeElementHitSelection.uniqueChildRegion(at: point, selected: frame, siblings: siblingFrames)
     }
 
     private func directChildDragLayout(
@@ -534,7 +575,7 @@ enum NativeAnchoredWheelHit {
             return ProcessInfo.processInfo.systemUptime < deadline
         }
         return try NativeOwnedElementHit.matches(
-            element, hit: hit, frame: frame, allowsCellContent: singleLeftClick && kind == .click, same: CFEqual,
+            element, hit: hit, frame: frame, plainClick: singleLeftClick && kind == .click, same: CFEqual,
             role: { try check() ? AXAccess.read($0, kAXRoleAttribute).value as? String : nil },
             parent: { try check() ? AXAccess.element($0, kAXParentAttribute) : nil },
             inWindow: { try check() && inOriginalWindow($0, pid: mapping.pid) },
@@ -545,6 +586,8 @@ enum NativeAnchoredWheelHit {
                 // A cell may expose row focus or a writable value without owning the press.
                 if part == .directRowCell { return !NativeRowClickReceiver.ownsPress(actions) }
                 guard actions.allSatisfy({ [kAXShowMenuAction, "AXScrollToVisible"].contains($0) }) else { return false }
+                // The editable presentation may expose writable focus/value on behalf of its proven owner.
+                if part == .editorContent { return true }
                 return try [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute].allSatisfy { key in
                     guard try check() else { return false }
                     switch AXAccess.writable(object, key) {
@@ -552,7 +595,65 @@ enum NativeAnchoredWheelHit {
                     default: return false
                     }
                 }
-            }, hitFrame: { try check() ? controlFrame($0) : nil })
+            }, hitFrame: { try check() ? controlFrame($0) : nil }, webControlLabel: { control in
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                    let label = AXAccess.element(control, kAXTitleUIElementAttribute),
+                    let renderer = BackgroundEvents.accessibilityProcessID(control),
+                    BackgroundEvents.accessibilityProcessID(label) == renderer,
+                    AXAccess.element(label, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    BackgroundEvents.hostedWebArea(control, in: mapping, actual: renderer) != nil,
+                    ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return label
+            }, editableOwner: { content in
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                    let owner = AXAccess.element(content, "AXEditableAncestor"), CFEqual(owner, element),
+                    let provider = BackgroundEvents.accessibilityProcessID(element),
+                    BackgroundEvents.accessibilityProcessID(content) == provider,
+                    AXAccess.element(content, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    AXAccess.element(owner, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return owner
+            })
+    }
+
+    private func recreatedChildHit(
+        _ hit: AXUIElement, at point: CGPoint, mapping: WindowGeometry.WindowMapping, until deadline: TimeInterval
+    ) throws -> Bool {
+        guard member == nil, logicalWindow == nil, qtComboChoice == nil, frozenGeometry == nil,
+              !requiresExactElementHit, BackgroundEvents.accessibilityProcessID(hit) == mapping.pid
+        else { return false }
+        let limit = min(deadline, RequestDiagnostics.deadline ?? .infinity)
+        func frame(_ node: AXUIElement) throws -> CGRect? {
+            guard let position = try AXMessaging.read(node, until: limit, { AXAccess.read(node, kAXPositionAttribute).value }),
+                  let bounds = try AXMessaging.read(node, until: limit, {
+                      AXAccess.rect(position: position, dimensions: AXAccess.read(node, kAXSizeAttribute).value)
+                  }), !bounds.isEmpty
+            else { return nil }
+            return bounds
+        }
+        return try NativeRecreatedChildHit.matches(
+            element, hit: hit, at: point, same: CFEqual,
+            control: { node in
+                guard let facts = try AXMessaging.read(node, until: limit, {
+                    AXIdentity.read(node, keys: [kAXRoleAttribute, kAXTitleAttribute]).value
+                }), let role = facts.values[kAXRoleAttribute], let title = facts.values[kAXTitleAttribute],
+                      let bounds = try frame(node)
+                else { return nil }
+                return .init(role: role, title: title, frame: bounds)
+            },
+            parent: { node in try AXMessaging.read(node, until: limit) { AXAccess.element(node, kAXParentAttribute) } },
+            children: { node in
+                try AXMessaging.read(node, until: limit) { AXAccess.elements(node, kAXChildrenAttribute, limit: 64) }
+            },
+            childAtIndex: { node, index in
+                try AXMessaging.read(node, until: limit) {
+                    var raw: CFArray?
+                    guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, index, 1, &raw) == .success,
+                          let values = raw as? [AXUIElement], values.count == 1
+                    else { return nil }
+                    return values.first
+                }
+            }, frame: frame)
     }
 
     private func hasUIKitActivationBlocker(
@@ -963,10 +1064,14 @@ enum NativeAnchoredWheelHit {
                 } else {
                     relation = disputed ? .unknownOwner : nil
                 }
-                if expand, !repeatsCompetitor, relation == .otherControl, let hit,
-                    try relatedControlHit(hit, mapping: mapping, frame: frame, until: deadline)
-                {
-                    relation = .ownedControlPart
+                if expand, !repeatsCompetitor, relation == .otherControl, let hit {
+                    if try relatedControlHit(hit, mapping: mapping, frame: frame, until: deadline) {
+                        relation = .ownedControlPart
+                    } else if candidate.source == .center,
+                        try recreatedChildHit(hit, at: candidate.point, mapping: mapping, until: deadline)
+                    {
+                        relation = .recreatedOriginal
+                    }
                 }
                 if expand, singleLeftClick, member == nil, candidate.source == .center,
                     relation == .otherControl, let hit,
@@ -977,6 +1082,7 @@ enum NativeAnchoredWheelHit {
                 }
                 var systemStatus: AXError?, systemWindow = false, coarseForeground = false, differentSystemHit = false
                 var systemRelation: String?, systemHitPID: pid_t?
+                var competingLocalHit = false
                 // A provider can stop at the original window or a direct
                 // layout parent. A sibling never qualifies for this query.
                 let coarseLocalClick = singleLeftClick && member == nil && logicalWindow == nil && qtComboChoice == nil
@@ -1023,6 +1129,10 @@ enum NativeAnchoredWheelHit {
                             }
                         } else {
                             differentSystemHit = true
+                            if coarseLocalClick, BackgroundEvents.accessibilityProcessID(systemHit) == mapping.pid {
+                                competingLocalHit = BackgroundEvents.nativeWindowID(systemHit) == mapping.id
+                                    || inOriginalWindow(systemHit, pid: mapping.pid)
+                            }
                             systemRelation = "differentElement"
                             if WindowGeometry.inputDiagnosticsEnabled {
                                 var pid: pid_t = 0
@@ -1036,6 +1146,12 @@ enum NativeAnchoredWheelHit {
                     // Other results do not refine the original app-scoped hit.
                     // A distinct returned element remains a conflict for the
                     // retained service route below.
+                }
+                if expand, coarseLocalClick, !viewport.requiresExactElementHit, !competingLocalHit,
+                    relation == .otherControl, let hit,
+                    try localChildRegion(in: hit, at: candidate.point, frame: frame, mapping: mapping, until: deadline)
+                {
+                    relation = .localChildRegion
                 }
                 if expand, candidate.permitsGeometryFallback, let ancestor = hit,
                     NativeElementHitEvidence.permitsServiceAncestorProbe(
@@ -1075,7 +1191,7 @@ enum NativeAnchoredWheelHit {
                 {
                     directDragLayout = try directChildDragLayout(candidate.point, mapping: mapping, until: deadline)
                     if let layout = directDragLayout {
-                        directDragChild = NativeElementHitSelection.uniqueDirectDragChild(
+                        directDragChild = NativeElementHitSelection.uniqueChildRegion(
                             at: candidate.point, selected: layout.frame, siblings: layout.siblings)
                     }
                 }
@@ -1122,6 +1238,15 @@ enum NativeAnchoredWheelHit {
             candidates, canContinue: canQueryPoint,
             siblingSearchBounds: searchSiblingExposure ? visible : nil,
             interiorSearchBounds: searchSiblingExposure ? visible : nil,
+            competingFrame: { hit in
+                try RequestDiagnostics.checkCancellation()
+                let remaining = min(deadline, RequestDiagnostics.deadline ?? .infinity)
+                    - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0,
+                    AXUIElementSetMessagingTimeout(hit, Float(min(remaining / 2, 0.025))) == .success
+                else { return nil }
+                return controlFrame(hit)
+            },
             searchPastOwnedPart: confirmActivationBlocker, query: pointObservation)
         if kind == .scroll, lockedPoint == nil, let member, let initial = selected, initial.basis == .rejected,
            let path = viewport.parentPath,
@@ -1249,7 +1374,8 @@ enum NativeAnchoredWheelHit {
         let value = try sample(in: viewport, confirmCoveredActivation: confirmCoveredActivation)
         return Observation(
             geometry: value.geometry, hit: value.hit, basis: value.basis, preparation: value.preparation,
-            coveredUIKitActivation: value.coveredUIKitActivation)
+            coveredUIKitActivation: value.coveredUIKitActivation,
+            recreatedOriginalHit: value.selection.observation.evidence.relation == .recreatedOriginal)
     }
 
     /// The original window may first need to be uncovered. This query never

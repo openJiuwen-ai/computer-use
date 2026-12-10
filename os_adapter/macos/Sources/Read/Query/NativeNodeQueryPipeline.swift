@@ -20,10 +20,13 @@ import ApplicationServices
 
     static func collectNodes(
         _ raw: Any?, op: NativeOperation, access: NativeQueryAccess, shareAttributeCatalogues: Bool,
-        collect: @MainActor (String) async throws -> NativeCollectedObservation
+        collect: @MainActor (String, [AXUIElement: ApplicationElements.InputWindowWitness]) async throws -> NativeCollectedObservation
     ) async throws -> NativeObservationEncoding.Publication {
         let binding = try ResolveQueryScopePass.run { try access.scopes.observationTarget(raw) }
-        let collection = try await collect(binding.node)
+        let inputWindows = (binding.wire["surface"] as? String).map {
+            access.directory.observedInputWindows(of: $0)
+        } ?? [:]
+        let collection = try await collect(binding.node, inputWindows)
         try CheckQueryBoundaryPass.run(binding) { _ in try checkBoundary(raw, op: op, access: access) }
         try RegisterObservedObjectsPass.run(binding, facts: collection) { binding, result in
             try register(result, wire: binding.wire, op: op, access: access)

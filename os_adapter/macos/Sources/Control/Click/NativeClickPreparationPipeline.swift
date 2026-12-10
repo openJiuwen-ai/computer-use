@@ -84,10 +84,10 @@ import ApplicationServices
         default: return nil
         }
         var preparedClick: NativePointerRecipient.PreparedClick?
-        var prepareFirstPress: (@MainActor () async throws -> Void)?
+        var preparePointerContext: (@MainActor () async throws -> Void)?
         var preparedBusinessPoint = false
         func prepareReceiver(_ preparation: NativeClickWindowPreparation) async throws {
-            prepareFirstPress = nil
+            preparePointerContext = nil
             if preparation.kind == .click { preparedBusinessPoint = true }
             if !preparation.needed {
                 // A ready window address says nothing about first-click handling.
@@ -99,8 +99,8 @@ import ApplicationServices
                         let context = preparation.pointer.clickApplicationContext
                         if preparation.pointer.pointerRequirement == .addressedWindow {
                             // The window can accept the pair even when its content consumes a cold first press.
-                            // Sample optional activity after positioning, when the first down is ready.
-                            prepareFirstPress = {
+                            // Activity can change the receiving window's initial pointer position.
+                            preparePointerContext = {
                                 if try await NativeApplicationContextUnit.prepareObjectWrite(
                                     context, op: plan.operation, receipt: receipt) == .posted {
                                     _ = try await NativeForegroundRestorationScope.current?.returnBeforeBackgroundInput()
@@ -137,6 +137,12 @@ import ApplicationServices
             case .objectAction, .objectSelection: break
             }
         }
+        func exposeWithWheel() async throws -> Bool {
+            if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {
+                try await prepareReceiver(preparation)
+            }
+            return try await NativeClickExposurePipeline.run(plan, boundary: boundary, receipt: receipt, evidence: evidence)
+        }
         var wheelExposed = false
         if let cover = plan.offer.coveringSibling, case .element(let unit) = plan.target {
             try NativeCoveredWindowClick.prepare(cover, unit, boundary: boundary, receipt: receipt, evidence: evidence)
@@ -144,13 +150,11 @@ import ApplicationServices
             try NativeCoveredWindowClick.prepareCaptured(cover, pointer, pixels: pixels, boundary: boundary,
                                                         receipt: receipt, evidence: evidence)
         } else if let clippedLeaf = plan.offer.clippedLeaf, case .element(let unit) = plan.target {
-            try await clippedLeaf.reveal(unit, operation: plan.operation, boundary: boundary, receipt: receipt, evidence: evidence)
+            let exposed = try await clippedLeaf.reveal(
+                unit, operation: plan.operation, boundary: boundary, receipt: receipt, evidence: evidence)
+            if !exposed { wheelExposed = try await exposeWithWheel() }
         } else if !plan.operation.requiresRevealedLeafHit(plan.command.target, within: plan.within) {
-            if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {
-                try await prepareReceiver(preparation)
-            }
-            wheelExposed = try await NativeClickExposurePipeline.run(
-                plan, boundary: boundary, receipt: receipt, evidence: evidence)
+            wheelExposed = try await exposeWithWheel()
         }
         try ConfirmNativeClickPreparationPass.run(boundary)
         var current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, afterPreparation: true)
@@ -167,7 +171,7 @@ import ApplicationServices
                 description: "selected click delivery remains unprepared; requested input was not sent")
         }
         current?.preparedClick = preparedClick
-        current?.prepareFirstPress = prepareFirstPress
+        current?.preparePointerContext = preparePointerContext
         return current
     }
 

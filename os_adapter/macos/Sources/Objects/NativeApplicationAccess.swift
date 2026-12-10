@@ -35,13 +35,12 @@ import ApplicationServices
     /// pointer's separate queue, never by adding AX work to the input path.
     func visualElement(_ ref: String) -> AXUIElement? { registry.target(ref)?.element }
 
-    /// A locator borrows the exact registered object, not an input-ready editor.
-    /// Geometry availability is checked by the caller; action, focus, role and
-    /// ancestor readiness cannot prevent resolving a point for human input.
-    func pointElement(_ ref: String, scope: String?) throws -> AXUIElement {
+    /// Borrows the original scoped object. The caller validates the specific
+    /// relation or geometry for which it needs that object.
+    func retainedElement(_ ref: String, scope: String?) throws -> AXUIElement {
         guard let target = registry.target(ref), target.scope == scope,
             !target.application.isTerminated, target.application.launchDate == target.launched
-        else { throw DriverError("original point target expired", code: .staleTarget) }
+        else { throw DriverError("original scoped element expired", code: .staleTarget) }
         return target.element
     }
 
@@ -68,14 +67,15 @@ import ApplicationServices
         childrenPage: NativeInspectQuery.ChildrenPage? = nil, relationPage: NativeInspectQuery.RelationPage? = nil,
         advertisedFields: [String] = [], followRelations: [String] = [], textContent: Bool = false,
         actionDetail: NativeActionDetail = .full, focusedElement: Bool = false, fullWindowRead: Bool = false,
-        preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil
+        preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil,
+        observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
     ) async throws -> NativeCollectedObservation {
         let collection = try facts.collect(
             ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: childrenPage,
             relationPage: relationPage, advertisedFields: advertisedFields, followRelations: followRelations,
             textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement,
             windowRead: fullWindowRead ? chromiumWindowReads : nil, preserveWindowReadRefresh: preserveWindowReadRefresh,
-            resultRows: resultRows)
+            resultRows: resultRows, observedInputWindows: observedInputWindows)
         if let resultRows { return try await resultRows.settle(original: collection) }
         return collection
     }

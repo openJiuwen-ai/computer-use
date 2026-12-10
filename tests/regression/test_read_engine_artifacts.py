@@ -25,89 +25,46 @@ LINUX_DRIVER = "os_adapter/linux/.build/driver-0.0.1-py3-none-any.whl"
 
 
 @pytest.mark.parametrize(
-    ("system", "machine", "tag", "key", "abi", "target", "wheel", "suffix", "library"),
+    ("system", "machine", "minor", "target", "wheel", "suffix", "library"),
     [
-        (
-            "darwin",
-            "arm64",
-            "cp311",
-            "SOABI",
-            "cpython-311-darwin",
-            "aarch64-apple-darwin",
-            "macosx_14_0_arm64",
-            ".cpython-311-darwin.so",
-            "lib_ax_read.dylib",
-        ),
-        (
-            "darwin",
-            "x86_64",
-            "cp313",
-            "SOABI",
-            "cpython-313-darwin",
-            "x86_64-apple-darwin",
-            "macosx_14_0_x86_64",
-            ".cpython-313-darwin.so",
-            "lib_ax_read.dylib",
-        ),
-        (
-            "win32",
-            "AMD64",
-            "cp312",
-            "EXT_SUFFIX",
-            ".cp312-win_amd64.pyd",
-            "x86_64-pc-windows-msvc",
-            "win_amd64",
-            ".cp312-win_amd64.pyd",
-            "_ax_read.dll",
-        ),
-        (
-            "linux",
-            "x86_64",
-            "cp311",
-            "SOABI",
-            "cpython-311-x86_64-linux-gnu",
-            "x86_64-unknown-linux-gnu",
-            "linux_x86_64",
-            ".cpython-311-x86_64-linux-gnu.so",
-            "lib_ax_read.so",
-        ),
-        (
-            "linux",
-            "aarch64",
-            "cp313",
-            "SOABI",
-            "cpython-313-aarch64-linux-gnu",
-            "aarch64-unknown-linux-gnu",
-            "linux_aarch64",
-            ".cpython-313-aarch64-linux-gnu.so",
-            "lib_ax_read.so",
-        ),
+        ("darwin", "arm64", 11, "aarch64-apple-darwin", "macosx_14_0_arm64", ".abi3.so", "lib_ax_read.dylib"),
+        ("darwin", "x86_64", 13, "x86_64-apple-darwin", "macosx_14_0_x86_64", ".abi3.so", "lib_ax_read.dylib"),
+        ("win32", "AMD64", 12, "x86_64-pc-windows-msvc", "win_amd64", ".pyd", "_ax_read.dll"),
+        ("linux", "x86_64", 11, "x86_64-unknown-linux-gnu", "linux_x86_64", ".abi3.so", "lib_ax_read.so"),
+        ("linux", "aarch64", 15, "aarch64-unknown-linux-gnu", "linux_aarch64", ".abi3.so", "lib_ax_read.so"),
     ],
 )
-def test_native_sdk_build_identity(monkeypatch, system, machine, tag, key, abi, target, wheel, suffix, library):
-    monkeypatch.setattr(sys, "platform", system)
+def test_native_sdk_build_identity(monkeypatch, system, machine, minor, target, wheel, suffix, library):
+    interpreter = SimpleNamespace(platform=system, implementation=sys.implementation, version_info=(3, minor))
+    monkeypatch.setattr(read_engine_build, "sys", interpreter)
     monkeypatch.setattr(platform, "machine", lambda: machine)
-    monkeypatch.setattr(sysconfig, "get_config_var", {key: abi}.get)
+    monkeypatch.setattr(sysconfig, "get_config_var", {"SOABI": f"cpython-3{minor}-{machine}-linux-gnu"}.get)
     build = read_engine_build.host_build()
     assert build.target == target
-    assert build.wheel_tag == (tag, tag, wheel)
+    assert build.wheel_tag == ("cp311", "abi3", wheel)
     assert build.filename == f"_ax_read{suffix}"
     assert build.library == library
 
 
 @pytest.mark.parametrize(
-    ("system", "abi"),
-    [("linux", "cpython-312-x86_64-linux-musl"), ("win32", ".cp313t-win_amd64.pyd"), ("win32", "_d.pyd")],
+    ("system", "minor", "config"),
+    [
+        ("linux", 12, {"SOABI": "cpython-312-x86_64-linux-musl"}),
+        ("win32", 13, {"Py_GIL_DISABLED": 1}),
+        ("win32", 11, {"Py_DEBUG": 1}),
+        ("darwin", 16, {}),
+    ],
 )
-def test_native_sdk_rejects_nonrelease_or_unsupported_abi(monkeypatch, system, abi):
-    monkeypatch.setattr(sys, "platform", system)
+def test_native_sdk_rejects_unsupported_host(monkeypatch, system, minor, config):
+    interpreter = SimpleNamespace(platform=system, implementation=sys.implementation, version_info=(3, minor))
+    monkeypatch.setattr(read_engine_build, "sys", interpreter)
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(sysconfig, "get_config_var", lambda _key: abi)
+    monkeypatch.setattr(sysconfig, "get_config_var", config.get)
     assert read_engine_build.host_build() is None
 
 
-def test_native_sdk_build_does_not_copy_another_abi_output(monkeypatch, tmp_path):
-    first, second = (read_engine_build.build_for("macos-arm64", tag) for tag in ("cp311", "cp312"))
+def test_native_sdk_build_keeps_architecture_outputs_separate(monkeypatch, tmp_path):
+    first, second = (read_engine_build.build_for(target, "cp311") for target in ("macos-arm64", "macos-x86_64"))
     crate = tmp_path / "computer_use_engine/interaction/read/accessibility"
     crate.mkdir(parents=True)
     (crate / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.85.1"\n', encoding="utf-8")
@@ -115,23 +72,22 @@ def test_native_sdk_build_does_not_copy_another_abi_output(monkeypatch, tmp_path
     monkeypatch.setattr(read_engine_build, "host_build", lambda: next(builds))
     monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "rustc 1.85.1 (fixture)")
     compiling = iter((first, second))
-    first_output, second_output = (tmp_path / build.filename for build in (first, second))
+    first_output, second_output = (tmp_path / build.backend_target / build.filename for build in (first, second))
 
-    def compile_abi(command, **_options):
+    def compile_target(command, **_options):
         build = next(compiling)
         target_dir = Path(command[command.index("--target-dir") + 1])
         library = target_dir / build.target / "release" / build.library
         library.parent.mkdir(parents=True, exist_ok=True)
-        library.write_text(build.soabi, encoding="utf-8")
+        library.write_text(build.target, encoding="utf-8")
         if build == first:
-            # The second interpreter finishes before the first copies Cargo's output.
             read_engine_build.build_read_engine(tmp_path, second_output)
 
-    monkeypatch.setattr(subprocess, "run", compile_abi)
+    monkeypatch.setattr(subprocess, "run", compile_target)
     monkeypatch.setattr(read_engine_build, "_read_engine_notice", lambda *_args: "license fixture")
     read_engine_build.build_read_engine(tmp_path, first_output)
-    assert first_output.read_text(encoding="utf-8") == first.soabi
-    assert second_output.read_text(encoding="utf-8") == second.soabi
+    assert first_output.read_text(encoding="utf-8") == first.target
+    assert second_output.read_text(encoding="utf-8") == second.target
 
 
 def frozen_driver_archive(output, target, *, protocol=None):
@@ -171,22 +127,13 @@ def native_sdk_archive(directory, target, tag):
     return archive, manifest, extension.read_bytes()
 
 
-@pytest.mark.parametrize(
-    ("target", "tag"),
-    [
-        ("macos-arm64", "cp312"),
-        ("macos-x86_64", "cp311"),
-        ("windows-x86_64", "cp313"),
-        ("linux-x86_64", "cp312"),
-        ("linux-aarch64", "cp311"),
-    ],
-)
-def test_sdk_wheel_preserves_explicit_driver_and_uses_separate_sdk_extension(tmp_path, monkeypatch, target, tag):
+@pytest.mark.parametrize("target", ["macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64", "linux-aarch64"])
+def test_sdk_wheel_preserves_explicit_driver_and_uses_separate_sdk_extension(tmp_path, monkeypatch, target):
     pytest.importorskip("build.__main__")
     pytest.importorskip("wheel")
     driver = tmp_path / "driver.zip"
     driver_manifest, payloads = frozen_driver_archive(driver, target)
-    engine, engine_manifest, extension = native_sdk_archive(tmp_path, target, tag)
+    engine, engine_manifest, extension = native_sdk_archive(tmp_path, target, "cp311")
     driver_digest = sdk_native.file_digest(driver)
     engine_digest = sdk_native.file_digest(engine)
     output = tmp_path / "wheels"

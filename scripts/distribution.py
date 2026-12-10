@@ -20,6 +20,7 @@ from pathlib import Path
 from backend_artifacts import TARGETS, artifact_name, fingerprint, host_target, inspect_archive, sha256, write_archive
 from console import write_result
 from macos_signing import release_requirement, verify_release_wheel
+from read_engine_build import build_environment
 from sdk_native import DEFAULT_PYTHON_TAG, check_archive
 from sdk_native import artifact_name as engine_artifact_name
 
@@ -163,15 +164,14 @@ def build_backend(root, target, directory):
 
 def build_wheels(
     root, targets, directory, *, backend_directory=None, repository=None, token=None, python_tag=DEFAULT_PYTHON_TAG,
-    stage_linux_runtime=False,
 ):
     root, directory = Path(root), Path(directory).resolve()
     if backend_directory is None and not repository:
         raise ValueError("Supply --backend-dir or --repository owner/repo (or GITCODE_REPOSITORY).")
     directory.mkdir(parents=True, exist_ok=True)
     ignore_artifacts = shutil.ignore_patterns(
-        ".git", ".venv", ".build", "build", "dist", "__pycache__", ".artifacts", "target", "_ax_read.*.so", "_ax_read.*.pyd",
-        ".pytest_cache", ".ruff_cache", "outputs", "logs", "report", "*.egg-info",
+        ".git", ".venv", ".build", "build", "dist", "__pycache__", ".artifacts", "target",
+        "_ax_read.*.so", "_ax_read.*.pyd", ".pytest_cache", ".ruff_cache", "outputs", "logs", "report", "*.egg-info",
     )
     windows_sources = root / "os_adapter/windows"
 
@@ -203,12 +203,9 @@ def build_wheels(
             source = temporary / target
             shutil.copytree(root, source, ignore=skip_local_artifacts)
             environment = {**os.environ, "COMPUTER_USE_BACKEND_ARCHIVE": str(backend.resolve())}
-            environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
             environment.pop("COMPUTER_USE_BACKEND_DIR", None)
             environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
             environment["COMPUTER_USE_SDK_NATIVE_ARCHIVE"] = str(engine.resolve())
-            if stage_linux_runtime and target.startswith("linux-"):
-                environment["COMPUTER_USE_STAGE_LINUX_RUNTIME"] = "1"
             with tempfile.TemporaryDirectory(dir=directory) as pending:
                 subprocess.run(
                     [sys.executable, "-m", "build", "--wheel", "--outdir", pending, str(source)],
@@ -232,14 +229,15 @@ def main(argv=None):
     wheels = commands.add_parser("wheels", help="Assemble SDK wheels without native compilation or publishing.")
     wheels.add_argument("--target", choices=TARGETS, action="append")
     wheels.add_argument("--backend-dir", type=Path)
-    wheels.add_argument("--python-tag", choices=("cp311", "cp312", "cp313", "cp314", "cp315"), default=DEFAULT_PYTHON_TAG)
-    wheels.add_argument("--stage-linux-runtime", action="store_true", help="Include the Linux desktop runtime offline.")
+    wheels.add_argument("--python-tag", choices=(DEFAULT_PYTHON_TAG,), default=DEFAULT_PYTHON_TAG)
     wheels.add_argument(
         "--repository", default=os.environ.get("GITCODE_REPOSITORY") or os.environ.get("ATOMGIT_REPOSITORY")
     )
     wheels.add_argument("--output", type=Path, default=Path("dist"))
     for stage in (native, wheels):
-        stage.add_argument("--macos-release-team", help="Require the official Developer ID signature for this Apple Team ID.")
+        stage.add_argument(
+            "--macos-release-team", help="Require the official Developer ID signature for this Apple Team ID.",
+        )
     args = parser.parse_args(argv)
     try:
         if getattr(args, "macos_release_team", None) is not None:
@@ -258,14 +256,14 @@ def main(argv=None):
                 repository=args.repository,
                 python_tag=args.python_tag,
                 token=os.environ.get("GITCODE_TOKEN") or os.environ.get("ATOMGIT_TOKEN"),
-                stage_linux_runtime=args.stage_linux_runtime,
             )
     except urllib.error.HTTPError as error:
         parser.exit(
             1, f"GitCode artifact API returned HTTP {error.code}; check token permissions and artifact retention.\n"
+            f"{build_environment()}\n",
         )
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Packaging failed: {error}\n")
+    except (RuntimeError, ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Packaging failed: {error}\n{build_environment()}\n")
 
 
 if __name__ == "__main__":

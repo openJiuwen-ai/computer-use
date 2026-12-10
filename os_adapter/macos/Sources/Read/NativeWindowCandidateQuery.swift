@@ -18,18 +18,18 @@ enum NativeWindowCandidateQuery {
     }
 
     static func collect<Element>(
-        purpose: NativeWindowQueryPurpose, declared: () -> [Element], hints: () -> [Element],
+        purpose: NativeWindowQueryPurpose, declared: () throws -> [Element], hints: () throws -> [Element],
         inputWindow: () -> Element?, latestDeclared: () -> [Element]?
-    ) -> Sources<Element> {
+    ) rethrows -> Sources<Element> {
         switch purpose {
         case .observation:
-            let roots = declared()
-            let offered = hints()
+            let roots = try declared()
+            let offered = try hints()
             return Sources(declared: roots, hints: offered, inputWindow: inputWindow())
         case .inputValidation:
-            let offered = hints()
+            let offered = try hints()
             let input = inputWindow()
-            return Sources(declared: latestDeclared() ?? declared(), hints: offered, inputWindow: input)
+            return try Sources(declared: latestDeclared() ?? declared(), hints: offered, inputWindow: input)
         }
     }
 }

@@ -1,4 +1,4 @@
-"""Select and expose the prebuilt runtime matching the current interpreter."""
+"""Select and expose the shared SDK and this platform's native runtime."""
 
 import hashlib
 import json
@@ -24,7 +24,7 @@ _RUNTIME_PACKAGES = frozenset({"computer_use", "computer_use_mcp"})
 
 
 class UnsupportedRuntime(ValueError):
-    """The package has no wheel compatible with this interpreter."""
+    """The package has no runtime compatible with this interpreter."""
 
 
 class _RuntimeFinder(MetaPathFinder):
@@ -39,32 +39,38 @@ class _RuntimeFinder(MetaPathFinder):
         return None
 
 
-def _unpack_runtime(root: Path, payload: dict) -> Path:
-    wheel, digest = payload["wheel"], payload["sha256"]
-    if not re.fullmatch(r"[\w.+-]+\.whl", wheel) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("Invalid plugin runtime entry")
+def _unpack_runtime(root: Path, layers: list[dict], *, folder: str = "vendor") -> Path:
+    for layer in layers:
+        archive, digest = layer["archive"], layer["sha256"]
+        if not re.fullmatch(r"(?:sdk|backends/[\w.-]+|linux/\d+)\.zip", archive):
+            raise ValueError("Invalid plugin runtime archive path")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Invalid plugin runtime checksum")
+    identity = "".join(layer["sha256"] for layer in layers)
     directory = root / ".runtimes"
-    destination = directory / digest[:20]
-    vendor = destination / "vendor"
-    if vendor.is_dir():
-        return vendor
+    destination = directory / hashlib.sha256(identity.encode()).hexdigest()[:20]
+    runtime = destination / folder
+    if runtime.is_dir():
+        return runtime
     directory.mkdir(exist_ok=True)
-    with (root / "wheels" / wheel).open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
-            raise ValueError(f"Plugin runtime checksum mismatch: {wheel}")
-        source.seek(0)
-        with TemporaryDirectory(dir=directory, ignore_cleanup_errors=True) as temporary:
-            staging = Path(temporary) / "runtime"
-            with ZipFile(source) as archive:
-                archive.extractall(staging / "vendor")
-            # The frozen launcher recognizes an extension runtime by its adjacent manifest.
-            shutil.copyfile(root / "manifest.json", staging / "manifest.json")
-            try:
-                staging.rename(destination)
-            except OSError:
-                if not vendor.is_dir():
-                    raise
-    return vendor
+    with TemporaryDirectory(dir=directory, ignore_cleanup_errors=True) as temporary:
+        staging = Path(temporary) / "runtime"
+        for layer in layers:
+            name = layer["archive"]
+            with (root / name).open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != layer["sha256"]:
+                    raise ValueError(f"Plugin runtime checksum mismatch: {name}")
+                source.seek(0)
+                with ZipFile(source) as archive:
+                    archive.extractall(staging / folder)
+        # The frozen launcher recognizes an extension runtime by its adjacent manifest.
+        shutil.copyfile(root / "manifest.json", staging / "manifest.json")
+        try:
+            staging.rename(destination)
+        except OSError:
+            if not runtime.is_dir():
+                raise
+    return runtime
 
 
 @cache
@@ -75,14 +81,15 @@ def _runtime_index(root: Path) -> dict:
 @cache
 def _runtime_path(root: Path) -> Path | None:
     if not (root / "runtimes.json").is_file():
-        if (root / "wheels").exists():
+        if (root / "sdk.zip").is_file():
             raise ValueError("Plugin runtime index is missing")
         return None  # The development extension can use an installed SDK.
     runtimes = _runtime_index(root)
+    backends = runtimes["backends"]
     for tag in sys_tags():
-        payload = runtimes.get(str(tag))
+        payload = backends.get(str(tag))
         if payload is not None:
-            return _unpack_runtime(root, payload)
+            return _unpack_runtime(root, [runtimes["sdk"], payload])
     raise UnsupportedRuntime("No matching prebuilt Computer Use runtime")
 
 
@@ -135,12 +142,10 @@ def _linux_driver(root: Path, interpreter: str) -> Path:
         text=True,
     ).strip().replace("cpython-", "cp")
     host_platform = f"manylinux_2_28_{platform.machine()}"
-    payload = _runtime_index(root).get(str(Tag(abi, abi, host_platform)))
-    if payload is None:
+    layers = _runtime_index(root)["linux"].get(str(Tag(abi, abi, host_platform)))
+    if not layers:
         raise UnsupportedRuntime(f"No bundled Linux driver for {abi}/{host_platform}")
-    from computer_use.paths import LINUX_RUNTIME
-
-    return _unpack_runtime(root, payload) / "computer_use/_resources" / LINUX_RUNTIME
+    return _unpack_runtime(root, layers, folder="desktop")
 
 
 def backend_reason():
@@ -171,7 +176,7 @@ def backend_reason():
 
 
 def worker_environment():
-    """Keep the same wheel importable when a fresh desktop worker starts."""
+    """Keep the assembled SDK importable when a fresh desktop worker starts."""
     result = {"COMPUTER_USE_DESKTOP": "exclusive"}
     runtime = _runtime_path(ROOT)
     if runtime is not None:

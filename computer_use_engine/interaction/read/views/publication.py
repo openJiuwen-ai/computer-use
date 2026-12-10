@@ -33,6 +33,7 @@ from computer_use.session.observation import lazy_observation
 from computer_use.session.observation_data import component_delivered, retain_observation_data
 from computer_use.session.surface_content import content_host, content_kind, transient_content
 
+from .presentations import CLOSED_MENU_GAP
 from .related import original_lifecycle
 
 if TYPE_CHECKING:
@@ -104,10 +105,10 @@ def related_window_summary(
     return template("After action: {0}; catalogue {1}.{2}", membership, coverage, detail)
 
 
-def related_focus_summary(
+def window_focus_summary(
     target: Binding, prepared: PreparedSnapshot, window_ref: int,
 ) -> DisplayText | None:
-    """Present a scoped AX sample independently of unchanged tree rows."""
+    """Present the window's sampled AX focus independently of local focus flags."""
     snapshot = prepared.snapshot
     collection = snapshot.capture
     if collection is None or collection.surface != target.surface or snapshot.scope_kind != "window":
@@ -655,7 +656,7 @@ def capture_header(
                 item["modal"],
                 current_member,
                 part is not None and (
-                    part.tree is not None
+                    part.tree is not None and CLOSED_MENU_GAP not in part.gaps
                     or part.image is not None and (image_windows is None or key in image_windows)
                 ),
                 asdict(part.target) if part is not None else None,

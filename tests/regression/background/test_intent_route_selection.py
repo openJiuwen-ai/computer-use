@@ -9,7 +9,7 @@ import pytest
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.model import ResolutionFrame
 from computer_use.interaction.write.resolution.passes.ensure_facts import create as ensure_facts
-from computer_use.interaction.write.routes.policy import Attempts, choose, has_independent_text_route
+from computer_use.interaction.write.routes.policy import Attempts, choose, has_independent_text_route, route_key
 from computer_use.native.contracts import Binding, Channel, ClickOffer, Facts, Intent, Knowledge, Primitive
 
 
@@ -70,6 +70,26 @@ def test_ready_typing_on_the_same_macos_field_precedes_a_whole_value_setter():
     keys = Primitive("field.keys", "key_sequence", Channel.KEYBOARD, yes, yes, global_input=Knowledge.NO)
     facts = replace(button(), native_role="AXTextField", primitives=(value, keys))
     assert choose(facts, Intent("replace", {"text": "exact"}), None, Attempts()).primitive == keys
+
+
+def test_contextual_replacement_prepares_its_original_macos_editor_before_a_property_write():
+    yes = Knowledge.YES
+    value = Primitive("value", "native_value_replace", Channel.OBJECT, yes, yes, global_input=Knowledge.NO)
+    keys = Primitive(
+        "keys", "key_sequence", Channel.KEYBOARD, yes, Knowledge.UNKNOWN, pending=("receiver",),
+        preparation_options=("background",), global_input=Knowledge.NO, keyboard_editing="replace",
+        text_route="contextualReplacement",
+    )
+    facts = replace(button(), native_role="AXTextField", primitives=(value, keys))
+    intent, attempts = Intent("replace", {"text": "whole field"}), Attempts()
+    first = choose(facts, intent, None, attempts, needs_editing_evidence=True)
+    assert first.primitive == keys
+    assert first.prepare and not first.foreground
+
+    attempts.prepared.add((route_key(first), False))
+    next_route = choose(facts, intent, None, attempts, needs_editing_evidence=True)
+    assert next_route.primitive == value
+    assert not next_route.prepare
 
 
 def test_duplicate_action_contracts_leave_independent_click_available():
@@ -205,7 +225,6 @@ def test_native_receipt_evidence_preserves_action_context_contract(evidence):
 @pytest.mark.parametrize("options,selected", [({}, True), ({"pointerOnly": True}, False), ({"count": 2}, False),
                                                 ({"button": "right"}, False)])
 def test_captured_cell_selection_requires_an_ordinary_click(options, selected):
-    from computer_use.interaction.write.routes.policy import route_key
     from computer_use.protocol.execution import validate_click_offer
 
     facts = button()

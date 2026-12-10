@@ -20,7 +20,7 @@ Linux uses two Python environments.
 
 | Use | Python interpreter |
 | --- | --- |
-| Build, install, and run the SDK | These steps use standard CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. Use the same Python minor version to build and install the wheel. |
+| Build, install, and run the SDK | These steps use standard CPython 3.12. The SDK and MCP support 3.11–3.15, and DeepAgent supports 3.11–3.13. The same `cp311-abi3` wheel supports these standard CPython versions on a matching platform and architecture. |
 | Run the desktop driver | The driver prefers `/usr/bin/python3`. Use system CPython 3.11–3.14 with PyGObject and AT-SPI to match the pinned Pillow binary wheels. [Driver lockfile](../../os_adapter/linux/requirements.lock) · [Pillow 11.3.0 files](https://pypi.org/project/Pillow/11.3.0/#files) |
 
 ```sh
@@ -45,9 +45,9 @@ uv pip install --python .build/venv --group build -r pyproject.toml "pip>=23.1"
 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-Find the wheel in `dist/`. For CPython 3.12, the complete wheel ends in `cp312-cp312-linux_x86_64.whl` or `cp312-cp312-linux_aarch64.whl`. Source wheels tagged `linux_*` target the local build environment. For official distribution, follow [release packaging](../../PACKAGING.md).
+Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-linux_x86_64.whl` or `cp311-abi3-linux_aarch64.whl`. Source wheels tagged `linux_*` target the local build environment. For official distribution, follow [release packaging](../../PACKAGING.md).
 
-A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Both the platform driver and the Rust extension must build successfully. On failure, the build log reports the error and the build environment. See [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -103,11 +103,11 @@ If the wheel installs but a native component is unavailable, check the installed
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-The check prints `None` when the native components and desktop resources are available. For `native_build_failed`, read the error above the driver or Rust extension warning in the build log. Fix it, rebuild, and add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
+The check prints `None` when the native components and desktop resources are available. If the build fails, check the error and the build environment in the log from step 2. To reinstall a wheel with the same version, add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
 
 ## Local development
 
-Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` prepares the source driver's Python environment.
+Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` builds the Rust extension and prepares the platform driver.
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -116,5 +116,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code or changing the SDK's Python minor version, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, rerun `computer-use-build` and restart the host.
 - After editing the driver, rerun `computer-use-build` and restart the host.

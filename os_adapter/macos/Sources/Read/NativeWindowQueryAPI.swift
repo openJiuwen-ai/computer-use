@@ -6,6 +6,12 @@ import ApplicationServices
 /// The existing collector's native query adapters. Tests replace these leaf
 /// calls, not the collector, input-scope policy, or delivery loop.
 @MainActor struct NativeWindowQueryAPI {
+    /// Once WindowServer has supplied an on-screen scope, AX only supplements
+    /// visual discovery with window roles and relations.
+    static func visualRootDeadline() -> TimeInterval {
+        min(ProcessInfo.processInfo.systemUptime + 0.15, RequestDiagnostics.deadline ?? .infinity)
+    }
+
     var trusted: () -> Bool = { AXIsProcessTrusted() }
     var application: (pid_t) -> AXUIElement = { pid in
         let root = AXUIElementCreateApplication(pid)
@@ -13,6 +19,7 @@ import ApplicationServices
         return root
     }
     var attribute: (AXUIElement, String) -> CFTypeRef?
+    var configureMessaging: (AXUIElement, Float) -> AXError = AXMessaging.configure
     var read: (AXUIElement, String) -> AXRead<CFTypeRef> = { AXAccess.read($0, $1) }
     var element: (AXUIElement, String) -> AXUIElement? = { AXAccess.element($0, $1) }
     var pid: (AXUIElement) -> (AXError, pid_t) = { element in

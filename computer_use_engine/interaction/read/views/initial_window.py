@@ -24,7 +24,7 @@ from computer_use.session.interfaces import WindowIdentity
 
 from .collection import observation_members, scoped_members
 from .related import window_lifecycle
-from .window_parts import WindowPart, remember
+from .window_parts import WindowPart
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import NativeDirectory, SurfaceInfo
@@ -39,7 +39,7 @@ def _matches_observed_member(source, directory: NativeDirectory, item: SurfaceIn
     return source.matches_anchored_modal(directory, item, target)
 
 
-async def read_initial_window(controller, ui, plan, directory, member_view, first, parts, source):
+async def read_initial_window(controller, ui, plan, directory, member_view, first, parts, source, retain):
     """Retire only the failed fixed selector; keep the App free to choose its new primary."""
     instance, related, anchor = instance_state(ui), plan.related, plan.anchor
     permitted = scoped_members(ui, related, directory)
@@ -121,13 +121,14 @@ async def read_initial_window(controller, ui, plan, directory, member_view, firs
                 observed.target, observed.tree, observed.image,
                 observed.menus, observed.gaps, observed,
                 image_directory=observed.source_directory if observed.image is not None else None,
+                tree_directory=observed.source_directory if observed.tree is not None else None,
                 snapshots_numbered=observed.snapshots_numbered, display_identity=WindowIdentity.of(item),
             )
             parts.append(part)
             plan.captured(item, part)
             current_member = permitted.get(item["window"])
             if current_member is not None and WindowIdentity.of(current_member) == WindowIdentity.of(item):
-                remember(controller, ui, part)
+                retain(part)
             # pylint: disable-next=protected-access
             ui._context = item["window"] if observed.scope_confirmed else None
         else:

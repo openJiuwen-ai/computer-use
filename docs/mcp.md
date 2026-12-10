@@ -99,6 +99,7 @@ SDK 方法同步返回结果。通过 `computer.app(id)` 选应用，用 `app.re
 后续默认返回 diff，可用 `app.read(full=True)` 请求全文。SDK 的 `observation.text` 始终是完整文字。
 
 同次工具调用保留每条动作回执。同一范围的自动观察可合并，独立弹层和显式读取仍分别交付。
+对已编号的控件，结构化回执可在 `observed_control` 中给出原观察里的角色、名称和标识符。编辑框缺少标识符时，可附带当时确认的父控件标识。这些字段用于核对本次输入的目标。
 对象写入可附带相关文字观察，查看 `result.observation`、`observation_status` 和
 `observation_error`。观察失败不抹掉动作回执。需要截图时显式读取，派发回执由调用方结合界面判断。
 
@@ -154,35 +155,70 @@ macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 
 macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
 全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
-#### macOS 拖动与视觉反馈
+#### 拖动与视觉反馈
 
-`computer.begin_drag(start, timeout=30)` 同步返回 `DragGesture`，在多次 `move_to(target)` 和显式读取之间保持左键按下。
-这是全局输入，不会自动将窗口置前。先让控件可见且不被遮挡。下面的 `start`、`endpoint` 来自实际交付的截图，
-通过 `app.point(..., window=ref)` 创建，并考虑按下位置在控件内部的偏移。
+`app.begin_drag(start, window=ref, timeout=30)` 与 `computer.begin_drag(start, timeout=30)`
+同步返回同一种 `DragGesture`。前者将输入定向按下时绑定的原应用、原窗口，后者使用系统全局鼠标。
+macOS、Windows、Linux X11 驱动提供这两条分段输入路线；Linux Wayland 尚不支持。
+调用依据驱动能力，不支持的驱动会明确拒绝。窗口路线不会自动变成全局输入。
+
+通过通用 `computer_use` 执行 SDK 代码即可。先读取窗口，让模型收到图片；下面的 `app`、`ref`
+来自该次读取，示例坐标须替换为实际图片中的点。在下一次调用中按住并移动一次：
 
 ```python
-gesture = computer.begin_drag(start, timeout=60)
-gesture.move_to(endpoint)
-app.read(window=ref, view="image")
+gesture = app.begin_drag((120, 240), window=ref, timeout=60)
+feedback = gesture.move_and_observe((260, 240))
 ```
 
-收到这张图后，比较控件实际位置与目标。需要修正时，根据这次观察确定 `corrected_endpoint`，
-在下一次 MCP 调用中执行 `gesture.move_to(corrected_endpoint)`。应测量控件实际响应，不假设控件与鼠标逐像素同步，
-也不复用固定补偿量。完成调整后：
+MCP 自动呈现该步的动作回执、新图、坐标来源与原生状态，包括剩余期限；即使结果赋给变量、不调用
+`print` 也会交付。App 手势默认观察原窗口，后续元组坐标来自该窗口最新交付的图片。
+`app.point(..., window=ref)` 则保留创建时的图片映射。不能混入桌面坐标或其他窗口的图片坐标。
+
+本次工具调用结束、模型看到新图后，比较控件实际位置与目标。需要修正时，在下一次调用中：
+
+```python
+feedback = gesture.move_and_observe((252, 240))
+```
+
+修正点应根据新图确定，不假设控件与鼠标逐像素同步，也不复用固定补偿量。
+原有 `move_to()` 加显式 `app.read()` 仍可使用。MCP 不会暂停或重排脚本；如果同一段代码在截图后立即松开，
+它仍会照常执行，模型不会在代码中途重新决策。确认可以松开时，再调用：
 
 ```python
 gesture.release()
 app.read(window=ref, view="image")
 ```
 
+任务允许全局输入时，可以显式创建全局手势。它不会自动将窗口置前，控件应可见且不被遮挡：
+
+```python
+gesture = computer.begin_drag(app.point((120, 240), window=ref), timeout=60)
+feedback = gesture.move_and_observe(app.point((260, 240), window=ref), app=app, window=ref)
+```
+
 `timeout` 是从按下起算的 1–60 秒绝对期限，包含读取和模型响应耗时，移动不会续期，过期手势不能继续。
-本地 SDK 反馈循环可用 `with computer.begin_drag(start) as gesture:` 在退出时释放。
+本地 SDK 反馈循环可用 `with app.begin_drag(start, window=ref) as gesture:` 在退出时释放，全局手势也支持上下文管理。
 `dispatched` 不代表已经对齐或保存，应在松开后核对界面结果。局部裁剪放大仅用于观察时，
 必须把局部坐标按裁剪偏移和缩放映回实际交付的整图；自定义 PNG 不会自动提供这个映射。
 
-`app.drag(start, end, window=ref)` 仍是窗口定向输入。在 macOS 上，轮询系统鼠标按键状态的控件可能已经收到拖动事件，
-却读到左键已松开；窗口在前台也可能如此。应核对控件实际位置或数值。任务允许时，调用方可显式选择全局拖动；
-App 拖动不会自动切换为全局输入。
+`print(gesture.status())` 从创建手势的原生连接读取真实状态，不发送输入、不续期、不重连。
+`holding` 表示采样时原生配对手势尚未结束，`expired` 表示已因期限结束，`released` 表示其他已结束状态；
+`unknown` 表示驱动无法确认该手势状态。`remainingMs`、`timeoutMs` 是毫秒，
+`sampledAtUptimeMs` 是驱动单调时钟采样时刻，`position` 是最后派发的原生屏幕 point，不能当成图片像素。
+状态是采样事实；图片交付和模型响应期间仍会消耗期限，不能保证收到结果时仍按住。
+App 的 `holding` 不代表系统全局左键位已改变；原接收者消失时，`releaseDispatch=notDispatched`
+可与已终结状态同时出现，不能据此确认控件收到松开。详见[窗口定向拖动说明](app-drag.md)。
+
+`move_and_observe()` 返回 `DragFeedback(action, observation, gesture, ...)`，移动后取图，再采样状态。
+直接使用 SDK 时由调用方处理这些字段；MCP 在通用工具结果中自动呈现已取得的部分。
+移动完成而取图或状态查询失败时，原异常继续抛出，已完成部分保存在异常的 `drag_feedback` 中，
+反馈标明缺失阶段；不会自动重放移动。观察未包含图片时返回 `observation_error`，
+调用方应先核对已完成动作，避免重复输入。不支持新状态能力的旧驱动会明确报错，不会按本地计时伪造状态。
+普通 `begin_drag()`、`status()`、`release()` 不会额外触发截图，释放动作的回执仍照常交付。
+
+`app.drag(start, end, window=ref)` 继续提供窗口定向的一次性拖动。在 macOS 上，轮询系统鼠标按键状态的控件
+可能收到定向拖动事件，却读到左键已松开；窗口在前台也可能如此。`App.begin_drag()` 也保留这个兼容边界。
+应核对控件实际位置或数值；需要全局输入时由调用方明确选择，App 拖动不会自动切换路线。
 
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。
 开发出包见[打包说明](../PACKAGING.md)。

@@ -25,6 +25,7 @@ from computer_use.session.interface_images import signature
 from computer_use.session.interfaces import InstanceState, WindowIdentity
 from computer_use.session.operations import OperationBudget
 from computer_use.session.windows import WindowReferences
+from computer_use.visual.index import build_visual_index
 from PIL import Image
 
 
@@ -39,9 +40,9 @@ def member(window, parent=None):
     )
 
 
-def captured_part(window, *, x=0, on_screen=None):
+def captured_part(window, *, x=0, on_screen=None, visual=None, color="white"):
     buffer = BytesIO()
-    with Image.new("RGBA", (100, 80), "white") as image:
+    with Image.new("RGBA", (100, 80), color) as image:
         image.save(buffer, format="PNG")
     target = Binding("session", "application", window, "surface-" + window, capture="capture-" + window)
     png = decode_capture(
@@ -54,6 +55,7 @@ def captured_part(window, *, x=0, on_screen=None):
             width=100,
             height=80,
             png=base64.b64encode(buffer.getvalue()).decode(),
+            **({"visualText": visual} if visual is not None else {}),
             **(
                 {"windowState": {"sampledAt": 1, "onScreen": on_screen, "ownerForeground": None}}
                 if on_screen is not None
@@ -86,6 +88,74 @@ def fixture(*, fixed=False):
         adapters=SimpleNamespace(register_image=register_image, image_delivery_epoch=image_delivery_epoch),
     )
     return ui, controller, InterfaceImagePipeline(controller)
+
+
+def recognized(*labels):
+    return {
+        "source": "macOSVision", "status": "complete", "language": "en", "truncated": False,
+        "lines": [{"text": label, "rect": {"x": x, "y": 5, "width": 12, "height": 8}} for label, x in labels],
+    }
+
+
+@pytest.mark.parametrize(("overlay", "popup_ocr", "overlap_labels"), [
+    ("white", recognized(("Popup", 4)), [("Popup", "child", (10, 9))]),
+    ("white", None, []),
+    ((0, 0, 0, 0), None, [("Under popup", "root", (36, 9))]),
+])
+def test_composite_ocr_keeps_only_text_visible_at_its_original_receiver(overlay, popup_ocr, overlap_labels):
+    ui, _, pipeline = fixture()
+    main = captured_part("root", visual=recognized(("Visible", 2), ("Under popup", 30)))
+    popup = captured_part("child", x=24, color=overlay, visual=popup_ocr)
+    canvas, _ = pipeline.run(ui, [popup, main])
+    index = build_visual_index(canvas.png)
+    assert index is not None
+    assert index.frame_id == capture_metadata(canvas.png)["id"]
+    expected = [("Visible", "root", (8, 9)), *overlap_labels]
+    actual = []
+    for item in index.elements:
+        piece, point = canvas.hit(item.center)
+        actual.append((item.label, piece.window, point))
+    assert actual == expected
+
+
+def test_composite_ocr_uses_final_pixel_scale_and_logical_window_layout():
+    ui, _, pipeline = fixture()
+    main = captured_part("root", visual=recognized(("Root", 4)))
+    main.image.coordinates["toNative"] = (0.5, 0, 0, 0.5, -50, -25)
+    child = captured_part("child", x=0, visual=recognized(("Child", 8)))
+    canvas, _ = pipeline.run(ui, [main, child])
+    index = build_visual_index(canvas.png)
+    assert index is not None
+    assert [(e.label, e.rect) for e in index.elements] == [
+        ("Root", (4, 5, 12, 8)), ("Child", (116, 60, 24, 16)),
+    ]
+    for item, window, point in zip(index.elements, ("root", "child"), ((10, 9), (14, 9))):
+        piece, actual = canvas.hit(item.center)
+        assert (piece.window, actual) == (window, point)
+
+
+@pytest.mark.parametrize(("length", "expected"), [(5, 64), (180, 45)])
+def test_ocr_limits_bound_the_annotations_and_preserve_both_window_images(length, expected):
+    ui, _, pipeline = fixture()
+    labels = [(str(i).zfill(length), i % 80) for i in range(40)]
+    root = captured_part("root", visual=recognized(*labels))
+    other = captured_part("other", x=110, visual=recognized(*labels))
+    canvas, _ = pipeline.run(ui, [root, other])
+    index = build_visual_index(canvas.png)
+    assert index is not None and index.truncated
+    assert len(index.elements) == expected
+    assert {canvas.hit(item.center)[0].window for item in index.elements} == {"root", "other"}
+
+
+def test_unavailable_source_ocr_keeps_the_other_windows_text_with_partial_coverage():
+    ui, _, pipeline = fixture()
+    data = {**recognized(), "status": "unavailable", "reason": "OCR unavailable"}
+    main = captured_part("root", visual=data)
+    child = captured_part("child", x=110, visual=recognized(("Visible", 4)))
+    canvas, _ = pipeline.run(ui, [main, child])
+    assert capture_metadata(canvas.png)["visualText"]["status"] == "partial"
+    item, = build_visual_index(canvas.png).elements
+    assert item.label == "Visible" and canvas.hit(item.center)[0].window == "child"
 
 
 def test_attached_popup_pixels_use_host_scope_but_keep_exact_receiver():

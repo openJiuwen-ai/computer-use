@@ -45,16 +45,15 @@ import ApplicationServices
         return NativeReadiness(enabled == false ? [("enabled", "no")] : [])
     }
 
-    static func needsDocumentPreparation(foreground: Bool, receiverReady: () throws -> Bool) rethrows -> Bool {
-        guard foreground else { return true }
-        return try !receiverReady()
-    }
-
     private func validatePath() throws {
         guard path.last.map({ CFEqual($0, element) }) == true else {
             throw DriverError("the selected native menu path changed", code: .staleTarget)
         }
-        switch try Self.membership(path, root: root) {
+        try Self.requireMembership(path, root: root)
+    }
+
+    static func requireMembership(_ path: [AXUIElement], root: AXUIElement) throws {
+        switch try membership(path, root: root) {
         case .confirmed: return
         case .changed: throw DriverError("the selected native menu path changed", code: .staleTarget)
         case .unavailable:
@@ -341,11 +340,9 @@ import ApplicationServices
         if semanticBranches == nil { try validatePath() }
         guard let window else { return }
         let initial = NativeMenuContext(application: application)
-        // Document selection is preparation, not another requirement for
-        // an already confirmed foreground menu receiver.
-        if try Self.needsDocumentPreparation(foreground: initial.foreground, receiverReady: {
-            try confirmsReceiver(window, in: initial)
-        }) {
+        // Selecting a document only helps establish an unconfirmed receiver.
+        // An already confirmed receiver needs menu validation in either desktop state.
+        if try !confirmsReceiver(window, in: initial) {
             guard let document = initial.document(for: window) else {
                 throw NativePreparationUnavailable(
                     description: "the selected menu document context cannot be prepared in the background")

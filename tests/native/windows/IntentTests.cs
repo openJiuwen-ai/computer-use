@@ -690,6 +690,8 @@ namespace ComputerUse.Windows
 
         static void Main()
         {
+            HeldDragTests.Run();
+            AppHeldDragTests.Run();
             GeometryRecoveryTests.Run();
             PreviewHandoff.Check(false);
             PreviewHandoff.Check(true);

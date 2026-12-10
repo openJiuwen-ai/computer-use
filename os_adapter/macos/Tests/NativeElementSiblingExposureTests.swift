@@ -31,7 +31,7 @@ final class NativeElementSiblingExposureTests: XCTestCase {
         ] {
             let selected = HitSelection.select([center], canContinue: { _ in true }, query: { _ in
                 .init(evidence: .result(.success, relation: relation), hit: relation.rawValue, foreground: false,
-                      uniqueDirectDragChild: HitSelection.uniqueDirectDragChild(
+                      uniqueDirectDragChild: HitSelection.uniqueChildRegion(
                           at: center.point, selected: bounds, siblings: siblings))
             })
             XCTAssertEqual(selected?.basis.rawValue, expected)
@@ -170,7 +170,7 @@ final class NativeElementSiblingExposureTests: XCTestCase {
         return HitSelection.select(candidates, canContinue: { _ in true }, query: { candidate in
             let relation: NativeElementHitEvidence.Relation = candidate.source == .center ? .windowRoot : exposedRelation
             return .init(evidence: .result(.success, relation: relation), hit: relation.rawValue, foreground: false,
-                         uniqueDirectDragChild: HitSelection.uniqueDirectDragChild(
+                         uniqueDirectDragChild: HitSelection.uniqueChildRegion(
                              at: candidate.point, selected: bounds, siblings: siblings))
         })
     }

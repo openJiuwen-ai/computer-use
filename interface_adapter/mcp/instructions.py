@@ -2,6 +2,11 @@
 
 """Shared model-facing usage contract for MCP and the reference agent."""
 
+EXPERIENCE_HINT = """Use published methods on computer.app(stable_app_id) with the user's inputs.
+Find signatures in the computer-use://experience/catalog{?text} resource or the app's active.json.
+When asked to save or revise a method, read print(computer.document("compile")).
+"""
+
 DESCRIPTION = """Observe and interact with desktop applications through their user interfaces.
 Inspect accessibility trees or screenshots and control the computer through accessibility
 actions or mouse and keyboard input via Python scripts.
@@ -12,6 +17,8 @@ The tool automatically presents the move, image and sampled native state even wh
 is assigned to a variable. End the call so the model can inspect that image before deciding the
 next move or release. A known-endpoint App.drag/Computer.drag remains appropriate;
 App input never silently becomes global input.
+
+""" + EXPERIENCE_HINT + """
 
 ## API
 
@@ -60,6 +67,9 @@ class Target:
 
 class Computer:
     # Desktop-wide discovery, observation and direct input.
+    # Read the packaged authoring and reuse guide.
+    @staticmethod
+    def document(topic: Literal["compile"]) -> str: ...
     # Discover application IDs, names and running state; print the returned list.
     def list_apps(self) -> list[AppInfo]: ...
     # macOS: visible-window metadata across matching instances, without reading window contents.
@@ -96,7 +106,7 @@ class Computer:
     ) -> ActionResult: ...
     # macOS endpoints may be independent retained image points, including different windows.
     def drag(self, start: Point | Element | Target, end: Point | Element | Target) -> ActionResult: ...
-    # macOS: start a bounded desktop-wide left-button hold, with observation between moves.
+    # Capable desktop drivers: start a bounded global left-button hold, with observation between moves.
     # Does not bring a window forward. timeout is an absolute 1..60 second lifetime, not renewed by moves.
     def begin_drag(self, start: Point | Element | Target, *, timeout: float = 30) -> DragGesture: ...
 
@@ -178,8 +188,8 @@ class App:
     # Scoped drag endpoints must lie in the same captured member window.
     # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
-    # Window-directed held input where the driver supports it; never a global fallback.
-    # macOS directed events do not change system-wide pressed-button state.
+    # Capable macOS/Windows/X11 drivers: window-directed held input; never a global fallback.
+    # Directed events do not change system-wide pressed-button state.
     def begin_drag(
         self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
     ) -> DragGesture: ...
@@ -327,7 +337,8 @@ computer.click(target=p) when the driver supports that point's route. If window-
 global clicking is reported unsupported, read the desktop and use computer.point for
 a visible location; do not reinterpret App pixels as native screen coordinates.
 Direct keyboard input goes to the current OS focus. The host controls whether global input is available.
-Windows/Linux object operations may use global input.
+Windows/Linux ordinary object operations may use global input; App.begin_drag and its
+gesture operations remain window-directed and never fall back to global input.
 On Windows, ordinary clicks prefer eligible foreground mouse input when global input
 is allowed. The SDK can activate the target and scroll an offscreen element into view
 within the same call. Use the returned screenshot to continue; perform_action requests
@@ -386,18 +397,21 @@ space. Never pass screenshot pixel tuples directly to Computer input.
 
 ## Dragging with visual feedback
 
-For window-directed feedback, use `gesture = app.begin_drag((x, y), window=w, timeout=60)`
+For window-directed feedback on a capable macOS, Windows or X11 driver, use
+`gesture = app.begin_drag((x, y), window=w, timeout=60)`
 and `gesture.move_and_observe((tx, ty))`. The App-created gesture retains its original App/window,
 uses delivered image pixels, and rejects another window; release/status work as on Computer gestures.
 A `holding` state confirms the owned native event pair, not the target control's acceptance.
-macOS directed events do not set system-wide pressed-button state; controls requiring it may ignore them.
+Directed events do not set system-wide pressed-button state; controls requiring it may ignore them.
+Unsupported drivers reject before input; App gestures never silently switch to Computer input.
 
 `move_and_observe` moves once, captures the app image and samples native state. Its action receipt,
 image and DragFeedback are presented automatically, including assigned or discarded results.
 Partial failure keeps already executed facts and the original error; do not replay input merely
 because a later capture or state query failed. Image capture availability is distinct from actual
 image delivery; use only the attached image and its caption for coordinates. Native gesture.position
-is in screen coordinates. State and remainingMs are historical samples, not a renewed deadline or a
+is in screen coordinates; an App gesture's position does not mean the system cursor moved.
+State and remainingMs are historical samples, not a renewed deadline or a
 guarantee that the button remains held at the next call. status() samples without moving or capturing;
 release() releases without capturing. Read afterwards to verify the result.
 

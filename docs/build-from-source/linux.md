@@ -20,7 +20,7 @@ SDK 和桌面驱动各自使用一个 Python 环境。
 
 | 用途 | 使用的 Python |
 | --- | --- |
-| 构建、安装和运行 SDK | 下文使用标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。换用其他小版本时，构建与安装使用同一版本。 |
+| 构建、安装和运行 SDK | 下文使用标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。同一平台和架构的 `cp311-abi3` wheel 可用于 SDK 和 MCP 支持的标准版 CPython。 |
 | 运行桌面驱动 | 优先使用 `/usr/bin/python3`。选用能加载系统 PyGObject 和 AT-SPI 的 CPython 3.11–3.14，以匹配锁定的 Pillow 二进制包。[驱动依赖锁定文件](../../os_adapter/linux/requirements.lock) · [Pillow 11.3.0 发布文件](https://pypi.org/project/Pillow/11.3.0/#files) |
 
 ```sh
@@ -45,9 +45,9 @@ uv pip install --python .build/venv --group build -r pyproject.toml "pip>=23.1"
 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-产物在 `dist/`。CPython 3.12 的完整 wheel 文件名以 `cp312-cp312-linux_x86_64.whl` 或 `cp312-cp312-linux_aarch64.whl` 结尾。带 `linux_*` 标签的源码 wheel 面向本机构建环境。需要组装正式发布包时，按[发布组包](../../PACKAGING.md)操作。
+产物在 `dist/`。完整 wheel 文件名以 `cp311-abi3-linux_x86_64.whl` 或 `cp311-abi3-linux_aarch64.whl` 结尾。带 `linux_*` 标签的源码 wheel 面向本机构建环境。需要组装正式发布包时，按[发布组包](../../PACKAGING.md)操作。
 
-原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
+平台驱动和 Rust 扩展均需构建成功。构建失败时，日志会显示原因和构建环境，详见[常见故障](#常见故障)。
 
 ## 3. 安装 wheel
 
@@ -103,11 +103,11 @@ X11 会话支持截图和模拟键鼠输入。可将第二条的 `view='tree'` �
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-原生组件和桌面资源可用时输出 `None`。若返回 `native_build_failed`，查看第 2 步构建日志中驱动或 Rust 扩展警告前的错误。修复后重建，并在第 3 步的安装命令中加 `--reinstall-package openjiuwen-computeruse`。
+原生组件和桌面资源可用时输出 `None`。构建失败时，查看第 2 步日志中的错误及构建环境。重装同一版本时，在第 3 步的安装命令中加 `--reinstall-package openjiuwen-computeruse`。
 
 ## 本地开发
 
-在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。`computer-use-build` 会为源码驱动准备其 Python 环境。
+在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。`computer-use-build` 会构建 Rust 扩展并准备平台驱动。
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -116,5 +116,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - 修改 Python 后重启宿主。修改依赖或入口时重跑 `uv sync`。
-- 修改 Rust 或更换 SDK Python 小版本后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
+- 修改 Rust 后重跑 `computer-use-build`，再重启宿主。
 - 修改驱动后重跑 `computer-use-build`，再重启宿主。

@@ -24,6 +24,7 @@ _LOG = logging.getLogger(__name__)
 class X11:
     session_type = "x11"
     can_capture = True
+    can_app_drag = True
     notes = []
     _resource_version = _RESOURCE_UNQUERIED
 

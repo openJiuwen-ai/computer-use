@@ -11,6 +11,9 @@ from .schema import array, enum, identity, number, obj, string
 
 __all__ = ["PNG", "capture_metadata", "decode_capture", "decode_stamp", "discard_visual_text"]
 
+MAX_VISUAL_LINES = 64
+MAX_VISUAL_UTF16 = 8192
+
 _interval = dict(startedAt=number(min=0), completedAt=number(min=0))
 _stamp = obj(dict(id=identity, **_interval))
 _window_state = obj(
@@ -36,7 +39,7 @@ _visual_text = obj(
                     ),
                 )
             ),
-            max=64,
+            max=MAX_VISUAL_LINES,
         ),
         reason=string(nonblank=True, max=512).optional(),
     )
@@ -96,7 +99,7 @@ def decode_capture(value, kind, scope=None, observed=None):
         visual = metadata["visualText"]
         if visual["status"] == "unavailable" and (visual["lines"] or visual["truncated"]):
             raise ValueError("protocol: unavailable OCR cannot declare recognized lines")
-        if sum(len(line["text"].encode("utf-16-le")) // 2 for line in visual["lines"]) > 8192:
+        if sum(len(line["text"].encode("utf-16-le")) // 2 for line in visual["lines"]) > MAX_VISUAL_UTF16:
             raise ValueError("protocol: OCR text exceeds the image annotation budget")
         for line in visual["lines"]:
             box = line["rect"]

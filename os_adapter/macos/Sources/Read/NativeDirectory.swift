@@ -22,6 +22,7 @@ import ApplicationServices
         var queryHint: QueryHint? = nil
         var contentHost: String? = nil
         var declaredCaptureWindowID: CGWindowID? = nil
+        var confirmedParent = false
         var presentedMenuObservation: PresentedMenuObservation? = nil
 
         struct PresentedMenuObservation {
@@ -97,6 +98,35 @@ import ApplicationServices
         self.windowServices = windowServices
     }
     func surface(_ id: String) -> Surface? { surfaces[id] }
+
+    /// Reuse the observation's native window directory. The owning window's
+    /// tree may expose the same button as a separately addressed child window.
+    func observedInputWindows(of scope: String) -> [AXUIElement: ApplicationElements.InputWindowWitness] {
+        guard let root = surfaces[scope], let rootNative = root.native, let source = root.element else { return [:] }
+        let related = surfaces.values.filter { $0.owner.isEqual(root.owner) }
+        let parentByWindow = Dictionary(
+            related.compactMap { item in
+                item.confirmedParent ? item.parent.map { (item.window, $0) } : nil
+            }, uniquingKeysWith: { first, _ in first })
+        let children = related.compactMap { item -> (AXUIElement, String)? in
+            guard item.window != root.window, let element = item.element, let native = item.native,
+                native.process == rootNative.process, native.mapping.id != rootNative.mapping.id
+            else { return nil }
+            var current = item.window, seen = Set<String>()
+            while seen.insert(current).inserted, let parent = parentByWindow[current] {
+                if parent == root.window { return (element, item.window) }
+                current = parent
+            }
+            return nil
+        }
+        var result = Dictionary(grouping: children, by: { $0.0 })
+            .compactMapValues { rows -> ApplicationElements.InputWindowWitness? in
+                guard rows.count == 1, let window = rows.first?.1 else { return nil }
+                return .attached(window)
+            }
+        result[source] = .source
+        return result
+    }
 
     /// This only carries optional foreground responsibility to a related call.
     /// It neither grants input membership nor samples/changes desktop state.
@@ -666,7 +696,7 @@ import ApplicationServices
         // A retained CG window can outlive its modal presentation. Query raw
         // visibility once only when the exact live identity lacks that fact;
         // absence from the filtered native directory cannot establish it.
-        if hints.contains(where: { $0.identity.isSheet && $0.nativePresence == .live && $0.nativeOnScreen == nil }) {
+        if hints.contains(where: { $0.nativePresence == .live && $0.nativeOnScreen == nil }) {
             try RequestDiagnostics.checkCancellation()
             if let onScreen = windowServices.onScreenWindows() {
                 for index in hints.indices where hints[index].nativePresence == .live && hints[index].nativeOnScreen == nil {
@@ -674,7 +704,7 @@ import ApplicationServices
                 }
             }
         }
-        let hidden = hints.filter { $0.identity.isSheet && $0.nativePresence == .live && $0.nativeOnScreen == false }
+        let hidden = hints.filter { $0.nativePresence == .live && $0.nativeOnScreen == false }
         try RequestDiagnostics.checkCancellation()
         let parents = hidden.isEmpty ? nil : windowServices.parents(hidden.compactMap { $0.identity.native?.id })
         try RequestDiagnostics.checkCancellation()
@@ -960,7 +990,7 @@ import ApplicationServices
                 owner: app, window: window, scope: scope, parent: parent, element: retainedElement,
                 native: retainedNative,
                 queryHint: hint, contentHost: contentHost ?? (profile == .visual ? previous?.contentHost : nil),
-                declaredCaptureWindowID: declaredCaptureWindowID)
+                declaredCaptureWindowID: declaredCaptureWindowID, confirmedParent: !parentUnknown && parent != nil)
             if profile != .visual, let menu = retainedElement, let retainedNative,
                 retainedNative.process.pid == app.processIdentifier, retainedNative.menuHost == nil,
                 retainedNative.level == Int(CGWindowLevelForKey(.popUpMenuWindow)),
@@ -1033,8 +1063,14 @@ import ApplicationServices
             if let read = windowServices.focusedWindow { focused = read(app) }
             else {
                 let root = AXUIElementCreateApplication(app.processIdentifier)
-                AXMessaging.configure(root)
-                focused = AXAccess.element(root, kAXFocusedWindowAttribute)
+                if profile == .visual, native?.contains(where: \.onScreen) == true {
+                    focused = try AXMessaging.read(root, until: NativeWindowQueryAPI.visualRootDeadline()) {
+                        AXAccess.element(root, kAXFocusedWindowAttribute)
+                    }
+                } else {
+                    AXMessaging.configure(root)
+                    focused = AXAccess.element(root, kAXFocusedWindowAttribute)
+                }
             }
             if let focused {
                 let matches = entries.compactMap { item -> String? in

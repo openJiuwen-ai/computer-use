@@ -41,6 +41,8 @@ namespace ComputerUse.Windows
         }
 
         readonly bool globalInputAllowed;
+        readonly NativeDragSession heldDrag;
+        readonly NativeDragBridge heldBridge;
         readonly AgentPointer pointer = new AgentPointer();
         INativeWorkerProcess child;
         readonly Func<INativeWorkerProcess> createChild;
@@ -70,6 +72,9 @@ namespace ComputerUse.Windows
         {
             this.session = session;
             this.globalInputAllowed = globalInputAllowed;
+            heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
+                CreateAppDragInput);
+            heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
             try
             {
@@ -77,8 +82,30 @@ namespace ComputerUse.Windows
             }
             catch
             {
+                heldBridge.Dispose();
+                heldDrag.Dispose();
                 pointer.Dispose();
                 throw;
+            }
+        }
+
+        INativeDragInput CreateAppDragInput(Dictionary<string, object> endpoint, Request request)
+        {
+            request.Check();
+            // The parent checkpoint owns HWND generation across worker restarts.
+            // A worker-local generation count is never transplanted across processes.
+            lock (windowGate)
+            {
+                Dictionary<string, object> retained;
+                string surface = Wire.Str(endpoint, "surface");
+                if (!windows.TryGetValue(surface, out retained) ||
+                    Convert.ToInt64(retained["handle"]).ToString() != Wire.Str(endpoint, "window") ||
+                    Convert.ToUInt32(retained["pid"]) != Convert.ToUInt32(endpoint["pid"]) ||
+                    !Equals(retained["started"], endpoint["started"]))
+                    throw new Failure("stale_target", "directed drag window no longer matches its retained parent checkpoint");
+                var identity = new Dictionary<string, object>(endpoint);
+                identity["generation"] = generations[surface].ToString();
+                return new NativeAppDragInputWin32(identity, request);
             }
         }
 
@@ -112,7 +139,7 @@ namespace ComputerUse.Windows
             sequence = 0;
             try
             {
-                child.Send(Wire.Obj("session", session, "windows", windows.Values.ToArray(),
+                child.Send(Wire.Obj("session", session, "heldPipe", heldBridge.Name, "windows", windows.Values.ToArray(),
                                     "captures", captures.Checkpoints(CaptureScopeRetained)));
                 var ready = Receive(request, Wire.Now + 5000);
                 if (!ready.ContainsKey("ready") || !Equals(ready["ready"], true))
@@ -245,6 +272,7 @@ namespace ComputerUse.Windows
         }
         void RetireWorker()
         {
+            StopHeldDrag("operation_failed");
             if (child == null)
                 return;
             if (!StopOwnedWorker())
@@ -258,6 +286,7 @@ namespace ComputerUse.Windows
         }
         void RetireUnsafeWorker(string reason, Dictionary<string, object> response)
         {
+            StopHeldDrag("operation_failed");
             // Sticky before Stop: exceptions/false results never reopen this session.
             retired = true;
             if (WorkerRetirementReason == null)
@@ -315,6 +344,8 @@ namespace ComputerUse.Windows
 
         public object Perform(string method, Dictionary<string, object> parameters, Request request)
         {
+            if (method == "dragState") return heldDrag.State(parameters, request);
+            using (request.Token.Register(() => StopHeldDrag("cancelled")))
             using (var isolation = method == "capture" ? pointer.IsolateCapture() : null)
             {
                 try
@@ -336,6 +367,7 @@ namespace ComputerUse.Windows
 
                     throw;
                 }
+                finally { heldBridge.Revoke(); }
             }
         }
 
@@ -369,6 +401,7 @@ namespace ComputerUse.Windows
                 request.Effect = true; // Lost reply may hide a foreground change, never a content dispatch.
             long id = ++sequence;
             var before = Native.GenerationSnapshot();
+            heldBridge.Grant(id, request);
             child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
@@ -427,6 +460,7 @@ namespace ComputerUse.Windows
                         WorkerRetirementReason = "native write worker did not return";
                     retiredOperation = operation;
                     retiredCleanup = "unknown";
+                    StopHeldDrag("operation_failed");
                     bool stopped = StopOwnedWorker(cleanupGraceMs);
                     throw new Failure(
                         "execution_unknown",
@@ -554,14 +588,37 @@ namespace ComputerUse.Windows
                 EndInterruptedRead();
         }
 
+        void StopHeldDrag(string reason)
+        {
+            try { heldDrag.Stop(reason); }
+            catch (Exception error)
+            {
+                // Cancellation callbacks run on the protocol reader. A timed
+                // out cleanup must retire input, never throw off that thread.
+                retired = true;
+                if (WorkerRetirementReason == null)
+                    WorkerRetirementReason = "held input cleanup was not confirmed: " + error.Message;
+                retiredOperation = operation;
+                retiredCleanup = "unknown";
+            }
+        }
         internal void StopDisplay()
         {
             preview.Configure(null);
             pointer.Dispose();
+            StopHeldDrag("connection_closed");
         }
 
         public void Close()
         {
+            StopHeldDrag("connection_closed");
+            heldBridge.Dispose();
+            try { heldDrag.Dispose(); }
+            catch (Exception error)
+            {
+                retired = true;
+                WorkerDisposalFailure = "held input owner: " + error.Message;
+            }
             preview.Configure(null);
             pointer.Dispose();
             if (child != null)

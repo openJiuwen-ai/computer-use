@@ -8,15 +8,24 @@ struct NativeAddressedPointerReceiver {
     enum Qualification: String {
         case unconfirmed, declaredInteraction, sameWindowPoint, originalWindowPoint
         case originalElementPoint, originalElementNeedsExposure, rendererButtonPoint, exposedButtonPoint, exactLocalElementPoint
+        case localChildRegion, recreatedOriginalPoint
         case originalElementForegroundGeometry
 
         var requiresForegroundGeometry: Bool { self == .originalElementForegroundGeometry }
+
+        /// Plain buttons can use a proved, ready local hit even when the
+        /// provider's AXPress does not implement the native mouse callback.
+        func prefersReadyDirectedClick(ordinaryButton: Bool = false) -> Bool {
+            self == .rendererButtonPoint || self == .exposedButtonPoint || self == .localChildRegion
+                || self == .recreatedOriginalPoint || (self == .exactLocalElementPoint && ordinaryButton)
+        }
 
         func requirement(captured: Bool) -> NativePointerReadiness.Requirement? {
             switch self {
             case .declaredInteraction: return captured ? .addressedWindow : .contentReceiver
             case .sameWindowPoint, .originalWindowPoint: return captured ? .addressedWindow : nil
-            case .originalElementPoint, .originalElementNeedsExposure, .rendererButtonPoint, .exposedButtonPoint, .exactLocalElementPoint:
+            case .originalElementPoint, .originalElementNeedsExposure, .rendererButtonPoint, .exposedButtonPoint,
+                .exactLocalElementPoint, .localChildRegion, .recreatedOriginalPoint:
                 return captured ? nil : .addressedWindow
             case .originalElementForegroundGeometry: return captured ? nil : .contentReceiver
             case .unconfirmed: return nil
@@ -82,9 +91,19 @@ struct NativeAddressedPointerReceiver {
     /// element geometry retains the same parent/frame proof as physical input.
     func retainedElementQualification(
         basis: NativeElementHitSelection.Basis, preparation: NativeElementHitSelection.Preparation,
-        exactOriginalHit: Bool, popup: Bool, mouseButton: String, coveredUIKitActivation: Bool = false, singleLocalClick: Bool = false,
+        exactOriginalHit: Bool, popup: Bool, mouseButton: String, coveredUIKitActivation: Bool = false,
+        singleLocalClick: Bool = false, recreatedOriginalHit: Bool = false,
         rendererButton: () throws -> Bool = { false }
     ) rethrows -> Qualification? {
+        if !popup, mouseButton == "left", basis == .localChildRegion { return .localChildRegion }
+        // An opaque group can advertise Press without giving it the mouse
+        // click's semantics. Use the ready mouse route when the current hit
+        // has already proved the original live control despite a new AX proxy.
+        if singleLocalClick, !popup, mouseButton == "left", preparation == .geometryReady,
+            basis == .ownedControlPart, recreatedOriginalHit, role == kAXGroupRole, actions == [kAXPressAction]
+        {
+            return .recreatedOriginalPoint
+        }
         if !popup, preparation == .geometryReady, role == kAXButtonRole, actions?.contains(kAXPressAction) == true,
             mouseButton == "left", coveredUIKitActivation, basis == .exactHit, exactOriginalHit
         {

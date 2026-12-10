@@ -23,7 +23,7 @@ MANIFEST = "sdk-native.json"
 NOTICE = BUILD["NOTICE_FILENAME"]
 
 
-DEFAULT_PYTHON_TAG = "cp311"
+DEFAULT_PYTHON_TAG = BUILD["PYTHON_TAG"]
 
 
 def _source_fingerprint(root, build):
@@ -44,7 +44,7 @@ def artifact_name(root, target, python_tag):
     build = BUILD["build_for"](target, python_tag)
     if build is None:
         raise ValueError(f"Unsupported native SDK target or Python ABI: {target}/{python_tag}.")
-    return f"sdk-native-{target}-{python_tag}-{_source_fingerprint(root, build)}"
+    return f"sdk-native-{target}-{python_tag}-{BUILD['ABI_TAG']}-{_source_fingerprint(root, build)}"
 
 
 def file_digest(filename):
@@ -76,12 +76,9 @@ def inspect_archive(root, filename):
         manifest = json.loads(archive.read(MANIFEST))
         tag = manifest["wheel_tag"]
         build = BUILD["build_for"](manifest["target"], tag[0]) if len(tag) == 3 else None
-        if (
-            manifest["format"] != FORMAT
-            or build is None
-            or tuple(tag) != build.wheel_tag
-            or manifest["filename"] != build.filename
-        ):
+        if build is None or manifest["format"] != FORMAT:
+            raise ValueError("Invalid native SDK artifact target, ABI or extension name.")
+        if (tuple(tag), manifest["filename"]) != (build.wheel_tag, build.filename):
             raise ValueError("Invalid native SDK artifact target, ABI or extension name.")
         if len(archive.namelist()) != 3 or set(archive.namelist()) != {MANIFEST, build.filename, NOTICE}:
             raise ValueError("Native SDK artifact file list is inconsistent.")
@@ -168,14 +165,9 @@ def assemble_wheel(root, driver_archive, engine_archive, output):
     }
 
     def skip_local_artifacts(_directory, names):
-        return {
-            name
-            for name in names
-            if name in ignored
-            or name.startswith(".")
-            or name.endswith(".egg-info")
-            or (name.startswith("_ax_read.") and name.endswith((".so", ".pyd")))
-        }
+        excluded = {name for name in names if name.startswith(".") or name.endswith(".egg-info")}
+        excluded.update(name for name in names if name.startswith("_ax_read.") and name.endswith((".so", ".pyd")))
+        return excluded | ignored.intersection(names)
 
     with tempfile.TemporaryDirectory(prefix="computer-use-native-wheel-") as temporary:
         staging = Path(temporary)
@@ -204,7 +196,7 @@ def main(argv=None):
     build.add_argument("--output", type=Path, default=Path("dist/native"))
     name = commands.add_parser("name", help="Print the exact SDK artifact name for a target and Python ABI.")
     name.add_argument("--target", required=True, choices=BUILD["_TARGETS"])
-    name.add_argument("--python-tag", required=True, choices=BUILD["_PYTHON_TAGS"])
+    name.add_argument("--python-tag", choices=(DEFAULT_PYTHON_TAG,), default=DEFAULT_PYTHON_TAG)
     wheel = commands.add_parser("wheel")
     wheel.add_argument("--driver", type=Path, required=True)
     wheel.add_argument("--engine", type=Path, required=True)
@@ -218,7 +210,7 @@ def main(argv=None):
         else:
             assemble_wheel(ROOT, args.driver, args.engine, args.output)
     except (KeyError, OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Native SDK packaging failed: {error}\n")
+        parser.exit(1, f"Native SDK packaging failed: {error}\n{BUILD['build_environment']()}\n")
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ from .capture_companions import (
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
 from .initial_window import read_initial_window
+from .presentations import menus_sampled_with_host
 from .window_parts import (
     _OPTIONAL_COMPANION_IMAGE_GAP,
     CollectedWindowScope,
@@ -158,6 +159,17 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         item = permitted.get(principal) if principal_error is None else None
         follow_window_preview(controller.transport, item["surface"] if item is not None else None)
     parts, collection_gaps = [], []
+    pending_hosts = {}
+
+    def retain(part):
+        # A later catalogue can still contradict a captured host menu. Defer
+        # its bindings until reconciliation, leaving unrelated windows alone.
+        if any(menus_sampled_with_host(part)):
+            pending_hosts[part.identity] = part
+        else:
+            pending_hosts.pop(part.identity, None)
+            remember(controller, ui, part)
+
     ui._lookup_scopes, ui._menu_only = (), False
     initial = True
     recheck_pending = False
@@ -174,7 +186,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             item = permitted[editor.identity.window]
             parts.append(editor)
             plan.captured(item, editor)
-            remember(controller, ui, editor)
+            retain(editor)
             initial, recheck_pending, change_waited = False, True, True
     # Only an epoch sampled before this component batch proves which
     # notifications its capture may cover. A later catalogue reconciliation
@@ -182,6 +194,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     change_directory = directory
     layout_baseline = directory
     while True:
+        plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(parts, permitted)
         work = plan.next()
         if work is None:
@@ -283,7 +296,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             if selected is not None:
                 parts.append(selected)
                 plan.captured(item, selected)
-                remember(controller, ui, selected)
+                retain(selected)
                 initial, recheck_pending, change_waited = False, True, True
                 continue
         # The App reader can follow another modal from its working root.
@@ -301,7 +314,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         if initial_app_root:
             initial = False
             directory, permitted, principal, principal_error, observed = await read_initial_window(
-                controller, ui, plan, directory, member_view, first, parts, source,
+                controller, ui, plan, directory, member_view, first, parts, source, retain,
             )
             anchor = plan.anchor
             if observed:
@@ -355,9 +368,12 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             upgraded_tree=identity in plan.tree_upgrades and "tree" in components(member_view),
         )
         plan.captured(item, part)
-        remember(controller, ui, part)
+        retain(part)
         if related is not None:
             # Only automatic related reads follow member transitions.
             recheck_pending = True
+    for part in pending_hosts.values():
+        if part.identity.window in permitted:
+            remember(controller, ui, part)
     scope = CollectedWindowScope(directory, permitted, principal, principal_error)
     return WindowBatch(scope, plan, parts, collection_gaps, supplemental)

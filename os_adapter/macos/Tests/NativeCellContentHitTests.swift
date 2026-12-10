@@ -21,7 +21,7 @@ final class NativeCellContentHitTests: XCTestCase {
                      inset: Bool = false, wrapperParent: Int = 2, plainClick: Bool = true) -> Bool {
             let roles = ["AXOutline", "AXRow", "AXCell", wrapper, "AXStaticText"]
             let parents: [Int?] = [nil, 0, 1, wrapperParent, 3]
-            return NativeOwnedElementHit.matches(2, hit: hit, frame: frame, allowsCellContent: plainClick, same: { $0 == $1 },
+            return NativeOwnedElementHit.matches(2, hit: hit, frame: frame, plainClick: plainClick, same: { $0 == $1 },
                 role: { roles[$0] }, parent: { parents[$0] }, inWindow: { $0 != outside },
                 passive: { node, _ in node != active },
                 hitFrame: { node in node == 3 && inset ? frame.insetBy(dx: 8, dy: 8) : frame })

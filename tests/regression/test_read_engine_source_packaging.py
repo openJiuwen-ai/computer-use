@@ -15,7 +15,7 @@ from computer_use_native_tools import backend_artifacts, native, read_engine_bui
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC_PLATFORM = "macosx_14_0_arm64"
-NATIVE_TAG = ("cp311", "cp311", MAC_PLATFORM)
+NATIVE_TAG = ("cp311", "abi3", MAC_PLATFORM)
 
 
 @pytest.fixture
@@ -67,39 +67,33 @@ def test_source_distribution_uses_the_read_engine_abi(capture_setup, monkeypatch
     assert not wheel.root_is_pure
     assert wheel.plat_name == tag
     monkeypatch.setattr(type(wheel).__base__, "get_tag", lambda self: ("cp311", "cp311", tag))
-    assert wheel.get_tag() == ("cp311", "cp311", tag)
+    assert wheel.get_tag() == ("cp311", "abi3", tag)
 
 
 @pytest.mark.parametrize(
-    ("system", "machine", "abi"),
+    ("system", "machine", "config"),
     [
-        ("linux", "arm64", "cpython-311-darwin"),
-        ("darwin", "powerpc", "cpython-311-darwin"),
-        ("darwin", "x86_64", "cpython-316-darwin"),
-        ("darwin", "arm64", "cpython-311d-darwin"),
-        ("darwin", "arm64", "cpython-313t-darwin"),
+        ("linux", "arm64", {"SOABI": "cpython-311-darwin"}),
+        ("darwin", "powerpc", {}),
+        ("darwin", "arm64", {"Py_DEBUG": 1}),
+        ("darwin", "arm64", {"Py_GIL_DISABLED": 1}),
     ],
 )
-def test_source_build_records_unsupported_hosts(capture_setup, monkeypatch, tmp_path, system, machine, abi):
+def test_source_build_rejects_unsupported_hosts(capture_setup, monkeypatch, caplog, system, machine, config):
     monkeypatch.setattr(sys, "platform", system)
     monkeypatch.setattr(platform, "machine", lambda: machine)
-    monkeypatch.setattr(sysconfig, "get_config_var", lambda key: abi)
+    monkeypatch.setattr(sysconfig, "get_config_var", config.get)
     monkeypatch.setattr(platform, "mac_ver", lambda: ("14.0", ("", "", ""), ""))
-    distribution, wheel = capture_setup()
-    command = distribution.get_command_obj("build_ext")
-    command.ensure_finalized()
-    command.build_lib = str(tmp_path)
-    extension = distribution.ext_modules[0]
-    command.build_extension(extension)
-    wheel.ensure_finalized()
+    _, wheel = capture_setup()
 
-    output = Path(command.get_ext_fullpath(extension.name))
-    assert not output.exists()
-    assert json.loads(output.with_name("_ax_read_status.json").read_bytes()) == {"reason": "unsupported_platform"}
-    assert wheel.get_tag()[:2] == ("py3", "none")
+    with pytest.raises(RuntimeError, match="Rust SDK requires standard CPython") as error:
+        wheel.ensure_finalized()
+
+    assert str(error.value) in caplog.text
+    assert "Build environment:" in caplog.text
 
 
-def test_accelerated_wheel_checks_exact_abi_tag(mac_cpython_311, monkeypatch):
+def test_accelerated_wheel_uses_the_extension_stable_abi_tag(mac_cpython_311, monkeypatch):
     distribution, wheel = mac_cpython_311()
     wheel.ensure_finalized()
     assert distribution.has_ext_modules()
@@ -108,17 +102,13 @@ def test_accelerated_wheel_checks_exact_abi_tag(mac_cpython_311, monkeypatch):
     ]
     assert not wheel.root_is_pure
     assert wheel.plat_name == MAC_PLATFORM
-    base_wheel = type(wheel).__base__
-    monkeypatch.setattr(base_wheel, "get_tag", lambda self: NATIVE_TAG)
+    monkeypatch.setattr(type(wheel).__base__, "get_tag", lambda self: ("cp311", "cp311", MAC_PLATFORM))
     assert wheel.get_tag() == NATIVE_TAG
-    monkeypatch.setattr(base_wheel, "get_tag", lambda self: ("cp311", "abi3", MAC_PLATFORM))
-    with pytest.raises(ValueError, match="Wheel has tag"):
-        wheel.get_tag()
 
 
 @pytest.mark.parametrize("machine", ["arm64", "x86_64"])
 @pytest.mark.parametrize("minor", [311, 312, 313, 314, 315])
-def test_source_wheel_uses_its_interpreter_abi_and_architecture(capture_setup, monkeypatch, machine, minor):
+def test_source_wheel_uses_stable_abi_and_architecture(capture_setup, monkeypatch, machine, minor):
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(platform, "machine", lambda: machine)
     config = sysconfig.get_config_var
@@ -131,9 +121,9 @@ def test_source_wheel_uses_its_interpreter_abi_and_architecture(capture_setup, m
     assert wheel.plat_name == f"macosx_14_0_{machine}"
     tag = (f"cp{minor}", f"cp{minor}", wheel.plat_name)
     monkeypatch.setattr(type(wheel).__base__, "get_tag", lambda self: tag)
-    assert wheel.get_tag() == tag
+    assert wheel.get_tag() == ("cp311", "abi3", wheel.plat_name)
     command = distribution.get_command_obj("build_ext")
-    assert command.get_ext_filename("_ax_read") == f"_ax_read.cpython-{minor}-darwin.so"
+    assert command.get_ext_filename("_ax_read") == "_ax_read.abi3.so"
 
 
 def test_accelerated_wheel_rejects_conflicting_platform_tag(mac_cpython_311):
@@ -168,13 +158,12 @@ def test_computer_use_build_prepares_driver_independently(monkeypatch, tmp_path,
     assert native.build_native(tmp_path) == driver
 
 
-def test_build_read_engine_rejects_an_output_from_another_abi(monkeypatch, tmp_path):
-    build = read_engine_build.build_for("macos-arm64", "cp312")
-    other_abi = read_engine_build.build_for("macos-arm64", "cp311")
+def test_build_read_engine_rejects_a_minor_specific_extension_name(monkeypatch, tmp_path):
+    build = read_engine_build.build_for("macos-arm64", "cp311")
     monkeypatch.setattr(read_engine_build, "host_build", lambda: build)
 
-    with pytest.raises(RuntimeError, match="target Python ABI"):
-        read_engine_build.build_read_engine(tmp_path, tmp_path / other_abi.filename)
+    with pytest.raises(RuntimeError, match="stable ABI extension must be named"):
+        read_engine_build.build_read_engine(tmp_path, tmp_path / "_ax_read.cpython-312-darwin.so")
 
 
 def test_runtime_admits_the_installed_read_engine(monkeypatch):
@@ -244,7 +233,7 @@ def test_same_host_wheel_builds_read_engine_for_prepared_driver(mac_cpython_311,
 
     def build(root, destination):
         assert root == ROOT and destination == output
-        assert destination.name == "_ax_read.cpython-311-darwin.so"
+        assert destination.name == "_ax_read.abi3.so"
         destination.parent.mkdir(parents=True)
         destination.write_bytes(b"local read engine")
 

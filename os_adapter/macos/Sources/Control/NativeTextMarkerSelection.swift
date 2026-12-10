@@ -34,4 +34,31 @@ struct NativeTextMarkerSelection {
         guard let after = typed(whole().value), CFEqual(range, after) else { return nil }
         return Self(range: range, full: full)
     }
+
+    static func ownsPosition<Node: Equatable>(_ node: Node, editor: Node, editableAncestor: (Node) -> Node?) -> Bool? {
+        node == editor ? true : editableAncestor(node).map { $0 == editor }
+    }
+
+    static func selectionOwnership(start: Bool?, end: Bool?) -> Bool? {
+        if start == false || end == false { return false }
+        return start == true && end == true ? true : nil
+    }
+
+    /// Resolve both ends of the current document selection to their editable host.
+    @MainActor static func ownership(of editor: AXUIElement, reportedBy observer: AXUIElement? = nil) -> Bool? {
+        let source = observer ?? editor
+        guard let raw = AXAccess.read(source, selectedAttribute).value,
+            CFGetTypeID(raw) == AXTextMarkerRangeGetTypeID() else { return nil }
+        let range = unsafeDowncast(raw, to: AXTextMarkerRange.self)
+        func owns(_ marker: AXTextMarker) -> Bool? {
+            var owner: CFTypeRef?
+            guard AXUIElementCopyParameterizedAttributeValue(source, "AXUIElementForTextMarker" as CFString, marker, &owner)
+                    == .success, let owner, CFGetTypeID(owner) == AXUIElementGetTypeID() else { return nil }
+            let node = unsafeDowncast(owner, to: AXUIElement.self)
+            return ownsPosition(node, editor: editor) { AXAccess.element($0, "AXEditableAncestor") }
+        }
+        let start = AXTextMarkerRangeCopyStartMarker(range), end = AXTextMarkerRangeCopyEndMarker(range)
+        let first = owns(start)
+        return CFEqual(start, end) ? first : selectionOwnership(start: first, end: owns(end))
+    }
 }

@@ -200,7 +200,7 @@ def test_application_header_preserves_all_windows_and_unknown_parent_selection()
 
 
 @pytest.mark.parametrize("seed, focused", [("confirmed", True), ("unavailable", True), ("confirmed", False)])
-def test_related_diff_preserves_only_confirmed_reported_ax_focus(monkeypatch, seed, focused, native_read):
+def test_window_reads_and_related_diffs_publish_the_confirmed_ax_focus(monkeypatch, seed, focused, native_read):
     from computer_use.interaction.read.delivery.diff.formatting import plan_document_diff
     from computer_use.interaction.read.model import AppObservation
     from computer_use.interaction.read.presentation.document import DisplayDocument
@@ -213,7 +213,7 @@ def test_related_diff_preserves_only_confirmed_reported_ax_focus(monkeypatch, se
     root = element(target.node, "AXWindow", "Fixture")
     editor_ref = {"nativeType": "AXUIElement", "data": {"ref": "editor"}}
     root["properties"] += [
-        children(["editor"]),
+        children(["editor", "local-field"]),
         {
             "key": ["toolkit", "focused_read_seed"],
             "value": editor_ref if seed == "confirmed" else {"nativeType": "CFNull", "data": None},
@@ -226,7 +226,9 @@ def test_related_diff_preserves_only_confirmed_reported_ax_focus(monkeypatch, se
     ]
     editor = element("editor", "AXTextArea", "Editor")
     editor["properties"].append({"key": ["macos.ax", "AXFocused"], "value": scalar(focused)})
-    tree = snapshot(target, nodes=[root, editor])
+    local_field = element("local-field", "AXTextField", "Local field")
+    local_field["properties"].append({"key": ["macos.ax", "AXFocused"], "value": scalar(True)})
+    tree = snapshot(target, nodes=[root, editor, local_field])
     observed = AppObservation(
         selection=WorkingWindow("application", "Fixture", target), target=target, applications=None,
         source_directory=current, directory=current, tree=tree, image=None,
@@ -246,11 +248,60 @@ def test_related_diff_preserves_only_confirmed_reported_ax_focus(monkeypatch, se
     plan = plan_document_diff(before["document"], after["document"], before["refs"], after["refs"])
     delivered = render_document(after["document"], plan, public_api=True)
     assert "Tree: unchanged" in delivered
-    assert "Reported AX focus in window" not in before["document"].text
     editor_ref = next(ref for ref, token in tree.refs.items() if token == "editor")
-    assert (f"Reported AX focus in window 0 at capture: element {editor_ref}" in delivered) == (
-        seed == "confirmed" and focused
+    focus = f"Reported AX focus in window 0 at capture: element {editor_ref}."
+    for text in (before["document"].text, delivered):
+        assert (focus in text) == (seed == "confirmed" and focused)
+        assert text.count("Reported AX focus in window") == int(seed == "confirmed" and focused)
+
+
+@pytest.mark.parametrize("focused", ["Sheet", "Other", None])
+def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, native_read):
+    from computer_use.interaction.read.model import AppObservation
+    from computer_use.interaction.read.presentation.document import DisplayDocument
+    from computer_use.pipeline.core import Control
+
+    parent, other, sheet = window("A"), window("Other"), {**window("Sheet", parent="A"), "modal": True}
+    current = directory(parent, other, sheet, focused=focused, reasons=("unrelated window catalogue incomplete",))
+    controller, app, state = setup(current)
+    app._context = None
+    target = member_target(state, sheet)
+    captured = snapshot(target, nodes=[element(target.node, "AXSheet", "Save panel")])
+    tree, = controller.reader.number_snapshots((captured,))
+    observed = AppObservation(
+        selection=WorkingWindow("application", "Fixture", target), target=target, applications=None,
+        source_directory=current, directory=current, tree=tree, image=None,
+        document=DisplayDocument.join(()), refs={}, windows={}, gaps=(), scope_confirmed=False,
     )
+    controller.reader.read = AsyncMock(return_value=observed)
+    pipeline = InterfaceReadPipeline(controller)
+    pipeline.windows.member = AsyncMock(side_effect=lambda _, item, *_args, **_kwargs: WindowPart(
+        member_target(state, item),
+    ))
+    monkeypatch.setattr("computer_use.interaction.agent.pipeline.refresh", AsyncMock(return_value=current))
+    dispatch = AsyncMock()
+    monkeypatch.setattr(controller.interfaces.write, "arun", dispatch)
+    set_observation_handler(lambda _: None)
+    try:
+        result = asyncio.run(pipeline.collect_resolved(
+            app, "tree", True, None, current, observed, None, None, explicit_read=True,
+        ))
+        assert "Save panel" in result.text
+        assert state.refs[tree.aliases[target.node]]["window_identity"] == WindowIdentity.of(sheet)
+        assert state.input_context is None
+        observation_delivered(result)
+        key = controller.interfaces.keyboard(app, "press_key", {"key": "super+shift+g"}, Control())
+        if focused == "Sheet":
+            asyncio.run(key)
+            assert state.input_context == WindowIdentity.of(sheet)
+            dispatch.assert_awaited_once()
+            assert dispatch.await_args.args[0].target.root_window == "Sheet"
+        else:
+            with pytest.raises(ComputerUseError, match="no delivered input context"):
+                asyncio.run(key)
+            dispatch.assert_not_awaited()
+    finally:
+        set_observation_handler(None)
 
 
 def test_related_failed_new_detail_preserves_original_image_and_catalogue(monkeypatch):
@@ -542,8 +593,8 @@ def test_menu_source_window_identity_survives_later_same_surface_menu_read():
             SimpleNamespace(target=target, tree=SimpleNamespace(scope_kind="applicationMenu", refs={"2": "node:2"})),
         )
     )
-    a_sources, _ = remember_menu(controller, app, first, "A")
-    b_sources, _ = remember_menu(controller, app, second, "B")
+    a_sources, _ = remember_menu(controller, app, first, WindowIdentity.of(a))
+    b_sources, _ = remember_menu(controller, app, second, WindowIdentity.of(b))
     assert controller.state(a_sources[0]).menu_window_identity == WindowIdentity.of(a)
     assert controller.state(b_sources[0]).menu_window_identity == WindowIdentity.of(b)
     assert state.refs["1"]["menu_window_identity"] == WindowIdentity.of(a)

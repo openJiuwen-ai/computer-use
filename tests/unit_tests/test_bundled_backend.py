@@ -309,9 +309,17 @@ def stage_mac_backend(stage):
     }), encoding="utf-8")
 
 
-@pytest.mark.parametrize("failure", ["compile", "launch", "missing", "malformed", "metadata", "payload", "move"])
-def test_failed_source_build_discards_partial_driver_and_records_reason(
-    installed, monkeypatch, tmp_path, source_builder, failure,
+@pytest.mark.parametrize(("failure", "error_type"), [
+    ("compile", subprocess.CalledProcessError),
+    ("launch", FileNotFoundError),
+    ("missing", FileNotFoundError),
+    ("malformed", ValueError),
+    ("metadata", KeyError),
+    ("payload", ValueError),
+    ("move", PermissionError),
+])
+def test_failed_source_build_reports_driver_error(
+    installed, monkeypatch, tmp_path, source_builder, caplog, failure, error_type,
 ):
     resources, home = installed
 
@@ -338,17 +346,19 @@ def test_failed_source_build_discards_partial_driver_and_records_reason(
 
     monkeypatch.setattr(subprocess, "run", build)
     monkeypatch.setattr(Path, "replace", move)
-    files = source_builder["install_source_backend"](tmp_path, resources, MAC_TAG)
+    with pytest.raises(error_type) as error:
+        source_builder["install_source_backend"](tmp_path, resources, MAC_TAG)
 
-    assert set(files) == {"backend-status.json"}
-    assert not (resources / "backend.json").exists()
+    assert not (resources / "backend-status.json").exists()
     assert not (resources / MAC_DRIVER).exists()
-    assert paths.installed_backend_unavailable_reason() == "native_build_failed"
+    assert str(error.value) in caplog.text
+    assert "platform driver" in caplog.text
+    assert "Build environment:" in caplog.text
     assert not home.exists()
 
 
 @pytest.mark.parametrize("platform_tag", [MAC_TAG, None])
-def test_source_build_includes_backend_or_status_in_manifest(tmp_path, monkeypatch, source_builder, platform_tag):
+def test_source_build_requires_backend_for_manifest(tmp_path, monkeypatch, source_builder, platform_tag):
     def build(command, **_):
         assert platform_tag == MAC_TAG
         stage_mac_backend(Path(command[-2]))
@@ -356,16 +366,19 @@ def test_source_build_includes_backend_or_status_in_manifest(tmp_path, monkeypat
     monkeypatch.setattr(subprocess, "run", build)
     command = source_builder["BuildWithResources"](setuptools.Distribution({"packages": []}))
     command.build_lib = str(tmp_path / "build")
-    command.native_platform = platform_tag
+    monkeypatch.setitem(command.run.__globals__, "native_platform", lambda: platform_tag)
     command.ensure_finalized()
-    command.run()
     resources = Path(command.build_lib) / "computer_use/_resources"
-    manifest = json.loads((resources / "manifest.json").read_bytes())
-    files = ("backend.json", MAC_DRIVER) if platform_tag else ("backend-status.json",)
-    for name in ("os_adapter/macos/Package.swift", *files):
-        assert manifest[name] == hashlib.sha256((resources / name).read_bytes()).hexdigest()
     if platform_tag is None:
-        assert json.loads((resources / files[0]).read_bytes()) == {"reason": "unsupported_platform"}
+        with pytest.raises(RuntimeError, match="platform driver cannot be built"):
+            command.run()
+        assert not (resources / "manifest.json").exists()
+        return
+
+    command.run()
+    manifest = json.loads((resources / "manifest.json").read_bytes())
+    for name in ("os_adapter/macos/Package.swift", "backend.json", MAC_DRIVER):
+        assert manifest[name] == hashlib.sha256((resources / name).read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize("driver_available", [True, False])
@@ -398,23 +411,27 @@ def test_windows_source_wheel_only_bundles_runtime_files(
     monkeypatch.setattr(subprocess, "run", build)
     command = source_builder["BuildWithResources"](setuptools.Distribution({"packages": []}))
     command.build_lib = str(tmp_path / "build")
-    command.native_platform = "win_amd64"
+    monkeypatch.setitem(command.run.__globals__, "native_platform", lambda: "win_amd64")
     command.ensure_finalized()
-    command.run()
-
     resources = Path(command.build_lib) / "computer_use/_resources"
-    expected = {"backend.json", *driver_files} if driver_available else {"backend-status.json"}
+    if not driver_available:
+        with pytest.raises(subprocess.CalledProcessError):
+            command.run()
+        assert not (resources / "manifest.json").exists()
+        return
+
+    command.run()
+    expected = {"backend.json", *driver_files}
     assert {path.relative_to(resources).as_posix() for path in resources.rglob("*") if path.is_file()} == (
         expected | {"manifest.json"}
     )
     assert set(json.loads((resources / "manifest.json").read_bytes())) == expected
-    if driver_available:
-        _, home = installed
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(paths, "__file__", str(resources.parent / "paths.py"))
-        assert paths.repository_root() == resources.resolve()
-        assert paths.native_driver()["command"] == str((resources / WINDOWS_DRIVER).resolve())
-        assert not home.exists()
+    _, home = installed
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(paths, "__file__", str(resources.parent / "paths.py"))
+    assert paths.repository_root() == resources.resolve()
+    assert paths.native_driver()["command"] == str((resources / WINDOWS_DRIVER).resolve())
+    assert not home.exists()
 
 
 @pytest.mark.parametrize(("reason", "detail", "code"), [
@@ -594,8 +611,8 @@ def test_rejects_mismatched_backend(distribution, linux_backend, overrides, mess
 @pytest.mark.parametrize(
     ("tag", "message"),
     [
-        ("cp311-cp311-any", "wrong platform tag"),
-        ("cp311-cp311-linux_x86_64", "unexpected backend files"),
+        ("cp311-abi3-any", "wrong platform tag"),
+        ("cp311-abi3-linux_x86_64", "unexpected backend files"),
     ],
 )
 def test_assembly_rejects_invalid_built_wheel(distribution, linux_backend, tmp_path, monkeypatch, tag, message):
@@ -613,7 +630,7 @@ def test_assembly_rejects_invalid_built_wheel(distribution, linux_backend, tmp_p
     sdk_native.write_archive(ROOT, engine, extension, engine_archive)
 
     def build(*_args, **_kwargs):
-        wheel = staging / "openjiuwen_computeruse-0.0.1-cp311-cp311-linux_x86_64.whl"
+        wheel = staging / "openjiuwen_computeruse-0.0.1-cp311-abi3-linux_x86_64.whl"
         with ZipFile(wheel, "w") as archive:
             archive.writestr("openjiuwen_computeruse-0.0.1.dist-info/WHEEL", f"Tag: {tag}\n")
             archive.writestr("openjiuwen_computeruse-0.0.1.dist-info/METADATA", "Version: 0.0.1\n")

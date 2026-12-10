@@ -9,7 +9,7 @@
 - 使用 macOS 14 或以上版本。Apple 芯片使用 ARM64 的 Python 和 Rust，Intel Mac 使用 x86_64。两种架构各自构建。
 - 安装 Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [Rustup](https://rustup.rs/)。构建会按 [`rust-toolchain.toml`](../../computer_use_engine/interaction/read/accessibility/rust-toolchain.toml) 选择 Rust 版本，缺少时自动安装。
 - 安装带 Swift 6 或更高版本的 Xcode 或 Command Line Tools。构建还需要 macOS SDK、链接器和 `codesign`。[Apple 安装说明](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools)
-- 下文使用标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。换用其他小版本时，构建与安装使用同一版本。
+- 下文使用标准 CPython 3.12。SDK 和 MCP 支持 3.11–3.15，DeepAgent 支持 3.11–3.13。同一平台和架构的 `cp311-abi3` wheel 可用于 SDK 和 MCP 支持的标准版 CPython。
 
 在终端运行以下命令，确认当前使用的开发工具。
 
@@ -36,7 +36,7 @@ uv pip install --python .build/venv --group build -r pyproject.toml
 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-产物在 `dist/`。CPython 3.12 的完整 wheel 文件名以 `cp312-cp312-macosx_14_0_arm64.whl` 或 `cp312-cp312-macosx_14_0_x86_64.whl` 结尾。原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
+产物在 `dist/`。完整 wheel 文件名以 `cp311-abi3-macosx_14_0_arm64.whl` 或 `cp311-abi3-macosx_14_0_x86_64.whl` 结尾。平台驱动和 Rust 扩展均需构建成功。构建失败时，日志会显示原因和构建环境，详见[常见故障](#常见故障)。
 
 ## 3. 安装 wheel
 
@@ -81,9 +81,9 @@ uv pip install --python .venv "$wheel"
 
 | 现象 | 处理 |
 | --- | --- |
-| `Computer Use driver unavailable (native_build_failed)` 或 `Jiuwen CUA 尚未构建` | 查看构建日志中驱动警告前的错误。检查 `swift --version`、macOS SDK 和签名错误，修复后从源码目录重新构建 wheel。 |
-| `Rust accessibility engine unavailable (native_build_failed)` | 查看警告前的 Rustup 或 Cargo 错误。检查当前终端是否能运行 `rustup`、依赖是否下载成功，以及 Python、Rust 与目标 wheel 的架构是否匹配。 |
-| wheel 能安装，权限检查或读取仍然失败 | 确认命令在仓库外的运行环境执行，并用下方命令检查已安装包。如果返回 `native_build_failed`，安装的是降级 wheel，需要修复构建并重新安装。 |
+| 平台驱动构建失败 | 查看构建日志中的驱动错误及构建环境。检查 `swift --version`、macOS SDK 和签名错误，修复后从源码目录重新构建 wheel。 |
+| Rust 扩展构建失败 | 查看构建日志中的 Rustup 或 Cargo 错误及构建环境。检查当前终端是否能运行 `rustup`、依赖是否下载成功，以及 Python、Rust 与目标 wheel 的架构是否匹配。 |
+| wheel 能安装，权限检查或读取仍然失败 | 在仓库外的运行环境中执行下方命令，检查已安装的驱动和桌面资源。 |
 
 ```sh
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
@@ -93,7 +93,7 @@ uv pip install --python .venv "$wheel"
 
 ## 本地开发
 
-在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。
+在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。`computer-use-build` 会构建 Rust 扩展并准备平台驱动。
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -102,7 +102,7 @@ uv run --python 3.12 --no-sync computer-use-permissions --request
 ```
 
 - 修改 Python 后重启宿主。修改依赖或入口时重跑 `uv sync`。
-- 修改 Rust 或更换 Python 小版本后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
+- 修改 Rust 后重跑 `computer-use-build`，再重启宿主。
 - 修改 Swift 后重跑 `computer-use-build`，再重启宿主。
 
 ### 复用本机开发签名

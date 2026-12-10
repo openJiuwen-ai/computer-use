@@ -35,6 +35,22 @@ struct NativeKeyboardTextEntry: Equatable {
         return .init(role: role, subrole: subrole)
     }
 
+    /// Readable selection alone also exists on read-only articles. A document
+    /// editing host owns its editing range and accepts changes to its text.
+    static func editingDocument(ownsEditableRange: Bool, valueWritable: Bool, selectedTextWritable: Bool) -> Bool {
+        ownsEditableRange && valueWritable && selectedTextWritable
+    }
+
+    @MainActor static func editingDocument(_ element: AXUIElement) -> Bool {
+        guard AXAccess.read(element, kAXRoleAttribute).value as? String == "AXWebArea",
+            AXAccess.read(element, "AXReadOnly").value as? Bool != true
+        else { return false }
+        return editingDocument(
+            ownsEditableRange: AXAccess.element(element, "AXEditableAncestor").map { CFEqual($0, element) } == true,
+            valueWritable: AXAccess.writable(element, kAXValueAttribute).value == true,
+            selectedTextWritable: AXAccess.writable(element, kAXSelectedTextAttribute).value == true)
+    }
+
     @MainActor static func read(_ element: AXUIElement) -> Self? {
         read(role: AXAccess.read(element, kAXRoleAttribute).value as? String,
              enabled: AXAccess.read(element, kAXEnabledAttribute), field: { AXAccess.read(element, $0) })

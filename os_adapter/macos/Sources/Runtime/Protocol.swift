@@ -60,6 +60,7 @@ enum RequestDiagnostics {
     @TaskLocal static var metrics: NativeMetrics?
     @TaskLocal static var deadline: TimeInterval?
     @TaskLocal static var observationBudget: ObservationBudget?
+    @TaskLocal static var mediaDiagnostic: (@Sendable ([String: Any]) -> Void)?
 
     static func checkCancellation() throws {
         try Task.checkCancellation()
@@ -85,6 +86,12 @@ func diagnose(_ message: String) { writeDiagnostic(message) }
 func diagnose(_ fields: [String: Any]) { writeDiagnostic(fields) }
 
 private func writeDiagnostic(_ message: Any) {
+    if let forward = RequestDiagnostics.mediaDiagnostic {
+        var packet = ["message": message]
+        packet["requestId"] = RequestDiagnostics.id
+        forward(packet)
+        return
+    }
     if let id = RequestDiagnostics.id,
         var data = try? JSONSerialization.data(withJSONObject: ["requestId": id, "message": message])
     {

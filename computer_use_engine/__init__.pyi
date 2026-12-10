@@ -87,6 +87,8 @@ ElementPath = list[str | ElementMatch]
 ElementSelector = int | str | ElementPath | VisualRef
 
 class Computer:
+    @staticmethod
+    def document(topic: Literal["compile"]) -> str: ...
     def __init__(
         self, *, allow_global_input: bool = True, app_provider: Callable[[str], type[App] | None] | None = None
     ) -> None: ...
@@ -127,7 +129,7 @@ class Computer:
         pages: float = 1,
     ) -> ActionResult: ...
     def drag(self, start: Point | Element | Target, end: Point | Element | Target) -> ActionResult: ...
-    # macOS：显式全局拖动。保持按下期间可 read/move_to，timeout 是从按下起算的 1..60 秒绝对上限。
+    # 支持持按能力的桌面驱动：显式全局拖动。可 read/move_to；timeout 从按下起算，限 1..60 秒。
     def begin_drag(self, start: Point | Element | Target, *, timeout: float = 30) -> DragGesture: ...
 
     # macOS：向系统当前接收者输入，不选元素、不隐式 focus/replace，也不强制写后读取。
@@ -199,11 +201,11 @@ class App:
     ) -> ActionResult: ...
     def scroll(self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None) -> ActionResult: ...
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
-    # 驱动支持时定向持按；不回退全局输入。macOS 不改变系统全局按钮状态。
+    # 驱动支持时定向持按；不回退全局输入，不改变系统全局按钮状态。
     def begin_drag(
         self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
     ) -> DragGesture: ...
-    # macOS process-directed drag 的 dispatched 仅证明派发；需观察控件实际位置/值。
+    # 定向拖动的 dispatched 仅证明派发；需观察控件实际位置/值。
 
     # 省略 window 使用最近明确交付的输入上下文；提供 window 则固定接收窗口。
     # 后端准备该目标的接收链，不因执行瞬间焦点变化改选窗口。
