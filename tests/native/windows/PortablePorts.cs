@@ -9,6 +9,28 @@ namespace System.Web.Script.Serialization
         public int MaxJsonLength { get; set; }
         public int RecursionLimit { get; set; }
         public string Serialize(object value) { return System.Text.Json.JsonSerializer.Serialize(value); }
+        public object DeserializeObject(string value) { return Convert(System.Text.Json.JsonDocument.Parse(value).RootElement); }
+        static object Convert(System.Text.Json.JsonElement value)
+        {
+            switch (value.ValueKind)
+            {
+                case System.Text.Json.JsonValueKind.Object:
+                    var result = new System.Collections.Generic.Dictionary<string, object>();
+                    foreach (var property in value.EnumerateObject()) result[property.Name] = Convert(property.Value);
+                    return result;
+                case System.Text.Json.JsonValueKind.Array:
+                    var array = new System.Collections.Generic.List<object>();
+                    foreach (var item in value.EnumerateArray()) array.Add(Convert(item));
+                    return array.ToArray();
+                case System.Text.Json.JsonValueKind.String: return value.GetString();
+                case System.Text.Json.JsonValueKind.Number:
+                    int integer;
+                    return value.TryGetInt32(out integer) ? (object)integer : value.GetDouble();
+                case System.Text.Json.JsonValueKind.True: return true;
+                case System.Text.Json.JsonValueKind.False: return false;
+                default: return null;
+            }
+        }
     }
 }
 
@@ -74,5 +96,19 @@ namespace ComputerUse.Windows
     {
         internal UiaTextPattern Pattern;
         UiaTextPattern TextPatternFor(NativeKeyboardState _state, Request _request) { return Pattern; }
+    }
+}
+
+namespace ComputerUse.Windows
+{
+    internal sealed class NativeApplicationLaunch
+    {
+        internal void Require(string id) { throw new System.NotSupportedException(); }
+        internal object Execute(NativeWriteOperation op, System.Collections.Generic.Dictionary<string, object> target,
+            System.Collections.Generic.Dictionary<string, object> command, Request r) { throw new System.NotSupportedException(); }
+        internal object Inspect(NativeWriteOperation op, System.Collections.Generic.Dictionary<string, object> target, Request r)
+        { throw new System.NotSupportedException(); }
+        internal object Lookup(System.Collections.Generic.Dictionary<string, object> query, Request r)
+        { throw new System.NotSupportedException(); }
     }
 }
