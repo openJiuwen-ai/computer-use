@@ -4,6 +4,7 @@
 """Action receipt identity and captured-text delivery callbacks."""
 
 from computer_use.identity import FrozenRecord, WeakIdentityMap, freeze_result
+from computer_use.session.events import read_completed
 
 _actions = WeakIdentityMap()
 # Private variables hold mutable session state.
@@ -43,5 +44,6 @@ def set_text_page_handler(handler):
 
 
 def text_page_completed(source, result):
+    read_completed("ui.read_text")
     if _text_handler:
         _text_handler(source, result)

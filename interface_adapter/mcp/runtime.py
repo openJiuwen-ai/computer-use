@@ -42,6 +42,7 @@ from computer_use.client.images import (
     require_image_delivery,
 )
 from computer_use.client.result_presentation import result_receipt
+from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import _register_observation_diagnostic, _register_pipeline_transport
 from computer_use.errors import ComputerUseError
 from computer_use.identity import Record, WeakIdentityMap
@@ -96,6 +97,7 @@ class Runtime:
         self.presenter = ObservationPresenter()
         self.presentation_images = PresentationImages()
         self.command_runs = {}
+        self._offered_experiences = set()
         self.executions = set()
         self.closed = False
         self._next_captured_observation = 0
@@ -853,6 +855,11 @@ class Runtime:
                     f"Use its menu elements in Window {error.observed_menu_window}. Exact opener unconfirmed."
                 )
             hints = menu_hint + point_hint
+            verification = getattr(error, "experience_verification", None)
+            if isinstance(verification, dict):
+                result["_meta"]["computer-use"]["verification"] = verification
+                if verification.get("hint"):
+                    hints += "\n" + verification["hint"]
             if not run.get("evaluationStarted"):
                 hints += "\nCode execution: not started."
             limit = 4096 - len(hints)
@@ -882,7 +889,11 @@ class Runtime:
         return result
 
     def namespace(self):
-        computer = self.computer_factory()
+        if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
+            library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
+            computer = Computer(app_provider=library)
+        else:
+            computer = self.computer_factory()
         namespace = dict(
             __name__="__computer_use__",
             __builtins__=builtins,
@@ -891,6 +902,27 @@ class Runtime:
             print_image=self.print_image,
         )
         return namespace
+
+    def offer_experience(self, card):
+        key = card["app"], card["revision"]
+        run = _runs.get()
+        if not run or not run["active"] or key in self._offered_experiences:
+            return
+        signatures = ", ".join(row["signature"] for row in card["methods"])
+        self.emit({"type": "text", "text": f"Published methods on computer.app({key[0]!r}): {signatures}"})
+        self._offered_experiences.add(key)
+
+    def record_experience(self, call):
+        if not self.executor.is_owner:
+            self.executor.call(self.record_experience, call)
+            return
+        run = _runs.get()
+        if run and run["active"]:
+            if "index" not in call:
+                call["index"] = run["experienceCount"]
+                run["experienceCount"] += 1
+            fields = {key: call[key] for key in ("app", "revision", "method", "status")}
+            self.diagnostic({"kind": "experience_call", "index": call["index"], "call": fields})
 
     def evaluate(self, compiled, run):
         """Run ordinary synchronous Python away from the event-loop owner.
@@ -902,7 +934,8 @@ class Runtime:
         cancellation = run["cancellation"]
 
         def trace(frame, event, argument):
-            if frame.f_code.co_filename != "computer-use-agent.py":
+            filename = frame.f_code.co_filename
+            if filename != "computer-use-agent.py" and not filename.startswith("<computer-use-experience:"):
                 return None
             if cancellation.cancelled.is_set():
                 raise _ExecutionCancelled("Tool execution cancelled; no further statements were run.")
@@ -974,6 +1007,7 @@ class Runtime:
             active=True,
             phase="code",
             output=OutputBuffer(),
+            experienceCount=0,
             outputEntries=[],
             observationEntries=[],
             lastWrite=None,

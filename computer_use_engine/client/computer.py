@@ -11,6 +11,7 @@ import re
 import sys
 import weakref
 from functools import wraps
+from typing import Literal
 from uuid import uuid4
 
 from computer_use.diagnostics import local_failure
@@ -39,6 +40,7 @@ from computer_use.protocol.validation import normalize_key, validate_paste_text,
 from computer_use.session.capture_options import visual_text_scope
 from computer_use.session.events import drag_result_completed
 from computer_use.session.operations import operation
+from computer_use.skills import compile_skill_directory
 from computer_use.types import DragFeedback
 
 from ..visual.index import build_visual_index, visual_frame_id
@@ -98,6 +100,8 @@ def _app_type(candidate):
 
 
 class Computer:
+    """Operate the desktop. Read computer.document("compile") to find saved methods or when asked to save one."""
+
     def __init__(self, *, allow_global_input=True, app_provider=None):
         """Create a session. app_provider may return an App subclass for a selector or catalogue identifier.
 
@@ -124,6 +128,13 @@ class Computer:
             self._executor.close_if_owned()
             raise
         self._apps = weakref.WeakValueDictionary()
+
+    @staticmethod
+    def document(topic: Literal["compile"]) -> str:
+        """Read the packaged Markdown guide for the given topic."""
+        if topic != "compile":
+            raise ValueError(f"Unknown SDK document {topic!r}. Available topic: compile")
+        return compile_skill_directory().joinpath("SKILL.md").read_text(encoding="utf-8")
 
     def close(self):
         self._executor.close_client(self._controller)
@@ -442,6 +453,39 @@ def _app_operation(method):
 class App:
     _bound_app = None
 
+    def _receiver_identifier(self, declared):
+        """Identify the receiver of a wrapped handle without selecting another instance."""
+        # App owns these bindings on every wrapper, including published subclasses.
+        # pylint: disable=protected-access
+        app = self
+        while app._bound_app is not None:
+            app = app._bound_app
+        controller = app._controller
+
+        async def identify():
+            if app._window_title is not None and app._title_window_ref is None:
+                from computer_use.interaction.agent.scope import bind_window_title
+
+                await bind_window_title(controller, app)
+            state = controller.state(app)
+            if app._catalog_identifier:
+                return app._catalog_identifier
+            if state.selector == declared:
+                return declared
+            selector = (state.application or state.selector).casefold()
+            catalog = await controller.reader.directory.applications()
+            matches = set()
+            for row in catalog["applications"]:
+                identifier = row.get("identifier")
+                if not identifier:
+                    continue
+                names = (row["id"], identifier, row["displayName"], *row.get("aliases", ()))
+                if any(name.casefold() == selector for name in names):
+                    matches.add(identifier)
+            return matches.pop() if len(matches) == 1 else None
+
+        return app._executor.run(lambda: operation(identify))
+
     @classmethod
     def from_app(cls, app):
         """Use this subclass's methods on the same live App, including its window and observations."""
@@ -462,6 +506,7 @@ class App:
         self._menu_only = False
         self._context = None
         self._window_title = window_title
+        self._catalog_identifier = scope.get("_identifier")
         self._title_window_ref = None
         controller.register(self, scope)
         from computer_use.session.interfaces import InstanceState

@@ -44,6 +44,14 @@ App 定向事件不会设置系统全局鼠标按键位，轮询该状态的控�
 重置 worker 会清除 Python 对象，并按原输入路线清理手势。一次性拖动继续保留。
 完整使用流程见 [MCP 接入指南](../../docs/mcp.md#macos-拖动与视觉反馈)。
 
+## 跨会话的应用经验
+
+宿主读取应用目录的 `active.json`，或用 `computer-use://experience/catalog{?text}` 查询本轮提及的应用签名。目录查询不启动桌面 worker。用 `computer.app("com.apple.calculator").calculate_add(12, 7)` 调用已发布方法。工具元数据 `experienceCalls` 记录实际执行的方法、修订与完成状态。
+
+如果脚本已经选定了文档或窗口，从 `computer_use.compile` 导入 `ExperienceLibrary`，用 `Calculator = ExperienceLibrary()("com.apple.calculator")` 取得已发布类，再调用 `Calculator.from_app(app).calculate_add(12, 7)`，沿用原句柄的窗口和观察。
+
+用户要求保留流程时，Agent 用 `computer.document("compile")` 读取指南，通过文件工具直接编辑应用目录的 `experience.py`。本地 `verify` 命令运行实机示例并独立核验结果，`publish` 按源码摘要切换活动版本。文件工具和 MCP 共享 `COMPUTER_USE_EXPERIENCE_DIR` 指定的库，默认 `~/.computer-use/experiences`。例如，在同一对话中先要求计算加法，再说「把刚才的加法保存为可复用的方法」。[Compile 指南与完整示例](../../computer_use_engine/skills/compile-app/SKILL.md)
+
 ## 文件按职责归类
 
 | 类别 | 文件 | 职责与状态归属 |
