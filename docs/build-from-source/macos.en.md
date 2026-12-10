@@ -36,7 +36,7 @@ uv pip install --python .build/venv --group build -r pyproject.toml
 uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 ```
 
-Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-macosx_14_0_arm64.whl` or `cp311-abi3-macosx_14_0_x86_64.whl`. A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-macosx_14_0_arm64.whl` or `cp311-abi3-macosx_14_0_x86_64.whl`. Both the platform driver and the Rust extension must build successfully. On failure, the build log reports the error and the build environment. See [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -81,9 +81,9 @@ Open an app with a window, such as Calculator. The first command lists running a
 
 | Symptom | What to check |
 | --- | --- |
-| `Computer Use driver unavailable (native_build_failed)` or a message that Jiuwen CUA has not been built | Read the error above the driver warning in the build log. Check `swift --version`, the macOS SDK, and any signing errors. Fix the cause and rebuild the wheel from the checkout. |
-| `Rust accessibility engine unavailable (native_build_failed)` | Read the Rustup or Cargo error above the warning. Check that the current terminal can run `rustup`, the dependencies downloaded, and the Python and Rust architectures match the target wheel. |
-| The wheel installs, but the permission check or window read fails | Run the check below from the runtime environment outside the checkout. If it returns `native_build_failed`, fix the build and replace the wheel that omitted the failed native component. |
+| Platform driver build fails | Check the driver error and build environment in the build log. Check `swift --version`, the macOS SDK, and any signing errors. Fix the cause and rebuild the wheel from the checkout. |
+| Rust extension build fails | Check the Rustup or Cargo error and build environment in the build log. Check that the current terminal can run `rustup`, the dependencies downloaded, and the Python and Rust architectures match the target wheel. |
+| The wheel installs, but the permission check or window read fails | Run the check below outside the checkout to inspect the installed driver and desktop resources. |
 
 ```sh
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
@@ -93,7 +93,7 @@ The check prints `None` when the native components are available. To reinstall a
 
 ## Local development
 
-Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed.
+Use an editable install from the repository root. Add `--extra mcp` or `--extra agent` to `uv sync` as needed. `computer-use-build` builds the Rust extension and prepares the platform driver.
 
 ```sh
 uv sync --python 3.12 --no-dev
@@ -102,7 +102,7 @@ uv run --python 3.12 --no-sync computer-use-permissions --request
 ```
 
 - After editing Python code, restart the host. Rerun `uv sync` if dependencies or entry points change.
-- After editing Rust code, add `--reinstall-package openjiuwen-computeruse` to the original `uv sync` command and restart the host.
+- After editing Rust code, rerun `computer-use-build` and restart the host.
 - After editing Swift code, rerun `computer-use-build` and restart the host.
 
 ### Reuse a local signing identity
