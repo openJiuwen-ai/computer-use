@@ -7,6 +7,14 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class BackgroundKeyboardTests: XCTestCase {
+    func testWebDocumentNeedsItsOwnWritableEditingRange() {
+        let accepts = NativeKeyboardTextEntry.editingDocument(ownsEditableRange:valueWritable:selectedTextWritable:)
+        XCTAssertTrue(accepts(true, true, true))
+        XCTAssertFalse(accepts(false, true, true))
+        XCTAssertFalse(accepts(true, false, true))
+        XCTAssertFalse(accepts(true, true, false))
+    }
+
     func testActiveInputModeCannotBorrowItsUnderlyingLayoutForWebText() throws {
         let active = try XCTUnwrap(TISCopyCurrentKeyboardInputSource()?.takeRetainedValue())
         let type = try XCTUnwrap(TISGetInputSourceProperty(active, kTISPropertyInputSourceType))
@@ -664,6 +672,39 @@ import XCTest
         queries.focusReport = { _ in .element(selectedItem) }
         recipient.expectedLocalFocus?.relation = nil
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.ownsVirtualFocus = { field, selected, owner, _ in
+            CFEqual(field, editor) && CFEqual(selected, selectedItem) && CFEqual(owner, root)
+        }
+        XCTAssertEqual(try recipient.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(unrelated) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusReport = { _ in .element(selectedItem) }
+        queries.focusedWindow = { _ in unrelated }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusedWindow = { _ in root }
+        queries.ownsVirtualFocus = { _, selected, _, literalInsertion in
+            literalInsertion && CFEqual(selected, selectedItem)
+        }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        recipient.expectedLocalFocus?.literalInsertion = true
+        XCTAssertEqual(try recipient.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(unrelated) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+    }
+
+    func testAutocompleteRequiresVirtualSuggestionAndOriginalDocumentSelection() {
+        func accepts(_ completion: String?, _ role: String?, _ focusWritable: Bool?, _ ownsCaret: Bool?) -> Bool {
+            NativeReceiverRelation.autocompleteSelection(
+                completion: completion, focusedRole: role, focusWritable: focusWritable, selection: { ownsCaret })
+        }
+        XCTAssertTrue(accepts("list", kAXMenuItemRole, false, true))
+        XCTAssertTrue(accepts("both", kAXMenuItemRole, false, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, true, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, nil, true))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, false, false))
+        XCTAssertFalse(accepts("list", kAXMenuItemRole, false, nil))
+        XCTAssertFalse(accepts("list", kAXTextFieldRole, false, true))
+        XCTAssertFalse(accepts("none", kAXMenuItemRole, false, true))
     }
 
     func testExplicitlyInactiveTextPreparesLocallyButUnknownActivityDoesNotDisqualifyIt() throws {
