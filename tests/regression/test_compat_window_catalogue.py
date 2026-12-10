@@ -114,7 +114,7 @@ def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
     rows = [
         ("a", "Fixture", {"count": 0, "titles": []}),
-        ("b", "Fixture", {"count": 3, "titles": ["Document"]}),
+        ("b", "Fixture", {"count": 3, "titles": ["Document", "Long\n" + "x" * 70]}),
         ("c", "Unknown", None),
     ]
 
@@ -135,7 +135,7 @@ def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
         empty, owner, unknown = computer.list_apps()
         assert empty.id != owner.id
         assert (empty.visible_window_count, owner.visible_window_count, unknown.visible_window_count) == (0, 3, None)
-        assert owner.window_titles == ("Document",)
+        assert owner.window_titles == ("Document", "Long " + "x" * 58 + "…")
         assert "0 windows" in repr(empty) and "Document" in repr(owner)
         assert "0 windows" not in repr(unknown)
         native.directory.assert_awaited_once()

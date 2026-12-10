@@ -28,7 +28,7 @@ from computer_use.interaction.read.acquisition.components.support import expired
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
-from computer_use.interaction.read.views.publication import publish, strict_public_directory
+from computer_use.interaction.read.views.publication import publish, publish_expired_trees, strict_public_directory
 from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction, FindElement
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
@@ -44,7 +44,6 @@ from computer_use.native.scopes import (
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
 from computer_use.protocol.element_path import element_path
-from computer_use.interaction.read.views.publication import publish_expired_trees
 from computer_use.session.cursors import TextCursors
 from computer_use.session.events import explicit_observation_completed
 from computer_use.session.interfaces import (

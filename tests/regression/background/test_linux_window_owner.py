@@ -64,7 +64,7 @@ def test_visible_window_summary_uses_existing_directory_and_excludes_unmapped_wi
 
     backend = SimpleNamespace(
         desktop=SimpleNamespace(windows=windows), registry=SimpleNamespace(window=lambda w: SimpleNamespace(window=w)),
-        ax=SimpleNamespace(applications=lambda **_: [], glib=SimpleNamespace(Error=OSError)), installed=lambda: [],
+        ax=SimpleNamespace(applications=lambda **_: [], glib=SimpleNamespace(Error=OSError)), installed=list,
     )
     directory = NativeDirectory(backend, None, "session")
     row, = directory.applications(SimpleNamespace(check=lambda: None), window_summary=True)["applications"]

@@ -18,7 +18,7 @@ _application = obj(
         identifier=string().nullable(),
         aliases=array(identity, max=16).optional(),
         matchKeys=array(identity, max=64).optional(),
-        windowSummary=obj(dict(count=count, titles=array(identity, max=2))).optional(),
+        windowSummary=obj({"count": count, "titles": array(identity, max=2)}).optional(),
         windows=array(obj(dict(selector=identity, window=identity)), max=512).optional(),
     )
 )
