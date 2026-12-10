@@ -209,3 +209,24 @@
             }
         }
     }
+#[test]
+fn explicit_unfocused_editor_preserves_its_observed_insertion_point() {
+    let snapshot = FactSnapshot {
+        observation: json(r#"{"backend":"macos","session":"session","id":"capture","issues":[]}"#),
+        facts: json(r#"{"nodes":[{"node":"editor","observed":true,"values":{"role":"text_area","states.focused":false,"text.source":"edit","text.unit":"utf16_code_unit","text.selections":[{"start":7,"end":7,"collapsed":true}]},"fieldStatus":{}}],"relations":[]}"#),
+        metadata: Value::Null, query: Value::Null,
+    };
+    let editor = r#"{"ref":"1","role":"textArea","children":[]}"#;
+    for (root, expect_selection) in [
+        (editor.to_owned(), true),
+        (format!(r#"{{"ref":"0","role":"window","children":[{editor}]}}"#), false),
+    ] {
+        let semantic = json(&format!(r#"{{"refs":{{"0":"window","1":"editor"}},"roots":[{root}],"fields":[]}}"#));
+        let tokens = ["window".to_owned(), "editor".to_owned()];
+        let output = plan(&AccountingRequest {
+            snapshot: &snapshot, semantic: &semantic, tokens: &tokens, parts: &[],
+            compact: true, public_api: true, share_descriptions: true,
+        }).unwrap();
+        assert_eq!(output.compact_notes.iter().any(|n| n == "Selection [1]: [7,7) UTF-16"), expect_selection);
+    }
+}

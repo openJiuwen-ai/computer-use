@@ -50,7 +50,8 @@ def test_image_receipt_alias_never_borrows_a_replacement_host(changed):
 
 @pytest.mark.parametrize("borrowed", [False, True])
 @pytest.mark.parametrize("failed", [False, True])
-def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_result(borrowed, failed):
+@pytest.mark.parametrize("numbered", [False, True])
+def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_result(borrowed, failed, numbered):
     import asyncio
     from contextvars import ContextVar
 
@@ -59,14 +60,28 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
     from computer_use.interaction.write.request.model import ActionPlan
     from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
     from computer_use.pipeline import Control
+    from computer_use.session.observed_lookup import ObservedLookupScope
+    from computer_use_mcp.receipts import receipt_evidence
 
     target = Binding("session", "instance", "root", "surface", "button")
     owner = SimpleNamespace(_instance=SimpleNamespace(
         members={"root": {"surface": "surface", "instance": "instance"}}, windows={0: "root"},
     ))
-    request = ExecuteAction(owner, Intent("closeWindow"), target, query_timeout_ms=57, forward_current=True)
+    snapshot = {"binding": target} if numbered else None
+    expected_control = {"role": "button", "identifier": "close-document"}
+    capture = SimpleNamespace(node_view=lambda _token, _fields: expected_control)
+    scope = ObservedLookupScope(target, SimpleNamespace(capture=capture), {"button": snapshot}, 1, ())
+    owner._instance.refs = {5: snapshot} if numbered else {}
+    owner._instance.lookup_captures = {scope}
+    expected_label = "Window 0 / Element 5" if numbered else "Window 0"
+    request = ExecuteAction(
+        owner, Intent("closeWindow"), target, snapshot=snapshot, query_timeout_ms=57, forward_current=True
+    )
     mechanism, control = Intent("click"), Control(call_id="call")
-    remaining = lambda: 125  # noqa: E731 - borrowed callback identity matters
+
+    def remaining():
+        return 125
+
     plan = ActionPlan(request, remaining=remaining, target=target, mechanism=mechanism)
     receipt = {"status": "dispatched", "detail": "sent exactly once", "target": "raw", "intent": "click"}
     cause = RuntimeError("transport ended after dispatch")
@@ -86,6 +101,7 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
             assert asyncio.current_task() is caller and context.get() == "same-write"
             assert node.children == (pipeline,)
             calls.append((args, kwargs))
+            scope.release()
             await asyncio.sleep(0)
             if failed:
                 raise error
@@ -98,14 +114,18 @@ def test_addressed_write_preserves_caller_task_and_input_effect_when_labeling_re
             with pytest.raises(ComputerUseError) as caught:
                 await node.arun(plan, control)
             assert caught.value is error and error.__cause__ is cause and error.effect == "possible"
-            assert error._method == "closeWindow" and error.target == "Window 0 / raw"
+            assert error._method == "closeWindow" and error.target == expected_label + " / raw"
             result = error.action_receipt
         else:
             result = await node.arun(plan, control)
             assert result is receipt
-        assert dict(result) == {
-            "status": "dispatched", "detail": "sent exactly once", "target": "Window 0", "intent": "closeWindow",
+        expected = {
+            "status": "dispatched", "detail": "sent exactly once", "target": expected_label, "intent": "closeWindow",
         }
+        if numbered:
+            expected["observed_control"] = expected_control
+        assert dict(result) == expected
+        assert receipt_evidence(result) == {**expected, "impact": None}
         assert node.children == ()
         (args, kwargs), = calls
         assert args == ((mechanism, target, remaining) if borrowed else (mechanism, target))

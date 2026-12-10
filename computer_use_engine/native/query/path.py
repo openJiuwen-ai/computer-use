@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Bounded semantic path resolution inside an already-open native operation.
@@ -16,22 +15,34 @@ from computer_use.native.semantics import RELATIONS, field_value, followed_relat
 from computer_use.protocol.element_path import element_path
 
 
+class InvalidDescendantChildren(ComputerUseError):
+    """A descendant AX proxy expired while proving a semantic match unique."""
+
+
 async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, strict_window=False):
     """Wait only for absence, within the same lease and total call deadline.
 
-    A zero timeout means one lookup, not zero time for native IPC. Each retry
-    discards earlier matching facts; ambiguity, partial data and stale scopes
-    are never made to look like an element that has merely not appeared yet.
+    A zero timeout disables waiting for an element to appear. An expired AX
+    descendant can still trigger one fresh collection from the bound root.
+    Each collection establishes uniqueness using its own facts.
     """
     # Exact types preserve scalar validation and identity contracts.
     # pylint: disable-next=unidiomatic-typecheck
     if type(timeout_ms) is not int or not 0 <= timeout_ms <= 10000:
         raise ValueError("Path wait must be an integer in 0..10000 milliseconds")
     deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    reacquired = False
     while True:
         query = TargetQuery(port, operation, root, remaining, strict_window=strict_window)
         try:
             return await query.resolve(path), query.within
+        except InvalidDescendantChildren:
+            if reacquired:
+                raise
+            remaining()
+            # The old child token is no longer authoritative. Recollect from the same
+            # window and prove uniqueness across its new children, within the original lease.
+            reacquired = True
         except UnavailableRelationSlots as error:
             # Hints use only facts already collected by this live lookup. No
             # missing subtree is expanded or counted as evidence of uniqueness.
@@ -47,6 +58,7 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
 
 class TargetQuery(NativeGraph):
     failure_target = "element path"
+    fields: tuple[str, ...]
     fields_for_path = (
         "role", "name", "description", "identifier", "subrole", "focused", "modal", "value", "nativeWindowHandle",
     )
@@ -156,8 +168,20 @@ class TargetQuery(NativeGraph):
         return None if UNKNOWN in values or actions["state"] != "complete" else True
 
     async def _contents(self, token):
+        if self.platform == "macos" and token != self.root.node:
+            # resolve() already read this candidate. Descendants can be replaced while
+            # native traversal is in flight, independently of the bound window lifetime.
+            edge = self.edges.get((token, self.relations["children"]), {})
+            native_error = (edge.get("nativeDomain"), edge.get("nativeCode"))
+            if edge.get("state") == "error" and (
+                native_error == ("AXError", -25202) or edge.get("detail") == "AXError -25202"
+            ):
+                raise InvalidDescendantChildren({
+                    "code": "observation_incomplete", "effect": "none", "target": self.failure_target,
+                    "detail": "An AXChildren descendant expired during collection (AXError -25202).",
+                })
         children = list(await self._relation(token, "children"))
-        if self.platform == "macos" and token == self.root.node:
+        if self.platform == "macos":
             branches = self.edges.get((token, "window_content_branches"))
             if branches and branches["state"] == "complete" and branches["certainty"] == "confirmed":
                 children.extend(branches["targets"])

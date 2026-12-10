@@ -16,6 +16,47 @@ def scope_key(target):
     return target.session, target.instance, target.root_window, target.surface, target.node
 
 
+def captured_control(instance, snapshot):
+    """Describe a numbered control from its original observation, without another desktop read."""
+    if snapshot is None:
+        return None
+    node = snapshot["binding"].node
+    matches = (scope for scope in getattr(instance, "lookup_captures", ())
+               if scope.facts is not None and scope.snapshots.get(node) is snapshot)
+    scope = max(matches, key=lambda item: item.generation, default=None)
+    if scope is None:
+        return None
+    read = getattr(scope.facts.capture, "node_view", None)
+    if read is None:
+        return None
+    try:
+        identity = _observed_fields(read, node, ("role", "name", "identifier"))
+        if not identity.get("identifier") and identity.get("role") in {"text_area", "text_field", "combo_box"}:
+            parent = _identified_parent(read, node, scope.snapshots)
+            if parent:
+                identity["parent"] = parent
+    except (ValueError, RuntimeError):
+        # Optional receipt evidence must not change the outcome of a bound write.
+        return None
+    return identity if identity.keys() - {"role"} else None
+
+
+def _observed_fields(read, node, fields):
+    data = read(node, fields) or {}
+    return {key: value for key, value in data.items()
+            if key in fields and isinstance(value, str) and value.strip() and len(value) <= 256}
+
+
+def _identified_parent(read, node, snapshots):
+    view = read(node, ("relations",)) or {}
+    link = view.get("relations", {}).get("parent", {})
+    parents = link.get("targets", ())
+    if link.get("evidence") not in {"reported", "verified"} or len(parents) != 1 or parents[0] not in snapshots:
+        return None
+    parent = _observed_fields(read, parents[0], ("role", "identifier"))
+    return parent if "identifier" in parent else None
+
+
 def _path_key(path):
     # The original matcher evaluates conditions by their meaning, not the
     # caller's dictionary insertion order. Positive and invalidation indexes
