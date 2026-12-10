@@ -16,9 +16,9 @@ English | [简体中文](README_CN.md)
 
 **Give your agent hands for real desktop work.** Watch openJiuwen Computer Use turn basic geometry into a Blender scene with materials and lighting: shape the pedestal, add a sphere and an orbit ring, configure the light, and save the project. Connect your existing agent through [MCP](docs/mcp.en.md), or integrate [DeepAgent](docs/deepagent.en.md), to build your own desktop workflows.
 
-[![Blender demo: a blue sphere and an orange orbit ring on a dark pedestal. Click to open the video.](docs/assets/jiuwen-cua-blender-preview.jpg)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+[![16-second Blender highlights: shaping the pedestal, coloring the sphere and adjusting the orbit ring. Click to open the video.](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
 
-[▶ View or download the 2-minute demo](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · Edited and sped up; playback speed is shown in the video. The two-minute runtime is the video length, not the task execution time. On-screen captions are in Chinese.
+[▶ View or download the 2-minute demo](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · The GIF shows 16 seconds of selected clips, retaining the video's speed-ups. The two-minute demo is edited and sped up; playback time is not actual task duration. On-screen captions are in Chinese.
 
 ## Introduction
 

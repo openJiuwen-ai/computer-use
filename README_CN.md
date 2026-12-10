@@ -16,9 +16,9 @@
 
 **从基础几何体，到带材质与灯光的三维场景。** 这段演示展示了 openJiuwen Computer Use 在 Blender 中调整底座、创建球体与轨道圆环、设置材质和灯光，最后保存工程的操作过程。通过 [MCP](docs/mcp.md) 接入现有 Agent，或集成 [DeepAgent](docs/deepagent.md)，将电脑操作能力用于你自己的桌面工作流。
 
-[![Blender 演示：深色底座上的蓝色球体与橙色轨道圆环，点击查看视频。](docs/assets/jiuwen-cua-blender-preview.jpg)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+[![16 秒 Blender 精选动图：底座变形、球体着色与轨道圆环调整，点击查看视频。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
 
-[▶ 查看或下载 2 分钟演示](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · 视频经过剪辑与加速，画面标有播放倍率；2 分钟为视频时长，并非任务实际执行耗时。
+[▶ 查看或下载 2 分钟演示](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · 上方为 16 秒精选动图，沿用原视频播放倍率。2 分钟演示视频经过剪辑与加速，并非任务实际执行耗时。
 
 ## 简介
 
