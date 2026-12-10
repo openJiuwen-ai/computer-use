@@ -12,6 +12,14 @@ English | [简体中文](README_CN.md)
 
 </div>
 
+## See it in action: Blender
+
+**Give your agent hands for real desktop work.** Watch openJiuwen Computer Use turn basic geometry into a Blender scene with materials and lighting: shape the pedestal, add a sphere and an orbit ring, configure the light, and save the project. Connect your existing agent through [MCP](docs/mcp.en.md), or integrate [DeepAgent](docs/deepagent.en.md), to build your own desktop workflows.
+
+[![Blender demo: a blue sphere and an orange orbit ring on a dark pedestal. Click to watch.](docs/assets/jiuwen-cua-blender-preview.jpg)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+
+[▶ Watch the 2-minute demo](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · Edited and sped up; playback speed is shown in the video. The two-minute runtime is the video length, not the task execution time. On-screen captions are in Chinese.
+
 ## Introduction
 
 Computer Use is the desktop-operation component of the openJiuwen Agent System Service layer. It reads the accessibility tree and screenshots of desktop applications, operates controls through mouse and keyboard input, and returns operation receipts. It supports macOS, Windows and Linux.
