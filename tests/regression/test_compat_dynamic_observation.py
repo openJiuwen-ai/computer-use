@@ -4,6 +4,7 @@
 
 import asyncio
 import base64
+import time
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
@@ -29,7 +30,9 @@ from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.collection import CollectionPlan
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
-from computer_use.interaction.read.views.window_parts import WindowPart
+from computer_use.interaction.read.views.source import observation_source
+from computer_use.interaction.read.views.window_collection import collect_window_batch
+from computer_use.interaction.read.views.window_parts import ViewRequest, WindowPart
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import WorkingWindow
 from computer_use.protocol.captures import decode_capture
@@ -800,3 +803,39 @@ def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
             assert controller.state(state.owners["Form"]).query_target.node == form["node"]
         else:
             assert "AX root is not available" in result.text
+
+
+def test_failed_refresh_preserves_the_tree_and_source_from_a_successful_root_upgrade(monkeypatch):
+    form = window("Form")
+    initial = directory({**form, "node": None, "accessibility": False})
+    rooted = directory(form)
+    after_change = directory({**form, "node": "updated-root"})
+    controller, app, state = setup(initial)
+    adopt(controller, app, initial)
+    app._anchor = "Form"
+    original = member_target(state, initial["surfaces"][0])
+    captured = tree(form, "Before refresh")
+    read_tree = AsyncMock(side_effect=[TimeoutError("no root"), captured, TimeoutError("refresh failed")])
+    controller.reader.reader.read = read_tree
+    changes = SimpleNamespace(baseline=original, needs_observation=lambda _: True,
+                              wait=AsyncMock(side_effect=[True, False]))
+    related = RelatedRead(original, (WindowIdentity.of(form),), changes=changes)
+    request = ViewRequest("tree", False, None, related, None, False, False)
+    catalogues = iter((rooted, rooted, after_change, after_change))
+
+    async def refresh(*_args, **_kwargs):
+        current = next(catalogues)
+        adopt(controller, app, current)
+        return current
+
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
+    batch = asyncio.run(collect_window_batch(
+        InterfaceReadPipeline(controller).windows, app, request, initial, None, observation_source("macos"),
+        started=time.monotonic(),
+    ))
+    assert [call.args[0].node for call in read_tree.await_args_list] == [None, form["node"], "updated-root"]
+    (part,) = batch.parts
+    assert part.tree.id == captured.id
+    assert part.tree_directory == rooted
+    assert part.target.node == form["node"]
+    assert any("refresh failed" in gap.detail for gap in part.gaps)

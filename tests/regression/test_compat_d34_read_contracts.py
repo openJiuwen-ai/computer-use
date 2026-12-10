@@ -266,15 +266,14 @@ def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, n
     controller, app, state = setup(current)
     app._context = None
     target = member_target(state, sheet)
-    tree = snapshot(target, nodes=[element(target.node, "AXSheet", "Save panel")])
+    captured = snapshot(target, nodes=[element(target.node, "AXSheet", "Save panel")])
+    tree, = controller.reader.number_snapshots((captured,))
     observed = AppObservation(
         selection=WorkingWindow("application", "Fixture", target), target=target, applications=None,
         source_directory=current, directory=current, tree=tree, image=None,
         document=DisplayDocument.join(()), refs={}, windows={}, gaps=(), scope_confirmed=False,
     )
     controller.reader.read = AsyncMock(return_value=observed)
-    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.remember", lambda *_: None)
-    state.observed.add("Sheet")
     pipeline = InterfaceReadPipeline(controller)
     pipeline.windows.member = AsyncMock(side_effect=lambda _, item, *_args, **_kwargs: WindowPart(
         member_target(state, item),
@@ -288,6 +287,7 @@ def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, n
             app, "tree", True, None, current, observed, None, None, explicit_read=True,
         ))
         assert "Save panel" in result.text
+        assert state.refs[tree.aliases[target.node]]["window_identity"] == WindowIdentity.of(sheet)
         assert state.input_context is None
         observation_delivered(result)
         key = controller.interfaces.keyboard(app, "press_key", {"key": "super+shift+g"}, Control())

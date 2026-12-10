@@ -134,6 +134,37 @@ def test_execution_requested_during_reset_waits_for_cleanup():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("cancel_first_waiter", [True, False])
+def test_cancelled_reset_waiter_preserves_pending_execution_receipt(cancel_first_waiter):
+    async def scenario():
+        session = Session()
+        session.startup.set()
+        session.writer.release.clear()
+        execution = session.execute("first")
+        await session.writer.draining.wait()
+
+        # Hold worker retirement open after the first command was sent.
+        exited = asyncio.get_running_loop().create_future()
+        session._exited = exited
+        first, second = session.reset(), session.reset()
+        cancelled, remaining = (first, second) if cancel_first_waiter else (second, first)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        exited.set_result(None)
+        assert not (await remaining).get("isError")
+        session.writer.release.set()
+        reply = await asyncio.wait_for(execution, 2)
+        assert reply["isError"]
+        assert "Code dispatch: sent. Completion: unknown." in reply["content"][-1]["text"]
+        assert not (await session.execute("next")).get("isError")
+        assert len(session.writer.sent) == 2
+        await session.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("state", ["closed", "cancelled", "retiring"])
 def test_rejected_execution_does_not_start_a_worker(state):
     async def scenario():

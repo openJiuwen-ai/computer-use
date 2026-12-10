@@ -2,8 +2,46 @@
 
 """Captured menu presentation facts; no input gates or native lifetime changes."""
 
+from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.view_facts import captured_node, field
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.surface_content import content_host, content_kind
+
+from .related import window_lifecycle
+
+CLOSED_MENU_GAP = ObservationGap(
+    "tree", "observation_incomplete",
+    "A menu from this window tree has since closed. The retained tree is historical.",
+)
+
+
+def menus_sampled_with_host(part):
+    """Native menu lifetimes associated with this host in its tree's source catalogue."""
+    if part.tree is not None and part.tree_directory is not None:
+        for item in part.tree_directory["surfaces"]:
+            if content_kind(item) == "menu" and content_host(item) == part.identity.window:
+                yield item
+
+
+def captured_menu_closed(part, directory, members):
+    """Does a later catalogue contradict a menu node from this exact host capture?"""
+    sampled = part.tree_directory
+    if part.tree is None or sampled is None or sampled is directory:
+        return False
+    if (sampled["session"], sampled["application"]) != (directory["session"], directory["application"]):
+        return False
+    host = members.get(part.identity.window)
+    if host is None or WindowIdentity.of(host) != part.identity or part.target.session != sampled["session"]:
+        return False
+    if not any(WindowIdentity.of(item) == part.identity for item in sampled["surfaces"]):
+        return False
+    for menu in menus_sampled_with_host(part):
+        if window_lifecycle(WindowIdentity.of(menu), directory) == "closed":
+            node = captured_node(part.tree, menu["content"].get("hostNode"), "role")
+            if field(node, "role") == "menu":
+                return True
+    return False
+
 
 OPENERS = frozenset({"menu_button", "popup_button", "combo_box", "menu_bar_item"})
 CONTENTS = frozenset({"menu", "list"})
@@ -37,7 +75,7 @@ def collect_presentations(previous, directory, parts):
             confirmed_parts.append(part)
     parts = confirmed_parts
     trees = {part.target.surface: part for part in parts
-             if part.target.root_window is not None and part.tree is not None}
+             if part.target.root_window is not None and part.tree is not None and CLOSED_MENU_GAP not in part.gaps}
     sampled_windows = {part.target.root_window for part in parts}
     members = {item["window"]: item for item in directory["surfaces"]}
     for part in trees.values():

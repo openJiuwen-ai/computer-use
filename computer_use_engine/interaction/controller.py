@@ -30,6 +30,7 @@ from computer_use.protocol.session import NATIVE_PROTOCOL_VERSION
 from computer_use.session.bindings import SessionBindings
 from computer_use.session.desktop_store import DesktopImageAccess, DesktopStore
 from computer_use.session.events import observations_invalidated
+from computer_use.session.interfaces import WindowLifetime
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import current_operation_budget, operation_budget
 
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from computer_use.native.contracts import OperationTarget
     from computer_use.native.port import NativePort
     from computer_use.protocol.records import Record
+    from computer_use.session.interfaces import WindowEvidence
     from computer_use.session.state import AppState
     from computer_use.types import ActionResult, DragState, Observation, TextPage, WindowCatalogue
 
@@ -232,11 +234,22 @@ class SessionController:
     def validate_element(self, target: Binding) -> None:
         self.bindings.validate_element(target, self.transport.session)
 
-    def remember_observation(self, state: AppState, target: Binding, tree: ReadSnapshot) -> None:
+    def remember_observation(
+        self, state: AppState, target: Binding, tree: ReadSnapshot, *, historical_window: WindowEvidence | None = None,
+    ) -> None:
         """Retain observed element identities and continuations for later SDK calls."""
         include_public_pages = bool({"nativeRelationPages", "nativeNodePages"} & set(self.transport.capabilities))
         rows = tree.retained(target, include_public_pages=include_public_pages)
+        if historical_window is not None:
+            # A historical document may add its own numbers, but cannot replace
+            # newer bindings or restore the payloads of a retired window.
+            rows = [row for row in rows if row["reference"] not in state.refs]
         snapshots = self._native_snapshots(target, tree.session, rows)
+        if historical_window is not None:
+            for snapshot in snapshots.values():
+                snapshot["window_identity"] = historical_window.identity
+                if historical_window.lifetime is WindowLifetime.RETIRED:
+                    snapshot["text"], snapshot["children"] = None, None
         if include_public_pages:
             self.pages.remember(target, tree)
         self.bindings.remember(state, snapshots)
