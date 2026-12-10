@@ -354,6 +354,8 @@ import ApplicationServices
         var focusedEditor: AXUIElement?
         let pageProperty = relationPage?.property ?? "AXChildren"
         if rootPage != nil { relations = [pageProperty] + relations.filter { $0 != pageProperty } }
+        var sawWebArea = false
+        var inspectedWindowBranches = false
         var branchDeadline: TimeInterval?
         var nodeLimit = maxNodes
         var ownerSelection = AXOwnerSelectionRead(fields: requested, followed: followed, relations: relations)
@@ -914,6 +916,7 @@ import ApplicationServices
         while index < queue.count, try reading() {
             let (target, nodeID, depth) = queue[index]
             index += 1
+            sawWebArea = sawWebArea || target.role == "AXWebArea"
             let preferredChild = focusedListPath.last == nodeID ? focusedListPath.dropLast().last : nil
             var preferredIndex: Int?
             let relationFailures = sampled[nodeID] ?? [:]
@@ -1067,41 +1070,50 @@ import ApplicationServices
                     }
                 }
             }
-            if nodeID == ref, rootPage == nil, anchoredRoot == nil, queue.count == 1, maxDepth > 0, nodes.count < maxNodes,
+            if index == queue.count, !inspectedWindowBranches, rootPage == nil, anchoredRoot == nil,
+                maxDepth > 0, queue.count < maxNodes,
                 NativeWindowContentBranch.isSurface(role: root.role, subrole: root.identity.attributes[kAXSubroleAttribute],
                                                     modal: nodes[0].values[kAXModalAttribute] as? Bool),
-                NativeWindowContentBranch.hasUnexposedChildren(links)
+                sawWebArea || (queue.count == 1 && NativeWindowContentBranch.hasUnexposedChildren(links))
             {
+                inspectedWindowBranches = true
                 let until = min(deadline, clock() + NativeWindowContentBranch.maxDuration)
-                let pid = root.application.processIdentifier
                 branchDeadline = until
-                nodeLimit = min(maxNodes, 1 + NativeWindowContentBranch.maxNodes)
-                var branches = [String]()
+                nodeLimit = min(maxNodes, queue.count + NativeWindowContentBranch.maxNodes)
+                var branches = [String: [String]]()
+                var depths = Dictionary(uniqueKeysWithValues: queue.map { ($0.1, $0.2) })
+                func reachable(_ element: AXUIElement) -> Bool {
+                    known[key(element)].flatMap { depths[$0] } != nil
+                }
                 do {
                     try NativeWindowContentBranch.discover(
-                        in: root.element, pid: pid, fields: rootAcquisition.batch.fields, until: until
-                    ) { branch in
-                        guard nodes.count < nodeLimit, try reading() else { return }
+                        in: root.element, pid: root.application.processIdentifier, fields: rootAcquisition.batch.fields,
+                        until: until, reachable: reachable
+                    ) { parent, branch in
+                        guard nodes.count < nodeLimit, try reading(),
+                            let parentID = known[key(parent)], let owner = registry.target(parentID),
+                            let parentDepth = depths[parentID], parentDepth < maxDepth else { return }
                         let acquisition = try acquire(branch, includeIdentity: true)
                         guard !acquisition.identityConflict, try reading(),
-                            let parent = try NativeWindowContentBranch.parent(of: branch, until: until),
-                            CFEqual(parent, root.element),
+                            let current = try NativeWindowContentBranch.parent(of: branch, until: until), CFEqual(parent, current),
                             let (life, child) = try related(
-                                branch, app: root.application, scope: root.scope, parent: root,
-                                diagnosticBudget: reading, observationDeadline: until, identityEvidence: acquisition.identity)
-                        else { return }
+                                branch, app: root.application, scope: root.scope, parent: owner,
+                                diagnosticBudget: reading, observationDeadline: until, identityEvidence: acquisition.identity),
+                            queued.insert(life).inserted else { return }
                         if sampled[life] == nil { sampled[life] = try sample(child, nodeID: life, acquisition: acquisition) }
-                        if queued.insert(life).inserted { queue.append((child, life, 1)) }
+                        queue.append((child, life, parentDepth + 1))
+                        depths[life] = parentDepth + 1
                         known[key(branch)] = life
-                        branches.append(life)
+                        branches[parentID, default: []].append(life)
                     }
                 } catch is ObservationBudgetExceeded {
-                    // The original window and any branches already obtained remain readable.
+                    // Keep the normal traversal and any fully witnessed edges.
                 } catch let error as DriverError where [.observationIncomplete, .staleTarget].contains(error.code) {}
-                if branches.isEmpty {
-                    branchDeadline = nil
-                } else {
-                    nodes[0].extra.append(NativeWindowContentBranch.property(branches))
+                if branches.isEmpty { branchDeadline = nil }
+                for (parent, children) in branches {
+                    if let owner = nodes.firstIndex(where: { $0.id == parent }) {
+                        nodes[owner].extra.append(NativeWindowContentBranch.property(children))
+                    }
                 }
             }
             // A focused list needs its contents to be useful. Advance its
