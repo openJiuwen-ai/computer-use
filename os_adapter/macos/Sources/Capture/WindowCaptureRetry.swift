@@ -6,9 +6,10 @@ import Foundation
 /// A fixed window can outlive ScreenCaptureKit's catalogue catching up with
 /// a modal/layout transition. Other errors are not automatically retries.
 struct WindowCapturePending: ClassifiedFailure, CustomStringConvertible {
-    struct Catalogue: Equatable {
-        let expected: CGRect?
-        let candidate: CGRect?
+    enum Catalogue: Equatable {
+        case noDrawableGeometry
+        case missingCandidate
+        case geometryMismatch(expected: CGRect, candidate: CGRect)
     }
     let description: String
     var catalogue: Catalogue? = nil
@@ -103,7 +104,10 @@ struct WindowCaptureRefused: ClassifiedFailure, CustomStringConvertible {
             do {
                 // A late interruption at sharing commit belongs to the same
                 // image attempt and can only retry under its existing scope.
-                return try await $catalogueDeadline.withValue(lastProgress + 1) {
+                // The initial enumeration of a drawable window retains the caller's
+                // budget. Bound subsequent probes once the missing mapping is observed.
+                let deadline = lastCatalogue == nil ? nil : lastProgress + 1
+                return try await $catalogueDeadline.withValue(deadline) {
                     if let sharing { return try await sharing.withCapture(attempt) }
                     return try await attempt()
                 }

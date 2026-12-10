@@ -227,7 +227,7 @@ import ApplicationServices
             let remaining = (WindowCaptureRetry.catalogueDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
             try await Task.sleep(for: .seconds(max(0, min(0.04, remaining))))
             throw WindowCapturePending(description: "no capturable application window",
-                                       catalogue: .init(expected: frame, candidate: nil))
+                                       catalogue: .noDrawableGeometry)
         }
     }
 
@@ -328,7 +328,7 @@ import ApplicationServices
                     \(source)=\(expected), ScreenCaptureKit=\(conflict.frame); window identity is known, but \
                     a safe screenshot coordinate mapping is unavailable; read the window again after its \
                     layout settles
-                    """, catalogue: .init(expected: expected, candidate: conflict.frame))
+                    """, catalogue: .geometryMismatch(expected: expected, candidate: conflict.frame))
             }
             let details = candidates.sorted { $0.visible && !$1.visible }.prefix(6).map {
                 "\($0.id):\(String(reflecting: $0.title)) \($0.frame) visible=\($0.visible)"
@@ -340,11 +340,7 @@ import ApplicationServices
                     : "window screenshot target is ambiguous or not ready")\
                 ;\(focused) candidates=\(candidates.count) [\(details)]
                 """
-            if let retainedWindow {
-                let candidate = candidates.first { $0.id == retainedWindow }
-                throw WindowCapturePending(description: description,
-                                           catalogue: .init(expected: hint?.frame, candidate: candidate?.frame))
-            }
+            if retainedWindow != nil { throw WindowCapturePending(description: description, catalogue: .missingCandidate) }
             throw DriverError(description)
         }
         // SCWindow comes from the enumeration above; foreground is a separate

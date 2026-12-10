@@ -134,9 +134,13 @@ extension WindowCaptureBudgetTests {
                 ) {
                     attempts += 1
                     now += 0.25
+                    XCTAssertEqual(WindowCaptureRetry.catalogueDeadline == nil, attempts == 1)
                     if attempts == 8 { return 42 }
-                    let frame = CGRect(x: 0, y: 0, width: moving ? attempts / 3 + 1 : 1, height: 1)
-                    throw WindowCapturePending(description: "unavailable", catalogue: .init(expected: frame, candidate: nil))
+                    let expected = CGRect(x: 0, y: 0, width: 100, height: 100)
+                    let candidate = expected.offsetBy(dx: CGFloat(5 - attempts / 3), dy: 0)
+                    let evidence: WindowCapturePending.Catalogue = moving && attempts >= 3
+                        ? .geometryMismatch(expected: expected, candidate: candidate) : .missingCandidate
+                    throw WindowCapturePending(description: "unavailable", catalogue: evidence)
                 }
                 XCTAssertTrue(moving)
                 XCTAssertEqual(result, 42)
