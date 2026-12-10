@@ -55,6 +55,12 @@ final class NativeLocalClickGeometryTests: XCTestCase {
         XCTAssertNotEqual(element, NativeCoveredWindowClick.offer(18))
     }
 
+    @MainActor func testWindowOrderingUsesAnAvailableOriginalWindowMechanism() {
+        XCTAssertEqual(NativeCoveredWindowClick.ordering(mainWritable: true, canRaise: false), .selectMain)
+        XCTAssertEqual(NativeCoveredWindowClick.ordering(mainWritable: false, canRaise: true), .raise)
+        XCTAssertNil(NativeCoveredWindowClick.ordering(mainWritable: false, canRaise: false))
+    }
+
     @MainActor func testClippedImageSearchCanFollowOnlyAnUnsentPressOnTheOriginalButton() throws {
         let target = try NativeTarget(["session": "s", "instance": "a", "rootWindow": "w", "surface": "s",
                                        "node": "button", "capture": NSNull()]).wire

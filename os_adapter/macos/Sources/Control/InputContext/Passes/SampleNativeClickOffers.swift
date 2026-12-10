@@ -290,6 +290,15 @@ import ApplicationServices
                             throw DriverError(
                                 "the original popup choice must already be visible", code: .inputUnavailable)
                         }
+                        if facts.popupContext == nil, plan.actuator == nil, plan.receiver == nil,
+                            !op.didRevealClippedClickLeaf, !op.request.windowCloseControl,
+                            NativePopupClickPolicy.permitsIntent(op.request),
+                            let proof = try NativeClickClippedLeaf.outsideViewport(unit, exposure: exposure) {
+                            try BackgroundEvents.requirePointerRoute(window: exposure.mapping)
+                            declarations.declareClick(.pointer(.click), offer: proof.offer)
+                            input["pointerRoute"] = "no"
+                            return false
+                        }
                         let receiver: NativeAddressedPointerReceiver.Qualification?
                         if plan.actuator == nil, unit.member == nil {
                             receiver = unit.qtComboChoice != nil ? .declaredInteraction

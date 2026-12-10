@@ -295,3 +295,46 @@ async def test_windows_custom_current_recipient_uses_its_actual_editing_declarat
     assert len(port.commands) == 1 and port.commands[0].target == TARGET
     assert not port.commands[0].prepare and not port.commands[0].foreground
     assert all(target == TARGET.node for target in port.queries)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("children", "child_accepts_text", "expected"),
+    [
+        (["stepper"], False, "original"),
+        (["stepper"], True, "stepper"),
+        (["stepper", "readonly-field"], False, "input_unavailable"),
+        (["stepper", "other-editor"], True, "ambiguous_target"),
+    ],
+)
+async def test_editable_numeric_field_keeps_its_nonediting_stepper_out_of_text_resolution(
+    children, child_accepts_text, expected
+):
+    from computer_use.interaction.write.resolution.receiver import ReceiverQuery
+
+    class NumericField(TextEvidencePort):
+        async def query_nodes(self, operation, target, fields, max_nodes, max_depth, timeout_ms):
+            page = await super().query_nodes(operation, target, fields, max_nodes, max_depth, timeout_ms)
+            if target.node == TARGET.node:
+                page["relations"][0]["targets"] = children
+            else:
+                vals = page["nodes"][0]["values"]
+                writable = child_accepts_text or target.node == "other-editor"
+                props = PROPERTIES[self.platform]
+                vals[props["role"]] = "AXIncrementor" if target.node == "stepper" else "AXTextField"
+                for field in ("editable", "valueWritable", "textWritable", "focusWritable"):
+                    vals[props[field]] = writable
+            return page
+
+    query = ReceiverQuery(NumericField(role="field"), "operation", TARGET, lambda: 1000)
+
+    async def resolve():
+        return await query.resolve(require_editable=True, allow_preparation=True, keyboard_input=True)
+
+    if expected in {"input_unavailable", "ambiguous_target"}:
+        with pytest.raises(ComputerUseError) as error:
+            await resolve()
+        assert error.value.code == expected
+    else:
+        resolution = await resolve()
+        assert (resolution.actuator.node if resolution.actuator else "original") == expected

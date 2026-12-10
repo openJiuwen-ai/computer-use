@@ -470,6 +470,14 @@ enum NativeAnchoredWheelHit {
             })
     }
 
+    /// AX can vend a web-process node through its host application. The AX
+    /// window binds an addressed action even when the backing process differs.
+    func ownsPresentedElement(_ object: AXUIElement, in mapping: WindowGeometry.WindowMapping) -> Bool {
+        var presented: pid_t = 0
+        return AXUIElementGetPid(object, &presented) == .success && presented == mapping.pid
+            && AXAccess.element(object, kAXWindowAttribute).map { CFEqual($0, window) } == true
+    }
+
     func inOriginalWindow(_ object: AXUIElement, pid: pid_t) -> Bool {
         var owner: pid_t = 0
         return AXUIElementGetPid(object, &owner) == .success && owner == pid
@@ -567,7 +575,7 @@ enum NativeAnchoredWheelHit {
             return ProcessInfo.processInfo.systemUptime < deadline
         }
         return try NativeOwnedElementHit.matches(
-            element, hit: hit, frame: frame, allowsCellContent: singleLeftClick && kind == .click, same: CFEqual,
+            element, hit: hit, frame: frame, plainClick: singleLeftClick && kind == .click, same: CFEqual,
             role: { try check() ? AXAccess.read($0, kAXRoleAttribute).value as? String : nil },
             parent: { try check() ? AXAccess.element($0, kAXParentAttribute) : nil },
             inWindow: { try check() && inOriginalWindow($0, pid: mapping.pid) },
@@ -578,6 +586,8 @@ enum NativeAnchoredWheelHit {
                 // A cell may expose row focus or a writable value without owning the press.
                 if part == .directRowCell { return !NativeRowClickReceiver.ownsPress(actions) }
                 guard actions.allSatisfy({ [kAXShowMenuAction, "AXScrollToVisible"].contains($0) }) else { return false }
+                // The editable presentation may expose writable focus/value on behalf of its proven owner.
+                if part == .editorContent { return true }
                 return try [kAXFocusedAttribute, kAXValueAttribute, kAXSelectedTextAttribute].allSatisfy { key in
                     guard try check() else { return false }
                     switch AXAccess.writable(object, key) {
@@ -585,7 +595,25 @@ enum NativeAnchoredWheelHit {
                     default: return false
                     }
                 }
-            }, hitFrame: { try check() ? controlFrame($0) : nil })
+            }, hitFrame: { try check() ? controlFrame($0) : nil }, webControlLabel: { control in
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                    let label = AXAccess.element(control, kAXTitleUIElementAttribute),
+                    let renderer = BackgroundEvents.accessibilityProcessID(control),
+                    BackgroundEvents.accessibilityProcessID(label) == renderer,
+                    AXAccess.element(label, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    BackgroundEvents.hostedWebArea(control, in: mapping, actual: renderer) != nil,
+                    ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return label
+            }, editableOwner: { content in
+                guard ProcessInfo.processInfo.systemUptime < deadline,
+                    let owner = AXAccess.element(content, "AXEditableAncestor"), CFEqual(owner, element),
+                    let provider = BackgroundEvents.accessibilityProcessID(element),
+                    BackgroundEvents.accessibilityProcessID(content) == provider,
+                    AXAccess.element(content, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    AXAccess.element(owner, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return owner
+            })
     }
 
     private func recreatedChildHit(

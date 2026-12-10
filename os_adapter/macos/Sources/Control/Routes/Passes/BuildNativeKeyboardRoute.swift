@@ -109,9 +109,12 @@ import ApplicationServices
             }
         }
         return .dispatch {
+            let originalState = try unit.sample()
             let windowHandoff = try NativeKeyboardWindowHandoff.candidate(
-                unit, kind: keyboard.kind,
-                windowScoped: unconstrained && bound["rootWindow"] is String && bound["capture"] is NSNull)
+                unit, kind: keyboard.kind, windowScoped: unconstrained && bound["rootWindow"] is String
+                    && bound["capture"] is NSNull, state: originalState)
+                ?? (foreground ? nil : NativeKeyboardWindowHandoff.nativeEditor(
+                    unit, kind: keyboard.kind, state: originalState))
             let handoffScope = windowHandoff != nil ? NativeForegroundRestorationScope.current : nil
             let preparedState: NativeKeyboardUnit.State?
             if let windowHandoff, let handoffScope {
@@ -123,7 +126,7 @@ import ApplicationServices
             } else { preparedState = nil }
             var routeFacts: NativeKeyboardBoundaryRouteFacts?
             let delivery = try unit.selectedDelivery(
-                keyboard, textPolicy: textPolicy, state: preparedState, onSelection: { routeFacts = $0 })
+                keyboard, textPolicy: textPolicy, state: preparedState ?? originalState, onSelection: { routeFacts = $0 })
             let anchor: NativeKeyboardBoundaryAnchor?
             if unconstrained, routeFacts?.localProcess == true, routeFacts?.localBoundaryEvidence == true,
                 routeFacts?.sameKeyboardSurface == true

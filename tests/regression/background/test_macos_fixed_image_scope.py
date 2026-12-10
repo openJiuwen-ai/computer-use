@@ -2012,3 +2012,49 @@ def test_click_refresh_cannot_restart_the_original_call_deadline(monkeypatch):
     assert [attempt.dispatch for attempt in failed.value.impact.attempts] == ["notDispatched"]
     assert methods == ["begin", "inspect", "execute", "finish"]
     assert deliveries == ["pointer"]
+
+
+@pytest.mark.parametrize("pixel_seconds", [29.5, 0.1])
+def test_window_family_shares_only_pixel_time_across_distinct_native_members(monkeypatch, pixel_seconds):
+    from computer_use.interaction.read.acquisition.images import capture as capture_module
+
+    collect = FixedWindowImagePipeline.arun
+    pipeline, scope, expected, _ = _scenario(monkeypatch, observed=True)
+    monkeypatch.setattr(FixedWindowImagePipeline, "arun", collect)
+    directory = pipeline.controller.reader.directory.scoped_surfaces
+    parent, = directory.return_value["surfaces"]
+    child = {
+        **parent, "window": "child-window", "surface": "child-surface",
+        "kind": "dialog", "parent": parent["window"], "parentState": "known", "modal": False,
+    }
+    directory.return_value = {**directory.return_value, "surfaces": [parent, child]}
+    now = 0.0
+    calls = []
+    trees = []
+    monkeypatch.setattr(capture_module, "monotonic", lambda: now)
+
+    @asynccontextmanager
+    async def operation(target, remaining):
+        yield OperationLease("lease", target, remaining)
+
+    async def tree(target, **_kwargs):
+        nonlocal now
+        now += 40
+        trees.append(target.root_window)
+
+    async def capture(_token, target, _dimension, timeout_ms, **_kwargs):
+        nonlocal now
+        calls.append((target.root_window, timeout_ms))
+        now += pixel_seconds
+        raise ComputerUseError({"code": "observation_incomplete", "target": "image", "effect": "none", "detail": "no frame"})
+
+    monkeypatch.setattr(pipeline.controller.port.calls, "operation", operation)
+    monkeypatch.setattr(pipeline.controller.port, "capture", capture)
+    monkeypatch.setattr(pipeline.controller.reader.reader, "read", tree)
+    observation = asyncio.run(pipeline.run(scope, "both", False, None, explicit_read=True))
+    assert trees == [expected.root_window, child["window"]]
+    assert [target for target, _ in calls] == trees
+    assert calls[0][1] > 29000
+    available = 30000 - int(pixel_seconds * 1000)
+    assert available - 100 <= calls[1][1] <= available + 1
+    assert any(gap.component == "image" for gap in observation_data(observation)["gaps"])

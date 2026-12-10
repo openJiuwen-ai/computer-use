@@ -5,6 +5,17 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeClickExposurePreparationTests: XCTestCase {
+    func testAddressedRevealCanExposeOnlyPartOfALargeTarget() {
+        let viewport = CGRect(x: 10, y: 20, width: 80, height: 40)
+        let large = viewport.insetBy(dx: -30, dy: -40)
+        XCTAssertTrue(NativeClickClippedLeaf.exposed(frame: large, clipped: viewport, viewport: viewport,
+                                                     previouslyOutside: true))
+        XCTAssertFalse(NativeClickClippedLeaf.exposed(frame: large, clipped: .null, viewport: viewport,
+                                                      previouslyOutside: true))
+        XCTAssertFalse(NativeClickClippedLeaf.exposed(frame: large, clipped: viewport, viewport: viewport,
+                                                      previouslyOutside: false))
+    }
+
     @MainActor func testClippedLeafCanPrepareItsReceiverAfterExactExposure() throws {
         let object = AXUIElementCreateApplication(getpid())
         let clipped = NativeClickClippedLeaf(

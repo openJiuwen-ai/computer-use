@@ -915,6 +915,42 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertFalse(matches(parent: "button", passive: true, bounds: frame.offsetBy(dx: 20, dy: 0)))
     }
 
+    func testEditableContentOwnsItsMouseHitWithoutAcceptingStepperOrDifferentEditor() {
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 26)
+        func accepts(_ role: String, owner: String? = "field", plain: Bool = true,
+                     action: Bool = false, target: String = kAXTextFieldRole) -> Bool {
+            NativeOwnedElementHit.matches("field", hit: "content", frame: frame, plainClick: plain, same: ==,
+                role: { $0 == "field" ? target : role }, parent: { _ in nil }, inWindow: { _ in false },
+                passive: { _, part in part == .editorContent && !action }, hitFrame: { _ in frame },
+                editableOwner: { _ in owner })
+        }
+        XCTAssertTrue(accepts(kAXGroupRole))
+        XCTAssertTrue(accepts(kAXStaticTextRole, target: kAXTextAreaRole))
+        XCTAssertFalse(accepts(kAXIncrementorRole))
+        XCTAssertFalse(accepts(kAXGroupRole, owner: "sibling"))
+        XCTAssertFalse(accepts(kAXGroupRole, owner: nil))
+        XCTAssertFalse(accepts(kAXGroupRole, action: true))
+        XCTAssertFalse(accepts(kAXGroupRole, plain: false))
+    }
+
+    func testTogglePointerCanLandOnItsOwnWrappingWebLabel() {
+        let bounds = CGRect(x: 10, y: 20, width: 80, height: 40)
+        func matches(_ role: String, label: String? = "hit", parent: String = "hit",
+                     hitRole: String = kAXGroupRole, sameWindow: Bool = true, plain: Bool = true) -> Bool {
+            NativeOwnedElementHit.matches("control", hit: "hit", frame: bounds, plainClick: plain, same: ==,
+                role: { $0 == "control" ? role : hitRole }, parent: { _ in parent }, inWindow: { _ in sameWindow },
+                passive: { _, _ in true }, hitFrame: { _ in bounds }, webControlLabel: { _ in sameWindow ? label : nil })
+        }
+        XCTAssertTrue(matches(kAXRadioButtonRole))
+        XCTAssertTrue(matches(kAXCheckBoxRole))
+        XCTAssertFalse(matches(kAXRadioButtonRole, label: "another"))
+        XCTAssertFalse(matches(kAXRadioButtonRole, parent: "other container"))
+        XCTAssertFalse(matches(kAXRadioButtonRole, label: nil))
+        XCTAssertFalse(matches(kAXRadioButtonRole, hitRole: "AXLink"))
+        XCTAssertFalse(matches(kAXCheckBoxRole, sameWindow: false))
+        XCTAssertFalse(matches(kAXCheckBoxRole, plain: false))
+    }
+
     func testTableRowCannotBorrowAPressOwnedByItsCell() {
         let roles = ["row": kAXRowRole, "cell": kAXCellRole, "table": kAXTableRole]
         let parents = ["cell": "row", "row": "table"]

@@ -7,7 +7,7 @@ import ApplicationServices
 /// receiver are owned by the surrounding operation; no editor lookup occurs.
 @MainActor struct NativeReplacementUnit {
     enum Selection: Equatable {
-        case range, shortcut, structuredScalarShortcut, markers, selectAll
+        case range, shortcut, structuredScalarShortcut, markers, selectAll, protectedShortcut
         case keyboardSelectAll(NativeKeyboardTextEntry, contextualValue: Bool = false)
 
         var keyboardEntry: NativeKeyboardTextEntry? {
@@ -16,7 +16,7 @@ import ApplicationServices
         }
 
         var axContract: Selection { self == .structuredScalarShortcut ? .shortcut : self }
-        var usesWindowCommand: Bool { axContract == .shortcut || self == .selectAll || keyboardEntry != nil }
+        var usesWindowCommand: Bool { axContract == .shortcut || self == .selectAll || self == .protectedShortcut || keyboardEntry != nil }
     }
     let element: AXUIElement
 
@@ -45,6 +45,17 @@ import ApplicationServices
         var attributes: CFArray?
         guard AXUIElementCopyAttributeNames(element, &attributes) == .success, let names = attributes as? [String]
         else { return numericWritable ? numericSelection : nil }
+        // A secure provider can return a synthetic zero range while withholding
+        // its selection protocol. Keep the normal recipe for advertised ranges.
+        if !names.contains(kAXSelectedTextRangeAttribute), role == kAXTextFieldRole,
+            AXAccess.read(element, kAXSubroleAttribute).value as? String == kAXSecureTextFieldSubrole,
+            AXAccess.read(element, kAXNumberOfCharactersAttribute).value is NSNumber,
+            AXAccess.read(element, "AXReadOnly").value as? Bool != true,
+            let prompt = AXAccess.read(element, kAXPlaceholderValueAttribute).value as? String,
+            prompt.contains(where: { $0.isLetter || $0.isNumber })
+        {
+            return .protectedShortcut
+        }
         if role == kAXTextAreaRole, names.contains(kAXSelectedTextRangeAttribute),
             names.contains(NativeTextMarkerSelection.selectedAttribute)
         {
@@ -246,6 +257,21 @@ import ApplicationServices
         return true
     }
 
+    /// Secure editors may hide the selection and present their placeholder as
+    /// Value and character count. After a scoped clear, require the empty
+    /// presentation before allowing any replacement characters.
+    static func protectedFieldCleared(value: String?, prompt: String?, extent: Int?) -> Bool {
+        guard let value, let extent, extent == value.utf16.count else { return false }
+        return value.isEmpty || value == prompt && value.contains(where: { $0.isLetter || $0.isNumber })
+    }
+
+    private func protectedFieldCleared() -> Bool {
+        Self.protectedFieldCleared(
+            value: AXAccess.read(element, kAXValueAttribute).value as? String,
+            prompt: AXAccess.read(element, kAXPlaceholderValueAttribute).value as? String,
+            extent: (AXAccess.read(element, kAXNumberOfCharactersAttribute).value as? NSNumber)?.intValue)
+    }
+
     /// Returns true only for an already-empty target replaced with empty text.
     /// Selection mutation and content delivery share one dispatch barrier. Any
     /// uncertain selection result stops here; there is no second recipe.
@@ -275,6 +301,32 @@ import ApplicationServices
         try await validate()
         guard let before = snapshot(selection) else {
             throw DriverError("target text extent is unavailable; no replacement sent", code: .inputUnavailable)
+        }
+        if selection == .protectedShortcut {
+            for key in ["super+a", "BackSpace"] {
+                try await Input.preparedKey(key, delivery: delivery, validate: validate, onDispatch: onDispatch,
+                                            onPosted: onPosted, onCleanupUnknown: onCleanupUnknown)
+            }
+            var started = false
+            let requireEmpty: @MainActor () async throws -> Void = {
+                try await validate()
+                if !started, !protectedFieldCleared() {
+                    throw DriverError("the protected editor did not confirm clearing its prior text",
+                                      code: .executionUnknown, effect: .possible)
+                }
+            }
+            let until = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.25)
+            while !protectedFieldCleared(), ProcessInfo.processInfo.systemUptime < until {
+                try await validate()
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            try await requireEmpty()
+            if !text.isEmpty {
+                try await Input.preparedText(text, delivery: delivery, applicationPID: applicationPID,
+                    validate: requireEmpty, onDispatch: onDispatch, onPosted: { started = true; onPosted() },
+                    onCleanupUnknown: onCleanupUnknown)
+            }
+            return false
         }
         let requiresScalarProof = selection == .structuredScalarShortcut
         let scalarRecipe = selection.axContract == .shortcut && (!text.isEmpty || requiresScalarProof)
