@@ -327,6 +327,7 @@ async def test_editable_numeric_field_keeps_its_nonediting_stepper_out_of_text_r
             return page
 
     query = ReceiverQuery(NumericField(role="field"), "operation", TARGET, lambda: 1000)
+
     async def resolve():
         return await query.resolve(require_editable=True, allow_preparation=True, keyboard_input=True)
 

@@ -50,6 +50,14 @@ def _scalar_proxy_declarations(values: Mapping[str, object]) -> bool:
     )
 
 
+def _is_nonediting_stepper(role: object, values: Mapping[str, object]) -> bool:
+    return (
+        role == "incrementor"
+        and values["editable"] is not True
+        and all(values[key] is False for key in ("focusWritable", "valueWritable", "textWritable"))
+    )
+
+
 @dataclass(frozen=True)
 class ReceiverResolution:
     """Resolved editor and its remaining editing-evidence requirement.
@@ -231,10 +239,7 @@ class ReceiverQuery(NativeGraph):
             editable = evidence(role, values, platform=self.platform)
             # A numeric text field can own a stepper that adjusts its value
             # but cannot receive focus or edit text. Input stays on the field.
-            if (
-                owns_writable_text and role == "incrementor" and values["editable"] is not True
-                and all(values[key] is False for key in ("focusWritable", "valueWritable", "textWritable"))
-            ):
+            if owns_writable_text and _is_nonediting_stepper(role, values):
                 return
             if editable is True or role in EDITOR_BOUNDARIES:
                 # Disabled/read-only fields remain independent controls. They
