@@ -212,7 +212,10 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     refs = ApplicationReferences()
     apps = asyncio.run(ApplicationDiscoveryPipeline(directory, refs, Mock()).run())
     assert [str(app) for app in apps] == ["app=0 'Editor' (running)", "app=1 'Other'"]
-    assert dict(apps[0]) == {"id": 0, "display_name": "Editor", "is_running": True, "identifier": None, "aliases": ()}
+    assert dict(apps[0]) == {
+        "id": 0, "display_name": "Editor", "is_running": True, "identifier": None, "aliases": (),
+        "visible_window_count": None, "window_titles": (),
+    }
 
     directory.window_catalogue = AsyncMock(
         return_value={

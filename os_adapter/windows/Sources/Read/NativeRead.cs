@@ -1435,7 +1435,7 @@ namespace ComputerUse.Windows
                 query.ContainsKey("poolProperties") && Wire.Bool(query, "poolProperties"));
         }
 
-        internal static object[] ApplicationRows(IEnumerable<NativeWindowRecord> windows)
+        internal static object[] ApplicationRows(IEnumerable<NativeWindowRecord> windows, bool windowSummary = false)
         {
             return windows.GroupBy(x => x.Application).Select(g =>
             {
@@ -1444,6 +1444,12 @@ namespace ComputerUse.Windows
                                    "isRunning", true, "path", null, "identifier", item.ApplicationIdentifier,
                                    "windows", g.Select(w => Wire.Obj("selector", w.Native.Selector,
                                                                       "window", w.Native.Ref)).ToArray());
+                if (windowSummary)
+                {
+                    var visible = g.Where(w => NativeWindowDiscovery.Visible(w.Native.Handle)).ToArray();
+                    var titles = visible.Select(w => Native.Title(w.Native.Handle)).Where(t => t.Length > 0).Take(2);
+                    row["windowSummary"] = Wire.Obj("count", visible.Length, "titles", titles.ToArray());
+                }
                 if (item.DisplayName != item.Native.Name)
                     row["aliases"] = new[] { NativeReadStore.Text(item.Native.Name) };
                 return row;
@@ -1523,7 +1529,7 @@ namespace ComputerUse.Windows
             {
                 var result = Wire.Obj(
                     "kind", kind, "session", session, "platform", "windows", "observed", Stamp(start), "stopReasons",
-                    notes, "scope", "runningWindows", "applications", ApplicationRows(all));
+                    notes, "scope", "runningWindows", "applications", ApplicationRows(all, query.ContainsKey("windowSummary") && catalogue.NativeProcessNames != null));
                 if (catalogue.NativeProcessNames != null)
                     result["nativeProcessNames"] = catalogue.NativeProcessNames;
                 return result;

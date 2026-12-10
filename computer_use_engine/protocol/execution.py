@@ -457,7 +457,7 @@ _inspect_queries = {
     "applications": obj(
         {
             "kind": enum("applications"), "path": identity.optional(), "installation": identity.optional(),
-            "includeEnded": boolean().optional(), "windowTitle": identity.optional(),
+            "includeEnded": boolean().optional(), "windowTitle": identity.optional(), "windowSummary": boolean().optional(),
             "launchSelector": identity.optional(),
         }
     ),
@@ -541,6 +541,10 @@ def decode_inspect_query(value):
     exact_application_path = result["kind"] == "applications" and "path" in result
     if exact_application_path and ("installation" in result or not result["path"].startswith("/")):
         raise ValueError("protocol: invalid exact application query")
+    if "windowSummary" in result and (
+        result["windowSummary"] is not True or set(result) - {"kind", "windowSummary", "includeEnded"}
+    ):
+        raise ValueError("protocol: visible window summaries require a full application query")
     if "includeEnded" in result:
         include_ended = result["includeEnded"] is True
         if not include_ended or "path" in result or "installation" in result:

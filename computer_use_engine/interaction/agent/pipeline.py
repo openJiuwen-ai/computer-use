@@ -24,6 +24,7 @@ from computer_use.interaction.query.instances.scope import (
     retain_fixed_failure,
     validate_session,
 )
+from computer_use.interaction.read.acquisition.components.support import expired_image_trees
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
@@ -43,6 +44,7 @@ from computer_use.native.scopes import (
 from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
 from computer_use.protocol.element_path import element_path
+from computer_use.interaction.read.views.publication import publish_expired_trees
 from computer_use.session.cursors import TextCursors
 from computer_use.session.events import explicit_observation_completed
 from computer_use.session.interfaces import (
@@ -223,6 +225,11 @@ class AgentInterfacePipeline:
             if selection is not None:
                 # pylint: disable-next=protected-access
                 retain_fixed_failure(ui._instance, selection, error)
+            raise
+        except (ComputerUseError, TimeoutError) as error:
+            trees = expired_image_trees(error)
+            if explicit_read and view == "both" and trees:
+                return publish_expired_trees(self.controller, error, trees, explicit_observation_completed)
             raise
 
     async def read_desktop(self, view: str, full: bool) -> Observation:

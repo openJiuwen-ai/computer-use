@@ -127,7 +127,7 @@ enum NativeInspectQuery {
         }
     }
 
-    enum ApplicationScope { case all(includeEnded: Bool), path(String), installation(String) }
+    enum ApplicationScope { case all(includeEnded: Bool, windowSummary: Bool = false), path(String), installation(String) }
     case applications(ApplicationScope)
     case windowCatalogue(appName: String)
     case surfaceBatch(applications: [String], profile: SurfaceProfile)
@@ -171,11 +171,15 @@ enum NativeInspectQuery {
                 self = .applications(.installation(try string(p["installation"], label: "installation")))
             } else {
                 let includeEnded = keys.contains("includeEnded")
-                let p = try object(raw, keys: includeEnded ? ["kind", "includeEnded"] : ["kind"])
+                let summary = keys.contains("windowSummary")
+                let p = try object(raw, keys: keys.intersection(["kind", "includeEnded", "windowSummary"]))
+                if summary, try !boolean(p["windowSummary"], label: "windowSummary") {
+                    throw DriverError("windowSummary must be true when requested", code: .invalidRequest)
+                }
                 if includeEnded, try !boolean(p["includeEnded"], label: "includeEnded") {
                     throw DriverError("includeEnded must be true when requested", code: .invalidRequest)
                 }
-                self = .applications(.all(includeEnded: includeEnded))
+                self = .applications(.all(includeEnded: includeEnded, windowSummary: summary))
             }
         case "windowCatalogue":
             let p = try object(raw, keys: ["kind", "appName"])

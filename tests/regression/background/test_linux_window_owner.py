@@ -46,3 +46,27 @@ def test_xres_can_return_the_server_client_base_for_a_nonbase_xid(window_types, 
         d=SimpleNamespace(res_query_client_ids=lambda args: SimpleNamespace(ids=[row])),
     )
     assert x11._resource_pid(backend, window) == expected
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_visible_window_summary_uses_existing_directory_and_excludes_unmapped_windows(window_types, partial):
+    from computer_use_linux.windowing.native_directory import NativeDirectory
+
+    _, window, _ = window_types
+    calls = []
+
+    def windows(*, ctx, notes):
+        calls.append("catalogue")
+        if partial:
+            notes.append("window enumeration incomplete")
+        return [window("one", "Editor", "App", 1, (0, 0, 10, 10), process_start="birth"),
+                window("two", "Hidden", "App", 1, (0, 0, 10, 10), process_start="birth", mapped=False)]
+
+    backend = SimpleNamespace(
+        desktop=SimpleNamespace(windows=windows), registry=SimpleNamespace(window=lambda w: SimpleNamespace(window=w)),
+        ax=SimpleNamespace(applications=lambda **_: [], glib=SimpleNamespace(Error=OSError)), installed=lambda: [],
+    )
+    directory = NativeDirectory(backend, None, "session")
+    row, = directory.applications(SimpleNamespace(check=lambda: None), window_summary=True)["applications"]
+    assert calls == ["catalogue"]
+    assert row.get("windowSummary") == (None if partial else {"count": 1, "titles": ["Editor"]})
