@@ -9,12 +9,14 @@ import CoreVideo
 final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let size: (width: Int, height: Int)
+    private let onReady: @Sendable () -> Void
     private let onStop: @Sendable (Error) -> Void
     private var ready = false
     private var ended = false
 
-    init(width: Int, height: Int, onStop: @escaping @Sendable (Error) -> Void) {
+    init(width: Int, height: Int, onReady: @escaping @Sendable () -> Void = {}, onStop: @escaping @Sendable (Error) -> Void) {
         size = (width, height)
+        self.onReady = onReady
         self.onStop = onStop
     }
 
@@ -30,9 +32,12 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
             CVPixelBufferGetWidth(pixels) == size.width, CVPixelBufferGetHeight(pixels) == size.height,
             Self.hasVisiblePixel(pixels)
         else { return }
-        lock.withLock {
-            if !ended { ready = true }
+        let first = lock.withLock {
+            guard !ready, !ended else { return false }
+            ready = true
+            return true
         }
+        if first { onReady() }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -70,6 +75,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         let stream: any WindowSharingStream
         let isReady: @MainActor () -> Bool
         let invalidate: @MainActor () -> Void
+        var startUnconfirmed: @MainActor () -> Bool = { false }
     }
 
     private var source: Source?
@@ -152,7 +158,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         }
         // A released catalogue lookup can never reach native start. Once a
         // source is installed, a pending start may still need to be drained.
-        return !started && !stopping && (!pending || source == nil)
+        return !started && !stopping && source?.startUnconfirmed() != true && (!pending || source == nil)
     }
 
     func stopAfterUnavailable(
@@ -165,7 +171,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
 
     private func drain() {
         guard !pending, !stopping else { return }
-        guard started, let source else { complete(); return }
+        guard let source, started || source.startUnconfirmed() else { complete(); return }
         stopping = true
         Task { @MainActor in
             do {
@@ -176,7 +182,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
                 onEvent("paste_visibility_stop_failed", error as NSError)
             }
             stopping = false
-            if !started { complete() }
+            if !started && !source.startUnconfirmed() { complete() }
         }
     }
 
@@ -194,7 +200,8 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
     @available(macOS 15.2, *)
     static func source(
         _ mapping: WindowGeometry.WindowMapping, owner: NativeProcessIdentity,
-        deadline: TimeInterval, queue: DispatchQueue, onStop: @escaping @Sendable (Error) -> Void
+        deadline: TimeInterval, queue: DispatchQueue, onReady: @escaping @Sendable () -> Void = {},
+        onStop: @escaping @Sendable (Error) -> Void
     ) async throws -> PasteVisibilityLease.Source? {
         guard CGPreflightScreenCaptureAccess() else { return nil }
         let eligible = {
@@ -204,7 +211,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
             .captureEnumeration
         ) {
             try await selectCatalogueEntry(eligible: eligible) { onScreenOnly in
-                let catalog = try await SCShareableContent.excludingDesktopWindows(
+                let catalog = try await ScreenCaptureReply.catalogue(
                     true, onScreenWindowsOnly: onScreenOnly)
                 guard let target = catalog.windows.first(where: {
                     $0.windowID == mapping.id && $0.owningApplication?.processID == owner.pid
@@ -235,7 +242,7 @@ final class PasteVisibilityFrames: NSObject, SCStreamOutput, SCStreamDelegate, @
         config.includeChildWindows = false
         config.streamName = "Computer Use"
         config.sourceRect = target.frame.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-        let frames = PasteVisibilityFrames(width: dimensions.width, height: dimensions.height, onStop: onStop)
+        let frames = PasteVisibilityFrames(width: dimensions.width, height: dimensions.height, onReady: onReady, onStop: onStop)
         let stream = SCStream(filter: filter, configuration: config, delegate: frames)
         try stream.addStreamOutput(frames, type: .screen, sampleHandlerQueue: queue)
         return .init(stream: stream, isReady: { frames.isReady }, invalidate: { frames.invalidate() })
