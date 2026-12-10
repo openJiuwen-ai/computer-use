@@ -371,6 +371,9 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
     let mut scopes = HashMap::new();
     let mut ambiguous = HashSet::new();
     let mut inputs = HashSet::new();
+    let root_editors: HashSet<_> = roots(source).iter()
+        .filter(|node| matches!(field(node, "role"), Some("textField" | "textArea" | "comboBox")))
+        .filter_map(|node| field(node, "ref")).collect();
     let mut pending: Vec<_> = roots(source).iter().filter_map(|root| Some((root, field(root, "ref")?))).collect();
     while let Some((node, mut scope)) = pending.pop() {
         let reference = field(node, "ref").ok_or(TextError::Invalid("selection scope reference"))?;
@@ -456,7 +459,9 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
         let focus_issue = |key: &str| key == "states" || ["states.focused", "text.selected_text", "text.caret", "text.caret_active"]
             .iter().any(|base| below(key, base));
         let focus_issues = statuses.iter().any(|(key, _)| focus_issue(key));
-        let inactive_range = interval.is_some_and(|(_, size)| size == 0) && spans.len() == 1
+        // An explicit editor subtree carries its own selection after a directed key,
+        // even when another document owns application focus again.
+        let inactive_range = !root_editors.contains(reference) && interval.is_some_and(|(_, size)| size == 0) && spans.len() == 1
             && values.get("states.focused") == Some(&Value::Bool(false)) && !focus_issues
             && values.get("text.caret_active") != Some(&Value::Bool(true))
             && (values.get("text.caret").is_none() || values.get("text.caret_active") == Some(&Value::Bool(false)))
