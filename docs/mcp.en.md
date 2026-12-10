@@ -110,6 +110,9 @@ Every explicit read samples again. MCP first shows the complete observation and 
 Use `app.read(full=True)` for the full view. In the SDK, `observation.text` remains complete.
 
 Every action keeps its receipt in a batched call. Automatic observations of the same scope may be coalesced.
+For a numbered control, the structured receipt can include its observed role, name and identifier in
+`observed_control`. An editor without an identifier can include its observed parent's identifier.
+These fields identify the control in the observation used for that action.
 Distinct popups and explicit reads remain separate. Object writes can include related text in
 `result.observation`, with `observation_status` and `observation_error`. An observation error leaves the action
 receipt available. Request screenshots explicitly and use the UI to judge the application outcome.

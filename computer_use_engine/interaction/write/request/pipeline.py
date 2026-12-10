@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Validate and reconcile an API action before executing and publishing its receipt."""
@@ -28,10 +27,11 @@ from computer_use.native.contracts import Binding
 from computer_use.pipeline import Contract, Effect, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
 from computer_use.session.events import observations_before_write, publish_cancelled_action
+from computer_use.session.observed_lookup import captured_control
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
     from contextlib import AbstractAsyncContextManager
-    from typing import AsyncIterator, Callable
 
     from computer_use.interaction.controller import SessionController
     from computer_use.interaction.requests import ExecuteAction
@@ -62,8 +62,13 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
         (engine, request) = (self.controller.engine, plan.request)
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
+        identity: Record = {"target": label} if label else {}
+        if label and request.snapshot is not None:
+            control_info = captured_control(getattr(request.owner, "_instance", None), request.snapshot)
+            if control_info:
+                identity["observed_control"] = control_info
         intent = plan.mechanism or request.intent
-        options: Record = dict(path=request.path, query_timeout_ms=request.query_timeout_ms, _control=control)
+        options: Record = {"path": request.path, "query_timeout_ms": request.query_timeout_ms, "_control": control}
         if request.forward_current:
             options["forward_current"] = True
 
@@ -78,9 +83,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                 if plan.close_recovery_root is not None
                 else await dispatch(cast("OperationTarget", plan.target))
             )
-            receipt["intent"] = request.intent.kind
-            if label:
-                receipt["target"] = label
+            receipt.update(identity, intent=request.intent.kind)
             return receipt
         except (ComputerUseError, asyncio.CancelledError) as error:
             if isinstance(error, ComputerUseError):
@@ -91,7 +94,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                     error.target = f"{label} / {error.target}"
             receipt = getattr(error, "action_receipt", None)
             if receipt is not None:
-                bound = FrozenRecord({**receipt, "intent": request.intent.kind, "target": label or receipt.target})
+                bound = FrozenRecord({**receipt, **identity, "intent": request.intent.kind})
                 if isinstance(error, asyncio.CancelledError):
                     publish_cancelled_action(error, bound)
                 else:
