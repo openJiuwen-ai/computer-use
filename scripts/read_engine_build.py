@@ -93,6 +93,28 @@ def host_build():
     return build_for(f"{system}-{machine}", PYTHON_TAG)
 
 
+def build_environment():
+    """Describe the active build host and tools without dumping environment variables."""
+    platform_tools = {
+        "darwin": ("swift", "xcrun", "codesign"),
+        "linux": ("cc",),
+        "win32": ("cl.exe", "link.exe"),
+    }
+    tools = ("rustup", "rustc", "cargo", *platform_tools.get(sys.platform, ()))
+    lines = [
+        "Build environment:",
+        f"  Host: {sys.platform} {platform.release()} ({platform.machine()})",
+        f"  Python: {sys.implementation.name} {platform.python_version()} ({sys.executable})",
+        f"  Python ABI: {sysconfig.get_config_var('SOABI') or sysconfig.get_config_var('EXT_SUFFIX')}",
+        *(f"  {tool}: {shutil.which(tool) or 'not found'}" for tool in tools),
+    ]
+    if sys.platform == "win32":
+        framework = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319"
+        compiler = framework / "csc.exe"
+        lines.append(f"  csc.exe: {compiler if compiler.is_file() else 'not found'}")
+    return "\n".join(lines)
+
+
 def notice_path(extension):
     return Path(extension).parent / "_ax_read_licenses" / NOTICE_FILENAME
 
@@ -180,14 +202,14 @@ def _rust_commands(crate, environment, toolchain):
     return str(bin_directory / f"rustc{suffix}"), str(bin_directory / f"cargo{suffix}")
 
 
-def build_read_engine(root, output):
+def build_read_engine(root, output=None):
     build = host_build()
     if build is None:
         raise RuntimeError(HOST_REQUIREMENT)
-    output = Path(output)
+    crate = Path(root) / "computer_use_engine/interaction/read/accessibility"
+    output = crate / build.filename if output is None else Path(output)
     if output.name != build.filename:
         raise RuntimeError(f"The stable ABI extension must be named {build.filename}.")
-    crate = Path(root) / "computer_use_engine/interaction/read/accessibility"
     # Keep Windows linker outputs close to the checkout root to leave room
     # for Cargo's nesting.
     target_root = crate.resolve() / "target"

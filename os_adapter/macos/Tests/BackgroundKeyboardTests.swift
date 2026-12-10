@@ -544,6 +544,48 @@ import XCTest
         XCTAssertNoThrow(try continuity.validate(current))
     }
 
+    func testFocusWritePreservesFailureBeforeInput() {
+        var detail = [String]()
+        XCTAssertThrowsError(try NativeReceiverPreparation.setFocus(
+            AXUIElementCreateApplication(getpid()), detail: "editor focus", check: {}, onPreparation: { detail.append($0) },
+            set: { _, _, _ in .invalidUIElement }))
+        XCTAssertEqual(detail, ["editor focus", "editor focus returned AXError -25202"])
+    }
+
+    func testHostKeyboardCanRecheckAnAddressedEditorInItsOwnWebRenderer() throws {
+        let pid: pid_t = 901
+        let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
+        let root = AXUIElementCreateApplication(pid), field = AXUIElementCreateApplication(902)
+        let area = AXUIElementCreateApplication(903), sibling = AXUIElementCreateApplication(904)
+        var queries = NativeKeyboardRecipient.Queries()
+        queries.focusReport = { _ in .absent }
+        queries.actualPID = { CFEqual($0, root) ? pid : 905 }
+        queries.windowID = { _ in window.id }
+        queries.belongs = { node, _ in CFEqual(node, field) }
+        queries.webArea = { node, _, owner in CFEqual(node, field) && owner == 905 ? area : nil }
+        queries.focusedWindow = { _ in root }
+        queries.fieldWindow = { _ in root }
+        queries.fieldFocused = { CFEqual($0, field) }
+        let validated = NativeKeyboardRecipient.DispatchFocus()
+        validated.update(.init(windowRoute: "yes", focus: field, ancestors: [], foreground: true,
+                               window: root), addressed: field)
+        let delivery = NativeKeyboardDelivery.process(try .resolve(window, using: queries)).followingLocalReceiver(validated)
+        let recipient = try XCTUnwrap(delivery.processRecipient)
+        try recipient.validateFocus(using: queries)
+
+        queries.focusReport = { _ in .element(sibling) }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.focusReport = { _ in .absent }
+        queries.fieldFocused = { _ in false }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.fieldFocused = { CFEqual($0, field) }
+        queries.windowID = { CFEqual($0, area) ? 18 : window.id }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.windowID = { _ in window.id }
+        queries.webArea = { _, _, _ in nil }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+    }
+
     func testQualifiedKeyboardRecipientKeepsExactLocalFocusWhenRootReportBecomesAbsent() throws {
         let pid: pid_t = 901
         let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)

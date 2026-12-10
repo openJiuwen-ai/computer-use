@@ -18,6 +18,7 @@ from computer_use.json import loads as jsonLoads
 from computer_use.paths import (
     LINUX_RUNTIME,
     MACOS_PARENT_DRIVER,
+    checkout_root,
     linux_python,
     macos_parent_driver_enabled,
     native_driver,
@@ -206,15 +207,8 @@ def bundle_wheel_backend(root: Path, output: Path, platform_tag: str) -> None:
         driver = build_windows(root)
         destination = output / driver.parent.relative_to(root)
         destination.mkdir(parents=True, exist_ok=True)
-        paths = [
-            Path(shutil.copy2(driver.parent / name, destination / name))
-            for name in (
-                driver.name,
-                "computer-use-capture.exe",
-                "computer-use-child-session.exe",
-                "Interop.NativeUIA.dll",
-            )
-        ]
+        names = (driver.name, "computer-use-capture.exe", "computer-use-child-session.exe", "Interop.NativeUIA.dll")
+        paths = [Path(shutil.copy2(driver.parent / name, destination / name)) for name in names]
     else:
         destination = output / LINUX_RUNTIME
         stage_linux_runtime(root, destination)
@@ -639,7 +633,7 @@ def _cli(action):
 
 def build_cli(argv=None):
     parser = argparse.ArgumentParser(
-        description="Install/build native driver dependencies; this does not verify desktop access."
+        description="Prepare the native components; this does not verify desktop access."
     )
     parser.add_argument(
         "--protocol-version",
@@ -649,7 +643,19 @@ def build_cli(argv=None):
         help=("Prepare native protocol 6 resources by default; This does not change the SDK protocol."),
     )
     args = parser.parse_args(argv)
-    return _cli(lambda: build_native(protocol_version=args.protocol_version)) or None
+
+    def prepare():
+        from .read_engine_build import build_environment, build_read_engine
+
+        try:
+            root = checkout_root()
+            if root is not None:
+                build_read_engine(root)
+            return build_native(root, protocol_version=args.protocol_version)
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+            raise RuntimeError(f"{error}\n{build_environment()}") from error
+
+    return _cli(prepare) or None
 
 
 def permissions_cli():

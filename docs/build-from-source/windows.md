@@ -34,7 +34,7 @@ uv pip install --python .build\venv --group build -r pyproject.toml
 uv run --no-project --python .build\venv python -m build --wheel --no-isolation
 ```
 
-产物在 `dist`。完整 wheel 文件名以 `cp311-abi3-win_amd64.whl` 结尾。原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
+产物在 `dist`。完整 wheel 文件名以 `cp311-abi3-win_amd64.whl` 结尾。平台驱动和 Rust 扩展均需构建成功。构建失败时，日志会显示原因和构建环境，详见[常见故障](#常见故障)。
 
 ## 3. 安装 wheel
 
@@ -73,7 +73,7 @@ uv pip install --python .venv "$wheel"
 | --- | --- |
 | 找不到 `link.exe`，或链接器报错 | 确认已安装 x64 MSVC 工具和 Windows SDK，并在 x64 Developer PowerShell 中重试。 |
 | 找不到 `csc.exe`，或提示驱动构建失败 | 检查第 1 步的 .NET Framework 和 64 位编译器。若日志还报告缺少 WinRT 元数据，检查 Windows 版本。 |
-| `Rust accessibility engine unavailable (native_build_failed)` | 查看警告前的 Rustup 或 Cargo 错误。检查下载和 MSVC 工具链，以及 Python 是否为 x64。 |
+| Rust 扩展构建失败 | 查看构建日志中的 Rustup 或 Cargo 错误及构建环境。检查下载和 MSVC 工具链，以及 Python 是否为 x64。 |
 | 权限检查返回 `"ready":false` | 根据 `desktopState` 检查目标桌面是否已解锁，并处理屏幕上的 Windows 安全提示后重试。 |
 
 如果已安装的 wheel 提示原生组件不可用，用以下命令查询包内记录的状态。
@@ -82,11 +82,11 @@ uv pip install --python .venv "$wheel"
 .\.venv\Scripts\python.exe -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-原生组件可用时输出 `None`。若返回 `native_build_failed`，查看第 2 步构建日志中警告前的原因，修复后重建。在第 3 步的安装命令中加上 `--reinstall-package openjiuwen-computeruse` 可重装同一版本的 wheel。
+原生组件可用时输出 `None`。构建失败时，查看第 2 步日志中的错误及构建环境。在第 3 步的安装命令中加上 `--reinstall-package openjiuwen-computeruse` 可重装同一版本的 wheel。
 
 ## 本地开发
 
-在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。
+在仓库根目录用 editable 安装调试源码。按需在 `uv sync` 后加 `--extra mcp` 或 `--extra agent`。`computer-use-build` 会构建 Rust 扩展并准备平台驱动。
 
 ```powershell
 uv sync --python 3.12 --no-dev
@@ -95,5 +95,5 @@ uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
 - 修改 Python 后重启宿主。修改依赖或入口时重跑 `uv sync`。
-- 修改 Rust 后，给原 `uv sync` 命令加 `--reinstall-package openjiuwen-computeruse`，再重启宿主。
+- 修改 Rust 后重跑 `computer-use-build`，再重启宿主。
 - 修改 C# 驱动后重跑 `computer-use-build`，再重启宿主。
