@@ -1,12 +1,41 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import shutil
 import subprocess
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 import pytest
 from computer_use_native_tools import native, pointer
 
 CREATE_PROCESS_LIMIT = 32767
+
+
+def test_windows_capture_shared_wire_compiles_without_driver_assignments(tmp_path):
+    """The capture worker links Wire.cs without Driver.cs and treats warnings as errors."""
+    dotnet = shutil.which("dotnet")
+    if dotnet is None:
+        pytest.skip("The portable Windows compilation check requires the .NET SDK.")
+    wire = Path(__file__).resolve().parents[2] / "os_adapter/windows/Sources/Contracts/Wire.cs"
+    project = tmp_path / "CaptureWire.csproj"
+    project.write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+        '<TargetFramework>net8.0</TargetFramework><LangVersion>5</LangVersion>'
+        '<TreatWarningsAsErrors>true</TreatWarningsAsErrors>'
+        '</PropertyGroup><ItemGroup><Compile Include=' + quoteattr(str(wire)) + ' />'
+        '</ItemGroup></Project>',
+        encoding="utf-8",
+    )
+    # Only the Framework serializer's type surface is needed for this compiler
+    # check. No Request assignment is supplied by a driver or a runtime test.
+    (tmp_path / "SerializerPort.cs").write_text(
+        "namespace System.Web.Script.Serialization { public sealed class JavaScriptSerializer {"
+        " public int MaxJsonLength { get; set; } public int RecursionLimit { get; set; }"
+        " public string Serialize(object value) { throw new System.NotSupportedException(); }"
+        "} }",
+        encoding="utf-8",
+    )
+    subprocess.run([dotnet, "build", project, "--nologo", "-v:q"], check=True)
 
 
 @pytest.mark.parametrize("compiler_fails", [False, True])
