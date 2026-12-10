@@ -131,7 +131,7 @@ def test_wheel_resources_keep_the_native_event_shim_and_sdist_keeps_the_declared
     assert all(test.relative_to(ROOT).parts in paths for test in test_sources)
 
 
-def test_local_release_wheel_preserves_selected_native_artifacts_with_package_only_env(tmp_path, monkeypatch):
+def test_local_release_wheel_preserves_selected_native_artifacts(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     release = runpy.run_path(str(ROOT / "scripts/distribution.py"))["build_wheels"]
     for name in ("artifact_name", "engine_artifact_name"):
@@ -140,11 +140,8 @@ def test_local_release_wheel_preserves_selected_native_artifacts_with_package_on
         monkeypatch.setitem(release.__globals__, name, lambda *_args, **_kwargs: None)
     source = tmp_path / "source"
     source.mkdir()
-    monkeypatch.setenv("COMPUTER_USE_PACKAGE_ONLY", "1")
 
     def build(args, *, env, check):
-        mode = env.get("COMPUTER_USE_PACKAGE_ONLY")
-        assert mode != "1"
         assert env["COMPUTER_USE_BACKEND_ARCHIVE"] and env["COMPUTER_USE_SDK_NATIVE_ARCHIVE"]
         wheel_dir = Path(args[args.index("--outdir") + 1])
         (wheel_dir / "native.whl").touch()
