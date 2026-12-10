@@ -61,6 +61,7 @@ license-files = ["LICENSE", "OPEN_SOURCE_SOFTWARE_NOTICE.md"]
 [tool.setuptools.package-data]
 computer_use = ["*.pyi", "py.typed"]
 "computer_use_mcp.preview" = ["*.js", "package.json"]
+"computer_use.skills" = ["compile-app/SKILL.md"]
 "computer_use_agent.cli" = ["config.example.json"]
 
 [tool.pytest.ini_options]

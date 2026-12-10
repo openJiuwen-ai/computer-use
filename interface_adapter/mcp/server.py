@@ -6,10 +6,12 @@
 import argparse
 import asyncio
 import logging
+import os
 import signal
 import sys
 from uuid import UUID
 
+from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import SDK_VERSION
 from computer_use.native.preview import latest_preview_sink
 from computer_use.protocol.primitives import trim
@@ -20,7 +22,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.models import InitializationOptions
 from mcp.server.stdio import stdio_server
 
-from .instructions import CODE_DESCRIPTION, DESCRIPTION, RESET_DESCRIPTION, TITLE_DESCRIPTION
+from .instructions import CODE_DESCRIPTION, DESCRIPTION, EXPERIENCE_HINT, RESET_DESCRIPTION, TITLE_DESCRIPTION
 from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
@@ -62,7 +64,8 @@ class ComputerUseServer:
         self.session = None
         self._closing = None
         self.preview = PreviewStream(lambda output: self.session.configure_preview(output) if self.session else None)
-        register_preview(self.server, self.preview)
+        experiences = ExperienceLibrary() if os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1" else None
+        register_preview(self.server, self.preview, experiences=experiences)
 
         @self.server.list_tools()
         async def list_tools():
@@ -77,7 +80,7 @@ class ComputerUseServer:
                 types.Tool(
                     name="computer_use",
                     _meta={"ui": {"resourceUri": UI_URI}} if supports_ui else None,
-                    description=DESCRIPTION,
+                    description=DESCRIPTION if experiences is not None else DESCRIPTION.replace(EXPERIENCE_HINT, ""),
                     inputSchema=dict(
                         type="object",
                         properties=dict(

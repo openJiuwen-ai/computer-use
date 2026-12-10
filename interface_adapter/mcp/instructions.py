@@ -2,6 +2,11 @@
 
 """Shared model-facing usage contract for MCP and the reference agent."""
 
+EXPERIENCE_HINT = """Use published methods on computer.app(stable_app_id) with the user's inputs.
+Find signatures in the computer-use://experience/catalog{?text} resource or the app's active.json.
+When asked to save or revise a method, read print(computer.document("compile")).
+"""
+
 DESCRIPTION = """Observe and interact with desktop applications through their user interfaces.
 Inspect accessibility trees or screenshots and control the computer through accessibility
 actions or mouse and keyboard input via Python scripts.
@@ -12,6 +17,8 @@ The tool automatically presents the move, image and sampled native state even wh
 is assigned to a variable. End the call so the model can inspect that image before deciding the
 next move or release. A known-endpoint App.drag/Computer.drag remains appropriate;
 App input never silently becomes global input.
+
+""" + EXPERIENCE_HINT + """
 
 ## API
 
@@ -60,6 +67,9 @@ class Target:
 
 class Computer:
     # Desktop-wide discovery, observation and direct input.
+    # Read the packaged authoring and reuse guide.
+    @staticmethod
+    def document(topic: Literal["compile"]) -> str: ...
     # Discover application IDs, names and running state; print the returned list.
     def list_apps(self) -> list[AppInfo]: ...
     # macOS: visible-window metadata across matching instances, without reading window contents.
