@@ -30,6 +30,8 @@ extension SCStream: WindowSharingStream {}
         let manager: ObjectIdentifier
         let id = UUID()
         var streams: [CGWindowID: CaptureStreamState] = [:]
+        var hasRemoteCapture = false
+        var expiry: Task<Void, Never>?
 
         init(manager: ObjectIdentifier) { self.manager = manager }
     }
@@ -65,8 +67,10 @@ extension SCStream: WindowSharingStream {}
         var picker: PickerStream?
     }
     private var windows: [CGWindowID: Entry] = [:]
+    private var pendingMediaClaims = [String: CaptureClaim]()
     var startedWindowIDs: Set<CGWindowID> {
-        Set(windows.compactMap { $0.value.started ? $0.key : nil })
+        if CaptureServiceChannel.isAvailable { return CaptureServiceChannel.shared.startedWindowIDs }
+        return Set(windows.compactMap { $0.value.started ? $0.key : nil })
     }
     private var pasteVisibility: PasteVisibilityLease?
     private let queue = DispatchQueue(label: "computer-use.sharing-frames")
@@ -74,6 +78,7 @@ extension SCStream: WindowSharingStream {}
     private var closing = false
     private var stopTask: Task<Void, Never>?
     private let ownerTerminated: (NSRunningApplication) -> Bool
+    var onWindowStream: ((CGWindowID, Bool) -> Void)?
     var onPreviewStreamEnded: ((SCStream) -> Void)?
     let pickerOnly: Bool
     private let pickerAuthorizations = PickerWindowAuthorizations()
@@ -85,6 +90,16 @@ extension SCStream: WindowSharingStream {}
     init(pickerOnly: Bool = false, ownerTerminated: @escaping (NSRunningApplication) -> Bool = { $0.isTerminated }) {
         self.pickerOnly = pickerOnly
         self.ownerTerminated = ownerTerminated
+        super.init()
+        if CaptureServiceChannel.isAvailable {
+            CaptureServiceChannel.shared.observe("sharing.userStopped", owner: self) { [weak self] _ in
+                guard let self, !self.stoppedByUser else { return }
+                self.stoppedByUser = true
+                _ = self.onPickerPreparationInterrupted?(nil, Self.userStopFailure)
+                self.onUserStop?()
+                Task { @MainActor in await self.drain(from: .user) }
+            }
+        }
     }
 
     static func pickerWindowOwner(_ id: CGWindowID) -> NativeProcessIdentity? {
@@ -227,28 +242,19 @@ extension SCStream: WindowSharingStream {}
         let claim = CaptureClaim(manager: ObjectIdentifier(self))
         do {
             let result = try await Self.$captureClaim.withValue(claim, operation: collect)
-            // A terminal callback can arrive as collection returns to the
-            // caller. Commit only the same streams the image attempt verified.
-            if !claim.streams.isEmpty {
-                try checkAvailable()
-                for (id, expected) in claim.streams {
-                    let entry = try requireCaptureStream(expected, for: id)
-                    // AppKit can confirm that the retained process exited before
-                    // the ScreenCaptureKit stop callback reaches this actor.
-                    if entry.ownerPID > 0, ownerTerminated(entry.owner) {
-                        try RequestDiagnostics.checkCancellation()
-                        throw ObservationChanged("the original screenshot owner exited during capture")
-                    }
-                }
-            }
-            try RequestDiagnostics.checkCancellation()
-            for id in windows.keys where windows[id]?.captures?.contains(claim.id) == true {
-                windows[id]?.captures = nil
+            try commitCapture(claim)
+            if claim.hasRemoteCapture {
+                _ = try await CaptureServiceChannel.shared.call("window.commit", ["claim": claim.id.uuidString])
             }
             return result
         } catch {
             // Drain under the same call even when its collection task was cancelled.
-            let cleanup = Task { @MainActor in await abandonCapture(claim) }
+            let cleanup = Task { @MainActor in
+                if claim.hasRemoteCapture {
+                    _ = try? await CaptureServiceChannel.shared.call("window.abort", ["claim": claim.id.uuidString])
+                }
+                await abandonCapture(claim)
+            }
             await cleanup.value
             // Rollback can deliver a confirmed refusal for one of this attempt's streams.
             if !Task.isCancelled, WindowCaptureRetry.refusalOutranks(error),
@@ -257,6 +263,76 @@ extension SCStream: WindowSharingStream {}
                 throw refusal
             }
             throw error
+        }
+    }
+
+    private func commitCapture(_ claim: CaptureClaim) throws {
+        // A terminal callback can arrive as collection returns to the
+        // caller. Commit only the same streams the image attempt verified.
+        if !claim.streams.isEmpty {
+            try checkAvailable()
+            for (id, expected) in claim.streams {
+                let entry = try requireCaptureStream(expected, for: id)
+                // AppKit can confirm that the retained process exited before
+                // the ScreenCaptureKit stop callback reaches this actor.
+                if entry.ownerPID > 0, ownerTerminated(entry.owner) {
+                    try RequestDiagnostics.checkCancellation()
+                    throw ObservationChanged("the original screenshot owner exited during capture")
+                }
+            }
+        }
+        try RequestDiagnostics.checkCancellation()
+        for id in windows.keys where windows[id]?.captures?.contains(claim.id) == true {
+            windows[id]?.captures = nil
+        }
+    }
+
+    /// Defer sharing ownership until the execution driver validates its original AX binding.
+    func claimForRemotePixels() -> String? {
+        guard let claim = currentCapture else { return nil }
+        claim.hasRemoteCapture = true
+        return claim.id.uuidString
+    }
+
+    func stageRemoteCapture<Value>(_ ticket: String?, operation: @MainActor () async throws -> Value) async throws -> Value {
+        guard let ticket else { return try await operation() }
+        guard pendingMediaClaims[ticket] == nil else { throw DriverError("duplicate capture transaction", code: .invalidRequest) }
+        let claim = CaptureClaim(manager: ObjectIdentifier(self))
+        pendingMediaClaims[ticket] = claim
+        do {
+            let result = try await Self.$captureClaim.withValue(claim, operation: operation)
+            try RequestDiagnostics.checkCancellation()
+            guard pendingMediaClaims[ticket] === claim else { throw CancellationError() }
+            // The driver may lose its final commit/abort when its original deadline expires.
+            // This ticket owns only provisional streams. Committed streams and other clients survive.
+            let now = ProcessInfo.processInfo.systemUptime
+            let remaining = max(0, (RequestDiagnostics.deadline ?? now + 30) - now)
+            claim.expiry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+                try? await self?.finishRemoteCapture(ticket, commit: false)
+            }
+            return result
+        } catch {
+            pendingMediaClaims.removeValue(forKey: ticket)
+            let cleanup = Task { @MainActor in await abandonCapture(claim) }
+            await cleanup.value
+            if !Task.isCancelled, WindowCaptureRetry.refusalOutranks(error),
+               let refusal = claim.streams.values.compactMap({ $0.refusal }).first { throw refusal }
+            throw error
+        }
+    }
+
+    func finishRemoteCapture(_ ticket: String, commit: Bool) async throws {
+        guard let claim = pendingMediaClaims.removeValue(forKey: ticket) else {
+            if commit { throw DriverError("window capture transaction expired", code: .observationIncomplete) }
+            return
+        }
+        claim.expiry?.cancel()
+        if commit {
+            do { try commitCapture(claim) }
+            catch { await abandonCapture(claim); throw error }
+        } else {
+            await abandonCapture(claim)
         }
     }
 
@@ -273,7 +349,7 @@ extension SCStream: WindowSharingStream {}
             guard entry.captures?.isEmpty == true, !entry.stopping else { continue }
             if !entry.started, claim.streams[id] === entry.state {
                 // This request retained a failed startup only to receive its delegate.
-                windows.removeValue(forKey: id)
+                removeWindow(id)
                 continue
             }
             do { try await retire(id, entry: entry) }
@@ -384,7 +460,10 @@ extension SCStream: WindowSharingStream {}
             if Self.isUserStop(error as NSError) { await self.suspendForUserStop() }
         }
         lease.begin { [queue] in
-            try await PasteVisibilityCapture.source(mapping, owner: identity, deadline: deadline, queue: queue) { error in
+            if CaptureServiceChannel.isAvailable {
+                return try await RemotePasteVisibilityStream.source(mapping, owner: identity, deadline: deadline, stopped: stopped)
+            }
+            return try await PasteVisibilityCapture.source(mapping, owner: identity, deadline: deadline, queue: queue) { error in
                 Task { await stopped(error) }
             }
         }
@@ -443,7 +522,7 @@ extension SCStream: WindowSharingStream {}
         do {
             let metric = RequestDiagnostics.metrics?.start(.sharingStreamStart)
             defer { metric?.end() }
-            try await stream.startCapture()
+            try await ScreenCaptureReply.start(stream)
         } catch {
             let recoverable = WindowCaptureRetry.permits(error, originalWindowKnown: true)
             if windows[id]?.stream === stream {
@@ -451,7 +530,7 @@ extension SCStream: WindowSharingStream {}
                     // The exact delegate may arrive while the paired pixel request drains.
                     claim.streams[id] = streamState
                 } else {
-                    windows.removeValue(forKey: id)
+                    removeWindow(id)
                 }
             }
             // ReplayKit can deliver the completion before its delegate callback.
@@ -474,7 +553,7 @@ extension SCStream: WindowSharingStream {}
             // from the cancellation that may have arrived during startup.
             let tracked = windows[id]?.stream === stream
             if tracked {
-                windows[id]?.started = true
+                markStarted(id)
                 windows[id]?.stopping = true
             }
             let cleanup = Task { @MainActor in await stopStarted(stream, in: id, tracked: tracked) }
@@ -483,12 +562,26 @@ extension SCStream: WindowSharingStream {}
             if let refusal = streamState.refusal { throw refusal }
             throw DriverError("system capture indicator ended during startup", code: .observationIncomplete)
         }
-        windows[id]?.started = true
+        markStarted(id)
         claim?.streams[id] = streamState
         diagnose(["kind": "window_sharing_started", "window": id, "pid": ownerPID])
     }
 
-    func stop() async { await drain(from: .host) }
+    private func markStarted(_ id: CGWindowID) {
+        windows[id]?.started = true
+        onWindowStream?(id, true)
+    }
+
+    private func removeWindow(_ id: CGWindowID) {
+        if windows.removeValue(forKey: id)?.started == true { onWindowStream?(id, false) }
+    }
+
+    func stop() async {
+        for claim in pendingMediaClaims.values { claim.expiry?.cancel() }
+        pendingMediaClaims.removeAll()
+        await drain(from: .host)
+        if CaptureServiceChannel.isAvailable { await CaptureServiceChannel.shared.closeSession() }
+    }
 
     private func drain(from source: DrainSource) async {
         closing = true
@@ -546,14 +639,14 @@ extension SCStream: WindowSharingStream {}
             await streamStopped(stream, with: error)
             return
         }
-        if windows[id]?.stream === stream { windows.removeValue(forKey: id) }
+        if windows[id]?.stream === stream { removeWindow(id) }
     }
 
     private func endStream(_ stream: any WindowSharingStream, in id: CGWindowID) async throws {
         if let stream = stream as? SCStream { onPreviewStreamEnded?(stream) }
         let metric = RequestDiagnostics.metrics?.start(.sharingStreamStop)
         defer { metric?.end() }
-        try await stream.stopCapture()
+        try await ScreenCaptureReply.stop(stream)
         diagnose(["kind": "window_sharing_stopped", "window": id])
     }
 
@@ -594,7 +687,7 @@ extension SCStream: WindowSharingStream {}
 
     func streamStopped(_ stream: any WindowSharingStream, with error: Error) async {
         guard let (id, entry) = windows.first(where: { $0.value.stream === stream }) else { return }
-        windows.removeValue(forKey: id)
+        removeWindow(id)
         let nsError = error as NSError
         let userStopped = Self.isUserStop(nsError)
         if let selected = entry.picker {

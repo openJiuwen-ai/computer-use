@@ -41,7 +41,7 @@ import Foundation
     }
     private let clock: () -> TimeInterval
     private let started: TimeInterval
-    private let retainsSpans: Bool
+    let retainsSpans: Bool
     private let spanLimit: Int
     private var closed = false
     private var phases = [Phase: (count: Int, durationMs: Double)]()
