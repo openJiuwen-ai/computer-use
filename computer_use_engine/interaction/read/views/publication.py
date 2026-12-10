@@ -33,6 +33,7 @@ from computer_use.session.observation import lazy_observation
 from computer_use.session.observation_data import component_delivered, retain_observation_data
 from computer_use.session.surface_content import content_host, content_kind, transient_content
 
+from .presentations import CLOSED_MENU_GAP
 from .related import original_lifecycle
 
 if TYPE_CHECKING:
@@ -655,7 +656,7 @@ def capture_header(
                 item["modal"],
                 current_member,
                 part is not None and (
-                    part.tree is not None
+                    part.tree is not None and CLOSED_MENU_GAP not in part.gaps
                     or part.image is not None and (image_windows is None or key in image_windows)
                 ),
                 asdict(part.target) if part is not None else None,

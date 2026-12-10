@@ -19,6 +19,7 @@ from computer_use.session.interfaces import WindowIdentity
 
 from .capture_companions import CapturedSharingControl
 from .collection import CollectionPlan
+from .presentations import CLOSED_MENU_GAP
 from .related import RelatedRead
 
 if TYPE_CHECKING:
@@ -60,6 +61,7 @@ class WindowPart:
     display_identity: WindowIdentity | None = None
     local_detail: bool = False
     capture_status: CapturedSharingControl | None = None
+    tree_directory: NativeDirectory | None = None
 
     @property
     def identity(self) -> WindowIdentity:
@@ -150,16 +152,16 @@ def remember(controller: SessionController, ui: UIHandle, part: WindowPart) -> N
     # native window; lookup still validates its node when it is used.
     if part.target.node is not None or not same_window:
         state.query_target = member_target(instance, item) if part.local_detail else part.target
+    tree = None if CLOSED_MENU_GAP in part.gaps else part.tree
     if part.tree is not None or not same_window:
-        state.query_snapshot = part.tree
+        state.query_snapshot = tree
     state.query_scope_kind = "window"
     # The interface branch reconciles membership itself; an old current-modal
     # observation must not retarget a fixed member during a semantic lookup.
     state.selection, state.observation = None, None
-    if part.tree is not None and part.snapshots_numbered:
-        # pylint: disable-next=protected-access
-        controller.remember_observation(state, part.target, part.tree)
-        for element_ref in part.tree.refs:
+    if tree is not None and part.snapshots_numbered:
+        controller.remember_observation(state, part.target, tree)
+        for element_ref in tree.refs:
             instance.refs[element_ref]["window_identity"] = identity
     # An explicit bounded window read observes its identity even if AX and
     # pixels are unavailable. Native keyboard routing still proves the current
@@ -201,8 +203,15 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
     if previous is None:
         parts.append(part)
         return part
+    outdated = CLOSED_MENU_GAP in previous.gaps
+    same_scope = window_binding(previous.target) == window_binding(part.target)
+    if outdated and same_scope and part.tree is not None:
+        earlier = previous.tree
+        if earlier is not None and (part.tree.id, part.tree.interval_ns) == (earlier.id, earlier.interval_ns):
+            # An alias of the contradicted capture adds no new observation.
+            part.tree = None
     retain_tree = (
-        recollecting and window_binding(previous.target) == window_binding(part.target)
+        recollecting and same_scope and not outdated
         and prefer_earlier_budget_capture(previous.tree, part.tree)
     )
     if retain_tree:
@@ -214,18 +223,19 @@ def merge_member_capture(parts, part, *, recollecting, upgraded_tree):
         ),)
     # A late discovery may add image work to an already captured tree.
     resolved = {name for name in ("tree", "image") if getattr(part, name) is not None}
-    upgraded_tree_attempt = not retain_tree and upgraded_tree
-    if upgraded_tree_attempt:
+    replacing_missing_tree = upgraded_tree and previous.tree is None
+    if replacing_missing_tree:
         # A fresh-root attempt supersedes the old no-root failure
         # even if its new failure is local (for example its budget).
         # Keep the current reason alongside the retained pixels.
         resolved.add("tree")
     previous.gaps = tuple(gap for gap in previous.gaps if gap.component not in resolved)
-    if part.tree is not None or upgraded_tree_attempt:
+    if part.tree is not None or replacing_missing_tree:
         # The replacement attempt uses the current root. Do not
         # retain the old no-root target or its source observation's
         # collection gaps as this new tree's source.
         previous.target, previous.source = part.target, part.source
+        previous.tree_directory = part.tree_directory
         previous.snapshots_numbered = part.snapshots_numbered
     previous.tree = part.tree if part.tree is not None else previous.tree
     previous.image = part.image if part.image is not None else previous.image

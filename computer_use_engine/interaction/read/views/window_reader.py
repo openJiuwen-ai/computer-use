@@ -232,6 +232,7 @@ class WindowReader:
         return WindowPart(
             target, tree, image, gaps=tuple(gaps), image_directory=source_directory if image is not None else None,
             snapshots_numbered=snapshots_numbered, local_detail=detail is not None,
+            tree_directory=source_directory if tree is not None else None,
         )
 
 
