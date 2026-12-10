@@ -155,6 +155,21 @@ p = computer.point((120, 80))         # From a desktop screenshot already receiv
 computer.click(target=p)
 ```
 
+To aim a screenshot click, preview the point in one tool call.
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+MCP returns a marked view of the screenshot used to create the point. Its top-left stays at `(0, 0)` and
+each screenshot pixel keeps its position. The rulers on the 3x detail give coordinates on that screenshot.
+To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
+Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
+the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
+If a later read delivers a new window image, existing points keep their original mapping and new points use the new image.
+
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 

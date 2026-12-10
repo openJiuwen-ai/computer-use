@@ -75,6 +75,14 @@ def _base_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
     """
     size = number_string(width) + "x" + number_string(height)
     kind = facts["kind"]
+    if kind == "point_preview":
+        x, y = facts["point"]
+        w, h = facts["screenshotSize"]
+        return (
+            f"Point preview ({x:g}, {y:g}) on the {w}x{h} screenshot. The full view starts at (0, 0) at 1:1 scale. "
+            "The 3x detail rulers give coordinates on that screenshot. "
+            "If aligned, click the retained point in the next call. Otherwise make a new point and preview it."
+        )
     if kind == "unknown":
         return f"Image: {size} px; source unknown; coordinate mapping=unavailable.\n" + IMAGE_COORDINATE_SPACE
     if kind == "desktop":

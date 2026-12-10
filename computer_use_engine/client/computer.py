@@ -50,7 +50,7 @@ from . import parameters
 from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
-from .targets import Target, as_target, image_target, retained_window_ref, target_request
+from .targets import Target, as_target, check_previewed_click, image_target, retained_window_ref, target_request
 from .visual import VisualElement
 
 _DRAG_STATE_TIMEOUT_SECONDS = 2
@@ -221,6 +221,8 @@ class Computer:
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
+        if isinstance(point, Target):
+            check_previewed_click(point)
         return self._global_input("click", parameters.click(options), (point,))
 
     @synchronous
@@ -852,6 +854,7 @@ class App:
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
+            check_previewed_click(at)
             return self._point_action(at, "click", click, window=window)
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))

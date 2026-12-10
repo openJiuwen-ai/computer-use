@@ -121,7 +121,7 @@ class ImageCaption:
         )
         if regions:
             regions += ("Bounds can overlap and include transparent pixels.",)
-        return "\n".join((caption, *regions, *points, *self.hints.actions))
+        return "\n".join((caption, *regions, *points, "Preview this point: p.preview()", *self.hints.actions))
 
 
 def _delivered_regions(source, coordinates, size):
@@ -193,6 +193,8 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
         facts = dict(kind="desktop", stale=source.get("current", lambda: True)() is False)
     elif source["kind"] == "overview":
         facts = dict(kind="overview", context=_context_text(source.get("context")))
+    elif source["kind"] == "point_preview":
+        facts = {"kind": "point_preview", "point": source["point"], "screenshotSize": source["screenshotSize"]}
     else:
         context = _context_text(source.get("context"))
         if context is None:

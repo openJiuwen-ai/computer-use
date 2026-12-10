@@ -12,6 +12,8 @@ from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image
 from computer_use.native.contracts import Binding, Intent
 
+from .point_preview import PointPreview
+
 
 @dataclass(frozen=True, eq=False, repr=False)
 class Target:
@@ -28,6 +30,7 @@ class Target:
     _snapshot: object = field(default=None, repr=False)
     _point: tuple | None = field(default=None, repr=False)
     _image: object = field(default=None, repr=False)
+    _preview: PointPreview | None = field(default=None, repr=False)
     _internal: InitVar[bool] = False
 
     @staticmethod
@@ -38,6 +41,12 @@ class Target:
     def __repr__(self):
         kind = "point" if self._point is not None else "element"
         return f"Target({kind})"
+
+    def preview(self) -> bytearray:
+        """Draw this screenshot point and a magnified detail. MCP presents the returned PNG automatically."""
+        if self._preview is None:
+            raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
+        return self._preview.draw()
 
     def _window_ref_for(self, controller, instance):
         """Reuse a retained image's window within its originating application."""
@@ -114,6 +123,14 @@ class Target:
         return ActOnElement(scope, self._snapshot, intent, parameters, global_input)
 
 
+def check_previewed_click(target: Target) -> None:
+    # Keep the retained preview private to its Target, just like the capture binding.
+    # pylint: disable-next=protected-access
+    preview = target._preview
+    if preview is not None:
+        preview.check_click()
+
+
 def _is_element_target(value):
     # Keep Target's storage internal to this module.
     # pylint: disable-next=protected-access
@@ -133,13 +150,14 @@ def retained_window_ref(target, end, intent, controller, app):
 
 def image_target(controller, owner, point):
     if owner is None:
-        state, mapped = controller.desktop.point(*point)
+        state, mapped, coordinates = controller.desktop.point(*point)
         ref = state["desktopRef"]
         target = Target(
             controller,
             None,
             Binding(state["binding"]["session"], None, None, None, capture=ref),
             _point=mapped,
+            _preview=PointPreview(state["screenshot"], point, coordinates),
             _internal=True,
         )
         controller.interfaces.windows.retain_target_capture(target, ref)
@@ -151,7 +169,10 @@ def image_target(controller, owner, point):
         if error.code == "invalid_request":
             note_pending_point_image(controller, owner, error, after=image.generation)
         raise
-    target = Target(controller, owner, mappings[0].image.target, _point=point, _image=image, _internal=True)
+    target = Target(
+        controller, owner, mappings[0].image.target, _point=point, _image=image,
+        _preview=PointPreview(image.png, point, image.delivered_coordinates), _internal=True,
+    )
     controller.interfaces.windows.retain_target_capture(target, *(piece.image.target.capture for piece in mappings))
     return target
 

@@ -41,6 +41,7 @@ from computer_use.client.images import (
     image_point_hints,
     require_image_delivery,
 )
+from computer_use.client.point_preview import point_preview_output
 from computer_use.client.result_presentation import result_receipt
 from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import _register_observation_diagnostic, _register_pipeline_transport
@@ -647,6 +648,13 @@ class Runtime:
             self.emit(dict(type="text", text="" if end in (None, "\n") else end), True)
         emit_ordinary()
 
+    def present_point_preview(self, png):
+        """Keep the queued preview independent of edits to its public PNG, as with observations."""
+        if not self.executor.is_owner:
+            return self.executor.call(self.present_point_preview, png)
+        self.print_image(png)
+        return self.presentation_images.create(_runs.get()["preparedImages"][id(png)])
+
     def print_image(self, png):
         if not self.executor.is_owner:
             self.executor.call(self.print_image, png)
@@ -821,7 +829,7 @@ class Runtime:
         acknowledged = set()
         for delivery in run["images"]:
             if run["preparedDeliveries"][id(delivery)][0] == hashlib.sha256(delivery.source).digest():
-                image_delivered(delivery.source, delivery.coordinates)
+                image_delivered(delivery.source, delivery.coordinates, pixels=delivery.png)
                 acknowledged.add(id(delivery))
         for state in run["deliveredObservations"]:
             observation_delivered(state)
@@ -942,7 +950,11 @@ class Runtime:
             return trace
 
         previous = sys.gettrace()
-        with execution_scope(self.executor, cancellation), lookup_continuation_scope():
+        with (
+            execution_scope(self.executor, cancellation),
+            lookup_continuation_scope(),
+            point_preview_output(self.present_point_preview),
+        ):
             sys.settrace(trace)
             try:
                 run["evaluationStarted"] = True

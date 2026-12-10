@@ -233,6 +233,38 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
         self.assertEqual(connection.requests[0][1]["intent"]["parameters"]["x"], -200)
 
+    async def test_point_preview_reaches_the_model_before_the_retained_click(self):
+        for platform in ("macos", "windows", "linux"):
+            with self.subTest(platform=platform), TemporaryDirectory() as directory_name:
+                connection = PrimitiveConnection(
+                    Path(directory_name) / "wire.jsonl", platform=platform,
+                    extra_capabilities=("nativeGlobalInputIntentsV1", "nativeGlobalInput:click"),
+                )
+                self.addAsyncCleanup(connection.aclose)
+                with execution_scope(self.runtime.executor):
+                    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+                    self.runtime.task_namespace["computer"] = computer_for_controller(controller)
+                self.store = controller.desktop
+                self.capture()
+                self.assert_delivery(await self.execute("obs = read()"))
+
+                result = await self.execute(
+                    "p = computer.point((515, 125))\npreview_png = p.preview()\ncomputer.click(target=p)"
+                )
+                images = [b for b in result["content"] if b["type"] == "image"]
+                self.assertEqual(len(images), 1, [b.get("text") for b in result["content"]])
+                self.assertIn("Point preview", images[0]["_meta"]["computer-use"]["caption"])
+                self.assertEqual(base64.b64decode(images[0]["data"]), self.runtime.task_namespace["preview_png"])
+                self.assertIn("Click not sent", result["content"][-1]["text"])
+                self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
+                self.assertEqual(connection.requests, [])
+
+                result = await self.execute("computer.click(target=p)")
+                self.assertFalse(result.get("isError"), result)
+                methods = [method for method, _ in connection.requests]
+                self.assertEqual(methods, ["locatePoint", "begin", "execute", "finish"])
+                self.assertEqual(connection.requests[0][1]["point"], {"x": 1030, "y": 250})
+
     async def test_windows_window_image_failure_delivers_a_desktop_point(self):
         member = window("A")
         catalog = {**directory(member), "platform": "windows"}

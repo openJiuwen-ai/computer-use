@@ -143,6 +143,20 @@ p = computer.point((120, 80))         # 取自已收到的桌面截图。
 computer.click(target=p)
 ```
 
+估计截图落点时，先在一次工具调用中预览截图点。
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+MCP 自动返回准星图。整图沿用选点时收到的截图，左上角仍是 `(0, 0)`，每个像素的位置相同。
+3 倍放大区的横纵刻度直接给出那张截图的坐标。若需修正，把刻度读数传给同一窗口的 `app.point()` 并再次预览。
+看准后在下一次工具调用中执行 `app.click(at=p)`。同轮提前点击会返回预览及尚未派发的提示。
+桌面截图点使用相同的 `p.preview()`，看准后执行 `computer.click(target=p)`。
+在普通 Python 中，`png = p.preview()` 同步返回 PNG 数据，供调用方展示。
+预览只读取点所绑定的截图。若之后又读取了窗口，已有的 `p` 保留原图映射，新建的点使用新交付的截图。
+
 macOS 的 App 单左键坐标点击精确命中已展开菜单的可选项时，可以使用该项的 Press。
 需要实际鼠标事件时用 `app.click(at=p, force_pointer=True)`。
 

@@ -63,7 +63,8 @@ ElementSelector = int | str | ElementPath | VisualRef
 
 class Target:
     # A retained locator from Element.target or Computer/App.point(); the calling method chooses the input route.
-    ...
+    # Preview a screenshot point. The tool automatically returns its marked PNG.
+    def preview(self) -> bytearray: ...
 
 class Computer:
     # Desktop-wide discovery, observation and direct input.
@@ -386,6 +387,10 @@ tree continuation cursors go to Element.read.
 
 All screenshot coordinates use the displayed image's pixels. Use the constructor
 printed beside that image with (x, y) unchanged; the SDK handles scaling and offsets.
+When estimating a click from pixels, call p.preview() and end the tool call to inspect
+the crosshair. The full view keeps the screenshot's top-left origin and pixel scale.
+Read corrections directly from the 3x detail rulers and use the same point constructor
+and window. Click the chosen point in a later call.
 Windows multi-window tool results normally deliver each window image separately:
 use that image's own pixels and its caption's window reference. A new toast does not
 move the main window's image origin; coordinates from another window image do not
@@ -536,9 +541,13 @@ app.element(12).type_text("Quarterly report", replace=True)
 app.element(18).open_menu()
 ```
 
-For a point from an already delivered image, choose the input method for this action:
+To aim at a small control in a delivered screenshot, use two tool calls:
 ```python
 p = app.point((x, y), window=ref)  # Use the constructor and pixels shown beside the image.
+p.preview()
+```
+After inspecting the preview:
+```python
 app.click(at=p)
 # For foreground mouse input, use computer.click(target=p) if the driver supports this point's route.
 ```

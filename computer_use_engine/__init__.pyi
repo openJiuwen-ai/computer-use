@@ -174,7 +174,8 @@ class DragFeedback:
 class Target:
     # 不可变定位值，由 Element.target 或 Computer/App.point() 取得。
     # 输入通道由调用方法决定，窗口坐标始终绑定原截图。
-    ...
+    # 截图点可返回含准星和局部放大的 PNG。MCP 自动展示，下一次调用可点击该点。
+    def preview(self) -> bytearray: ...
 
 class App:
     @classmethod

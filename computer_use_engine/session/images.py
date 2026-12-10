@@ -97,7 +97,17 @@ def register_image_delivery(png, callback):
         known.setdefault("delivery_callbacks", []).append(callback)
 
 
-def image_delivered(png, coordinates: ImageCoordinates | None = None):
+def retained_point_pixels(png):
+    """Share the encoded presentation with its points, even after a newer image arrives."""
+    known = _sources.get(png)
+    if known is not None:
+        pixels = known.get("display_pixels") or known.get("bytes")
+        if pixels is not None:
+            return pixels
+    return bytes(png)
+
+
+def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels: bytes | None = None):
     known = _source(png)
     if known is not None and known["source"].get("current", lambda: True)() is not False:
         delivered = known["source"].get("delivered")
@@ -106,6 +116,7 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None):
                 size = png_size(png)
                 if coordinates.source_size != (size["width"], size["height"]):
                     raise ValueError("The delivered coordinate map does not belong to this source PNG.")
+            known["display_pixels"] = pixels
             if coordinates is None or coordinates.source_size == coordinates.delivered_size:
                 delivered()
             else:
