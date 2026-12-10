@@ -299,57 +299,9 @@ namespace ComputerUse.Windows
             boundary = new NativeUiaBoundary(store);
         }
 
-        sealed class Lease : IDisposable
-        {
-            Mutex mutex;
-            bool held;
-            internal Lease(Request r)
-            {
-                using (var identity = WindowsIdentity.GetCurrent())
-                    mutex = new Mutex(false, "Local\\ComputerUse-" + identity.User.Value);
-                try
-                {
-                    while (!held)
-                    {
-                        r.Check();
-                        try
-                        {
-                            held = mutex.WaitOne(25);
-                        }
-                        catch (AbandonedMutexException)
-                        {
-                            held = true;
-                        }
-                    }
-
-                    r.Check();
-                }
-                catch
-                {
-                    Dispose();
-                    throw;
-                }
-            }
-
-            public void Dispose()
-            {
-                if (mutex == null)
-                    return;
-                var current = mutex;
-                if (held)
-                {
-                    current.ReleaseMutex();
-                    held = false;
-                }
-
-                current.Dispose();
-                mutex = null;
-            }
-        }
-
         public IDisposable Acquire(Request r)
         {
-            return new Lease(r);
+            return new NativeDesktopLease(r);
         }
 
         public NativeObjectState Read(Dictionary<string, object> target, string[] within, Request r)

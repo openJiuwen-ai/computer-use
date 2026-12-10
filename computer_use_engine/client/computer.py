@@ -229,7 +229,7 @@ class Computer:
 
     @synchronous
     async def begin_drag(self, start, *, timeout=30):
-        """Hold the left button for feedback between moves. macOS; timeout is 1..60 seconds."""
+        """Hold the left button on a capable desktop driver; timeout is 1..60 seconds."""
         numeric_timeout = not isinstance(timeout, bool) and isinstance(timeout, (int, float))
         if not numeric_timeout or not math.isfinite(timeout) or not 1 <= timeout <= 60:
             raise local_failure("begin_drag timeout must be a finite number from 1 to 60 seconds")
@@ -853,7 +853,7 @@ class App:
     async def begin_drag(self, start, *, window=None, timeout=30):
         """Begin a directed pair in one window. No fallback to global mouse input.
 
-        On macOS directed events do not set system-wide pressed-button state;
+        Directed events do not set system-wide pressed-button state;
         controls that require that state may not accept this input transport.
         """
         return await self._begin_app_drag(start, window=window, timeout=timeout)

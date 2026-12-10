@@ -143,6 +143,8 @@ namespace ComputerUse.Windows
         // isolated worker retains a separate hard bound for blocked providers.
         internal const int IsolatedReadMs = 5000, ObservationMs = 4000;
         internal readonly CancellationToken Token;
+        // Private worker forwarding retains the public request cancellation owner.
+        internal long NativeRequestId = 0;
         internal readonly bool GlobalInputAllowed;
         internal double Deadline;
         internal double ObservationDeadline = Double.PositiveInfinity;

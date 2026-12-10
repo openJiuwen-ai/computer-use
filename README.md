@@ -77,7 +77,7 @@ DeepAgent manages model calls, conversation context and the tool loop. The engin
 - **Accessibility-tree first**: elements are numbered by decimal refs; `element(path)` queries, paged text reads and menu reads are supported.
 - **Verifiable receipts**: dispatch and post-action observation are reported separately. Observations show diffs by default. Request screenshots explicitly.
 - **Background-first input**: App methods accept an optional `window=` scope. On macOS, direct Computer methods send global input.
-- **Drag feedback on macOS**: hold, observe, adjust and release with window-directed `app.begin_drag()` or global `computer.begin_drag()`. The normal MCP tool delivers the resulting image and state. See [usage and window-directed drag limits](docs/mcp.en.md#dragging-with-visual-feedback-on-macos).
+- **Drag feedback**: hold, observe, adjust and release with global `computer.begin_drag()` or window-directed `app.begin_drag()` on capable macOS, Windows and Linux X11 drivers. The normal MCP tool delivers the resulting image and state. See [usage and window-directed drag limits](docs/mcp.en.md#dragging-with-visual-feedback).
 - **Cross-platform native drivers**: one each for macOS, Windows and Linux behind the same protocol.
 - **Observable**: every execution is journaled as JSONL under `~/.computer-use/logs`, including code, observations and receipts.
 
