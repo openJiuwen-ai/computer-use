@@ -125,6 +125,7 @@ class Request:
     context: dict | None = None
     pump: object = None
     target: str = "desktop"
+    held_gesture: str | None = None
 
     def check(self):
         if self.stopped.is_set() or self.cancelled.is_set():
@@ -152,6 +153,22 @@ class Request:
 
 @contextmanager
 def desktop_lease(ctx, identity):
+    import os
+
+    fd = acquire_desktop_lease(ctx, identity)
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+def acquire_desktop_lease(ctx, identity):
+    """Return the locked descriptor; duplicates share this *same* flock lease.
+
+    A held-input supervisor keeps its descriptor until paired cleanup is
+    confirmed. Neither participant calls LOCK_UN while the other still owns
+    input; closing the last descriptor releases the original coordination lock.
+    """
     import fcntl
     import os
     import stat
@@ -177,6 +194,7 @@ def desktop_lease(ctx, identity):
                 break
             except BlockingIOError:
                 ctx.pause()
-        yield
-    finally:
+        return fd
+    except BaseException:
         os.close(fd)
+        raise

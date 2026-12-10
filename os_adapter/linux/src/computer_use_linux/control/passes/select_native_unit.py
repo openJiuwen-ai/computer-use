@@ -16,6 +16,7 @@ def select_native_unit(operation, command, units):
     keyboard = units.typed_text if contract.get("typedText") is True else units.keyboard
     unit = {
         "global_input": units.global_input,
+        "app_drag": getattr(units, "app_drag", None),
         "launch_application": units.launch,
         "native_text_edit": units.text,
         "native_action": units.action,
