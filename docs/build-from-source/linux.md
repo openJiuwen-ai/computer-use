@@ -47,7 +47,7 @@ uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 
 产物在 `dist/`。完整 wheel 文件名以 `cp311-abi3-linux_x86_64.whl` 或 `cp311-abi3-linux_aarch64.whl` 结尾。带 `linux_*` 标签的源码 wheel 面向本机构建环境。需要组装正式发布包时，按[发布组包](../../PACKAGING.md)操作。
 
-原生组件构建失败时仍可能生成可安装的降级 wheel。遇到 `native_build_failed` 时按[常见故障](#常见故障)排查。
+平台驱动和 Rust 扩展均需构建成功。构建失败时，日志会显示原因和构建环境，详见[常见故障](#常见故障)。
 
 ## 3. 安装 wheel
 
@@ -103,7 +103,7 @@ X11 会话支持截图和模拟键鼠输入。可将第二条的 `view='tree'` �
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-原生组件和桌面资源可用时输出 `None`。若返回 `native_build_failed`，查看第 2 步构建日志中驱动或 Rust 扩展警告前的错误。修复后重建，并在第 3 步的安装命令中加 `--reinstall-package openjiuwen-computeruse`。
+原生组件和桌面资源可用时输出 `None`。构建失败时，查看第 2 步日志中的错误及构建环境。重装同一版本时，在第 3 步的安装命令中加 `--reinstall-package openjiuwen-computeruse`。
 
 ## 本地开发
 

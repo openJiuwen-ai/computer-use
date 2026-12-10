@@ -55,30 +55,24 @@ def driver_archive(directory, target, member):
     return archive
 
 
-def test_source_rust_build_failure_keeps_wheel_installable(capture_wheel, monkeypatch, tmp_path):
-    distribution, wheel = capture_wheel()
+def test_source_rust_build_failure_is_reported(capture_wheel, monkeypatch, tmp_path, caplog):
+    distribution, _ = capture_wheel()
     command = distribution.get_command_obj("build_ext")
     command.ensure_finalized()
     command.build_lib = str(tmp_path / "build")
     extension = distribution.ext_modules[0]
-    output = Path(command.get_ext_fullpath(extension.name))
-    notice = read_engine_build.notice_path(output)
 
-    def fail(_root, destination):
-        destination.parent.mkdir(parents=True)
-        destination.write_bytes(b"partial extension")
-        notice.parent.mkdir()
-        notice.write_bytes(b"partial notice")
+    def fail(_root, _destination):
         raise subprocess.CalledProcessError(1, ["cargo", "build"])
 
     monkeypatch.setitem(command.build_extension.__globals__["READ_ENGINE"], "build_read_engine", fail)
-    command.build_extension(extension)
-
-    assert not output.exists()
-    assert not notice.exists()
-    assert command.get_outputs() == []
-    assert wheel.get_tag() == ("py3", "none", wheel.native_platform)
-    assert (output.parent / "_ax_read_status.json").read_text(encoding="utf-8") == '{"reason":"native_build_failed"}'
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        command.build_extension(extension)
+    assert not extension.optional
+    assert str(error.value) in caplog.text
+    assert "Rust accessibility engine" in caplog.text
+    assert "Build environment:" in caplog.text
+    assert "Python:" in caplog.text and "cargo:" in caplog.text
 
 
 @pytest.mark.parametrize(("target", "member", "platform_tag"), [
@@ -97,6 +91,7 @@ def test_wheel_uses_archived_read_engine_abi(capture_wheel, monkeypatch, tmp_pat
     archive = tmp_path / "engine.zip"
     sdk_native["write_archive"](ROOT, build, extension, archive)
     driver = driver_archive(tmp_path, target, member)
+    monkeypatch.setenv("COMPUTER_USE_PACKAGE_ONLY", "1")
     monkeypatch.setenv("COMPUTER_USE_BACKEND_ARCHIVE", str(driver))
     monkeypatch.setenv("COMPUTER_USE_SDK_NATIVE_ARCHIVE", str(archive))
 

@@ -20,6 +20,7 @@ from pathlib import Path
 from backend_artifacts import TARGETS, artifact_name, fingerprint, host_target, inspect_archive, sha256, write_archive
 from console import write_result
 from macos_signing import release_requirement, verify_release_wheel
+from read_engine_build import build_environment
 from sdk_native import DEFAULT_PYTHON_TAG, check_archive
 from sdk_native import artifact_name as engine_artifact_name
 
@@ -202,7 +203,6 @@ def build_wheels(
             source = temporary / target
             shutil.copytree(root, source, ignore=skip_local_artifacts)
             environment = {**os.environ, "COMPUTER_USE_BACKEND_ARCHIVE": str(backend.resolve())}
-            environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
             environment.pop("COMPUTER_USE_BACKEND_DIR", None)
             environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
             environment["COMPUTER_USE_SDK_NATIVE_ARCHIVE"] = str(engine.resolve())
@@ -258,9 +258,10 @@ def main(argv=None):
     except urllib.error.HTTPError as error:
         parser.exit(
             1, f"GitCode artifact API returned HTTP {error.code}; check token permissions and artifact retention.\n"
+            f"{build_environment()}\n",
         )
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Packaging failed: {error}\n")
+    except (RuntimeError, ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"Packaging failed: {error}\n{build_environment()}\n")
 
 
 if __name__ == "__main__":

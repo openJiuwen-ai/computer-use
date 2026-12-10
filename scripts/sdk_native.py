@@ -218,7 +218,7 @@ def main(argv=None):
         else:
             assemble_wheel(ROOT, args.driver, args.engine, args.output)
     except (KeyError, OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Native SDK packaging failed: {error}\n")
+        parser.exit(1, f"Native SDK packaging failed: {error}\n{BUILD['build_environment']()}\n")
 
 
 if __name__ == "__main__":

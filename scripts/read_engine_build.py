@@ -93,6 +93,28 @@ def host_build():
     return build_for(f"{system}-{machine}", PYTHON_TAG)
 
 
+def build_environment():
+    """Describe the active build host and tools without dumping environment variables."""
+    platform_tools = {
+        "darwin": ("swift", "xcrun", "codesign"),
+        "linux": ("cc",),
+        "win32": ("cl.exe", "link.exe"),
+    }
+    tools = ("rustup", "rustc", "cargo", *platform_tools.get(sys.platform, ()))
+    lines = [
+        "Build environment:",
+        f"  Host: {sys.platform} {platform.release()} ({platform.machine()})",
+        f"  Python: {sys.implementation.name} {platform.python_version()} ({sys.executable})",
+        f"  Python ABI: {sysconfig.get_config_var('SOABI') or sysconfig.get_config_var('EXT_SUFFIX')}",
+        *(f"  {tool}: {shutil.which(tool) or 'not found'}" for tool in tools),
+    ]
+    if sys.platform == "win32":
+        framework = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319"
+        compiler = framework / "csc.exe"
+        lines.append(f"  csc.exe: {compiler if compiler.is_file() else 'not found'}")
+    return "\n".join(lines)
+
+
 def notice_path(extension):
     return Path(extension).parent / "_ax_read_licenses" / NOTICE_FILENAME
 

@@ -183,7 +183,6 @@ def _assemble_platform(source, archive, staging, target, *, python_tag="cp311"):
     if tag is None:
         raise ValueError(f"Unknown wheel platform: {target}")
     environment = {**os.environ, "COMPUTER_USE_BACKEND_DIR": str(payload)}
-    environment.pop("COMPUTER_USE_PACKAGE_ONLY", None)
     environment.pop("COMPUTER_USE_BACKEND_ARCHIVE", None)
     environment.pop("COMPUTER_USE_SDK_NATIVE_ARCHIVE", None)
     sdk = runpy.run_path(str(source / "scripts/sdk_native.py"))
@@ -301,7 +300,8 @@ def main():
         for path in result:
             _LOG.info("%s", path)
     except (RuntimeError, ValueError, KeyError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Packaging failed: {error}\n")
+        environment = runpy.run_path(str(ROOT / "scripts/read_engine_build.py"))["build_environment"]()
+        parser.exit(1, f"Packaging failed: {error}\n{environment}\n")
 
 
 if __name__ == "__main__":

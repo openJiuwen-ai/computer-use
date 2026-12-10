@@ -47,7 +47,7 @@ uv run --no-project --python .build/venv python -m build --wheel --no-isolation
 
 Find the wheel in `dist/`. A complete wheel ends in `cp311-abi3-linux_x86_64.whl` or `cp311-abi3-linux_aarch64.whl`. Source wheels tagged `linux_*` target the local build environment. For official distribution, follow [release packaging](../../PACKAGING.md).
 
-A failed native build can still produce an installable wheel with limited functionality. If the log reports `native_build_failed`, see [Troubleshooting](#troubleshooting).
+Both the platform driver and the Rust extension must build successfully. On failure, the build log reports the error and the build environment. See [Troubleshooting](#troubleshooting).
 
 ## 3. Install the wheel
 
@@ -103,7 +103,7 @@ If the wheel installs but a native component is unavailable, check the installed
 .venv/bin/python -c "from computer_use.paths import installed_backend_unavailable_reason; print(installed_backend_unavailable_reason())"
 ```
 
-The check prints `None` when the native components and desktop resources are available. For `native_build_failed`, read the error above the driver or Rust extension warning in the build log. Fix it, rebuild, and add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
+The check prints `None` when the native components and desktop resources are available. If the build fails, check the error and the build environment in the log from step 2. To reinstall a wheel with the same version, add `--reinstall-package openjiuwen-computeruse` to the install command in step 3.
 
 ## Local development
 
