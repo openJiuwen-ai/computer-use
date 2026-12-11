@@ -114,6 +114,9 @@ computer-use/
 
 ## 完整文档
 
+- [CUA 能力树：决策、编译复用与三后端总表](docs/backend-feature-tree.md)
+- [公开接口树与三端清单：统一接口、支持范围与平台专有入口](docs/backend-api-matrix.md)
+- [主流产品 Computer Use 专项对比：六款特性树、三款双向能力差异](docs/research/computer-use-product-comparison-2026-12.md)
 - [从源码构建：macOS、Windows 和 Linux 依赖](docs/build-from-source.md)
 - [MCP 构建、安装与接入](docs/mcp.md)
 - [DeepAgent 构建、安装与接入](docs/deepagent.md)
@@ -131,7 +134,8 @@ computer-use/
 
 1. 原生驱动改动附带可在本机编译通过的说明；
 2. 引擎层改动不引入对任何智能体框架的依赖；
-3. 新增行为有对应的单元测试或可复现的探针脚本。
+3. 新增行为有对应的单元测试或可复现的探针脚本；
+4. 桌面操作、Agent 决策或编译复用能力改变时更新[能力树](docs/backend-feature-tree.md)的对应二级节点；公共 API 或其平台行为改变时更新[接口清单](docs/backend-api-matrix.md)，记录三端范围与实际验证结果。能力树按大类、二级能力及必要的下层能力组织，叶子标出对应接口；完整签名和参数细节由接口清单维护。
 
 ## 开源许可证
 

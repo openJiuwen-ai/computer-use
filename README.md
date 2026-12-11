@@ -114,6 +114,9 @@ computer-use/
 
 ## Documentation
 
+- [CUA capability tree: agent decisions, compilation, reuse and backend coverage (中文)](docs/backend-feature-tree.md)
+- [Public API tree and platform matrix: shared APIs, support scope and platform-specific entry points (中文)](docs/backend-api-matrix.md)
+- [Computer-use capabilities: six product trees and three detailed comparisons (中文)](docs/research/computer-use-product-comparison-2026-12.md)
 - [Build from source: macOS, Windows and Linux dependencies](docs/build-from-source.en.md)
 - [MCP build, installation and integration](docs/mcp.en.md)
 - [DeepAgent build, installation and integration](docs/deepagent.en.md)
@@ -132,7 +135,8 @@ Issues and pull requests are welcome. Before submitting, please make sure that:
 
 1. native driver changes come with instructions that build cleanly on a local machine;
 2. engine-layer changes introduce no dependency on any agent framework;
-3. new behavior is covered by unit tests or a reproducible probe script.
+3. new behavior is covered by unit tests or a reproducible probe script;
+4. changes to desktop, agent decision or compilation/reuse capabilities update the relevant second-level node in the [capability tree](docs/backend-feature-tree.md); changes to public APIs or their platform behavior update the [API matrix](docs/backend-api-matrix.md), including platform scope and actual validation. Use task groups, sub-capabilities and practical child capabilities, with API entry points at the leaves; keep full signatures and parameter details in the API matrix.
 
 ## License
 
