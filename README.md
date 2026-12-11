@@ -1,44 +1,48 @@
 <div align="center">
 
-# Computer Use
+**Computer Use · openJiuwen**
 
-**Your agent has a plan. Give it a desktop.**
+<h1>Your agent has a plan.<br>Give it a desktop.</h1>
 
 openJiuwen's cross-platform desktop companion.<br>
-Observe real interfaces, operate desktop apps, and return the results to your agent.
+Read the screen. Use the app. Check the result.
 
-English · [简体中文](README_CN.md)
+[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [简体中文](README_CN.md)
 
-<a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-green.svg" alt="License" /></a>
-<img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python" />
-<img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platform" />
+![Computer Use in action: Baba Is You gameplay followed by Blender scene editing.](docs/assets/computer-use-showcase.gif)
 
-[MCP integration](docs/mcp.en.md) · [DeepAgent](docs/deepagent.en.md) · [ComputerUseEngine API](computer_use_engine/__init__.pyi)
-
-</div>
-
-## Demos
-
-| Baba Is You · Puzzle gameplay | Blender · Scene editing |
-| :--- | :--- |
-| ![Selected Baba Is You gameplay frames: moving, pushing rocks, navigating obstacles, and reaching the victory screen.](docs/assets/baba-is-you-preview.gif) | [![Blender highlights: shaping the pedestal, setting the sphere's material, and rotating the orbital ring.](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
-| Move the character, push rocks, and navigate obstacles. The clip ends at the **CONGRATULATIONS!** screen. | Shape a pedestal, add a sphere and an orbital ring, set materials and lighting, then save the project. [View or download the full demo ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+[Baba Is You · reach the flag](docs/assets/baba-is-you-preview.gif) &nbsp; / &nbsp; [Blender · build a scene ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
 
 <sub>Both are edited demos; playback length does not represent actual task duration.</sub>
 
-## Integrations
+**macOS · Windows · Linux**
 
-Computer Use gives agents a `Computer → App → Element` interface: inspect apps and windows, locate targets through accessibility trees and screenshots, perform operations, and read the results. The model interprets the task and decides whether it is complete. ComputerUseEngine resolves targets, dispatches input, and returns operation receipts.
+</div>
 
-| Your starting point | Integration | Get started |
-| --- | --- | --- |
-| An existing agent with MCP support | MCP exposes `computer_use(title, code)`, with Python variables retained across calls | [MCP guide](docs/mcp.en.md) |
-| Direct control over observations and operations | ComputerUseEngine's synchronous Python interface for your own models, apps, or scripts | [ComputerUseEngine reference](docs/mcp.en.md#python-sdk) |
-| An application built on openJiuwen | DeepAgent supports `invoke()`, `stream()`, and `Runner` integration | [DeepAgent guide](docs/deepagent.en.md) |
+## ComputerUseEngine
 
-### ComputerUseEngine example
+Your model chooses the next move. **ComputerUseEngine makes it a desktop operation.**
 
-Choose an app, read its interface, click an element by its observed reference, and check what changed. After installing below, save this example as `try_desktop.py` and run `uv run --python 3.12 --no-sync python try_desktop.py`:
+**Read.** Get an app's accessibility tree and screenshots. Use control names, observed references, or points from the image.
+
+**Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS, App / Element operations prefer background or directed input to reduce foreground interference.
+
+**Check.** Keep the action receipt, then read the interface again. Input being dispatched and a task being complete are different things.
+
+```python
+app = computer.app(app_id)
+print(app.read().text)
+result = app.element(element_ref).click()
+print(result.status)
+print(app.read().text)
+```
+
+Here, `computer` is an open session, `app_id` is the integer `id` of an entry from `computer.list_apps()`, and `element_ref` is an integer reference from the displayed observation. Calls return synchronously.
+
+<details>
+<summary><strong>Run the complete Python example</strong></summary>
+
+After installing below, save this as `try_desktop.py` and run `uv run --python 3.12 --no-sync python try_desktop.py`. Choose an app and a control from the printed observations.
 
 ```python
 from computer_use import Computer
@@ -56,11 +60,21 @@ with Computer() as computer:
     print(app.read().text)
 ```
 
-ComputerUseEngine calls return synchronously. Use `app.read(view="both")` when you need an image; MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use screenshots and coordinate input. See [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
+For screenshots, use `app.read(view="both")`. MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
 
-## Quick start
+</details>
 
-Run Computer Use on the computer you want to control, with a logged-in, unlocked graphical desktop. First follow the [source build guide](docs/build-from-source.en.md) to prepare your platform's toolchain and system dependencies, then install ComputerUseEngine and the MCP server:
+[Drag with visual feedback](docs/mcp.en.md#dragging-with-visual-feedback) · [ComputerUseEngine API](computer_use_engine/__init__.pyi)
+
+## Get started
+
+| Bring your… | Use | Start here |
+| :--- | :--- | :--- |
+| MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
+| Python code | **ComputerUseEngine** | The example above; [full reference](computer_use_engine/__init__.pyi) |
+| openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
+
+**Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
 
 ```bash
 git clone https://gitcode.com/openJiuwen/computer-use.git
@@ -70,13 +84,32 @@ uv run --python 3.12 --no-sync computer-use-build
 uv run --python 3.12 --no-sync computer-use-permissions
 ```
 
-Configure your client using the [MCP guide](docs/mcp.en.md#3-connect-your-agent), then ask your agent to make its first observation:
+<details>
+<summary><strong>Connect your MCP client</strong></summary>
 
-```text
-Use computer_use to list the running apps, then inspect the app window I specify.
+For clients that accept `mcpServers`, add:
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/absolute/path/to/computer-use/.venv/bin/computer-use-mcp",
+      "args": [],
+      "env": { "PYTHONSAFEPATH": "1" }
+    }
+  }
+}
 ```
 
-For DeepAgent, change the installation option to `--extra agent` and follow the [DeepAgent guide](docs/deepagent.en.md) to configure a model with tool calling and image input. It also includes a CLI for direct conversations.
+Replace `command` with the executable's absolute path in your checkout. On Windows, use `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe`. Enable the connector and reconnect MCP. Your client should discover `computer_use` and `computer_use_reset`; both your client and model must support image input to use screenshots. [Full setup guide →](docs/mcp.en.md#3-connect-your-agent)
+
+</details>
+
+Then give your agent its first look:
+
+> Use computer_use to list the running apps, then inspect the app window I specify.
+
+For DeepAgent, install with `--extra agent` instead of `--extra mcp`, then [configure your model](docs/deepagent.en.md). Its CLI can also take tasks directly.
 
 <details>
 <summary><strong>Platform support and runtime requirements</strong></summary>
@@ -91,33 +124,28 @@ ComputerUseEngine and MCP support standard CPython 3.11–3.15; DeepAgent suppor
 
 </details>
 
-## Features
+## Inside Computer Use
 
-| Capability | Description |
-| --- | --- |
-| Interface observation | Accessibility trees, window screenshots, and targets identified by name or reference. MCP returns text diffs by default to reduce repeated context. |
-| Targeted input | App, window, and element scopes. On macOS, App / Element operations prefer background or directed input; explicit Computer input methods use the global route. |
-| Drag feedback | Hold with `begin_drag()`, get a new image with `move_and_observe()`, adjust, then `release()`. See [dragging with visual feedback](docs/mcp.en.md#dragging-with-visual-feedback). |
-| Receipts and observations | Action receipts and post-action observations remain available, distinguishing dispatch from confirmation. Logs are written to `~/.computer-use/logs`. |
-| Reusable application methods | Call `computer.document("compile")` in a ComputerUseEngine session to learn how to discover, write, verify, and publish reusable application methods. |
-
-The basic loop is **observe → act → observe again**. Controls and platform capabilities vary; subsequent observations establish what actually happened.
-
-## Project structure
+MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it directly. Native drivers carry the operation into macOS, Windows, and Linux.
 
 ![Architecture: external agents and DeepAgent connect through MCP; Python applications call ComputerUseEngine directly. Native platform drivers operate desktop apps.](docs/assets/computer-use-engine-architecture.png)
 
-| Directory | Responsibility |
-| --- | --- |
-| [`computer_use_engine/`](computer_use_engine) | ComputerUseEngine: observations, target resolution, and operation execution |
+<details>
+<summary><strong>Find your way around the code</strong></summary>
+
+| Directory | What lives here |
+| :--- | :--- |
+| [`computer_use_engine/`](computer_use_engine) | ComputerUseEngine: observations, target resolution, and execution |
 | [`os_adapter/`](os_adapter) | Native platform drivers and resources |
 | [`interface_adapter/mcp/`](interface_adapter/mcp) | MCP tools, persistent Python sessions, and result delivery |
 | [`computer_use_agent/`](computer_use_agent) | DeepAgent assembly, model configuration, and CLI |
 | [`tests/`](tests) · [`scripts/`](scripts) | Verification, builds, and platform setup |
 
-## Documentation
+</details>
 
-[Build and install](docs/build-from-source.en.md) · [MCP](docs/mcp.en.md) · [DeepAgent](docs/deepagent.en.md) · [ComputerUseEngine API](computer_use_engine/__init__.pyi) · [Release packaging](PACKAGING.md)
+MCP returns text diffs by default to reduce repeated context. To discover, write, and verify reusable application methods, call `computer.document("compile")`. Operation logs are kept in `~/.computer-use/logs`.
+
+[Build & install](docs/build-from-source.en.md) · [MCP guide](docs/mcp.en.md) · [DeepAgent guide](docs/deepagent.en.md) · [Packaging](PACKAGING.md)
 
 ## Contributing
 
