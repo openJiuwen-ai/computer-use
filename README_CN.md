@@ -9,9 +9,10 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 [**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [English](README.md)
 
-![Computer Use 实际操作：先在 Baba Is You 中移动、推石并通关，再在 Blender 中编辑场景。](docs/assets/computer-use-showcase.gif)
-
-[Baba Is You · 走到旗帜](docs/assets/baba-is-you-preview.gif) &nbsp; / &nbsp; [Blender · 搭建场景 ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+| Baba Is You · 解谜操作 | Blender · 场景编辑 |
+| :---: | :---: |
+| ![Baba Is You 操作关键帧：移动、推动石头、绕过障碍，最后出现通关画面。](docs/assets/baba-is-you-preview.gif) | [![Blender 操作精选：调整底座、设置球体材质、旋转轨道圆环。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+| [走到旗帜](docs/assets/baba-is-you-preview.gif) | [查看或下载完整演示 ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
 
 <sub>两者均为演示剪辑，播放时长不代表实际任务耗时。</sub>
 
@@ -19,9 +20,9 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 </div>
 
-## ComputerUseEngine
+## Jiuwen-CUA
 
-模型决定下一步，**ComputerUseEngine 把它落实为桌面操作。**
+模型决定下一步，**操控引擎把它落实为桌面操作。**
 
 **读取。** 获取应用的无障碍树和截图，通过控件名称、观察中的编号或图上的坐标定位。
 
@@ -64,14 +65,16 @@ with Computer() as computer:
 
 </details>
 
-[拖动与视觉反馈](docs/mcp.md#拖动与视觉反馈) · [ComputerUseEngine 接口](computer_use_engine/__init__.pyi)
+## 特性树
+
+- [ ] TODO：补充特性树。
 
 ## 开始使用
 
 | 你已有… | 接入方式 | 从这里开始 |
 | :--- | :--- | :--- |
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
-| Python 代码 | **ComputerUseEngine** | 上方示例 · [完整接口](computer_use_engine/__init__.pyi) |
+| Python 代码 | **SDK** | 上方示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：

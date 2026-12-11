@@ -9,9 +9,10 @@ Read the screen. Use the app. Check the result.
 
 [**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [简体中文](README_CN.md)
 
-![Computer Use in action: Baba Is You gameplay followed by Blender scene editing.](docs/assets/computer-use-showcase.gif)
-
-[Baba Is You · reach the flag](docs/assets/baba-is-you-preview.gif) &nbsp; / &nbsp; [Blender · build a scene ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+| Baba Is You · Puzzle gameplay | Blender · Scene editing |
+| :---: | :---: |
+| ![Selected Baba Is You gameplay frames: moving, pushing rocks, navigating obstacles, and reaching the victory screen.](docs/assets/baba-is-you-preview.gif) | [![Blender highlights: shaping the pedestal, setting the sphere's material, and rotating the orbital ring.](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+| [Reach the flag](docs/assets/baba-is-you-preview.gif) | [View or download the full demo ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
 
 <sub>Both are edited demos; playback length does not represent actual task duration.</sub>
 
@@ -19,9 +20,9 @@ Read the screen. Use the app. Check the result.
 
 </div>
 
-## ComputerUseEngine
+## Jiuwen-CUA
 
-Your model chooses the next move. **ComputerUseEngine makes it a desktop operation.**
+Your model chooses the next move. **The control engine carries it out on the desktop.**
 
 **Read.** Get an app's accessibility tree and screenshots. Use control names, observed references, or points from the image.
 
@@ -64,14 +65,16 @@ For screenshots, use `app.read(view="both")`. MCP delivers text, images, and act
 
 </details>
 
-[Drag with visual feedback](docs/mcp.en.md#dragging-with-visual-feedback) · [ComputerUseEngine API](computer_use_engine/__init__.pyi)
+## Feature tree
+
+- [ ] TODO: Add the feature tree.
 
 ## Get started
 
 | Bring your… | Use | Start here |
 | :--- | :--- | :--- |
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
-| Python code | **ComputerUseEngine** | The example above; [full reference](computer_use_engine/__init__.pyi) |
+| Python code | **SDK** | The example above; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
