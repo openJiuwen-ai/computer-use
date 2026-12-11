@@ -457,16 +457,18 @@ enum NativeOwnedElementHit {
         role: (Object) throws -> String?, parent: (Object) throws -> Object?,
         inWindow: (Object) throws -> Bool, passive: (Object, Part) throws -> Bool,
         hitFrame: (Object) throws -> CGRect?, webControlLabel: (Object) -> Object? = { _ in nil },
-        editableOwner: (Object) -> Object? = { _ in nil }
+        editableOwner: (Object) -> Object? = { _ in nil }, requiresToggleLabel: Bool = false
     ) rethrows -> Bool {
         guard let targetRole = try role(target) else { return false }
+        let toggle = targetRole == kAXCheckBoxRole || targetRole == kAXRadioButtonRole
+        if requiresToggleLabel && !toggle { return false }
         if plainClick, targetRole == kAXTextFieldRole || targetRole == kAXTextAreaRole {
             guard let partRole = try role(hit), [kAXGroupRole, kAXStaticTextRole].contains(partRole),
                 let owner = editableOwner(hit), same(owner, target)
             else { return false }
             return try passive(hit, .editorContent)
         }
-        if plainClick, targetRole == kAXCheckBoxRole || targetRole == kAXRadioButtonRole {
+        if plainClick, toggle {
             // A wrapping HTML label activates its associated control. An arbitrary
             // ancestor, or an interactive child hit inside the label, cannot.
             guard try role(hit) == kAXGroupRole, let owner = try parent(target), same(owner, hit),

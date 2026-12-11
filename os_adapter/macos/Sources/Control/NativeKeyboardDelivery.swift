@@ -172,9 +172,11 @@ import Carbon
         return false
     }
 
-    func followingLocalReceiver(_ current: NativeKeyboardRecipient.DispatchFocus) -> Self {
+    func followingLocalReceiver(_ current: NativeKeyboardRecipient.DispatchFocus, allowsAutocomplete: Bool = false)
+        -> Self
+    {
         guard case .process(var recipient) = self, recipient.localKeyboardWindow != nil,
-            recipient.expectedLocalFocus == nil else { return self }
+            recipient.expectedLocalFocus == nil || allowsAutocomplete else { return self }
         recipient.dispatchFocus = current
         return .process(recipient)
     }

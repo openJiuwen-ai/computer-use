@@ -16,6 +16,7 @@ from computer_use.interaction.read.views.capture_companions import SHARING_CONTR
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.window_parts import WindowPart
+from computer_use.native.queries import OptionalObservationBudgetExceeded
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 
@@ -49,17 +50,30 @@ def sharing_snapshot(*, ordinary=False, incomplete=False):
 
 def scenario(
     monkeypatch, *, ordinary=False, incomplete=False, parent_image=True, full=False, rootless=False,
-    related_read=True, view="tree",
+    related_read=True, view="tree", focused_sheet=False, soft_budget=False, visual_catalogue=False,
+    probe_error=None, child_pixel_error=None,
 ):
     a, child = window("A"), {**window("C", parent="A"), "kind": "dialog", "modal": False}
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child["node"] = None if rootless else snapshot.roots[0]
-    before, after = directory(a), directory(a, child)
+    if focused_sheet:
+        first = {**window("S", parent="A"), "kind": "sheet", "modal": True}
+        before, after = directory(child, a, first, focused="S"), directory(child, a, first, focused="S")
+    else:
+        first = a
+        before, after = directory(a), directory(a, child)
+    if visual_catalogue:
+        before["surfaces"] = [{**item, "node": None, "accessibility": False} for item in before["surfaces"]]
     before["observed"] = {"id": "before-image", "startedAt": 0, "completedAt": 0.5}
     after["observed"] = {"id": "after-image", "startedAt": 3, "completedAt": 4}
     controller, app, state = setup(before)
-    image = pixels(state, a) if parent_image and view != "tree" else None
-    initial = replace(parent_result(state, a, before, after), image=image)
+    if focused_sheet:
+        adopt(controller, app, before)
+        app._anchor = a["window"]
+    if soft_budget:
+        controller.transport.capabilities = ("nativeOptionalObservationBudgetV1",)
+    image = pixels(state, first) if parent_image and view != "tree" else None
+    initial = replace(parent_result(state, first, before, after), image=image)
     controller.reader.read = AsyncMock(return_value=initial)
     pipeline = InterfaceReadPipeline(controller)
     calls = []
@@ -67,9 +81,13 @@ def scenario(
     async def member(owner, item, view, **kwargs):
         calls.append((view, kwargs))
         if kwargs.get("fields") is not None:
+            if probe_error is not None:
+                raise probe_error
             return WindowPart(member_target(state, item), tree=snapshot)
+        if item["window"] == child["window"] and view != "tree" and child_pixel_error is not None:
+            raise child_pixel_error
         return WindowPart(
-            member_target(state, item), tree=None if rootless else tree(child, "Ordinary dialog"),
+            member_target(state, item), tree=None if rootless or item["node"] is None else tree(item, "Ordinary dialog"),
             image=pixels(state, item) if view != "tree" else None,
         )
 
@@ -81,7 +99,9 @@ def scenario(
 
     monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", AsyncMock(side_effect=refresh))
     related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),)) if related_read else None
-    result = asyncio.run(pipeline.collect_resolved(app, view, full, None, before, None, None, related))
+    result = asyncio.run(pipeline.collect_resolved(
+        app, view, full, None, before, None, None, related, explicit_window=focused_sheet,
+    ))
     return controller, app, state, child, pipeline, result, calls
 
 
@@ -107,6 +127,58 @@ def test_recorded_sharing_status_uses_one_small_tree_and_retains_parent_pixels(m
     assert child["window"] in state.members and any(key == "C" for key in state.windows.values())
     assert controller.interfaces.windows.reference("session", "application", WindowIdentity.of(child)) is not None
     assert not metadata["partial"]
+
+
+@pytest.mark.parametrize("view", ["image", "both"])
+@pytest.mark.parametrize("case", ["sharing", "ordinary", "older_driver"])
+def test_focused_sheet_keeps_its_pixels_when_classifying_a_sibling(monkeypatch, view, case):
+    _, _, _, _, _, result, calls = scenario(
+        monkeypatch, focused_sheet=True, soft_budget=case != "older_driver", ordinary=case == "ordinary",
+        related_read=False, view=view,
+    )
+
+    covered = {row["window"]: row for row in observation_data(result)["window_coverage"]}
+    assert "image" in covered["S"]["included"]
+    probes = sum(options.get("max_nodes") == 8 for _, options in calls)
+    if case == "sharing":
+        assert probes == 1
+        assert "Capture status (system sharing indicator" in result.text
+        assert covered["C"]["requested"] == ("tree",)
+        assert covered["C"]["captured"] == ("tree",)
+    else:
+        assert "Capture status (system sharing indicator" not in result.text
+        assert "image" in covered["C"]["included"]
+    assert probes <= (case != "older_driver")
+
+
+def test_focused_sheet_survives_optional_sibling_probe_timeout(monkeypatch):
+    _, _, _, _, _, result, calls = scenario(
+        monkeypatch, focused_sheet=True, soft_budget=True, related_read=False, view="image",
+        probe_error=OptionalObservationBudgetExceeded("classification expired"),
+        child_pixel_error=TimeoutError("sibling image would block"),
+    )
+    coverage = {row["window"]: row for row in observation_data(result)["window_coverage"]}
+    assert "image" in coverage["S"]["included"]
+    assert coverage["C"]["attempted"] == ()
+    assert sum(view == "tree" and options.get("max_nodes") == 8 for view, options in calls) == 1
+
+
+@pytest.mark.parametrize("case", ["sharing", "ordinary", "still_rootless"])
+def test_image_catalogue_enriches_a_sibling_of_the_captured_sheet(monkeypatch, case):
+    _, _, _, _, _, result, calls = scenario(
+        monkeypatch, focused_sheet=True, soft_budget=True, ordinary=case == "ordinary",
+        rootless=case == "still_rootless", related_read=False, view="image", visual_catalogue=True,
+    )
+
+    covered = {row["window"]: row for row in observation_data(result)["window_coverage"]}
+    assert "image" in covered["S"]["included"]
+    assert sum(options.get("max_nodes") == 8 for _, options in calls) == (case != "still_rootless")
+    if case == "sharing":
+        assert "Capture status (system sharing indicator" in result.text
+        assert covered["C"]["included"] == ("tree",)
+    else:
+        assert "Capture status (system sharing indicator" not in result.text
+        assert "image" in covered["C"]["included"]
 
 
 @pytest.mark.parametrize("case", ["ordinary", "incomplete", "no_parent_pixels", "explicit_full", "rootless"])

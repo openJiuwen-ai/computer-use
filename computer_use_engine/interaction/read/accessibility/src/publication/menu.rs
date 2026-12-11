@@ -402,6 +402,11 @@ pub(crate) fn sharing_control_signature<'a>(
             continue;
         };
         let relative = &path[2..];
+        // A full AX read may skip range coordinates on this nontext control.
+        // Actual text and missing selected-text evidence are checked above.
+        let selection_range_skipped = relative.len() == 2
+            && path_starts(relative, &["text", "selections"])
+            && text(issue, "state") == Some("not_read");
         if relative.is_empty()
             || required.iter().any(|required| {
                 relative
@@ -413,6 +418,7 @@ pub(crate) fn sharing_control_signature<'a>(
                 .as_str()
                 .is_some_and(|field| PAYLOAD.contains(&field))
                 && !absent(issue)
+                && !selection_range_skipped
         {
             return None;
         }

@@ -25,12 +25,13 @@ import ApplicationServices
                 throw DriverError("the selected native action does not implement the requested click", code: .invalidRequest)
             }
         }
-        if op.requiresRevealedLeafHit(command.target, within: contract.within) {
+        let continuesReveal = op.requiresRevealedLeafHit(command.target, within: contract.within)
+        if continuesReveal {
             guard case .pointer(.click) = contract.unit, resolved.binding.node != nil,
                 contract.actuator == nil, contract.receiver == nil, !command.foreground,
                 NativeClickClippedLeaf.permitsContinuation(offer)
             else {
-                throw DriverError("the revealed element requires a ready exact click", code: .inputUnavailable)
+                throw DriverError("the revealed element requires a confirmed original control hit", code: .inputUnavailable)
             }
         }
         let target: NativeClickTarget, pointer: NativePointerIntent?
@@ -116,6 +117,7 @@ import ApplicationServices
                         exactElementHit: offer.requiresExactElementHit)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 unit.singleLeftClick = op.request.isPlainAddressedClick
+                if offer.clippedLeaf != nil || continuesReveal { unit = unit.requiringRevealedControlHit() }
                 unit.requiresPassiveCellMember = offer.requiresPassiveCellMember
                 unit.textGroupPoint = offer.textGroupPoint
                 unit.interiorCandidate = offer.interiorCandidate

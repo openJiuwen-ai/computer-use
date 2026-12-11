@@ -64,16 +64,19 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
              stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
              probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True,
              probe_wait=None, child_pixel_error=None, probe_transition=None, probe_gap=None, wrong_node=False,
-             refresh_error=None):
+             refresh_error=None, visual_failure=None, child_pixel_budgets=None):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
     if missing_parent:
         child.update(parent=None, parentState="unknown")
     source_child = {**child, "node": None, "accessibility": False} if visual_only else child
+    if visual_failure is not None:
+        source_child = {**source_child, "kind": "window", "modal": None, "node": None, "accessibility": False}
     catalog = {"kind": "surfaces", "platform": "macos", "session": "session", "application": "application",
                    "observed": {"id": "directory", "startedAt": 1, "completedAt": 2}, "surfaces": [a, source_child],
-                   "focusedWindow": focused, "rootDiscoveryComplete": True, "stopReasons": [], "endedWindows": [],
+                   "focusedWindow": focused, "rootDiscoveryComplete": visual_failure is None,
+                   "stopReasons": [], "endedWindows": [],
                    "provider": {"status": "notRequested", "attribute": None, "writeStatus": None}}
     state = SimpleNamespace(directory=catalog, members={w["window"]: w for w in catalog["surfaces"]}, anchor=None)
     ui = SimpleNamespace(_instance=state, _anchor="C" if explicit_child else "A", _strict_window=False)
@@ -141,8 +144,12 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
             if wrong_node:
                 target = replace(target, node="old:node")
             return WindowPart(target, tree=snapshot, gaps=(probe_gap,) if probe_gap else ())
-        if requested != "tree" and child_pixel_error is not None:
-            raise child_pixel_error
+        if requested != "tree":
+            if child_pixel_budgets is not None:
+                with port.calls.claim(30000) as remaining:
+                    child_pixel_budgets.append(remaining())
+            if child_pixel_error is not None:
+                raise child_pixel_error
         return WindowPart(target, tree=snapshot if requested != "image" else None,
                           image=image(item) if requested != "tree" else None)
 
@@ -159,7 +166,10 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                                      lease.remaining())
         if refresh_delay:
             await delayed_query(refresh_delay)
-        upgraded = {**catalog, "surfaces": [a, child]}
+        upgraded = (
+            catalog if visual_failure == "unavailable"
+            else {**catalog, "surfaces": [a, child], "rootDiscoveryComplete": True}
+        )
         if transition == "modal":
             child["modal"] = True
         elif transition == "focused":
@@ -179,6 +189,47 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     batch = asyncio.run(collect_window_batch(reader, ui, request, catalog, None, WindowSource, started=time.monotonic()))
     assert remaining_observation_budget_ms() is None
     return batch, calls, remembered, child
+
+
+@pytest.mark.parametrize(("visual_failure", "ordinary", "expected"), [
+    ("recovers", False, [("A", "image"), ("C", "tree")]),
+    ("recovers", True, [("A", "image"), ("C", "tree"), ("C", "image")]),
+    ("unavailable", True, [("A", "image"), ("C", "image")]),
+])
+def test_incomplete_visual_catalogue_keeps_captured_parent(monkeypatch, visual_failure, ordinary, expected):
+    batch, calls, _, child = scenario(monkeypatch, view="image", visual_failure=visual_failure, ordinary=ordinary)
+    assert [call[:2] for call in calls] == expected
+    assert batch.parts[0].image is not None
+    companion = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert (companion.image is not None) is ordinary
+    assert (companion.capture_status is not None) is (not ordinary)
+
+
+@pytest.mark.parametrize("show_image", [True, False])
+def test_missing_ax_child_gets_one_bounded_pixel_read(monkeypatch, show_image):
+    remaining = []
+    error = None if show_image else TimeoutError("child image ran out of observation time")
+    batch, calls, _, child = scenario(
+        monkeypatch, view="image", visual_failure="unavailable", ordinary=True,
+        child_pixel_error=error, child_pixel_budgets=remaining,
+    )
+    assert [call[:2] for call in calls] == [("A", "image"), ("C", "image")]
+    (budget,) = remaining
+    assert 0 < budget <= 600
+    assert batch.parts[0].image is not None
+    companion = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    assert (companion.image is not None) is show_image
+    if not show_image:
+        (gap,) = companion.gaps
+        assert gap.component == "image" and gap.code == "observation_incomplete"
+        assert "child image ran out of observation time" in gap.detail
+
+
+def test_incomplete_visual_catalogue_retains_explicit_child_pixels(monkeypatch):
+    batch, calls, _, child = scenario(monkeypatch, view="image", visual_failure="unavailable", explicit_child=True)
+    assert [call[:2] for call in calls] == [("C", "image")]
+    assert batch.parts[0].identity == WindowIdentity.of(child)
+    assert batch.parts[0].image is not None
 
 
 def test_exhausted_optional_child_never_starts_its_blocking_pixel_capture(monkeypatch):
@@ -316,9 +367,8 @@ def test_recorded_system_child_keeps_tree_and_parent_pixels_without_child_captur
     identity = WindowIdentity.of(child)
     assert batch.plan.requested[identity] == batch.plan.attempted[identity] == frozenset({"tree"})
     assert child["window"] in batch.scope.members
-    coverage = {row["window"]: row for row in batch.plan.coverage(
-        batch.scope.directory, batch.parts, included_images=("A",), included_trees=(identity,),
-    )}
+    rows = batch.plan.coverage(batch.scope.directory, batch.parts, included_images=("A",), included_trees=(identity,))
+    coverage = {row["window"]: row for row in rows}
     assert coverage["C"]["captured"] == coverage["C"]["included"] == ("tree",)
     assert coverage["C"]["missing"] == ()
     # A later catalogue recheck must not reschedule the omitted pixels.

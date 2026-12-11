@@ -72,7 +72,7 @@ class Computer:
     def document(topic: Literal["compile"]) -> str: ...
     # Discover application IDs, names and running state; print the returned list.
     def list_apps(self) -> list[AppInfo]: ...
-    # macOS: visible-window metadata across matching instances, without reading window contents.
+    # macOS: visible-window metadata across exact display-name matches, or for a unique declared app alias.
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
 
     # Select by application reference or name/path/bundle selector; first App.read may launch an installed app.
@@ -351,6 +351,8 @@ the specifically named native action instead of an ordinary click.
 Reads and action observations display automatically, as do receipts. A batch keeps
 every receipt and the latest automatic observation per scope; explicit reads remain
 in call order. Use print for other values and print_image(png_bytes) for custom PNGs.
+If the response defers an image, use the shown print_image call to retrieve that
+captured frame when you need its evidence. The completed actions' receipts still apply.
 Direct Computer input on current macOS, Windows and X11/XTEST drivers returns a receipt.
 Read when the next decision needs a new observation.
 Windows ordinary App/Element input includes fresh screenshots with its automatic

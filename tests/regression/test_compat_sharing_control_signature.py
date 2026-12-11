@@ -96,6 +96,21 @@ def test_narrow_sharing_control_facts_establish_identity_without_geometry(native
     assert renamed.sharing_control_signature(ROOT) == (ROOT, BUTTON)
 
 
+@pytest.mark.parametrize(("range_state", "expected"), [
+    ("not_read", (ROOT, BUTTON)),
+    ("timeout", None),
+])
+def test_optional_selection_range_does_not_hide_proved_sharing_control(native_read, raw_capture, range_state, expected):
+    button = raw_capture["nodes"][1]
+    button["properties"].append({
+        **property_row("AXSelectedTextRange", None),
+        "state": range_state,
+        "read": {"complete": False, "issues": [{"reason": range_state}]},
+    })
+    capture = open_capture(native_read, raw_capture)
+    assert capture.sharing_control_signature(ROOT) == expected
+
+
 def test_multiple_roots_do_not_establish_a_sharing_control(native_read, raw_capture):
     raw_capture["roots"].append(BUTTON)
     assert open_capture(native_read, raw_capture).sharing_control_signature(ROOT) is None
