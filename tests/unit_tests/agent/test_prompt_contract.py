@@ -51,7 +51,7 @@ RUN_SPECIFIC = [
     "I need help with my ridI",
 ]
 
-BUDGET = 12000
+BUDGET = 10000
 
 
 @pytest.mark.parametrize("opener", PARAGRAPH_OPENERS)
