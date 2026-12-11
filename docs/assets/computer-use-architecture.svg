@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="780" viewBox="0 0 1600 780" role="img" aria-labelledby="title desc">
 <title id="title">Computer Use architecture</title>
-<desc id="desc">Your Agent and DeepAgent connect through MCP to the Python SDK. Python apps call the SDK directly. The SDK exposes Computer, App and Element, then uses native macOS, Windows and Linux drivers to operate desktop applications.</desc>
+<desc id="desc">Your Agent and DeepAgent connect through MCP to ComputerUseEngine. Python apps call ComputerUseEngine directly. ComputerUseEngine exposes Computer, App and Element, then uses native macOS, Windows and Linux drivers to operate desktop applications.</desc>
 <rect x="0" y="0" width="1600" height="780" rx="0" fill="#faf8f1" stroke="none" stroke-width="0"/>
 <circle cx="24" cy="112" r="1" fill="#e6e5dc" stroke="none" stroke-width="2"/>
 <circle cx="24" cy="144" r="1" fill="#e6e5dc" stroke="none" stroke-width="2"/>
@@ -1049,7 +1049,7 @@
 <polyline points="46,84 1554,84" fill="none" stroke="#deded4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="48" y="139" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">AGENTS &amp; CODE</text>
 <text x="355" y="235" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">MCP</text>
-<text x="590" y="150" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">SDK</text>
+<text x="590" y="150" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">ENGINE</text>
 <text x="1000" y="214" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">PLATFORM</text>
 <text x="1286" y="140" fill="#66727b" font-family="Arial, sans-serif" font-size="20" font-weight="700" text-anchor="start">DESKTOP APPS</text>
 <polyline points="293,245 324,245 324,323 355,323" fill="none" stroke="#238c80" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1070,7 +1070,7 @@
 <polygon points="1290,587 1277.0,580.0 1277.0,594.0" fill="#238c80" stroke="none" stroke-width="2"/>
 <polyline points="293,662 551,662 551,555 760,555 760,525" fill="none" stroke="#4d72c6" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
 <polygon points="760,525 753.0,538.0 767.0,538.0" fill="#4d72c6" stroke="none" stroke-width="2"/>
-<text x="361" y="640" fill="#4d72c6" font-family="Arial, sans-serif" font-size="23" font-weight="700" text-anchor="start">direct SDK</text>
+<text x="361" y="640" fill="#4d72c6" font-family="Arial, sans-serif" font-size="23" font-weight="700" text-anchor="start">direct call</text>
 <rect x="53" y="184" width="245" height="130" rx="16" fill="#e4e3dc" stroke="none" stroke-width="0"/>
 <rect x="48" y="178" width="245" height="130" rx="16" fill="#e9f3ec" stroke="#243341" stroke-width="3"/>
 <rect x="77.3" y="226.0" width="4.1499999999999995" height="4.1499999999999995" rx="0" fill="#238c80" stroke="none" stroke-width="0"/>
@@ -1183,10 +1183,10 @@
 <rect x="590" y="195" width="340" height="330" rx="18" fill="#ffffff" stroke="#243341" stroke-width="3"/>
 <rect x="592" y="197" width="336" height="66" rx="16" fill="#d9e9f7" stroke="none" stroke-width="0"/>
 <polyline points="591,264 929,264" fill="none" stroke="#243341" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<text x="615" y="240" fill="#243341" font-family="Arial, sans-serif" font-size="31" font-weight="700" text-anchor="start">Python SDK</text>
-<rect x="875" y="214" width="31" height="28" rx="4" fill="#4d72c6" stroke="none" stroke-width="0"/>
-<polyline points="881,220 887,227 881,234" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<polyline points="892,234 900,234" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="615" y="240" fill="#243341" font-family="Arial, sans-serif" font-size="28" font-weight="700" text-anchor="start">ComputerUseEngine</text>
+<rect x="875" y="270" width="31" height="28" rx="4" fill="#4d72c6" stroke="none" stroke-width="0"/>
+<polyline points="881,276 887,283 881,290" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<polyline points="892,290 900,290" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 <text x="614" y="291" fill="#66727b" font-family="Menlo, monospace" font-size="20" font-weight="400" text-anchor="start">computer_use_engine</text>
 <rect x="614" y="308" width="292" height="57" rx="8" fill="#eef4fb" stroke="#243341" stroke-width="2"/>
 <rect x="644" y="378" width="262" height="57" rx="8" fill="#eef6ed" stroke="#243341" stroke-width="2"/>

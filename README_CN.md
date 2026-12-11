@@ -2,7 +2,10 @@
 
 # Computer Use
 
-openJiuwen 的跨平台电脑操作 SDK 与智能体，支持读取应用界面、派发输入并返回操作结果。
+**Your agent has a plan. Give it a desktop.**
+
+openJiuwen 的跨平台桌面好帮手。<br>
+读取真实界面，操作桌面应用，把执行结果交回 Agent。
 
 [English](README.md) · 简体中文
 
@@ -10,7 +13,7 @@ openJiuwen 的跨平台电脑操作 SDK 与智能体，支持读取应用界面�
 <img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python" />
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platform" />
 
-[MCP 接入](docs/mcp.md) · [DeepAgent](docs/deepagent.md) · [SDK 接口](computer_use_engine/__init__.pyi)
+[MCP 接入](docs/mcp.md) · [DeepAgent](docs/deepagent.md) · [ComputerUseEngine 接口](computer_use_engine/__init__.pyi)
 
 </div>
 
@@ -25,15 +28,15 @@ openJiuwen 的跨平台电脑操作 SDK 与智能体，支持读取应用界面�
 
 ## 接入方式
 
-Computer Use 为 Agent 提供 `Computer → App → Element` 接口：读取应用与窗口、结合无障碍树和截图定位目标、执行操作，再读取结果。模型负责理解任务和判断是否完成；SDK 负责目标解析、输入派发与操作回执。
+Computer Use 为 Agent 提供 `Computer → App → Element` 接口：读取应用与窗口、结合无障碍树和截图定位目标、执行操作，再读取结果。模型负责理解任务和判断是否完成；ComputerUseEngine 负责目标解析、输入派发与操作回执。
 
 | 你的起点 | 接入方式 | 从这里开始 |
 | --- | --- | --- |
 | 已有支持 MCP 的 Agent | MCP 提供 `computer_use(title, code)`，Python 变量跨调用保留 | [MCP 接入指南](docs/mcp.md) |
-| 想直接控制观察和操作流程 | 同步 Python SDK，可与自己的模型、应用或脚本组合 | [SDK 使用参考](docs/mcp.md#python-sdk) |
+| 想直接控制观察和操作流程 | ComputerUseEngine 的同步 Python 接口，可与自己的模型、应用或脚本组合 | [ComputerUseEngine 使用参考](docs/mcp.md#python-sdk) |
 | 使用 openJiuwen 构建应用 | DeepAgent 提供 `invoke()`、`stream()` 和 `Runner` 接入 | [DeepAgent 接入指南](docs/deepagent.md) |
 
-### Python SDK 示例
+### ComputerUseEngine 示例
 
 选一个应用，读取界面，按观察中的编号点击，再检查变化。完成下方安装后，可将示例保存为 `try_desktop.py`，运行 `uv run --python 3.12 --no-sync python try_desktop.py`：
 
@@ -53,11 +56,11 @@ with Computer() as computer:
     print(app.read().text)
 ```
 
-SDK 调用同步返回。需要图像时使用 `app.read(view="both")`；在 MCP 中，文字、图片和动作回执会交付给 Agent。游戏与自绘画布可结合截图和坐标输入，参见[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
+ComputerUseEngine 调用同步返回。需要图像时使用 `app.read(view="both")`；在 MCP 中，文字、图片和动作回执会交付给 Agent。游戏与自绘画布可结合截图和坐标输入，参见[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
 
 ## 快速开始
 
-在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[源码构建指南](docs/build-from-source.md)准备对应平台的工具链与系统依赖，再安装 MCP 与 SDK：
+在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[源码构建指南](docs/build-from-source.md)准备对应平台的工具链与系统依赖，再安装 MCP 与 ComputerUseEngine：
 
 ```bash
 git clone https://gitcode.com/openJiuwen/computer-use.git
@@ -84,7 +87,7 @@ uv run --python 3.12 --no-sync computer-use-permissions
 | Windows | Windows 10 1903 / Build 18362+ 或 Windows 11，x64；需要 .NET Framework 4.8 或 4.8.1。 |
 | Linux | glibc，x86_64 或 ARM64；需要 PyGObject、AT-SPI 2、图形会话的 D-Bus，以及 X11 / xkbcommon。截图与模拟键鼠需要 X11；Wayland 可读取应用的无障碍树并执行应用暴露的无障碍动作。 |
 
-SDK / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
+ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
 
 </details>
 
@@ -96,17 +99,17 @@ SDK / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。L
 | 目标输入 | 应用、窗口与元素范围；macOS 的 App / Element 操作优先使用后台或定向路线，显式 Computer 输入走全局路线。 |
 | 拖动反馈 | `begin_drag()` 持按，`move_and_observe()` 获取新图，调整后 `release()`。见[拖动与视觉反馈](docs/mcp.md#拖动与视觉反馈)。 |
 | 回执与观察 | 保留动作回执与写后观察，区分“已经派发”和“结果已确认”；日志写入 `~/.computer-use/logs`。 |
-| 应用方法复用 | 在 SDK 会话中调用 `computer.document("compile")`，了解如何发现、编写、验证与发布可复用的应用方法。 |
+| 应用方法复用 | 在 ComputerUseEngine 会话中调用 `computer.document("compile")`，了解如何发现、编写、验证与发布可复用的应用方法。 |
 
 桌面操作的基本循环是 **观察 → 操作 → 再观察**。应用的控件机制与平台能力不同，实际效果由后续观察核对。
 
 ## 项目结构
 
-![架构：外部 Agent 与 DeepAgent 经 MCP 调用 SDK，Python 应用直接调用 SDK，原生平台驱动操作桌面应用。](docs/assets/computer-use-architecture.png)
+![架构：外部 Agent 与 DeepAgent 经 MCP 调用 ComputerUseEngine，Python 应用直接调用 ComputerUseEngine，原生平台驱动操作桌面应用。](docs/assets/computer-use-architecture.png)
 
 | 目录 | 职责 |
 | --- | --- |
-| [`computer_use_engine/`](computer_use_engine) | 公共 SDK、观察、目标解析与操作执行 |
+| [`computer_use_engine/`](computer_use_engine) | ComputerUseEngine：界面观察、目标解析与操作执行 |
 | [`os_adapter/`](os_adapter) | 各平台的原生驱动与资源 |
 | [`interface_adapter/mcp/`](interface_adapter/mcp) | MCP 工具、持久 Python 会话与结果交付 |
 | [`computer_use_agent/`](computer_use_agent) | DeepAgent 组装、模型配置与 CLI |
@@ -114,7 +117,7 @@ SDK / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。L
 
 ## 文档
 
-[构建与安装](docs/build-from-source.md) · [MCP](docs/mcp.md) · [DeepAgent](docs/deepagent.md) · [SDK 接口](computer_use_engine/__init__.pyi) · [开发打包](PACKAGING.md)
+[构建与安装](docs/build-from-source.md) · [MCP](docs/mcp.md) · [DeepAgent](docs/deepagent.md) · [ComputerUseEngine 接口](computer_use_engine/__init__.pyi) · [开发打包](PACKAGING.md)
 
 ## 参与贡献
 
