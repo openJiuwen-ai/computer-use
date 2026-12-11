@@ -2,7 +2,7 @@
 
 **Computer Use · openJiuwen**
 
-<h1>Your agent has a plan.<br>Give it a desktop.</h1>
+<h1>Your agent has a plan.<br> Give it a desktop.</h1>
 
 openJiuwen 的跨平台桌面好帮手。<br>
 看清界面，动手操作，再确认结果。

@@ -2,7 +2,7 @@
 
 **Computer Use · openJiuwen**
 
-<h1>Your agent has a plan.<br>Give it a desktop.</h1>
+<h1>Your agent has a plan.<br> Give it a desktop.</h1>
 
 openJiuwen's cross-platform desktop companion.<br>
 Read the screen. Use the app. Check the result.
