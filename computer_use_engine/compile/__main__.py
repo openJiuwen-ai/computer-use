@@ -5,8 +5,10 @@
 import argparse
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
+from computer_use.session.results import display_read_results, print_read_result
 from computer_use.skills import compile_skill_directory
 
 from .store import ExperienceLibrary
@@ -57,7 +59,9 @@ def cli(output=None):
     """Write the command result as one line for the calling shell or host."""
     stream = sys.stdout if output is None else output
     try:
-        stream.write(f"{main()}\n")
+        with display_read_results(partial(print_read_result, file=sys.stderr)):
+            result = main()
+        stream.write(f"{result}\n")
     except Exception as failure:  # noqa: BLE001 - CLI returns a concise diagnostic, including the recorded input state
         sys.exit("\n".join([f"{type(failure).__name__}: {failure}", *getattr(failure, "__notes__", ())]))
 

@@ -12,7 +12,6 @@ import io
 import json
 import logging
 import os
-import pprint
 import signal
 import sys
 from collections import deque
@@ -49,7 +48,6 @@ from computer_use.identity import Record, WeakIdentityMap
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
-from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import observation_delivered
 from computer_use.session.observation import (
     CapturedObservationText,
@@ -67,6 +65,7 @@ from computer_use.session.operations import (
     application_activity_scope,
     current_operation_budget,
 )
+from computer_use.session.results import display_read_results, is_text_page, read_value_text
 from computer_use.types import DragFeedback
 
 from .drag_presentation import drag_result_record
@@ -122,7 +121,6 @@ class Runtime:
         self.closed = False
         self._next_captured_observation = 0
         self._captured_observations = deque()
-        self._text_page_labels = WeakIdentityMap()
         require_image_delivery()
         set_execution_guard(self.guard)
         handler = self.diagnostic
@@ -254,6 +252,8 @@ class Runtime:
                 if entry["kind"] == "block":
                     reserved -= text_cost(entry)
                     run["output"].append(dict(entry["block"]), entry["merge"])
+                elif entry["kind"] == "read":
+                    run["output"].append_read(entry["text"])
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"])
                 else:
@@ -289,7 +289,7 @@ class Runtime:
         namespace[name] = state
         self._captured_observations.append((name, state))
         return message + (
-            f"\npage = {name}.read_details()\nprint(page)"
+            f"\npage = {name}.read_details()  # Automatically prints the captured page."
             f"\nContinue with {name}.read_details(cursor=page.next) when page.next is set."
         )
 
@@ -352,9 +352,30 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        ref = source.get("ref")
-        label = "Captured text." if ref is None else f"Captured text from element {ref}."
-        self._text_page_labels.set(page, label)
+
+    def read_result(self, value):
+        # Observation and drag events already carry their images and delivery context.
+        # Formatting the returned observation here would materialize its full accessibility tree.
+        if isinstance(value, (LazyObservation, DragFeedback)):
+            return
+        if not self.executor.is_owner:
+            self.executor.call(self.read_result, value)
+            return
+        run = _runs.get()
+        if run is None or not run["active"]:
+            return
+        if any(original is value for original, _ in run["dragResults"]):
+            return
+        self.flush_observations(run)
+        text = read_value_text(value)
+        preview = run["output"].append_read(text)
+        if preview is not None:
+            run["outputEntries"].append({"kind": "read", "text": preview})
+            self.send({"output": {"type": "text", "text": preview}, "readResult": True, "executionId": run["id"]})
+        if preview is text:
+            run["readResults"][id(value)] = (value, text)
+        else:
+            run["lastOmittedRead"] = (value, text)
 
     def observation(self, event):
         if not self.executor.is_owner:
@@ -592,15 +613,18 @@ class Runtime:
         if file is not None and file not in (sys.stdout, sys.stderr):
             _original_print(*values, sep=sep, end=end, file=file, flush=flush)
             return
+        if len(values) == 1 and end in (None, "\n"):
+            value = values[0]
+            displayed = run["readResults"].get(id(value), run["lastOmittedRead"])
+            # Retain identity for this call, but allow an edited app list to be printed.
+            if displayed is not None and displayed[0] is value and read_value_text(value) == displayed[1]:
+                return
         ordinary = []
 
         def emit_ordinary():
             if not ordinary:
                 return
-            text = (" " if sep is None else sep).join(
-                value if isinstance(value, str) else pprint.pformat(value, depth=6, sort_dicts=False)
-                for value in ordinary
-            )
+            text = (" " if sep is None else sep).join(read_value_text(value) for value in ordinary)
             if end not in (None, "\n"):
                 text += end
             self.emit(dict(type="text", text=text), True)
@@ -618,15 +642,9 @@ class Runtime:
                     self.drag_result(feedback, error=value)
                 ordinary.append(failure_text(value))
                 continue
-            label = self._text_page_labels.get(value)
-            if label is not None or isinstance(value, CapturedDetailPage):
+            if is_text_page(value):
                 self.flush_observations(run)
-                text = value.text or "Empty text."
-                if label is not None:
-                    text = f"{label}\n{text}"
-                if value.next is not None:
-                    text += f"\nNext cursor: {value.next!r}"
-                ordinary.append(text)
+                ordinary.append(value)
                 continue
             receipt = result_receipt(value)
             if receipt is not None:
@@ -852,7 +870,7 @@ class Runtime:
         run["active"] = False
         run["phase"] = "finished"
         result = dict(
-            content=run["output"].content.copy(),
+            content=run["output"].with_reads().copy(),
             _meta={"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
         )
         if run["dragResults"]:
@@ -963,7 +981,11 @@ class Runtime:
             return trace
 
         previous = sys.gettrace()
-        with execution_scope(self.executor, cancellation), lookup_continuation_scope():
+        with (
+            execution_scope(self.executor, cancellation),
+            lookup_continuation_scope(),
+            display_read_results(self.read_result),
+        ):
             sys.settrace(trace)
             try:
                 run["evaluationStarted"] = True
@@ -1040,6 +1062,8 @@ class Runtime:
             observationLogs=deque(),
             actions=ActionPresentation(),
             dragResults=[],
+            readResults={},
+            lastOmittedRead=None,
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},

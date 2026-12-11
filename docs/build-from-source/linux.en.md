@@ -71,11 +71,11 @@ Open a terminal in the logged-in, unlocked graphical desktop and enter the runti
 .venv/bin/computer-use-permissions
 ```
 
-Open an app with a window. The first command lists running apps. Replace `APP_ID` in the second with an ID from the list. Expect controls or text from the actual window.
+Open an app with a window. The first command prints the application list. Replace `APP_ID` in the second with the ID of a running app from the list. Expect controls or text from the actual window.
 
 ```sh
-.venv/bin/python -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.venv/bin/python -c "from computer_use import Computer; print(Computer().app('APP_ID').read(view='tree').text)"
+.venv/bin/python -c "from computer_use import Computer; Computer().list_apps()"
+.venv/bin/python -c "from computer_use import Computer; Computer().app('APP_ID').read(view='tree')"
 ```
 
 X11 sessions support screenshots and simulated mouse and keyboard input. To check capture, change `view='tree'` to `view='both'` and inspect `screenshot` on the result. On Wayland, the SDK can use the accessibility trees and actions exposed by apps. A `"ready":true` status confirms the desktop resources required for observation.

@@ -70,11 +70,11 @@ uv pip install --python .venv "$wheel"
 2. 如果列表里没有该应用，将引导里的 App 拖入列表。拖拽不可用时，点「复制应用路径」，在系统设置里点击「＋」，按 ⇧⌘G 粘贴路径并打开，再开启开关。
 3. 如果 macOS 要求退出并重开应用，按系统提示操作，再运行一次权限检查。
 
-打开一个有窗口的应用，例如计算器。先列出运行中的应用，再用输出中的应用 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字，以及非零截图字节数。
+打开一个有窗口的应用，例如计算器。第一条命令会打印应用列表，从中选一个正在运行的应用，用它的 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字，以及非零截图字节数。
 
 ```sh
-.venv/bin/python -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.venv/bin/python -c "from computer_use import Computer; o = Computer().app('APP_ID').read(view='both'); print(o.text); print(len(o.screenshot or b''))"
+.venv/bin/python -c "from computer_use import Computer; Computer().list_apps()"
+.venv/bin/python -c "from computer_use import Computer; Computer().app('APP_ID').read(view='both')"
 ```
 
 ## 常见故障

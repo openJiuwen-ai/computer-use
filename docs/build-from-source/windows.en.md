@@ -58,11 +58,11 @@ Open PowerShell in the target user's logged-in, unlocked desktop, and enter the 
 .\.venv\Scripts\computer-use-permissions.exe
 ```
 
-Open an app with a window, such as Notepad. The first command lists running apps. Replace `APP_ID` in the second with an ID from the list. Expect controls or text from the window and a nonzero screenshot byte count.
+Open an app with a window, such as Notepad. The first command prints the application list. Replace `APP_ID` in the second with the ID of a running app from the list. Expect controls or text from the window and a nonzero screenshot byte count.
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.\.venv\Scripts\python.exe -c "from computer_use import Computer; o = Computer().app('APP_ID').read(view='both'); print(o.text); print(len(o.screenshot or b''))"
+.\.venv\Scripts\python.exe -c "from computer_use import Computer; Computer().list_apps()"
+.\.venv\Scripts\python.exe -c "from computer_use import Computer; Computer().app('APP_ID').read(view='both')"
 ```
 
 To recognize screenshot text with `app.read(visual="auto")`, install the OCR feature for the desired language under Settings → Time & language → Language & region → Language features.
