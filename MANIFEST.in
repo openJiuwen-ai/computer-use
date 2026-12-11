@@ -5,6 +5,10 @@ recursive-include docs *.md
 recursive-include scripts/cloud_build *.py
 include os_adapter/macos/Package.swift
 include os_adapter/macos/Resources/AppIcon.icns
+include os_adapter/macos/ScreenSharingConnector/Package.swift os_adapter/macos/ScreenSharingConnector/build.sh os_adapter/macos/ScreenSharingConnector/README.md
+recursive-include os_adapter/macos/ScreenSharingConnector/Sources *.swift *.c *.h
+recursive-include os_adapter/macos/ScreenSharingConnector/Resources *.plist *.png
+recursive-include os_adapter/macos/ScreenSharingConnector/Tests *.swift *.py
 include os_adapter/linux/pyproject.toml os_adapter/linux/requirements.lock
 recursive-include os_adapter/macos/Sources *.swift *.m *.h
 recursive-include os_adapter/macos/Tests *.swift

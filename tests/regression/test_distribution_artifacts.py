@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -100,6 +101,30 @@ def engine_archive(root, directory, target, python_tag):
     output = directory / (sdk_native.artifact_name(root, target, python_tag) + ".zip")
     sdk_native.write_archive(root, build, extension, output)
     return output
+
+
+def test_sdist_ships_standalone_screen_sharing_connector(checkout, tmp_path):
+    pytest.importorskip("build.__main__")
+    subprocess.run(
+        [sys.executable, "-m", "build", "--sdist", "--no-isolation", "--outdir", str(tmp_path)],
+        cwd=checkout,
+        check=True,
+    )
+    (sdist,) = tmp_path.glob("*.tar.gz")
+    root = sdist.name.removesuffix(".tar.gz")
+    connector = Path("os_adapter/macos/ScreenSharingConnector")
+    sources = [connector / name for name in ("Package.swift", "build.sh", "README.md")]
+    for directory in ("Sources", "Resources", "Tests"):
+        sources.extend(
+            path.relative_to(checkout)
+            for path in (checkout / connector / directory).rglob("*")
+            if path.is_file() and path.suffix in {".swift", ".h", ".c", ".plist", ".png", ".py"}
+        )
+    with tarfile.open(sdist) as archive:
+        for path in sources:
+            with archive.extractfile(f"{root}/{path.as_posix()}") as stream:
+                assert stream.read() == (checkout / path).read_bytes()
+        assert archive.getmember(f"{root}/{connector.as_posix()}/build.sh").mode & stat.S_IXUSR
 
 
 def test_native_fingerprint_tracks_pointer_build_inputs(checkout):
