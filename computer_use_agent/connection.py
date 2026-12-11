@@ -131,8 +131,16 @@ class McpConnection:
             # Windows environment names are case-insensitive. An explicit
             # override owns this key regardless of its spelling.
             desktop_keys += ("ProgramData",)
+        # Runtime knobs such as COMPUTER_USE_EXEC_TIMEOUT_MS configure the server
+        # process itself, but stdio's default environment only carries OS basics,
+        # so an exported knob would never reach the server. Explicit config.env
+        # still wins over the inherited value.
+        inherited_knobs = {
+            key: value for key, value in os.environ.items() if key.startswith("COMPUTER_USE_")
+        }
         environment = {
             **get_default_environment(),
+            **inherited_knobs,
             **{key: os.environ[key] for key in desktop_keys if key in os.environ},
             **self.config.env,
         }

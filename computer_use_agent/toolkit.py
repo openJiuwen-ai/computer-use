@@ -19,6 +19,7 @@ from openjiuwen.core.runner.runner import Runner
 from .activity import DesktopPause, build_idle_probe
 from .config import AgentConfig
 from .connection import McpConnection
+from .outcome import annotate_result
 from .prompt import system_prompt
 from .routing import (
     GUI_FALLBACK_ID,
@@ -314,7 +315,8 @@ class ComputerUseToolkit:
             data["execution_progress"] = progress
             if pause is not None:
                 pause.record_input(started, completed, progress)
-        return ToolOutput(success=not result.isError, data=data, error=getattr(converted, "error", None))
+        data, error = annotate_result(data, getattr(converted, "error", None))
+        return ToolOutput(success=not result.isError, data=data, error=error)
 
     def _record_gui_sample(self, name, inputs, started, success, receipts):
         routing = self.routing

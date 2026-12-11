@@ -116,6 +116,11 @@ async def converse(agent, *, task, terminal, journal):
 
 
 async def main(argv=None):
+    # A captured run redirects stdout to a file, where Python buffers 8 KiB
+    # before touching disk.  A guest reboot or a killed process then leaves a
+    # zero-byte log that says nothing about how far the run got.
+    with contextlib.suppress(Exception):
+        sys.stdout.reconfigure(line_buffering=True, errors="backslashreplace")
     args = parser().parse_args(argv)
     if args.init_config:
         destination = args.config or config_path()

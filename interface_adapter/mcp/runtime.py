@@ -84,6 +84,26 @@ _runs = ContextVar("computer_use_execution", default=None)
 _LOG = logging.getLogger(__name__)
 
 
+def _preloaded_types() -> dict:
+    """SDK types the usage contract asks the model to construct by name.
+
+    The click validation message reads ``ClickOption(button=..., count=...)``,
+    so the model sometimes writes that call without importing it first and eats
+    a NameError round trip.  Preloading is additive: an explicit
+    ``from computer_use import ClickOption`` still resolves.
+    """
+    try:
+        from computer_use.types import ClickOption as PreloadedClickOption
+    except Exception:  # a partial install must not break the worker
+        return {}
+    return {"ClickOption": PreloadedClickOption, "ComputerUseError": ComputerUseError}
+
+
+# Resolved once: every execute() call reuses the same namespace entries, and the
+# imports stop being retried on the hot path.
+_PRELOADED_TYPES = _preloaded_types()
+
+
 class Runtime:
     def __init__(self, send, computer_factory=Computer, *, send_observation=None, send_pipeline=None):
         self.send, self.computer_factory = send, computer_factory
@@ -900,6 +920,7 @@ class Runtime:
             computer=computer,
             print=self.print,
             print_image=self.print_image,
+            **_PRELOADED_TYPES,
         )
         return namespace
 

@@ -29,11 +29,11 @@ def test_agent_compacts_error_observations_without_losing_failure_evidence(model
     results = []
     for index, is_error in enumerate(errors, start=1):
         effect = "possible" if index == 1 else "partial"
-        texts = [f"Action #{index}: dispatched", original]
+        texts = [f"Action [dispatched]: #{index} click", original]
         if index == 1:
             texts.extend((delta, separate, other, "Printed evidence"))
         if is_error:
-            texts.append(f"Error #{index}: observation failed after dispatch; Effect: {effect}")
+            texts.append(f"Error #{index}: observation failed after dispatch\nEffect: {effect}")
         results.append(
             CallToolResult(
                 isError=is_error,
@@ -74,10 +74,11 @@ def test_agent_compacts_error_observations_without_losing_failure_evidence(model
     for evidence in (delta, separate, other, "Printed evidence"):
         assert evidence in replies[0]
     for index, (reply, is_error) in enumerate(zip(replies, errors), start=1):
-        assert f"Action #{index}: dispatched" in reply
+        assert f"Action [dispatched]: #{index} click" in reply
+        assert reply.startswith("OUTCOME: unconfirmed")
         if is_error:
             effect = "possible" if index == 1 else "partial"
-            assert f"Error #{index}: observation failed after dispatch; Effect: {effect}" in reply
+            assert f"Error #{index}: observation failed after dispatch\nEffect: {effect}" in reply
             assert "Observe the affected state before retrying" in reply
     events = [json.loads(line) for line in (journal.directory / "events.jsonl").read_text().splitlines()]
     assert [event["data"]["result"] for event in events if event["kind"] == "tool_result"] == raw_results
