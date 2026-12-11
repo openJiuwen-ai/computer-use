@@ -5,7 +5,8 @@
 
 Geometry belongs to the requested object. Python may select its exact native
 hit as a passive control member, with retained structural evidence; this unit
-does not choose a child or interpret roles. NativePointer owns dispatch,
+does not substitute a child as the requested recipient. Enclosing notebook
+pages may be selected to reveal that same object. NativePointer owns dispatch,
 cleanup and receipts; this unit supplies the element-bound gesture guard.
 """
 
@@ -438,7 +439,7 @@ class NativeElementPointer(NativePointer):
             return False
         return True
 
-    def _can_reveal(self, read):
+    def _needs_reveal(self, read):
         atspi = self.ax.atspi
         return (
             read.enabled
@@ -446,47 +447,176 @@ class NativeElementPointer(NativePointer):
             and "Component" in read.interfaces
             and read.states.contains(atspi.StateType.VISIBLE)
             and not read.states.contains(atspi.StateType.SHOWING)
+        )
+
+    def _can_scroll_into_view(self, read):
+        atspi = self.ax.atspi
+        return (
+            self._needs_reveal(read)
             and callable(getattr(getattr(atspi, "Component", None), "scroll_to", None))
             and getattr(getattr(atspi, "ScrollType", None), "ANYWHERE", None) is not None
         )
 
-    def reveal_click_target(self, operation, contract, ctx, evidence):
-        read = self._bound_target(contract, ctx)
-        if read.states.contains(self.ax.atspi.StateType.SHOWING):
-            return  # The original target became visible after the offer.
-        key = ("scrollIntoView", contract["object"])
-        require(
-            self._can_reveal(read) and key not in operation.background_unavailable,
-            "The original element cannot be scrolled into view.",
-            "input_unavailable",
-        )
-        ctx.sent()
-        operation.background_unavailable.add(key)
+    def _page_index(self, container, page, ctx):
+        # Selection takes the ordinary accessible child index, not an index
+        # in the selected-child list. Refresh it after every preparation.
+        parent = self._optional_fact(ctx, "Accessible", "get_parent", page)
+        if parent is None or self.ax.native_key(parent) != self.ax.native_key(container):
+            return None
+        index = self._optional_fact(ctx, "Accessible", "get_index_in_parent", page)
+        if type(index) is not int or index < 0:
+            return None
+        child = self._optional_fact(ctx, "Accessible", "get_child_at_index", container, index)
+        return index if child is not None and self.ax.native_key(child) == self.ax.native_key(page) else None
+
+    def _unselected_page(self, read, ctx):
+        """Find an enclosing notebook page, never select arbitrary list items.
+
+        A page tab is a direct child of a page-tab list; its descendants are
+        the content it exposes. Prefer the outermost hidden page so nested
+        notebooks become reachable in order. This optional discovery changes
+        nothing and cannot remove the existing scroll route.
+        """
+        if not callable(getattr(getattr(self.ax.atspi, "Selection", None), "select_child", None)):
+            return None
+        current = self._optional_fact(ctx, "Accessible", "get_parent", read.obj)
+        root = read.native.accessible
+        seen, candidate = set(), None
+        for _ in range(64):
+            ctx.check()
+            if current is None or (root is not None and self.ax.native_key(current) == self.ax.native_key(root)):
+                return candidate
+            key = self.ax.native_key(current)
+            if key in seen:
+                return None
+            seen.add(key)
+            parent = self._optional_fact(ctx, "Accessible", "get_parent", current)
+            if (
+                parent is not None
+                and self._optional_fact(ctx, "Accessible", "get_role_name", current) == "page tab"
+                and self._optional_fact(ctx, "Accessible", "get_role_name", parent) == "page tab list"
+            ):
+                interfaces = self._optional_fact(ctx, "Accessible", "get_interfaces", parent)
+                index = self._page_index(parent, current, ctx)
+                supports_selection = isinstance(interfaces, (list, tuple)) and "Selection" in interfaces
+                if (
+                    supports_selection and index is not None
+                    and self._optional_fact(ctx, "Selection", "is_child_selected", parent, index) is False
+                ):
+                    candidate = parent, current
+            current = parent
+        return None
+
+    @staticmethod
+    def _reveal_evidence(contract, evidence, description):
         row = {
             "kind": "pointerPreparation",
             "scope": dict(contract["target"]),
             "dispatch": "unknown",
             "effect": "contentPossible",
             "continuation": "observe",
-            "observations": ["Requested Component.scroll_to on the original offscreen element."],
+            "observations": [description],
             "wait": "unavailable",
         }
         evidence.append(row)
-        accepted = self.target.call("Component", "scroll_to", read.obj, self.ax.atspi.ScrollType.ANYWHERE)
+        return row
+
+    def _select_enclosing_page(self, operation, contract, page, ctx, evidence):
+        """Try page preparation once; a declined route does not rule out scrolling."""
+        container, branch = page
+        key = ("selectPage", self.ax.native_key(container), self.ax.native_key(branch))
+        if key in operation.background_unavailable:
+            return False  # This route is spent; the original target may still scroll into view.
+        # Reuse the retained target's scope proof with the exact page as an
+        # additional ancestor. An index or a replacement page is not identity.
+        ref = self.store.keep(contract["target"]["surface"], branch)
+        self.target.validate_scope(contract["target"], (*contract["within"], ref), ctx)
+        index = self._page_index(container, branch, ctx)
+        require(index is not None, "The enclosing page left its selection container.", "stale_target")
+        if self.target.call("Selection", "is_child_selected", container, index):
+            return True
+        index = self._page_index(container, branch, ctx)
+        require(index is not None, "The enclosing page changed before selection.", "stale_target")
+        ctx.sent()
+        operation.background_unavailable.add(key)
+        row = self._reveal_evidence(
+            contract, evidence, "Requested Selection.select_child on the original element's enclosing page."
+        )
+        accepted = self.target.call("Selection", "select_child", container, index)
         row["dispatch"] = "dispatched"
-        require(accepted, "The provider did not confirm scrolling the original element into view.", "input_unavailable")
+        if not accepted:
+            row["observations"].append("The provider did not confirm selecting the enclosing page.")
+            return False
         until = min(ctx.deadline, time.monotonic() + 0.2)
         while True:
-            current = self._bound_target(contract, ctx)
-            if current.states.contains(self.ax.atspi.StateType.SHOWING):
-                row.update(continuation="withinScope", wait="satisfied")
-                row["observations"].append("originalTargetViewportProgress=confirmed")
-                return
+            self._bound_target(contract, ctx)
+            index = self._page_index(container, branch, ctx)
+            require(index is not None, "The enclosing page changed after selection.", "stale_target")
+            if self.target.call("Selection", "is_child_selected", container, index):
+                row["wait"] = "satisfied"
+                row["observations"].append("originalTargetPageProgress=confirmed")
+                return True
             remaining = until - time.monotonic()
             if remaining <= 0:
                 row["wait"] = "exhausted"
-                raise Failure("The original element did not become visible after scrolling.", "input_unavailable")
+                row["observations"].append("The enclosing page did not become selected.")
+                return False
             ctx.pause(min(remaining, 0.02))
+
+    def _wait_visible(self, contract, ctx):
+        until = min(ctx.deadline, time.monotonic() + 0.2)
+        while True:
+            read = self._bound_target(contract, ctx)
+            remaining = until - time.monotonic()
+            if read.states.contains(self.ax.atspi.StateType.SHOWING) or remaining <= 0:
+                return read
+            ctx.pause(min(remaining, 0.02))
+
+    def reveal_click_target(self, operation, contract, ctx, evidence):
+        read = self._bound_target(contract, ctx)
+        if read.states.contains(self.ax.atspi.StateType.SHOWING):
+            return  # The original target became visible after the offer.
+        first_row = len(evidence)
+        page_selected = False
+        for _ in range(64):
+            page = self._unselected_page(read, ctx) if self._needs_reveal(read) else None
+            if page is None:
+                break
+            page_selected = self._select_enclosing_page(operation, contract, page, ctx, evidence)
+            read = self._bound_target(contract, ctx)
+            if read.states.contains(self.ax.atspi.StateType.SHOWING) or not page_selected:
+                break
+        if page_selected and not read.states.contains(self.ax.atspi.StateType.SHOWING):
+            # A successful page-selection reply can precede its layout/state
+            # notification. Give it the same bounded visibility wait as scroll.
+            read = self._wait_visible(contract, ctx)
+        if not read.states.contains(self.ax.atspi.StateType.SHOWING):
+            key = ("scrollIntoView", contract["object"])
+            require(
+                self._can_scroll_into_view(read) and key not in operation.background_unavailable,
+                "The original element cannot be scrolled into view.",
+                "input_unavailable",
+            )
+            ctx.sent()
+            operation.background_unavailable.add(key)
+            row = self._reveal_evidence(
+                contract, evidence, "Requested Component.scroll_to on the original offscreen element."
+            )
+            accepted = self.target.call("Component", "scroll_to", read.obj, self.ax.atspi.ScrollType.ANYWHERE)
+            row["dispatch"] = "dispatched"
+            require(
+                accepted,
+                "The provider did not confirm scrolling the original element into view.",
+                "input_unavailable",
+            )
+            read = self._wait_visible(contract, ctx)
+            if not read.states.contains(self.ax.atspi.StateType.SHOWING):
+                row["wait"] = "exhausted"
+                raise Failure("The original element did not become visible after scrolling.", "input_unavailable")
+            row["wait"] = "satisfied"
+        for row in evidence[first_row:]:
+            row["continuation"] = "withinScope"
+            row["observations"].append("originalTargetViewportProgress=confirmed")
 
     def inspect(self, operation, target, within, ctx, selection=None):
         read = self.read_target(target, within, ctx)
@@ -527,8 +657,14 @@ class NativeElementPointer(NativePointer):
             and operation.click_contract is not None
             and operation.intent["kind"] == "click"
             and selection is None
-            and self._can_reveal(read)
-            and ("scrollIntoView", self.ax.native_key(obj)) not in operation.background_unavailable
+            and self._needs_reveal(read)
+            and (
+                self._unselected_page(read, ctx) is not None
+                or (
+                    self._can_scroll_into_view(read)
+                    and ("scrollIntoView", self.ax.native_key(obj)) not in operation.background_unavailable
+                )
+            )
         )
         identifier = operation.contract(
             "pointer_sequence",
@@ -538,7 +674,7 @@ class NativeElementPointer(NativePointer):
             role=role,
             supported=supported,
             elementPointer=True,
-            scrollIntoView=reveal,
+            revealTarget=reveal,
             pointerFailure=pointer_failure,
             gesture=None,
             selection=selection,

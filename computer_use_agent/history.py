@@ -7,6 +7,8 @@ from collections import defaultdict
 from hashlib import sha256
 from itertools import pairwise
 
+from .outcome import strip_annotation
+
 _HISTORY = "computer_use_observations"
 _OMITTED = "[An identical full tree is retained in a later tool reply.]"
 _OMITTED_IMAGE = (
@@ -17,7 +19,7 @@ _OMITTED_TEXT = (
     "[... {size} characters of this earlier observation were dropped from the model's "
     "history. Read the window again if you still need it.]"
 )
-# Full accessibility trees are the other unbounded payload.  A text-only run
+# Accessibility observations are the other unbounded payload.  A text-only run
 # (actual_budget) carried 493,882 tool characters by call 93 -- 158k estimated
 # tokens with only three images, so the image cap alone would not have saved it.
 # The budget is spent newest-first: what the model is acting on stays whole, and
@@ -32,6 +34,7 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_TREE = re.compile(r"^Tree: ", re.MULTILINE)
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
 
@@ -40,24 +43,57 @@ def _digest(text):
 
 
 def remember_observations(message, result):
-    if message is None or not isinstance(message.content, str) or result.get("isError"):
+    # A later operation can fail after a complete observation was delivered.
+    # Register its separate tree blocks without discarding errors or receipts.
+    if message is None or not isinstance(message.content, str):
         return
     blocks = result.get("content", ())
     if any(block["type"] not in ("text", "image") for block in blocks):
         return
     text = "\n\n".join(block["text"] for block in blocks if block["type"] == "text")
-    if not text or (message.content != text and not message.content.startswith(text + "\n\n")):
+    content = message.content
+    if content != text and not content.startswith(text + "\n\n"):
+        content = strip_annotation(content)
+    if not text or (content != text and not content.startswith(text + "\n\n")):
         return
-    observations, offset = [], 0
+    observations, offset = [], len(message.content) - len(content)
     for block in blocks:
         if block["type"] == "text":
             body = block["text"]
             end = offset + len(body)
-            if _APP_HEADER.match(body) and _FULL_TREE.search(body):
-                observations.append((offset, end, _digest(body)))
+            if _APP_HEADER.match(body) and _TREE.search(body):
+                # Diffs can be trimmed for budget, but never deduplicated as a baseline.
+                digest = _digest(body) if _FULL_TREE.search(body) else None
+                observations.append((offset, end, digest))
             offset = end + 2
-    if observations:
-        message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
+    # A matched MCP reply with no trees still has known evidence boundaries.
+    # Its receipts/errors must not fall back to whole-message truncation.
+    message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
+
+
+def _observation_history(message):
+    history = message.metadata.get(_HISTORY) if message.role == "tool" else None
+    if history and isinstance(message.content, str) and _digest(message.content) == history["digest"]:
+        return history
+    return None
+
+
+def _replace_observations(message, replacements):
+    """Replace known tree spans and retain the surrounding evidence boundary."""
+    content = message.content
+    by_start = {start: replacement for start, _, replacement in replacements}
+    retained, shift = [], 0
+    for start, end, digest in message.metadata[_HISTORY]["observations"]:
+        if start in by_start:
+            shift += len(by_start[start]) - (end - start)
+        else:
+            retained.append((start + shift, end + shift, digest))
+    for start, end, replacement in reversed(replacements):
+        content = content[:start] + replacement + content[end:]
+    # An empty span list still protects receipts/errors after every tree was
+    # omitted. Later text-budget passes must not treat them as a raw tree.
+    metadata = {**message.metadata, _HISTORY: {"digest": _digest(content), "observations": retained}}
+    return message.model_copy(update={"content": content, "metadata": metadata})
 
 
 def compact_observations(messages):
@@ -66,32 +102,23 @@ def compact_observations(messages):
     changed = False
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        history = message.metadata.get(_HISTORY) if message.role == "tool" else None
-        if not history or not isinstance(message.content, str) or _digest(message.content) != history["digest"]:
+        history = _observation_history(message)
+        if history is None:
             continue
-        content = message.content
         retained, replacements = [], []
-        shift = 0
         for start, end, digest in history["observations"]:
+            if digest is None:
+                continue
             if digest in full_texts:
-                header = content[start:end].partition("\n")[0]
-                replacement = header + "\n" + _OMITTED
-                replacements.append((start, end, replacement))
-                shift += len(replacement) - (end - start)
+                header = message.content[start:end].partition("\n")[0]
+                replacements.append((start, end, header + "\n" + _OMITTED))
             else:
-                retained.append((start + shift, end + shift, digest))
+                retained.append(digest)
         # The SDK can keep separate diff baselines for different handles of
         # the same displayed window. Window numbers cannot identify a baseline.
-        full_texts.update(digest for _, _, digest in retained)
+        full_texts.update(retained)
         if replacements:
-            for start, end, replacement in reversed(replacements):
-                content = content[:start] + replacement + content[end:]
-            metadata = message.metadata.copy()
-            if retained:
-                metadata[_HISTORY] = {"digest": _digest(content), "observations": retained}
-            else:
-                metadata.pop(_HISTORY)
-            messages[index] = message.model_copy(update={"content": content, "metadata": metadata})
+            messages[index] = _replace_observations(message, replacements)
             changed = True
     return changed
 
@@ -185,15 +212,22 @@ def trim_screenshots(messages, keep=MAX_IMAGES):
     return True
 
 
+def _trim_text(content, head):
+    note = _OMITTED_TEXT.format(size=max(0, len(content) - head))
+    trimmed = content[:head] + note
+    return trimmed if len(content) > head and len(trimmed) < len(content) else content
+
+
 def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
     """Bound the total characters carried by tool replies.
 
     Screenshots are capped separately, but a window's accessibility tree is
     also large (often 40–60k characters) and a long run keeps every one of
     them.  Spending the budget newest-first keeps the observation the model is
-    acting on intact and reduces older ones to their opening lines, where the
-    window/app header still identifies the surface.  The model can always
-    re-read a surface instead of carrying it.
+    acting on intact and reduces older tree blocks (full or diff) to their
+    opening lines, where the window/app header still identifies the surface.
+    Other mapped MCP blocks retain the action evidence needed for recovery.
+    The model can always re-read a surface instead of carrying it.
     """
     indexes = [
         index
@@ -210,14 +244,23 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
         if index == latest or kept + len(content) <= budget:
             kept += len(content)
             continue
-        # A short receipt is already under the head; replacing it with
-        # head+note would grow the payload and could report a negative drop.
-        note = _OMITTED_TEXT.format(size=max(0, len(content) - head))
-        trimmed = content[:head] + note
-        if len(content) <= head or len(trimmed) >= len(content):
-            kept += len(content)
-            continue
-        messages[index] = messages[index].model_copy(update={"content": trimmed})
-        kept += len(trimmed)
-        changed = True
+        history = _observation_history(messages[index])
+        if history is not None:
+            # Only registered observation blocks are eligible for trimming.
+            # Outcome notes, receipts, errors and printed evidence stay intact.
+            replacements = []
+            for start, end, _ in history["observations"]:
+                body = content[start:end]
+                trimmed = _trim_text(body, head)
+                if trimmed != body:
+                    replacements.append((start, end, trimmed))
+            if replacements:
+                messages[index] = _replace_observations(messages[index], replacements)
+        else:
+            # Preserve the established cap for replies with no separable trees.
+            trimmed = _trim_text(content, head)
+            if trimmed != content:
+                messages[index] = messages[index].model_copy(update={"content": trimmed})
+        kept += len(messages[index].content)
+        changed |= messages[index].content != content
     return changed
