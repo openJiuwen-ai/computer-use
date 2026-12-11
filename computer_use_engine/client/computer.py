@@ -211,8 +211,17 @@ class Computer:
         return operation(lambda: self._controller.run(DiscoverWindows(app_name)))
 
     @synchronous
-    def read(self, *, view="both", full=False):
+    def read(self, *, view="both", full=False, visual="never"):
+        """Observe the desktop, as a screenshot and/or its accessibility tree.
+
+        ``visual`` is accepted for signature parity with ``App.read`` /
+        ``Window.read``. Desktop scope has no OCR pass: ``auto`` and ``always``
+        behave like ``never``, and pixels come from ``view="image"|"both"``.
+        Passing it here used to be a ``TypeError``, which aborted a whole turn.
+        """
         parameters.view(view, full)
+        if visual not in ("auto", "always", "never"):
+            raise local_failure("visual must be auto, always, or never")
         return operation(lambda: self._controller.run(ObserveDesktop(view, full)))
 
     @synchronous

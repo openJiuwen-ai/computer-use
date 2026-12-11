@@ -2,13 +2,77 @@
 
 """Desktop startup, context and failure guidance adapted from agent-core."""
 
+import hashlib
 import json
+import logging
+import re
 
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
-from .history import compact_observations, compact_screenshots, remember_observations
+from .history import (
+    compact_observations,
+    compact_screenshots,
+    remember_observations,
+    trim_screenshots,
+    trim_tool_text,
+)
 
 _ADVISE_AFTER = 3
+# A frame that comes back byte-identical to the one before the action is the
+# only in-turn proof that a click reported as dispatched moved nothing. Say it
+# on the first occurrence, then only when the streak keeps growing: a run that
+# keeps clicking dead pixels needs one line every few turns, not one per turn.
+_STILL_ON = (1, 4, 8)
+_STILL_MARKER = (
+    "Still frame: this window's pixels are identical to the frame before the action, so the "
+    "click moved nothing here. Either the control is disabled, covered or not the one the point "
+    "names, or the effect is in another window. Read the control's own state or its tree entry "
+    "instead of clicking the same point again.\n"
+)
+# Image payloads are billed per tile, not per base64 character, so they must be
+# counted apart from text or the estimate is off by two orders of magnitude.
+_IMAGE_TOKENS = 1600
+_LOG = logging.getLogger(__name__)
+_AFTER_ACTION = re.compile(r"Captured after Action #(\d+)")
+
+
+def _content_size(content):
+    """Return (text chars, image count) for a message body of either shape."""
+    if isinstance(content, str):
+        return len(content), 0
+    chars = images = 0
+    if isinstance(content, (list, tuple)):
+        for block in content:
+            if not isinstance(block, dict):
+                chars += len(str(block))
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                chars += len(block.get("text") or "")
+            elif kind == "image_url":
+                images += 1
+            else:
+                chars += len(json.dumps(block, ensure_ascii=False, default=str))
+    return chars, images
+
+
+def _context_watermark(messages):
+    """Estimate what the next model call will actually carry."""
+    chars = images = tool_chars = 0
+    for message in messages:
+        size, count = _content_size(getattr(message, "content", ""))
+        chars += size
+        images += count
+        if getattr(message, "role", "") == "tool":
+            tool_chars += size
+    # Mixed English UI trees with CJK titles sit near 3.5 characters per token.
+    return {
+        "msgs": len(messages),
+        "chars": chars,
+        "tool_chars": tool_chars,
+        "images": images,
+        "est_tokens": int(chars / 3.5 + images * _IMAGE_TOKENS),
+    }
 
 
 class ComputerUseRail(AgentRail):
@@ -19,9 +83,14 @@ class ComputerUseRail(AgentRail):
         self._toolkit = toolkit
         self._image_scopes = {}
         self._failed_scripts = {}
+        self._frame_digests = {}
+        self._still_streak = {}
+        self._model_calls = 0
 
     async def before_invoke(self, ctx):
         self._failed_scripts.clear()
+        self._frame_digests.clear()
+        self._still_streak.clear()
         await self._toolkit.check_desktop()
 
     async def after_tool_call(self, ctx):
@@ -44,9 +113,52 @@ class ComputerUseRail(AgentRail):
         note = self._failure_advisory(inputs, data.get("execution_progress") or {})
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + note
+        still = self._frame_advisory(data)
+        if still and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
+            inputs.tool_msg.content += "\n\n" + still
         raw = data.get("mcp_result")
         if isinstance(raw, dict):
             remember_observations(inputs.tool_msg, raw)
+
+    def _frame_advisory(self, data):
+        """Say it when a captured window is unchanged after an action.
+
+        A receipt can only report that the input was dispatched. Whether the
+        window it aimed at moved is in the pixels, and a run that never hears
+        that difference keeps clicking dead points (driver_ops spent 87 turns
+        on one window, 37 of them scrolling, none of them reading its tree).
+        Only frames captured after a specific action are judged, and only against
+        that action's own receipt — an unrelated window's still pixels must not
+        contradict a verified change elsewhere in the same call.
+        """
+        progress = data.get("execution_progress") or {}
+        receipts = [item for item in progress.get("receipts") or () if isinstance(item, dict)]
+        repeated = False
+        for item in data.get("multimodal", ()):
+            scope, url = item.get("observation_scope"), item.get("data_url")
+            has_scope = isinstance(scope, str) and bool(scope)
+            has_url = isinstance(url, str) and bool(url)
+            if not has_scope or not has_url:
+                continue
+            digest = hashlib.blake2b(url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
+            before = self._frame_digests.get(scope)
+            self._frame_digests[scope] = digest
+            path = str(item.get("source_path") or "")
+            match = _AFTER_ACTION.search(path)
+            if match is None:
+                continue
+            action = int(match.group(1))
+            receipt = receipts[action - 1] if 1 <= action <= len(receipts) else None
+            status = str((receipt or {}).get("status") or "")
+            if status not in ("dispatched", "verified") or before is None:
+                continue
+            if before == digest:
+                streak = self._still_streak.get(scope, 0) + 1
+                self._still_streak[scope] = streak
+                repeated = repeated or streak in _STILL_ON
+            else:
+                self._still_streak.pop(scope, None)
+        return _STILL_MARKER if repeated else None
 
     def _failure_advisory(self, inputs, progress):
         failure = progress.get("failure") or {}
@@ -84,8 +196,29 @@ class ComputerUseRail(AgentRail):
             return
         messages = list(ctx.context.get_messages())
         changed = compact_observations(messages)
+        # Cap tool screenshots before scope dedup so "unchanged from" notes
+        # cannot point at frames the hard cap is about to drop.
+        changed |= trim_screenshots(messages)
         if self._image_scopes:
             self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
             changed |= images_changed
+        # The same unbounded growth applies to text: a tree-heavy run carried
+        # 158k estimated tokens of tool output with almost no images.
+        changed |= trim_tool_text(messages)
         if changed:
             ctx.context.set_messages(messages)
+        self._model_calls += 1
+        # One short line per model call: the only way to tell a run that is
+        # merely slow from one that is about to hit the 262k window.  Keeping it
+        # in stderr also puts it in agent.log, which the host already copies back
+        # even when the trajectory file is too large to fetch.
+        mark = _context_watermark(messages)
+        _LOG.info(
+            "[ctx] call=%s msgs=%s chars=%s tool_chars=%s images=%s est_tokens=%s",
+            self._model_calls,
+            mark["msgs"],
+            mark["chars"],
+            mark["tool_chars"],
+            mark["images"],
+            mark["est_tokens"],
+        )

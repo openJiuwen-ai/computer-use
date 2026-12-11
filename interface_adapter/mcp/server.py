@@ -190,7 +190,7 @@ class ComputerUseServer:
                 await context.session.send_notification(notice)
 
             self.session = ExecutionSession(
-                45000,
+                None,
                 latest_preview_sink(preview) if _supports(experimental, "computer-use-preview", 2) else None,
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,

@@ -78,14 +78,21 @@ def require_identity(ui: UIHandle, identity: WindowIdentity, *, current: bool = 
     # pylint: disable-next=protected-access
     evidence = ui._instance.evidence.get(identity)
     if evidence is None or evidence.lifetime is WindowLifetime.RETIRED:
+        # A rebuilt dialog keeps its title but not its identity; tell the caller
+        # how to recover instead of only that the handle is dead.
         raise local_failure(
-            "the fixed Window identity no longer exists",
+            "the fixed Window identity no longer exists: the window was closed or rebuilt. "
+            "Read the application again and use the window handle it returns.",
             "stale_target",
         )
     # pylint: disable-next=protected-access
     item = ui._instance.members.get(identity.window)
     if item is not None and WindowIdentity.of(item) != identity:
-        raise local_failure("the fixed Window identity changed", "stale_target")
+        raise local_failure(
+            "the fixed Window identity changed: the window was replaced. "
+            "Read the application again and use the window handle it returns.",
+            "stale_target",
+        )
     if current and evidence.membership is not Knowledge.YES:
         raise local_failure(
             "the fixed Window is not confirmed in the current application directory",

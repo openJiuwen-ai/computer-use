@@ -9,11 +9,32 @@ import time
 
 from rich.console import Console
 
+from ..outcome import effect_of
+
 _CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def plain(text):
     return _CONTROL.sub("", str(text))
+
+
+def content_blocks(result):
+    """Normalize a tool result's ``content`` to a list of blocks.
+
+    MCP tools return ``[{type: text, text: ...}]``, but in-process tools such as
+    ``route_task`` return a bare string.  Reading ``.get`` on that string raised
+    inside the event emitter and every result line lost its text.
+    """
+    content = result.get("content", [])
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    if isinstance(content, list):
+        return [block for block in content if isinstance(block, dict)]
+    return []
+
+
+def content_text(result):
+    return "\n".join(block.get("text", "") for block in content_blocks(result) if block.get("type") == "text")
 
 
 class Terminal:
@@ -23,14 +44,23 @@ class Terminal:
         self.started = 0
         self.streaming = False
 
+    def _flush(self):
+        """Push one line out now: a killed run must still leave a readable tail."""
+        try:
+            self.console.file.flush()
+        except Exception:  # noqa: BLE001 - a closed sink must not end the task
+            pass
+
     def line(self, text="", *, style=None):
         self.finish()
         self.console.print(plain(text), style=style)
+        self._flush()
 
     def finish(self):
         if self.streaming:
             self.console.print()
             self.streaming = False
+        self._flush()
 
     def event(self, kind, data):
         if kind == "tool_call":
@@ -43,15 +73,18 @@ class Terminal:
         elif kind == "tool_result":
             result = data["result"]
             failed = result.get("isError", False) or result.get("success") is False
+            text = content_text(result)
+            uncertain = failed and effect_of(text) == "unconfirmed"
+            label = "执行返回未确认" if uncertain else ("执行返回错误" if failed else "执行返回")
             self.line(
-                f"  {'执行返回错误' if failed else '执行返回'} · {time.monotonic() - self.started:.1f}s",
-                style="red" if failed else "dim",
+                f"  {label} · {time.monotonic() - self.started:.1f}s",
+                style="yellow" if uncertain else ("red" if failed else "dim"),
             )
             if self.debug or failed:
                 if "route" in result:
                     self.line(json.dumps(result["route"], ensure_ascii=False, indent=2), style="dim")
                 else:
-                    for block in result.get("content", []):
+                    for block in content_blocks(result):
                         if block.get("type") == "text":
                             self.line(block["text"], style="dim")
                         elif block.get("type") == "image":
@@ -80,8 +113,10 @@ class Terminal:
             if text:
                 self.console.print(plain(text), end="", soft_wrap=True)
                 self.streaming = True
+                self._flush()
             return bool(text)
         if kind == "llm_reasoning" and self.debug and text:
             self.console.print(plain(text), end="", style="dim", soft_wrap=True)
             self.streaming = True
+            self._flush()
         return False

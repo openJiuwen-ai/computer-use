@@ -311,7 +311,10 @@ class TargetQuery(NativeGraph):
                 if matched is True:
                     found.append(token)
                     if len(found) > 1:
-                        self.fail("ambiguous_target", f"Path step {step + 1} has more than one native match.")
+                        self.fail("ambiguous_target",
+                                  f"Path step {step + 1} has more than one native match. "
+                                  "Add role/name fields, or address the control through its "
+                                  "owning App or window scope.")
                 if step == 0:
                     descend = condition.get("role") not in ("window", "sheet", "menuBar")
                     if matched is False and role == "textField" and condition.get("role") == "textField":

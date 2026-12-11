@@ -663,10 +663,14 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.assertTrue(point_error.get("isError"))
-        self.assertEqual(
-            point_error["content"][-1]["text"],
-            "ComputerUseError: the point is outside the selected window's captured scope\nEffect: none",
-        )
+        # The refusal has to carry the way out: the model sees this text inside
+        # its own python, where no wrapper can annotate it, and the v23 traces
+        # show a bare refusal sending it to desktop coordinates for 100+ clicks.
+        text = point_error["content"][-1]["text"]
+        self.assertTrue(text.startswith(
+            "ComputerUseError: the point is outside the selected window's captured scope"))
+        self.assertIn("Read the window again", text)
+        self.assertTrue(text.endswith("Effect: none"))
         self.write.arun.assert_not_awaited()
         with self.assertRaisesRegex(ComputerUseError, "outside the selected window's captured scope"):
             await self.click(panel, (195, 164))

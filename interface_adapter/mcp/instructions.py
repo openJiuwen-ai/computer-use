@@ -28,8 +28,8 @@ SDK operations run in order and return results directly, while available observa
 images and action receipts are presented automatically in the tool result.
 The preloaded print and print_image helpers display other values and custom PNG images.
 
-Use the existing objects with the signatures below. Import ClickOption or ComputerUseError
-from computer_use when needed. Result classes show the fields used to choose the next action.
+Use the existing objects with the signatures below. ClickOption and ComputerUseError are
+already preloaded; import other SDK types from computer_use when needed. Result classes show the fields used to choose the next action.
 
 ```python
 from __future__ import annotations
