@@ -18,7 +18,7 @@ from computer_use.interaction.read.acquisition.images.composite.pipeline import 
 from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import Binding
 from computer_use.native.scopes import RunningApplication
-from computer_use.protocol.captures import decode_capture
+from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.session.images import image_delivered
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.state import AppState
@@ -518,8 +518,13 @@ def test_windows_read_with_only_desktop_pixels_keeps_original_coordinate_space(m
             assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
         assert "Showing the visible desktop" in result.text
         desktop.assert_awaited_once()
-        image_delivered(result.source_screenshot)
-        assert controller.desktop.point(9, 4) == (visible, (9, 4), None)
+        assert capture_metadata(result.screenshot)["id"] == "desktop:1"
+        image_delivered(result.screenshot)
+        state, point, coordinates = controller.desktop.point(9, 4)
+        assert state is visible and point == (9, 4)
+        assert coordinates.content_size == (12, 8)
+        with pytest.raises(ComputerUseError, match="ruler margin"):
+            controller.desktop.point(12, 4)
         if scope == "app":
             assert app._image is None
     write.assert_not_awaited()

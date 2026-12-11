@@ -65,6 +65,7 @@ class Target:
     # A retained locator from Element.target or Computer/App.point(); the calling method chooses the input route.
     # Preview a screenshot point. The tool automatically returns its marked PNG.
     def preview(self) -> bytearray: ...
+    def at(self, point: Point) -> Target: ...
 
 class Computer:
     # Desktop-wide discovery, observation and direct input.
@@ -392,8 +393,8 @@ printed beside that image with (x, y) unchanged; the SDK handles scaling and off
 Right and bottom rulers start at zero and span the entire screenshot. Choose points within the content.
 When estimating a click from pixels, call p.preview() and end the tool call to inspect
 the crosshair in the 3x crop around the point. Read corrected coordinates directly
-from its rulers in the original screenshot's pixel space. Use the same point
-constructor and window. Click the chosen point in a later call.
+from its rulers in the original screenshot's pixel space. Set p = p.at((x, y))
+to keep that screenshot, then call p.preview() again. Click the chosen point in a later call.
 Windows multi-window tool results normally deliver each window image separately:
 use that image's own pixels and its caption's window reference. A new toast does not
 move the main window's image origin; coordinates from another window image do not

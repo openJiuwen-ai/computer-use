@@ -5,11 +5,21 @@
 
 import hashlib
 import weakref
+from dataclasses import dataclass
 
 from computer_use.identity import WeakIdentityMap
-from computer_use.protocol.captures import capture_metadata
-from computer_use.protocol.png import png_size
+from computer_use.protocol.captures import bind_capture_metadata, capture_metadata
+from computer_use.protocol.png import PNG, png_size
 from computer_use.session.image_coordinates import ImageCoordinates
+
+
+@dataclass(frozen=True)
+class _Presentation:
+    capture: PNG
+    registration: dict
+    coordinates: ImageCoordinates
+    pixels: bytes
+
 
 _sources = WeakIdentityMap()
 _byte_sources = {}
@@ -46,7 +56,7 @@ def register_image(png, source, summarize):
     previous = _sources.get(png)
     if previous is not None and "bytes" in previous:
         _byte_sources.pop(id(previous["bytes"]), None)
-    _sources.set(png, dict(source=source, hash=_hash(png), metadata=capture_metadata(png)))
+    _sources.set(png, {"source": source, "hash": _hash(png), "metadata": capture_metadata(png), "summarize": summarize})
     # The pipeline shares retained bindings with their owning service.
     # pylint: disable-next=protected-access
     png._bytes_copied = _bytes_copied
@@ -72,15 +82,27 @@ def _bytes_copied(original, value):
     return known["bytes"]
 
 
-def _source(png):
+def _entry(png):
     known = _sources.get(png)
     if known is None:
         original = _byte_sources.get(id(png))
         known = _sources.get(original()) if original is not None else None
         if known is None or known.get("bytes") is not png:
             return None
+    return known
+
+
+def _source(png):
+    known = _entry(png)
+    if known is None:
+        return None
     if known["hash"] != _hash(png):
         _sources.delete(png)
+        return None
+    view = known.get("presentation")
+    if view is not None and (
+        _sources.get(view.capture) is not view.registration or view.registration["hash"] != _hash(view.capture)
+    ):
         return None
     return known
 
@@ -93,6 +115,8 @@ def image_metadata(png):
 def register_image_delivery(png, callback):
     """Attach accounting to the existing exact-image delivery acknowledgement."""
     known = _source(png)
+    if known is not None and "presentation" in known:
+        known = known["presentation"].registration
     if known is not None:
         known.setdefault("delivery_callbacks", []).append(callback)
 
@@ -102,11 +126,24 @@ def is_coordinate_screenshot(png):
     return known is not None and known["source"].get("kind") in ("desktop", "window")
 
 
-def retain_display_pixels(png, pixels):
-    """Keep the direct SDK presentation for points without acknowledging a host delivery."""
-    known = _sources.get(png)
-    if known is not None:
+def presented_capture(png):
+    """Return the native source of a registered SDK presentation for re-encoding."""
+    known = _entry(png)
+    if known is not None and "presentation" in known and _source(png) is not None:
+        return known["presentation"].capture
+    return png
+
+
+def screenshot_presentation(source, pixels, coordinates):
+    """Bind these exact public bytes to the capture without granting input until delivery."""
+    known = _sources.get(source)
+    png = PNG(pixels)
+    bind_capture_metadata(png, source)
+    register_image(png, known["source"], known["summarize"])
+    _sources.get(png)["presentation"] = _Presentation(source, known, coordinates, pixels)
+    if not image_delivery_required():
         known["display_pixels"] = pixels
+    return png
 
 
 def retained_point_pixels(png):
@@ -119,6 +156,12 @@ def retained_point_pixels(png):
 
 def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels: bytes | None = None):
     known = _source(png)
+    if known is not None and "presentation" in known:
+        view = known["presentation"]
+        png, known = view.capture, view.registration
+        if coordinates is None or coordinates == view.coordinates:
+            coordinates = view.coordinates
+            pixels = view.pixels if pixels is None else pixels
     if known is not None and known["source"].get("current", lambda: True)() is not False:
         delivered = known["source"].get("delivered")
         if delivered is not None:

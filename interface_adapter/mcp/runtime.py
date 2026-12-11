@@ -52,6 +52,7 @@ from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
 from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import observation_delivered
+from computer_use.session.images import presented_capture
 from computer_use.session.observation import (
     CapturedObservationText,
     LazyObservation,
@@ -481,6 +482,7 @@ class Runtime:
             for member in presented[5]:
                 run["preparedDeliveries"][id(member[1])] = member
             return presented[1]
+        png = presented_capture(png)
         fingerprint = hashlib.sha256(png).digest()
         cached = run["preparedImages"].get(id(png))
         if cached is None or cached[0] != fingerprint or cached[1].source is not png:

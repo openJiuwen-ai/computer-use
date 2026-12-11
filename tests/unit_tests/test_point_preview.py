@@ -74,7 +74,11 @@ def test_preview_uses_the_retained_delivered_point_without_native_io(scope, at):
             desktop.delivered(png, scale)
             point = computer.point(at)
             desktop.reset()
-        preview = point.preview()
+        other = point.at((25, 35))
+        assert other.at((25, 35)) is other
+        with pytest.raises(ComputerUseError, match="outside"):
+            other.at((320, 176))
+        preview = other.at(at).preview()
         assert bytes(png) == before
         assert_aimed_at_green(preview)
         assert bytes(point.preview()) == bytes(preview)
@@ -87,6 +91,8 @@ def test_element_target_has_no_screenshot_to_preview():
         element = Element(computer._controller, computer.app("Editor"), {"binding": binding}, _internal=True)
         with pytest.raises(ComputerUseError, match="screenshot point"):
             element.target.preview()
+        with pytest.raises(ComputerUseError, match="screenshot point"):
+            element.target.at((1, 2))
 
 
 def test_preview_uses_the_full_screenshot_ruler_style_below_and_to_the_right():
@@ -120,7 +126,7 @@ def test_detail_rulers_locate_a_target_near_the_image_edge(monkeypatch):
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", record_text)
     at = (318, 173)
-    png = PointPreview(screenshot(at), at, ImageCoordinates((640, 352), (320, 176))).draw()
+    png = PointPreview.from_image(screenshot(at), at, ImageCoordinates((640, 352), (320, 176))).draw()
     assert set(x_ticks) == set(range(140, 320, 20))
     assert set(y_ticks) == set(range(80, 176, 20))
     x_scale = (x_ticks[300][0] - x_ticks[280][0]) / 20
@@ -172,7 +178,7 @@ def test_preview_of_a_scaled_content_edge_matches_the_pixels_delivered_with_rule
     assert delivered.coordinates.content_size == (320, 176)
     point = (319, 175)
     expected = render_point_preview(delivered.png, point)
-    assert PointPreview(raw, point, delivered.coordinates).draw() == expected
+    assert PointPreview.from_image(raw, point, delivered.coordinates).draw() == expected
     # Crosshair at (319,175). A sample farther right is in the y ruler.
     with Image.open(BytesIO(expected)) as detail, Image.open(BytesIO(delivered.png)) as frame:
         assert detail.getpixel(((330 - 192) * 3, 25 + (176 - 118) * 3))[:3] == frame.getpixel((330, 176))[:3]

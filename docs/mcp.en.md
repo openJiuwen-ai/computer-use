@@ -168,7 +168,8 @@ including the margins. Screenshot content starts at `(0, 0)`. Use points inside 
 MCP returns a 3x magnified crop with a crosshair at the selected point. Both images place the horizontal ruler
 below the content and the vertical ruler to its right. The full screenshot has ticks every 20 pixels and labels
 every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
-To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
+To correct the aim, use `p = p.at((x, y))` and call `p.preview()` again. The corrected point stays on the original
+screenshot even after a new read of the same window.
 Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
 the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
 In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
@@ -177,7 +178,8 @@ In a plain Python session, `png = p.preview()` synchronously returns PNG data fo
 
 ![3x preview of point (1437, 633) on the same screenshot](assets/screenshot-point-zoom.png)
 
-If a later read delivers a new window image, existing points keep their original mapping and new points use the new image.
+If a later read delivers a new window image, existing points keep their original mapping. Calling `app.point()` again
+selects from the newly delivered image.
 
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.

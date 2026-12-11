@@ -3,6 +3,7 @@
 """MCP output geometry and subsequent input share the actual delivered PNG space."""
 
 import base64
+import random
 import unittest
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -260,11 +261,18 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
                 self.assertEqual(connection.requests, [])
 
+                self.capture((1120, 600), ref="desktop:new")
+                await self.execute("new = read()")
+                result = await self.execute("p = p.at((520, 128))\np.preview()")
+                (detail,) = [block for block in result["content"] if block["type"] == "image"]
+                self.assertIn("2048x657", detail["_meta"]["computer-use"]["caption"])
                 result = await self.execute("computer.click(target=p)")
                 self.assertFalse(result.get("isError"), result)
                 methods = [method for method, _ in connection.requests]
                 self.assertEqual(methods, ["locatePoint", "begin", "execute", "finish"])
-                self.assertEqual(connection.requests[0][1]["point"], {"x": 1030, "y": 250})
+                locator = connection.requests[0][1]
+                self.assertEqual(locator["target"]["capture"], "desktop:fixture")
+                self.assertEqual(locator["point"], {"x": 1040, "y": 256})
 
     async def test_windows_window_image_failure_delivers_a_desktop_point(self):
         member = window("A")
@@ -393,6 +401,28 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.execute(f"obs = read()\n{print_code}\nassert_unseen()")
                 self.assert_delivery(result)
                 self.assertEqual(self.deliveries, [state])
+
+    async def test_high_detail_screenshot_fits_the_wire_budget_and_maps_the_delivered_pixels(self):
+        size = (1440, 1440)
+        buffer = BytesIO()
+        with Image.frombytes("RGB", size, random.Random(42).randbytes(3 * size[0] * size[1])) as noise:
+            noise.save(buffer, format="PNG")
+        with patch(__name__ + ".encoded_image", return_value=PNG(buffer.getvalue())):
+            self.capture(size)
+        result = await self.execute("state = read()\nprint_image(state.screenshot)")
+        images = [block for block in result["content"] if block["type"] == "image"]
+        self.assertEqual(len(images), 1, [b["text"] for b in result["content"] if b["type"] == "text"])
+        self.assertFalse(result.get("isError"))
+        self.assertLess(len(images[0]["data"]), 8 * 1024 * 1024)
+        with Image.open(BytesIO(base64.b64decode(images[0]["data"]))) as shown:
+            width, height = shown.size
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertIn(f"Screenshot: desktop {width}x{height}", text)
+        actual = self.store.map_parameters("click", {"x": 735, "y": 602})
+        self.assertAlmostEqual(actual["x"], 735 * size[0] / (width - 64))
+        self.assertAlmostEqual(actual["y"], 602 * size[1] / (height - 38))
+        with self.assertRaisesRegex(ComputerUseError, "ruler margin"):
+            self.store.map_parameters("click", {"x": width - 1, "y": 602})
 
     async def test_actual_rounded_png_dimensions_scale_each_axis_independently(self):
         _, document, state = self.capture((2301, 933))

@@ -702,8 +702,8 @@ class App:
             self._visual_frame = ""
             self._visual_window = window
             return result.with_visual(index, None)
-        # MCP may bind a resized presentation image; only the retained source
-        # PNG carries capture metadata for OCR evidence and coordinate mapping.
+        # OCR rectangles use native capture pixels. Apply the presentation map
+        # when drawing them on a resized or framed screenshot.
         screenshot = getattr(result, "source_screenshot", None) or result.screenshot
         if screenshot is None:
             return result

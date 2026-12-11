@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from computer_use.diagnostics import local_failure
 from computer_use.protocol.png import PNG, png_size
@@ -27,13 +28,18 @@ def point_preview_output(publish):
         _output.reset(token)
 
 
+@dataclass
 class PointPreview:
-    def __init__(self, png: PNG, point: Point, coordinates: ImageCoordinates | None):
-        self.pixels, already_displayed = retained_point_pixels(png)
-        self._projection = None if already_displayed else coordinates
-        self.point = point
-        self.delivered_size = coordinates.delivered_size if coordinates is not None else None
-        self._pending: object | None = None
+    point: Point
+    pixels: bytes
+    coordinates: ImageCoordinates | None
+    displayed: bool
+    _pending: object | None = field(init=False, default=None)
+
+    @classmethod
+    def from_image(cls, png: PNG, point: Point, coordinates: ImageCoordinates | None):
+        pixels, displayed = retained_point_pixels(png)
+        return cls(point, pixels, coordinates, displayed)
 
     def draw(self) -> PNG:
         publish = _output.get()
@@ -41,7 +47,9 @@ class PointPreview:
         # A second preview needs its own acknowledgement, including after a failed publication.
         if publish is not None:
             self._pending = ticket
-        pixels = render_screenshot(self.pixels, self._projection) if self._projection is not None else self.pixels
+        pixels = self.pixels
+        if not self.displayed and self.coordinates is not None:
+            pixels = render_screenshot(pixels, self.coordinates)
         png = render_point_preview(pixels, self.point)
         if publish is None:
             return png
@@ -50,8 +58,9 @@ class PointPreview:
             if self._pending is ticket:
                 self._pending = None
 
-        size = self.delivered_size
-        if size is None:
+        if self.coordinates is not None:
+            size = self.coordinates.delivered_size
+        else:
             source_size = png_size(self.pixels)
             size = source_size["width"], source_size["height"]
         register_image(png, {"kind": "point_preview", "point": self.point, "screenshotSize": size})

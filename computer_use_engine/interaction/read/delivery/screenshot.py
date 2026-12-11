@@ -8,9 +8,9 @@ from math import sqrt
 from computer_use.identity import freeze
 from computer_use.interaction.read.presentation.content import DisplayText
 from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.protocol.png import PNG, png_size
+from computer_use.protocol.png import png_size
 from computer_use.session.image_coordinates import ImageCoordinates
-from computer_use.session.images import is_coordinate_screenshot, retain_display_pixels
+from computer_use.session.images import is_coordinate_screenshot, screenshot_presentation
 from computer_use.session.observation import (
     LazyObservation,
     bind_observation_presentation,
@@ -101,5 +101,5 @@ def present_sdk_screenshot(state):
         return
     pixels, coordinates = prepare_pixels(source)
     document = project_document(observation_document(state), coordinates)
-    bind_observation_presentation(state, document, PNG(pixels), coordinates=coordinates)
-    retain_display_pixels(source, pixels)
+    png = screenshot_presentation(source, pixels, coordinates)
+    bind_observation_presentation(state, document, png, coordinates=coordinates)

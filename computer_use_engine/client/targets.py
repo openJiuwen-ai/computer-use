@@ -12,6 +12,8 @@ from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image
 from computer_use.native.contracts import Binding, Intent
 
+from .execution import on_session
+from .parameters import point as validate_point
 from .point_preview import PointPreview
 
 
@@ -31,6 +33,7 @@ class Target:
     _point: tuple | None = field(default=None, repr=False)
     _image: object = field(default=None, repr=False)
     _preview: PointPreview | None = field(default=None, repr=False)
+    _desktop_displays: tuple = field(default=(), repr=False)
     _internal: InitVar[bool] = False
 
     @staticmethod
@@ -47,6 +50,28 @@ class Target:
         if self._preview is None:
             raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
         return self._preview.draw()
+
+    @property
+    def _executor(self):
+        # Public handles share their originating controller's session executor.
+        # pylint: disable-next=protected-access
+        return self._controller._executor
+
+    @on_session
+    def at(self, point):
+        """Return a point at these absolute pixels in the same delivered screenshot."""
+        if self._preview is None:
+            raise local_failure("at() requires a screenshot point from App.point() or Computer.point().")
+        point = validate_point(point)
+        if point == self._preview.point:
+            return self
+        preview = replace(self._preview, point=point)
+        if self._image is not None:
+            return _window_point(self._controller, self._owner, point, self._image, preview)
+        mapped = self._controller.desktop.map_point(self._desktop_displays, preview.coordinates, *point)
+        target = replace(self, _point=mapped, _preview=preview, _internal=True)
+        self._controller.interfaces.windows.retain_target_capture(target, self._binding.capture)
+        return target
 
     def _window_ref_for(self, controller, instance):
         """Reuse a retained image's window within its originating application."""
@@ -157,21 +182,26 @@ def image_target(controller, owner, point):
             None,
             Binding(state["binding"]["session"], None, None, None, capture=ref),
             _point=mapped,
-            _preview=PointPreview(state["screenshot"], point, coordinates),
+            _preview=PointPreview.from_image(state["screenshot"], point, coordinates),
+            _desktop_displays=tuple(state["observation"]["displays"]),
             _internal=True,
         )
         controller.interfaces.windows.retain_target_capture(target, ref)
         return target
     image = replace(input_image(controller, owner, current=False))
     try:
-        _, mappings = image.point_mappings(point)
+        return _window_point(controller, owner, point, image)
     except ComputerUseError as error:
         if error.code == "invalid_request":
             note_pending_point_image(controller, owner, error, after=image.generation)
         raise
+
+
+def _window_point(controller, owner, point, image, preview=None):
+    _, mappings = image.point_mappings(point)
     target = Target(
         controller, owner, mappings[0].image.target, _point=point, _image=image,
-        _preview=PointPreview(image.png, point, image.delivered_coordinates), _internal=True,
+        _preview=preview or PointPreview.from_image(image.png, point, image.delivered_coordinates), _internal=True,
     )
     controller.interfaces.windows.retain_target_capture(target, *(piece.image.target.capture for piece in mappings))
     return target
