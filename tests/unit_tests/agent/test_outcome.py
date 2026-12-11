@@ -3,7 +3,7 @@
 
 """An uncertain input effect must not read like a failure that changed nothing.
 
-Every sample below is a literal result text from the 2026-12 agent runs. The
+The samples below include result text from the 2026-12 agent runs. The
 engine reports three outcomes through ``isError``: nothing delivered, delivered
 but unconfirmed, and rejected before input. Only the middle case punishes a
 retry, and the runs contain both shapes of that retry: a click re-issued on the
@@ -119,7 +119,7 @@ def test_out_of_scope_payload_reaches_the_error_field():
     assert not data.get("content")
 
 
-UNOWNED_MODAL = """Reported input window: unknown
+UNKNOWN_MODAL = """Reported input window: unknown
 Window 1: "quarterly.xlsx - LibreOffice Calc" (main, current, modal unknown, not expanded); window=1
 Directory partial: UIA window enrichment timed out"""
 
@@ -127,16 +127,9 @@ LISTED_DIALOG = """Window 1: "quarterly.xlsx - LibreOffice Calc" (main, current)
 Window 7: "" (modal unknown, parent=1); window=7"""
 
 
-def test_unnamed_modal_is_reported_as_an_input_that_went_nowhere():
-    # The 12-07 calc run spent 100 calls like this: type into the main window
-    # while a conditional-formatting dialog it cannot enumerate sits on top, read
-    # back "no effect", type again. The receipt already says the input reached no
-    # window; the model read it as a field that rejects text.
-    marked = annotate(UNOWNED_MODAL)
-    assert marked.startswith(SCOPE_MARKER)
-    assert "owns the keystrokes" in marked
-    assert "judge the edit on the document" in marked
-    assert annotate(marked) == marked
+def test_unknown_modal_metadata_does_not_establish_input_failure():
+    # Missing focus and modal metadata describe the observation, not delivery.
+    assert annotate(UNKNOWN_MODAL) == UNKNOWN_MODAL
 
 
 def test_a_dialog_that_is_merely_listed_is_not_lost_input():
@@ -191,7 +184,36 @@ def test_read_only_unknown_input_window_is_left_alone():
     data, error = annotate_result({"content": READ_ONLY_UNKNOWN_WINDOW}, None)
     assert data["content"] == READ_ONLY_UNKNOWN_WINDOW
     assert error is None
-    assert not annotate(READ_ONLY_UNKNOWN_WINDOW, write_context=True).startswith(SCOPE_MARKER)
+    assert annotate(READ_ONLY_UNKNOWN_WINDOW) == READ_ONLY_UNKNOWN_WINDOW
+
+
+@pytest.mark.parametrize("observation", [READ_ONLY_UNKNOWN_WINDOW, UNKNOWN_MODAL])
+@pytest.mark.parametrize("outcome, progress", [
+    (DISPATCHED_ONLY, {"receipts": [{"status": "dispatched"}]}),
+    (EFFECT_POSSIBLE, {"receipts": [], "failure": {"effect": "possible"}}),
+    (EFFECT_PARTIAL, {"receipts": [], "failure": {"effect": "partial"}}),
+])
+def test_unknown_observation_keeps_input_effect_in_delivered_result(observation, outcome, progress):
+    # Exercise the annotation boundary used by Toolkit.call, including the
+    # error field rendered for failed tools. Neither observation fact refutes
+    # a receipt or the explicit possible/partial effect of the write.
+    text = outcome + "\n" + observation
+    data, error = annotate_result({"content": text, "execution_progress": progress}, text)
+    assert data["content"] == MARKER + text
+    assert error == MARKER + text
+
+
+@pytest.mark.parametrize("observation", [READ_ONLY_UNKNOWN_WINDOW, UNKNOWN_MODAL])
+def test_unknown_observation_next_to_read_failure_is_unchanged(observation):
+    # A script can return one read before a second read fails, without input.
+    failure = "ComputerUseError: read [Editor]: window observation timed out\nEffect: none"
+    text = observation + "\n" + failure
+    data, error = annotate_result({
+        "content": text,
+        "execution_progress": {"receipts": [], "failure": {"effect": "none"}},
+    }, failure)
+    assert data["content"] == text
+    assert error == failure
 
 
 MIXED_DISPATCH_THEN_UNSENT = (
@@ -201,11 +223,12 @@ MIXED_DISPATCH_THEN_UNSENT = (
 )
 
 
-def test_later_unsent_step_keeps_earlier_dispatch():
+@pytest.mark.parametrize("status", ["dispatched", "verified"])
+def test_later_unsent_step_keeps_earlier_dispatch(status):
     assert effect_of(MIXED_DISPATCH_THEN_UNSENT) == "unconfirmed"
     progress = {
         "receipts": [
-            {"status": "dispatched"},
+            {"status": status},
             {"status": "failed"},
         ]
     }

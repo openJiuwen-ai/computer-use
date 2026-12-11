@@ -94,34 +94,36 @@ async def run(output):
             assert list(image.size) == delivered and original_size[0] > delivered[0] and original_size[1] > delivered[1]
             full = json.loads(await asyncio.to_thread(subprocess.check_output, [recognizer, "Use blue"], input=png))
             boxes = {
-                int(ref): tuple(map(int, (l, t, r, b)))
-                for ref, l, t, r, b in re.findall(
+                int(ref): tuple(map(int, (left, top, right, bottom)))
+                for ref, left, top, right, bottom in re.findall(
                     r"Window (\d+) bounds \((\d+), (\d+)\) to \((\d+), (\d+)\)",
                     text,
                 )
             }
             (child,) = [
-                ref for ref, (l, t, r, b) in boxes.items() if ref != owner and l <= full[0] <= r and t <= full[1] <= b
+                ref
+                for ref, (left, top, right, bottom) in boxes.items()
+                if ref != owner and left <= full[0] <= right and top <= full[1] <= bottom
             ]
-            l, t, r, b = boxes[child]
-            assert l > 0 and t > 0
+            left, top, right, bottom = boxes[child]
+            assert left > 0 and top > 0
             # Crop the pixels actually received by the client. Convert back to the published canvas
             # before app.point; a caller-created image has no SDK window coordinate binding.
-            crop = image.crop((l, t, r + 1, b + 1))
+            crop = image.crop((left, top, right + 1, bottom + 1))
             crop.save(output / "child-crop.png")
         local = json.loads(
             await asyncio.to_thread(
                 subprocess.check_output, [recognizer, "Use blue"], input=(output / "child-crop.png").read_bytes()
             )
         )
-        xy = [l + local[0], t + local[1]]
+        xy = [left + local[0], top + local[1]]
         assert max(abs(a - b) for a, b in zip(xy, full, strict=True)) <= 4
         evidence["measurement"] = {
             "sourceSize": original_size,
             "deliveredSize": delivered,
             "owner": owner,
             "child": child,
-            "inclusiveChildBounds": [l, t, r, b],
+            "inclusiveChildBounds": [left, top, right, bottom],
             "sourceWholeOCR": full,
             "croppedOCR": local,
             "deliveredPoint": xy,
@@ -140,7 +142,7 @@ async def run(output):
         assert press["window"] == opened["target"]["childWindow"] and press["insideVisibleControl"]
         assert 0 < press["visibleWidth"] < press["fullWidth"]
         w, h = opened["target"]["childFrame"][2:]
-        expected = [local[0] * w / (r - l + 1), h - local[1] * h / (b - t + 1)]
+        expected = [local[0] * w / (right - left + 1), h - local[1] * h / (bottom - top + 1)]
         evidence["expectedWindowPoint"] = expected
         assert max(abs(a - b) for a, b in zip(press["windowPoint"], expected, strict=True)) <= 2
         await call("client.close()")
