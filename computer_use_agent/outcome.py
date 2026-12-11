@@ -62,6 +62,14 @@ LAST_STEP_UNSENT_MARKER = (
 )
 
 
+def strip_annotation(text: str) -> str:
+    """Remove one exact agent-owned prefix when matching original tool evidence."""
+    for marker in (MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER):
+        if text.startswith(marker):
+            return text[len(marker):]
+    return text
+
+
 def _receipts(progress: Mapping[str, Any] | None) -> tuple[dict, ...]:
     if not isinstance(progress, Mapping):
         return ()

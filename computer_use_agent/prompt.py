@@ -103,6 +103,13 @@ A picture is identified by what
 it shows: in a cover, thumbnail or image grid, crop or zoom the tiles until you can see
 what each holds, then click the matching tile; a grid of tiles is not a dropdown, so
 arrowing to the nth entry takes whatever had focus, not the nth picture.
+When observed candidates have duplicate names and the user distinguishes them by path,
+account or another attribute, confirm that attribute before opening, playing or submitting
+the target. Reuse sufficient identity evidence from the current observation; otherwise inspect
+available identity details, such as columns or Properties. Selecting a row to inspect its properties is fine.
+Do not try candidates by executing the requested action. Associate the observed identity
+with the actual element, refreshing it when a list change invalidates the evidence used to identify it.
+If available observations cannot distinguish the candidates, ask for the missing information.
 Clear a field before you type into it, unless the request says to add to what is
 already there. A pointer click puts the caret where the click landed, not at the
 end, so typing into a field that already holds text splices the two together.

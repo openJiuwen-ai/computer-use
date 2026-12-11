@@ -7,6 +7,7 @@ import json
 import logging
 import re
 
+from computer_use.errors import confirmed_no_requested_input
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
 from .history import (
@@ -82,13 +83,13 @@ class ComputerUseRail(AgentRail):
         super().__init__()
         self._toolkit = toolkit
         self._image_scopes = {}
-        self._failed_scripts = {}
+        self._no_effect_failures = {}
         self._frame_digests = {}
         self._still_streak = {}
         self._model_calls = 0
 
     async def before_invoke(self, ctx):
-        self._failed_scripts.clear()
+        self._no_effect_failures.clear()
         self._frame_digests.clear()
         self._still_streak.clear()
         await self._toolkit.check_desktop()
@@ -98,11 +99,11 @@ class ComputerUseRail(AgentRail):
         if not isinstance(inputs, ToolCallInputs):
             return
         if inputs.tool_name != "computer_use":
-            self._failed_scripts.clear()
+            self._no_effect_failures.clear()
             return
         data = getattr(inputs.tool_result, "data", None)
         if not isinstance(data, dict):
-            self._failed_scripts.clear()
+            self._no_effect_failures.clear()
             return
         for item in data.get("multimodal", ()):
             scope = item.get("observation_scope")
@@ -110,13 +111,14 @@ class ComputerUseRail(AgentRail):
                 label = f"Image loaded from {item['source']}: {item['source_path']}"
                 self._image_scopes[label] = (scope, item["data_url"])
 
-        note = self._failure_advisory(inputs, data.get("execution_progress") or {})
+        raw = data.get("mcp_result")
+        metadata = raw.get("_meta", {}).get("computer-use", {}) if isinstance(raw, dict) else {}
+        note = self._failure_advisory(data.get("execution_progress") or {}, metadata)
         if note and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + note
         still = self._frame_advisory(data)
         if still and inputs.tool_msg is not None and isinstance(inputs.tool_msg.content, str):
             inputs.tool_msg.content += "\n\n" + still
-        raw = data.get("mcp_result")
         if isinstance(raw, dict):
             remember_observations(inputs.tool_msg, raw)
 
@@ -160,33 +162,40 @@ class ComputerUseRail(AgentRail):
                 self._still_streak.pop(scope, None)
         return _STILL_MARKER if repeated else None
 
-    def _failure_advisory(self, inputs, progress):
+    def _failure_advisory(self, progress, metadata=None):
+        metadata = metadata or {}
         failure = progress.get("failure") or {}
         if progress.get("completion") == "unknown" or failure.get("effect") in ("possible", "partial"):
-            self._failed_scripts.clear()
+            self._no_effect_failures.clear()
             return "Observe the affected state before retrying. This call may already have changed it."
-        if failure.get("receipt") or progress.get("receipts"):
-            self._failed_scripts.clear()
+        # Final MCP receipts retain impact; the recovery summary does not.
+        receipts = list(metadata.get("receipts", progress.get("receipts", ())))
+        if failure.get("receipt"):
+            receipts.append({**failure["receipt"], "impact": metadata.get("failure", {}).get("impact")})
+        if any(
+            isinstance(receipt, dict)
+            and (
+                receipt.get("status") == "dispatched"
+                or receipt.get("status") == "verified" and not confirmed_no_requested_input(receipt.get("impact"))
+            )
+            for receipt in receipts
+        ):
+            # Successful action evidence resets unless the SDK confirms no input.
+            self._no_effect_failures.clear()
             return None
-        arguments = inputs.tool_args
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except ValueError:
-                return None
-        code = arguments.get("code") if isinstance(arguments, dict) else None
-        error = getattr(inputs.tool_result, "error", None)
-        if not isinstance(code, str):
-            return None
-        previous, count = self._failed_scripts.pop(code, (None, 0))
         finished_with_error = progress.get("completion") == "finished" and progress.get("isError")
-        if finished_with_error and failure.get("effect") == "none" and isinstance(error, str):
-            identity = (failure.get("code"), failure.get("target"), error)
-            count = count + 1 if identity == previous else 1
-            self._failed_scripts[code] = (identity, count)
+        code, target = failure.get("code"), failure.get("target")
+        no_effect_failure = finished_with_error and failure.get("effect") == "none"
+        identified_failure = isinstance(code, str) and isinstance(target, str) and target not in ("", "request")
+        if no_effect_failure and identified_failure:
+            # Script edits, printed text and reads alone do not establish input progress.
+            identity = (code, target)
+            count = self._no_effect_failures.get(identity, 0) + 1
+            self._no_effect_failures[identity] = count
             if count % _ADVISE_AFTER == 0:
                 return (
-                    f"This exact computer_use script returned the same no-effect failure {count} times this turn. "
+                    f"SDK-reported target {target!r} returned the same no-effect failure {count} times ({code}) "
+                    "without intervening action progress. "
                     "Use the available evidence to change the approach before retrying."
                 )
         return None
