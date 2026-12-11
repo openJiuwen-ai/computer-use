@@ -155,15 +155,29 @@ class InterfaceImage:
             return self
         return replace(self, pieces=pieces, membership=membership, source_canvas=self.source_canvas or self)
 
-    def _outside_frame(self, point: Point) -> str:
-        """Place the refused point against the region this window owns in the frame."""
-        x, y = math.floor(point[0]), math.floor(point[1])
+    def _outside_frame(self, delivered: Point, source: Point) -> str:
+        """Place the refused point against the region this window owns in the delivered frame."""
         if not self.pieces:
+            x, y = math.floor(delivered[0]), math.floor(delivered[1])
             return f"({x}, {y}) is not on this frame"
         left = min(piece.box[0] for piece in self.pieces)
         top = min(piece.box[1] for piece in self.pieces)
         right = max(piece.box[0] + piece.box[2] for piece in self.pieces)
         bottom = max(piece.box[1] + piece.box[3] for piece in self.pieces)
+        # Agent clicks are in delivered pixels; map the owned box the same way so
+        # the numbers match the screenshot the caller actually holds.
+        if self.delivered_coordinates is not None:
+            x, y = (round(value, 1) for value in delivered)
+            corner_a = self.delivered_coordinates.delivered_point((left, top))
+            corner_b = self.delivered_coordinates.delivered_point((right, bottom))
+            left_d, top_d = (round(value, 1) for value in corner_a)
+            right_d, bottom_d = (round(value, 1) for value in corner_b)
+            return (
+                f"({x}, {y}) lies outside the ({left_d}, {top_d})-({right_d}, {bottom_d}) region "
+                "this window owns in the delivered image, so the pixel belongs to another window "
+                "composed into it"
+            )
+        x, y = math.floor(source[0]), math.floor(source[1])
         return (
             f"({x}, {y}) lies outside the ({left}, {top})-({right}, {bottom}) region this window "
             "owns in that frame, so the pixel belongs to another window composed into it"
@@ -171,6 +185,7 @@ class InterfaceImage:
 
     def point_mappings(self, point: Point) -> tuple[Point, tuple[ImagePiece, ...]]:
         """Locate a delivered point geometrically, retaining each in-scope mapping at that point."""
+        delivered = point
         if self.delivered_coordinates is not None:
             point = self.delivered_coordinates.source_point(point)
         pieces = tuple(piece for piece in reversed(self.pieces) if piece.contains(point))
@@ -196,7 +211,7 @@ class InterfaceImage:
                     # member of the composite, which "read it again" cannot fix.
                     raise local_failure(
                         "the point is outside the selected window's captured scope — "
-                        f"{self._outside_frame(point)}. Read the window again "
+                        f"{self._outside_frame(delivered, point)}. Read the window again "
                         "and take the point from the new frame; the same point against the same "
                         "frame cannot land.")
         raise local_failure(

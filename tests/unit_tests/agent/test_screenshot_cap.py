@@ -82,3 +82,15 @@ def test_text_and_tool_messages_survive():
     trim_screenshots(messages)
     assert messages[0].content[0]["text"] == "start"
     assert messages[1].content == "capture 0"
+
+
+def test_user_reference_images_are_not_part_of_the_quota():
+    label, image = _image("reference")
+    messages = [_message("user", [label, image])]
+    for number in range(MAX_IMAGES):
+        tool_label, tool_image = _image(f"Image run.1.{number}")
+        messages.append(_message("tool", f"capture {number}"))
+        messages.append(_message("user", [tool_label, tool_image]))
+    assert trim_screenshots(messages) is False
+    assert messages[0].content[1]["type"] == "image_url"
+    assert len(_images(messages)) == MAX_IMAGES + 1

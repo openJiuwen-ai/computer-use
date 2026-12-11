@@ -24,7 +24,9 @@ keys against the same frame six times while the dialog stays untouched.
 
 The engine already knows which case it is. This module carries that knowledge
 into the text the model reads, instead of leaving it to a prompt rule that has
-to guess.
+to guess. Markers are applied per call from both the rendered text and, when
+present, ``execution_progress`` receipts so a later refused step cannot erase an
+earlier dispatch, and a read-only observation cannot be misread as lost input.
 """
 
 from __future__ import annotations
@@ -82,26 +84,78 @@ UNSENT_MARKER = (
     "Scrolling further in the same frame will not give the old handle a viewport.\n\n"
 )
 
+LAST_STEP_UNSENT_MARKER = (
+    "NOT SENT (last step only): a later action in this call was refused before input left the "
+    "agent. Earlier Action [dispatched]/verified receipts in the same result still stand — "
+    "read those surfaces before repeating them. For the refused step, scroll into view, re-read, "
+    "and click the element from the new frame.\n\n"
+)
+
+
+def _receipts(progress: Mapping[str, Any] | None) -> tuple[dict, ...]:
+    if not isinstance(progress, Mapping):
+        return ()
+    items = progress.get("receipts")
+    if not isinstance(items, list):
+        return ()
+    return tuple(item for item in items if isinstance(item, dict))
+
+
+def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
+    return any(str(item.get("status") or "") in ("dispatched", "verified") for item in _receipts(progress))
+
+
+def _write_failure(progress: Mapping[str, Any] | None, error: Any, text: str) -> bool:
+    failure = progress.get("failure") if isinstance(progress, Mapping) else None
+    if isinstance(failure, Mapping) and failure:
+        return True
+    if isinstance(error, str) and error.strip():
+        return True
+    if "ComputerUseError" in text or _EFFECT.search(text) or _RECEIPT.search(text) or _NOT_SENT.search(text):
+        return True
+    return False
+
 
 def effect_of(text: str) -> str | None:
     """Classify a tool result as ``none``, ``unconfirmed`` or unknown (``None``)."""
     if not isinstance(text, str) or not text:
         return None
-    if _NOT_SENT.search(text):
-        return _NONE                   # the refusal says so: no input left the agent
     effects = {value for value in _EFFECT.findall(text)}
-    if effects & {"possible", "partial"}:
-        return _UNCONFIRMED
-    if _RECEIPT.search(text) or _BARE.search(text):
+    unconfirmed = bool(effects & {"possible", "partial"} or _RECEIPT.search(text) or _BARE.search(text))
+    # "no requested X sent" means nothing left the agent. The native path still
+    # prints Effect: possible on that refusal — ignore that false label. An
+    # Action [dispatched] earlier in the same call still counts as unconfirmed.
+    if _NOT_SENT.search(text):
+        return _UNCONFIRMED if (_RECEIPT.search(text) or _BARE.search(text)) else _NONE
+    if unconfirmed:
         return _UNCONFIRMED
     if effects:
         return _NONE
     return None
 
 
-def unowned_input(text: str) -> bool:
-    """Whether the input had no window it could land in."""
-    return bool(isinstance(text, str) and (_SCOPE.search(text) or _UNOWNED.search(text)))
+def unowned_input(text: str, *, write_context: bool = False) -> bool:
+    """Whether the input had no window it could land in.
+
+    Geometric out-of-scope errors always count. ``Reported input window: unknown``
+    and ``modal unknown, not expanded`` only count when a write was attempted —
+    the same phrases appear on read-only observations and must keep their
+    original meaning there.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    if _SCOPE.search(text):
+        return True
+    if not _UNOWNED.search(text):
+        return False
+    if not write_context:
+        return True
+    return bool(
+        "ComputerUseError" in text
+        or _EFFECT.search(text)
+        or _RECEIPT.search(text)
+        or _NOT_SENT.search(text)
+    )
 
 
 def unsent_input(text: str) -> bool:
@@ -109,11 +163,22 @@ def unsent_input(text: str) -> bool:
     return bool(isinstance(text, str) and _NOT_SENT.search(text))
 
 
-def annotate(text: str) -> str:
+def annotate(text: str, *, write_context: bool = False, prior_dispatch: bool = False) -> str:
     """Prefix an uncertain result with the reading the model must apply to it."""
     if unsent_input(text):
-        return text if text.startswith(UNSENT_MARKER) else UNSENT_MARKER + text
-    if unowned_input(text):
+        marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
+        if text.startswith((marker, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER)):
+            return text
+        return marker + text
+    if unowned_input(text, write_context=write_context):
+        if write_context and not (
+            _SCOPE.search(text)
+            or "ComputerUseError" in text
+            or _EFFECT.search(text)
+            or _RECEIPT.search(text)
+            or _NOT_SENT.search(text)
+        ):
+            return text
         return text if text.startswith(SCOPE_MARKER) else SCOPE_MARKER + text
     if effect_of(text) != _UNCONFIRMED:
         return text
@@ -124,14 +189,28 @@ def annotate(text: str) -> str:
 
 def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     """Return the payload and error text a tool call should expose to the model."""
+    progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else None
+    prior_dispatch = _prior_dispatch(progress)
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""
     error_like = error if isinstance(error, str) else ""
+    combined = "\n".join(part for part in (content_like, error_like) if part)
+    write_context = _write_failure(progress, error, combined) or prior_dispatch
     effect = effect_of(content_like) or effect_of(error_like)
-    scoped = unowned_input(content_like) or unowned_input(error_like)
+    scoped = unowned_input(content_like, write_context=True) or unowned_input(error_like, write_context=True)
+    if scoped and not write_context and not _SCOPE.search(combined):
+        scoped = False
     unsent = unsent_input(content_like) or unsent_input(error_like)
     if effect != _UNCONFIRMED and not scoped and not unsent:
         return dict(data), error
-    marked_content = annotate(content_like) if content_like else content
-    marked_error = annotate(error_like) if error_like else annotate(content_like)
+    marked_content = (
+        annotate(content_like, write_context=write_context, prior_dispatch=prior_dispatch)
+        if content_like
+        else content
+    )
+    marked_error = (
+        annotate(error_like, write_context=write_context, prior_dispatch=prior_dispatch)
+        if error_like
+        else annotate(content_like, write_context=write_context, prior_dispatch=prior_dispatch)
+    )
     return {**data, "content": marked_content}, marked_error

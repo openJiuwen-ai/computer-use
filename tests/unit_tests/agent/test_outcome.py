@@ -14,7 +14,8 @@ submit that reported ``Effect: possible``.
 import pytest
 
 from computer_use_agent.outcome import (
-    MARKER, SCOPE_MARKER, UNSENT_MARKER, annotate, annotate_result, effect_of,
+    LAST_STEP_UNSENT_MARKER, MARKER, SCOPE_MARKER, UNSENT_MARKER, annotate,
+    annotate_result, effect_of,
 )
 
 EFFECT_NONE = """ComputerUseError: [request]: native observation identity changed
@@ -177,3 +178,41 @@ def test_an_unsent_click_is_marked_in_the_error_field_too():
     data, error = annotate_result({"content": ""}, UNSENT_CLICK)
     assert error.startswith(UNSENT_MARKER)
     assert "OUTCOME: unconfirmed" not in error
+
+
+READ_ONLY_UNKNOWN_WINDOW = """Reported input window: unknown
+Window 1: "quarterly.xlsx - LibreOffice Calc" (main, current); window=1
+Tree: full"""
+
+
+def test_read_only_unknown_input_window_is_left_alone():
+    # A successful app.read() can echo the same phrase without any write. Marking
+    # it as lost input made the model abandon a working observation.
+    data, error = annotate_result({"content": READ_ONLY_UNKNOWN_WINDOW}, None)
+    assert data["content"] == READ_ONLY_UNKNOWN_WINDOW
+    assert error is None
+    assert not annotate(READ_ONLY_UNKNOWN_WINDOW, write_context=True).startswith(SCOPE_MARKER)
+
+
+MIXED_DISPATCH_THEN_UNSENT = (
+    DISPATCHED_ONLY
+    + "\n"
+    + UNSENT_CLICK
+)
+
+
+def test_later_unsent_step_keeps_earlier_dispatch():
+    assert effect_of(MIXED_DISPATCH_THEN_UNSENT) == "unconfirmed"
+    progress = {
+        "receipts": [
+            {"status": "dispatched"},
+            {"status": "failed"},
+        ]
+    }
+    data, error = annotate_result(
+        {"content": MIXED_DISPATCH_THEN_UNSENT, "execution_progress": progress},
+        MIXED_DISPATCH_THEN_UNSENT,
+    )
+    assert data["content"].startswith(LAST_STEP_UNSENT_MARKER)
+    assert "Action [dispatched]" in data["content"]
+    assert error.startswith(LAST_STEP_UNSENT_MARKER)

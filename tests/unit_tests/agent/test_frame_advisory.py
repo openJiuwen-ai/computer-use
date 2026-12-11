@@ -20,9 +20,14 @@ def _rail():
     return rail
 
 
-def _frame(url, *, dispatched=True, scope="window:2"):
+def _frame(url, *, dispatched=True, scope="window:2", after_action=1):
+    path = f"Image 1\nCaptured after Action #{after_action}." if after_action else "Image 1"
     return {
-        "multimodal": [{"observation_scope": scope, "data_url": url}],
+        "multimodal": [{
+            "observation_scope": scope,
+            "data_url": url,
+            "source_path": path,
+        }],
         "execution_progress": {"receipts": [{"status": "dispatched" if dispatched else "none"}]},
     }
 
@@ -73,3 +78,39 @@ def test_a_result_without_images_is_ignored():
     rail = _rail()
     assert rail._frame_advisory({"multimodal": []}) is None
     assert rail._frame_advisory({}) is None
+
+
+def test_an_unrelated_still_window_does_not_contradict_a_verified_change():
+    rail = _rail()
+    first = {
+        "multimodal": [
+            {
+                "observation_scope": "window:A",
+                "data_url": "AAAA",
+                "source_path": "Image 1",
+            },
+            {
+                "observation_scope": "window:B",
+                "data_url": "BBBB",
+                "source_path": "Image 2\nCaptured after Action #1.",
+            },
+        ],
+        "execution_progress": {"receipts": [{"status": "verified"}]},
+    }
+    second = {
+        "multimodal": [
+            {
+                "observation_scope": "window:A",
+                "data_url": "AAAA",
+                "source_path": "Image 1",
+            },
+            {
+                "observation_scope": "window:B",
+                "data_url": "CCCC",
+                "source_path": "Image 2\nCaptured after Action #1.",
+            },
+        ],
+        "execution_progress": {"receipts": [{"status": "verified"}]},
+    }
+    assert rail._frame_advisory(first) is None
+    assert rail._frame_advisory(second) is None

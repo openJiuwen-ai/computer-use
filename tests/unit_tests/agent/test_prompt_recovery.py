@@ -57,14 +57,15 @@ def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():
     for value in ("read the list, detail or control it writes to",
                   "a blind retry duplicates the record",
                   "remove or correct\nit from the app's own screen",
-                  "blanking is not removing"):
+                  "blanking is not removing",
+                  "Prefer fixing a wrong record in place"):
         assert value in INSTRUCTIONS
 
 
 def test_no_effect_is_a_result():
     """A retry on ``Effect: none`` stacked a second write on a dead session."""
-    for value in ("effect was none", "session was retired", "observation is invalid",
-                  "the same user", "surface the task names"):
+    for value in ("effect was none", "requested input was sent",
+                  "keep those receipts", "the same user", "surface the task names"):
         assert value in INSTRUCTIONS
 
 

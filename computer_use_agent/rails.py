@@ -5,6 +5,7 @@
 import hashlib
 import json
 import logging
+import re
 
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
@@ -32,6 +33,7 @@ _STILL_MARKER = (
 # counted apart from text or the estimate is off by two orders of magnitude.
 _IMAGE_TOKENS = 1600
 _LOG = logging.getLogger(__name__)
+_AFTER_ACTION = re.compile(r"Captured after Action #(\d+)")
 
 
 def _content_size(content):
@@ -125,27 +127,30 @@ class ComputerUseRail(AgentRail):
         window it aimed at moved is in the pixels, and a run that never hears
         that difference keeps clicking dead points (driver_ops spent 87 turns
         on one window, 37 of them scrolling, none of them reading its tree).
+        Only frames captured after a specific action are judged, and only against
+        that action's own receipt — an unrelated window's still pixels must not
+        contradict a verified change elsewhere in the same call.
         """
-        frames = {}
+        progress = data.get("execution_progress") or {}
+        receipts = [item for item in progress.get("receipts") or () if isinstance(item, dict)]
+        repeated = False
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
             has_scope = isinstance(scope, str) and bool(scope)
             has_url = isinstance(url, str) and bool(url)
-            if has_scope and has_url:
-                frames[scope] = hashlib.blake2b(
-                    url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
-        if not frames:
-            return None
-        progress = data.get("execution_progress") or {}
-        dispatched = any(
-            str(receipt.get("status") or "") in ("dispatched", "verified")
-            for receipt in progress.get("receipts") or ()
-        )
-        repeated = False
-        for scope, digest in frames.items():
+            if not has_scope or not has_url:
+                continue
+            digest = hashlib.blake2b(url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
             before = self._frame_digests.get(scope)
             self._frame_digests[scope] = digest
-            if not dispatched or before is None:
+            path = str(item.get("source_path") or "")
+            match = _AFTER_ACTION.search(path)
+            if match is None:
+                continue
+            action = int(match.group(1))
+            receipt = receipts[action - 1] if 1 <= action <= len(receipts) else None
+            status = str((receipt or {}).get("status") or "")
+            if status not in ("dispatched", "verified") or before is None:
                 continue
             if before == digest:
                 streak = self._still_streak.get(scope, 0) + 1
@@ -191,12 +196,12 @@ class ComputerUseRail(AgentRail):
             return
         messages = list(ctx.context.get_messages())
         changed = compact_observations(messages)
+        # Cap tool screenshots before scope dedup so "unchanged from" notes
+        # cannot point at frames the hard cap is about to drop.
+        changed |= trim_screenshots(messages)
         if self._image_scopes:
             self._image_scopes, images_changed = compact_screenshots(messages, self._image_scopes)
             changed |= images_changed
-        # Scope dedup needs engine scope evidence and only folds one window's
-        # repeats; the hard cap is what actually bounds a window-hopping run.
-        changed |= trim_screenshots(messages)
         # The same unbounded growth applies to text: a tree-heavy run carried
         # 158k estimated tokens of tool output with almost no images.
         changed |= trim_tool_text(messages)

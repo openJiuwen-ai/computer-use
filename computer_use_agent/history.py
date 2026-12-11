@@ -144,18 +144,33 @@ def compact_screenshots(messages, image_scopes):
     return retained, bool(changes)
 
 
+def _tool_produced_image(messages, index) -> bool:
+    """Whether this message carries a desktop capture from a tool turn.
+
+    Initial user attachments are reference material and must stay in place when
+    the history is capped. DeepAgent places tool screenshots in the user message
+    that follows a tool reply; those count toward the quota.
+    """
+    message = messages[index]
+    role = getattr(message, "role", "")
+    if role == "tool":
+        return True
+    if role != "user" or index == 0:
+        return False
+    return getattr(messages[index - 1], "role", "") == "tool"
+
+
 def trim_screenshots(messages, keep=MAX_IMAGES):
-    """Keep only the most recent ``keep`` images anywhere in the history.
+    """Keep only the most recent ``keep`` tool-produced screenshots.
 
     Scope matching cannot bound the history on its own: it needs engine scope
     evidence, and even then it only folds repeats of one window.  This walks
-    every message block and replaces all but the newest captures with a text
-    placeholder, which keeps the surface order the model saw and stays correct
-    whether the images arrived in a tool reply or in the following user message.
+    tool captures and replaces all but the newest ones with a text placeholder.
+    User-provided reference images are never part of the quota.
     """
     positions = []
     for index, message in enumerate(messages):
-        if not isinstance(message.content, list):
+        if not isinstance(message.content, list) or not _tool_produced_image(messages, index):
             continue
         for position, block in enumerate(message.content):
             if isinstance(block, dict) and block.get("type") == "image_url":
