@@ -31,11 +31,15 @@ from .baseline_store import DeliveredBaselineStore
 
 class OutputBuffer:
     TEXT_LIMIT = 256 * 1024
+    READ_OMITTED = "Further read results omitted (MCP output limit)."
 
     def __init__(self):
         self.content = []
         self._bytes = self._text_bytes = 0
         self._merge_text = False
+        self._slots = None
+        self._read_bytes = self._read_count = 0
+        self._read_omitted = False
 
     @property
     def remaining_text_bytes(self):
@@ -57,8 +61,63 @@ class OutputBuffer:
         if append:
             last["text"] += "\n" + block["text"]
         else:
-            self.content.append(block)
+            self.content.append(dict(block) if merge_text else block)
         self._merge_text = merge_text
+        if self._slots is not None:
+            self._slots.append((block, merge_text))
+
+    def append_read(self, text):
+        """Retain a bounded prefix of automatic reads separately from required output."""
+        if self._read_omitted:
+            return None
+        if self._slots is None:
+            self._slots = [(block, False) for block in self.content]
+            if self._merge_text:
+                self._slots[-1] = (dict(self.content[-1]), True)
+        size = len(utf8(text)) + int(self._read_count > 0)
+        if self._read_bytes + size > self.TEXT_LIMIT:
+            self._read_omitted = True
+            text = self.READ_OMITTED
+        self._slots.append(text)
+        self._read_count += 1
+        self._read_bytes += size
+        return text
+
+    def _render_reads(self, count):
+        output = OutputBuffer()
+        reads = 0
+        for slot in self._slots:
+            if isinstance(slot, tuple):
+                output.append(*slot)
+                continue
+            if reads < count:
+                text = slot
+                if reads + 1 == count < self._read_count:
+                    text += "\n" + self.READ_OMITTED
+                output.append({"type": "text", "text": text}, True)
+            elif reads == 0:
+                output.append({"type": "text", "text": self.READ_OMITTED}, True)
+            reads += 1
+        return output.content
+
+    def with_reads(self):
+        """Keep receipts, images and stdout first in the budget, in original call order."""
+        if self._slots is None:
+            return self.content
+        # Try all reads first. On overflow find a prefix that also fits the
+        # omission notice using the same byte, separator and block accounting.
+        best = self.content
+        low, high = 0, self._read_count
+        count = high
+        while low <= high:
+            try:
+                best = self._render_reads(count)
+            except RuntimeError:
+                high = count - 1
+            else:
+                low = count + 1
+            count = (low + high) // 2
+        return best
 
 
 def is_output(value):

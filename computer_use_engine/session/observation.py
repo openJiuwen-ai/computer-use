@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from computer_use.identity import FrozenRecord
 from computer_use.session.detail_pages import CapturedDetailPages
+from computer_use.session.results import displayed_read
 
 _UNSET = object()
 
@@ -153,8 +154,9 @@ class LazyObservation(FrozenRecord):
         object.__setattr__(clone, "_rendered_text", None)
         return clone
 
+    @displayed_read
     def read_details(self, *, element: int | None = None, cursor: str | None = None, length: int = 4096) -> TextPage:
-        """Page retained native facts and diagnostics from this observation.
+        """Print and return a page of retained native facts and diagnostics from this observation.
 
         Default pages share this observation's text/image presentation. Explicit
         native detail documents retain their original screen/AX coordinate space.

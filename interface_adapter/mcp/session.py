@@ -562,7 +562,10 @@ class ExecutionSession:
                             else block,
                         )
                     )
-                    pending["output"].append(block, message.get("mergeText") is True)
+                    if message.get("readResult") is True:
+                        pending["output"].append_read(block["text"])
+                    else:
+                        pending["output"].append(block, message.get("mergeText") is True)
                 else:
                     if not isinstance(message.get("content"), list) or any(
                         not is_output(block) for block in message["content"]
@@ -781,7 +784,7 @@ class ExecutionSession:
                     if part is not None
                 )
             )
-            result["content"] = (self._pending["output"].content.copy() if self._pending is not None else []) + result[
+            result["content"] = (self._pending["output"].with_reads() if self._pending is not None else []) + result[
                 "content"
             ]
             self._journal.record(dict(kind="execution_reset", reason=reason, complete=failure is None))

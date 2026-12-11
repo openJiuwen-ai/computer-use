@@ -152,6 +152,8 @@ def test_mcp_preloaded_namespace():
         "computer": handle,
         "print": host.print,
         "print_image": host.print_image,
+        "ClickOption": sdk.ClickOption,
+        "ComputerUseError": sdk.ComputerUseError,
     }
 
 
@@ -323,7 +325,10 @@ def test_mcp_advertised_tool_contracts_and_reset_result():
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 65536,
-                    "description": "Synchronous Python code. Observations, images and action receipts are presented automatically.",
+                    "description": (
+                        "Synchronous Python code. The tool automatically displays read results, "
+                        "images and action receipts."
+                    ),
                 },
             },
         },

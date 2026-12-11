@@ -166,8 +166,9 @@ async def exercise(source, out):
             )
             eof = await wait_path(out / "hold.eof.json")
             assert eof == {"consumed": 3, "expected": 3, "activeLease": True}, eof
-            recovered = await tool(2, setup("recover") + "\nprint('Recovery apps:', computer.list_apps())")
-            assert recovered["result"]["content"] == [{"type": "text", "text": "Recovery apps: []"}], recovered
+            # This replay also runs against older SDKs that require an explicit print.
+            recovered = await tool(2, setup("recover") + "\nprint(computer.list_apps())")
+            assert recovered["result"]["content"] == [{"type": "text", "text": "[]"}], recovered
             assert recovered["result"].get("isError") is not True, recovered
         finally:
             child.stdin.close()

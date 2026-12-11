@@ -77,10 +77,10 @@ uv run --python 3.12 --no-sync computer-use-mcp
 请使用 computer_use 列出正在运行的应用，确认能够调用本机后端。
 ```
 
-工具中已提供 `computer`、`print()` 和 `print_image()`，对应的首次验证代码为：
+工具中已提供 `computer`。直接调用 `list_apps()` 就会打印应用列表。
 
 ```python
-print(computer.list_apps())
+computer.list_apps()
 ```
 
 应看到后端返回的应用列表。工具发现确认 MCP 连通，应用枚举确认 Agent 能实际调用本机后端。
@@ -94,8 +94,10 @@ macOS 的 App 和 Element 操作使用对象或定向输入。需要全局输入
 
 ## 4. 接口使用参考
 
-SDK 方法同步返回结果。通过 `computer.app(id)` 选应用，用 `app.read(view="both")` 观察，再用
-`app.element(name_or_path).click()` 等方法操作。显式读取每次重新采集。MCP 首次交付完整观察，
+SDK 的读取方法会自动打印结果，同时同步返回原对象。在普通 Python 脚本和 MCP 中，
+即使把结果赋给变量，也能直接看到应用和窗口目录、界面树、文本页以及观察详情页。
+通过 `computer.app(id)` 选应用，`app.read(view="both")` 会自动展示界面树和截图，再用
+`app.element(name_or_path).click()` 等方法操作。显式读取界面时会重新采集。MCP 首次交付完整观察，
 后续默认返回 diff，可用 `app.read(full=True)` 请求全文。SDK 的 `observation.text` 始终是完整文字。
 
 同次工具调用保留每条动作回执。同一范围的自动观察可合并，独立弹层和显式读取仍分别交付。
@@ -112,10 +114,11 @@ from computer_use import Computer
 
 
 with Computer() as computer:
-    for app in computer.list_apps():
-        print(app.id, app.display_name, app.is_running)
+    computer.list_apps()
 ```
 
+需要继续使用列表时，可以写成 `apps = computer.list_apps()`。请求截图的读取会在终端打印截图字节数，
+PNG 数据可从返回对象的 `screenshot` 字段获取。MCP 会把截图作为图片展示。
 上下文管理器退出时调用 `Computer.close()`。嵌入 asyncio 或 GUI 应用时，在工作线程中运行阻塞的 SDK 操作。
 
 **窗口范围。** 公开对象为 `Computer → App → Element`。用观察结果中 `choices` 提供的窗口编号调用
@@ -201,7 +204,7 @@ feedback = gesture.move_and_observe(app.point((260, 240), window=ref), app=app, 
 `dispatched` 不代表已经对齐或保存，应在松开后核对界面结果。局部裁剪放大仅用于观察时，
 必须把局部坐标按裁剪偏移和缩放映回实际交付的整图；自定义 PNG 不会自动提供这个映射。
 
-`print(gesture.status())` 从创建手势的原生连接读取真实状态，不发送输入、不续期、不重连。
+`gesture.status()` 从创建手势的原生连接读取状态并自动打印采样结果。该调用不发送输入、不续期、不重连。
 `holding` 表示采样时原生配对手势尚未结束，`expired` 表示已因期限结束，`released` 表示其他已结束状态；
 `unknown` 表示驱动无法确认该手势状态。`remainingMs`、`timeoutMs` 是毫秒，
 `sampledAtUptimeMs` 是驱动单调时钟采样时刻，`position` 是最后派发的原生屏幕 point，不能当成图片像素。
@@ -210,7 +213,7 @@ App 的 `holding` 不代表系统全局左键位已改变；原接收者消失�
 可与已终结状态同时出现，不能据此确认控件收到松开。详见[窗口定向拖动说明](app-drag.md)。
 
 `move_and_observe()` 返回 `DragFeedback(action, observation, gesture, ...)`，移动后取图，再采样状态。
-直接使用 SDK 时由调用方处理这些字段；MCP 在通用工具结果中自动呈现已取得的部分。
+直接使用 SDK 时会打印移动回执、观察摘要和采样状态，脚本可以继续使用返回字段。MCP 还会展示取得的图片。
 移动完成而取图或状态查询失败时，原异常继续抛出，已完成部分保存在异常的 `drag_feedback` 中，
 反馈标明缺失阶段；不会自动重放移动。观察未包含图片时返回 `observation_error`，
 调用方应先核对已完成动作，避免重复输入。不支持新状态能力的旧驱动会明确报错，不会按本地计时伪造状态。

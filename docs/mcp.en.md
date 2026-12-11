@@ -82,11 +82,10 @@ the `computer_use` and `computer_use_reset` tools, then send your agent:
 Use computer_use to list the running applications and verify calls to this computer's backend.
 ```
 
-The tool provides `computer`, `print()` and `print_image()`. The code for this first
-check is:
+The tool provides `computer`. Calling `list_apps()` directly prints the application list.
 
 ```python
-print(computer.list_apps())
+computer.list_apps()
 ```
 
 You should receive the backend's application list. Tool discovery verifies the MCP
@@ -104,9 +103,12 @@ still requires system permissions.
 
 ## 4. Interface reference
 
-SDK methods return synchronously. Select an application with `computer.app(id)`, observe it with
-`app.read(view="both")`, then use methods such as `app.element(name_or_path).click()`.
-Every explicit read samples again. MCP first shows the complete observation and then shows diffs by default.
+SDK reads print their results and return the original Python values synchronously. In Python scripts and MCP,
+assigning a result still displays app and window catalogues, accessibility trees, text pages and captured details.
+Select an application with `computer.app(id)`.
+`app.read(view="both")` automatically displays its tree and screenshot. Then use methods such as
+`app.element(name_or_path).click()`. An explicit UI read samples again. MCP first shows the complete observation
+and then shows diffs by default.
 Use `app.read(full=True)` for the full view. In the SDK, `observation.text` remains complete.
 
 Every action keeps its receipt in a batched call. Automatic observations of the same scope may be coalesced.
@@ -126,10 +128,11 @@ from computer_use import Computer
 
 
 with Computer() as computer:
-    for app in computer.list_apps():
-        print(app.id, app.display_name, app.is_running)
+    computer.list_apps()
 ```
 
+Use `apps = computer.list_apps()` to keep the displayed list for further work. A read that captures a screenshot
+prints its byte count in the terminal and returns the PNG in `observation.screenshot`. MCP displays the image.
 The context manager calls `Computer.close()` on exit. When embedding the SDK in an asyncio or GUI application,
 run blocking SDK calls in a worker thread.
 
@@ -223,9 +226,10 @@ Moves do not renew it, and an expired gesture cannot continue. Local SDK loops c
 If you crop or scale an image for analysis, map its coordinates back to the delivered full image using the crop offset
 and scale. A custom PNG does not automatically provide that mapping.
 
-`print(gesture.status())` reads the native state through the connection that created the gesture, without sending input,
-renewing the deadline or reconnecting. `holding` means the native down/up pair was still open at sampling time;
-`expired` means it ended at its deadline, and `released` indicates another terminal state. `unknown` means the driver
+`gesture.status()` reads the native state through the connection that created the gesture. It automatically prints
+the sample. The call sends no input and preserves the original deadline and connection. `holding` means the native
+down/up pair was still open at sampling time. `expired` means it ended at its deadline, and `released` indicates
+another terminal state. `unknown` means the driver
 cannot confirm the gesture state. `remainingMs` and `timeoutMs` are milliseconds; `sampledAtUptimeMs` uses the driver's
 monotonic clock. `position` is the last dispatched native screen point, not an image-pixel coordinate.
 The deadline continues while images are delivered and the model responds; a sample does not guarantee the gesture
@@ -234,7 +238,7 @@ When the original recipient disappears, a terminal gesture can carry `releaseDis
 confirm that the control received mouse-up. See [window-directed drag semantics](app-drag.md).
 
 `move_and_observe()` returns `DragFeedback(action, observation, gesture, ...)`: move, read, then sample native state.
-Direct SDK callers consume those fields themselves; MCP automatically presents the available parts in its normal tool result.
+The SDK prints the move receipt, observation summary and sampled state and returns their fields. MCP also displays the captured image.
 If reading or querying state fails after movement, the original exception is raised with the completed parts in
 `drag_feedback`, and the feedback identifies the missing stage. The move is never automatically replayed.
 An observation without an image returns `observation_error`; check what already happened before issuing input again.

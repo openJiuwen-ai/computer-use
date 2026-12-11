@@ -53,9 +53,9 @@ MCP 自动交付该步的动作回执、新图、坐标来源和原生状态；�
 App 手势记录的是事件位置，不代表系统鼠标指针已经移动。
 
 后续调用复用同一 Python 命名空间里的 `gesture`，输入范围由创建它的 SDK 对象决定。
-需要观察状态时显式调用 `print(gesture.status())`；完成后调用 `gesture.release()` 并重新读取窗口核对结果。
+需要观察状态时调用 `gesture.status()`，SDK 会自动打印结果。完成后调用 `gesture.release()` 并重新读取窗口核对结果。
 普通 `begin_drag()`、`status()`、`release()` 不会额外触发截图；MCP 不会重排脚本中的动作，也不会替模型判断对齐。
-直接使用 SDK 时，调用方处理返回的 `DragFeedback`。详细调用和部分失败处理见
+直接使用 SDK 时，`move_and_observe()` 会打印移动回执、观察摘要和采样状态，同时返回 `DragFeedback`。详细调用和部分失败处理见
 [MCP 指南](mcp.md#拖动与视觉反馈)。
 
 ## 持按状态与控件响应是两件事
