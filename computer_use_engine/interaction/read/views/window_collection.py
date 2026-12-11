@@ -34,8 +34,9 @@ from .capture_companions import (
     SHARING_CONTROL_BUDGET_MS,
     SHARING_CONTROL_FIELDS,
     CapturedSharingControl,
-    captured_parent,
+    captured_family_parent,
     optional_classification_exhausted,
+    unclassified_visual_child,
 )
 from .close_transition import wait_for_close_transition
 from .collection import CollectionPlan, components, scoped_members
@@ -43,6 +44,7 @@ from .initial_window import read_initial_window
 from .presentations import menus_sampled_with_host
 from .window_parts import (
     _OPTIONAL_COMPANION_IMAGE_GAP,
+    _UNCLASSIFIED_COMPANION_IMAGE_GAP,
     CollectedWindowScope,
     WindowBatch,
     WindowPart,
@@ -75,7 +77,11 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
     controller = reader.controller
     supports_budget = "nativeOptionalObservationBudgetV1" in controller.transport.capabilities
     item = permitted[identity.window]
-    parent = captured_parent(item, directory, parts)
+    unclassified = supports_budget and request.view == "image" and unclassified_visual_child(item, directory)
+    parent = captured_family_parent(
+        item, directory, parts, allow_unclassified=unclassified,
+        allow_focused_sheet=supports_budget,
+    )
     if parent is None:
         return directory, permitted, None
     session = directory["session"]
@@ -91,15 +97,15 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 "detail": "Native session changed during optional child classification.",
             })
 
-    def defer_image(probe=None):
+    def defer_image(probe=None, *, gap=_OPTIONAL_COMPANION_IMAGE_GAP):
         current = permitted.get(identity.window)
         if current is None or WindowIdentity.of(current) != identity or identity.window == plan.principal:
             return None
-        if captured_parent(current, directory, parts) is None:
+        if captured_family_parent(current, directory, parts, allow_unclassified=unclassified) is None:
             return None
         if probe is None:
             probe = WindowPart(member_target(instance_state(ui), current))
-        probe.gaps += (_OPTIONAL_COMPANION_IMAGE_GAP,)
+        probe.gaps += (gap,)
         plan.defer_companion_image(identity, current, directory)
         return probe
 
@@ -115,7 +121,11 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
                 item = permitted.get(identity.window)
                 if item is None or WindowIdentity.of(item) != identity:
                     return directory, permitted, None
-                parent = captured_parent(item, directory, parts) if identity.window != plan.principal else None
+                if unclassified and unclassified_visual_child(item, directory):
+                    return directory, permitted, defer_image(gap=_UNCLASSIFIED_COMPANION_IMAGE_GAP)
+                parent = captured_family_parent(
+                    item, directory, parts, allow_focused_sheet=supports_budget,
+                ) if identity.window != plan.principal else None
             if parent is None or item.get("node") is None or item.get("accessibility") is not True:
                 return directory, permitted, None
             remaining_observation_budget_ms()
@@ -135,7 +145,7 @@ async def probe_capture_status(reader, ui, request, plan, directory, permitted, 
     if matches_window and probe.target.session == session and probe.target.node == item["node"]:
         signature = probe.tree.capture.sharing_control_signature(probe.target.node)
         if signature is not None:
-            probe.capture_status = CapturedSharingControl(parent.identity, *signature)
+            probe.capture_status = CapturedSharingControl(parent, *signature)
             plan.fold_capture_status(identity, item, directory)
             return directory, permitted, probe
     same_source = probe.identity == identity and probe.target.session == session and probe.target.node == item["node"]

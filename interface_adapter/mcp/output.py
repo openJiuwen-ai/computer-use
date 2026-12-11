@@ -8,6 +8,8 @@ ObservationPresenter and per-execution ObservationOutput; co-location does not
 share their state across processes. Delivered baselines persist for this session.
 """
 
+from dataclasses import dataclass
+
 from computer_use.client.images import image_output_scope
 from computer_use.identity import WeakIdentityMap
 from computer_use.interaction.read.delivery.baseline.model import BaselineInput
@@ -29,8 +31,18 @@ from computer_use.session.observation_data import observation_data
 from .baseline_store import DeliveredBaselineStore
 
 
+@dataclass
+class OutputReservation:
+    bytes: int = 0
+    text: int = 0
+    blocks: int = 0
+
+
 class OutputBuffer:
+    BYTE_LIMIT = 8 * 1024 * 1024
+    BLOCK_LIMIT = 128
     TEXT_LIMIT = 256 * 1024
+    LIMIT_ERROR = "Output limit reached (8 MiB / 128 blocks); this block was omitted."
 
     def __init__(self):
         self.content = []
@@ -41,14 +53,62 @@ class OutputBuffer:
     def remaining_text_bytes(self):
         return self.TEXT_LIMIT - self._text_bytes
 
+    @staticmethod
+    def encoded_size(block):
+        return len(utf8(dumps(block)))
+
+    @staticmethod
+    def merges(previous, block, *, previous_merge, merge):
+        return previous is not None and previous_merge and merge and previous["type"] == block["type"] == "text"
+
+    def admits(self, *blocks, reserved=None):
+        """Check consecutive unmerged blocks without depositing partial output."""
+        if reserved is None:
+            reserved = OutputReservation()
+        return (
+            len(self.content) + len(blocks) + reserved.blocks <= self.BLOCK_LIMIT
+            and sum(len(utf8(block["text"])) for block in blocks if block["type"] == "text") + reserved.text
+            <= self.remaining_text_bytes
+            and sum(map(self.encoded_size, blocks)) + self._bytes + reserved.bytes <= self.BYTE_LIMIT
+        )
+
+    def replace(self, *pairs, reserved=None):
+        """Replace already admitted blocks only if their combined size still fits."""
+        if reserved is None:
+            reserved = OutputReservation()
+        byte_delta = sum(self.encoded_size(new) - self.encoded_size(old) for old, new in pairs)
+        text_delta = sum(
+            len(utf8(new.get("text", ""))) - len(utf8(old.get("text", ""))) for old, new in pairs
+        )
+        if (
+            self._bytes + byte_delta + reserved.bytes > self.BYTE_LIMIT
+            or text_delta + reserved.text > self.remaining_text_bytes
+        ):
+            return False
+        for old, new in pairs:
+            old.clear()
+            old.update(new)
+        self._bytes += byte_delta
+        self._text_bytes += text_delta
+        return True
+
+    def append_terminal_diagnostic(self, message):
+        block = {"type": "text", "text": message}
+        if self.admits(block):
+            self.append(block)
+            return True
+        if not self.content or self.content[-1]["type"] != "text":
+            return False
+        # A full block list can still have space in its trailing text.
+        tail = self.content[-1]
+        return self.replace((tail, {"type": "text", "text": f"{tail['text']}\n\n{message}"}))
+
     def append(self, block, merge_text=False):
         last = self.content[-1] if self.content else None
-        append = (
-            merge_text and self._merge_text and last is not None and last["type"] == "text" and block["type"] == "text"
-        )
-        size = len(utf8(dumps(block["text"] if append else block)))
-        if self._bytes + size > 8 * 1024 * 1024 or not append and len(self.content) >= 128:
-            raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this block was omitted.")
+        append = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
+        size = self.encoded_size(block["text"] if append else block)
+        if self._bytes + size > self.BYTE_LIMIT or not append and len(self.content) >= self.BLOCK_LIMIT:
+            raise RuntimeError(self.LIMIT_ERROR)
         text_bytes = len(utf8(block["text"])) + (1 if append else 0) if block["type"] == "text" else 0
         if text_bytes > self.remaining_text_bytes:
             raise RuntimeError(("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted."))

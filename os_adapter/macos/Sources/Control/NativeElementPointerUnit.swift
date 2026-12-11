@@ -223,7 +223,7 @@ enum NativeAnchoredWheelHit {
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var readsSystemCursor = false
     var requiresForegroundGeometry = false
-    var requiresExactElementHit = false
+    private var hitRequirement: HitRequirement = .ordinary
     var scrollAnchorRequired = false
     var scrollPageHost: AXUIElement? = nil
     var scrollOrigin: AXUIElement? = nil
@@ -234,7 +234,35 @@ enum NativeAnchoredWheelHit {
         var unit = self
         unit.pointerRequirement = requirement
         unit.requiresForegroundGeometry = foregroundGeometry
-        unit.requiresExactElementHit = exactElementHit
+        unit.hitRequirement = exactElementHit ? .exactElement : .ordinary
+        return unit
+    }
+
+    enum HitRequirement {
+        case ordinary, exactElement, revealedToggle
+
+        static func afterReveal(role: String?, plainClick: Bool) -> Self {
+            plainClick && (role == kAXRadioButtonRole || role == kAXCheckBoxRole) ? .revealedToggle : .exactElement
+        }
+
+        var permitsServiceCellPart: Bool { self != .revealedToggle }
+
+        func accepts(_ basis: NativeElementHitSelection.Basis) -> Bool {
+            switch self {
+            case .ordinary: return true
+            case .exactElement: return basis == .exactHit
+            case .revealedToggle: return basis == .exactHit || basis == .ownedControlPart
+            }
+        }
+    }
+
+    func requiringRevealedControlHit(role: String? = nil) -> Self {
+        var unit = self
+        unit.hitRequirement = .exactElement
+        if kind == .click, singleLeftClick, member == nil {
+            let role = role ?? (AXAccess.read(element, kAXRoleAttribute).value as? String)
+            unit.hitRequirement = .afterReveal(role: role, plainClick: true)
+        }
         return unit
     }
 
@@ -261,9 +289,11 @@ enum NativeAnchoredWheelHit {
     static func allowsDispatchBasis(
         _ basis: NativeElementHitSelection.Basis, requirement: NativePointerReadiness.Requirement,
         exactOriginalHit: Bool, hasMember: Bool, kind: NativePointerIntent.Kind = .click,
-        requiresExactElementHit: Bool = false
+        hitRequirement: HitRequirement = .ordinary
     ) -> Bool {
-        if requiresExactElementHit { return basis == .exactHit && exactOriginalHit && !hasMember }
+        if hitRequirement != .ordinary {
+            return !hasMember && hitRequirement.accepts(basis) && (basis != .exactHit || exactOriginalHit)
+        }
         if basis == .localChildRegion { return !hasMember && kind == .click && requirement == .addressedWindow }
         if kind == .click, hasMember { return requirement == .contentReceiver && basis == .exactHit }
         guard requirement != .contentReceiver else { return basis != .rejected }
@@ -381,7 +411,7 @@ enum NativeAnchoredWheelHit {
         return Self.allowsDispatchBasis(
             sampled.basis, requirement: pointerRequirement,
             exactOriginalHit: sampled.hit.map { CFEqual($0, element) } == true, hasMember: member != nil, kind: kind,
-            requiresExactElementHit: requiresExactElementHit || sampled.requiresExactElementHit)
+            hitRequirement: sampled.requiresExactElementHit ? .exactElement : hitRequirement)
     }
 
     func viewport() throws -> NativeElementViewport {
@@ -613,14 +643,14 @@ enum NativeAnchoredWheelHit {
                     AXAccess.element(owner, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
                     ProcessInfo.processInfo.systemUptime < deadline else { return nil }
                 return owner
-            })
+            }, requiresToggleLabel: hitRequirement == .revealedToggle)
     }
 
     private func recreatedChildHit(
         _ hit: AXUIElement, at point: CGPoint, mapping: WindowGeometry.WindowMapping, until deadline: TimeInterval
     ) throws -> Bool {
         guard member == nil, logicalWindow == nil, qtComboChoice == nil, frozenGeometry == nil,
-              !requiresExactElementHit, BackgroundEvents.accessibilityProcessID(hit) == mapping.pid
+              hitRequirement == .ordinary, BackgroundEvents.accessibilityProcessID(hit) == mapping.pid
         else { return false }
         let limit = min(deadline, RequestDiagnostics.deadline ?? .infinity)
         func frame(_ node: AXUIElement) throws -> CGRect? {
@@ -1175,10 +1205,11 @@ enum NativeAnchoredWheelHit {
                         hit = member ?? element
                         relation = .target
                         serviceHit = (candidate.point, .exactHit, recipient)
-                    case .passiveCell(let recipient, let cell):
+                    case .passiveCell(let recipient, let cell) where hitRequirement.permitsServiceCellPart:
                         hit = cell
                         relation = .ownedControlPart
                         serviceHit = (candidate.point, .ownedControlPart, recipient)
+                    case .passiveCell: break
                     case .otherControl(let control):
                         hit = control
                         relation = .otherControl
@@ -1342,6 +1373,10 @@ enum NativeAnchoredWheelHit {
 
     func geometry(prepared: Geometry? = nil) throws -> Geometry {
         if let prepared { return prepared }
+        return try geometryWithHit().geometry
+    }
+
+    func geometryWithHit() throws -> (geometry: Geometry, hit: AXUIElement?) {
         let sampled = try sample(frozen: frozenGeometry)
         // A distinct member is selected by the Python semantic resolver and
         // guarded by its native fact dependencies. Extra points inside a
@@ -1349,7 +1384,7 @@ enum NativeAnchoredWheelHit {
         guard allowsDispatch(sampled) else {
             throw sampled.unavailablePointError()
         }
-        return sampled.geometry
+        return (sampled.geometry, sampled.hit)
     }
 
     /// Fresh exact-point evidence for the qualified popup boundary. This uses
@@ -1382,7 +1417,7 @@ enum NativeAnchoredWheelHit {
     /// accepts another control in that window, and dispatch still uses geometry().
     func preparationGeometry(in viewport: NativeElementViewport) throws -> Geometry {
         let sampled = try sample(in: viewport)
-        guard sampled.preparation != .unavailable, !requiresExactElementHit || sampled.basis == .exactHit else {
+        guard sampled.preparation != .unavailable, hitRequirement.accepts(sampled.basis) else {
             throw sampled.unavailablePointError()
         }
         return sampled.geometry
@@ -1828,7 +1863,7 @@ enum NativeAnchoredWheelHit {
         let checkPositionedClick: (() throws -> WindowGeometry.WindowMapping)?
         if kind == .click, request.count == 1, pointer.pointerRequirement == .contentReceiver,
             member == nil, frozenGeometry == nil, qtComboChoice == nil,
-            !requiresExactElementHit, logicalWindow.map({ CFEqual($0, window) }) != false
+            hitRequirement == .ordinary, logicalWindow.map({ CFEqual($0, window) }) != false
         {
             checkPositionedClick = { try validate(selected, allowWindowTranslation: true, check: check).mapping }
         } else { checkPositionedClick = nil }

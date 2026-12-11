@@ -729,10 +729,12 @@ def test_output_limit_acknowledges_only_observation_components_actually_emitted(
         prefix_blocks=128 if failed_component == "tree" else 127,
     )
     assert result["isError"]
-    assert "Output limit reached" in result["content"][-1]["text"]
+    assert len(result["content"]) == 128
+    original, diagnostic = result["content"][-1]["text"].rsplit("\n\n", 1)
+    assert "Output limit reached" in diagnostic
     assert coverage()["delivered"] == (() if failed_component == "tree" else ("tree",))
     assert not any(block["type"] == "image" for block in result["content"])
-    assert ("Parent content" in result["content"][-2]["text"]) == (failed_component == "image")
+    assert ("Parent content" in original) == (failed_component == "image")
 
 @pytest.mark.parametrize("root_available,tree_success", [(True, True), (False, False), (True, False)])
 def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(

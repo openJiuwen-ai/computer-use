@@ -37,6 +37,8 @@ import ApplicationServices
         var matchesRelation: @MainActor (NativeReceiverRelation, AXUIElement, AXUIElement, pid_t) throws -> Bool = {
             try $0.matches(focused: $1, window: $2, pid: $3)
         }
+        var matchesAutocompleteCaret: @MainActor (AXUIElement, AXUIElement, AXUIElement, pid_t) throws -> Bool =
+            NativeReceiverRelation.matchesAutocompleteCaret
         var ownsVirtualFocus: @MainActor (AXUIElement, AXUIElement, AXUIElement, Bool) throws -> Bool = {
             try NativeReceiverRelation.ownsVirtualFocus(editor: $0, focused: $1, window: $2, literalInsertion: $3)
         }
@@ -87,12 +89,17 @@ import ApplicationServices
         var relation: NativeReceiverRelation? = nil
         var addressedEditor = false
         var literalInsertion = false
+        var autocompleteSuggestion: AXUIElement? = nil
     }
     /// A compound input may legally change responders. Bind the final endpoint check
     /// to the receiver proved by the semantic check for this down, including an
     /// independently focused element when the application's focus attribute is absent.
     @MainActor final class DispatchFocus {
         private(set) var expected: LocalFocus?
+
+        func updateAutocomplete(editor: AXUIElement, suggestion: AXUIElement, window: AXUIElement) {
+            expected = .init(element: editor, window: window, autocompleteSuggestion: suggestion)
+        }
 
         func update(_ state: NativeReceiverSnapshot, addressed: AXUIElement?, relation: NativeReceiverRelation? = nil,
                     continuity: NativeReceiverContinuity? = nil) {
@@ -290,7 +297,10 @@ import ApplicationServices
         if let editingHostReady, try !editingHostReady() {
             throw NativeRouteUnavailable(description: "the original field does not own the document's text input client")
         }
-        if let expected = expectedLocalFocus ?? dispatchFocus?.expected {
+        let dispatchExpected = dispatchFocus?.expected
+        let expectedFocus = dispatchExpected?.autocompleteSuggestion != nil
+            ? dispatchExpected : expectedLocalFocus ?? dispatchExpected
+        if let expected = expectedFocus {
             let editor = try validateExpectedFocus(expected, using: query)
             guard !requiresForegroundTextClient || query.foregroundPID() == presenter else {
                 throw DriverError("the foreground text client changed before the addressed key", code: .inputUnavailable)
@@ -327,14 +337,18 @@ import ApplicationServices
         let report = query.focusReport(presenter)
         if let current = report.value, CFEqual(current, editor) { return editor }
 
-        if case .element = report, expected.relation == nil, expectedLocalFocus == nil { throw lost }
+        if case .element = report, expected.relation == nil, expected.autocompleteSuggestion == nil,
+            expectedLocalFocus == nil { throw lost }
         guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
             query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
         let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
         switch report {
         case .element(let focused):
             guard sameFocusedWindow != false, query.actualPID(focused) == pid else { throw lost }
-            if let relation = expected.relation {
+            if let suggestion = expected.autocompleteSuggestion {
+                guard sameFocusedWindow == true, CFEqual(suggestion, focused),
+                    try query.matchesAutocompleteCaret(editor, focused, owningWindow, pid) else { throw lost }
+            } else if let relation = expected.relation {
                 guard case .virtualFocus = relation.selection, CFEqual(relation.editor, editor),
                     try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
             } else {

@@ -106,6 +106,28 @@ import ApplicationServices
             && focusWritable() == false && selection() == true
     }
 
+    /// A Chromium suggestion can represent virtual focus while the live
+    /// document selection still belongs to the original editor.
+    static func matchesAutocompleteCaret(
+        editor: AXUIElement, focused: AXUIElement, window: AXUIElement, pid: pid_t
+    ) throws -> Bool {
+        try RequestDiagnostics.checkCancellation()
+        guard NativeKeyboardTextEntry.read(editor)?.isPlainTextControl == true,
+            [editor, focused].allSatisfy({ node in
+                BackgroundEvents.accessibilityProcessID(node) == pid
+                    && AXAccess.element(node, kAXWindowAttribute).map { CFEqual($0, window) } == true
+            }),
+            AXAccess.read(focused, kAXFocusedAttribute).value as? Bool == true
+        else { return false }
+        return autocompleteSelection(
+            completion: AXAccess.read(editor, "AXAutocompleteValue").value as? String,
+            focusedRole: AXAccess.read(focused, kAXRoleAttribute).value as? String,
+            focusWritable: AXAccess.writable(focused, kAXFocusedAttribute).value
+        ) {
+            NativeTextMarkerSelection.ownership(of: editor, reportedBy: focused)
+        }
+    }
+
     /// Revalidate the retained editor against the reported suggestion. A virtual menu item can
     /// expose its document's live selection even when the field does not publish a popup link.
     static func ownsVirtualFocus(

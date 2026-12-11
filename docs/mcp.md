@@ -124,6 +124,7 @@ with Computer() as computer:
 明确现场查询。
 
 macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名查找同名实例的窗口。
+显示名无匹配时，也可以按准确的应用包名称定位唯一运行实例，例如使用 `TextEdit` 查找本地化显示名的文本编辑应用。
 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
 macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。

@@ -101,12 +101,12 @@ import XCTest
     func testDisplayFieldPointerRequiresTheOriginalExactHit() {
         XCTAssertTrue(NativeElementPointerUnit.allowsDispatchBasis(
             .exactHit, requirement: .contentReceiver, exactOriginalHit: true, hasMember: false,
-            requiresExactElementHit: true))
+            hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
             .ownedControlPart, requirement: .contentReceiver, exactOriginalHit: false, hasMember: false,
-            requiresExactElementHit: true))
+            hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
             .exactHit, requirement: .contentReceiver, exactOriginalHit: false, hasMember: true,
-            requiresExactElementHit: true))
+            hitRequirement: .exactElement))
     }
 }

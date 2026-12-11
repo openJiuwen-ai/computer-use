@@ -78,9 +78,23 @@ class CapturedSharingControl:
     button: str
 
 
-def captured_parent(item: SurfaceInfo, directory: NativeDirectory, parts: Sequence[WindowPart]):
-    """Consider only an unfocused, nonmodal child of a successfully captured current parent."""
-    if directory.get("platform") != "macos" or item["kind"] != "dialog" or item["modal"] is not False:
+def unclassified_visual_child(item: SurfaceInfo, directory: NativeDirectory) -> bool:
+    """The incomplete directory has only native window and relationship evidence."""
+    return (
+        directory.get("rootDiscoveryComplete") is False and item["kind"] == "window" and item["modal"] is None
+        and item.get("nativeWindow") is True and item.get("node") is None and item.get("accessibility") is False
+    )
+
+
+def captured_family_parent(
+    item: SurfaceInfo, directory: NativeDirectory, parts: Sequence[WindowPart], *, allow_unclassified: bool = False,
+    allow_focused_sheet: bool = False,
+) -> WindowIdentity | None:
+    """Identify the parent using its pixels or those of its current focused sheet."""
+    if directory.get("platform") != "macos":
+        return None
+    nonmodal = item["kind"] == "dialog" and item["modal"] is False
+    if not nonmodal and not (allow_unclassified and unclassified_visual_child(item, directory)):
         return None
     if item["parentState"] != "known" or item["parent"] is None or directory.get("focusedWindow") == item["window"]:
         return None
@@ -88,10 +102,17 @@ def captured_parent(item: SurfaceInfo, directory: NativeDirectory, parts: Sequen
     if parent is None:
         return None
     identity = WindowIdentity.of(parent)
+    sources = {identity}
+    if allow_focused_sheet:
+        sources.update(
+            WindowIdentity.of(row) for row in directory["surfaces"]
+            if row["window"] == directory.get("focusedWindow") and row["kind"] == "sheet" and row["modal"] is True
+            and row["parentState"] == "known" and row["parent"] == parent["window"]
+        )
     for part in parts:
         if part.image is None or part.image.target.session != directory["session"]:
             continue
         target = part.image.target
-        if WindowIdentity(target.root_window, target.surface, target.instance) == identity:
-            return part
+        if WindowIdentity(target.root_window, target.surface, target.instance) in sources:
+            return identity
     return None

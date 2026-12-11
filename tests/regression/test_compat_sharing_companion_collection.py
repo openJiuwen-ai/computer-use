@@ -64,16 +64,19 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
              stale_probe=False, wrong_session=False, missing_parent=False, transition=None,
              probe_delay=0, probe_error=None, refresh_delay=0, native_requests=None, soft_budget=True,
              probe_wait=None, child_pixel_error=None, probe_transition=None, probe_gap=None, wrong_node=False,
-             refresh_error=None):
+             refresh_error=None, visual_failure=None):
     a, child = window("A"), window("C", parent="A")
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
     child.update(node=None if rootless else snapshot.roots[0], modal=modal)
     if missing_parent:
         child.update(parent=None, parentState="unknown")
     source_child = {**child, "node": None, "accessibility": False} if visual_only else child
+    if visual_failure is not None:
+        source_child = {**source_child, "kind": "window", "modal": None, "node": None, "accessibility": False}
     catalog = {"kind": "surfaces", "platform": "macos", "session": "session", "application": "application",
                    "observed": {"id": "directory", "startedAt": 1, "completedAt": 2}, "surfaces": [a, source_child],
-                   "focusedWindow": focused, "rootDiscoveryComplete": True, "stopReasons": [], "endedWindows": [],
+                   "focusedWindow": focused, "rootDiscoveryComplete": visual_failure is None,
+                   "stopReasons": [], "endedWindows": [],
                    "provider": {"status": "notRequested", "attribute": None, "writeStatus": None}}
     state = SimpleNamespace(directory=catalog, members={w["window"]: w for w in catalog["surfaces"]}, anchor=None)
     ui = SimpleNamespace(_instance=state, _anchor="C" if explicit_child else "A", _strict_window=False)
@@ -159,7 +162,10 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
                                      lease.remaining())
         if refresh_delay:
             await delayed_query(refresh_delay)
-        upgraded = {**catalog, "surfaces": [a, child]}
+        upgraded = (
+            catalog if visual_failure == "unavailable"
+            else {**catalog, "surfaces": [a, child], "rootDiscoveryComplete": True}
+        )
         if transition == "modal":
             child["modal"] = True
         elif transition == "focused":
@@ -179,6 +185,31 @@ def scenario(monkeypatch, *, view="both", full=False, ordinary=False, incomplete
     batch = asyncio.run(collect_window_batch(reader, ui, request, catalog, None, WindowSource, started=time.monotonic()))
     assert remaining_observation_budget_ms() is None
     return batch, calls, remembered, child
+
+
+@pytest.mark.parametrize(("visual_failure", "ordinary", "expected"), [
+    ("recovers", False, [("A", "image"), ("C", "tree")]),
+    ("recovers", True, [("A", "image"), ("C", "tree"), ("C", "image")]),
+    ("unavailable", False, [("A", "image")]),
+])
+def test_incomplete_visual_catalogue_keeps_captured_parent(monkeypatch, visual_failure, ordinary, expected):
+    batch, calls, _, child = scenario(monkeypatch, view="image", visual_failure=visual_failure, ordinary=ordinary)
+    assert [call[:2] for call in calls] == expected
+    assert batch.parts[0].image is not None
+    companion = next(part for part in batch.parts if part.identity == WindowIdentity.of(child))
+    if visual_failure == "unavailable":
+        assert companion.image is None and companion.capture_status is None
+        assert any(gap.component == "image" and gap.code == "observation_incomplete" for gap in companion.gaps)
+    else:
+        assert (companion.image is not None) is ordinary
+        assert (companion.capture_status is not None) is (not ordinary)
+
+
+def test_incomplete_visual_catalogue_retains_explicit_child_pixels(monkeypatch):
+    batch, calls, _, child = scenario(monkeypatch, view="image", visual_failure="unavailable", explicit_child=True)
+    assert [call[:2] for call in calls] == [("C", "image")]
+    assert batch.parts[0].identity == WindowIdentity.of(child)
+    assert batch.parts[0].image is not None
 
 
 def test_exhausted_optional_child_never_starts_its_blocking_pixel_capture(monkeypatch):

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from computer_use.native import driver_exec
+from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.session import ExecutionSession
 from computer_use_mcp.worker_lifecycle import STDERR_BYTES
 from mcp import ClientSession, StdioServerParameters
@@ -69,6 +70,31 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
 
     def events(self):
         return [json.loads(line) for line in self.session._journal.path.read_text().splitlines()]
+
+    async def test_public_stdio_preserves_terminal_error_when_text_is_full(self):
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "computer_use_mcp"],
+            cwd=ROOT,
+            env={**os.environ, **self.env},
+        )
+        async with (
+            stdio_client(params) as (read, write),
+            ClientSession(read, write, read_timeout_seconds=timedelta(seconds=15)) as client,
+        ):
+            await client.initialize()
+            result = await client.call_tool(
+                "computer_use", {"code": f"print('x' * {OutputBuffer.TEXT_LIMIT})\nraise ValueError('full output')"}
+            )
+            ordinary_error = await client.call_tool("computer_use", {"code": "raise ValueError('ordinary')"})
+
+        self.assertTrue(result.isError)
+        (content,) = result.content
+        self.assertEqual(content.text, "x" * OutputBuffer.TEXT_LIMIT)
+        self.assertEqual(result.meta["computer-use"]["terminalDiagnostic"], "ValueError: full output")
+        self.assertTrue(ordinary_error.isError)
+        self.assertEqual([block.text for block in ordinary_error.content], ["ValueError: ordinary"])
+        self.assertNotIn("terminalDiagnostic", ordinary_error.meta["computer-use"])
 
     async def test_public_stdio_tool_reports_deep_import_failure_without_executing_code(self):
         params = StdioServerParameters(
