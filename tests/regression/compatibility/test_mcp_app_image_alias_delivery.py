@@ -1217,6 +1217,17 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.click(self.window, (99, 79))
             self.assertEqual(self.last_target().capture, "capture-1")
 
+    async def test_delivering_native_pixels_does_not_acknowledge_an_unseen_public_frame(self):
+        set_observation_handler(None)
+        state = self.observe(self.window, "a")
+        callbacks = []
+        register_image_delivery(state.screenshot, lambda: callbacks.append("frame"))
+        register_image_delivery(state.source_screenshot, lambda: callbacks.append("native"))
+        images_state.image_delivered(state.source_screenshot)
+        self.assertEqual(callbacks, ["native"])
+        images_state.image_delivered(state.screenshot)
+        self.assertEqual(callbacks, ["native", "frame"])
+
     async def test_direct_sdk_return_commits_png_without_mcp_authorization(self):
         set_observation_handler(None)
         images_state._delivery_required = False

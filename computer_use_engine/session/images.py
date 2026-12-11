@@ -115,8 +115,6 @@ def image_metadata(png):
 def register_image_delivery(png, callback):
     """Attach accounting to the existing exact-image delivery acknowledgement."""
     known = _source(png)
-    if known is not None and "presentation" in known:
-        known = known["presentation"].registration
     if known is not None:
         known.setdefault("delivery_callbacks", []).append(callback)
 
@@ -156,13 +154,15 @@ def retained_point_pixels(png):
 
 def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels: bytes | None = None):
     known = _source(png)
-    if known is not None and "presentation" in known:
-        view = known["presentation"]
-        png, known = view.capture, view.registration
+    if known is None:
+        return
+    view = known.get("presentation")
+    if view is not None:
         if coordinates is None or coordinates == view.coordinates:
             coordinates = view.coordinates
             pixels = view.pixels if pixels is None else pixels
-    if known is not None and known["source"].get("current", lambda: True)() is not False:
+        image_delivered(view.capture, coordinates, pixels=pixels)
+    elif known["source"].get("current", lambda: True)() is not False:
         delivered = known["source"].get("delivered")
         if delivered is not None:
             if coordinates is not None:
@@ -178,6 +178,5 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels:
                 delivered(coordinates)
     # Display accounting is independent of current input authority: an exact
     # historical image can be shown without renewing its native coordinate map.
-    if known is not None:
-        for callback in known.pop("delivery_callbacks", ()):
-            callback()
+    for callback in known.pop("delivery_callbacks", ()):
+        callback()
