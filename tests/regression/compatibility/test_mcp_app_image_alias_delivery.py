@@ -471,7 +471,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         (block,) = [b for b in preview["content"] if b["type"] == "image"]
         self.assertIn("2048x842", block["_meta"]["computer-use"]["caption"])
         with Image.open(BytesIO(base64.b64decode(block["data"]))) as png:
-            self.assertEqual(png.size, (634, 337))
+            self.assertEqual(png.size, (640, 351))
         result = await self.execute("computer.click(target=p)")
         self.assertFalse(result.get("isError"), result)
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
@@ -520,9 +520,9 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for point_x in (x - 26, x):
             result = await self.execute(f"p = app.point(({point_x}, {y}), window={ref_a})\np.preview()")
             marked = delivered_pixels(result)
-            self.assertEqual(marked.size, (634, 337))
+            self.assertEqual(marked.size, (640, 351))
             # Both candidates lie inside the image, at the centre of their respective 192 x 96 crops.
-            cx, cy = 46 + 96 * 3, 25 + 48 * 3
+            cx, cy = 96 * 3, 25 + 48 * 3
             self.assertEqual(marked.getpixel((cx, cy)), original.getpixel((point_x, y)))
             self.assertEqual(marked.getpixel((cx + 7, cy)), (196, 33, 70))
             self.assertEqual(marked.getpixel((cx + (x - point_x) * 3, cy)), original.getpixel((x, y)))
@@ -1189,7 +1189,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 with patch("computer_use.session.operations._guard", None):
                     preview = await asyncio.to_thread(lambda: self.app.point((99, 79)).preview())
                 with Image.open(BytesIO(preview)) as detail:
-                    self.assertEqual(detail.getpixel((46 + 110 * 3, 25 + (84 - 22) * 3)), shown.getpixel((110, 84))[:3])
+                    self.assertEqual(detail.getpixel((110 * 3, 25 + (84 - 22) * 3)), shown.getpixel((110, 84))[:3])
             with patch("computer_use.session.operations._guard", None), self.assertRaises(ComputerUseError):
                 await asyncio.to_thread(self.app.point, (101, 10))
             self.assertIs(self.app._instance.delivered_image, image)

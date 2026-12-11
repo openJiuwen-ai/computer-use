@@ -21,28 +21,49 @@ def _font():
     return ImageFont.load_default(size=17)
 
 
-def frame_screenshot(content: Image.Image, margins: tuple[int, int] = MARGINS) -> Image.Image:
+def _ticks(start: int, stop: int, step: int, scale: int):
+    for value in range(start + (-start % step), stop, step):
+        yield value, (value - start) * scale
+
+
+def frame_screenshot(
+    content: Image.Image, margins: tuple[int, int] = MARGINS, *, crop_box: tuple[int, int, int, int] | None = None
+) -> Image.Image:
+    """Draw full-canvas coordinates or the original coordinates of a magnified crop."""
     width, height = content.size
     frame = Image.new("RGBA", (width + margins[0], height + margins[1]), "#f2f5f6")
-    last_x, last_y = frame.width - 1, frame.height - 1
+    if crop_box is None:
+        left, top, right, bottom = 0, 0, frame.width, frame.height
+        scale, minor, major = 1, 20, 100
+    else:
+        left, top, right, bottom = crop_box
+        scale, minor, major = width // (right - left), 5, 20
     draw = ImageDraw.Draw(frame)
     font = _font()
-    draw.line((0, height, last_x, height), fill="#97a4ae")
-    draw.line((width, 0, width, last_y), fill="#97a4ae")
-    for x in range(0, frame.width, 20):
-        major = x % 100 == 0
-        draw.line((x, height, x, height + (9 if major else 4)), fill=_INK if major else "#516272")
-        if major:
-            draw.text((x or 2, height + 12), str(x), font=font, fill=_INK, anchor="mt" if x else "lt")
-    for y in range(0, frame.height, 20):
-        major = y % 100 == 0
-        draw.line((width, y, width + (9 if major else 4), y), fill=_INK if major else "#516272")
-        if major:
-            draw.text((width + 13, y or 2), str(y), font=font, fill=_INK, anchor="lm" if y else "lt")
-    draw.line((last_x, height - 2, last_x, height + 9), fill=_INK)
-    draw.text((last_x - 2, height - 4), f"x{last_x}", font=font, fill=_INK, anchor="rb")
-    draw.line((width - 2, last_y, width + 9, last_y), fill=_INK)
-    draw.text((width - 6, last_y - 1), f"y{last_y}", font=font, fill=_INK, anchor="rb")
+    draw.line((0, height, (right - left) * scale - 1, height), fill="#97a4ae")
+    draw.line((width, 0, width, (bottom - top) * scale - 1), fill="#97a4ae")
+    for value, x in _ticks(left, right, minor, scale):
+        labelled = value % major == 0
+        draw.line((x, height, x, height + (9 if labelled else 4)), fill=_INK if labelled else "#516272")
+        if labelled:
+            label = str(value)
+            at_edge = x < font.getlength(label) / 2 + 2
+            draw.text((2 if at_edge else x, height + 12), label, font=font, fill=_INK, anchor="lt" if at_edge else "mt")
+    for value, y in _ticks(top, bottom, minor, scale):
+        labelled = value % major == 0
+        draw.line((width, y, width + (9 if labelled else 4), y), fill=_INK if labelled else "#516272")
+        if labelled:
+            at_edge = y < font.size / 2 + 2
+            draw.text(
+                (width + 13, 2 if at_edge else y), str(value), font=font, fill=_INK, anchor="lt" if at_edge else "lm"
+            )
+    if crop_box is None:
+        # These markers identify the dimensions of the delivered screenshot, including its rulers.
+        last_x, last_y = frame.width - 1, frame.height - 1
+        draw.line((last_x, height - 2, last_x, height + 9), fill=_INK)
+        draw.text((last_x - 2, height - 4), f"x{last_x}", font=font, fill=_INK, anchor="rb")
+        draw.line((width - 2, last_y, width + 9, last_y), fill=_INK)
+        draw.text((width - 6, last_y - 1), f"y{last_y}", font=font, fill=_INK, anchor="rb")
     frame.paste(content, (0, 0))
     return frame
 

@@ -13,6 +13,7 @@ from computer_use.protocol.png import PNG
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.interface_images import ImagePiece, InterfaceImage
 from computer_use.visual.point_preview import render_point_preview
+from computer_use.visual.rulers import frame_screenshot
 from PIL import Image, ImageDraw
 
 
@@ -29,7 +30,7 @@ def assert_aimed_at_green(png):
     # Locate the single crosshair independently of the crop origin.
     with Image.open(BytesIO(png)) as image:
         rgb = image.convert("RGB")
-        assert rgb.size == (634, 337)
+        assert rgb.size == (640, 351)
         xs, ys = Counter(), Counter()
         for index, color in enumerate(rgb.get_flattened_data()):
             if color == (196, 33, 70):
@@ -88,26 +89,45 @@ def test_element_target_has_no_screenshot_to_preview():
             element.target.preview()
 
 
+def test_preview_uses_the_full_screenshot_ruler_style_below_and_to_the_right():
+    raw = screenshot((72, 50))
+    with Image.open(BytesIO(raw)) as source:
+        full = frame_screenshot(source).convert("RGB")
+    # The crop starts at (48, 52). Compare the tick labelled 100 on both axes.
+    with Image.open(BytesIO(render_point_preview(raw, (144, 100)))) as detail:
+        x_tick, y_tick = (100 - 48) * 3, 25 + (100 - 52) * 3
+        right, bottom = 192 * 3, 25 + 96 * 3
+        assert detail.getpixel((0, 25)) == full.getpixel((48, 52))
+        assert detail.getpixel((x_tick + 15, bottom + 4)) == full.getpixel((120, 352 + 4))
+        assert detail.getpixel((right + 4, y_tick + 15)) == full.getpixel((640 + 4, 120))
+        assert detail.crop((x_tick - 14, bottom, x_tick + 14, bottom + 35)).tobytes() == full.crop(
+            (86, 352, 114, 387)
+        ).tobytes()
+        assert detail.crop((right, y_tick - 14, right + 57, y_tick + 14)).tobytes() == full.crop(
+            (640, 86, 697, 114)
+        ).tobytes()
+
+
 def test_detail_rulers_locate_a_target_near_the_image_edge(monkeypatch):
-    labels = {"mt": {}, "rm": {}}
+    x_ticks, y_ticks = {}, {}
     draw_text = ImageDraw.ImageDraw.text
 
     def record_text(draw, xy, text, **options):
         if text.isdecimal():
-            labels[options["anchor"]][int(text)] = xy
+            ticks = y_ticks if xy[0] >= 192 * 3 else x_ticks
+            ticks[int(text)] = xy
         return draw_text(draw, xy, text, **options)
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", record_text)
     at = (318, 173)
     png = PointPreview(screenshot(at), at, ImageCoordinates((640, 352), (320, 176))).draw()
-    x_ticks, y_ticks = labels["mt"], labels["rm"]
     assert set(x_ticks) == set(range(140, 320, 20))
     assert set(y_ticks) == set(range(80, 176, 20))
     x_scale = (x_ticks[300][0] - x_ticks[280][0]) / 20
     y_scale = (y_ticks[160][1] - y_ticks[140][1]) / 20
     assert x_scale == y_scale == 3
     x = int(x_ticks[300][0] + (at[0] - 300) * x_scale)
-    y = int(y_ticks[160][1] + (at[1] - 160) * y_scale)
+    y = 25 + int(y_ticks[160][1] + (at[1] - 160) * y_scale)
     with Image.open(BytesIO(png)) as preview:
         red, green, blue = preview.getpixel((x, y))[:3]
         assert green > 170 and red < 50 and blue < 110
@@ -120,8 +140,8 @@ def test_tiny_screenshot_shows_the_fractional_edge_point_in_the_magnifier():
     source.save(buf, "PNG")
     png = render_point_preview(buf.getvalue(), (7.5, 4.25))
     with Image.open(BytesIO(png)) as preview:
-        assert preview.size == (190, 64)
-        assert preview.getpixel((46 + 22, 25 + 12))[:3] == (0, 223, 64)
+        assert preview.size == (190, 78)
+        assert preview.getpixel((22, 25 + 12))[:3] == (0, 223, 64)
 
 
 def test_full_canvas_rulers_keep_content_and_map_only_its_pixels():
@@ -155,4 +175,4 @@ def test_preview_of_a_scaled_content_edge_matches_the_pixels_delivered_with_rule
     assert PointPreview(raw, point, delivered.coordinates).draw() == expected
     # Crosshair at (319,175). A sample farther right is in the y ruler.
     with Image.open(BytesIO(expected)) as detail, Image.open(BytesIO(delivered.png)) as frame:
-        assert detail.getpixel((46 + (330 - 192) * 3, 25 + (176 - 118) * 3))[:3] == frame.getpixel((330, 176))[:3]
+        assert detail.getpixel(((330 - 192) * 3, 25 + (176 - 118) * 3))[:3] == frame.getpixel((330, 176))[:3]

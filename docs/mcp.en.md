@@ -165,8 +165,9 @@ p.preview()
 Window and desktop screenshots have right and bottom rulers starting at zero. Their ticks span the whole PNG,
 including the margins. Screenshot content starts at `(0, 0)`. Use points inside the content for input.
 
-MCP returns a 3x magnified crop around the selected point. The crosshair marks the point, and the rulers
-give coordinates on the screenshot used to create it.
+MCP returns a 3x magnified crop with a crosshair at the selected point. Both images place the horizontal ruler
+below the content and the vertical ruler to its right. The full screenshot has ticks every 20 pixels and labels
+every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
 To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
 Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
 the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.

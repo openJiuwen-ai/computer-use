@@ -254,7 +254,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 images = [b for b in result["content"] if b["type"] == "image"]
                 self.assertEqual(len(images), 1, [b.get("text") for b in result["content"]])
                 self.assertIn("3x magnified crop", images[0]["_meta"]["computer-use"]["caption"])
-                self.assertEqual(png_size(base64.b64decode(images[0]["data"])), {"width": 634, "height": 337})
+                self.assertEqual(png_size(base64.b64decode(images[0]["data"])), {"width": 640, "height": 351})
                 self.assertEqual(base64.b64decode(images[0]["data"]), self.runtime.task_namespace["preview_png"])
                 self.assertIn("Click not sent", result["content"][-1]["text"])
                 self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
