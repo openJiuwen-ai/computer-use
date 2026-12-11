@@ -105,7 +105,7 @@ The basic loop is **observe → act → observe again**. Controls and platform c
 
 ## Project structure
 
-![Architecture: external agents and DeepAgent connect through MCP; Python applications call ComputerUseEngine directly. Native platform drivers operate desktop apps.](docs/assets/computer-use-architecture.png)
+![Architecture: external agents and DeepAgent connect through MCP; Python applications call ComputerUseEngine directly. Native platform drivers operate desktop apps.](docs/assets/computer-use-engine-architecture.png)
 
 | Directory | Responsibility |
 | --- | --- |

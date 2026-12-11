@@ -105,7 +105,7 @@ ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3
 
 ## 项目结构
 
-![架构：外部 Agent 与 DeepAgent 经 MCP 调用 ComputerUseEngine，Python 应用直接调用 ComputerUseEngine，原生平台驱动操作桌面应用。](docs/assets/computer-use-architecture.png)
+![架构：外部 Agent 与 DeepAgent 经 MCP 调用 ComputerUseEngine，Python 应用直接调用 ComputerUseEngine，原生平台驱动操作桌面应用。](docs/assets/computer-use-engine-architecture.png)
 
 | 目录 | 职责 |
 | --- | --- |
