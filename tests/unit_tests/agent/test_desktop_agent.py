@@ -64,11 +64,12 @@ capture(None, 'black')
     final_request = json.dumps(server.requests[2]["messages"])
     assert "tree baseline" in final_request and "tree diff" in final_request
     assert "Screenshot omitted from history" in final_request
-    previous = server.requests[2]["messages"]
     latest = server.requests[3]["messages"]
-    assert latest[: len(previous)] == previous
     assert _images(server.requests[3]) == second
-    assert "Screenshot unchanged from" in json.dumps(latest)
+    # Identical pixels stay at the latest capture so later history caps use
+    # their current age, instead of evicting an older referenced bitmap.
+    assert _images({"messages": latest[-1:]}) == second[-1:]
+    assert _images({"messages": latest[:-1]}) == second[:-1]
     first_result = next(data["result"] for kind, data in events if kind == "tool_result")
     raw_images = [block for block in first_result["content"] if block["type"] == "image"]
     assert len(raw_images) == 4

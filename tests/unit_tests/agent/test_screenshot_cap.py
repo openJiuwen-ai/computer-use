@@ -10,19 +10,31 @@ scope evidence and only folds repeats of a single window.  ``trim_screenshots``
 is the hard cap that does not depend on either.
 """
 
+import asyncio
 from types import SimpleNamespace
 
+from openjiuwen.core.foundation.llm.schema.message import ToolMessage, UserMessage
+
 from computer_use_agent.history import MAX_IMAGES, trim_screenshots
+from computer_use_agent.rails import ComputerUseRail
 
 
 def _message(role, content):
-    return SimpleNamespace(role=role, content=content, metadata={}, model_copy=lambda update: SimpleNamespace(
-        role=update.get("role", role), content=update.get("content", content), metadata={}
-    ))
+    return SimpleNamespace(
+        role=role,
+        content=content,
+        metadata={},
+        model_copy=lambda update: SimpleNamespace(
+            role=update.get("role", role), content=update.get("content", content), metadata={}
+        ),
+    )
 
 
 def _image(label):
-    return {"type": "text", "text": label}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{label}"}}
+    return {"type": "text", "text": label}, {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/png;base64,{label}"},
+    }
 
 
 def _history(count):
@@ -94,3 +106,60 @@ def test_user_reference_images_are_not_part_of_the_quota():
     assert trim_screenshots(messages) is False
     assert messages[0].content[1]["type"] == "image_url"
     assert len(_images(messages)) == MAX_IMAGES + 1
+
+
+def test_repeated_scope_keeps_its_latest_image_across_model_calls():
+    reference = {"type": "image_url", "image_url": {"url": "data:image/png;base64,reference"}}
+    messages = [UserMessage(content=[reference])]
+    context = SimpleNamespace(
+        get_messages=lambda: messages,
+        set_messages=lambda updated: messages.__setitem__(slice(None), updated),
+    )
+    rail = ComputerUseRail(SimpleNamespace())
+    scopes = ["A", "B1", "B2", "B3", "B4", "B5", "B6", "A", "C8", "C9"]
+
+    async def capture(scope, number):
+        label = f"Image capture.{number}"
+        url = f"data:image/png;base64,{scope}"
+        messages.extend(
+            [
+                ToolMessage(content=f"Capture {scope}", tool_call_id=str(number)),
+                UserMessage(
+                    content=[
+                        {"type": "text", "text": label},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ]
+                ),
+            ]
+        )
+        rail._image_scopes[label] = (scope, url)
+        await rail.before_model_call(SimpleNamespace(context=context))
+        assert messages[0].content == [reference]
+        assert len(_images(messages)) <= MAX_IMAGES + 1
+
+    async def run():
+        for number, scope in enumerate(scopes):
+            await capture(scope, number)
+        # A was seen again just two calls ago. Its only retained bitmap must
+        # be at that latest capture, not behind a now-evicted older reference.
+        latest_a = messages[2 + 2 * 7]
+        assert latest_a.content[1]["type"] == "image_url"
+        assert latest_a.content[1]["image_url"]["url"] == "data:image/png;base64,A"
+        assert [block["image_url"]["url"].rsplit(",", 1)[-1] for block in _images(messages)] == [
+            "reference",
+            "B2",
+            "B3",
+            "B4",
+            "B5",
+            "B6",
+            "A",
+            "C8",
+            "C9",
+        ]
+        # Keeping the recent A does not pin it forever or bypass the quota.
+        for number in range(MAX_IMAGES):
+            await capture(f"new-{number}", len(scopes) + number)
+        assert all(block["image_url"]["url"] != "data:image/png;base64,A" for block in _images(messages))
+        assert len(_images(messages)) == MAX_IMAGES + 1
+
+    asyncio.run(run())

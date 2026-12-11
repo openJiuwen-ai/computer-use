@@ -97,7 +97,12 @@ def compact_observations(messages):
 
 
 def compact_screenshots(messages, image_scopes):
-    """Retain each scope's latest batch and reuse identical preceding captures."""
+    """Keep each scope's latest batch at its most recent capture positions.
+
+    Keeping an identical bitmap at an older position makes the screenshot cap
+    age it out while newer observations still refer to it. Replace old images
+    with a standalone omission note; the newest batch owns the actual pixels.
+    """
     scoped_batches = defaultdict(list)
     for index in range(1, len(messages)):
         message = messages[index]
@@ -119,22 +124,11 @@ def compact_screenshots(messages, image_scopes):
 
     retained, changes = {}, defaultdict(dict)
     for scope, batches in scoped_batches.items():
-        keep = len(batches) - 1
-        latest = batches[keep]
-        if len(latest) == 1:
-            for previous in reversed(batches[:keep]):
-                if len(previous) != 1 or previous[0][3] != latest[0][3]:
-                    break
-                keep -= 1
-        for position, batch in enumerate(batches):
-            for index, block, label, url in batch:
-                if position == keep:
-                    retained[label] = (scope, url)
-                elif position > keep:
-                    original = batches[keep][0][2].partition("\n")[0]
-                    changes[index][block] = f"[Screenshot unchanged from {original}.]"
-                else:
-                    changes[index][block] = "[Screenshot omitted from history after a newer capture of the same scope.]"
+        for _, _, label, url in batches[-1]:
+            retained[label] = (scope, url)
+        for batch in batches[:-1]:
+            for index, block, _, _ in batch:
+                changes[index][block] = "[Screenshot omitted from history after a newer capture of the same scope.]"
     for index, replacements in changes.items():
         message = messages[index]
         blocks = message.content.copy()
