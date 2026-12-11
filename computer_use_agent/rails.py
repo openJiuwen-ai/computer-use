@@ -4,7 +4,7 @@
 
 import hashlib
 import json
-import sys
+import logging
 
 from openjiuwen.core.single_agent.rail.base import AgentRail, ToolCallInputs
 
@@ -31,6 +31,7 @@ _STILL_MARKER = (
 # Image payloads are billed per tile, not per base64 character, so they must be
 # counted apart from text or the estimate is off by two orders of magnitude.
 _IMAGE_TOKENS = 1600
+_LOG = logging.getLogger(__name__)
 
 
 def _content_size(content):
@@ -128,7 +129,9 @@ class ComputerUseRail(AgentRail):
         frames = {}
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
-            if isinstance(scope, str) and scope and isinstance(url, str) and url:
+            has_scope = isinstance(scope, str) and bool(scope)
+            has_url = isinstance(url, str) and bool(url)
+            if has_scope and has_url:
                 frames[scope] = hashlib.blake2b(
                     url.encode("utf-8", "ignore"), digest_size=8).hexdigest()
         if not frames:
@@ -205,10 +208,12 @@ class ComputerUseRail(AgentRail):
         # in stderr also puts it in agent.log, which the host already copies back
         # even when the trajectory file is too large to fetch.
         mark = _context_watermark(messages)
-        print(
-            f"[ctx] call={self._model_calls} msgs={mark['msgs']} chars={mark['chars']} "
-            f"tool_chars={mark['tool_chars']} images={mark['images']} "
-            f"est_tokens={mark['est_tokens']}",
-            file=sys.stderr,
-            flush=True,
+        _LOG.info(
+            "[ctx] call=%s msgs=%s chars=%s tool_chars=%s images=%s est_tokens=%s",
+            self._model_calls,
+            mark["msgs"],
+            mark["chars"],
+            mark["tool_chars"],
+            mark["images"],
+            mark["est_tokens"],
         )

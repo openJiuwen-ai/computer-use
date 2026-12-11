@@ -93,11 +93,10 @@ def _preloaded_types() -> dict:
     ``from computer_use import ClickOption`` still resolves.
     """
     try:
-        from computer_use.errors import ComputerUseError
-        from computer_use.types import ClickOption
+        from computer_use.types import ClickOption as PreloadedClickOption
     except Exception:  # a partial install must not break the worker
         return {}
-    return {"ClickOption": ClickOption, "ComputerUseError": ComputerUseError}
+    return {"ClickOption": PreloadedClickOption, "ComputerUseError": ComputerUseError}
 
 
 # Resolved once: every execute() call reuses the same namespace entries, and the

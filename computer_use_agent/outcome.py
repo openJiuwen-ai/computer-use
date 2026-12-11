@@ -38,7 +38,10 @@ _NONE = "none"
 _EFFECT = re.compile(r"^Effect:\s*(none|possible|partial|confirmed|complete)\b", re.MULTILINE)
 _RECEIPT = re.compile(r"^Action \[(dispatched|unknown|uncertain)\b", re.MULTILINE)
 _BARE = re.compile(r"^dispatched$", re.MULTILINE)
-_SCOPE = re.compile(r"outside the (?:selected window's captured scope|captured windows|confirmed visible)", re.IGNORECASE)
+_SCOPE = re.compile(
+    r"outside the (?:selected window's captured scope|captured windows|confirmed visible)",
+    re.IGNORECASE,
+)
 # A window that reports a dialog it cannot enumerate, plus the receipt that says
 # it could not attribute the input to any window. The listing prints
 # ``(main, current, modal unknown, not expanded)`` for the window being held and

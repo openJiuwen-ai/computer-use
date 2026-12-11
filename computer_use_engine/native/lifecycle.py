@@ -300,11 +300,12 @@ class CallLifecycle:
                 # A budget refusal raised before admission sent nothing, so the
                 # generation is still usable and must not be retired.
                 refused_before_admission = operation is None and isinstance(error, NativeClaimDeadline)
-                if not refused_before_admission and (
+                uncertain_admission = (
                     not isinstance(error, ComputerUseError)
                     or error.effect != "none"
                     or error.scope_cleanup == "unknown"
-                ):
+                )
+                if not refused_before_admission and uncertain_admission:
                     self.retired = True
                 raise
             finally:
