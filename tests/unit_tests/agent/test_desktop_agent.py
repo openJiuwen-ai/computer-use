@@ -162,8 +162,8 @@ raise ComputerUseError(dict(code='input_unavailable', target='Test window', effe
 
     asyncio.run(run())
     advisory = "returned the same no-effect failure 3 times"
-    assert advisory not in json.dumps(server.requests[4]["messages"])
-    assert advisory in json.dumps(server.requests[5]["messages"])
+    assert advisory not in json.dumps(server.requests[3]["messages"])
+    assert advisory in json.dumps(server.requests[4]["messages"])
     assert sum(kind == "tool_result" and data["name"] == "computer_use" for kind, data in events) == len(scripts)
 
 

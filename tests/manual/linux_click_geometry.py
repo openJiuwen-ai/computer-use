@@ -20,7 +20,10 @@ from pathlib import Path
 from threading import Event
 
 WINDOW = "SDK Linux click recipient"
-NAMES = ("Hover A", "Partly obscured C", "Under sibling D", "Scroll target", "Revealable row")
+NAMES = (
+    "Hover A", "Partly obscured C", "Under sibling D", "Scroll target", "Revealable row",
+    "Selected page content", "Hidden page content", "Removed page content",
+)
 
 
 @contextmanager
@@ -136,11 +139,23 @@ def exercise():
             with Path("results.jsonl").open("a") as stream:
                 print(
                     json.dumps(
-                        {"target": name, "before": before, "offer": offer, "receipt": receipt, "receiver": events}
+                        {
+                            "target": name, "binding": target, "before": before, "offer": offer,
+                            "receipt": receipt, "receiver": events,
+                        }
                     ),
                     file=stream,
                 )
             requested = [(e["receiver"], e["event"]) for e in events if e["event"] in ("down", "up", "activated")]
+            if name == "Removed page content":
+                assert receipt["dispatch"] == "notDispatched" and requested == [], (receipt, events)
+                assert any(e["event"] == "destroyed" for e in events), events
+                assert any(
+                    "Selection.select_child" in step["observations"][0] and step["dispatch"] == "dispatched"
+                    for step in receipt["click"]["preparationEvidence"]
+                ), receipt
+                assert receipt["click"]["continuation"]["kind"] == "observe", receipt
+                continue
             if name == "Scroll target" and receipt["dispatch"] == "notDispatched":
                 # GTK versions without the Component.scroll_to implementation may decline this stock DrawingArea.
                 assert "background" in offer["preparationOptions"] and requested == [], (offer, events)
@@ -159,6 +174,14 @@ def exercise():
                     "originalTargetViewportProgress=confirmed" in step["observations"]
                     for step in receipt["click"]["preparationEvidence"]
                 )
+            if name == "Selected page content":
+                assert not any(e["event"] == "page-selected" for e in events), events
+            if name == "Hidden page content":
+                assert [e["page"] for e in events if e["event"] == "page-selected"] == [1], events
+                assert any(
+                    "originalTargetPageProgress=confirmed" in step["observations"]
+                    for step in receipt["click"]["preparationEvidence"]
+                ), receipt
     finally:
         native.close()
         backend.close()
@@ -193,7 +216,9 @@ def main():
             GDK_BACKEND="x11",
             NO_AT_BRIDGE="0",
             GTK_MODULES="gail:atk-bridge",
-            PYTHONPATH=str(here.parents[2] / "os_adapter/linux/src"),
+            PYTHONPATH=os.pathsep.join(filter(None, (
+                str(here.parents[2] / "os_adapter/linux/src"), os.environ.get("PYTHONPATH"),
+            ))),
         )
         for key in ("WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS", "DBUS_SESSION_BUS_ADDRESS"):
             env.pop(key, None)
@@ -213,7 +238,7 @@ def main():
             cwd=folder,
             env=env,
         )
-        sys.stdout.write("5 GTK click cases passed" + (f" in {folder}" if args.output else "") + "\n")
+        sys.stdout.write(f"{len(NAMES)} GTK click cases passed" + (f" in {folder}" if args.output else "") + "\n")
 
 
 if __name__ == "__main__":

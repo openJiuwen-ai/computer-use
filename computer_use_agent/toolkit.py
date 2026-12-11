@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Native openJiuwen tools backed by the existing Computer Use MCP service."""
@@ -287,6 +286,10 @@ class ComputerUseToolkit:
         self.emit("tool_result", {"name": name, "result": raw})
         converted = extract_mcp_tool_result_content(result, include_image_content=True, tool_name=name)
         data = converted.data if hasattr(converted, "data") else {"content": converted or ""}
+        # The MCP extractor wraps text-only failures in a result envelope.
+        # Keep their text in the same model-facing format as successful replies.
+        if result.isError and set(data) == {"result"} and isinstance(data["result"], str):
+            data = {"content": data["result"]}
         images = [block for block in raw["content"] if block["type"] == "image"]
         for index, (item, block) in enumerate(zip(data.get("multimodal", ()), images), start=1):
             metadata = block.get("_meta", {}).get("computer-use", {})

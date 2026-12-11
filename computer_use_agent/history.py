@@ -18,7 +18,9 @@ def _digest(text):
 
 
 def remember_observations(message, result):
-    if message is None or not isinstance(message.content, str) or result.get("isError"):
+    # A later operation can fail after a complete observation was delivered.
+    # Register its separate tree blocks without discarding errors or receipts.
+    if message is None or not isinstance(message.content, str):
         return
     blocks = result.get("content", ())
     if any(block["type"] not in ("text", "image") for block in blocks):

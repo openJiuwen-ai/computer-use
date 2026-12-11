@@ -46,11 +46,13 @@ def click(monkeypatch):
         bounds_error=None,
         provider_overrides={},
         target_exists=True,
+        on_read=lambda: None,
         sibling_bounds=None,
         sibling_contains=lambda point: True,
         receiver_at=None,
         showing=True,
         scroll_calls=[],
+        selection_calls=[],
         on_scroll=lambda: True,
         after_inspection=lambda: None,
         receipt=None,
@@ -96,6 +98,7 @@ def click(monkeypatch):
             StateType=SimpleNamespace(VISIBLE=1, SHOWING=2),
             Component=SimpleNamespace(scroll_to=lambda *_: True),
             ScrollType=SimpleNamespace(ANYWHERE=6),
+            Selection=SimpleNamespace(select_child=lambda *_: True),
         ),
     )
     backend = SimpleNamespace(ax=ax, desktop=desktop)
@@ -105,6 +108,7 @@ def click(monkeypatch):
     element = NativeElementPointer(backend, store, SimpleNamespace(surfaces={"w": "window"}), None)
 
     def read(*args):
+        state.on_read()
         if not state.target_exists:
             raise Failure("The retained object was destroyed.", "stale_target")
         return "A", states, ["Component"], "push button", True
@@ -134,6 +138,8 @@ def click(monkeypatch):
             return states
         if method == "get_interfaces":
             return ["Component"]
+        if method == "get_role_name":
+            return "panel"
         if method == "get_accessible_at_point":
             if obj == "root":
                 state.sampled.append(args[:2])
@@ -274,6 +280,208 @@ def test_selected_branch_resumes_native_hit_without_using_invalid_page_bounds(cl
     assert run() is None
     assert state.offer["admission"] == "ready"
     assert state.events == [("move", (50, 10)), ("down", "w", "A"), ("up", "w", "A")]
+
+
+def unselected_page_scene(state):
+    """A retained content target is hidden by a different notebook page."""
+    selected_branch_scene(state)
+    state.showing = False
+    state.selected_page = "other-page"
+    state.page_order = ["other-page", "page"]
+    state.on_scroll = lambda: False  # Scrolling cannot select a notebook page.
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        state.selected_page = state.page_order[index]
+        state.showing = state.selected_page == "page"
+        state.bounds.x = 100
+        return True
+
+    state.provider_overrides.update({
+        ("Accessible", "get_role_name", "page"): lambda: "page tab",
+        ("Accessible", "get_role_name", "tabs"): lambda: "page tab list",
+        ("Accessible", "get_child_count", "tabs"): lambda: len(state.page_order),
+        ("Accessible", "get_index_in_parent", "page"): lambda: state.page_order.index("page"),
+        ("Accessible", "get_child_at_index", "tabs"): lambda index: state.page_order[index],
+        ("Selection", "is_child_selected", "tabs"): lambda index: state.page_order[index] == state.selected_page,
+        ("Selection", "select_child", "tabs"): select,
+    })
+
+
+def test_hidden_page_is_selected_before_clicking_original_content_at_fresh_geometry(click):
+    state, run = click
+    unselected_page_scene(state)
+    assert run() is None
+    assert state.offer["preparationOptions"] == ["background"]
+    assert state.selection_calls == [("tabs", 1)]
+    assert state.scroll_calls == []
+    assert state.events == [("move", (150, 10)), ("down", "w", "A"), ("up", "w", "A")]
+    preparation = state.receipt["click"]["preparationEvidence"][0]
+    assert preparation["dispatch"] == "dispatched" and preparation["wait"] == "satisfied"
+    assert "originalTargetPageProgress=confirmed" in preparation["observations"]
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_already_selected_page_does_not_repeat_selection(click, visible):
+    state, run = click
+    unselected_page_scene(state)
+    state.selected_page, state.showing = "page", visible
+
+    def scroll():
+        state.showing = True
+        return True
+
+    state.on_scroll = scroll
+    assert run() is None
+    assert state.selection_calls == []
+    assert state.scroll_calls == ([] if visible else [("A", (6,))])
+
+
+@pytest.mark.parametrize("change", ["reordered", "became_visible", "object_removed", "page_replaced"])
+def test_hidden_page_preparation_refreshes_binding_and_child_index(click, change):
+    state, run = click
+    unselected_page_scene(state)
+
+    def change_before_preparation():
+        if change == "reordered":
+            state.page_order.reverse()
+        elif change == "became_visible":
+            state.selected_page, state.showing = "page", True
+        elif change == "object_removed":
+            state.target_exists = False
+        else:
+            state.provider_overrides["Accessible", "get_child_at_index", "tabs"] = lambda index: "replacement"
+
+    state.after_inspection = change_before_preparation
+    outcome = run()
+    if change in ("object_removed", "page_replaced"):
+        assert outcome is not None and state.events == state.selection_calls == []
+    else:
+        assert outcome is None
+        assert state.selection_calls == ([("tabs", 0)] if change == "reordered" else [])
+        assert state.events[-2:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+@pytest.mark.parametrize("effect", ["target_destroyed", "lost_reply", "no_selection", "rejected", "covered"])
+def test_page_preparation_keeps_partial_effects_and_never_replays_or_clicks_replacement(click, effect):
+    state, run = click
+    unselected_page_scene(state)
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        if effect == "rejected":
+            return False
+        if effect == "no_selection":
+            return True
+        state.selected_page, state.showing = "page", True
+        if effect == "target_destroyed":
+            state.target_exists = False
+        if effect == "lost_reply":
+            raise RuntimeError("Selection reply lost after changing the page")
+        if effect == "covered":
+            state.provider_overrides["Component", "get_accessible_at_point", "body"] = lambda *_: "B"
+        return True
+
+    state.provider_overrides["Selection", "select_child", "tabs"] = select
+    assert run() is not None
+    assert state.selection_calls == [("tabs", 1)]
+    assert state.scroll_calls == state.events == []
+    assert state.receipt["dispatch"] == "notDispatched"
+    preparation = state.receipt["click"]["preparationEvidence"][0]
+    assert preparation["dispatch"] == ("unknown" if effect == "lost_reply" else "dispatched")
+    assert preparation["effect"] == "contentPossible"
+    if effect != "covered":
+        assert state.receipt["click"]["continuation"]["kind"] == "observe"
+
+
+def test_page_selection_can_be_followed_by_original_target_scrolling(click):
+    state, run = click
+    unselected_page_scene(state)
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        state.selected_page = "page"
+        return True
+
+    def scroll():
+        assert state.selected_page == "page"
+        state.showing = True
+        return True
+
+    state.provider_overrides["Selection", "select_child", "tabs"] = select
+    state.on_scroll = scroll
+    assert run() is None
+    assert state.selection_calls == [("tabs", 1)] and state.scroll_calls == [("A", (6,))]
+    assert len([p for p in state.receipt["click"]["preparationEvidence"] if p["effect"] == "contentPossible"]) == 2
+
+
+def test_page_selection_waits_for_layout_before_declining_or_scrolling(click):
+    state, run = click
+    unselected_page_scene(state)
+    state.visible_after = float("inf")
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        state.selected_page = "page"
+        state.visible_after = time.monotonic() + 0.02
+        return True
+
+    def read():
+        if time.monotonic() >= state.visible_after:
+            state.showing = True
+
+    state.on_read = read
+    state.provider_overrides["Selection", "select_child", "tabs"] = select
+    assert run() is None
+    assert state.selection_calls == [("tabs", 1)] and state.scroll_calls == []
+
+
+def test_nested_pages_are_revealed_outermost_first_without_changing_target(click):
+    state, run = click
+    unselected_page_scene(state)
+    state.outer_selected = False
+
+    def select_outer(index):
+        state.selection_calls.append(("outer-tabs", index))
+        state.outer_selected = True
+        return True
+
+    state.provider_overrides.update({
+        ("Accessible", "get_parent", "tabs"): lambda: "outer-page",
+        ("Accessible", "get_parent", "outer-page"): lambda: "outer-tabs",
+        ("Accessible", "get_parent", "outer-tabs"): lambda: "root",
+        ("Accessible", "get_role_name", "outer-page"): lambda: "page tab",
+        ("Accessible", "get_role_name", "outer-tabs"): lambda: "page tab list",
+        ("Accessible", "get_interfaces", "outer-tabs"): lambda: ["Component", "Selection"],
+        ("Accessible", "get_child_at_index", "outer-tabs"): lambda _index: "outer-page",
+        ("Selection", "is_child_selected", "outer-tabs"): lambda _index: state.outer_selected,
+        ("Selection", "select_child", "outer-tabs"): select_outer,
+    })
+    assert run() is None
+    assert state.selection_calls == [("outer-tabs", 0), ("tabs", 1)] and state.scroll_calls == []
+    assert state.events[-2:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
+def test_missing_page_selection_evidence_preserves_existing_scroll_route(click):
+    state, run = click
+    unselected_page_scene(state)
+    state.provider_overrides["Accessible", "get_role_name", "page"] = lambda: "list item"
+
+    def scroll():
+        state.showing, state.selected_page = True, "page"
+        return True
+
+    state.on_scroll = scroll
+    assert run() is None
+    assert state.selection_calls == [] and state.scroll_calls == [("A", (6,))]
+
+
+def test_denied_xtest_permission_does_not_select_hidden_page(click):
+    state, run = click
+    unselected_page_scene(state)
+    state.allow_global_input = False
+    assert run() == "permission_required"
+    assert state.selection_calls == state.scroll_calls == state.events == []
 
 
 @pytest.mark.parametrize("change", ["other_page", "body_hits_other_control", "no_selection_interface"])

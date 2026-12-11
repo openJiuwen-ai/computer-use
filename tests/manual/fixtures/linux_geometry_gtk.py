@@ -14,7 +14,7 @@ from gi.repository import Atk, Gdk, GLib, Gtk
 
 events = Path("events.jsonl")
 window = Gtk.Window(title="SDK Linux click recipient")
-window.set_default_size(560, 260)
+window.set_default_size(560, 420)
 window.move(30, 30)
 window.connect("destroy", Gtk.main_quit)
 vertical = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -133,6 +133,34 @@ top.put(tile("Partly obscured C"), 425, 14)
 for i in range(14):
     content.pack_start(tile("Scroll target" if i == 13 else f"Row {i}"), False, True, 0)
 content.pack_start(tile("Revealable row"), False, True, 0)
+
+# Stock GtkNotebook/ATK Selection: no custom page-selection implementation.
+# The separately logged GTK callback proves selection is followed by real
+# pointer delivery; selecting a page is not itself a click on its content.
+notebook = Gtk.Notebook()
+notebook.set_size_request(-1, 140)
+vertical.pack_start(notebook, False, True, 0)
+page_targets = []
+for label, name in (
+    ("Current", "Selected page content"),
+    ("Hidden", "Hidden page content"),
+    ("Withdraw", "Removed page content"),
+):
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    target = tile(name)
+    body.pack_start(target, True, True, 0)
+    page_targets.append(target)
+    notebook.append_page(body, Gtk.Label(label=label))
+
+
+def page_changed(widget, page, index):
+    log("Notebook", "page-selected", widget, page=index)
+    if index == 2:
+        page_targets[index].destroy()
+        log("Removed page content", "destroyed", widget, page=index)
+
+
+notebook.connect("switch-page", page_changed)
 window.show_all()
 cover = Gtk.Window(type=Gtk.WindowType.POPUP)
 cover.set_accept_focus(False)
