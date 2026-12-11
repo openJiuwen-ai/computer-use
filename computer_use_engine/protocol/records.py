@@ -123,6 +123,11 @@ class FactCollection(TypedDict):
     changeToken: NotRequired[str]
 
 
+class WindowSummary(TypedDict):
+    count: int
+    titles: list[str]
+
+
 class ApplicationInfo(TypedDict):
     """One decoded installation/running application directory entry.
 
@@ -145,6 +150,7 @@ class ApplicationInfo(TypedDict):
     aliases: NotRequired[list[str]]
     matchKeys: NotRequired[list[str]]
     windows: NotRequired[list[Record]]
+    windowSummary: NotRequired[WindowSummary]
 
 
 class SurfaceContent(TypedDict):
