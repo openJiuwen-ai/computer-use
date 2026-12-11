@@ -15,7 +15,7 @@ from computer_use.native.preview import is_preview_event
 from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
-from .output import OutputBuffer, is_output
+from .output import USER_STOP_NOTICE, OutputBuffer, is_output
 from .worker_lifecycle import EXIT_SETTLE_SECONDS, READY_ENV, WorkerLifecycle, WorkerStartupFailure
 from .worker_transport import (
     FRAMED_PROTOCOL,
@@ -29,7 +29,6 @@ from .worker_transport import (
 CLEANUP_TIMEOUT_SECONDS = 5
 
 RESET_NOTICE = "Execution session cleared. Python variables and handles cleared."
-USER_STOP_NOTICE = "Execution stopped by the user (Esc)."
 
 _LOG = logging.getLogger(__name__)
 
@@ -578,6 +577,10 @@ class ExecutionSession:
                                 and not pending["userStopped"]
                             ):
                                 self._banner.show(pending["id"], self._stop_by_user)
+                elif "pinRead" in message:
+                    pending = self._pending
+                    if pending is not None and message.get("executionId") == pending["id"]:
+                        pending["output"].pin_read(message["pinRead"])
                 elif "output" in message:
                     pending = self._pending
                     if pending is None or message.get("executionId") != pending["id"]:
@@ -597,7 +600,12 @@ class ExecutionSession:
                             else block,
                         )
                     )
-                    pending["output"].append(block, message.get("mergeText") is True)
+                    if message.get("readResult") is True:
+                        pending["output"].append_read(block["text"])
+                    else:
+                        pending["output"].append(
+                            block, message.get("mergeText") is True, stdout=message.get("stdout") is True
+                        )
                 else:
                     if not isinstance(message.get("content"), list) or any(
                         not is_output(block) for block in message["content"]
@@ -809,16 +817,19 @@ class ExecutionSession:
                         self._retiring = None
 
                 retired.add_done_callback(clear)
-            result = execution_error(
-                "\n".join(
-                    part
-                    for part in (reason, dispatch, failure if failure is not None else RESET_NOTICE)
-                    if part is not None
-                )
+            diagnostic = "\n".join(
+                part
+                for part in (reason, dispatch, failure if failure is not None else RESET_NOTICE)
+                if part is not None
             )
-            result["content"] = (self._pending["output"].content.copy() if self._pending is not None else []) + result[
-                "content"
-            ]
+            if self._pending is not None:
+                metadata = {}
+                content = self._pending["output"].final_content(
+                    diagnostic, metadata=metadata, stopped=self._pending["userStopped"]
+                )
+                result = {"content": content, "isError": True, "_meta": {"computer-use": metadata}}
+            else:
+                result = execution_error(diagnostic)
             self._journal.record(dict(kind="execution_reset", reason=reason, complete=failure is None))
             self._finish(result, interrupted=True)
             if failure is not None:
