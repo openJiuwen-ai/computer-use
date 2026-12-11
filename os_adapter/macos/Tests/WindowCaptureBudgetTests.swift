@@ -90,3 +90,65 @@ final class WindowCaptureBudgetTests: XCTestCase {
         }
     }
 }
+
+extension WindowCaptureBudgetTests {
+    @MainActor func testMissingCatalogueCallbackStopsWithoutWaitingForLateSystemReply() async {
+        let (lateReply, reply) = AsyncStream<Int>.makeStream()
+        var published = false
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            let _: Int = try await WindowCaptureRetry.selecting(until: start + 0.05) { selected in
+                for await _ in lateReply { break }
+                try RequestDiagnostics.checkObservationBudget()
+                selected()
+                published = true
+                return 1
+            }
+            XCTFail("A missing catalogue callback cannot deliver pixels")
+        } catch {
+            XCTAssertEqual((error as? ClassifiedFailure)?.code, .observationIncomplete)
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 1)
+        reply.yield(1)
+        reply.finish()
+        await Task.yield()
+        XCTAssertFalse(published)
+    }
+
+    @MainActor func testAdmittedPixelsCanFinishAfterTheCatalogueDeadline() async throws {
+        let result = try await WindowCaptureRetry.selecting(until: ProcessInfo.processInfo.systemUptime + 0.05) { selected in
+            selected()
+            try await Task.sleep(for: .milliseconds(80))
+            return 42
+        }
+        XCTAssertEqual(result, 42)
+    }
+
+    @MainActor func testStableMissingWindowStopsAtOneSecondButChangedGeometryCanRecover() async throws {
+        for moving in [false, true] {
+            var now = 0.0, attempts = 0
+            do {
+                let result = try await WindowCaptureRetry.run(
+                    maximumAttempts: 12, check: {}, validateOriginalScope: {},
+                    permits: { $0 is WindowCapturePending }, clock: { now }
+                ) {
+                    attempts += 1
+                    now += 0.25
+                    XCTAssertEqual(WindowCaptureRetry.catalogueDeadline == nil, attempts == 1)
+                    if attempts == 8 { return 42 }
+                    let expected = CGRect(x: 0, y: 0, width: 100, height: 100)
+                    let candidate = expected.offsetBy(dx: CGFloat(5 - attempts / 3), dy: 0)
+                    let evidence: WindowCapturePending.Catalogue = moving && attempts >= 3
+                        ? .geometryMismatch(expected: expected, candidate: candidate) : .missingCandidate
+                    throw WindowCapturePending(description: "unavailable", catalogue: evidence)
+                }
+                XCTAssertTrue(moving)
+                XCTAssertEqual(result, 42)
+            } catch let error as WindowCapturePending {
+                XCTAssertFalse(moving)
+                XCTAssertEqual(error.description, "unavailable")
+                XCTAssertEqual(now, 1)
+            }
+        }
+    }
+}

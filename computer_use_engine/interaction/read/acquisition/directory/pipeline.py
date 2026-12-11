@@ -82,8 +82,12 @@ class DirectoryReadPipeline(Pipeline["DirectoryRequest", "DirectoryFacts"]):
                         "this backend does not provide a metadata-only visible window catalogue",
                         "unsupported_operation",
                     )
-                elif query.get("includeEnded") and "nativeApplicationLifetime" not in port.connection.capabilities:
-                    query = {"kind": "applications"}
+                elif query["kind"] == "applications":
+                    query = dict(query)
+                    if "nativeApplicationLifetime" not in port.connection.capabilities:
+                        query.pop("includeEnded", None)
+                    if "nativeApplicationWindowSummary" not in port.connection.capabilities:
+                        query.pop("windowSummary", None)
                 yield DirectoryPlan(read, query)
 
         return Scope(

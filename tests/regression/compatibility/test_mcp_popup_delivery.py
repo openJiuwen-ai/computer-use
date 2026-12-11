@@ -88,6 +88,7 @@ def popup_fixture(failure=None, *, capture_parent=False, transient=False, image_
 
     class Port:
         platform = "macos"
+
         def __init__(self):
             self.connection = SimpleNamespace(
                 session="session",
@@ -461,3 +462,77 @@ async def test_same_call_transient_window_delivery(tmp_path, case):
             assert bool(images) == (case in ("image", "explicit", "full")), text
             assert "Search applications" in text
             assert "absent from the latest complete application observation" not in text
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_combined_read_delivers_reference_free_text_when_image_connection_retires(isolated, native_read):
+    from computer_use.errors import ComputerUseError
+    from computer_use.session.observation_data import observation_data
+
+    fixture = popup_fixture(capture_parent=True)
+    if isolated:
+        fixture.port.capabilities.add("nativeReadIsolation")
+
+    async def lose_capture(*args, **kwargs):
+        fixture.port.connection.session_identity = None
+        raise ComputerUseError({
+            "code": "execution_failed", "effect": "none", "target": "capture",
+            "detail": "window capture connection interrupted",
+        })
+
+    fixture.port.capture = lose_capture
+    result = fixture.app.read(view="both")
+    assert "Accessibility" in result.text and "window capture connection interrupted" in result.text
+    assert "references expired" in result.text.lower() and result.screenshot is None
+    data = observation_data(result)
+    assert not data["refs"] and not data["windows"]
+
+
+def test_separate_reads_do_not_share_partial_text_on_the_same_native_error(native_read):
+    from computer_use.errors import ComputerUseError
+
+    failure = ComputerUseError({
+        "code": "execution_failed", "effect": "none", "target": "native", "detail": "connection interrupted",
+    })
+    first = popup_fixture(capture_parent=True)
+    second = popup_fixture(capture_parent=True)
+
+    async def lose_image(*args, **kwargs):
+        first.port.connection.session_identity = None
+        raise failure
+
+    async def lose_directory(*args, **kwargs):
+        second.port.connection.session_identity = None
+        raise failure
+
+    first.port.capture = lose_image
+    second.port.directory = lose_directory
+    assert "Add application" in first.app.read(view="both").text
+    with pytest.raises(ComputerUseError) as next_read:
+        second.app.read(view="both")
+    assert next_read.value is failure
+
+
+@pytest.mark.parametrize(("view", "code"), [("image", "execution_failed"), ("both", "cancelled"), ("both", "permission_denied")])
+def test_retired_capture_without_deliverable_history_keeps_its_failure(view, code, native_read):
+    from computer_use.errors import ComputerUseError
+    fixture = popup_fixture(capture_parent=True)
+
+    async def stop(*args, **kwargs):
+        fixture.port.connection.session_identity = None
+        raise ComputerUseError({"code": code, "effect": "none", "target": "capture", "detail": "capture stopped"})
+
+    fixture.port.capture = stop
+    with pytest.raises(ComputerUseError) as error:
+        fixture.app.read(view=view)
+    assert error.value.code == code
+
+
+def test_local_image_failure_keeps_the_delivered_element_binding(native_read):
+    fixture = popup_fixture(failure="image", capture_parent=True)
+    result = fixture.app.read(view="both")
+    assert "Add application" in result.text and "Popup screenshot unavailable" in result.text
+    ref = re.search(r"(\d+) button Add application", result.text)
+    assert ref is not None
+    fixture.app.element(int(ref[1])).click()
+    assert ("write", "A", "add") in fixture.port.trace

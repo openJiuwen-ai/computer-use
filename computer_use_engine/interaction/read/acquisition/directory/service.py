@@ -33,9 +33,12 @@ class NativeDirectory:
         self.port = port
 
     async def applications(
-        self, *, selector: str | None = None, timeout_ms: int = 30000, include_ended: bool = False
+        self, *, selector: str | None = None, timeout_ms: int = 30000, include_ended: bool = False,
+        window_summary: bool = False,
     ) -> DirectoryFacts:
         query: Record = {"kind": "applications"}
+        if window_summary:
+            query["windowSummary"] = True
         if include_ended:
             query["includeEnded"] = True
         return await self._query(query, timeout_ms, application_selector=selector)

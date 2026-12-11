@@ -106,3 +106,37 @@ def test_public_window_catalogue_reports_unsupported_without_fallback(platform):
         assert failure.value.code == "unsupported_operation"
     native.directory.assert_not_awaited()
     assert not native.queries
+
+
+def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
+    native = Port(SimpleNamespace(now=100.0), expired_at="none")
+    native.capabilities.add("nativeApplicationWindowSummary")
+    native.connect = AsyncMock(return_value=Binding("session", None, None, None))
+    rows = [
+        ("a", "Fixture", {"count": 0, "titles": []}),
+        ("b", "Fixture", {"count": 3, "titles": ["Document", "Long\n" + "x" * 70]}),
+        ("c", "Unknown", None),
+    ]
+
+    async def discover(_token, _binding, query, _timeout):
+        assert query == {"kind": "applications", "windowSummary": True}
+        return decode_directory({
+            "kind": "applications", "platform": "macos", "session": "session",
+            "observed": {"id": "catalogue", "startedAt": 0, "completedAt": 1}, "stopReasons": [],
+            "applications": [
+                dict(id=key, displayName=name, isRunning=True, path=None, identifier=None,
+                     **({"windowSummary": summary} if summary is not None else {}))
+                for key, name, summary in rows
+            ],
+        })
+
+    native.directory = AsyncMock(side_effect=discover)
+    with computer_for_controller(session_controller(native)) as computer:
+        empty, owner, unknown = computer.list_apps()
+        assert empty.id != owner.id
+        assert (empty.visible_window_count, owner.visible_window_count, unknown.visible_window_count) == (0, 3, None)
+        assert owner.window_titles == ("Document", "Long " + "x" * 58 + "…")
+        assert "0 windows" in repr(empty) and "Document" in repr(owner)
+        assert "0 windows" not in repr(unknown)
+        native.directory.assert_awaited_once()
+        assert not native.queries

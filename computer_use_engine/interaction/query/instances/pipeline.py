@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Discover application scopes without expanding any window catalogue."""
+"""Discover application scopes and lightweight visible-window summaries."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ class ApplicationDiscoveryPipeline:
     """Publish application choices independently of AX/window discovery.
 
     The native application directory supplies installed/running identity. Window
-    catalogue discovery occurs when the selected App or desktop is observed.
+    counts and example titles do not allocate window references.
     """
 
     def __init__(
@@ -31,8 +31,8 @@ class ApplicationDiscoveryPipeline:
         self.directory, self.references, self.windows = directory, references, windows
 
     async def run(self) -> list[AppInfo]:
-        """Publish applications only; concrete windows have their own references."""
-        directory = await self.directory.applications(include_ended=True)
+        """Publish application choices; concrete windows have their own references."""
+        directory = await self.directory.applications(include_ended=True, window_summary=True)
         self.windows.retire_applications(directory["session"], directory.get("endedApplications", ()))
         result = []
         for application in directory["applications"]:
@@ -44,6 +44,18 @@ class ApplicationDiscoveryPipeline:
                 application.get("identifier"),
             )
             ref = self.references.publish(entry)
+            summary = application.get("windowSummary")
+            count = summary["count"] if summary is not None else None
+            titles = []
+            for title in summary["titles"] if summary else ():
+                title = " ".join(title.split())
+                if title:
+                    titles.append(title[:63] + "…" if len(title) > 64 else title)
+            display = f"app={ref} {entry.display_name!r}" + (" (running)" if entry.running else "")
+            if count is not None:
+                display += f" · {count} window" + ("" if count == 1 else "s")
+                if titles:
+                    display += " " + ", ".join(repr(title) for title in titles)
             result.append(
                 FrozenRecord(
                     {
@@ -52,8 +64,10 @@ class ApplicationDiscoveryPipeline:
                         "is_running": entry.running,
                         "identifier": entry.identifier,
                         "aliases": tuple(application.get("aliases", ())),
+                        "visible_window_count": count,
+                        "window_titles": tuple(titles),
                     },
-                    display=f"app={ref} {entry.display_name!r}" + (" (running)" if entry.running else ""),
+                    display=display,
                 )
             )
         if not result and directory["stopReasons"]:

@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, cast
 
 from computer_use.diagnostics import diagnostic
+from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.membership import interaction_contains
 from computer_use.interaction.query.instances.scope import allowed
 from computer_use.interaction.read.accessibility.preparation import prepare_snapshot
@@ -224,6 +225,23 @@ def _collection_note(tree: DisplayTree, detail: str, view: str) -> DisplayText:
     else:
         subject = "Window" if scope == "window" else "Captured"
     return template("\n{0}{1} tree partial: {2}", "\t" * tree.indent, subject, detail)
+
+
+def publish_expired_trees(controller, error, trees, on_observation):
+    """Deliver only previously collected text. No old element or image can become a public target."""
+    detail = error.detail if isinstance(error, ComputerUseError) else str(error)
+    lines = [f"Image unavailable: {detail}", "Earlier AX text (window and element references expired):"]
+    if getattr(error, "scope_cleanup", None) == "unknown":
+        lines.insert(1, "Native scope cleanup unconfirmed.")
+    for tree in trees:
+        for token in tree.capture.source_tokens:
+            fields = tree.capture.node_view(token, ("role", "name", "value", "description")) or {}
+            values = [str(value) for value in fields.values() if isinstance(value, (str, int, float)) and value != ""]
+            if values:
+                lines.append(" ".join(dict.fromkeys(values)))
+    gap = ObservationGap("image", getattr(error, "code", "observation_incomplete"), detail)
+    return publish(controller, None, "\n".join(lines), view="window", scope="expired window", full=True,
+                   partial=True, gaps=(gap,), on_observation=on_observation)
 
 
 def publish(

@@ -46,6 +46,7 @@ def create(*, services: NativeAppReader) -> Callable[[ComponentLease, Control], 
             lambda: services.images.collect(
                 value.read.bounded(control.remaining()), max_dimension=request.limits["max_dimension"]
             ),
+            captured_tree=parts.tree,
         )
         return replace(
             value, parts=replace(parts, image=image, gaps=parts.gaps + ((gap,) if gap else ()) + image_notes(image))

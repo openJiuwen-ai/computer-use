@@ -262,6 +262,8 @@ class Observation:
     visual: VisualIndex | None
 
 class AppInfo:
+    visible_window_count: int | None  # None when unavailable.
+    window_titles: tuple[str, ...]  # Up to two short titles from visible windows.
     id: int
     display_name: str
     is_running: bool
