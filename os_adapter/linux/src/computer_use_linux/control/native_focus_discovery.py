@@ -20,14 +20,29 @@ class NativeFocusConflict(Failure):
     """Known independent native objects both claim current focus."""
 
 
+class _ProviderSearchIncomplete(Exception):
+    """The provider's answers cannot complete the search; the tree walk decides."""
+
+
 class NativeFocusDiscovery:
     SEARCH_NODES = 1024
+    # A container that manages its descendants may report far more children
+    # than it holds (a spreadsheet table reports up to 2**31 - 1 cells), and
+    # each child read creates one in the provider. No search, by the provider
+    # or by the tree walk, enters such a container with more children than
+    # this while it is not focused. at-spi2-core 2.50 and later read at most
+    # the same number of children of one object in a provider query.
+    MANAGED_CHILDREN = 65536
+    # Each provider query and each later sibling read while resuming counts.
+    # Past this budget the bounded tree walk decides.
+    RESUME_STEPS = 256
     _TEXT_RECEIVER_ROLES = frozenset(("entry", "text", "password text"))
 
     def __init__(self, ax, root, ctx):
         self.ax, self.root, self.ctx = ax, root, ctx
         self.objects, self.search_seen = {}, set()
         self.candidate_seen, self.source = False, "tree"
+        self._provider_searched, self._resume_exhausted = set(), False
 
     def _key(self, obj):
         # GObject identity is native proxy identity. Keep every compared proxy
@@ -37,8 +52,8 @@ class NativeFocusDiscovery:
         self.objects[key] = obj
         return key
 
-    def _hidden(self, obj):
-        states = self._states(obj)
+    def _hidden(self, obj, states=None):
+        states = self._states(obj) if states is None else states
         return not (
             states.contains(self.ax.atspi.StateType.SHOWING) or states.contains(self.ax.atspi.StateType.VISIBLE)
         )
@@ -116,19 +131,99 @@ class NativeFocusDiscovery:
         a = self.ax.atspi
         states = a.StateSet()
         states.add(a.StateType.FOCUSED)
+        # The provider runs a query in its own process, in document order, and
+        # continues after the client's call timeout. Asking for one match does
+        # not bound it: the provider reads the children of every object on its
+        # way, including each cell of a table that manages its descendants.
+        # The query therefore also stops at the first container that manages
+        # its descendants, and the search resumes around that container.
+        states.add(a.StateType.MANAGES_DESCENDANTS)
         match = a.CollectionMatchType.ALL
-        rule = a.MatchRule.new(states, match, {}, match, [], match, [], match, False)
-        # Request the first focused descendant. Looking for more
-        # matches can exhaust huge virtual content when only one control is
-        # focused. The result is a candidate; live state and scope still guard
+        rule = a.MatchRule.new(states, a.CollectionMatchType.ANY, {}, match, [], match, [], match, False)
+        try:
+            found = self._provider_search(self.root, rule, iter(range(self.RESUME_STEPS)))
+        except (_ProviderSearchIncomplete, Failure) as error:
+            if isinstance(error, Failure) and error.code in ("cancelled", "deadline_exceeded"):
+                raise
+            self.ax.ctx.check()
+            # The bounded tree walk decides, as when no object is focused.
+            found = None
+        # The result is a candidate; live state and scope still guard
         # delivery, and known independent focused objects remain conflicts.
-        matches = self.ax.call(a.Collection.get_matches, self.root, rule, a.CollectionSortOrder.CANONICAL, 1, True)
+        return [self.root] if found is None else [self.root, found]
+
+    def _provider_search(self, scope, rule, steps):
+        """Return the first FOCUSED object below scope in document order, or None.
+
+        The provider searches; after each unfocused container that manages its
+        descendants, the search resumes with the container's later siblings,
+        then with those of each ancestor up to scope.
+        """
+        node = self._first_match(scope, rule, steps)
+        if node is None:
+            self._provider_searched.add(self._key(scope))
+            return None
+        flags = self.ax.atspi.StateType
+        states = self._states(node)
+        if states.contains(flags.FOCUSED):
+            return node
+        if not self._unbounded(node, states):
+            found = self._provider_search(node, rule, steps)
+            if found is not None:
+                return found
+        scope_key = self._key(scope)
+        for _ in range(128):
+            parent = self._call("get_parent", node)
+            index = self._call("get_index_in_parent", node)
+            count = None if parent is None else self._call("get_child_count", parent)
+            # pylint: disable-next=unidiomatic-typecheck
+            if type(index) is not int or type(count) is not int or not 0 <= index < count <= 2147483647:
+                break
+            for position in range(index + 1, count):
+                self._step(steps)
+                sibling = self._call("get_child_at_index", parent, position)
+                if sibling is None:
+                    raise _ProviderSearchIncomplete()
+                states = self._states(sibling)
+                if states.contains(flags.FOCUSED):
+                    return sibling
+                if not self._unbounded(sibling, states):
+                    found = self._provider_search(sibling, rule, steps)
+                    if found is not None:
+                        return found
+            if self._key(parent) == scope_key:
+                self._provider_searched.add(scope_key)
+                return None
+            node = parent
+        # Parents that do not lead back to scope leave the later siblings unknown.
+        raise _ProviderSearchIncomplete()
+
+    def _first_match(self, scope, rule, steps):
+        self._step(steps)
+        a = self.ax.atspi
+        # Request the first match alone. Looking for more matches can exhaust
+        # huge virtual content when only one control is focused.
+        matches = self.ax.call(a.Collection.get_matches, scope, rule, a.CollectionSortOrder.CANONICAL, 1, True)
         require(
             matches is not None and len(matches) <= 1,
             "The native focused-object query is incomplete.",
             "input_unavailable",
         )
-        return [self.root, *matches]
+        return matches[0] if matches else None
+
+    def _step(self, steps):
+        if next(steps, None) is None:
+            self._resume_exhausted = True
+            raise _ProviderSearchIncomplete()
+
+    def _unbounded(self, obj, states, count=None):
+        """An unfocused container that manages more children than any search reads."""
+        flags = self.ax.atspi.StateType
+        if not states.contains(flags.MANAGES_DESCENDANTS) or states.contains(flags.FOCUSED):
+            return False
+        count = self._call("get_child_count", obj) if count is None else count
+        # pylint: disable-next=unidiomatic-typecheck
+        return type(count) is not int or not 0 <= count <= self.MANAGED_CHILDREN
 
     def _children(self, obj, count):
         for index in range(count):
@@ -145,7 +240,9 @@ class NativeFocusDiscovery:
                 pending.pop()
                 continue
             key = self._key(obj)
-            if key in seen:
+            # Budget fallback spends its nodes on unfinished scopes. A failed
+            # read or a completed query with no focus still gets the full walk.
+            if key in seen or (self._resume_exhausted and key in self._provider_searched):
                 continue
             seen.add(key)
             self.search_seen.add(key)
@@ -154,7 +251,8 @@ class NativeFocusDiscovery:
                     "The native focused-object search exceeded its initial budget.", "input_unavailable"
                 )
             self.ax.live(obj)
-            if self._hidden(obj):
+            states = self._states(obj)
+            if self._hidden(obj, states):
                 continue
             yield obj
             count = self._call("get_child_count", obj)
@@ -165,6 +263,8 @@ class NativeFocusDiscovery:
                 "The native focused-object search is incomplete.",
                 "input_unavailable",
             )
+            if self._unbounded(obj, states, count):
+                continue
             # Fetch one sibling only when it is needed. Prefetching every
             # child can exhaust the probe before yielding even its first
             # focused editor, despite stopping unrelated subtrees later.
