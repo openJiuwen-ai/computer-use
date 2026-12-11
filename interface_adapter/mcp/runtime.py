@@ -255,12 +255,12 @@ class Runtime:
         # during final publication must leave room for subsequent receipts.
         # Consecutive mergeable text blocks need one slot in the remaining tail.
         ordinary = [entry for entry in entries if entry["kind"] == "block"]
-        group_ends = {
-            id(entry) for entry, following in pairwise(ordinary)
+        group_ends = set()
+        for entry, following in pairwise(ordinary):
             if not OutputBuffer.merges(
                 entry["block"], following["block"], previous_merge=entry["merge"], merge=following["merge"],
-            )
-        }
+            ):
+                group_ends.add(id(entry))
         if ordinary:
             group_ends.add(id(ordinary[-1]))
         reserved = OutputReservation(
@@ -773,7 +773,9 @@ class Runtime:
             # auto's escalate capture is not lost to pixel-only deduplication.
             existing = run["imageOutputs"][output_key]
             richer = self._caption_has_visual_refs(caption) and not self._caption_has_visual_refs(existing["caption"])
-            if richer and self.replace_image_caption(run, existing, caption.render(), label.render(), reserved=reserved):
+            if richer and self.replace_image_caption(
+                run, existing, caption.render(), label.render(), reserved=reserved,
+            ):
                 existing["caption"] = caption
                 existing["label"] = label
             if self.record_image(run, delivery, coalesced=True):

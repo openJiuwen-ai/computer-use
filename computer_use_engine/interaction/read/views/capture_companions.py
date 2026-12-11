@@ -104,11 +104,12 @@ def captured_family_parent(
     identity = WindowIdentity.of(parent)
     sources = {identity}
     if allow_focused_sheet:
-        sources.update(
-            WindowIdentity.of(row) for row in directory["surfaces"]
-            if row["window"] == directory.get("focusedWindow") and row["kind"] == "sheet" and row["modal"] is True
-            and row["parentState"] == "known" and row["parent"] == parent["window"]
-        )
+        focused_window = directory.get("focusedWindow")
+        for row in directory["surfaces"]:
+            if row["window"] != focused_window or row["kind"] != "sheet" or row["modal"] is not True:
+                continue
+            if row["parentState"] == "known" and row["parent"] == parent["window"]:
+                sources.add(WindowIdentity.of(row))
     for part in parts:
         if part.image is None or part.image.target.session != directory["session"]:
             continue
