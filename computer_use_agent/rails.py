@@ -71,10 +71,9 @@ class ComputerUseRail(AgentRail):
             return None
         finished_with_error = progress.get("completion") == "finished" and progress.get("isError")
         code, target = failure.get("code"), failure.get("target")
-        if (
-            finished_with_error and failure.get("effect") == "none" and isinstance(code, str)
-            and isinstance(target, str) and target not in ("", "request")
-        ):
+        no_effect_failure = finished_with_error and failure.get("effect") == "none"
+        identified_failure = isinstance(code, str) and isinstance(target, str) and target not in ("", "request")
+        if no_effect_failure and identified_failure:
             # Script edits, printed text and reads alone do not establish input progress.
             identity = (code, target)
             count = self._no_effect_failures.get(identity, 0) + 1

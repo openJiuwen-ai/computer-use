@@ -498,8 +498,9 @@ class NativeElementPointer(NativePointer):
             ):
                 interfaces = self._optional_fact(ctx, "Accessible", "get_interfaces", parent)
                 index = self._page_index(parent, current, ctx)
+                supports_selection = isinstance(interfaces, (list, tuple)) and "Selection" in interfaces
                 if (
-                    isinstance(interfaces, (list, tuple)) and "Selection" in interfaces and index is not None
+                    supports_selection and index is not None
                     and self._optional_fact(ctx, "Selection", "is_child_selected", parent, index) is False
                 ):
                     candidate = parent, current
@@ -523,7 +524,11 @@ class NativeElementPointer(NativePointer):
     def _select_enclosing_page(self, operation, contract, page, ctx, evidence):
         container, branch = page
         key = ("selectPage", self.ax.native_key(container), self.ax.native_key(branch))
-        require(key not in operation.background_unavailable, "The page selection was already attempted.", "input_unavailable")
+        require(
+            key not in operation.background_unavailable,
+            "The page selection was already attempted.",
+            "input_unavailable",
+        )
         # Reuse the retained target's scope proof with the exact page as an
         # additional ancestor. An index or a replacement page is not identity.
         ref = self.store.keep(contract["target"]["surface"], branch)
@@ -597,7 +602,11 @@ class NativeElementPointer(NativePointer):
             )
             accepted = self.target.call("Component", "scroll_to", read.obj, self.ax.atspi.ScrollType.ANYWHERE)
             row["dispatch"] = "dispatched"
-            require(accepted, "The provider did not confirm scrolling the original element into view.", "input_unavailable")
+            require(
+                accepted,
+                "The provider did not confirm scrolling the original element into view.",
+                "input_unavailable",
+            )
             read = self._wait_visible(contract, ctx)
             if not read.states.contains(self.ax.atspi.StateType.SHOWING):
                 row["wait"] = "exhausted"
