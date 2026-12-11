@@ -2,136 +2,134 @@
 
 # Computer Use
 
-**openJiuwen 的计算机操作引擎与智能体：让智能体像人一样读屏幕、点控件、填表单**
+**Agent 想好了。现在，让它动手。**
 
-[English](README.md) | 简体中文
+openJiuwen 的跨平台电脑操作 SDK 与智能体。<br>
+观察真实界面，操作桌面应用，把执行结果交回 Agent。
+
+[English](README.md) · 简体中文
 
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-green.svg" alt="License" /></a>
 <img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python" />
 <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platform" />
 
+[接入你的 Agent](docs/mcp.md) · [使用 DeepAgent](docs/deepagent.md) · [查看 SDK](computer_use_engine/__init__.pyi)
+
 </div>
 
-## 演示：让 Agent 动手操作 Blender
+## 从推开石头，到搭建三维场景
 
-**从基础几何体，到带材质与灯光的三维场景。** 这段演示展示了 openJiuwen Computer Use 在 Blender 中调整底座、创建球体与轨道圆环、设置材质和灯光，最后保存工程的操作过程。通过 [MCP](docs/mcp.md) 接入现有 Agent，或集成 [DeepAgent](docs/deepagent.md)，将电脑操作能力用于你自己的桌面工作流。
+先看屏幕上发生了什么。
 
-[![16 秒 Blender 精选动图：底座变形、球体着色与轨道圆环调整，点击查看视频。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1)
+| Baba Is You · 走到旗帜旁 | Blender · 把几何体变成作品 |
+| :--- | :--- |
+| ![Baba Is You 操作关键帧：移动、推动石头、绕过障碍，最后出现通关画面。](docs/assets/baba-is-you-preview.gif) | [![Blender 操作精选：调整底座、设置球体材质、旋转轨道圆环。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+| 三块石头挡住通路。移动、推开、绕行，直到画面给出 **CONGRATULATIONS!** | 调整底座，创建球体与轨道圆环，设置材质与灯光，保存工程。[查看或下载完整演示 ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
 
-[▶ 查看或下载 2 分钟演示](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) · 上方为 16 秒精选动图，沿用原视频播放倍率。2 分钟演示视频经过剪辑与加速，并非任务实际执行耗时。
+<sub>Baba Is You：从录屏 05:20 起选取 8 个关键帧，裁剪并拼成循环动图。Blender：16 秒精选片段，保留原视频加速。两者均为演示剪辑，播放时长不代表实际任务耗时。</sub>
 
-## 简介
+## 模型决定下一步，SDK 把操作落到桌面
 
-Computer Use 是 openJiuwen 智能体系统服务层（Agent System Service）中的桌面操作组件。它读取桌面应用的无障碍树与截图，通过鼠标键盘操作控件，并返回操作回执。当前支持 macOS、Windows、Linux。
+Computer Use 为 Agent 提供 `Computer → App → Element` 接口：读取应用与窗口、结合无障碍树和截图定位目标、执行操作，再读取结果。模型负责理解任务和判断是否完成；SDK 负责目标解析、输入派发与操作回执。
 
-开发者有两种形式可以接入使用：
+| 你的起点 | 接入方式 | 从这里开始 |
+| --- | --- | --- |
+| 已有支持 MCP 的 Agent | MCP 提供 `computer_use(title, code)`，Python 变量跨调用保留 | [MCP 接入指南](docs/mcp.md) |
+| 想直接控制观察和操作流程 | 同步 Python SDK，可与自己的模型、应用或脚本组合 | [SDK 使用参考](docs/mcp.md#python-sdk) |
+| 使用 openJiuwen 构建应用 | DeepAgent 提供 `invoke()`、`stream()` 和 `Runner` 接入 | [DeepAgent 接入指南](docs/deepagent.md) |
 
-**方法 1：接入 computer_use 引擎。** 通过 MCP 连接智能体，或直接调用 Python SDK。MCP 工具 `computer_use(title, code)` 提供 `Computer → App → Element` 接口，模型编写 Python 完成操作，变量跨调用保留。智能体结合无障碍树和截图定位控件，并读取界面验证操作结果。在普通 Python SDK 会话中，用 `computer.document("compile")` 查看如何发现、编写、验证和发布可复用的应用方法。
+### 几行代码，试一次操作
 
-**方法 2：接入 Computer Use DeepAgent。** 使用基于 openJiuwen DeepAgent 组装的电脑操作智能体，通过标准 `invoke()`、`stream()` 和 `Runner` 接口集成到应用中。应用向智能体传入自然语言任务，由智能体观察桌面、执行操作并核对结果。
+选一个应用，读取界面，按观察中的编号点击，再检查变化。完成下方安装后，可将示例保存为 `try_desktop.py`，运行 `uv run --python 3.12 --no-sync python try_desktop.py`：
 
-## 快速开始
+```python
+from computer_use import Computer
 
-### 运行要求
+with Computer() as computer:
+    for item in computer.list_apps():
+        print(item.id, item.display_name)
 
-在要操作的电脑上运行 Computer Use，使用已登录且未锁屏的图形桌面会话。
+    app = computer.app(int(input("App ID: ")))
+    print(app.read().text)
 
-| 平台 | 系统版本与运行条件 |
+    target = int(input("Element ref: "))
+    result = app.element(target).click()
+    print(result.status)
+    print(app.read().text)
+```
+
+SDK 调用同步返回。需要图像时使用 `app.read(view="both")`；在 MCP 中，文字、图片和动作回执会交付给 Agent。游戏与自绘画布可结合截图和坐标输入，参见[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
+
+## 开始动手
+
+在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[源码构建指南](docs/build-from-source.md)准备对应平台的工具链与系统依赖，再安装 MCP 与 SDK：
+
+```bash
+git clone https://gitcode.com/openJiuwen/computer-use.git
+cd computer-use
+uv sync --python 3.12 --no-dev --extra mcp
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
+```
+
+然后按 [MCP 指南](docs/mcp.md#3-接入自己的-agent)配置客户端，让 Agent 完成第一次观察：
+
+```text
+请使用 computer_use 列出正在运行的应用，并读取我指定的应用窗口。
+```
+
+接入 DeepAgent 时，将安装选项改为 `--extra agent`，并按 [DeepAgent 指南](docs/deepagent.md)配置支持工具调用和图片输入的模型。它也提供可直接对话的 CLI。
+
+<details>
+<summary><strong>平台支持与运行要求</strong></summary>
+
+| 平台 | 运行条件 |
 | --- | --- |
-| macOS | macOS 14.0（Sonoma）及以上，支持 Apple 芯片和 Intel Mac。读取无障碍树和控制应用需要辅助功能权限，截图需要屏幕录制权限。 |
-| Windows | Windows 10 1903（Build 18362）及以上，或 Windows 11，均为 x64。驱动需要 .NET Framework 4.8 或 4.8.1。 |
-| Linux | 使用 glibc 的 x86_64 或 ARM64 Linux。驱动需要 PyGObject、AT-SPI 2、图形会话的 D-Bus，以及 X11 和 xkbcommon 库。Debian 13 自带的 AT-SPI 已验证，Debian 12 自带的版本可能导致应用枚举超时。截图和模拟鼠标键盘输入需要 X11 会话。Wayland 下可读取应用提供的无障碍树并执行其无障碍动作。预编译包的 glibc 版本要求取决于具体制品。 |
+| macOS | macOS 14.0+，Apple 芯片或 Intel；读取与控制应用需要辅助功能权限，截图需要屏幕录制权限。 |
+| Windows | Windows 10 1903 / Build 18362+ 或 Windows 11，x64；需要 .NET Framework 4.8 或 4.8.1。 |
+| Linux | glibc，x86_64 或 ARM64；需要 PyGObject、AT-SPI 2、图形会话的 D-Bus，以及 X11 / xkbcommon。截图与模拟键鼠需要 X11；Wayland 可读取应用的无障碍树并执行应用暴露的无障碍动作。 |
 
-SDK 和 MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 CPython 3.11–3.13。预编译 wheel 须与操作系统和架构匹配。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11 或更高版本。依赖安装和构建步骤见[源码构建指南](docs/build-from-source.md)。
+SDK / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
 
-### 一句话接入现有 Agent
+</details>
 
-将对应文案发送给能修改项目代码、执行命令的编程 Agent：
+## 一次操作，背后做了什么？
 
-**接入 DeepAgent：**
+| 你交给 SDK 的事 | 它提供的能力 |
+| --- | --- |
+| 看清当前界面 | 无障碍树、窗口截图、名称与编号定位；MCP 默认返回文字差异，减少重复上下文。 |
+| 把输入送到目标 | 应用、窗口与元素范围；macOS 的 App / Element 操作优先使用后台或定向路线，显式 Computer 输入走全局路线。 |
+| 边拖边看 | `begin_drag()` 持按，`move_and_observe()` 获取新图，调整后 `release()`。见[拖动与视觉反馈](docs/mcp.md#拖动与视觉反馈)。 |
+| 检查实际结果 | 保留动作回执与写后观察，区分“已经派发”和“结果已确认”；日志写入 `~/.computer-use/logs`。 |
+| 复用已有操作方法 | 在 SDK 会话中调用 `computer.document("compile")`，了解如何发现、编写、验证与发布可复用的应用方法。 |
 
-```text
-请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.md，按文档从源码构建安装 Computer Use，将 Computer Use DeepAgent 接入当前项目并验证接入。
-```
+桌面操作的基本循环是 **观察 → 操作 → 再观察**。应用的控件机制与平台能力不同，实际效果由后续观察核对。
 
-**通过 MCP 接入：**
-
-```text
-请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/mcp.md，按文档从源码构建安装 Computer Use，通过 MCP 接入我正在使用的 Agent 并验证接入。
-```
-
-## 架构简介
-
-项目由接入层、Agent 组装层、引擎层和操作系统适配层组成。应用可以集成 DeepAgent，也可以通过 MCP 接入其他智能体，或直接调用 SDK：
+## 代码在哪里？
 
 ```mermaid
-flowchart TD
-    App["Agent 应用"] --> Agent["computer_use_agent · DeepAgent"]
-    CLI["computer_use_agent/cli"] --> Agent
-    Agent --> MCP["interface_adapter/mcp"]
-    External["其他智能体"] --> MCP
-    MCP --> Engine["computer_use_engine · Python SDK"]
-    Python["Python 应用"] --> Engine
-    Engine --> OS["os_adapter · macOS / Windows / Linux"]
-    OS --> Desktop["桌面应用"]
+flowchart LR
+    Agent["你的 Agent"] --> MCP["MCP"]
+    DeepAgent["openJiuwen DeepAgent"] --> MCP
+    MCP --> SDK["Computer → App → Element"]
+    Python["Python 应用"] --> SDK
+    SDK --> Native["macOS · Windows · Linux"]
+    Native --> Desktop["桌面应用"]
 ```
 
-DeepAgent 负责模型调用、对话上下文与工具循环。引擎维护目标身份、观察结果及操作选路。操作系统适配器准备输入接收者并派发操作。
+| 目录 | 职责 |
+| --- | --- |
+| [`computer_use_engine/`](computer_use_engine) | 公共 SDK、观察、目标解析与操作执行 |
+| [`os_adapter/`](os_adapter) | 各平台的原生驱动与资源 |
+| [`interface_adapter/mcp/`](interface_adapter/mcp) | MCP 工具、持久 Python 会话与结果交付 |
+| [`computer_use_agent/`](computer_use_agent) | DeepAgent 组装、模型配置与 CLI |
+| [`tests/`](tests) · [`scripts/`](scripts) | 验证、构建与平台准备 |
 
-## 功能特性
+## 继续探索
 
-- **DeepAgent 接入**：支持 openJiuwen 标准调用、流式输出和 Runner 接入，电脑操作工具可复用于已有 DeepAgent 应用。
-- **单工具代码执行**：模型写 Python，变量跨调用保留，一次调用完成多步工作流。
-- **无障碍树优先**：元素按十进制 ref 编号，支持 `element(path)` 路径查询、文本分页读取、菜单读取。
-- **可核验回执**：派发结果与写后观察分别返回。观察默认展示 diff，截图通过显式读取获取。
-- **后台优先输入**：App 方法可用 `window=` 指定范围。macOS 的全局输入由 Computer 的直接输入方法触发。
-- **拖动反馈**：通过支持持按能力的 macOS、Windows、Linux X11 驱动，使用全局 `computer.begin_drag()` 或窗口定向 `app.begin_drag()` 按住、观察、调整并松开，通用 MCP 工具交付新图与状态。详见[使用方法与窗口定向拖动限制](docs/mcp.md#拖动与视觉反馈)。
-- **跨平台原生驱动**：macOS、Windows、Linux 各一套，协议一致。
-- **可观测**：每次执行写入 `~/.computer-use/logs` 的 JSONL 日志，含代码、观测与回执。
+[构建与安装](docs/build-from-source.md) · [MCP](docs/mcp.md) · [DeepAgent](docs/deepagent.md) · [SDK 接口](computer_use_engine/__init__.pyi) · [开发打包](PACKAGING.md)
 
-## 项目结构
-
-四层代码与配套文件的目录组织如下：
-
-```
-computer-use/
-├── interface_adapter/       # 接入层：MCP 接入
-│   └── mcp/                 # stdio MCP 宿主与持久化 Python 执行环境
-├── computer_use_agent/      # Agent 组装层：DeepAgent、上下文与工具接入
-│   └── cli/                 # 直接对话与配置
-├── computer_use_engine/     # 引擎层：公共 SDK、观察与操作管线
-├── os_adapter/              # 操作系统适配层：原生后端与共用资源
-│   ├── macos/
-│   ├── windows/
-│   └── linux/
-├── docs/                    # 构建、安装与接入指南
-├── scripts/                 # 原生构建、权限检查与资源生成
-├── tests/                   # 单元测试
-├── pyproject.toml           # 包元数据、依赖与命令行入口
-├── LICENSE                  # Apache License 2.0
-└── OPEN_SOURCE_SOFTWARE_NOTICE.md
-```
-
-## 完整文档
-
-- [从源码构建：macOS、Windows 和 Linux 依赖](docs/build-from-source.md)
-- [MCP 构建、安装与接入](docs/mcp.md)
-- [DeepAgent 构建、安装与接入](docs/deepagent.md)
-- [开发打包说明](PACKAGING.md)
-- [DeepAgent 接入](computer_use_agent/agent.py)：Agent 构建、标准调用与会话生命周期。
-- [DeepAgent 工具](computer_use_agent/toolkit.py)：已有 openJiuwen 应用的工具接入。
-- [SDK 接口参考](computer_use_engine/__init__.pyi)：`Computer`、`App`、`Element` 的公开接口与参数类型。
-- [MCP 服务入口](interface_adapter/mcp/server.py)：工具定义、执行说明与全局输入授权参数。
-- [原生环境准备命令](scripts/native.py)：各平台构建、权限检查与 Linux 会话配置。
-- [直接对话](computer_use_agent/cli/main.py)：命令行选项与交互命令。
-
-## 参与贡献
-
-欢迎通过 Issue 与 Pull Request 参与。提交前请确保：
-
-1. 原生驱动改动附带可在本机编译通过的说明；
-2. 引擎层改动不引入对任何智能体框架的依赖；
-3. 新增行为有对应的单元测试或可复现的探针脚本。
+欢迎带着一个具体桌面任务提交 Issue 或 PR。新增行为请附单元测试或可复现的探针；原生驱动改动请附本机构建说明。引擎层保持独立，不引入智能体框架依赖。项目约定见 [AGENTS.md](AGENTS.md)。
 
 ## 开源许可证
 
