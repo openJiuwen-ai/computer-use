@@ -279,9 +279,10 @@ def native_driver(platform=None, root=None):
         driver = MACOS_PARENT_DRIVER if macos_parent_driver_enabled(root) else _MACOS_DRIVER
         return {"command": str(root / driver), "args": []}
     if platform == "linux":
-        if (root / LINUX_RUNTIME / "__main__.py").is_file():
+        runtime = Path(os.environ.get("COMPUTER_USE_LINUX_RUNTIME") or root / LINUX_RUNTIME)
+        if (runtime / "__main__.py").is_file():
             # CPython adds the entry directory itself to the import path, including with -I.
-            return {"command": linux_python(), "args": ["-I", str(root / LINUX_RUNTIME)]}
+            return {"command": linux_python(), "args": ["-I", str(runtime)]}
         return dict(command=str(root / "os_adapter/linux/.venv/bin/python"), args=["-m", "computer_use_linux"])
     if platform == "win32":
         return dict(command=str(root / _WINDOWS_BUILD / _WINDOWS_DRIVER), args=[])

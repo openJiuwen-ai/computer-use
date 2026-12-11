@@ -5,6 +5,7 @@ import argparse
 import json
 import logging
 import os
+import platform
 import shlex
 import shutil
 import subprocess
@@ -48,8 +49,9 @@ def build_mac_os(root=None, *, configuration="release", parent_process=False):
     root = Path(root) if root else repository_root()
     generate_pointer_assets(root=root)
     native = root / "os_adapter/macos"
-    run("swift", ["build", "-c", configuration], native)
-    binary = Path(run("swift", ["build", "-c", configuration, "--show-bin-path"], native, True)) / "computer-use-driver"
+    build_args = ["build", "-c", configuration, "--arch", platform.machine()]
+    run("swift", build_args, native)
+    binary = Path(run("swift", [*build_args, "--show-bin-path"], native, True)) / "computer-use-driver"
     if parent_process:
         executable = root / MACOS_PARENT_DRIVER
         executable.parent.mkdir(parents=True, exist_ok=True)
@@ -136,9 +138,7 @@ def _protocol_version(version):
     return version
 
 
-def stage_linux_runtime(root, destination):
-    """Package the driver and its Python dependencies for the host's desktop Python."""
-    native = root / "os_adapter/linux"
+def _desktop_python_abi(native):
     desktop_python = linux_python()
     probe = run(
         desktop_python,
@@ -163,13 +163,27 @@ def stage_linux_runtime(root, destination):
             raise ValueError("Invalid desktop Python version or ABI")
     except (TypeError, ValueError) as error:
         raise RuntimeError(f"Could not read the Linux desktop Python version and ABI from {desktop_python}.") from error
+    return major, minor, free_threaded, soabi
+
+
+def stage_linux_runtime(root, destination, *, target=None, python_tag=None):
+    """Package the driver and opposite-host dependencies from binary wheels only."""
+    native = root / "os_adapter/linux"
+    wheel_platform = []
+    if target is None:
+        major, minor, free_threaded, soabi = _desktop_python_abi(native)
+    else:
+        architecture = target.removeprefix("linux-")
+        major, minor, free_threaded = 3, int(python_tag.removeprefix("cp3")), False
+        soabi = f"cpython-{major}{minor}-{architecture}-linux-gnu"
+        wheel_platform = ["--platform", f"manylinux_2_28_{architecture}"]
     wheel_abi = f"cp{major}{minor}{'t' if free_threaded else ''}"
     run(
         sys.executable,
         [
             "-m", "pip", "install", "--target", destination, "--no-deps", "--no-compile",
             "--only-binary=:all:", "--python-version", f"{major}.{minor}", "--implementation", "cp",
-            "--abi", wheel_abi, "-r", "requirements.lock",
+            "--abi", wheel_abi, *wheel_platform, "-r", "requirements.lock",
         ],
         native,
     )
@@ -667,9 +681,13 @@ def linux_launcher_cli():
 
 
 if __name__ == "__main__":
-    source_dir, resource_dir, wheel_platform = sys.argv[1:]
-    try:
-        bundle_wheel_backend(Path(source_dir), Path(resource_dir), wheel_platform)
-    except MacOSSigningError as error:
-        _LOG.error("%s", error)
-        sys.exit(os.EX_CONFIG)
+    if sys.argv[1:2] == ["stage-linux"]:
+        source_dir, runtime_dir, target, python_tag = sys.argv[2:]
+        stage_linux_runtime(Path(source_dir), Path(runtime_dir), target=target, python_tag=python_tag)
+    else:
+        source_dir, resource_dir, wheel_platform = sys.argv[1:]
+        try:
+            bundle_wheel_backend(Path(source_dir), Path(resource_dir), wheel_platform)
+        except MacOSSigningError as error:
+            _LOG.error("%s", error)
+            sys.exit(os.EX_CONFIG)

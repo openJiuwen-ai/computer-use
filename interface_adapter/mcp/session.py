@@ -45,13 +45,15 @@ def completed(value):
 
 class ExecutionSession:
     def __init__(
-        self, timeout_ms=45000, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None
+        self, timeout_ms=45000, on_preview=None, demo_foreground=False, *,
+        allow_global_input=True, banner=None, worker_env=None
     ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
         self.demo_foreground = demo_foreground
         self._banner = banner
+        self._worker_env = dict(worker_env or {})
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
         self.preview_stream = None
         self._child = self._pending = self._retiring = self._resetting = self._exited = None
@@ -372,7 +374,7 @@ class ExecutionSession:
         worker = WorkerLifecycle(self._generation, self.timeout_ms / 1000, self._track, self._journal.record)
         self._worker = worker
         env = dict(
-            os.environ,
+            {**os.environ, **self._worker_env},
             COMPUTER_USE_WINDOW_PREVIEW="1" if self.preview_stream is not None else "",
             COMPUTER_USE_REMOTE_PREVIEW="1" if self.on_preview is not None else "",
             COMPUTER_USE_DEMO_FOREGROUND="1" if self.demo_foreground else "0",
