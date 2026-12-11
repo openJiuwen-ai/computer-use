@@ -97,14 +97,24 @@ def register_image_delivery(png, callback):
         known.setdefault("delivery_callbacks", []).append(callback)
 
 
+def is_coordinate_screenshot(png):
+    known = _source(png)
+    return known is not None and known["source"].get("kind") in ("desktop", "window")
+
+
+def retain_display_pixels(png, pixels):
+    """Keep the direct SDK presentation for points without acknowledging a host delivery."""
+    known = _sources.get(png)
+    if known is not None:
+        known["display_pixels"] = pixels
+
+
 def retained_point_pixels(png):
     """Share the encoded presentation with its points, even after a newer image arrives."""
     known = _sources.get(png)
-    if known is not None:
-        pixels = known.get("display_pixels") or known.get("bytes")
-        if pixels is not None:
-            return pixels
-    return bytes(png)
+    if known is not None and known.get("display_pixels") is not None:
+        return known["display_pixels"], True
+    return bytes(png), False
 
 
 def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels: bytes | None = None):
@@ -117,7 +127,9 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels:
                 if coordinates.source_size != (size["width"], size["height"]):
                     raise ValueError("The delivered coordinate map does not belong to this source PNG.")
             known["display_pixels"] = pixels
-            if coordinates is None or coordinates.source_size == coordinates.delivered_size:
+            if coordinates is None or (
+                coordinates.source_size == coordinates.delivered_size and coordinates.margins == (0, 0)
+            ):
                 delivered()
             else:
                 delivered(coordinates)

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use import Computer, ComputerUseError, Element
+from computer_use.client.point_preview import PointPreview
 from computer_use.native.contracts import Binding
 from computer_use.protocol.png import PNG
 from computer_use.session.image_coordinates import ImageCoordinates
@@ -25,26 +26,20 @@ def screenshot(point):
 
 
 def assert_aimed_at_green(png):
-    # Locate the crossing of the four red arms independently in each panel.
-    # The source pixels in the open center must still depict the intended control.
+    # Locate the single crosshair independently of the crop origin.
     with Image.open(BytesIO(png)) as image:
         rgb = image.convert("RGB")
-        rows = {}
-        for index, (red, green, blue) in enumerate(rgb.get_flattened_data()):
-            if red > 130 and red > 2 * green and red > 1.5 * blue:
+        assert rgb.size == (634, 337)
+        xs, ys = Counter(), Counter()
+        for index, color in enumerate(rgb.get_flattened_data()):
+            if color == (196, 33, 70):
                 y, x = divmod(index, rgb.width)
-                rows.setdefault(y, []).append(x)
-        bands = []
-        for y in sorted(rows):
-            if not bands or y - bands[-1][-1] > 15:
-                bands.append([])
-            bands[-1].append(y)
-        assert len(bands) == 2
-        for band in bands:
-            x = Counter(x for row in band for x in rows[row]).most_common(1)[0][0]
-            y = max(band, key=lambda row: len(rows[row]))
-            red, green, blue = rgb.getpixel((x, y))
-            assert green > 170 and red < 50 and blue < 110
+                xs[x] += 1
+                ys[y] += 1
+        assert max(xs) - min(xs) == max(ys) - min(ys) == 28
+        center = (xs.most_common(1)[0][0], ys.most_common(1)[0][0])
+        red, green, blue = rgb.getpixel(center)
+        assert green > 170 and red < 50 and blue < 110
 
 
 @pytest.mark.parametrize("scope", ["window", "desktop"])
@@ -104,7 +99,7 @@ def test_detail_rulers_locate_a_target_near_the_image_edge(monkeypatch):
 
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", record_text)
     at = (318, 173)
-    png = render_point_preview(screenshot(at), at, (320, 176))
+    png = PointPreview(screenshot(at), at, ImageCoordinates((640, 352), (320, 176))).draw()
     x_ticks, y_ticks = labels["mt"], labels["rm"]
     assert set(x_ticks) == set(range(140, 320, 20))
     assert set(y_ticks) == set(range(80, 176, 20))
@@ -112,7 +107,52 @@ def test_detail_rulers_locate_a_target_near_the_image_edge(monkeypatch):
     y_scale = (y_ticks[160][1] - y_ticks[140][1]) / 20
     assert x_scale == y_scale == 3
     x = int(x_ticks[300][0] + (at[0] - 300) * x_scale)
-    y = 176 + int(y_ticks[160][1] + (at[1] - 160) * y_scale)
+    y = int(y_ticks[160][1] + (at[1] - 160) * y_scale)
     with Image.open(BytesIO(png)) as preview:
         red, green, blue = preview.getpixel((x, y))[:3]
         assert green > 170 and red < 50 and blue < 110
+
+
+def test_tiny_screenshot_shows_the_fractional_edge_point_in_the_magnifier():
+    source = Image.new("RGB", (8, 5), "navy")
+    source.putpixel((7, 4), (0, 223, 64))
+    buf = BytesIO()
+    source.save(buf, "PNG")
+    png = render_point_preview(buf.getvalue(), (7.5, 4.25))
+    with Image.open(BytesIO(png)) as preview:
+        assert preview.size == (190, 64)
+        assert preview.getpixel((46 + 22, 25 + 12))[:3] == (0, 223, 64)
+
+
+def test_full_canvas_rulers_keep_content_and_map_only_its_pixels():
+    from computer_use.client.images import register_image
+    from computer_use_mcp.image_delivery import prepare_image
+
+    raw = screenshot((42, 17))
+    register_image(raw, {"kind": "desktop"})
+    delivered = prepare_image(raw)
+    with Image.open(BytesIO(raw)) as source, Image.open(BytesIO(delivered.png)) as frame:
+        assert frame.size == (704, 390)
+        assert frame.crop((0, 0, *source.size)).convert("RGB").tobytes() == source.convert("RGB").tobytes()
+        for pos in [(0, 361), (703, 361), (649, 0), (649, 389)]:
+            assert frame.getpixel(pos)[:3] == (37, 48, 68)
+    assert delivered.coordinates.source_point((639.5, 351.5)) == (639.5, 351.5)
+    for at in ((640, 9), (9, 352)):
+        with pytest.raises(ComputerUseError):
+            delivered.coordinates.source_point(at)
+
+
+def test_preview_of_a_scaled_content_edge_matches_the_pixels_delivered_with_rulers():
+    from computer_use.client.images import register_image
+    from computer_use_mcp.image_delivery import prepare_image
+
+    raw = screenshot((248, 70))
+    register_image(raw, {"kind": "window"})
+    delivered = prepare_image(raw, max_dimension=384)
+    assert delivered.coordinates.content_size == (320, 176)
+    point = (319, 175)
+    expected = render_point_preview(delivered.png, point)
+    assert PointPreview(raw, point, delivered.coordinates).draw() == expected
+    # Crosshair at (319,175). A sample farther right is in the y ruler.
+    with Image.open(BytesIO(expected)) as detail, Image.open(BytesIO(delivered.png)) as frame:
+        assert detail.getpixel((46 + (330 - 192) * 3, 25 + (176 - 118) * 3))[:3] == frame.getpixel((330, 176))[:3]

@@ -126,7 +126,9 @@ class ImageCaption:
 
 def _delivered_regions(source, coordinates, size):
     """Inclusive integer pixel bounds using the same inverse as point mapping."""
-    delivered_width, delivered_height = size["width"], size["height"]
+    delivered_width, delivered_height = (
+        coordinates.content_size if coordinates is not None else (size["width"], size["height"])
+    )
     source_width, source_height = (
         coordinates.source_size if coordinates is not None else (delivered_width, delivered_height)
     )

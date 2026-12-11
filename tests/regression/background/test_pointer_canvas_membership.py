@@ -512,10 +512,13 @@ def test_windows_read_with_only_desktop_pixels_keeps_original_coordinate_space(m
         assert result.screenshot is None
         desktop.assert_not_awaited()
     else:
-        assert result.screenshot is png
+        assert result.source_screenshot is png
+        with Image.open(BytesIO(result.screenshot)) as frame, Image.open(BytesIO(png)) as original:
+            assert frame.size == (original.width + 64, original.height + 38)
+            assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
         assert "Showing the visible desktop" in result.text
         desktop.assert_awaited_once()
-        image_delivered(result.screenshot)
+        image_delivered(result.source_screenshot)
         assert controller.desktop.point(9, 4) == (visible, (9, 4), None)
         if scope == "app":
             assert app._image is None
@@ -553,7 +556,10 @@ def test_windows_explicit_preparation_rebinds_original_window_before_capturing_i
     result = app.read(view="image", window=0, allow_foreground=True)
     assert steps == ["directory", "prepare", "directory", "capture"]
     assert "After restore" in result.text and "Before restore" not in result.text
-    assert result.screenshot is part.image.image
+    assert result.source_screenshot is part.image.image
+    with Image.open(BytesIO(result.screenshot)) as frame, Image.open(BytesIO(part.image.image)) as original:
+        assert frame.size == (original.width + 64, original.height + 38)
+        assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
     write.assert_not_awaited()
 
 

@@ -28,28 +28,43 @@ class ImageCoordinates:
 
     source_size: tuple[int, int]
     delivered_size: tuple[int, int]
+    margins: tuple[int, int] = (0, 0)
+
+    @property
+    def content_size(self) -> tuple[int, int]:
+        """Size of the actual screenshot inside the delivered PNG, at origin (0, 0)."""
+        return self.delivered_size[0] - self.margins[0], self.delivered_size[1] - self.margins[1]
 
     def __post_init__(self) -> None:
         if any(len(size) != 2 for size in (self.source_size, self.delivered_size)) or any(
+            # Dimensions use exact protocol integers, excluding booleans and integer subclasses.
+            # pylint: disable-next=unidiomatic-typecheck
             type(value) is not int or value <= 0 for size in (self.source_size, self.delivered_size) for value in size
         ):
             raise ValueError("Image dimensions must be positive integers.")
+        if len(self.margins) != 2 or any(
+            not isinstance(margin, int) or isinstance(margin, bool) or not 0 <= margin < size
+            for margin, size in zip(self.margins, self.delivered_size)
+        ):
+            raise ValueError("Image margins must leave room for screenshot content.")
 
     def source_point(self, point: Point) -> Point:
         """Validate a delivered-image point and return retained PNG pixels."""
-        if any(not math.isfinite(value) or not 0 <= value < bound for value, bound in zip(point, self.delivered_size)):
-            raise local_failure(
-                "coordinates are outside the delivered image",
-            )
+        if any(not math.isfinite(value) or not 0 <= value < bound for value, bound in zip(point, self.content_size)):
+            if all(0 <= value < bound for value, bound in zip(point, self.delivered_size)):
+                raise local_failure("coordinates are in the screenshot ruler margin")
+            raise local_failure("coordinates are outside the delivered image")
+        width, height = self.content_size
         x, y = point
-        return x * self.source_size[0] / self.delivered_size[0], y * self.source_size[1] / self.delivered_size[1]
+        return x * self.source_size[0] / width, y * self.source_size[1] / height
 
     def delivered_point(self, point: Point) -> Point:
         """Express a retained source-image point in the delivered image's pixels."""
         if any(not math.isfinite(value) or not 0 <= value <= bound for value, bound in zip(point, self.source_size)):
             raise local_failure("coordinates are outside the captured image")
+        width, height = self.content_size
         x, y = point
-        return x * self.delivered_size[0] / self.source_size[0], y * self.delivered_size[1] / self.source_size[1]
+        return x * width / self.source_size[0], y * height / self.source_size[1]
 
     def source_parameters(self, operation: str, parameters: Mapping[str, Any]) -> dict[str, Any]:
         """Convert pointer positions once; retain every non-coordinate parameter."""
@@ -61,7 +76,7 @@ class ImageCoordinates:
 
     def delivered_rect(self, rect: Mapping[str, float]) -> dict[str, float]:
         """Express a source-image annotation rectangle in delivered pixels."""
-        x_scale, y_scale = (delivered / source for source, delivered in zip(self.source_size, self.delivered_size))
+        x_scale, y_scale = (delivered / source for source, delivered in zip(self.source_size, self.content_size))
         return {
             "x": rect["x"] * x_scale,
             "y": rect["y"] * y_scale,

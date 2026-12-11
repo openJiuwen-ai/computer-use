@@ -79,8 +79,8 @@ def _base_caption(width: int, height: int, facts: Mapping[str, Any]) -> str:
         x, y = facts["point"]
         w, h = facts["screenshotSize"]
         return (
-            f"Point preview ({x:g}, {y:g}) on the {w}x{h} screenshot. The full view starts at (0, 0) at 1:1 scale. "
-            "The 3x detail rulers give coordinates on that screenshot. "
+            f"Point preview ({x:g}, {y:g}) on the {w}x{h} screenshot. "
+            "This is a 3x magnified crop. Its rulers give coordinates on the original screenshot. "
             "If aligned, click the retained point in the next call. Otherwise make a new point and preview it."
         )
     if kind == "unknown":

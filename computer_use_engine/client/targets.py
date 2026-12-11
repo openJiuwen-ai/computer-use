@@ -43,7 +43,7 @@ class Target:
         return f"Target({kind})"
 
     def preview(self) -> bytearray:
-        """Draw this screenshot point and a magnified detail. MCP presents the returned PNG automatically."""
+        """Return a 3x crop with a crosshair at this screenshot point. MCP displays the PNG automatically."""
         if self._preview is None:
             raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
         return self._preview.draw()

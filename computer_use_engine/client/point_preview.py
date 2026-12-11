@@ -11,6 +11,7 @@ from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.images import register_image_delivery, retained_point_pixels
 from computer_use.types import Point
 from computer_use.visual.point_preview import render_point_preview
+from computer_use.visual.rulers import render_screenshot
 
 from .images import register_image
 
@@ -28,7 +29,8 @@ def point_preview_output(publish):
 
 class PointPreview:
     def __init__(self, png: PNG, point: Point, coordinates: ImageCoordinates | None):
-        self.pixels = retained_point_pixels(png)
+        self.pixels, already_displayed = retained_point_pixels(png)
+        self._projection = None if already_displayed else coordinates
         self.point = point
         self.delivered_size = coordinates.delivered_size if coordinates is not None else None
         self._pending: object | None = None
@@ -39,7 +41,8 @@ class PointPreview:
         # A second preview needs its own acknowledgement, including after a failed publication.
         if publish is not None:
             self._pending = ticket
-        png = render_point_preview(self.pixels, self.point, self.delivered_size)
+        pixels = render_screenshot(self.pixels, self._projection) if self._projection is not None else self.pixels
+        png = render_point_preview(pixels, self.point)
         if publish is None:
             return png
 

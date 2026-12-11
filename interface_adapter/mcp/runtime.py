@@ -534,7 +534,7 @@ class Runtime:
             projected = project_document(document, delivery.coordinates, independent_windows=bool(delivery.members))
             screenshot = self.presentation_images.create(run["preparedDeliveries"][id(delivery)])
             if isinstance(original, LazyObservation):
-                bind_observation_presentation(original, projected, screenshot)
+                bind_observation_presentation(original, projected, screenshot, coordinates=delivery.coordinates)
                 state = original
             else:
                 state = lazy_observation(projected, screenshot)

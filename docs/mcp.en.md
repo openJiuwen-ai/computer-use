@@ -162,12 +162,20 @@ p = app.point((120, 80), window=ref)
 p.preview()
 ```
 
-MCP returns a marked view of the screenshot used to create the point. Its top-left stays at `(0, 0)` and
-each screenshot pixel keeps its position. The rulers on the 3x detail give coordinates on that screenshot.
+Window and desktop screenshots have right and bottom rulers starting at zero. Their ticks span the whole PNG,
+including the margins. Screenshot content starts at `(0, 0)`. Use points inside the content for input.
+
+MCP returns a 3x magnified crop around the selected point. The crosshair marks the point, and the rulers
+give coordinates on the screenshot used to create it.
 To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
 Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
 the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
 In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
+
+![Queue screenshot with full-canvas rulers](assets/screenshot-point-rulers.png)
+
+![3x preview of point (1437, 633) on the same screenshot](assets/screenshot-point-zoom.png)
+
 If a later read delivers a new window image, existing points keep their original mapping and new points use the new image.
 
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.

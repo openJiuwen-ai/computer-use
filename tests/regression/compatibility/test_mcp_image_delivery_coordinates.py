@@ -109,7 +109,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
             setter(None)
         images_state._delivery_required = self.previous_delivery
 
-    def capture(self, size=(4096, 1278), *, screenshot=True, full=False, details_document=None, ref="desktop:fixture"):
+    def capture(self, size=(3968, 1238), *, screenshot=True, full=False, details_document=None, ref="desktop:fixture"):
         facts, document = desktop_document(size, captured=screenshot)
         png = encoded_image(size) if screenshot else None
         state = lazy_observation(document, png, details_document=details_document)
@@ -156,7 +156,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-    def assert_delivery(self, result, size=(2048, 639)):
+    def assert_delivery(self, result, size=(2048, 657)):
         self.assertFalse(result.get("isError"), result)
         images = [base64.b64decode(block["data"]) for block in result["content"] if block["type"] == "image"]
         self.assertEqual(len(images), 1)
@@ -165,7 +165,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"Screenshot: desktop {size[0]}x{size[1]}", text)
         self.assertIn(f"Image: desktop {size[0]}x{size[1]}", text)
         self.assertIn("window=7; application: computer.app(2)", text)
-        self.assertNotIn("4096x1278", text)
+        self.assertNotIn("3968x1238", text)
         self.assertEqual(text.count("Desktop: full view"), 1)
         return text
 
@@ -175,18 +175,18 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         original_png = memoryview(source).tobytes()
         result = await self.execute("obs = read()\nassert_unseen()")
         text = self.assert_delivery(result)
-        self.assertIn('"Display" (0, 0, 2048, 639)', text)
+        self.assertIn('"Display" (0, 0, 1984, 619)', text)
         self.assertIn('"Target document" (407, 75, 400, 300)', text)
         self.assertEqual(self.deliveries, [state])
         # A button visually at (515, 125) returns to the source target (1030, 250),
         # rather than the failing log's doubled (2060, 500).
         self.assertEqual(self.store.map_parameters("click", {"x": 515, "y": 125}), {"x": 1030, "y": 250})
         self.store.check_coordinates(515, 125)
-        self.assertIn("Screenshot: desktop 2048x639", state.text)
-        self.assertEqual(png_size(state.screenshot), {"width": 2048, "height": 639})
+        self.assertIn("Screenshot: desktop 2048x657", state.text)
+        self.assertEqual(png_size(state.screenshot), {"width": 2048, "height": 657})
         self.assertIs(observation_document(state), document)
         self.assertIs(observation_screenshot(state), source)
-        self.assertIn("Screenshot: desktop 4096x1278", document.text)
+        self.assertIn("Screenshot: desktop 3968x1238", document.text)
         self.assertEqual(facts["windows"][0]["rect"]["x"], 814)
         self.assertEqual(memoryview(source).tobytes(), original_png)
 
@@ -253,7 +253,8 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 )
                 images = [b for b in result["content"] if b["type"] == "image"]
                 self.assertEqual(len(images), 1, [b.get("text") for b in result["content"]])
-                self.assertIn("Point preview", images[0]["_meta"]["computer-use"]["caption"])
+                self.assertIn("3x magnified crop", images[0]["_meta"]["computer-use"]["caption"])
+                self.assertEqual(png_size(base64.b64decode(images[0]["data"])), {"width": 634, "height": 337})
                 self.assertEqual(base64.b64decode(images[0]["data"]), self.runtime.task_namespace["preview_png"])
                 self.assertIn("Click not sent", result["content"][-1]["text"])
                 self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
@@ -281,7 +282,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 gaps=(ObservationGap("image", "observation_unavailable", "window capture failed"),),
             )
         )
-        size = (4096, 1278)
+        size = (3968, 1238)
         desktop, document = desktop_document(size)
         controller.desktop_reader.read = AsyncMock(
             return_value={
@@ -356,11 +357,11 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 result = await self.execute(f"obs = read()\nprint({expression})")
                 self.assertFalse(result.get("isError"), result)
                 images = [base64.b64decode(block["data"]) for block in result["content"] if block["type"] == "image"]
-                self.assertEqual([png_size(png) for png in images], [{"width": 2048, "height": 639}])
+                self.assertEqual([png_size(png) for png in images], [{"width": 2048, "height": 657}])
                 text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
                 self.assertIn("(407, 75, 400, 300)", text)
                 self.assertNotIn("(814, 150, 800, 600)", text)
-                self.assertNotIn("4096x1278", text)
+                self.assertNotIn("3968x1238", text)
                 self.assertEqual(self.store.map_parameters("click", {"x": 515, "y": 125}), {"x": 1030, "y": 250})
 
     async def test_default_desktop_details_share_the_public_image_pixel_space(self):
@@ -369,10 +370,10 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.get("isError"), result)
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertIn("Captured details (same observation)", text)
-        self.assertIn("2048x639", text)
-        self.assertNotIn("4096x1278", text)
+        self.assertIn("2048x657", text)
+        self.assertNotIn("3968x1238", text)
         self.assertIn("(407, 75, 400, 300)", state.read_details().text)
-        self.assertIn("4096x1278", document.text)
+        self.assertIn("3968x1238", document.text)
 
     async def test_explicit_native_details_keep_their_screen_space(self):
         details = CapturedTextDocument("AX bounds in screen points: (814, 150, 800, 600)")
@@ -381,7 +382,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.get("isError"), result)
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertIn(details.text, text)
-        self.assertIn("2048x639", state.text)
+        self.assertIn("2048x657", state.text)
         self.assertIn(details.text, state.read_details().text)
 
     async def test_explicit_observation_and_full_text_prints_use_delivery_geometry(self):
@@ -396,13 +397,13 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_rounded_png_dimensions_scale_each_axis_independently(self):
         _, document, state = self.capture((2301, 933))
         result = await self.execute("obs = read()")
-        self.assert_delivery(result, (2048, 830))
+        self.assert_delivery(result, (2048, 842))
         delivery = prepare_image(observation_screenshot(state))
         projected = project_document(document, delivery.coordinates)
         rect = projected.parts[0].values[0]["windows"][0]["rect"]
-        self.assertAlmostEqual(rect["x"], 814 * 2048 / 2301)
-        self.assertAlmostEqual(rect["y"], 150 * 830 / 933)
-        self.assertNotEqual(2048 / 2301, 830 / 933)
+        self.assertAlmostEqual(rect["x"], 814 * 1984 / 2301)
+        self.assertAlmostEqual(rect["y"], 150 * 804 / 933)
+        self.assertNotEqual(1984 / 2301, 804 / 933)
         actual = self.store.map_parameters("click", {"x": rect["x"], "y": rect["y"]})
         self.assertAlmostEqual(actual["x"], 814)
         self.assertAlmostEqual(actual["y"], 150)
@@ -445,11 +446,11 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.task_namespace.update(file=file, png_file=png_file)
         result = await self.execute("obs = read()\nprint(obs.text, file=file)\npng_file.write(obs.screenshot)")
         self.assert_delivery(result)
-        self.assertIn("2048x639", file.getvalue())
-        self.assertIn("2048x639", state.text)
-        self.assertEqual(png_size(png_file.getvalue()), {"width": 2048, "height": 639})
-        self.assertIn("4096x1278", document.text)
-        self.assertEqual(png_size(observation_screenshot(state)), {"width": 4096, "height": 1278})
+        self.assertIn("2048x657", file.getvalue())
+        self.assertIn("2048x657", state.text)
+        self.assertEqual(png_size(png_file.getvalue()), {"width": 2048, "height": 657})
+        self.assertIn("3968x1238", document.text)
+        self.assertEqual(png_size(observation_screenshot(state)), {"width": 3968, "height": 1238})
 
     async def test_retained_presentation_keeps_its_own_source_after_a_different_resize(self):
         _, _, first = self.capture()
@@ -462,7 +463,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
             "computer_use_mcp.runtime.prepare_image", side_effect=lambda png: prepare_image(png, max_dimension=1024)
         ):
             await self.execute("new = read()")
-        self.assertEqual(png_size(second.screenshot), {"width": 1024, "height": 319})
+        self.assertEqual(png_size(second.screenshot), {"width": 1024, "height": 337})
         self.assertIsNot(first_source, observation_screenshot(second))
         self.assertIs(first.screenshot, first_png)
         self.assertEqual(str(first.text), first_text)
@@ -473,7 +474,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 "print(f'{old.text}')\nprint_image(bytes(old.screenshot))\nprint_image(old.screenshot)"
             )
         text = self.assert_delivery(result)
-        self.assertNotIn("1024x319", text)
+        self.assertNotIn("1024x337", text)
         self.assertIs(self.runtime.presentation_images.prepared(bytes(first_png))[1], first_delivery)
         self.assertIs(first_delivery.source, first_source)
 
@@ -551,7 +552,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         result = await self.execute("print_image(png)\npng[:] = replacement\nregister_replacement()")
         self.assertFalse(result.get("isError"), result)
         images = [block for block in result["content"] if block["type"] == "image"]
-        self.assertEqual([png_size(base64.b64decode(block["data"])) for block in images], [{"width": 20, "height": 20}])
+        self.assertEqual([png_size(base64.b64decode(block["data"])) for block in images], [{"width": 84, "height": 58}])
         self.assertEqual(deliveries, [])
         self.assertIn("source unknown", images[0]["_meta"]["computer-use"]["caption"])
 
@@ -564,7 +565,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         images = [block for block in result["content"] if block["type"] == "image"]
         self.assertEqual(
             [png_size(base64.b64decode(block["data"])) for block in images],
-            [{"width": 2048, "height": 639}, {"width": 100, "height": 80}],
+            [{"width": 2048, "height": 657}, {"width": 164, "height": 118}],
         )
         self.assertEqual(self.deliveries, [first, second])
 

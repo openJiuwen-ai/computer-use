@@ -389,10 +389,11 @@ tree continuation cursors go to Element.read.
 
 All screenshot coordinates use the displayed image's pixels. Use the constructor
 printed beside that image with (x, y) unchanged; the SDK handles scaling and offsets.
+Right and bottom rulers start at zero and span the entire screenshot. Choose points within the content.
 When estimating a click from pixels, call p.preview() and end the tool call to inspect
-the crosshair. The full view keeps the screenshot's top-left origin and pixel scale.
-Read corrections directly from the 3x detail rulers and use the same point constructor
-and window. Click the chosen point in a later call.
+the crosshair in the 3x crop around the point. Read corrected coordinates directly
+from its rulers in the original screenshot's pixel space. Use the same point
+constructor and window. Click the chosen point in a later call.
 Windows multi-window tool results normally deliver each window image separately:
 use that image's own pixels and its caption's window reference. A new toast does not
 move the main window's image origin; coordinates from another window image do not

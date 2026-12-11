@@ -735,9 +735,12 @@ class App:
         self._visual = index
         self._visual_frame = index.frame_id
         self._visual_window = window
-        coordinates = None
+        from computer_use.session.observation import observation_presentation
+
+        presentation = observation_presentation(result)
+        coordinates = presentation.coordinates if presentation is not None else None
         state = getattr(self._controller, "state", None)
-        if state is not None:
+        if coordinates is None and state is not None:
             try:
                 coordinates = state(self).delivered_coordinates
             except Exception:  # noqa: BLE001 - a display mapping is optional presentation evidence
