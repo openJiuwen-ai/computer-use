@@ -16,9 +16,10 @@ from types import SimpleNamespace
 
 from held_drag_test_support import load_linux_source
 
+# Load this checkout before importing backend modules, including in subprocess fixtures.
 load_linux_source()
-from computer_use_linux.contracts.protocol import Failure
-from computer_use_linux.system.held_input_worker import HeldInputWorker, send_frame
+from computer_use_linux.contracts.protocol import Failure  # noqa: E402
+from computer_use_linux.system.held_input_worker import HeldInputWorker, send_frame  # noqa: E402
 
 
 class EventPort:
