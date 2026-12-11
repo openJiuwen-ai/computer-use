@@ -1,0 +1,56 @@
+# 问题 · 2026-11 · 第 26 页 · 2026-11-04
+
+| 日期 | 类型 | 档案 | 关联 |
+| --- | --- | --- | --- |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-06：原Go To字段的Select All与粘贴派发后无效果](I_20261104_dataset-audit-vmrun-write-06.md) | [参照 · VMRUN-WRITE-06：原Go To字段的Select All](I_20261104_src-vmrun-write-06-goto-command-paste-no-effect.md) |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-05：合法前台非 key 窗口的坐标点击被键盘焦点门槛阻挡](I_20261104_dataset-audit-vmrun-write-05.md) | [参照 · VMRUN-WRITE-05：合法前台非 key 窗口的坐标点击被键](../12/I_20261209_src-vmrun-write-05-nonkey-window-pointer-key-focus.md) |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-04：RStudio Console 的原生选中文本编辑已派发但内容未插入](I_20261104_dataset-audit-vmrun-write-04.md) | [参照 · VMRUN-WRITE-04：RStudio Console 的原生](../12/I_20261209_src-vmrun-write-04-rstudio-console-selected-text.md) |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-03：GitHub Desktop新读File菜单项点击未确认，快捷键独立补救](I_20261104_dataset-audit-vmrun-write-03.md) | [参照 · VMRUN-WRITE-03：GitHub Desktop新读Fil](../12/I_20261209_src-vmrun-write-03-github-add-menu-reference.md) |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-02：RStudio文件选择器Open Finder item原生动作返回AX-25205可能已执行](I_20261104_dataset-audit-vmrun-write-02.md) | [参照 · VMRUN-WRITE-02：RStudio文件选择器Open Fi](../10/I_20261029_src-vmrun-write-02-open-finder-item-action.md) |
+| 2026-11-04 | 问题 | [VMRUN-WRITE-01：RStudio Open Go To长路径替换部分执行，补充粘贴未改变值](I_20261104_dataset-audit-vmrun-write-01.md) | [参照 · VMRUN-WRITE-01：RStudio Open Go To长](../10/I_20261029_src-vmrun-write-01-goto-long-path-partial.md) |
+| 2026-11-04 | 问题 | [VMRUN-VISUAL-01：静止等待后的桌面截图仍反复仅供观察](I_20261104_dataset-audit-vmrun-visual-01.md) | [参照 · VMRUN-VISUAL-01：静止等待后的桌面截图仍反复仅供观察](I_20261104_src-vmrun-visual-01-repeated-desktop-observation-only.md) |
+| 2026-11-04 | 问题 | [VMRUN-TRANSPORT-01：SSH MCP 客户端桥重连覆盖回执，TTY长行导致请求未到达MCP](I_20261104_dataset-audit-vmrun-transport-01.md) | [参照 · VMRUN-TRANSPORT-01：SSH MCP 客户端桥重连覆](../12/I_20261209_src-vmrun-transport-01-bridge-record-retention.md) |
+| 2026-11-04 | 问题 | [VMRUN-STORAGE-01: 宿主 ENOSPC 与客体文件可读性事故](I_20261104_dataset-audit-vmrun-storage-01.md) | [参照 · VMRUN-STORAGE-01: 宿主 ENOSPC 与客体文件可](../10/I_20261030_src-vmrun-storage-01-host-enospc-and-guest-file-read-errors.md) |
+| 2026-11-04 | 问题 | [VMRUN-STATE-02：Firefox 已公开主树书签弹窗引用首次点击身份拒绝](I_20261104_dataset-audit-vmrun-state-02.md) | [参照 · VMRUN-STATE-02：Firefox 已公开主树书签弹窗引用](I_20261102_src-vmrun-state-02-firefox-bookmark-popover.md) |
+| 2026-11-04 | 问题 | [VMRUN-STATE-01：RStudio编辑保存后旧Source按钮引用被拒绝，重读后新引用可执行](I_20261104_dataset-audit-vmrun-state-01.md) | [参照 · VMRUN-STATE-01：RStudio编辑保存后旧Source](../10/I_20261029_src-vmrun-state-01-rstudio-source-reference.md) |
+| 2026-11-04 | 问题 | [VMRUN-PROTOCOL-01：点击排序元数据与旧客户端协议不兼容](I_20261104_dataset-audit-vmrun-protocol-01.md) | [参照 · VMRUN-PROTOCOL-01：点击排序元数据与旧客户端协议不兼](../12/I_20261209_src-vmrun-protocol-01-click-hint-legacy-client.md) |
+| 2026-11-04 | 问题 | [VMRUN-POINTER-01 — Chrome 设置按钮首次元素点击在派发前几何拒绝](I_20261104_dataset-audit-vmrun-pointer-01.md) | [参照 · VMRUN-POINTER-01 — Chrome 设置按钮首次元素](../10/I_20261030_src-vmrun-pointer-01-chrome-settings-geometry-refusal.md) |
+| 2026-11-04 | 问题 | [VMRUN-OBSERVE-03：Fiji3DViewer复选框AX与截图状态冲突](I_20261104_dataset-audit-vmrun-observe-03.md) | [参照 · VMRUN-OBSERVE-03：Fiji3DViewer复选框AX](I_20261104_src-vmrun-observe-03-fiji-checkbox-state.md) |
+| 2026-11-04 | 问题 | [VMRUN-OBSERVE-02：Slicer popup候选准备坐标点击效果与预期入口不一致](I_20261104_dataset-audit-vmrun-observe-02.md) | [参照 · VMRUN-OBSERVE-02：Slicer popup候选准备坐](I_20261104_src-vmrun-observe-02-slicer-popup-coordinate-preparation.md) |
+| 2026-11-04 | 问题 | [VMRUN-OBSERVE-01：RStudio Console图片文字与AX文本状态不一致](I_20261104_dataset-audit-vmrun-observe-01.md) | [参照 · VMRUN-OBSERVE-01：RStudio Console图片](I_20261104_src-vmrun-observe-01-rstudio-console-value-conflict.md) |
+| 2026-11-04 | 问题 | [VMRUN-MODEL-05 Material preset initial-state check omitted](I_20261104_dataset-audit-vmrun-model-05.md) | [参照 · VMRUN-MODEL-05 Material preset ini](../12/I_20261209_src-vmrun-model-05-preset-initial-state-check.md) |
+| 2026-11-04 | 问题 | [VMRUN-MODEL-04：下载任务未取得完整对比证据即报告完成](I_20261104_dataset-audit-vmrun-model-04.md) | [参照 · VMRUN-MODEL-04：下载任务未取得完整对比证据即报告完成](../12/I_20261209_src-vmrun-model-04-download-verification.md) |
+| 2026-11-04 | 问题 | [VMRUN-MODEL-03：Fiji首启更新提示选择未独立确认、后续Open被更新器阻断](I_20261104_dataset-audit-vmrun-model-03.md) | [参照 · VMRUN-MODEL-03：Fiji首启更新提示选择未独立确认、后](I_20261104_src-vmrun-model-03-fiji-updater-sequence.md) |
+| 2026-11-04 | 问题 | [VMRUN-MODEL-02：执行者请求语法与单行文字合同误用](I_20261104_dataset-audit-vmrun-model-02.md) | [参照 · VMRUN-MODEL-02：执行者请求语法与单行文字合同误用](I_20261102_src-vmrun-model-02-request-syntax-and-text-intent.md) |
+| 2026-11-04 | 问题 | [VMRUN-MODEL-01：保存与切页后使用旧Source/Refresh引用被拒绝](I_20261104_dataset-audit-vmrun-model-01.md) | [参照 · VMRUN-MODEL-01：保存与切页后使用旧Source/Ref](I_20261104_src-vmrun-model-01-stale-action-sequence.md) |
+| 2026-11-04 | 问题 | [VMRUN-MENU-02：Fiji3DViewer隐藏菜单元素路线不可用](I_20261104_dataset-audit-vmrun-menu-02.md) | [参照 · VMRUN-MENU-02：Fiji3DViewer隐藏菜单元素路线](I_20261104_src-vmrun-menu-02-fiji-viewer-menu-route.md) |
+| 2026-11-04 | 问题 | [VMRUN-MENU-01：Fiji图像实例fresh Analyze菜单引用点击后身份拒绝](I_20261104_dataset-audit-vmrun-menu-01.md) | [参照 · VMRUN-MENU-01：Fiji图像实例fresh Analyz](I_20261104_src-vmrun-menu-01-fiji-analyze-reference.md) |
+| 2026-11-04 | 问题 | [VMRUN-KEY-01：Computer 系统快捷键已派发，但 Force Quit 窗口首效未确认](I_20261104_dataset-audit-vmrun-key-01.md) | [参照 · VMRUN-KEY-01：Computer 系统快捷键已派发，但 F](../10/I_20261030_src-vmrun-key-01-force-quit-shortcut-first-effect.md) |
+| 2026-11-04 | 问题 | [VMRUN-INPUT-04 OpenSCAD Customizer replacement/preparation](I_20261104_dataset-audit-vmrun-input-04.md) | [参照 · VMRUN-INPUT-04 OpenSCAD Customizer](../10/I_20261030_src-vmrun-input-04-openscad-customizer-replacement.md) |
+| 2026-11-04 | 问题 | [VMRUN-INPUT-03：Firefox代理端口输入无确认路线](I_20261104_dataset-audit-vmrun-input-03.md) | [参照 · VMRUN-INPUT-03：Firefox代理端口输入无确认路线](I_20261102_src-vmrun-input-03-firefox-proxy-port.md) |
+| 2026-11-04 | 问题 | [VMRUN-INPUT-02：TrackMate阈值字段AX10与正式运行0不一致](I_20261104_dataset-audit-vmrun-input-02.md) | [参照 · VMRUN-INPUT-02：TrackMate阈值字段AX10与正](I_20261104_src-vmrun-input-02-trackmate-effective-threshold.md) |
+| 2026-11-04 | 问题 | [VMRUN-INPUT-01：Firefox 设置搜索首字后文档上下文身份拒绝](I_20261104_dataset-audit-vmrun-input-01.md) | [参照 · VMRUN-INPUT-01：Firefox 设置搜索首字后文档上下](../12/I_20261209_src-vmrun-input-01-firefox-search-identity.md) |
+| 2026-11-04 | 问题 | [VMRUN-HIT-01 PyCharm observed file-row doubleclick has no confirmed center](I_20261104_dataset-audit-vmrun-hit-01.md) | [参照 · VMRUN-HIT-01 PyCharm observed file](../10/I_20261030_src-vmrun-hit-01-pycharm-file-row-center.md) |
+| 2026-11-04 | 问题 | [VMRUN-FOCUS-01：RStudio 已声明焦点的Console首次paste无可见效果](I_20261104_dataset-audit-vmrun-focus-01.md) | [参照 · VMRUN-FOCUS-01：RStudio 已声明焦点的Conso](I_20261104_src-vmrun-focus-01-rstudio-console-paste.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-EXPERIENCE-01 — guest经验库索引缺失](I_20261104_dataset-audit-vmrun-env-experience-01.md) | [参照 · VMRUN-ENV-EXPERIENCE-01 — guest经验库](I_20261104_src-vmrun-env-experience-01-missing-index.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-ARDOUR-01：当前CoreAudio配置未建立44.1kHz初态](I_20261104_dataset-audit-vmrun-env-ardour-01.md) | [参照 · VMRUN-ENV-ARDOUR-01：当前CoreAudio配置未](../10/I_20261030_src-vmrun-env-ardour-01-44100-initial.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-ADOBE-01 — Adobe 安装路径与 bundle identity 变化](I_20261104_dataset-audit-vmrun-env-adobe-01.md) | [参照 · VMRUN-ENV-ADOBE-01 — Adobe 安装路径与 b](I_20261104_src-vmrun-env-adobe-01-bundle-identity-change.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-07：OpenSCAD出现与CAD任务无关的麦克风请求](I_20261104_dataset-audit-vmrun-env-07.md) | [参照 · VMRUN-ENV-07：OpenSCAD出现与CAD任务无关的麦克](I_20261104_src-vmrun-env-07-openscad-microphone-prompt.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-06：Fiji新建宏编辑器出现Java异常](I_20261104_dataset-audit-vmrun-env-06.md) | [参照 · VMRUN-ENV-06：Fiji新建宏编辑器出现Java异常](I_20261104_src-vmrun-env-06-fiji-macro-editor-exception.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-05：Fiji DeconvolutionLab2 所需入口未就绪](I_20261104_dataset-audit-vmrun-env-05.md) | [参照 · VMRUN-ENV-05：Fiji DeconvolutionLab](../12/I_20261209_src-vmrun-env-05-fiji-required-plugin-entry.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-04：多应用延迟系统提示跨任务污染，应用激活失败](I_20261104_dataset-audit-vmrun-env-04.md) | [参照 · VMRUN-ENV-04：多应用延迟系统提示跨任务污染，应用激活失败](../12/I_20261209_src-vmrun-env-04-cross-task-system-prompts.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-03：空经验库缺少README导致任务观察批次提前失败](I_20261104_dataset-audit-vmrun-env-03.md) | [参照 · VMRUN-ENV-03：空经验库缺少README导致任务观察批次提](I_20261104_src-vmrun-env-03-empty-experience-library.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-02：已安装Slicer但客体未安装Rosetta，首次启动受阻](I_20261104_dataset-audit-vmrun-env-02.md) | [参照 · VMRUN-ENV-02：已安装Slicer但客体未安装Rosett](../10/I_20261029_src-vmrun-env-02-rosetta-missing.md) |
+| 2026-11-04 | 问题 | [VMRUN-ENV-01：冷克隆启动后 Zoom 安装成功浮层遮挡任务应用](I_20261104_dataset-audit-vmrun-env-01.md) | [参照 · VMRUN-ENV-01：冷克隆启动后 Zoom 安装成功浮层遮挡任](../10/I_20261029_src-vmrun-env-01-background-installer-overlay.md) |
+| 2026-11-04 | 问题 | [VMRUN-DISPATCH-01：恢复可操作界面后过早停止原任务](I_20261104_dataset-audit-vmrun-dispatch-01.md) | [参照 · VMRUN-DISPATCH-01：恢复可操作界面后过早停止原任务](../12/I_20261209_src-vmrun-dispatch-01-premature-task-stop.md) |
+| 2026-11-04 | 问题 | [VMRUN-DESKTOP-01：loginwindow 拥有的正常系统确认 UI 被桌面 guard 拒绝](I_20261104_dataset-audit-vmrun-desktop-01.md) | [参照 · VMRUN-DESKTOP-01：loginwindow 拥有的正常](../10/I_20261030_src-vmrun-desktop-01-loginwindow-system-ui-refusal.md) |
+| 2026-11-04 | 问题 | [VMRUN-DELIVERY-02：执行者未生成要求的离线报告与操作索引](I_20261104_dataset-audit-vmrun-delivery-02.md) | [参照 · VMRUN-DELIVERY-02：执行者未生成要求的离线报告与操作](../12/I_20261209_src-vmrun-delivery-02-executor-report-files.md) |
+| 2026-11-04 | 问题 | [VMRUN-DELIVERY-01：D16-001 派发遗漏缺失摘要列名和百分比格式](I_20261104_dataset-audit-vmrun-delivery-01.md) | [参照 · VMRUN-DELIVERY-01：D16-001 派发遗漏缺失摘要](../12/I_20261209_src-vmrun-delivery-01-d16-001-summary-schema.md) |
+| 2026-11-04 | 问题 | [VMRUN-CONTRACT-01：GitHub Desktop 分支暂存范围与指定恢复顺序](I_20261104_dataset-audit-vmrun-contract-01.md) | [参照 · VMRUN-CONTRACT-01：GitHub Desktop 分](I_20261104_src-vmrun-contract-01-github-stash-branch-scope.md) |
+| 2026-11-04 | 问题 | [VMRUN-APP-03：FreeCAD 建体与 OBJ 导入时 Qt AX 对象释放崩溃](I_20261104_dataset-audit-vmrun-app-03.md) | [参照 · VMRUN-APP-03：FreeCAD 建体与 OBJ 导入时 Q](../12/I_20261209_src-vmrun-app-03-freecad-qt-accessibility-dealloc-crash.md) |
+| 2026-11-04 | 问题 | [VMRUN-APP-02 OpenSCAD crash has audio main-thread stack](I_20261104_dataset-audit-vmrun-app-02.md) | [参照 · VMRUN-APP-02 OpenSCAD crash has au](I_20261104_src-vmrun-app-02-openscad-audio-crash.md) |
+| 2026-11-04 | 问题 | [VMRUN-APP-01：ParaView选择器提交AX动作后两次进程崩溃](I_20261104_dataset-audit-vmrun-app-01.md) | [参照 · VMRUN-APP-01：ParaView选择器提交AX动作后两次进](../10/I_20261029_src-vmrun-app-01-paraview-accessibility-action-crash.md) |
+| 2026-11-04 | 问题 | [VMREAD-PRESENTATION-01 — Chrome Downloads 标题分组丢失复合控件的真实引用](I_20261104_dataset-audit-vmread-presentation-01.md) | [参照 · VMREAD-PRESENTATION-01 — Chrome Do](../12/I_20261209_src-vmread-presentation-01-chrome-downloads-compound-heading.md) |
+| 2026-11-04 | 问题 | [VMREAD-IMAGE-01：显式 App image 目录发现仍进入 AX 控件子树](I_20261104_dataset-audit-vmread-image-01.md) | [参照 · VMREAD-IMAGE-01：显式 App image 目录发现仍](../12/I_20261209_src-vmread-image-01-app-image-discovery-enters-ax-content.md) |
+
+[上一级索引](INDEX.md)

@@ -1,0 +1,56 @@
+# 问题 · 2026-11 · 第 29 页 · 2026-11-04
+
+| 日期 | 类型 | 档案 | 关联 |
+| --- | --- | --- | --- |
+| 2026-11-04 | 问题 | [RUNNER-OBSERVER-01：只读监听实验的生命周期与异步调用缺陷](I_20261104_dataset-audit-runner-observer-01.md) | [参照 · RUNNER-OBSERVER-01：只读监听实验的生命周期与异步调](../12/I_20261209_src-runner-observer-01-annotated-probe-lifecycle.md) |
+| 2026-11-04 | 问题 | [RUNNER-MONITOR-01：当前作业状态携带前一作业结果](I_20261104_dataset-audit-runner-monitor-01.md) | [参照 · RUNNER-MONITOR-01：当前作业状态携带前一作业结果](../10/I_20261031_src-runner-monitor-01-current-job-result-carryover.md) |
+| 2026-11-04 | 问题 | [RUNNER-INIT-01：初始化误拒绝已声明的空证据子目录](I_20261104_dataset-audit-runner-init-01.md) | [参照 · RUNNER-INIT-01：初始化误拒绝已声明的空证据子目录](../12/I_20261209_src-runner-init-01-declared-evidence-directory-layout.md) |
+| 2026-11-04 | 问题 | [RUNNER-FIXTURE-01：粘贴消费者夹具在文本视图构造阶段崩溃](I_20261104_dataset-audit-runner-fixture-01.md) | [参照 · RUNNER-FIXTURE-01：粘贴消费者夹具在文本视图构造阶段](I_20261102_src-runner-fixture-01-appkit-textview-initializer.md) |
+| 2026-11-04 | 问题 | [RUNNER-EVIDENCE-01：派生证据索引采到了尚未写入的stdout文件](I_20261104_dataset-audit-runner-evidence-01.md) | [参照 · RUNNER-EVIDENCE-01：派生证据索引采到了尚未写入的s](I_20261102_src-runner-evidence-01-indexed-stdout-before-settle.md) |
+| 2026-11-04 | 问题 | [RUNNER-DISCOVERY-01：只读菜单探查被额外提示约束提前终止](I_20261104_dataset-audit-runner-discovery-01.md) | [参照 · RUNNER-DISCOVERY-01：只读菜单探查被额外提示约束提](../12/I_20261209_src-runner-discovery-01-readonly-menu-discovery-overconstraint.md) |
+| 2026-11-04 | 问题 | [RUNNER-BRIEF-01：派生摘要假定可选 preserve 字段](I_20261104_dataset-audit-runner-brief-01.md) | [参照 · RUNNER-BRIEF-01：派生摘要假定可选 preserve ](I_20261101_src-runner-brief-01-optional-summary-field-assumption.md) |
+| 2026-11-04 | 问题 | [RUNNER-ATTR-01：重叠选路条件导致增量修复归因过早](I_20261104_dataset-audit-runner-attr-01.md) | [参照 · RUNNER-ATTR-01：重叠选路条件导致增量修复归因过早](../12/I_20261209_src-runner-attr-01-overlapping-route-preferences.md) |
+| 2026-11-04 | 问题 | [RSTUDIO-OBSERVE-02：组合读取未消费展示预算成本（已验证解决并合入7c336f0f）](I_20261104_dataset-audit-rstudio-observe-02.md) | [参照 · RSTUDIO-OBSERVE-02：组合读取未消费展示预算成本（已](I_20261104_src-rstudio-observe-02-startup-read-budget.md) |
+| 2026-11-04 | 问题 | [RP-QGIS-SETUP-01：QGIS 首次启动观察超时，随后实例可用](I_20261104_dataset-audit-rp-qgis-setup-01.md) | [参照 · RP-QGIS-SETUP-01：QGIS 首次启动观察超时，随后实](I_20261104_src-rp-qgis-setup-01-startup-read-deadline.md) |
+| 2026-11-04 | 问题 | [RP-MODEL-01：经验目录不存在时，模型的只读预检脚本直接迭代目录](I_20261104_dataset-audit-rp-model-01.md) | [参照 · RP-MODEL-01：经验目录不存在时，模型的只读预检脚本直接迭代](../10/I_20261030_src-rp-model-01-experience-directory-read.md) |
+| 2026-11-04 | 问题 | [RP-ENV-01：运行清单副本重序列化使字节摘要与批准值不一致](I_20261104_dataset-audit-rp-env-01.md) | [参照 · RP-ENV-01：运行清单副本重序列化使字节摘要与批准值不一致](../10/I_20261030_src-rp-env-01-runtime-manifest-reserialization.md) |
+| 2026-11-04 | 问题 | [RESEARCH-OBS-01：最终观察稳定采样策略研究](I_20261104_dataset-audit-research-obs-01.md) | [参照 · RESEARCH-OBS-01：最终观察稳定采样策略研究](../12/I_20261209_src-research-obs-01-final-observation-settling.md) |
+| 2026-11-04 | 问题 | [RESEARCH-FEEDBACK-01：明确未派发失败后的观察反馈研究](I_20261104_dataset-audit-research-feedback-01.md) | [参照 · RESEARCH-FEEDBACK-01：明确未派发失败后的观察反馈](../12/I_20261209_src-research-feedback-01-unapplied-observation.md) |
+| 2026-11-04 | 问题 | [RESEARCH-ENV-02：旧实验夹具缺少退出菜单及参考工具关闭超时](I_20261104_dataset-audit-research-env-02.md) | [参照 · RESEARCH-ENV-02：旧实验夹具缺少退出菜单及参考工具关闭](I_20261104_src-research-env-02-probe-preparation-lifecycle.md) |
+| 2026-11-04 | 问题 | [RESEARCH-ENV-01：研究连接的桌面模式与计划不一致](I_20261104_dataset-audit-research-env-01.md) | [参照 · RESEARCH-ENV-01：研究连接的桌面模式与计划不一致](../12/I_20261209_src-research-env-01-mcp-desktop-mode.md) |
+| 2026-11-04 | 问题 | [RESEARCH-AX-02：局部效果确认可能越过自己的采样期限](I_20261104_dataset-audit-research-ax-02.md) | [参照 · RESEARCH-AX-02：局部效果确认可能越过自己的采样期限](../12/I_20261209_src-research-ax-02-local-confirmation-deadline.md) |
+| 2026-11-04 | 问题 | [\[macOS\] RESEARCH-AX-01：AXPress 返回超时后局部效果仍为未知](I_20261104_dataset-audit-research-ax-01.md) | [参照 · \[macOS\] RESEARCH-AX-01：AXPress 返回超](../12/I_20261209_src-research-ax-01-returned-timeout-effect.md) |
+| 2026-11-04 | 问题 | [REPLACE-INPUT-02：复合接收者文本查询使最终选区证明失效](I_20261104_dataset-audit-replace-input-02.md) | [参照 · REPLACE-INPUT-02：复合接收者文本查询使最终选区证明失](../12/I_20261209_src-replace-input-02-composite-query-after-selection.md) |
+| 2026-11-04 | 问题 | [READ-STARTUP-NOTICE-01：已经观察到内容的首次读取仍要求再次读取](I_20261104_dataset-audit-read-startup-notice-01.md) | [参照 · READ-STARTUP-NOTICE-01：已经观察到内容的首次读](../10/I_20261031_src-read-startup-notice-01-launch-read-redundant-advice.md) |
+| 2026-11-04 | 问题 | [READ-DETAILS-01：默认观察隐藏了部分操作决策事实](I_20261104_dataset-audit-read-details-01.md) | [参照 · READ-DETAILS-01：默认观察隐藏了部分操作决策事实](I_20261104_src-read-details-01-default-decision-facts.md) |
+| 2026-11-04 | 问题 | [READ-COVERAGE-01：遍历跨度被误报为成功读取子元素数](I_20261104_dataset-audit-read-coverage-01.md) | [参照 · READ-COVERAGE-01：遍历跨度被误报为成功读取子元素数](../12/I_20261209_src-read-coverage-01-scanned-span-misreported-as-read-count.md) |
+| 2026-11-04 | 问题 | [READ-BINDING-COHERENCE-01：新观察事实与操作绑定约束不一致](I_20261104_dataset-audit-read-binding-coherence-01.md) | [参照 · READ-BINDING-COHERENCE-01：新观察事实与操作](../12/I_20261209_src-read-binding-coherence-01-fresh-facts-stale-action-binding.md) |
+| 2026-11-04 | 问题 | [QGIS-PROCESS-01 — Fresh-target rejection and popup observation facts](I_20261104_dataset-audit-qgis-process-01.md) | [参照 · QGIS-PROCESS-01 — Fresh-target rej](I_20261104_src-qgis-process-01-identity-and-popup-observation.md) |
+| 2026-11-04 | 问题 | [QGIS-POINTER-03：新owned renderer popup的准确视觉点击派发后未选择](I_20261104_dataset-audit-qgis-pointer-03.md) | [参照 · QGIS-POINTER-03：新owned renderer po](I_20261104_src-qgis-pointer-03-renderer-popup-visual-click-no-effect.md) |
+| 2026-11-04 | 问题 | [QGIS-OBSERVE-02 — Inspect repeatedly times out after menu/keyboard sequence](I_20261104_dataset-audit-qgis-observe-02.md) | [参照 · QGIS-OBSERVE-02 — Inspect repeated](I_20261104_src-qgis-observe-02-inspect-timeout-after-menu.md) |
+| 2026-11-04 | 问题 | [QGIS-CLEANUP-01：新自有 QGIS 的正常关闭后仍滞留与读取退役](I_20261104_dataset-audit-qgis-cleanup-01.md) | [参照 · QGIS-CLEANUP-01：新自有 QGIS 的正常关闭后仍滞留](I_20261104_src-qgis-cleanup-01-owned-close-shutdown-stall.md) |
+| 2026-11-04 | 问题 | [QGIS-CHOICE-01：原 row 内文字 choice 无法通过普通 popup 成员守卫](I_20261104_dataset-audit-qgis-choice-01.md) | [参照 · QGIS-CHOICE-01：原 row 内文字 choice 无法](I_20261104_src-qgis-choice-01-row-popup-window-membership.md) |
+| 2026-11-04 | 问题 | [QA-HARNESS-01：重复起始观察可能保留旧就绪标记](I_20261104_dataset-audit-qa-harness-01.md) | [参照 · QA-HARNESS-01：重复起始观察可能保留旧就绪标记](../12/I_20261209_src-qa-harness-01-precondition-capture-reentry.md) |
+| 2026-11-04 | 问题 | [PYCHARM-REFACTOR-01 — 未取得原任务要求的调用替换预览](I_20261104_dataset-audit-pycharm-refactor-01.md) | [参照 · PYCHARM-REFACTOR-01 — 未取得原任务要求的调用替](I_20261104_src-pycharm-refactor-01-call-preview-not-confirmed.md) |
+| 2026-11-04 | 问题 | [PYCHARM-EXECUTION-01：调试任务仅完成准备及输入拒绝的过程问题](I_20261104_dataset-audit-pycharm-execution-01.md) | [参照 · PYCHARM-EXECUTION-01：调试任务仅完成准备及输入拒](I_20261104_src-pycharm-execution-01-debug-setup-only-and-input-refusals.md) |
+| 2026-11-04 | 问题 | [PYCHARM-DEBUG-01：异常断点后的 Frames 未确认保留 divide 帧](I_20261104_dataset-audit-pycharm-debug-01.md) | [参照 · PYCHARM-DEBUG-01：异常断点后的 Frames 未确认](I_20261104_src-pycharm-debug-01-exception-stop-frame.md) |
+| 2026-11-04 | 问题 | [PYCHARM-CHOOSER-KEY-01：文件选择器路径快捷键效果未确认](I_20261104_dataset-audit-pycharm-chooser-key-01.md) | [参照 · PYCHARM-CHOOSER-KEY-01：文件选择器路径快捷键效](I_20261104_src-pycharm-chooser-key-01-go-to-folder-unconfirmed.md) |
+| 2026-11-04 | 问题 | [PRUSA-WRITE-01 — 公开点击被 selected delivery unprepared 拒绝](I_20261104_dataset-audit-prusa-write-01.md) | [参照 · PRUSA-WRITE-01 — 公开点击被 selected de](I_20261104_src-prusa-write-01-selected-click-unprepared.md) |
+| 2026-11-04 | 问题 | [PRUSA-WIZARD-CLICK-01 — Assistant 侧栏定向坐标点击已派发但不导航](I_20261104_dataset-audit-prusa-wizard-click-01.md) | [参照 · PRUSA-WIZARD-CLICK-01 — Assistant ](I_20261104_src-prusa-wizard-click-01-directed-sidebar-no-navigation.md) |
+| 2026-11-04 | 问题 | [PRUSA-STATE-01 — 颜色面板关闭后App坐标被旧modal复核挡住](I_20261104_dataset-audit-prusa-state-01.md) | [参照 · PRUSA-STATE-01 — 颜色面板关闭后App坐标被旧mod](I_20261104_src-prusa-state-01-modal-revalidation-after-color-close.md) |
+| 2026-11-04 | 问题 | [PRUSA-RESULT-01：D15-050模型多色分界超过半高](I_20261104_dataset-audit-prusa-result-01.md) | [参照 · PRUSA-RESULT-01：D15-050模型多色分界超过半高](../10/I_20261030_src-prusa-result-01-half-height-boundary.md) |
+| 2026-11-04 | 问题 | [PRUSA-RECEIPT-01 Native error receipts with later positive UI effect](I_20261104_dataset-audit-prusa-receipt-01.md) | [参照 · PRUSA-RECEIPT-01 Native error rece](I_20261104_src-prusa-receipt-01-error-with-positive-ui-effect.md) |
+| 2026-11-04 | 问题 | [PRUSA-POPUP-OWNERSHIP-01 — 原窗口模式弹出项的输入归属未确认](I_20261104_dataset-audit-prusa-popup-ownership-01.md) | [参照 · PRUSA-POPUP-OWNERSHIP-01 — 原窗口模式弹出](I_20261102_src-prusa-popup-ownership-01-native-popup-input-scope.md) |
+| 2026-11-04 | 问题 | [PRUSA-PATH-KEY-01：导入窗口路径快捷键首效未确认](I_20261104_dataset-audit-prusa-path-key-01.md) | [参照 · PRUSA-PATH-KEY-01：导入窗口路径快捷键首效未确认](I_20261104_src-prusa-path-key-01-import-window-shortcut-first-effect.md) |
+| 2026-11-04 | 问题 | [PRUSA-KEY-01：选择快捷键在修饰键后因焦点查询未知而部分执行](I_20261104_dataset-audit-prusa-key-01.md) | [参照 · PRUSA-KEY-01：选择快捷键在修饰键后因焦点查询未知而部分执](I_20261104_src-prusa-key-01-held-shortcut-focus-query.md) |
+| 2026-11-04 | 问题 | [PRUSA-INPUT-01 原始序列离线证据增量](I_20261104_dataset-audit-prusa-input-01-offline-evidence.md) | [参照 · PRUSA-INPUT-01 原始序列离线证据增量](I_20261104_src-prusa-input-01-offline-evidence.md) |
+| 2026-11-04 | 问题 | [PRUSA-INPUT-01：键盘窗口路线离线核对增量](I_20261104_dataset-audit-prusa-input-01-keyboard-window-route-audit-20261031.md) | [参照 · PRUSA-INPUT-01：键盘窗口路线离线核对增量](I_20261104_src-prusa-input-01-keyboard-window-route-audit-20261031.md) |
+| 2026-11-04 | 问题 | [PRUSA-INPUT-01 — Desktop数字输入首字符后keyboard window未确认](I_20261104_dataset-audit-prusa-input-01-desktop-text-partial.md) | [参照 · PRUSA-INPUT-01 — Desktop数字输入首字符后ke](../10/I_20261030_src-prusa-input-01-desktop-text-partial.md) |
+| 2026-11-04 | 问题 | [PRUSA-INPUT-01 被动诊断候选交付](I_20261104_dataset-audit-prusa-input-01.md) | [参照 · PRUSA-INPUT-01 被动诊断候选交付](../12/I_20261209_src-prusa-input-01-passive-diagnostics-candidate.md) |
+| 2026-11-04 | 问题 | [PREPARATION07-ENV-02：REAPER 初态右键的 Cua 窗口寻址失败](I_20261104_dataset-audit-preparation07-env-02.md) | [参照 · PREPARATION07-ENV-02：REAPER 初态右键的 ](I_20261104_src-preparation07-env-02-reaper-cua-context-menu.md) |
+| 2026-11-04 | 问题 | [PREPARATION07-ENV-01：GitHub Desktop 初态绑定超时](I_20261104_dataset-audit-preparation07-env-01.md) | [参照 · PREPARATION07-ENV-01：GitHub Deskto](../10/I_20261029_src-preparation07-env-01-github-desktop-cua-timeout.md) |
+| 2026-11-04 | 问题 | [PREPARATION06-ENV-01：REAPER MIDI任务初态尚未建立](I_20261104_dataset-audit-preparation06-env-01.md) | [参照 · PREPARATION06-ENV-01：REAPER MIDI任务](I_20261104_src-preparation06-env-01-reaper-initial-state.md) |
+| 2026-11-04 | 问题 | [POLICY-WRITE-TIERS-01：按前台与全局键鼠影响分层选择写入路线](I_20261104_dataset-audit-policy-write-tiers-01.md) | [参照 · POLICY-WRITE-TIERS-01：按前台与全局键鼠影响分层](../12/I_20261209_src-policy-write-tiers-01-three-tier-exclusive-routing.md) |
+| 2026-11-04 | 问题 | [\[macOS\] MACOS-POINTER-01：窗口截图坐标点击过早使用全局鼠标](I_20261104_dataset-audit-pointer-01.md) | [参照 · \[macOS\] MACOS-POINTER-01：窗口截图坐标点击过](../10/I_20261031_src-pointer-01-captured-click-global-routing.md) |
+
+[上一级索引](INDEX.md)

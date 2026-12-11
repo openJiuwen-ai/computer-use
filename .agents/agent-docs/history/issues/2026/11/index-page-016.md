@@ -1,0 +1,56 @@
+# 问题 · 2026-11 · 第 16 页 · 2026-11-16 至 2026-11-21
+
+| 日期 | 类型 | 档案 | 关联 |
+| --- | --- | --- | --- |
+| 2026-11-21 | 问题 | [\[Windows\] WindowServer 成功空命中被当作观测缺失](I_20261121_cua-0036-tracking-empty-hit.md) | [后续记录 · \[Windows\] WindowServer 成功空命中被当作观测缺](I_20261126_cua-0036-followup-stages-b9f32f241.md) |
+| 2026-11-21 | 问题 | [\[macOS\] Maps 表单刚切换时旧起点 Element 在首次调用前失效](I_20261121_cua-0036-maps-waypoint-churn.md) | [参照 · \[macOS\] Maps 粘贴后首读交付即将退役的起点候选](I_20261121_cua-0245-maps-first-result-row-recycled.md) · [后续记录 · \[macOS\] Maps 表单刚切换时旧起点 Element 在首次](I_20261126_cua-0036-followup-stages.md) · [相关记录 · \[macOS\] Maps 粘贴后首读交付即将退役的起点候选](I_20261121_cua-0245-maps-first-result-row-recycled.md) |
+| 2026-11-21 | 问题 | [\[macOS\] Maps 暖态搜索框重提同值没有地址候选](I_20261121_cua-0035-maps-mature-search.md) | [后续记录 · \[macOS\] Maps 暖态搜索框重提同值没有地址候选 · 调查与](I_20261126_cua-0035-followup-stages.md) |
+| 2026-11-21 | 问题 | [\[macOS\] AX 报告 Maps 路线行获焦时真实方向键仍未展开详情](I_20261121_cua-0034-maps-route-key-activation.md) | [后续记录 · \[macOS\] AX 报告 Maps 路线行获焦时真实方向键仍未展开](I_20261126_cua-0034-followup-stages.md) |
+| 2026-11-21 | 问题 | [\[macOS\] Maps Info 普通坐标点击因非零事件号抬窗或无详情](I_20261121_cua-0033-maps-info-event-number.md) | [后续记录 · \[macOS\] Maps Info 普通坐标点击因非零事件号抬窗或无](I_20261126_cua-0033-followup-stages.md) |
+| 2026-11-21 | 问题 | [\[macOS\] Maps 交通标签普通点击使用指针无切换并抬窗](I_20261121_cua-0032-maps-transit-tab.md) | [后续记录 · \[macOS\] Maps 交通标签普通点击使用指针无切换并抬窗 · ](I_20261126_cua-0032-followup-stages.md) |
+| 2026-11-21 | 问题 | [\[macOS\] 同一 AXEnabled 或 AXSelected 在读写间的数值与布尔编码被误作状态变化](I_20261121_cua-0031-ax-number-boolean.md) | [后续记录 · \[macOS\] 同一 AXEnabled 或 AXSelected ](I_20261126_cua-0031-followup-stages.md) |
+| 2026-11-21 | 问题 | [\[macOS\] Maps 路线展示行报告 disabled 时普通点击误拒单次打开编辑器](I_20261121_cua-0030-maps-disabled-waypoint.md) | [参照 · \[macOS\] Maps 空建议层吞掉首次原起点点击](I_20261121_cua-0168-maps-empty-suggestions-first-click.md) · [后续记录 · \[macOS\] Maps 路线展示行报告 disabled 时普通点](I_20261126_cua-0030-followup-stages.md) · [相关记录 · \[macOS\] Maps 空建议层吞掉首次原起点点击](I_20261121_cua-0168-maps-empty-suggestions-first-click.md) |
+| 2026-11-20 18:06 | 问题 | [公共 #12 · \[Bug\]: 补充回归测试用例](I_20261120_1806_public-issue-12.md) | [相关记录 · 公共 !39 · fix(test): 补齐回归测试](../../../bugfix/2026/11/B_20261123_2053_public-pr-39.md) |
+| 2026-11-20 | 问题 | [Rust 大树渲染与比较中途感知不到预算信号](I_20261120_cua-0069-rust-render-diff-midrun-cancellation.md) | [相关记录 · 公共 main 的测试适配与回归审查](../../../changes/2026/11/C_20261120_doc-main-test-compatibility-20261120.md) |
+| 2026-11-20 | 问题 | [MCP 接收时间覆盖 Rust 原始阶段时间](I_20261120_cua-0068-rust-timing-clobbered-by-mcp.md) | [相关记录 · 公共 main 的测试适配与回归审查](../../../changes/2026/11/C_20261120_doc-main-test-compatibility-20261120.md) |
+| 2026-11-20 | 问题 | [Rust 展示漏掉边框外可操作字段说明](I_20261120_cua-0067-offwindow-action-description-loss.md) | [相关记录 · 公共 main 的测试适配与回归审查](../../../changes/2026/11/C_20261120_doc-main-test-compatibility-20261120.md) |
+| 2026-11-20 | 问题 | [孤立 UTF-16 单元可使整份无障碍观察失败](I_20261120_cua-0066-isolated-utf16-breaks-observation.md) | [相关记录 · 公共 main 的测试适配与回归审查](../../../changes/2026/11/C_20261120_doc-main-test-compatibility-20261120.md) |
+| 2026-11-20 | 问题 | [\[macOS\] 地图复跑在未确认原候选效果时多次更换输入和识别路线](I_20261120_cua-0028-maps-rerun-20261120-exploration-overhead.md) | [参照 · \[macOS\] 地图截图交接导致 Canvas 保留了其他窗口内容或](I_20261124_cua-0315-maps-shot-provenance.md) · [后续记录 · \[macOS\] 地图复跑在未确认原候选效果时多次更换输入和识别路线 ](I_20261120_cua-0028-followup-stages.md) · [后续记录 · \[macOS\] 地图复跑在未确认原候选效果时多次更换输入和识别路线 ](I_20261126_cua-0028-followup-stages.md) · [相关记录 · \[macOS\] 地图截图交接导致 Canvas 保留了其他窗口内容或](I_20261124_cua-0315-maps-shot-provenance.md) |
+| 2026-11-20 | 问题 | [\[macOS\] 地图复跑在未确认原候选效果时多次更换输入和识别路线 · 调查与处置补记](I_20261120_cua-0028-followup-stages.md) | [接续 · \[macOS\] 地图复跑在未确认原候选效果时多次更换输入和识别路线](I_20261120_cua-0028-maps-rerun-20261120-exploration-overhead.md) |
+| 2026-11-20 | 问题 | [\[macOS\] 签名副本变更后，macOS 历史复跑失去已有 TCC 授权](I_20261120_cua-0027-maps-obsidian-rerun-tcc-requirement.md) | [后续记录 · \[macOS\] 签名副本变更后，macOS 历史复跑失去已有 TCC](I_20261126_cua-0027-followup-stages.md) |
+| 2026-11-19 18:05 | 问题 | [公共 #11 · \[Feature\]: 保持AX 优先的 OCR 视觉引用](I_20261119_1805_public-issue-11.md) | [相关记录 · 公共 !38 · feat: 增加视觉ocr方框和视觉表](../../../features/2026/11/F_20261123_1241_public-pr-38.md) |
+| 2026-11-18 16:53 | 问题 | [公共 #10 · \[Feature\]: 增加本地 CodeCheck 检查，减少 CI 等待和重复整改](I_20261118_1653_public-issue-10.md) | [相关记录 · 公共 !34 · feat: 增加本地 CodeCheck 提交检查](../../../changes/2026/11/C_20261118_1141_public-pr-34.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 菜单栏部分采集被误读为预定正文缺项](I_20261117_cua-0362-schedule-coverage-scope-ambiguity.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 模型将重复菜单的等文案省略理解为无原生值](I_20261117_cua-0361-schedule-menu-value-misread.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议重复菜单选项缺 AX 角色、动作及索引区分](I_20261117_cua-0360-schedule-repeat-static-items.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议水印从属关系不明确且多个入口同名](I_20261117_cua-0359-schedule-native-watermark-duplicate-controls.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议日期与菜单当前值使用非 AXValue 通道](I_20261117_cua-0358-schedule-date-menu-value-channels.md) | [后续记录 · \[macOS\] 腾讯会议日期与菜单当前值使用非 AXValue 通道](I_20261126_cua-0358-followup-stages.md) · [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议预定窗标题空、部分原生标签使用资源键](I_20261117_cua-0357-schedule-native-title-resource-keys.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议设置页仅图像读取两次 stale_target](I_20261117_cua-0356-beauty-image-only-stale-target.md) | [相关记录 · 腾讯会议美颜设置的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-beauty-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议美颜调节入口统一暴露 ItemTitle](I_20261117_cua-0355-beauty-adjustment-native-labels.md) | [相关记录 · 腾讯会议美颜设置的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-beauty-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 腾讯会议关闭美颜开关缺少原生角色、布尔值和动作](I_20261117_cua-0354-beauty-switch-native-ax-missing.md) | [相关记录 · 腾讯会议美颜设置的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-beauty-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [\[macOS\] 备忘录指定窗口查找反复采集应用菜单](I_20261117_cua-0353-notes-window-search-menu-poll.md) | [相关记录 · 备忘录窗口 AX 读取对照](../../../changes/2026/11/C_20261117_doc-notes-window-ax-read-20261117.md) |
+| 2026-11-17 | 问题 | [窗口目录与采集覆盖缺少去重和范围表达](I_20261117_cua-0060-render-directory-coverage-dedup.md) | [相关记录 · 精简无障碍树的逐行审查](../../../changes/2026/11/C_20261117_doc-accessibility-rendering-line-review-20261117.md) |
+| 2026-11-17 | 问题 | [差分比较被折叠来源的内部变化干扰](I_20261117_cua-0059-render-diff-folded-source-noise.md) | [相关记录 · 精简无障碍树的逐行审查](../../../changes/2026/11/C_20261117_doc-accessibility-rendering-line-review-20261117.md) |
+| 2026-11-17 | 问题 | [渲染代表需在投影阶段明确确定](I_20261117_cua-0058-render-project-representative.md) | [相关记录 · 精简无障碍树的逐行审查](../../../changes/2026/11/C_20261117_doc-accessibility-rendering-line-review-20261117.md) |
+| 2026-11-17 | 问题 | [动作展示与节点保留共用原生动作声明](I_20261117_cua-0057-render-action-retention-coupling.md) | [相关记录 · 精简无障碍树的逐行审查](../../../changes/2026/11/C_20261117_doc-accessibility-rendering-line-review-20261117.md) |
+| 2026-11-17 | 问题 | [预定窗缺少 AXDefaultButton 值的采样](I_20261117_cua-0049-schedule-default-button-not-read.md) | [相关记录 · 腾讯会议预定表单与重复菜单的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-schedule-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [美颜标签的元素点击被上层重叠图片命中阻断](I_20261117_cua-0048-beauty-overlapping-hit-target.md) | [相关记录 · 腾讯会议美颜设置的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-beauty-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [视频设置说明与复选框缺少 AX 关系](I_20261117_cua-0047-beauty-video-descriptions-unbound.md) | [相关记录 · 腾讯会议美颜设置的无障碍归因](../../../changes/2026/11/C_20261117_doc-tencent-beauty-ax-audit-20261117.md) |
+| 2026-11-17 | 问题 | [备忘录捕获成功但窗口图像坐标标记 stale](I_20261117_cua-0046-notes-history-image-stale.md) | [相关记录 · 备忘录窗口 AX 读取对照](../../../changes/2026/11/C_20261117_doc-notes-window-ax-read-20261117.md) |
+| 2026-11-17 | 问题 | [备忘录窗口有 CG 图像但 AX 根缺失](I_20261117_cua-0045-notes-window-ax-binding-missing.md) | [相关记录 · 备忘录窗口 AX 读取对照](../../../changes/2026/11/C_20261117_doc-notes-window-ax-read-20261117.md) |
+| 2026-11-17 | 问题 | [\[Windows\] Windows Everything 两次 UIA 根探测均超时](I_20261117_cua-0038-everything-duplicate-uia-probe.md) | [相关记录 · \[Windows\] Windows 远程读取时延定位（2026-11](../../../changes/2026/11/C_20261117_doc-read-latency-20261117.md) |
+| 2026-11-17 | 问题 | [\[Windows\] Windows 媒体播放器 UIA 读取回包巨大且已截断](I_20261117_cua-0037-media-uia-response-cost.md) | [相关记录 · \[Windows\] Windows 远程读取时延定位（2026-11](../../../changes/2026/11/C_20261117_doc-read-latency-20261117.md) |
+| 2026-11-17 | 问题 | [\[Windows\] 已采集的窗口树因描述字段的详情校验失败而无法交付 · 调查与处置补记](I_20261117_cua-0033-followup-stages.md) | [接续 · \[Windows\] 已采集的窗口树因描述字段的详情校验失败而无法交付](I_20261116_cua-0033.md) |
+| 2026-11-16 | 问题 | [渲染回归验证未充分证明展示关系真实](I_20261116_cua-0056-render-relations-assertions-gap.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [相同诊断反复披露且差分带不变上下文](I_20261116_cua-0055-render-repeat-diagnostics-diff.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [未统一表达逻辑内容与视口可见范围](I_20261116_cua-0054-render-view-vs-logical-content.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [矩形存在不足以证明能安全用于排版](I_20261116_cua-0053-render-rectangle-layout-proof.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [缺失信息和顺序保护影响过大](I_20261116_cua-0052-render-incompleteness-protection-scope.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [AX 父子树过度支配展示层级](I_20261116_cua-0051-render-native-hierarchy-domination.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [文字压缩覆盖几何阅读结构](I_20261116_cua-0050-render-text-compression-geometry.md) | [相关记录 · 无障碍渲染泛化审查与优化提案](../../../designs/2026/11/D-20261116-doc-accessibility-rendering-generalization-review-20261116.md) |
+| 2026-11-16 | 问题 | [\[Windows\] 显式读取 Windows 原窗口时漏掉仍展开的独立菜单](I_20261116_cua-0035.md) | — |
+| 2026-11-16 | 问题 | [\[Windows\] Edge 窗口缺少正文控件并触及驱动回包预算 · 调查与处置补记](I_20261116_cua-0034-followup-stages.md) | [接续 · \[Windows\] Edge 窗口缺少正文控件并触及驱动回包预算](I_20261116_cua-0034.md) |
+| 2026-11-16 | 问题 | [\[Windows\] Edge 窗口缺少正文控件并触及驱动回包预算](I_20261116_cua-0034.md) | [后续记录 · \[Windows\] Edge 窗口缺少正文控件并触及驱动回包预算 ·](I_20261116_cua-0034-followup-stages.md) |
+
+[上一级索引](INDEX.md)

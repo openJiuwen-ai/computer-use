@@ -1,0 +1,56 @@
+# 问题 · 2026-11 · 第 28 页 · 2026-11-04
+
+| 日期 | 类型 | 档案 | 关联 |
+| --- | --- | --- | --- |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-078：Auto Save恢复要求与补帧初态冲突](I_20261104_dataset-audit-task-contract-d11-078.md) | [参照 · TASK-CONTRACT-D11-078：Auto Save恢复要](../12/I_20261209_src-task-contract-d11-078-autosave-resume-boundary.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-069：色彩管理验收强制像素变化缺乏受控依据](I_20261104_dataset-audit-task-contract-d11-069.md) | [参照 · TASK-CONTRACT-D11-069：色彩管理验收强制像素变化](../12/I_20261209_src-task-contract-d11-069.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-031：指定字体缺少已要求的宽度轴](I_20261104_dataset-audit-task-contract-d11-031.md) | [参照 · TASK-CONTRACT-D11-031：指定字体缺少已要求的宽度](../12/I_20261209_src-task-contract-d11-031.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-018：透视吸附的验收要求不一致](I_20261104_dataset-audit-task-contract-d11-018.md) | [参照 · TASK-CONTRACT-D11-018：透视吸附的验收要求不一致](../12/I_20261209_src-task-contract-d11-018-perspective-snap.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-010：月牙图标材料中的包围盒与输入几何不符](I_20261104_dataset-audit-task-contract-d11-010.md) | [参照 · TASK-CONTRACT-D11-010：月牙图标材料中的包围盒与](../12/I_20261209_src-task-contract-d11-010-bounds.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-007-clone-source：参考步骤把克隆源改到目标图](I_20261104_dataset-audit-task-contract-d11-007-clone-source.md) | [参照 · TASK-CONTRACT-D11-007-clone-source](../12/I_20261209_src-task-contract-d11-007-clone-source.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-007：Snap to Canvas被写成同步缩放](I_20261104_dataset-audit-task-contract-d11-007.md) | [参照 · TASK-CONTRACT-D11-007：Snap to Canv](../12/I_20261209_src-task-contract-d11-007.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D11-004：RGB转换与CMYK软打样合同混用](I_20261104_dataset-audit-task-contract-d11-004.md) | [参照 · TASK-CONTRACT-D11-004：RGB转换与CMYK软打](../12/I_20261209_src-task-contract-d11-004.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D05-038：同组织候场与绕过lobby策略冲突](I_20261104_dataset-audit-task-contract-d05-038.md) | [参照 · TASK-CONTRACT-D05-038：同组织候场与绕过lobb](../12/I_20261209_src-task-contract-d05-038.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D04-024：Outlook无响应邮件不等于本地无外效](I_20261104_dataset-audit-task-contract-d04-024.md) | [参照 · TASK-CONTRACT-D04-024：Outlook无响应邮件](../12/I_20261209_src-task-contract-d04-024.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D03-050: invalid PDF 文件别名不一致](I_20261104_dataset-audit-task-contract-d03-050.md) | [参照 · TASK-CONTRACT-D03-050: invalid PDF](../12/I_20261209_src-task-contract-d03-050-bad-fixture-alias.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D03-049 — 原材料脚本的图框与正文已重叠](I_20261104_dataset-audit-task-contract-d03-049.md) | [参照 · TASK-CONTRACT-D03-049 — 原材料脚本的图框与正](../12/I_20261209_src-task-contract-d03-049-original-input-figure-overlap.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D02-004：Finder收藏夹验收依赖不存在的旧plist](I_20261104_dataset-audit-task-contract-d02-004.md) | [参照 · TASK-CONTRACT-D02-004：Finder收藏夹验收依](../10/I_20261029_src-task-contract-d02-004.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-D02-002：重复文件候选缺少可表达的目录与身份](I_20261104_dataset-audit-task-contract-d02-002.md) | [参照 · TASK-CONTRACT-D02-002：重复文件候选缺少可表达的](../12/I_20261209_src-task-contract-d02-002-duplicate-relative-paths.md) |
+| 2026-11-04 | 问题 | [TASK-CONTRACT-CAD-01：CAD任务强制尺寸未提供为公共输入](I_20261104_dataset-audit-task-contract-cad-01.md) | [参照 · TASK-CONTRACT-CAD-01：CAD任务强制尺寸未提供为](../12/I_20261209_src-task-contract-cad-01-public-input-parameters-missing.md) |
+| 2026-11-04 | 问题 | [SLICER09-ENV-01：标签初态的读取器下拉菜单无法确认](I_20261104_dataset-audit-slicer09-env-01.md) | [参照 · SLICER09-ENV-01：标签初态的读取器下拉菜单无法确认](I_20261104_src-slicer09-env-01-label-reader-popup.md) |
+| 2026-11-04 | 问题 | [SLICER08-WRITE-03 — 观察图到坐标点击之间的布局变化线索](I_20261104_dataset-audit-slicer08-write-03.md) | [参照 · SLICER08-WRITE-03 — 观察图到坐标点击之间的布局变](I_20261104_src-slicer08-write-03-coordinate-layout-shift.md) |
+| 2026-11-04 | 问题 | [SLICER08-WRITE-02 — Slicer Manual popup element interaction surface](I_20261104_dataset-audit-slicer08-write-02.md) | [参照 · SLICER08-WRITE-02 — Slicer Manual ](../10/I_20261029_src-slicer08-write-02-menu-target.md) |
+| 2026-11-04 | 问题 | [SLICER08-WRITE-01：文件选择器滚动条拖拽部分派发后超时](I_20261104_dataset-audit-slicer08-write-01.md) | [参照 · SLICER08-WRITE-01：文件选择器滚动条拖拽部分派发后超](../10/I_20261029_src-slicer08-write-01-scrollbar-drag-deadline.md) |
+| 2026-11-04 | 问题 | [SLICER08-OBS-01 — Slicer image conflicts with current AX scene](I_20261104_dataset-audit-slicer08-obs-01.md) | [参照 · SLICER08-OBS-01 — Slicer image con](I_20261104_src-slicer08-obs-01-stale-slicer-capture.md) |
+| 2026-11-04 | 问题 | [SLICER08-LOOKUP-01 — 已显示的 Open Cancel 名称查找因 labelledBy 不完整受阻](I_20261104_dataset-audit-slicer08-lookup-01.md) | [参照 · SLICER08-LOOKUP-01 — 已显示的 Open Can](I_20261104_src-slicer08-lookup-01-cancel-labelledby.md) |
+| 2026-11-04 | 问题 | [SLICER08-FOCUS-01 — Root window focus cannot establish recipient](I_20261104_dataset-audit-slicer08-focus-01.md) | [参照 · SLICER08-FOCUS-01 — Root window fo](../12/I_20261209_src-slicer08-focus-01-root-focus-refused.md) |
+| 2026-11-04 | 问题 | [SLICER07-PROCESS-02 — D16-053 重载补充过程问题](I_20261104_dataset-audit-slicer07-process-02.md) | [参照 · SLICER07-PROCESS-02 — D16-053 重载补充](I_20261104_src-d16-053-slicer-supplement.md) |
+| 2026-11-04 | 问题 | [SLICER07-PROCESS-01 — D16-053 首轮写入过程问题](I_20261104_dataset-audit-slicer07-process-01.md) | [参照 · SLICER07-PROCESS-01 — D16-053 首轮写入](I_20261104_src-d16-053-slicer-mcp-execution.md) |
+| 2026-11-04 | 问题 | [SHOTCUT-PREP-02：Zoom stepper 替换在准备阶段受阻](I_20261104_dataset-audit-shotcut-prep-02.md) | [参照 · SHOTCUT-PREP-02：Zoom stepper 替换在准备](I_20261103_src-shotcut-prep-02-zoom-stepper-receiver-not-ready.md) |
+| 2026-11-04 | 问题 | [SHOTCUT-POINTER-01：Shotcut已激活后原panel物理目的地确认未完成，点击零派发](I_20261104_dataset-audit-shotcut-pointer-01.md) | [参照 · SHOTCUT-POINTER-01：Shotcut已激活后原pan](I_20261104_src-shotcut-pointer-01-active-offscreen-panel-preparation.md) |
+| 2026-11-04 | 问题 | [SHOTCUT-PICKER-POINT-01：文件选择元素点击无可用采样点](I_20261104_dataset-audit-shotcut-picker-point-01.md) | [参照 · SHOTCUT-PICKER-POINT-01：文件选择元素点击无可](I_20261104_src-shotcut-picker-point-01-file-selection-no-sampled-point.md) |
+| 2026-11-04 | 问题 | [\[Windows\] SHOTCUT-OBSERVE-01：现代窗口观察与自动图片caption组合遗漏已取得的windowState](I_20261104_dataset-audit-shotcut-observe-01.md) | [参照 · \[Windows\] SHOTCUT-OBSERVE-01：现代窗口观](../10/I_20261030_src-shotcut-observe-01-window-capture-state-omitted.md) |
+| 2026-11-04 | 问题 | [SHOTCUT-MODEL-01：激活后未重新观察真实Desktop，合理恢复路线未验证](I_20261104_dataset-audit-shotcut-model-01.md) | [参照 · SHOTCUT-MODEL-01：激活后未重新观察真实Desktop](I_20261104_src-shotcut-model-01-post-activation-desktop-check-missing.md) |
+| 2026-11-04 | 问题 | [SHOTCUT-KEY-01：正确Open File面板的后台GoTo快捷键派发后未见预期界面](I_20261104_dataset-audit-shotcut-key-01.md) | [参照 · SHOTCUT-KEY-01：正确Open File面板的后台GoT](I_20261104_src-shotcut-key-01-background-goto-no-observed-effect.md) |
+| 2026-11-04 | 问题 | [SDKTEST-OBSERVE-02 — Two window lifetime tests already fail at baseline43](I_20261104_dataset-audit-sdktest-observe-02.md) | [参照 · SDKTEST-OBSERVE-02 — Two window li](../12/I_20261209_src-sdktest-observe-02-window-lifetime-baseline-failures.md) |
+| 2026-11-04 | 问题 | [SDKTEST-KEYBOARD-01：c716既有键盘测试预期分歧](I_20261104_dataset-audit-sdktest-keyboard-01.md) | [参照 · SDKTEST-KEYBOARD-01：c716既有键盘测试预期分歧](I_20261104_src-sdktest-keyboard-01-c716-expectation-divergence.md) |
+| 2026-11-04 | 问题 | [SDK-REGRESSION-01：默认模式与既有合同的广回归失败](I_20261104_dataset-audit-sdk-regression-01-default-mode-and-existing-contract-tests.md) | [参照 · SDK-REGRESSION-01：默认模式与既有合同的广回归失败](../12/I_20261209_src-sdk-regression-01-default-mode-and-existing-contract-tests.md) |
+| 2026-11-04 | 问题 | [SDK-REGRESSION-01：根测试发现的兄弟导入错误与固定根键盘旧断言](I_20261104_dataset-audit-sdk-regression-01.md) | [参照 · SDK-REGRESSION-01：根测试发现的兄弟导入错误与固定根](../12/I_20261209_src-sdk-regression-01-test-entry-contracts.md) |
+| 2026-11-04 | 问题 | [\[macOS\] MACOS-SCROLL-SERVICE-01: Native file-panel wheel sent to the presenter instead of its service](I_20261104_dataset-audit-scroll-service-01.md) | [参照 · \[macOS\] MACOS-SCROLL-SERVICE-01: N](../12/I_20261209_src-scroll-service-01-native-view-recipient.md) |
+| 2026-11-04 | 问题 | [SCRIBUS-POINTER-01：Properties浮窗点击在前台窗口准备失败，内容未派发](I_20261104_dataset-audit-scribus-pointer-01.md) | [参照 · SCRIBUS-POINTER-01：Properties浮窗点击在](I_20261104_src-scribus-pointer-01-properties-foreground-unconfirmed.md) |
+| 2026-11-04 | 问题 | [SCRIBUS-DRAG-01：Scribus创建文本框拖动未见预期frame](I_20261104_dataset-audit-scribus-drag-01.md) | [参照 · SCRIBUS-DRAG-01：Scribus创建文本框拖动未见预期](I_20261104_src-scribus-drag-01-scribus-frame-drag-no-effect.md) |
+| 2026-11-04 | 问题 | [SCRIBUS-CLICK-01：Scribus Story Editor入口首次点击无确认效果](I_20261104_dataset-audit-scribus-click-01.md) | [参照 · SCRIBUS-CLICK-01：Scribus Story Edi](../10/I_20261029_src-scribus-click-01-scribus-story-editor-first-click.md) |
+| 2026-11-04 | 问题 | [RUNNER-SERIALIZE-01：手工替换已编码 JSON 使核心请求未发送](I_20261104_dataset-audit-runner-serialize-01.md) | [参照 · RUNNER-SERIALIZE-01：手工替换已编码 JSON 使](I_20261101_src-runner-serialize-01-core-json-hand-replacement.md) |
+| 2026-11-04 | 问题 | [RUNNER-SCOPE-01：把单次重放禁令扩大为同名控件禁令](I_20261104_dataset-audit-runner-scope-01.md) | [参照 · RUNNER-SCOPE-01：把单次重放禁令扩大为同名控件禁令](I_20261101_src-runner-scope-01-caption-based-replay-ban.md) |
+| 2026-11-04 | 问题 | [RUNNER-QUERY-01：只读模板请求未支持的settable marker](I_20261104_dataset-audit-runner-query-01.md) | [参照 · RUNNER-QUERY-01：只读模板请求未支持的settable](I_20261101_src-runner-query-01-unsupported-writable-marker.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-08：将选择应用结果误当打开应用](I_20261104_dataset-audit-runner-pre-08.md) | [参照 · RUNNER-PRE-08：将选择应用结果误当打开应用](I_20261101_src-runner-pre-08-launcher-selection-and-opening.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-07：Spotlight 自动补全被误设为初态阻挡](I_20261104_dataset-audit-runner-pre-07.md) | [参照 · RUNNER-PRE-07：Spotlight 自动补全被误设为初态](I_20261101_src-runner-pre-07-spotlight-completion-precondition.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-06：多行测试使用了单行 typeText 接口](I_20261104_dataset-audit-runner-pre-06.md) | [参照 · RUNNER-PRE-06：多行测试使用了单行 typeText 接](I_20261101_src-runner-pre-06-multiline-typing-test-api.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-05：测试材料把工具模式单独确认设为过严前置](I_20261104_dataset-audit-runner-pre-05.md) | [参照 · RUNNER-PRE-05：测试材料把工具模式单独确认设为过严前置](I_20261101_src-runner-pre-05-unnecessary-tool-mode-gate.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-04：启动未就绪后过度终止正常观察](I_20261104_dataset-audit-runner-pre-04.md) | [参照 · RUNNER-PRE-04：启动未就绪后过度终止正常观察](../12/I_20261209_src-runner-pre-04-startup-error-stopped-normal-observation.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-03：复验材料额外要求后台目标先在桌面可见](I_20261104_dataset-audit-runner-pre-03.md) | [参照 · RUNNER-PRE-03：复验材料额外要求后台目标先在桌面可见](../10/I_20261031_src-runner-pre-03-unnecessary-visible-window-setup-gate.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-02：新会话脚本缺少json导入](I_20261104_dataset-audit-runner-pre-02.md) | [参照 · RUNNER-PRE-02：新会话脚本缺少json导入](../12/I_20261209_src-runner-pre-02-first-namespace-json-import.md) |
+| 2026-11-04 | 问题 | [RUNNER-PRE-01：菜单取证时传入空路径](I_20261104_dataset-audit-runner-pre-01.md) | [参照 · RUNNER-PRE-01：菜单取证时传入空路径](../12/I_20261209_src-runner-pre-01-menu-read-contract.md) |
+| 2026-11-04 | 问题 | [RUNNER-PACKAGE-01：前置核对失败后仍继续封包](I_20261104_dataset-audit-runner-package-01.md) | [参照 · RUNNER-PACKAGE-01：前置核对失败后仍继续封包](../12/I_20261209_src-runner-package-01-prerequisite-failure-not-stopping-freeze.md) |
+
+[上一级索引](INDEX.md)
