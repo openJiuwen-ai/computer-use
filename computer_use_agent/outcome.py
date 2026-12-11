@@ -1,32 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Separate an uncertain input effect from a failure that changed nothing.
+"""Preserve input effect evidence in the text delivered to the model.
 
-The engine reports several different outcomes through the same failure channel:
-
-* ``Effect: none`` - the requested input was never delivered;
-* ``Effect: possible`` / ``Effect: partial`` / ``Action [dispatched]`` - the
-  input was submitted but its effect could not be confirmed;
-* a plain error - the request was rejected before any input.
-
-All of them arrive as ``isError``, so the agent sees one red "failed" label. A
-model that reads "failed" retries; on an uncertain write that retry is a second
-business event. The runs show both shapes: a click reported as dispatched was
-repeated on the same element, and a submit that reported ``Effect: possible``
-produced a duplicate payment.
-
-Two of them also arrive with no address for the input at all: a point outside
-the captured frame, and a window the engine cannot name - a dialog whose title
-is empty and whose type reads ``modal unknown``, or a receipt that says
-``Reported input window: unknown``. The keystroke then lands nowhere, the app
-keeps the state it had, and a model reading "failed, no effect" retries the same
-keys against the same frame six times while the dialog stays untouched.
-
-The engine already knows which case it is. This module carries that knowledge
-into the text the model reads, instead of leaving it to a prompt rule that has
-to guess. Markers are applied per call from both the rendered text and, when
-present, ``execution_progress`` receipts so a later refused step cannot erase an
-earlier dispatch, and a read-only observation cannot be misread as lost input.
+Possible/partial effects and dispatched receipts require observation before a
+retry. Missing focus or modal metadata describes an observation, not whether
+input was delivered: it must not override those effects or turn a read into an
+input failure. Only explicit scope and unsent-input diagnostics establish a
+refusal; earlier receipts in the same call still stand.
 """
 
 from __future__ import annotations
@@ -44,13 +24,6 @@ _SCOPE = re.compile(
     r"outside the (?:selected window's captured scope|captured windows|confirmed visible)",
     re.IGNORECASE,
 )
-# A window that reports a dialog it cannot enumerate, plus the receipt that says
-# it could not attribute the input to any window. The listing prints
-# ``(main, current, modal unknown, not expanded)`` for the window being held and
-# ``(modal unknown, parent=1)`` for the dialog as a separate entry: the first is
-# a modal sitting on the window you are typing into, the second is just another
-# window in the list. Only the first means the keystrokes are being swallowed.
-_UNOWNED = re.compile(r"input window:\s*unknown|modal unknown, not expanded", re.IGNORECASE)
 # The native click path gives up when it cannot bring an element into the
 # viewport: the control exists, the preparation moved the document a little, and
 # no input was sent. It still reports ``Effect: possible``, so the model reads a
@@ -68,12 +41,9 @@ MARKER = (
 )
 
 SCOPE_MARKER = (
-    "SCOPE: the input did not reach the app - either the point lies outside the frame you are "
-    "holding, or the window you are acting on reports a dialog it cannot enumerate and no window "
-    "it can attribute the input to. A dialog sitting on that window owns the keystrokes: bring it "
-    "into the capture (the whole desktop, or the dialog's own window), confirm the field took the "
-    "text, and judge the edit on the document it changes, not on the dialog having opened. The "
-    "same coordinates against the same frame cannot land.\n\n"
+    "SCOPE: this point did not reach the app: it lies outside the captured window scope. "
+    "Read the intended window again and select a point within that capture. The same "
+    "coordinates against the same frame cannot land.\n\n"
 )
 
 UNSENT_MARKER = (
@@ -105,25 +75,6 @@ def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
     return any(str(item.get("status") or "") in ("dispatched", "verified") for item in _receipts(progress))
 
 
-def _write_signal(text: str) -> bool:
-    """Whether the text carries an error, effect, receipt, or refused-input marker."""
-    return any((
-        "ComputerUseError" in text,
-        _EFFECT.search(text),
-        _RECEIPT.search(text),
-        _NOT_SENT.search(text),
-    ))
-
-
-def _write_failure(progress: Mapping[str, Any] | None, error: Any, text: str) -> bool:
-    failure = progress.get("failure") if isinstance(progress, Mapping) else None
-    if isinstance(failure, Mapping) and failure:
-        return True
-    if isinstance(error, str) and error.strip():
-        return True
-    return _write_signal(text)
-
-
 def effect_of(text: str) -> str | None:
     """Classify a tool result as ``none``, ``unconfirmed`` or unknown (``None``)."""
     if not isinstance(text, str) or not text:
@@ -142,23 +93,9 @@ def effect_of(text: str) -> str | None:
     return None
 
 
-def unowned_input(text: str, *, write_context: bool = False) -> bool:
-    """Whether the input had no window it could land in.
-
-    Geometric out-of-scope errors always count. ``Reported input window: unknown``
-    and ``modal unknown, not expanded`` only count when a write was attempted —
-    the same phrases appear on read-only observations and must keep their
-    original meaning there.
-    """
-    if not isinstance(text, str) or not text:
-        return False
-    if _SCOPE.search(text):
-        return True
-    if not _UNOWNED.search(text):
-        return False
-    if not write_context:
-        return True
-    return _write_signal(text)
+def outside_scope(text: str) -> bool:
+    """Whether an explicit geometric refusal reports a point outside its scope."""
+    return bool(isinstance(text, str) and _SCOPE.search(text))
 
 
 def unsent_input(text: str) -> bool:
@@ -166,16 +103,14 @@ def unsent_input(text: str) -> bool:
     return bool(isinstance(text, str) and _NOT_SENT.search(text))
 
 
-def annotate(text: str, *, write_context: bool = False, prior_dispatch: bool = False) -> str:
+def annotate(text: str, *, prior_dispatch: bool = False) -> str:
     """Prefix an uncertain result with the reading the model must apply to it."""
     if unsent_input(text):
         marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
         if text.startswith((marker, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER)):
             return text
         return marker + text
-    if unowned_input(text, write_context=write_context):
-        if write_context and not _SCOPE.search(text) and not _write_signal(text):
-            return text
+    if outside_scope(text):
         return text if text.startswith(SCOPE_MARKER) else SCOPE_MARKER + text
     if effect_of(text) != _UNCONFIRMED:
         return text
@@ -191,23 +126,19 @@ def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""
     error_like = error if isinstance(error, str) else ""
-    combined = "\n".join(part for part in (content_like, error_like) if part)
-    write_context = _write_failure(progress, error, combined) or prior_dispatch
     effect = effect_of(content_like) or effect_of(error_like)
-    scoped = unowned_input(content_like, write_context=True) or unowned_input(error_like, write_context=True)
-    if scoped and not write_context and not _SCOPE.search(combined):
-        scoped = False
+    scoped = outside_scope(content_like) or outside_scope(error_like)
     unsent = unsent_input(content_like) or unsent_input(error_like)
     if effect != _UNCONFIRMED and not scoped and not unsent:
         return dict(data), error
     marked_content = (
-        annotate(content_like, write_context=write_context, prior_dispatch=prior_dispatch)
+        annotate(content_like, prior_dispatch=prior_dispatch)
         if content_like
         else content
     )
     marked_error = (
-        annotate(error_like, write_context=write_context, prior_dispatch=prior_dispatch)
+        annotate(error_like, prior_dispatch=prior_dispatch)
         if error_like
-        else annotate(content_like, write_context=write_context, prior_dispatch=prior_dispatch)
+        else annotate(content_like, prior_dispatch=prior_dispatch)
     )
     return {**data, "content": marked_content}, marked_error

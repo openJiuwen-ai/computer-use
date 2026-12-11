@@ -7,10 +7,11 @@ from pathlib import Path
 
 import gi
 
+# Select GI versions before importing their namespaces.
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Atk", "1.0")
-from gi.repository import Atk, Gdk, GLib, Gtk
+from gi.repository import Atk, Gdk, GLib, Gtk  # noqa: E402
 
 events = Path("events.jsonl")
 window = Gtk.Window(title="SDK Linux click recipient")
