@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
@@ -29,11 +29,27 @@ class ImageCoordinates:
     source_size: tuple[int, int]
     delivered_size: tuple[int, int]
     margins: tuple[int, int] = (0, 0)
+    _content_extent: tuple[float, float] | None = field(default=None, kw_only=True, repr=False)
 
     @property
     def content_size(self) -> tuple[int, int]:
-        """Size of the actual screenshot inside the delivered PNG, at origin (0, 0)."""
+        """Number of integer pixel positions covered by the screenshot on each axis."""
         return self.delivered_size[0] - self.margins[0], self.delivered_size[1] - self.margins[1]
+
+    @property
+    def content_extent(self) -> tuple[float, float]:
+        """Continuous content bounds. Resizing a framed image can leave fractional edges."""
+        return self.content_size if self._content_extent is None else self._content_extent
+
+    def followed_by(self, output: ImageCoordinates) -> ImageCoordinates:
+        """Compose a further delivery of the entire framed image, including its rulers."""
+        if self.delivered_size != output.source_size:
+            raise ValueError("The delivered coordinate map does not belong to this presentation PNG.")
+        if output.source_size == output.delivered_size == output.content_extent:
+            return self
+        extent = output.delivered_point(self.content_extent)
+        margins = tuple(size - math.ceil(edge) for size, edge in zip(output.delivered_size, extent))
+        return ImageCoordinates(self.source_size, output.delivered_size, margins, _content_extent=extent)
 
     def __post_init__(self) -> None:
         if any(len(size) != 2 for size in (self.source_size, self.delivered_size)) or any(
@@ -50,11 +66,11 @@ class ImageCoordinates:
 
     def source_point(self, point: Point) -> Point:
         """Validate a delivered-image point and return retained PNG pixels."""
-        if any(not math.isfinite(value) or not 0 <= value < bound for value, bound in zip(point, self.content_size)):
+        if any(not math.isfinite(value) or not 0 <= value < bound for value, bound in zip(point, self.content_extent)):
             if all(0 <= value < bound for value, bound in zip(point, self.delivered_size)):
                 raise local_failure("coordinates are in the screenshot ruler margin")
             raise local_failure("coordinates are outside the delivered image")
-        width, height = self.content_size
+        width, height = self.content_extent
         x, y = point
         return x * self.source_size[0] / width, y * self.source_size[1] / height
 
@@ -62,7 +78,7 @@ class ImageCoordinates:
         """Express a retained source-image point in the delivered image's pixels."""
         if any(not math.isfinite(value) or not 0 <= value <= bound for value, bound in zip(point, self.source_size)):
             raise local_failure("coordinates are outside the captured image")
-        width, height = self.content_size
+        width, height = self.content_extent
         x, y = point
         return x * width / self.source_size[0], y * height / self.source_size[1]
 
@@ -76,7 +92,7 @@ class ImageCoordinates:
 
     def delivered_rect(self, rect: Mapping[str, float]) -> dict[str, float]:
         """Express a source-image annotation rectangle in delivered pixels."""
-        x_scale, y_scale = (delivered / source for source, delivered in zip(self.source_size, self.content_size))
+        x_scale, y_scale = (delivered / source for source, delivered in zip(self.source_size, self.content_extent))
         return {
             "x": rect["x"] * x_scale,
             "y": rect["y"] * y_scale,

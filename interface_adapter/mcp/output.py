@@ -39,6 +39,10 @@ class OutputBuffer:
         self._merge_text = False
 
     @property
+    def remaining_bytes(self):
+        return self.BYTE_LIMIT - self._bytes
+
+    @property
     def remaining_text_bytes(self):
         return self.TEXT_LIMIT - self._text_bytes
 

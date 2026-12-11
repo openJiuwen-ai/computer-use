@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import gc
+import random
 import unittest
 import weakref
 from contextlib import nullcontext
@@ -38,6 +39,7 @@ from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
+from computer_use.json import dumps, utf8
 from computer_use.native.contracts import Binding, HostPolicy
 from computer_use.native.scopes import RunningApplication
 from computer_use.native.transport import ConnectionPort
@@ -159,11 +161,13 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             setter(None)
         images_state._delivery_required = self.previous_delivery
 
-    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None):
+    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, *, noise_seed=None):
         item = ui._instance.members[key]
         identity = "capture-" + str(len(self.captures))
         buffer = BytesIO()
         with Image.new("RGB", size, color or ("white" if key == "a" else "black")) as pixels:
+            if noise_seed is not None:
+                pixels.frombytes(random.Random(noise_seed).randbytes(3 * size[0] * size[1]))
             if mark is not None:
                 x, y, fill = mark
                 pixels.paste(fill, (x - 5, y - 5, x + 6, y + 6))
@@ -657,6 +661,50 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.execute(f"p = {point}")
         await self.click(window_scope(self.controller, self.app, b), (20, 30))
         self.assertEqual(self.last_target(), self.captures[-1].pieces[0].image.target)
+
+    async def test_two_high_detail_window_prints_share_the_response_budget(self):
+        await self._check_noisy_window_delivery(members=False)
+
+    async def test_independent_window_members_share_the_response_budget(self):
+        await self._check_noisy_window_delivery(members=True)
+
+    async def _check_noisy_window_delivery(self, *, members):
+        size = (1000, 1000)
+        capture = self.capture
+        references = [ref(self.app, key) for key in ("a", "b")]
+
+        def noisy(ui, key):
+            return capture(ui, key, size, noise_seed=("a", "b").index(key))
+
+        if members:
+            self.controller.port.platform = self.controller.port.connection.platform = "windows"
+            adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+            code = "state = compose(app, ('a', 'b'))\nprint_image(state.screenshot)"
+        else:
+            self.runtime.task_namespace["noisy"] = lambda ui, key: self.runtime.executor.call(noisy, ui, key)
+            code = (f"a = noisy(scope({references[0]}), 'a')\nb = noisy(scope({references[1]}), 'b')\n"
+                    f"print_image(a.png)\ncopy = noisy(scope({references[0]}), 'a')\n"
+                    "print_image(copy.png)\nprint_image(b.png)\nprint_image(b.png)")
+        with patch.object(self, "capture", noisy):
+            result = await self.runtime.execute({"executionId": 1, "code": "print('x' * 120_000)\n" + code})
+        text = [block["text"][-500:] for block in result["content"] if block["type"] == "text"]
+        images = [block for block in result["content"] if block["type"] == "image"]
+        self.assertEqual(len(images), 2, text)
+        self.assertFalse(result.get("isError"), text)
+        self.assertLessEqual(sum(len(utf8(dumps(block))) for block in result["content"]), OutputBuffer.BYTE_LIMIT)
+        for index, (block, window_ref) in enumerate(zip(images, references, strict=True)):
+            with Image.open(BytesIO(base64.b64decode(block["data"]))) as shown:
+                width, height = shown.size
+            caption = block["_meta"]["computer-use"]["caption"]
+            self.assertIn(f"{width}x{height}", caption)
+            self.assertIn(f"window={window_ref}", caption)
+            point = ((width - 64) // 3, (height - 38) // 2)
+            await self.click(window_scope(self.controller, self.app, window_ref), point)
+            sent = self.write.arun.call_args.args[0]
+            expected_capture = 2 if not members and index == 0 else index
+            self.assertEqual(sent.target.capture, f"capture-{expected_capture}")
+            self.assertAlmostEqual(sent.intent.parameters["x"], point[0] * size[0] / (width - 64))
+            self.assertAlmostEqual(sent.intent.parameters["y"], point[1] * size[1] / (height - 38))
 
     async def test_image_only_alias_delivery_keeps_its_exact_mcp_scale_and_native_target(self):
         result = await self.execute("large = capture(alias, 'b', (3968, 1238))\nprint_image(large.png)")

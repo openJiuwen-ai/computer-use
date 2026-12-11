@@ -11,6 +11,7 @@ from computer_use.identity import WeakIdentityMap
 from computer_use.protocol.captures import bind_capture_metadata, capture_metadata
 from computer_use.protocol.png import PNG, png_size
 from computer_use.session.image_coordinates import ImageCoordinates
+from computer_use.visual.rulers import render_screenshot
 
 
 @dataclass(frozen=True)
@@ -161,6 +162,10 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels:
         if coordinates is None or coordinates == view.coordinates:
             coordinates = view.coordinates
             pixels = view.pixels if pixels is None else pixels
+        elif coordinates.source_size == view.coordinates.delivered_size:
+            if pixels is None:
+                pixels = render_screenshot(view.pixels, coordinates)
+            coordinates = view.coordinates.followed_by(coordinates)
         image_delivered(view.capture, coordinates, pixels=pixels)
     elif known["source"].get("current", lambda: True)() is not False:
         delivered = known["source"].get("delivered")
@@ -171,7 +176,7 @@ def image_delivered(png, coordinates: ImageCoordinates | None = None, *, pixels:
                     raise ValueError("The delivered coordinate map does not belong to this source PNG.")
             known["display_pixels"] = pixels
             if coordinates is None or (
-                coordinates.source_size == coordinates.delivered_size and coordinates.margins == (0, 0)
+                coordinates.source_size == coordinates.delivered_size == coordinates.content_extent
             ):
                 delivered()
             else:

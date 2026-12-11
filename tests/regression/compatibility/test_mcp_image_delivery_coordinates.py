@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.execution import execution_scope
 from computer_use.client.factory import session_controller
@@ -32,16 +33,21 @@ from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.window_parts import WindowPart
 from computer_use.native.contracts import HostPolicy
 from computer_use.native.transport import ConnectionPort
+from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.protocol.png import PNG, png_size
 from computer_use.session import images as images_state
 from computer_use.session.desktop_store import DesktopImageAccess, DesktopStore
 from computer_use.session.events import observation_completed, register_observation_delivery
+from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.observation import (
     CapturedTextDocument,
     lazy_observation,
     observation_document,
     observation_screenshot,
 )
+from computer_use.visual.model import VisualIndex
+from computer_use.visual.point_preview import render_point_preview
+from computer_use.visual.rulers import render_screenshot
 from computer_use_mcp.image_delivery import prepare_image, project_document
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
@@ -50,8 +56,10 @@ from regression.compatibility.global_input_fixtures import PrimitiveConnection
 from regression.test_compat_d34_read_contracts import directory, setup, window
 
 
-def encoded_image(size):
-    with Image.new("RGB", size, "white") as image:
+def encoded_image(size, *, noise_seed=None):
+    pixels = (Image.new("RGB", size, "white") if noise_seed is None else
+              Image.frombytes("RGB", size, random.Random(noise_seed).randbytes(3 * size[0] * size[1])))
+    with pixels as image:
         buffer = BytesIO()
         image.save(buffer, format="PNG")
         return PNG(buffer.getvalue())
@@ -83,6 +91,56 @@ def desktop_document(size, *, captured=True):
     return value, DisplayDocument.join(
         [DisplayText("desktop", (freeze(value), freeze({"fixture": 2}), freeze({"0": 7})))]
     )
+
+
+@pytest.mark.parametrize(("output_size", "margins", "send_pixels"), [
+    ((82, 59), (0, 0), False), ((93, 73), (2, 3), True),
+])
+def test_host_resizes_the_public_desktop_screenshot(tmp_path, monkeypatch, output_size, margins, send_pixels):
+    source_size = (100, 80)
+    source = decode_capture({
+        "id": "original", "kind": "desktop", "scope": "desktop", "startedAt": 1, "completedAt": 2,
+        "width": 100, "height": 80, "png": base64.b64encode(encoded_image(source_size)).decode("ascii"),
+    }, "desktop")
+    facts, _ = desktop_document(source_size)
+    facts.update(frontmost=None, windows=[])
+    connection = PrimitiveConnection(tmp_path / "wire.jsonl")
+    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+    controller.desktop_reader.read = AsyncMock(return_value={
+        "desktopRef": "original", "binding": {"session": "session"}, "screenshot": source,
+        "observation": facts, "observed": {"id": "observation", "startedAt": 1, "completedAt": 2},
+        "document": DisplayDocument.join((DisplayText("desktop", (freeze(facts),)),)),
+    })
+    monkeypatch.setattr(images_state, "_delivery_required", True)
+    with computer_for_controller(controller) as computer:
+        public = computer.read(view="image").screenshot
+        public_size = (164, 118)
+        assert png_size(public) == {"width": public_size[0], "height": public_size[1]}
+        assert capture_metadata(public)["id"] == "original"
+        host = ImageCoordinates(public_size, output_size, margins)
+        shown = render_screenshot(public, host)
+        if send_pixels:
+            with Image.open(BytesIO(shown)) as visible, BytesIO() as buffer:
+                visible.paste("blue", (24, 19, 28, 23))
+                visible.save(buffer, format="PNG")
+                shown = buffer.getvalue()
+        with pytest.raises(ComputerUseError, match="not been returned"):
+            computer.point((25, 20))
+        images_state.image_delivered(public, host, pixels=shown if send_pixels else None)
+        point = computer.point((25, 20))
+        assert point.preview() == render_point_preview(shown, (25, 20))
+        computer.click(target=point)
+        locator = next(request for method, request in connection.requests if method == "locatePoint")
+        assert locator["target"]["capture"] == "original"
+        assert locator["point"] == pytest.approx({
+            "x": 25 * public_size[0] / (output_size[0] - margins[0]),
+            "y": 20 * public_size[1] / (output_size[1] - margins[1]),
+        })
+        width, height = host.delivered_point(source_size)
+        computer.point((width - 0.01, height - 0.01))
+        for edge in ((width, 1), (1, height), (output_size[0] - 1, 1)):
+            with pytest.raises(ComputerUseError, match="ruler margin"):
+                computer.point(edge)
 
 
 class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
@@ -404,10 +462,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_high_detail_screenshot_fits_the_wire_budget_and_maps_the_delivered_pixels(self):
         size = (1440, 1440)
-        buffer = BytesIO()
-        with Image.frombytes("RGB", size, random.Random(42).randbytes(3 * size[0] * size[1])) as noise:
-            noise.save(buffer, format="PNG")
-        with patch(__name__ + ".encoded_image", return_value=PNG(buffer.getvalue())):
+        with patch(__name__ + ".encoded_image", return_value=encoded_image(size, noise_seed=42)):
             self.capture(size)
         result = await self.execute("state = read()\nprint_image(state.screenshot)")
         images = [block for block in result["content"] if block["type"] == "image"]
@@ -423,6 +478,35 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(actual["y"], 602 * size[1] / (height - 38))
         with self.assertRaisesRegex(ComputerUseError, "ruler margin"):
             self.store.map_parameters("click", {"x": width - 1, "y": 602})
+
+    async def test_redelivered_observation_text_matches_the_actual_png(self):
+        size = (1000, 1000)
+        with patch(__name__ + ".encoded_image", return_value=encoded_image(size, noise_seed=0)):
+            _, _, state = self.capture(size)
+        first = await self.execute("original = read()")
+        self.assertFalse(first.get("isError"))
+        saved = state.screenshot
+        self.runtime.task_namespace["filler"] = encoded_image(size, noise_seed=1)
+        result = await self.execute("print_image(filler)\nread()")
+        self.assertFalse(result.get("isError"))
+        _, desktop = (block for block in result["content"] if block["type"] == "image")
+        frame = png_size(base64.b64decode(desktop["data"]))
+        self.assertLess(frame["width"], png_size(saved)["width"])
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertIn(f"Screenshot: desktop {frame['width']}x{frame['height']}", text)
+        self.assertIs(state.screenshot, saved)
+        self.assertIn("Screenshot: desktop 1064x1038", state.text)
+
+        marked = state.with_visual(VisualIndex(frame_id="frame", elements=()), PNG(saved))
+        self.runtime.task_namespace["read_marked"] = lambda: self.runtime.executor.call(
+            observation_completed,
+            {"source": self.source, "scope": "desktop", "view": "desktop", "state": marked, "refs": [], "full": True},
+        )
+        result = await self.execute("print_image(filler)\nread_marked()")
+        self.assertFalse(result.get("isError"), [b.get("text") for b in result["content"]])
+        _, annotated = (block for block in result["content"] if block["type"] == "image")
+        frame = png_size(base64.b64decode(annotated["data"]))
+        self.assertIn(f"Screenshot: desktop {frame['width']}x{frame['height']}", result["content"][2]["text"])
 
     async def test_actual_rounded_png_dimensions_scale_each_axis_independently(self):
         _, document, state = self.capture((2301, 933))
