@@ -19,7 +19,7 @@ _OMITTED_TEXT = (
     "[... {size} characters of this earlier observation were dropped from the model's "
     "history. Read the window again if you still need it.]"
 )
-# Full accessibility trees are the other unbounded payload.  A text-only run
+# Accessibility observations are the other unbounded payload.  A text-only run
 # (actual_budget) carried 493,882 tool characters by call 93 -- 158k estimated
 # tokens with only three images, so the image cap alone would not have saved it.
 # The budget is spent newest-first: what the model is acting on stays whole, and
@@ -34,6 +34,7 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_TREE = re.compile(r"^Tree: ", re.MULTILINE)
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
 
@@ -60,11 +61,14 @@ def remember_observations(message, result):
         if block["type"] == "text":
             body = block["text"]
             end = offset + len(body)
-            if _APP_HEADER.match(body) and _FULL_TREE.search(body):
-                observations.append((offset, end, _digest(body)))
+            if _APP_HEADER.match(body) and _TREE.search(body):
+                # Diffs can be trimmed for budget, but never deduplicated as a baseline.
+                digest = _digest(body) if _FULL_TREE.search(body) else None
+                observations.append((offset, end, digest))
             offset = end + 2
-    if observations:
-        message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
+    # A matched MCP reply with no trees still has known evidence boundaries.
+    # Its receipts/errors must not fall back to whole-message truncation.
+    message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
 
 
 def _observation_history(message):
@@ -103,6 +107,8 @@ def compact_observations(messages):
             continue
         retained, replacements = [], []
         for start, end, digest in history["observations"]:
+            if digest is None:
+                continue
             if digest in full_texts:
                 header = message.content[start:end].partition("\n")[0]
                 replacements.append((start, end, header + "\n" + _OMITTED))
@@ -224,9 +230,10 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
     Screenshots are capped separately, but a window's accessibility tree is
     also large (often 40–60k characters) and a long run keeps every one of
     them.  Spending the budget newest-first keeps the observation the model is
-    acting on intact and reduces older ones to their opening lines, where the
-    window/app header still identifies the surface.  The model can always
-    re-read a surface instead of carrying it.
+    acting on intact and reduces older tree blocks (full or diff) to their
+    opening lines, where the window/app header still identifies the surface.
+    Other mapped MCP blocks retain the action evidence needed for recovery.
+    The model can always re-read a surface instead of carrying it.
     """
     indexes = [
         index
@@ -245,8 +252,8 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
             continue
         history = _observation_history(messages[index])
         if history is not None:
-            # Only the registered trees are observation payload. Outcome notes,
-            # receipts, errors, printed evidence and diffs keep their meaning.
+            # Only registered observation blocks are eligible for trimming.
+            # Outcome notes, receipts, errors and printed evidence stay intact.
             replacements = []
             for start, end, _ in history["observations"]:
                 body = content[start:end]

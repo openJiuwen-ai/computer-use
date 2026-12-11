@@ -11,7 +11,7 @@ from openjiuwen.core.foundation.tool.schema import ToolOutput
 
 from computer_use_agent import AgentConfig, ComputerUseToolkit, create_agent
 from computer_use_agent.cli.journal import Journal
-from computer_use_agent.history import compact_observations, remember_observations
+from computer_use_agent.history import MAX_TOOL_CHARS, compact_observations, remember_observations
 
 from .conftest import answer, tool_call
 
@@ -122,3 +122,56 @@ def test_error_conversion_keeps_structured_results(monkeypatch, tmp_path, payloa
     assert json.loads(output.data["content"]) == payload
     assert output.data["mcp_result"] == raw.model_dump(mode="json", by_alias=True, exclude_none=True)
     assert converted.data == payload
+
+
+def test_default_text_budget_keeps_diff_only_failure_evidence_in_model_request(model_server, tmp_path):
+    delta = _tree(0, "diff", "~1 text field: Previous change\n" * 6000)
+    assert len(delta) > MAX_TOOL_CHARS
+    receipt = "Action [dispatched]: #1 click"
+    error = "ComputerUseError: observation failed after dispatch\nEffect: possible"
+    latest = _tree(0, "diff", "~1 text field: Latest change")
+    results = [
+        CallToolResult(
+            isError=True,
+            content=[TextContent(type="text", text=text) for text in (delta, receipt, error)],
+            _meta={
+                "computer-use": {
+                    "progress": {
+                        "executionId": 1,
+                        "completion": "finished",
+                        "isError": True,
+                        "failure": {"effect": "possible"},
+                    },
+                },
+            },
+        ),
+        CallToolResult(content=[TextContent(type="text", text=latest)]),
+    ]
+    raw_results = [result.model_dump(mode="json", by_alias=True, exclude_none=True) for result in results]
+    server = model_server([tool_call("first"), tool_call("second"), answer("Observed")])
+    journal = Journal(tmp_path / "journal")
+
+    async def run():
+        async with create_agent(
+            server.model(),
+            config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
+            on_event=journal.record,
+        ) as agent:
+            agent.toolkit.connection.call = AsyncMock(side_effect=results)
+            await agent.invoke({"query": "Inspect the affected window before deciding whether to retry."})
+
+    try:
+        asyncio.run(run())
+    finally:
+        journal.close()
+    replies = [message["content"] for message in server.requests[-1]["messages"] if message["role"] == "tool"]
+    assert len(replies) == 2
+    assert len(replies[0]) < len(delta)
+    assert "dropped from the model's history" in replies[0]
+    assert "Tree: diff" in replies[0]
+    for evidence in (receipt, error, "OUTCOME: unconfirmed", "Observe the affected state before retrying"):
+        assert evidence in replies[0]
+    assert replies[1] == latest
+    events = [json.loads(line) for line in (journal.directory / "events.jsonl").read_text().splitlines()]
+    assert [event["data"]["result"] for event in events if event["kind"] == "tool_result"] == raw_results
+    assert [result.model_dump(mode="json", by_alias=True, exclude_none=True) for result in results] == raw_results
