@@ -20,7 +20,7 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 </div>
 
-## Jiuwen-CUA
+## Introduction
 
 模型决定下一步，**操控引擎把它落实为桌面操作。**
 
@@ -30,51 +30,30 @@ openJiuwen 的跨平台桌面好帮手。<br>
 
 **确认。** 保留动作回执，再读取一次界面。输入已经派发、任务已经完成，是两件事。
 
-```python
-app = computer.app(app_id)
-print(app.read().text)
-result = app.element(element_ref).click()
-print(result.status)
-print(app.read().text)
-```
-
-这里的 `computer` 是已打开的会话，`app_id` 是 `computer.list_apps()` 返回条目的整数 `id`，`element_ref` 是已展示观察中的整数编号。调用同步返回。
-
-<details>
-<summary><strong>运行完整 Python 示例</strong></summary>
-
-完成下方安装后，保存为 `try_desktop.py`，运行 `uv run --python 3.12 --no-sync python try_desktop.py`。从打印的观察中选择应用和控件。
-
-```python
-from computer_use import Computer
-
-with Computer() as computer:
-    for item in computer.list_apps():
-        print(item.id, item.display_name)
-
-    app = computer.app(int(input("App ID: ")))
-    print(app.read().text)
-
-    target = int(input("Element ref: "))
-    result = app.element(target).click()
-    print(result.status)
-    print(app.read().text)
-```
-
-需要截图时使用 `app.read(view="both")`；MCP 会把文字、图片和动作回执交给 Agent。游戏与自绘画布可结合[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
-
-</details>
-
-## 特性树
-
-- [ ] TODO：补充特性树。
-
 ## 开始使用
+
+### 交给 Agent
+
+将对应文案发送给能修改项目代码、执行命令的编程 Agent：
+
+**通过 MCP 接入：**
+
+```text
+请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/mcp.md，按文档从源码构建安装 Computer Use，通过 MCP 接入我正在使用的 Agent 并验证接入。
+```
+
+**接入 DeepAgent：**
+
+```text
+请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.md，按文档从源码构建安装 Computer Use，将 Computer Use DeepAgent 接入当前项目并验证接入。
+```
+
+### 自己接入
 
 | 你已有… | 接入方式 | 从这里开始 |
 | :--- | :--- | :--- |
 | 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
-| Python 代码 | **SDK** | 上方示例 · [完整接口](computer_use_engine/__init__.pyi) |
+| Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
 | openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
 
 **从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
@@ -127,6 +106,31 @@ ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3
 
 </details>
 
+<details>
+<summary><strong>运行完整 Python 示例</strong></summary>
+
+完成上方安装后，保存为 `try_desktop.py`，运行 `uv run --python 3.12 --no-sync python try_desktop.py`。从打印的观察中选择应用和控件。
+
+```python
+from computer_use import Computer
+
+with Computer() as computer:
+    for item in computer.list_apps():
+        print(item.id, item.display_name)
+
+    app = computer.app(int(input("App ID: ")))
+    print(app.read().text)
+
+    target = int(input("Element ref: "))
+    result = app.element(target).click()
+    print(result.status)
+    print(app.read().text)
+```
+
+需要截图时使用 `app.read(view="both")`；MCP 会把文字、图片和动作回执交给 Agent。游戏与自绘画布可结合[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
+
+</details>
+
 ## 源码导览
 
 MCP 和 DeepAgent 把 Agent 接到 ComputerUseEngine，Python 可以直接调用。原生驱动将操作送入 macOS、Windows 和 Linux。
@@ -149,6 +153,10 @@ MCP 和 DeepAgent 把 Agent 接到 ComputerUseEngine，Python 可以直接调用
 MCP 默认返回文字差异，减少重复上下文。在会话中调用 `computer.document("compile")`，可以了解如何发现、编写与验证可复用的应用方法。操作日志保存在 `~/.computer-use/logs`。
 
 [构建与安装](docs/build-from-source.md) · [MCP 指南](docs/mcp.md) · [DeepAgent 指南](docs/deepagent.md) · [开发打包](PACKAGING.md)
+
+## 特性树
+
+- [ ] TODO：补充特性树。
 
 ## 参与贡献
 

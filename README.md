@@ -20,7 +20,7 @@ Read the screen. Use the app. Check the result.
 
 </div>
 
-## Jiuwen-CUA
+## Introduction
 
 Your model chooses the next move. **The control engine carries it out on the desktop.**
 
@@ -30,51 +30,30 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 **Check.** Keep the action receipt, then read the interface again. Input being dispatched and a task being complete are different things.
 
-```python
-app = computer.app(app_id)
-print(app.read().text)
-result = app.element(element_ref).click()
-print(result.status)
-print(app.read().text)
-```
-
-Here, `computer` is an open session, `app_id` is the integer `id` of an entry from `computer.list_apps()`, and `element_ref` is an integer reference from the displayed observation. Calls return synchronously.
-
-<details>
-<summary><strong>Run the complete Python example</strong></summary>
-
-After installing below, save this as `try_desktop.py` and run `uv run --python 3.12 --no-sync python try_desktop.py`. Choose an app and a control from the printed observations.
-
-```python
-from computer_use import Computer
-
-with Computer() as computer:
-    for item in computer.list_apps():
-        print(item.id, item.display_name)
-
-    app = computer.app(int(input("App ID: ")))
-    print(app.read().text)
-
-    target = int(input("Element ref: "))
-    result = app.element(target).click()
-    print(result.status)
-    print(app.read().text)
-```
-
-For screenshots, use `app.read(view="both")`. MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
-
-</details>
-
-## Feature tree
-
-- [ ] TODO: Add the feature tree.
-
 ## Get started
+
+### For your agent
+
+Send the appropriate prompt to a coding agent that can edit your project and run commands:
+
+**Connect over MCP:**
+
+```text
+Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/mcp.en.md, follow its instructions to build and install Computer Use from source, connect it to the agent I am using over MCP, and verify the integration.
+```
+
+**Integrate DeepAgent:**
+
+```text
+Read https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.en.md, follow its instructions to build and install Computer Use from source, integrate Computer Use DeepAgent into this project, and verify the integration.
+```
+
+### For you
 
 | Bring your… | Use | Start here |
 | :--- | :--- | :--- |
 | MCP-compatible agent | **MCP** | [Connect desktop tools](docs/mcp.en.md#3-connect-your-agent) |
-| Python code | **SDK** | The example above; [full reference](computer_use_engine/__init__.pyi) |
+| Python code | **SDK** | The complete example below; [full reference](computer_use_engine/__init__.pyi) |
 | openJiuwen application | **DeepAgent** | [Integrate with your app](docs/deepagent.en.md) |
 
 **Start with MCP.** Run it on the computer you want to operate, with a logged-in, unlocked graphical desktop. Prepare your platform's toolchain and dependencies with the [build guide](docs/build-from-source.en.md), then:
@@ -127,6 +106,31 @@ ComputerUseEngine and MCP support standard CPython 3.11–3.15; DeepAgent suppor
 
 </details>
 
+<details>
+<summary><strong>Run the complete Python example</strong></summary>
+
+After installing above, save this as `try_desktop.py` and run `uv run --python 3.12 --no-sync python try_desktop.py`. Choose an app and a control from the printed observations.
+
+```python
+from computer_use import Computer
+
+with Computer() as computer:
+    for item in computer.list_apps():
+        print(item.id, item.display_name)
+
+    app = computer.app(int(input("App ID: ")))
+    print(app.read().text)
+
+    target = int(input("Element ref: "))
+    result = app.element(target).click()
+    print(result.status)
+    print(app.read().text)
+```
+
+For screenshots, use `app.read(view="both")`. MCP delivers text, images, and action receipts to the agent. Games and custom-drawn canvases can use [screenshot coordinates and global input](docs/mcp.en.md#4-interface-reference).
+
+</details>
+
 ## Inside Computer Use
 
 MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it directly. Native drivers carry the operation into macOS, Windows, and Linux.
@@ -149,6 +153,10 @@ MCP and DeepAgent connect your agent to ComputerUseEngine. Python can call it di
 MCP returns text diffs by default to reduce repeated context. To discover, write, and verify reusable application methods, call `computer.document("compile")`. Operation logs are kept in `~/.computer-use/logs`.
 
 [Build & install](docs/build-from-source.en.md) · [MCP guide](docs/mcp.en.md) · [DeepAgent guide](docs/deepagent.en.md) · [Packaging](PACKAGING.md)
+
+## Feature tree
+
+- [ ] TODO: Add the feature tree.
 
 ## Contributing
 
