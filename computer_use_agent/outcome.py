@@ -105,15 +105,23 @@ def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
     return any(str(item.get("status") or "") in ("dispatched", "verified") for item in _receipts(progress))
 
 
+def _write_signal(text: str) -> bool:
+    """Whether the text carries an error, effect, receipt, or refused-input marker."""
+    return any((
+        "ComputerUseError" in text,
+        _EFFECT.search(text),
+        _RECEIPT.search(text),
+        _NOT_SENT.search(text),
+    ))
+
+
 def _write_failure(progress: Mapping[str, Any] | None, error: Any, text: str) -> bool:
     failure = progress.get("failure") if isinstance(progress, Mapping) else None
     if isinstance(failure, Mapping) and failure:
         return True
     if isinstance(error, str) and error.strip():
         return True
-    if "ComputerUseError" in text or _EFFECT.search(text) or _RECEIPT.search(text) or _NOT_SENT.search(text):
-        return True
-    return False
+    return _write_signal(text)
 
 
 def effect_of(text: str) -> str | None:
@@ -150,12 +158,7 @@ def unowned_input(text: str, *, write_context: bool = False) -> bool:
         return False
     if not write_context:
         return True
-    return bool(
-        "ComputerUseError" in text
-        or _EFFECT.search(text)
-        or _RECEIPT.search(text)
-        or _NOT_SENT.search(text)
-    )
+    return _write_signal(text)
 
 
 def unsent_input(text: str) -> bool:
@@ -171,13 +174,7 @@ def annotate(text: str, *, write_context: bool = False, prior_dispatch: bool = F
             return text
         return marker + text
     if unowned_input(text, write_context=write_context):
-        if write_context and not (
-            _SCOPE.search(text)
-            or "ComputerUseError" in text
-            or _EFFECT.search(text)
-            or _RECEIPT.search(text)
-            or _NOT_SENT.search(text)
-        ):
+        if write_context and not _SCOPE.search(text) and not _write_signal(text):
             return text
         return text if text.startswith(SCOPE_MARKER) else SCOPE_MARKER + text
     if effect_of(text) != _UNCONFIRMED:
