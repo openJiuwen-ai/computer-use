@@ -385,9 +385,14 @@ def test_page_preparation_keeps_partial_effects_and_never_replays_or_clicks_repl
     state.provider_overrides["Selection", "select_child", "tabs"] = select
     assert run() is not None
     assert state.selection_calls == [("tabs", 1)]
-    assert state.scroll_calls == state.events == []
+    assert state.scroll_calls == ([("A", (6,))] if effect in ("no_selection", "rejected") else [])
+    assert state.events == []
     assert state.receipt["dispatch"] == "notDispatched"
-    preparation = state.receipt["click"]["preparationEvidence"][0]
+    evidence = state.receipt["click"]["preparationEvidence"]
+    if state.scroll_calls:
+        assert len(evidence) == 2
+        assert evidence[1]["dispatch"] == "dispatched" and evidence[1]["continuation"] == "observe"
+    preparation = evidence[0]
     assert preparation["dispatch"] == ("unknown" if effect == "lost_reply" else "dispatched")
     assert preparation["effect"] == "contentPossible"
     if effect != "covered":
@@ -413,6 +418,57 @@ def test_page_selection_can_be_followed_by_original_target_scrolling(click):
     assert run() is None
     assert state.selection_calls == [("tabs", 1)] and state.scroll_calls == [("A", (6,))]
     assert len([p for p in state.receipt["click"]["preparationEvidence"] if p["effect"] == "contentPossible"]) == 2
+
+
+@pytest.mark.parametrize("selection", ["rejected", "no_progress", "visible_after_rejection"])
+def test_unconfirmed_page_selection_keeps_original_target_scroll_and_click_route(click, selection):
+    state, run = click
+    unselected_page_scene(state)
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        if selection == "visible_after_rejection":
+            state.selected_page, state.showing = "page", True
+            state.bounds.x = 100
+        return selection == "no_progress"
+
+    def scroll():
+        state.selected_page, state.showing = "page", True
+        state.bounds.x = 100
+        return True
+
+    state.provider_overrides["Selection", "select_child", "tabs"] = select
+    state.on_scroll = scroll
+    assert run() is None
+    assert state.selection_calls == [("tabs", 1)]
+    assert state.scroll_calls == ([] if selection == "visible_after_rejection" else [("A", (6,))])
+    assert state.events == [("move", (150, 10)), ("down", "w", "A"), ("up", "w", "A")]
+    preparation = state.receipt["click"]["preparationEvidence"]
+    assert preparation[0]["dispatch"] == "dispatched"
+    assert preparation[0]["effect"] == "contentPossible"
+    assert preparation[0]["wait"] == ("exhausted" if selection == "no_progress" else "unavailable")
+    assert "originalTargetPageProgress=confirmed" not in preparation[0]["observations"]
+    assert "originalTargetViewportProgress=confirmed" in preparation[0]["observations"]
+    assert preparation[0]["continuation"] == "withinScope"
+    if state.scroll_calls:
+        assert preparation[1]["dispatch"] == "dispatched" and preparation[1]["wait"] == "satisfied"
+
+
+def test_rejected_page_selection_rechecks_original_binding_before_scroll(click):
+    state, run = click
+    unselected_page_scene(state)
+
+    def select(index):
+        state.selection_calls.append(("tabs", index))
+        state.target_exists = False
+        return False
+
+    state.provider_overrides["Selection", "select_child", "tabs"] = select
+    assert run() == "stale_target"
+    assert state.selection_calls == [("tabs", 1)]
+    assert state.scroll_calls == state.events == []
+    preparation = state.receipt["click"]["preparationEvidence"][0]
+    assert preparation["dispatch"] == "dispatched" and preparation["continuation"] == "observe"
 
 
 def test_page_selection_waits_for_layout_before_declining_or_scrolling(click):

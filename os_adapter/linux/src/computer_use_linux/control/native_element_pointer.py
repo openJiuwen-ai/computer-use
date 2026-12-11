@@ -522,13 +522,11 @@ class NativeElementPointer(NativePointer):
         return row
 
     def _select_enclosing_page(self, operation, contract, page, ctx, evidence):
+        """Try page preparation once; a declined route does not rule out scrolling."""
         container, branch = page
         key = ("selectPage", self.ax.native_key(container), self.ax.native_key(branch))
-        require(
-            key not in operation.background_unavailable,
-            "The page selection was already attempted.",
-            "input_unavailable",
-        )
+        if key in operation.background_unavailable:
+            return False  # This route is spent; the original target may still scroll into view.
         # Reuse the retained target's scope proof with the exact page as an
         # additional ancestor. An index or a replacement page is not identity.
         ref = self.store.keep(contract["target"]["surface"], branch)
@@ -536,7 +534,7 @@ class NativeElementPointer(NativePointer):
         index = self._page_index(container, branch, ctx)
         require(index is not None, "The enclosing page left its selection container.", "stale_target")
         if self.target.call("Selection", "is_child_selected", container, index):
-            return
+            return True
         index = self._page_index(container, branch, ctx)
         require(index is not None, "The enclosing page changed before selection.", "stale_target")
         ctx.sent()
@@ -546,7 +544,9 @@ class NativeElementPointer(NativePointer):
         )
         accepted = self.target.call("Selection", "select_child", container, index)
         row["dispatch"] = "dispatched"
-        require(accepted, "The provider did not confirm selecting the enclosing page.", "input_unavailable")
+        if not accepted:
+            row["observations"].append("The provider did not confirm selecting the enclosing page.")
+            return False
         until = min(ctx.deadline, time.monotonic() + 0.2)
         while True:
             self._bound_target(contract, ctx)
@@ -555,11 +555,12 @@ class NativeElementPointer(NativePointer):
             if self.target.call("Selection", "is_child_selected", container, index):
                 row["wait"] = "satisfied"
                 row["observations"].append("originalTargetPageProgress=confirmed")
-                return
+                return True
             remaining = until - time.monotonic()
             if remaining <= 0:
                 row["wait"] = "exhausted"
-                raise Failure("The enclosing page did not become selected.", "input_unavailable")
+                row["observations"].append("The enclosing page did not become selected.")
+                return False
             ctx.pause(min(remaining, 0.02))
 
     def _wait_visible(self, contract, ctx):
@@ -576,15 +577,16 @@ class NativeElementPointer(NativePointer):
         if read.states.contains(self.ax.atspi.StateType.SHOWING):
             return  # The original target became visible after the offer.
         first_row = len(evidence)
+        page_selected = False
         for _ in range(64):
             page = self._unselected_page(read, ctx) if self._needs_reveal(read) else None
             if page is None:
                 break
-            self._select_enclosing_page(operation, contract, page, ctx, evidence)
+            page_selected = self._select_enclosing_page(operation, contract, page, ctx, evidence)
             read = self._bound_target(contract, ctx)
-            if read.states.contains(self.ax.atspi.StateType.SHOWING):
+            if read.states.contains(self.ax.atspi.StateType.SHOWING) or not page_selected:
                 break
-        if len(evidence) > first_row and not read.states.contains(self.ax.atspi.StateType.SHOWING):
+        if page_selected and not read.states.contains(self.ax.atspi.StateType.SHOWING):
             # A successful page-selection reply can precede its layout/state
             # notification. Give it the same bounded visibility wait as scroll.
             read = self._wait_visible(contract, ctx)
@@ -611,8 +613,9 @@ class NativeElementPointer(NativePointer):
             if not read.states.contains(self.ax.atspi.StateType.SHOWING):
                 row["wait"] = "exhausted"
                 raise Failure("The original element did not become visible after scrolling.", "input_unavailable")
+            row["wait"] = "satisfied"
         for row in evidence[first_row:]:
-            row.update(continuation="withinScope", wait="satisfied")
+            row["continuation"] = "withinScope"
             row["observations"].append("originalTargetViewportProgress=confirmed")
 
     def inspect(self, operation, target, within, ctx, selection=None):
