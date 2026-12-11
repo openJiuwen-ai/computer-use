@@ -50,7 +50,7 @@ from . import parameters
 from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
-from .targets import Target, as_target, image_target, retained_window_ref, target_request
+from .targets import Target, as_target, check_previewed_click, image_target, retained_window_ref, target_request
 from .visual import VisualElement
 
 _DRAG_STATE_TIMEOUT_SECONDS = 2
@@ -230,6 +230,8 @@ class Computer:
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
+        if isinstance(point, Target):
+            check_previewed_click(point)
         return self._global_input("click", parameters.click(options), (point,))
 
     @synchronous
@@ -709,8 +711,8 @@ class App:
             self._visual_frame = ""
             self._visual_window = window
             return result.with_visual(index, None)
-        # MCP may bind a resized presentation image; only the retained source
-        # PNG carries capture metadata for OCR evidence and coordinate mapping.
+        # OCR rectangles use native capture pixels. Apply the presentation map
+        # when drawing them on a resized or framed screenshot.
         screenshot = getattr(result, "source_screenshot", None) or result.screenshot
         if screenshot is None:
             return result
@@ -742,9 +744,12 @@ class App:
         self._visual = index
         self._visual_frame = index.frame_id
         self._visual_window = window
-        coordinates = None
+        from computer_use.session.observation import observation_presentation
+
+        presentation = observation_presentation(result)
+        coordinates = presentation.coordinates if presentation is not None else None
         state = getattr(self._controller, "state", None)
-        if state is not None:
+        if coordinates is None and state is not None:
             try:
                 coordinates = state(self).delivered_coordinates
             except Exception:  # noqa: BLE001 - a display mapping is optional presentation evidence
@@ -861,6 +866,7 @@ class App:
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
+            check_previewed_click(at)
             return self._point_action(at, "click", click, window=window)
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))

@@ -85,7 +85,8 @@ class DesktopStore:
             self.target(True, current=False)
             state = self._view
         coordinates = delivery["coordinates"] if delivery is not None else None
-        return state, self._check_point(state, coordinates, x, y)
+        mapped = self.map_point(state["observation"]["displays"], coordinates, x, y)
+        return state, mapped, coordinates
 
     def map_parameters(self, operation, parameters, *, current=True):
         self.target(True, current=current)
@@ -128,10 +129,11 @@ class DesktopStore:
     def check_coordinates(self, x, y, *, current=True):
         self.target(True, current=current)
         coordinates = self._delivered.get("coordinates") if self._delivered is not None else None
-        self._check_point(self._view, coordinates, x, y)
+        self.map_point(self._view["observation"]["displays"], coordinates, x, y)
 
     @staticmethod
-    def _check_point(state, coordinates, x, y):
+    def map_point(displays, coordinates, x, y):
+        """Resolve a point against the display layout captured with its source pixels."""
         if coordinates is not None:
             x, y = coordinates.source_point((x, y))
         invalid_x = True if not finite(x) or not finite(y) or x < 0 or y < 0 else False
@@ -146,7 +148,7 @@ class DesktopStore:
                 ):
                     yield d
 
-        matches = list(_iter_d(iter(state["observation"]["displays"])))
+        matches = list(_iter_d(iter(displays)))
         if len(matches) != 1 or not matches[0]["captured"]:
             raise local_failure(
                 "coordinates are outside a captured display or in a display gap/overlap",

@@ -52,8 +52,8 @@ async def test_stdio_image_captions_reflect_global_input_permission(tmp_path, al
     text = [block.text for block in result.content if block.type == "text" and block.text.startswith("Image ")]
     assert len(captions) == len(text) == 2
     for desktop, window in (captions, text):
-        assert "Image: desktop 80x60 px" in desktop
-        assert "80x60 px" in window
+        assert "Image: desktop 144x98 px" in desktop
+        assert "144x98 px" in window
         assert "Image point: p = computer.point((x, y))" in desktop
         assert ("Global click: computer.click(target=p)" in desktop) is allowed
         assert "Window reference: 9" in window

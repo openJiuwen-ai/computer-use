@@ -30,12 +30,17 @@ from .baseline_store import DeliveredBaselineStore
 
 
 class OutputBuffer:
+    BYTE_LIMIT = 8 * 1024 * 1024
     TEXT_LIMIT = 256 * 1024
 
     def __init__(self):
         self.content = []
         self._bytes = self._text_bytes = 0
         self._merge_text = False
+
+    @property
+    def remaining_bytes(self):
+        return self.BYTE_LIMIT - self._bytes
 
     @property
     def remaining_text_bytes(self):
@@ -47,7 +52,7 @@ class OutputBuffer:
             merge_text and self._merge_text and last is not None and last["type"] == "text" and block["type"] == "text"
         )
         size = len(utf8(dumps(block["text"] if append else block)))
-        if self._bytes + size > 8 * 1024 * 1024 or not append and len(self.content) >= 128:
+        if self._bytes + size > self.BYTE_LIMIT or not append and len(self.content) >= 128:
             raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this block was omitted.")
         text_bytes = len(utf8(block["text"])) + (1 if append else 0) if block["type"] == "text" else 0
         if text_bytes > self.remaining_text_bytes:

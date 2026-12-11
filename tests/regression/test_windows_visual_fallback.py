@@ -60,8 +60,11 @@ def test_failed_window_capture_delivers_independent_desktop_pixels(platform, vie
 
     if platform == "windows" and view == "both":
         controller.desktop_reader.read.assert_awaited_once()
-        assert observation.screenshot is screenshot
-        assert "Screenshot: desktop 20x10" in observation.text
+        assert observation.source_screenshot is screenshot
+        with Image.open(BytesIO(observation.screenshot)) as frame, Image.open(BytesIO(screenshot)) as original:
+            assert frame.size == (original.width + 64, original.height + 38)
+            assert frame.crop((0, 0, *original.size)).tobytes() == original.convert("RGBA").tobytes()
+        assert "Screenshot: desktop 84x48" in observation.text
         assert "Screenshot: unavailable." not in observation.text
         assert "window geometry unavailable" in observation.text
         assert controller.desktop.target(coordinates=True) == "desktop-capture"

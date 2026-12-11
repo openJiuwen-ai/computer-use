@@ -6,6 +6,7 @@ import hashlib
 import weakref
 
 from computer_use.identity import WeakIdentityMap
+from computer_use.protocol.captures import bind_capture_metadata
 from computer_use.protocol.png import PNG
 
 
@@ -20,6 +21,7 @@ class PresentationImages:
         """Return the actual output pixels while retaining the original delivery."""
         delivery = prepared[1]
         png = PNG(delivery.png)
+        bind_capture_metadata(png, delivery.source)
         self._images.set(png, {"prepared": prepared, "fingerprint": hashlib.sha256(png).digest()})
         png._bytes_copied = self._bytes_copied  # pylint: disable=protected-access
         width, height = delivery.coordinates.delivered_size
