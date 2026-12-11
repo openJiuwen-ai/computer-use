@@ -9,6 +9,15 @@ and every one of them was a task that had been progressing normally: 103s into
 a multi-role order flow, 271s into a route plan, 355s after selecting a cover
 image.  A retry costs seconds; restarting the task costs the whole budget.
 
+This wrapper only retries **transport** failures (connection reset, connect
+errors, and the SDK names in ``_TRANSIENT_NAMES``).  It does **not** retry
+first-chunk / idle timeouts (``ReadTimeout``, ``APITimeoutError``, …) or HTTP
+status errors (429 / 5xx): those are handled elsewhere by raising
+``stream_first_chunk_timeout`` (see ``cli/config.py``) so a slow first token
+gets more wall time, not a second full wait.  Retrying a 300s empty wait would
+burn the task budget on a likely-dead endpoint; retrying 429 without
+``Retry-After`` can amplify load.
+
 Retrying is only safe while the model has not spoken yet.  Once a chunk has
 reached the consumer, a second attempt would duplicate its output, so the
 wrapper re-raises instead.

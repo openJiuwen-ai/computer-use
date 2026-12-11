@@ -46,6 +46,12 @@ def test_transient_detection():
     outer = RuntimeError("openAI API async stream error")
     outer.__cause__ = APIConnectionError("Connection error.")
     assert is_transient(outer)
+    # First-chunk / idle timeouts are not transport retries: the client raises
+    # the wait ceiling instead (stream_first_chunk_timeout), so a dead endpoint
+    # fails once instead of burning another full wait.
+    assert not is_transient(type("ReadTimeout", (Exception,), {})("timed out"))
+    assert not is_transient(type("APITimeoutError", (Exception,), {})("request timed out"))
+    assert not is_transient(type("APIStatusError", (Exception,), {})("429"))
 
 
 def test_retries_until_the_first_chunk_arrives():

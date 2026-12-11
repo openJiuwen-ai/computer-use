@@ -201,10 +201,14 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
         if index == latest or kept + len(content) <= budget:
             kept += len(content)
             continue
-        note = _OMITTED_TEXT.format(size=len(content) - head)
-        messages[index] = messages[index].model_copy(
-            update={"content": content[:head] + note}
-        )
-        kept += head + len(note)
+        # A short receipt is already under the head; replacing it with
+        # head+note would grow the payload and could report a negative drop.
+        note = _OMITTED_TEXT.format(size=max(0, len(content) - head))
+        trimmed = content[:head] + note
+        if len(content) <= head or len(trimmed) >= len(content):
+            kept += len(content)
+            continue
+        messages[index] = messages[index].model_copy(update={"content": trimmed})
+        kept += len(trimmed)
         changed = True
     return changed

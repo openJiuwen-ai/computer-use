@@ -61,3 +61,27 @@ def test_budget_is_respected_for_the_older_replies():
     trim_tool_text(messages)
     older = sum(len(message.content) for message in messages[:-1])
     assert older <= MAX_TOOL_CHARS
+
+
+def test_short_receipts_are_not_expanded_when_budget_is_already_spent():
+    # After keeping the latest reply and trimming an older tree, a short receipt
+    # must stay as-is (replacing it with head+note used to grow it and report a
+    # negative drop).
+    short = "Action [dispatched]\nEffect: possible"
+    long_body = "App: \"OpenNote\"\nTree: full\n" + ("line\n" * 20_000)
+    messages = [_tool(short), _tool(long_body), _tool("y" * 90_000)]
+    assert trim_tool_text(messages, budget=150_000) is True
+    assert messages[0].content == short
+    assert "dropped from the model's history" not in messages[0].content
+    assert len(messages[1].content) < len(long_body)
+    assert messages[-1].content == "y" * 90_000
+
+
+def test_trim_only_replaces_when_it_shrinks_the_message():
+    body = "App: \"Note\"\n" + ("line\n" * 20_000)
+    messages = [_tool(body), _tool("z" * 90_000)]
+    assert trim_tool_text(messages, budget=100_000, head=TOOL_TEXT_HEAD) is True
+    assert len(messages[0].content) < len(body)
+    assert "dropped from the model's history" in messages[0].content
+    dropped = int(messages[0].content.split("characters", 1)[0].rsplit(None, 1)[-1])
+    assert dropped > 0
