@@ -14,7 +14,11 @@ from computer_use.interaction.query.instances.scope import (
     member_target,
     refresh,
 )
-from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.components.support import (
+    ObservationGap,
+    expired_image_trees,
+    retain_expired_image_trees,
+)
 from computer_use.interaction.read.limits import DEFAULT_WINDOW_MAX_NODES
 from computer_use.interaction.records import instance_state, window_anchor
 from computer_use.native.preview import follow_window_preview
@@ -353,16 +357,21 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             if item is None or WindowIdentity.of(item) != identity:
                 continue
         if part is None:
-            part = await reader.member(
-                ui,
-                item,
-                member_view,
-                max_nodes=DEFAULT_WINDOW_MAX_NODES
-                if not parts or recollecting or identity == plan.menu_origin
-                else 200,
-                component_budget_ms=2000 if related is not None else None,
-                **source.member_options(controller, ui, request, item, member_view, recollecting),
-            )
+            try:
+                part = await reader.member(
+                    ui,
+                    item,
+                    member_view,
+                    max_nodes=DEFAULT_WINDOW_MAX_NODES
+                    if not parts or recollecting or identity == plan.menu_origin
+                    else 200,
+                    component_budget_ms=2000 if related is not None else None,
+                    **source.member_options(controller, ui, request, item, member_view, recollecting),
+                )
+            except (ComputerUseError, TimeoutError) as error:
+                if expired_image_trees(error) is not None:
+                    retain_expired_image_trees(error, (part.tree for part in parts if part.tree is not None))
+                raise
         part = merge_member_capture(
             parts, part, recollecting=recollecting,
             upgraded_tree=identity in plan.tree_upgrades and "tree" in components(member_view),

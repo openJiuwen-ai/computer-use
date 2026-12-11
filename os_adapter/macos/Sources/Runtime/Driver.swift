@@ -165,7 +165,7 @@ import CoreGraphics
                                 "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
-                                "nativeApplicationLifetime", "nativeWindowCatalogue",
+                                "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
                                 "nativeVisualText",

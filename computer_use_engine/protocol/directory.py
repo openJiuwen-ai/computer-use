@@ -18,6 +18,7 @@ _application = obj(
         identifier=string().nullable(),
         aliases=array(identity, max=16).optional(),
         matchKeys=array(identity, max=64).optional(),
+        windowSummary=obj({"count": count, "titles": array(identity, max=2)}).optional(),
         windows=array(obj(dict(selector=identity, window=identity)), max=512).optional(),
     )
 )
@@ -229,6 +230,9 @@ def decode_directory(value):
             if not running_windows or len(native_names) != len(named) or not named.issubset(native_candidates):
                 raise ValueError("protocol: invalid Win32 process name catalogue")
         for item in result["applications"]:
+            summary = item.get("windowSummary")
+            if summary is not None and (not item["isRunning"] or len(summary["titles"]) > summary["count"]):
+                raise ValueError("protocol: invalid visible window summary")
             keys = item.get("matchKeys", [])
             if len(set(keys)) != len(keys):
                 raise ValueError("protocol: duplicate application match key")

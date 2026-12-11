@@ -29,15 +29,32 @@ import AppKit
         return instances.id(for: app)
     }
 
-    func nativeApplications(path: URL? = nil, continuing: () -> Bool) -> [[String: Any]] {
-        let active = running.compactMap { app -> ApplicationCatalog.Running? in
+    func nativeApplications(path: URL? = nil, windowSummary: Bool = false, continuing: () -> Bool) -> [[String: Any]] {
+        let runningApps = running
+        var summaries: [NSRunningApplication: [NativeWindows.Window]]?
+        if windowSummary, let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                                kCGNullWindowID) as? [[String: Any]] {
+            let windows = NativeWindows.catalogue(raw.filter { !AgentPointer.isDecoration($0) })
+            summaries = Dictionary(grouping: windows, by: \.application)
+        }
+        var byID = [String: [String: Any]]()
+        let active = runningApps.compactMap { app -> ApplicationCatalog.Running? in
             guard let id = selector(for: app) else { return nil }
+            if let summaries {
+                let owned = summaries[app] ?? []
+                byID[id] = ["count": owned.count, "titles": Array(owned.lazy.compactMap { $0.mapping.title }
+                    .filter { !$0.isEmpty }.prefix(2).map { String($0.prefix(512)) })]
+            }
             return ApplicationCatalog.Running(
                 id: id, url: app.bundleURL, identifier: app.bundleIdentifier, name: app.localizedName,
                 regularUI: app.activationPolicy == .regular)
         }
         return ApplicationCatalog.list(roots: applicationRoots, running: active, path: path, continuing: continuing)
-            .map(\.nativeJSON)
+            .map { entry in
+                var row = entry.nativeJSON
+                row["windowSummary"] = byID[entry.id]
+                return row
+            }
     }
 
     func nativeEntry(for app: NSRunningApplication) -> [String: Any]? {

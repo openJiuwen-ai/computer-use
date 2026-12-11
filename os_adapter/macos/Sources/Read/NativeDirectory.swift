@@ -809,7 +809,9 @@ import ApplicationServices
             (path, installation, echo) = (original.url, original, ["installation": id])
         }
         var limited = false
-        let entries = state.discovery.nativeApplications(path: path) {
+        let includeSummary: Bool
+        if case .all(_, windowSummary: true) = scope { includeSummary = true } else { includeSummary = false }
+        let entries = state.discovery.nativeApplications(path: path, windowSummary: includeSummary) {
             let allowed = !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline
             if !allowed { limited = true }
             return allowed
@@ -820,7 +822,7 @@ import ApplicationServices
         if limited { reasons.append("application catalogue time budget; installed entries may be missing") }
         if entries.count > 4096 { reasons.append("application catalogue entry limit") }
         var value = result("applications", began: began, reasons: reasons).merging(echo) { current, _ in current }
-        if case .all(includeEnded: true) = scope {
+        if case .all(includeEnded: true, _) = scope {
             value["endedApplications"] = state.discovery.endedApplicationIDs
         }
         // A retained installation scope is observation-only after a launch

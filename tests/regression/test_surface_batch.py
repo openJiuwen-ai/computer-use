@@ -28,7 +28,8 @@ class DirectoryFixture:
         self.stop_reasons = []
         self.failure = None
 
-    async def applications(self, *, include_ended=False):
+    async def applications(self, *, include_ended=False, window_summary=False):
+        assert include_ended and window_summary
         self.calls.append(dict(kind="applications"))
         if self.failure is not None:
             raise self.failure
