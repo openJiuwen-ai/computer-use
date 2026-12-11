@@ -45,11 +45,11 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
 
         async def spawn(*args, **kwargs):
             runtime = next(
-                (i for i in range(len(args) - 1) if args[i : i + 2] == ("-m", "computer_use_mcp.runtime")),
+                (i for i in range(len(args) - 1) if args[i:i + 2] == ("-m", "computer_use_mcp.runtime")),
                 None,
             )
             if runtime is not None and os.environ.get("MCP_FIXTURE_FAULT"):
-                args = (*args[:runtime], str(FIXTURE), "--worker", *args[runtime + 2 :])
+                args = (*args[:runtime], str(FIXTURE), "--worker", *args[runtime + 2:])
             child = await original(*args, **kwargs)
             self.children.append(child)
             return child
@@ -90,7 +90,9 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.isError)
         (content,) = result.content
-        self.assertEqual(content.text, "x" * OutputBuffer.TEXT_LIMIT)
+        self.assertIn("ValueError: full output", content.text)
+        self.assertTrue(content.text.startswith("x" * 1024))
+        self.assertLessEqual(len(content.text.encode("utf-8")), OutputBuffer.TEXT_LIMIT)
         self.assertEqual(result.meta["computer-use"]["terminalDiagnostic"], "ValueError: full output")
         self.assertTrue(ordinary_error.isError)
         self.assertEqual([block.text for block in ordinary_error.content], ["ValueError: ordinary"])
@@ -397,12 +399,12 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
         original_drain = writer.drain
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def blockedDrain():
+        async def blocked_drain():
             await original_drain()
             entered.set()
             await release.wait()
 
-        with patch.object(writer, "drain", blockedDrain):
+        with patch.object(writer, "drain", blocked_drain):
             try:
                 pending = self.session.execute(
                     "counter += 1\nprint('sent:' + str(counter))\nwhile True:\n    time.sleep(0.01)"
@@ -452,13 +454,13 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
         original_drain = writer.drain
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def blockedDrain():
+        async def blocked_drain():
             await original_drain()
             entered.set()
             await release.wait()
 
         with (
-            patch.object(writer, "drain", blockedDrain),
+            patch.object(writer, "drain", blocked_drain),
             patch("computer_use_mcp.session.CLEANUP_TIMEOUT_SECONDS", 0.05),
         ):
             try:

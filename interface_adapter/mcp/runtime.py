@@ -193,9 +193,9 @@ class Runtime:
         else:
             self.send_observation(message, observation_json)
 
-    def emit(self, block, merge_text=False, *, progress=None, receipt=None):
+    def emit(self, block, merge_text=False, *, progress=None, receipt=None, stdout=False):
         if not self.executor.is_owner:
-            self.executor.call(self.emit, block, merge_text, progress=progress, receipt=receipt)
+            self.executor.call(self.emit, block, merge_text, progress=progress, receipt=receipt, stdout=stdout)
             return
         run = _runs.get()
         if run is None or not run["active"]:
@@ -205,7 +205,7 @@ class Runtime:
         # slots so superseded automatic observations need not reach the model.
         run["output"].append(dict(block), merge_text)
         if not run["publishing"]:
-            run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text})
+            run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
         output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
         if receipt is not None:
@@ -246,35 +246,26 @@ class Runtime:
         entries = run["outputEntries"]
         absent = run["observations"].absent_transients(run["observationEntries"], run["lastWrite"]) if complete else {}
 
-        def text_cost(entry):
-            if entry["block"]["type"] == "text":
-                return len(utf8(entry["block"]["text"])) + int(entry["merge"])
-            return 0
-
-        # These blocks already fit while the script ran. Captures inserted
-        # during final publication must leave room for subsequent receipts.
-        # Consecutive mergeable text blocks need one slot in the remaining tail.
+        # The remaining text in each merge group needs one full block. Charge
+        # its envelope to the last entry, so it stays reserved as the tail shrinks.
         ordinary = [entry for entry in entries if entry["kind"] == "block"]
-        group_ends = set()
-        for entry, following in pairwise(ordinary):
-            if not OutputBuffer.merges(
+        costs, reserved = {}, OutputReservation()
+        for entry, following in pairwise((*ordinary, None)):
+            merged = following is not None and OutputBuffer.merges(
                 entry["block"], following["block"], previous_merge=entry["merge"], merge=following["merge"],
-            ):
-                group_ends.add(id(entry))
-        if ordinary:
-            group_ends.add(id(ordinary[-1]))
-        reserved = OutputReservation(
-            bytes=sum(OutputBuffer.encoded_size(entry["block"]) for entry in ordinary),
-            text=sum(map(text_cost, ordinary)),
-            blocks=len(group_ends),
-        )
+            )
+            cost = costs[id(entry)] = OutputBuffer.cost(entry["block"], merged=merged)
+            reserved.bytes += cost.bytes
+            reserved.text += cost.text
+            reserved.blocks += cost.blocks
         for entry in entries:
             try:
                 if entry["kind"] == "block":
-                    reserved.text -= text_cost(entry)
-                    reserved.bytes -= OutputBuffer.encoded_size(entry["block"])
-                    reserved.blocks -= int(id(entry) in group_ends)
-                    run["output"].append(dict(entry["block"]), entry["merge"])
+                    cost = costs[id(entry)]
+                    reserved.bytes -= cost.bytes
+                    reserved.text -= cost.text
+                    reserved.blocks -= cost.blocks
+                    run["output"].append(dict(entry["block"]), entry["merge"], stdout=entry["stdout"])
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"], reserved=reserved)
                 else:
@@ -630,7 +621,7 @@ class Runtime:
             )
             if end not in (None, "\n"):
                 text += end
-            self.emit(dict(type="text", text=text), True)
+            self.emit(dict(type="text", text=text), True, stdout=True)
             ordinary.clear()
 
         for value in values:
@@ -713,6 +704,9 @@ class Runtime:
     def defer_image(self, run, prepared, reserved):
         """Keep the prepared frame available for explicit delivery in a later call."""
         delivery = prepared[1]
+        identity = id(delivery)
+        if identity in run["deferredImages"]:
+            return
         size = len(delivery.source) + 2 * len(delivery.png) + len(prepared[2])
         namespace = self.task_namespace
         while True:
@@ -740,6 +734,7 @@ class Runtime:
         self._captured_images.append((run["id"], name, value, size))
         self._captured_image_bytes += size
         self.emit(note)
+        run["deferredImages"].add(identity)
 
     @staticmethod
     def replace_image_caption(run, image, caption, label, *, reserved=None):
@@ -971,6 +966,7 @@ class Runtime:
                     reason = "no next item."
                 message = (type(error).__name__ + ": " + reason)[:limit] + hints
             if not output.append_terminal_diagnostic(message):
+                output.reclaim_stdout_for_diagnostic(message)
                 result["_meta"]["computer-use"]["terminalDiagnostic"] = message
             result["isError"] = True
         elif not output.content:
@@ -1113,6 +1109,7 @@ class Runtime:
             observations=ObservationOutput(self.presenter),
             images=[],
             imageOutputs={},
+            deferredImages=set(),
             pending=set(),
             observationLogs=deque(),
             actions=ActionPresentation(),

@@ -48,6 +48,7 @@ class OutputBuffer:
         self.content = []
         self._bytes = self._text_bytes = 0
         self._merge_text = False
+        self._stdout = []
 
     @property
     def remaining_text_bytes(self):
@@ -56,6 +57,14 @@ class OutputBuffer:
     @staticmethod
     def encoded_size(block):
         return len(utf8(dumps(block)))
+
+    @classmethod
+    def cost(cls, block, *, merged=False):
+        return OutputReservation(
+            bytes=cls.encoded_size(block["text"] if merged else block),
+            text=len(utf8(block["text"])) + int(merged) if block["type"] == "text" else 0,
+            blocks=int(not merged),
+        )
 
     @staticmethod
     def merges(previous, block, *, previous_merge, merge):
@@ -103,21 +112,60 @@ class OutputBuffer:
         tail = self.content[-1]
         return self.replace((tail, {"type": "text", "text": f"{tail['text']}\n\n{message}"}))
 
-    def append(self, block, merge_text=False):
+    def reclaim_stdout_for_diagnostic(self, message):
+        """Make room on failure by shortening printed text, without changing receipts or images."""
+        tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
+        if not self._stdout or tail is None:
+            return
+        suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
+        text_short = len(utf8(suffix)) - self.remaining_text_bytes
+        bytes_short = self._bytes + self.encoded_size(suffix) - 2 - self.BYTE_LIMIT
+        cuts = {}
+        for block, start, end in reversed(self._stdout):
+            needed = max(text_short, bytes_short)
+            if needed <= 0:
+                break
+            first = max(start, end - needed)
+            removed = block["text"][first:end]
+            cuts.setdefault(id(block), (block, []))[1].append((first, end))
+            text_short -= len(utf8(removed))
+            bytes_short -= self.encoded_size(removed) - 2
+        if text_short > 0 or bytes_short > 0:
+            return
+        cuts.setdefault(id(tail), (tail, []))
+        pairs = []
+        for block, spans in cuts.values():
+            text = block["text"]
+            portions, end = [], len(text)
+            for left, right in spans:
+                portions.append(text[right:end])
+                end = left
+            shortened = text[:end] + "".join(reversed(portions))
+            pairs.append((block, dict(block, text=shortened + (suffix if block is tail else ""))))
+        self.replace(*pairs)
+
+    def append(self, block, merge_text=False, *, stdout=False):
         last = self.content[-1] if self.content else None
-        append = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
-        size = self.encoded_size(block["text"] if append else block)
-        if self._bytes + size > self.BYTE_LIMIT or not append and len(self.content) >= self.BLOCK_LIMIT:
+        merged = self.merges(last, block, previous_merge=self._merge_text, merge=merge_text)
+        cost = self.cost(block, merged=merged)
+        if self._bytes + cost.bytes > self.BYTE_LIMIT or len(self.content) + cost.blocks > self.BLOCK_LIMIT:
             raise RuntimeError(self.LIMIT_ERROR)
-        text_bytes = len(utf8(block["text"])) + (1 if append else 0) if block["type"] == "text" else 0
-        if text_bytes > self.remaining_text_bytes:
-            raise RuntimeError(("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted."))
-        self._bytes += size
-        self._text_bytes += text_bytes
-        if append:
+        if cost.text > self.remaining_text_bytes:
+            raise RuntimeError("Output limit reached (256 KiB UTF-8 text per call); this text block was omitted.")
+        self._bytes += cost.bytes
+        self._text_bytes += cost.text
+        start = 0
+        if merged:
+            start = len(last["text"]) + 1
             last["text"] += "\n" + block["text"]
         else:
             self.content.append(block)
+        if stdout and block["text"]:
+            destination = last if merged else block
+            end = len(destination["text"])
+            if self._stdout and self._stdout[-1][0] is destination and self._stdout[-1][2] + 1 == start:
+                start = self._stdout.pop()[1]
+            self._stdout.append((destination, start, end))
         self._merge_text = merge_text
 
 

@@ -937,7 +937,7 @@ import ApplicationServices
             // This copy belongs only to this final validation. The explicit
             // proof, not an observation hint, authorizes the retained owner.
             if let ownedEditor { current.relatedEditor = ownedEditor.owner }
-            var autocomplete: (editor: AXUIElement, suggestion: AXUIElement)?
+            var autocompleteEditor: AXUIElement?
             do {
                 try continuity?.validate(current, ownedEditor: ownedEditor,
                                          literalInsertion: request.kind == .insert && recipient?.layoutText != nil)
@@ -947,7 +947,7 @@ import ApplicationServices
                     try NativeReceiverRelation.matchesAutocompleteCaret(
                         editor: editor, focused: suggestion, window: keyboardWindow, pid: application.processIdentifier)
                 {
-                    autocomplete = (editor, suggestion)
+                    autocompleteEditor = editor
                 } else {
                     if afterPasteVisibility && WindowGeometry.inputDiagnosticsEnabled {
                         continuity?.diagnosePasteVisibilityLoss(
@@ -986,9 +986,8 @@ import ApplicationServices
                 throw DriverError(
                     "keyboard unit readiness changed; remaining key events were not sent", code: .inputUnavailable)
             }
-            if let autocomplete {
-                dispatchFocus.updateAutocomplete(
-                    editor: autocomplete.editor, suggestion: autocomplete.suggestion, window: keyboardWindow)
+            if let autocompleteEditor {
+                dispatchFocus.updateAutocomplete(editor: autocompleteEditor, window: keyboardWindow)
                 diagnose(["kind": "keyboard_autocomplete_continuation", "window": recipient?.window as Any? ?? NSNull()])
             } else {
                 dispatchFocus.update(current, addressed: element, relation: receiverRelation, continuity: continuity)

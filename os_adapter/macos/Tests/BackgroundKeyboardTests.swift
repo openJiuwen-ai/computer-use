@@ -712,6 +712,7 @@ import XCTest
         let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
         let root = AXUIElementCreateApplication(901), editor = AXUIElementCreateApplication(902)
         let suggestion = AXUIElementCreateApplication(903), other = AXUIElementCreateApplication(904)
+        let refreshed = AXUIElementCreateApplication(905)
         var queries = NativeKeyboardRecipient.Queries()
         queries.focusReport = { _ in .element(suggestion) }
         queries.actualPID = { _ in pid }
@@ -726,11 +727,14 @@ import XCTest
             delivery.followingLocalReceiver(dispatch, allowsAutocomplete: true).processRecipient)
         let ordinary = try XCTUnwrap(delivery.followingLocalReceiver(dispatch).processRecipient)
         queries.matchesAutocompleteCaret = { original, current, scope, actualPID in
-            CFEqual(original, editor) && CFEqual(current, suggestion) && CFEqual(scope, root) && actualPID == pid
+            CFEqual(original, editor) && (CFEqual(current, suggestion) || CFEqual(current, refreshed))
+                && CFEqual(scope, root) && actualPID == pid
         }
 
         XCTAssertThrowsError(try continuation.validateFocus(using: queries))
-        dispatch.updateAutocomplete(editor: editor, suggestion: suggestion, window: root)
+        dispatch.updateAutocomplete(editor: editor, window: root)
+        XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
+        queries.focusReport = { _ in .element(refreshed) }
         XCTAssertEqual(try continuation.validateFocus(using: queries).map { CFEqual($0, editor) }, true)
         XCTAssertThrowsError(try ordinary.validateFocus(using: queries))
         queries.focusReport = { _ in .element(other) }

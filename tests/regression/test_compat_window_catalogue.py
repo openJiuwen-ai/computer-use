@@ -145,7 +145,7 @@ def test_app_discovery_reports_owned_visible_windows_in_one_metadata_query():
 
 @pytest.mark.parametrize("scenario", [
     "unique", "ambiguous", "hidden exact name", "incomplete directory", "application query fails",
-    "localized query fails", "cleanup unconfirmed",
+    "localized query fails", "cleanup unconfirmed", "installed scan incomplete", "entry limit",
 ])
 def test_public_window_catalogue_resolves_only_a_unique_running_bundle_alias(scenario):
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
@@ -180,7 +180,11 @@ def test_public_window_catalogue_resolves_only_a_unique_running_bundle_alias(sce
             return decode_directory({
                 "kind": "applications", "platform": "macos", "session": "session",
                 "observed": owned["observed"],
-                "stopReasons": ["directory unavailable"] if scenario == "incomplete directory" else [],
+                "stopReasons": {
+                    "incomplete directory": ["directory unavailable"],
+                    "installed scan incomplete": ["application catalogue time budget; installed entries may be missing"],
+                    "entry limit": ["application catalogue entry limit"],
+                }.get(scenario, []),
                 "applications": [
                     {
                         "id": "instance:owned", "displayName": "文本编辑", "isRunning": True,
@@ -208,8 +212,12 @@ def test_public_window_catalogue_resolves_only_a_unique_running_bundle_alias(sce
         assert calls[:2] == [{"kind": "windowCatalogue", "appName": "TextEdit"}, {"kind": "applications"}]
         assert not native.queries
         controller.desktop_reader.read.assert_not_awaited()
-        if scenario != "unique":
+        if scenario not in ("unique", "installed scan incomplete"):
             assert observed.windows == () and len(calls) == (3 if scenario == "localized query fails" else 2)
+            if scenario == "incomplete directory":
+                assert observed.stop_reasons == ("directory unavailable",)
+            if scenario == "entry limit":
+                assert observed.stop_reasons == ("application catalogue entry limit",)
             return
         (result,) = observed.windows
         assert result.title == "app.ini" and result.app_is_foreground is False

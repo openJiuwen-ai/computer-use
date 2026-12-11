@@ -114,6 +114,19 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["content"][-1]["text"], "prior content\n\nValueError: failure")
         self.assertNotIn("terminalDiagnostic", result["_meta"]["computer-use"])
 
+    async def test_terminal_diagnostic_reclaims_only_stdout_when_receipts_share_the_block(self):
+        receipt = "Action [dispatched]: #1 button. Sent once."
+        space = 256 * 1024 - len(receipt) - 1
+        bulk = f"print('é' * {space // 2} + 'x' * {space % 2})"
+        for execution_id, code in enumerate(("action()\n" + bulk, bulk + "\naction()"), start=1):
+            result = await self.execute(code + "\nraise ValueError('failure')", execution_id=execution_id)
+            self.assertTrue(result["isError"])
+            self.assertEqual(result["_meta"]["computer-use"]["terminalDiagnostic"], "ValueError: failure")
+            (block,) = result["content"]
+            self.assertLessEqual(len(block["text"].encode()), 256 * 1024)
+            self.assertIn(receipt, block["text"])
+            self.assertIn("ValueError: failure", block["text"])
+
     async def test_default_operation_publishes_tree_and_image_after_two_seconds(self):
         result = await self.execute("state = capture(timeout_ms=None, elapsed=3.1)")
         self.assertFalse(result.get("isError"), result)
@@ -225,6 +238,41 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         (second,) = [block for block in continuation["content"] if block["type"] == "image"]
         self.assertEqual(base64.b64decode(second["data"]), snapshots[1])
         self.assertEqual(self.image_acks, [snapshots[1]])
+
+    async def test_reprinting_the_same_prepared_frame_reuses_its_deferred_delivery(self):
+        first, observed = uncompressed_image("white"), uncompressed_image("black", 1200)
+        register_image(observed, {"kind": "desktop", "delivered": lambda *_: self.image_acks.append(observed)})
+        self.state = lazy_observation(self.document, observed)
+        self.captured["state"] = self.state
+        self.runtime.task_namespace["first"] = first
+
+        result = await self.execute("print_image(first)\nstate = capture()\nprint_image(state.screenshot)\naction()")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertFalse(result.get("isError"), text[-600:])
+        self.assertEqual(text.count("Image: deferred"), 1)
+        self.assertEqual(text.count("Action [dispatched]"), 1)
+        self.assertEqual(self.image_acks, [])
+
+        continuation = await self.execute("print_image(captured_image_1)", execution_id=2)
+        (frame,) = [block for block in continuation["content"] if block["type"] == "image"]
+        self.assertEqual(base64.b64decode(frame["data"]), observed)
+        self.assertEqual(self.image_acks, [observed])
+
+    async def test_split_print_reserves_one_merged_block_for_the_same_text(self):
+        picture = uncompressed_image("black", 1440)
+        self.runtime.task_namespace["picture"] = picture
+        prefix = "print('prefix')\nprint_image(picture)\nlines = [f'row {i:04}' for i in range(4000)]\n"
+        combined = await self.execute(prefix + "print('\\n'.join(lines))")
+        split = await self.execute(prefix + "for line in lines:\n    print(line)", execution_id=2)
+
+        for result in (combined, split):
+            self.assertFalse(result.get("isError"))
+            self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), OutputBuffer.BYTE_LIMIT)
+            (frame,) = [block for block in result["content"] if block["type"] == "image"]
+            self.assertEqual(base64.b64decode(frame["data"]), picture)
+        combined_text = [block["text"] for block in combined["content"] if block["type"] == "text"]
+        split_text = [block["text"] for block in split["content"] if block["type"] == "text"]
+        self.assertEqual(split_text[-1], combined_text[-1])
 
     async def test_single_image_that_exceeds_the_output_budget_does_not_offer_another_call(self):
         self.runtime.task_namespace["too_large"] = uncompressed_image("black", 1536)

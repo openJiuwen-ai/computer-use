@@ -16,6 +16,7 @@ from computer_use.interaction.read.views.capture_companions import SHARING_CONTR
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
 from computer_use.interaction.read.views.related import RelatedRead
 from computer_use.interaction.read.views.window_parts import WindowPart
+from computer_use.native.queries import OptionalObservationBudgetExceeded
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
 
@@ -50,6 +51,7 @@ def sharing_snapshot(*, ordinary=False, incomplete=False):
 def scenario(
     monkeypatch, *, ordinary=False, incomplete=False, parent_image=True, full=False, rootless=False,
     related_read=True, view="tree", focused_sheet=False, soft_budget=False, visual_catalogue=False,
+    probe_error=None, child_pixel_error=None,
 ):
     a, child = window("A"), {**window("C", parent="A"), "kind": "dialog", "modal": False}
     snapshot = sharing_snapshot(ordinary=ordinary, incomplete=incomplete)
@@ -79,7 +81,11 @@ def scenario(
     async def member(owner, item, view, **kwargs):
         calls.append((view, kwargs))
         if kwargs.get("fields") is not None:
+            if probe_error is not None:
+                raise probe_error
             return WindowPart(member_target(state, item), tree=snapshot)
+        if item["window"] == child["window"] and view != "tree" and child_pixel_error is not None:
+            raise child_pixel_error
         return WindowPart(
             member_target(state, item), tree=None if rootless or item["node"] is None else tree(item, "Ordinary dialog"),
             image=pixels(state, item) if view != "tree" else None,
@@ -143,6 +149,18 @@ def test_focused_sheet_keeps_its_pixels_when_classifying_a_sibling(monkeypatch, 
         assert "Capture status (system sharing indicator" not in result.text
         assert "image" in covered["C"]["included"]
     assert probes <= (case != "older_driver")
+
+
+def test_focused_sheet_survives_optional_sibling_probe_timeout(monkeypatch):
+    _, _, _, _, _, result, calls = scenario(
+        monkeypatch, focused_sheet=True, soft_budget=True, related_read=False, view="image",
+        probe_error=OptionalObservationBudgetExceeded("classification expired"),
+        child_pixel_error=TimeoutError("sibling image would block"),
+    )
+    coverage = {row["window"]: row for row in observation_data(result)["window_coverage"]}
+    assert "image" in coverage["S"]["included"]
+    assert coverage["C"]["attempted"] == ()
+    assert sum(view == "tree" and options.get("max_nodes") == 8 for view, options in calls) == 1
 
 
 @pytest.mark.parametrize("case", ["sharing", "ordinary", "still_rootless"])

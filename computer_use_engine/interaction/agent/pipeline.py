@@ -167,8 +167,15 @@ class AgentInterfacePipeline:
 
         try:
             applications = await directory.applications()
-            if applications["stopReasons"] or applications["session"] != exact["session"]:
+            if applications["session"] != exact["session"]:
                 return exact
+            # macOS collects running instances before applying the budget to the installed scan.
+            reasons = [
+                reason for reason in applications["stopReasons"]
+                if reason != "application catalogue time budget; installed entries may be missing"
+            ]
+            if reasons:
+                return {**exact, "stopReasons": reasons}
             running = [item for item in applications["applications"] if item["isRunning"]]
             if any(item["displayName"] == app_name for item in running):
                 return exact
