@@ -12,6 +12,7 @@ from collections import deque
 
 from computer_use.native import driver_exec
 from computer_use.native.preview import is_preview_event
+from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
 from .output import OutputBuffer, is_output
@@ -43,12 +44,27 @@ def completed(value):
     return future
 
 
+def _exec_timeout_ms() -> int:
+    """Default stall budget for one code-execution turn.
+
+    45s is comfortable on developer hardware but too tight on a loaded or slow
+    desktop VM, where every call would abort the execution worker. Hosts may
+    widen it without touching this module.
+    """
+    return env_milliseconds("COMPUTER_USE_EXEC_TIMEOUT_MS", 45000)
+
+
 class ExecutionSession:
     def __init__(
-        self, timeout_ms=45000, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None
+        self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None
     ):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
+        if timeout_ms is None:
+            timeout_ms = _exec_timeout_ms()
+        # pylint: disable-next=unidiomatic-typecheck
+        if type(timeout_ms) is not int or timeout_ms < 1:
+            raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
         self.demo_foreground = demo_foreground
         self._banner = banner
