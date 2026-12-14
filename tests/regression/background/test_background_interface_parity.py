@@ -150,6 +150,8 @@ def test_mcp_preloaded_namespace():
     scope = Runtime.namespace(host)
     assert {name: value for name, value in scope.items() if not name.startswith("__")} == {
         "computer": handle,
+        "ClickOption": sdk.ClickOption,
+        "ComputerUseError": sdk.ComputerUseError,
         "print": host.print,
         "print_image": host.print_image,
     }

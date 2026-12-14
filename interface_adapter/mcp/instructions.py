@@ -89,7 +89,10 @@ class Computer:
     def app(self, *, window_title: str, app_class: type[_AppT]) -> _AppT: ...
     @overload
     def app(self, *, window_title: str, app_class: None = None) -> App: ...
-    def read(self, *, view: View = "both", full: bool = False) -> Observation: ...
+    # Desktop reads accept visual for parity with App.read and never request OCR.
+    def read(
+        self, *, view: View = "both", full: bool = False, visual: Literal["auto", "always", "never"] = "never",
+    ) -> Observation: ...
 
     # Retain a point in the desktop image actually delivered to this Computer.
     def point(self, at: Point) -> Target: ...
@@ -502,14 +505,19 @@ obs = app.read(view="tree", full=True)  # default: no OCR
 obs = app.read(view="both", visual="auto")
 if obs.visual:
     print([(item.ref, item.label) for item in obs.visual.elements])
-    app.element("Export").click()  # AX miss → unique OCR label on this window
-    # app.element(VisualRef(1)).click()  # only if the label appears more than once
+```
+
+In a later tool call, after inspecting the delivered image and table, choose the relevant label.
+
+```python
+app.element("Export").click()  # AX miss → unique OCR label on this window
+# app.element(VisualRef(1)).click()  # only if the label appears more than once
 ```
 
 Visual references are frame-scoped: they have no accessibility identity or keyboard receiver,
 so `type_text`/`paste`/`press_key` remain unavailable until a real AX element supplies the
 receiver. Resolve a `VisualRef` before the next read and keep the returned `VisualElement`; a later
-read invalidates the old vN even though the resolved handle remains safe. The image must be
+read can invalidate the reference and its visual handle. The image must be
 delivered before its mapping can be used for input. A new read, scroll, resize, or
 display-scale change invalidates the old vN. Text already named by an AX row is not assigned a
 vN; prefer that AX reference.
