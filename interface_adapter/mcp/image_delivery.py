@@ -4,16 +4,20 @@
 """Fit encoded model images to the delivery budget and retain their inverse."""
 
 import base64
-import math
+import hashlib
 from dataclasses import dataclass, replace
-from io import BytesIO
+from functools import cached_property
+from math import prod
 
-from computer_use.interaction.read.presentation.content import DisplayText
-from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.identity import freeze
-from computer_use.protocol.png import decode_png, png_size
+from computer_use.client.images import image_output_scope
+from computer_use.interaction.read.delivery.screenshot import prepare_pixels, project_document
+from computer_use.protocol.png import decode_png
 from computer_use.session.image_coordinates import ImageCoordinates
-from PIL import Image
+from computer_use.session.images import presented_capture
+
+from .output import OutputBuffer
+
+__all__ = ["ImageDelivery", "prepare_image", "project_document"]
 
 
 @dataclass(frozen=True)
@@ -25,68 +29,83 @@ class ImageDelivery:
     coordinates: ImageCoordinates
     members: tuple["ImageDelivery", ...] = ()
 
+    @cached_property
+    def digest(self):
+        return hashlib.sha256(self.png).digest()
 
-def project_document(document, coordinates: ImageCoordinates, *, independent_windows=False):
-    """Project only image-space presentation facts; preserve source identity.
+    @property
+    def base64_bytes(self):
+        return 4 * ((len(self.png) + 2) // 3)
 
-    Desktop facts are structured all the way to this delivery boundary. Never
-    infer coordinates from rendered strings or rewrite the native catalogue.
-    Window source captures, AX screen geometry and preview grids are distinct
-    spaces and are deliberately not transformed here.
-    """
-    if not isinstance(document, DisplayDocument):
-        return document
+    def output_key(self, scope):
+        return (scope if scope is not None else ("source", id(self.source)), self.digest)
 
-    def project(value):
-        if isinstance(value, DisplayText):
-            if independent_windows and value.kind == "image_header":
-                return DisplayText("literal", (
-                    "Screenshots: separate window images. Use each image's own pixels and caption window reference.",
-                ))
-            if value.kind == "desktop":
-                desktop, *references = value.values
-                canvas = desktop["canvas"]
-                if (canvas["width"], canvas["height"]) != coordinates.source_size:
-                    raise ValueError("Desktop presentation does not belong to the delivered source image.")
-                projected = dict(
-                    desktop,
-                    canvas=dict(width=coordinates.delivered_size[0], height=coordinates.delivered_size[1]),
-                    displays=[
-                        dict(item, rect=coordinates.delivered_rect(item["rect"])) for item in desktop["displays"]
-                    ],
-                    windows=[dict(item, rect=coordinates.delivered_rect(item["rect"])) for item in desktop["windows"]],
-                )
-                return replace(value, values=(freeze(projected), *references))
-            return replace(value, values=tuple(project(item) for item in value.values))
-        if isinstance(value, tuple):
-            return tuple(project(item) for item in value)
-        return value
 
-    return replace(document, parts=tuple(project(part) for part in document.parts))
+class ImageBudget:
+    """Reserve each selected image once, including the leaves of a split window result."""
+
+    def __init__(self, output):
+        # Keep room for response text and its captions repeated in image metadata.
+        self.remaining = output.remaining_bytes - output.remaining_text_bytes - output.TEXT_LIMIT
+        self._reserved = set()
+        self._scopes = {}
+
+    def key(self, delivery):
+        source = id(delivery.source)
+        if source not in self._scopes:
+            self._scopes[source] = image_output_scope(delivery.source)
+        return delivery.output_key(self._scopes[source])
+
+    def contains(self, delivery):
+        return self.key(delivery) in self._reserved
+
+    def reserve(self, delivery):
+        for image in delivery.members or (delivery,):
+            key = self.key(image)
+            if key not in self._reserved:
+                self._reserved.add(key)
+                self.remaining -= image.base64_bytes
+
+    def member_shares(self, images):
+        """Keep full-size members when they fit; apportion a shortfall by encoded size."""
+        costs = [0 if self.contains(image) else image.base64_bytes for image in images]
+        pending = sum(costs)
+        for cost in costs:
+            available = self.remaining
+            yield available if pending <= available or not cost else available * cost // pending
+            pending -= cost
+
+
+def fit_image(delivery, available, *, source_intact=True):
+    """Fit from the source, preserving frozen historical pixels if their source was edited."""
+    if delivery.base64_bytes <= available:
+        return delivery
+    max_bytes = available // 4 * 3
+    if max_bytes > 0:
+        source = delivery.source if source_intact else delivery.png
+        max_edge = max(delivery.coordinates.delivered_size)
+        area = prod(delivery.coordinates.delivered_size)
+        # Measure a proportional reduction, then leave headroom for noisy RGBA
+        # scanlines. Each attempt renders from the same pixels, never the last resize.
+        for pixel_limit in (area * max_bytes // len(delivery.png), max_bytes // 6, 1):
+            encoded, coordinates = prepare_pixels(source, budget=(max_edge, max(1, min(area, pixel_limit))))
+            if len(encoded) <= max_bytes:
+                if not source_intact:
+                    coordinates = delivery.coordinates.followed_by(coordinates)
+                return replace(delivery, png=encoded, coordinates=coordinates)
+    raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this image could not fit.")
 
 
 def prepare_image(
     png: bytes | bytearray | memoryview, *, max_dimension: int = 2048, max_pixels: int = 1536 * 1536
 ) -> ImageDelivery:
-    """Resize once before publication; never derive a map from a nominal ratio."""
-    valid_dimension = type(max_dimension) is int and max_dimension > 0
-    if not valid_dimension or type(max_pixels) is not int or max_pixels <= 0:
+    """Fit the actual PNG and its Base64 transport before publishing any image geometry."""
+    # Budget limits accept ordinary integers, as in the SDK coordinate contract.
+    # pylint: disable-next=unidiomatic-typecheck
+    if any(type(limit) is not int or limit <= 0 for limit in (max_dimension, max_pixels)):
         raise ValueError("Image delivery limits must be positive integers.")
+    png = presented_capture(png)
     decode_png(base64.b64encode(png).decode("ascii"))
-    size = png_size(png)
-    width, height = size["width"], size["height"]
-    scale = min(1, max_dimension / max(width, height), math.sqrt(max_pixels / (width * height)))
-    fitted = max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
-    if fitted == (width, height):
-        encoded = memoryview(png).tobytes()
-    else:
-        with (
-            Image.open(BytesIO(png)) as source,
-            source.convert("RGBA") as rgba,
-            rgba.resize(fitted, Image.Resampling.LANCZOS) as image,
-        ):
-            buffer = BytesIO()
-            image.save(buffer, format="PNG")
-            encoded = buffer.getvalue()
-    actual = png_size(encoded)
-    return ImageDelivery(png, encoded, ImageCoordinates((width, height), (actual["width"], actual["height"])))
+    encoded, coordinates = prepare_pixels(png, budget=(max_dimension, max_pixels))
+    wire_limit = OutputBuffer.BYTE_LIMIT - 2 * OutputBuffer.TEXT_LIMIT
+    return fit_image(ImageDelivery(png, encoded, coordinates), wire_limit)
