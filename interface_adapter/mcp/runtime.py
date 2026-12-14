@@ -18,6 +18,7 @@ import sys
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import replace
+from itertools import pairwise
 
 from computer_use import Computer
 from computer_use.client.execution import ExecutionCancellation, SessionExecutor, execution_scope
@@ -74,7 +75,7 @@ from computer_use.types import DragFeedback
 from .drag_presentation import drag_result_record
 from .image_delivery import ImageBudget, fit_image, prepare_image, project_document
 from .image_presentation import PresentationImages
-from .output import ObservationOutput, ObservationPresenter, OutputBuffer
+from .output import ObservationOutput, ObservationPresenter, OutputBuffer, OutputReservation
 from .preview.targets import PreviewTargets
 from .receipts import failure_evidence, failure_text, receipt_evidence
 from .receipts import receipt_summary as _receipt_summary
@@ -84,6 +85,7 @@ from .worker_transport import PIPELINE_TAG_ENV, WorkerMessageWriter, consume_pro
 
 _runs = ContextVar("computer_use_execution", default=None)
 _LOG = logging.getLogger(__name__)
+_CAPTURED_IMAGE_BYTES = 32 * 1024 * 1024
 
 
 def _preloaded_types() -> dict:
@@ -124,6 +126,9 @@ class Runtime:
         self.closed = False
         self._next_captured_observation = 0
         self._captured_observations = deque()
+        self._next_captured_image = 0
+        self._captured_images = deque()
+        self._captured_image_bytes = 0
         self._text_page_labels = WeakIdentityMap()
         require_image_delivery()
         set_execution_guard(self.guard)
@@ -190,9 +195,9 @@ class Runtime:
         else:
             self.send_observation(message, observation_json)
 
-    def emit(self, block, merge_text=False, *, progress=None, receipt=None):
+    def emit(self, block, merge_text=False, *, progress=None, receipt=None, stdout=False):
         if not self.executor.is_owner:
-            self.executor.call(self.emit, block, merge_text, progress=progress, receipt=receipt)
+            self.executor.call(self.emit, block, merge_text, progress=progress, receipt=receipt, stdout=stdout)
             return
         run = _runs.get()
         if run is None or not run["active"]:
@@ -207,7 +212,7 @@ class Runtime:
             run["stream"].append(dict(output), merge_text)
         run["output"].append(dict(block), merge_text)
         if not run["publishing"]:
-            run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text})
+            run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
         if receipt is not None:
             message["receipt"] = receipt
@@ -248,22 +253,28 @@ class Runtime:
         entries = run["outputEntries"]
         absent = run["observations"].absent_transients(run["observationEntries"], run["lastWrite"]) if complete else {}
 
-        def text_cost(entry):
-            if entry["kind"] == "block" and entry["block"]["type"] == "text":
-                return len(utf8(entry["block"]["text"])) + int(entry["merge"])
-            return 0
-
-        # These blocks already fit while the script ran. Captures inserted
-        # during final publication must leave room for subsequent receipts.
-        run["remainingBlocks"] = deque(entry for entry in entries if entry["kind"] == "block")
-        reserved = sum(map(text_cost, run["remainingBlocks"]))
+        # The remaining text in each merge group needs one full block. Charge
+        # its envelope to the last entry, so it stays reserved as the tail shrinks.
+        ordinary = [entry for entry in entries if entry["kind"] == "block"]
+        costs, reserved = {}, OutputReservation()
+        for entry, following in pairwise((*ordinary, None)):
+            merged = following is not None and OutputBuffer.merges(
+                entry["block"], following["block"], previous_merge=entry["merge"], merge=following["merge"],
+            )
+            cost = costs[id(entry)] = OutputBuffer.cost(entry["block"], merged=merged)
+            reserved.bytes += cost.bytes
+            reserved.text += cost.text
+            reserved.blocks += cost.blocks
         for entry in entries:
             try:
                 if entry["kind"] == "block":
-                    reserved -= text_cost(run["remainingBlocks"].popleft())
-                    run["output"].append(dict(entry["block"]), entry["merge"])
+                    cost = costs[id(entry)]
+                    reserved.bytes -= cost.bytes
+                    reserved.text -= cost.text
+                    reserved.blocks -= cost.blocks
+                    run["output"].append(dict(entry["block"]), entry["merge"], stdout=entry["stdout"])
                 elif entry["kind"] == "image":
-                    self.emit_image(entry["delivery"])
+                    self.emit_image(entry["delivery"], reserved=reserved)
                 else:
                     absent_ref = absent.get(id(entry))
                     if absent_ref is not None:
@@ -271,8 +282,9 @@ class Runtime:
                             f"Window {absent_ref} was observed earlier and is absent from the latest "
                             "complete application observation."
                         )
-                        if len(utf8(note)) <= run["output"].remaining_text_bytes - reserved:
-                            self.emit({"type": "text", "text": note})
+                        block = {"type": "text", "text": note}
+                        if run["output"].admits(block, reserved=reserved):
+                            self.emit(block)
                     elif not entry["superseded"]:
                         self.publish_observation(run, entry["observation"], reserved)
             except Exception as error:  # noqa: BLE001 - retain later receipts, then rethrow the rendering failure
@@ -283,9 +295,9 @@ class Runtime:
         if failure is not None:
             raise failure
 
-    def defer_observation(self, observation):
+    def defer_observation(self, observation, budget="MCP text budget"):
         state = observation.get("sourceState", observation["state"])
-        message = "Tree: deferred (MCP text budget)."
+        message = f"Tree: deferred ({budget})."
         if not isinstance(state, LazyObservation):
             return message + " Captured detail pages are unavailable."
         namespace = self.task_namespace
@@ -305,7 +317,7 @@ class Runtime:
         gap = observation.get("presentationGap")
         text = gap or self.presenter.text(observation)
         delivery = observation.get("imageDelivery")
-        available = run["output"].remaining_text_bytes - reserved
+        available = run["output"].remaining_text_bytes - reserved.text
         caption_bytes = 0
         if delivery is not None:
             # Reserve the standalone caption because a deferred tree no
@@ -315,19 +327,24 @@ class Runtime:
                 label = image_label(member.source, False, member.coordinates)
                 caption_bytes += len(utf8(f"Image {run['id']}.{index + offset}\n{label}"))
         remaining = available - caption_bytes
-        deferred = len(utf8(text)) > remaining
+        text_limit = len(utf8(text)) > remaining
+        block = {"type": "text", "text": text}
+        deferred = text_limit or not run["output"].admits(block, reserved=reserved)
         if deferred:
-            text = self.defer_observation(observation)
-        fits = not deferred or len(utf8(text)) <= remaining
+            text = self.defer_observation(observation, "MCP text budget" if text_limit else "MCP output budget")
+            block = {"type": "text", "text": text}
+        fits = len(utf8(text)) <= remaining and run["output"].admits(block, reserved=reserved)
         if fits:
-            self.emit({"type": "text", "text": text})
+            self.emit(block)
             if not gap and not deferred:
                 self.presenter.delivered(observation)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
         if delivery is not None and caption_bytes <= available:
             if fits and not deferred:
                 run["imageContexts"].set(delivery.source, True)
-            self.emit_image(delivery, captured_after_action=observation.get("capturedAfterAction"))
+            self.emit_image(
+                delivery, captured_after_action=observation.get("capturedAfterAction"), reserved=reserved,
+            )
         if not fits:
             if delivery is not None and caption_bytes > available:
                 text += " Image caption exceeds the remaining text budget."
@@ -660,7 +677,7 @@ class Runtime:
             )
             if end not in (None, "\n"):
                 text += end
-            self.emit(dict(type="text", text=text), True)
+            self.emit(dict(type="text", text=text), True, stdout=True)
             ordinary.clear()
 
         for value in values:
@@ -752,10 +769,55 @@ class Runtime:
         self.emit_image(delivery)
         return delivery
 
-    def emit_image(self, delivery, *, captured_after_action=None):
+    def defer_image(self, run, prepared, reserved):
+        """Keep the prepared frame available for explicit delivery in a later call."""
+        delivery = prepared[1]
+        identity = id(delivery)
+        if identity in run["deferredImages"]:
+            return
+        size = len(delivery.source) + 2 * len(delivery.png) + len(prepared[2])
+        namespace = self.task_namespace
+        while True:
+            self._next_captured_image += 1
+            name = f"captured_image_{self._next_captured_image}"
+            if name not in namespace:
+                break
+        note = {"type": "text", "text": f"Image: deferred (MCP output budget). Retrieve it with print_image({name})."}
+        if not run["output"].admits(note, reserved=reserved):
+            raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} The image continuation did not fit.")
+        if size > _CAPTURED_IMAGE_BYTES:
+            raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} The image could not be retained for a later call.")
+        while self._captured_images and self._captured_image_bytes + size > _CAPTURED_IMAGE_BYTES:
+            execution, previous_name, previous_value, previous_size = self._captured_images[0]
+            if execution == run["id"]:
+                break  # This reply still needs to tell the caller about that frame.
+            self._captured_images.popleft()
+            self._captured_image_bytes -= previous_size
+            if namespace.get(previous_name) is previous_value:
+                namespace.pop(previous_name)
+        if self._captured_image_bytes + size > _CAPTURED_IMAGE_BYTES:
+            raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} The image could not be retained for a later call.")
+        value = self.presentation_images.create(prepared)
+        namespace[name] = value
+        self._captured_images.append((run["id"], name, value, size))
+        self._captured_image_bytes += size
+        self.emit(note)
+        run["deferredImages"].add(identity)
+
+    @staticmethod
+    def replace_image_caption(run, image, caption, label, *, reserved=None):
+        metadata = dict(image["metadata"], caption=label)
+        text = dict(image["text"], text=f"Image {metadata['imageId']}\n{caption}")
+        block = dict(image["block"], _meta={**image["block"]["_meta"], "computer-use": metadata})
+        if not run["output"].replace((image["text"], text), (image["block"], block), reserved=reserved):
+            return False
+        image["metadata"] = metadata
+        return True
+
+    def emit_image(self, delivery, *, captured_after_action=None, reserved=None):
         if delivery.members:
             for member in delivery.members:
-                self.emit_image(member, captured_after_action=captured_after_action)
+                self.emit_image(member, captured_after_action=captured_after_action, reserved=reserved)
             return
         run = _runs.get()
         png = delivery.source
@@ -773,12 +835,12 @@ class Runtime:
             # Prefer a later identical bitmap that carries richer OCR evidence so
             # auto's escalate capture is not lost to pixel-only deduplication.
             existing = run["imageOutputs"][output_key]
-            if self._caption_has_visual_refs(caption) and not self._caption_has_visual_refs(existing["caption"]):
+            richer = self._caption_has_visual_refs(caption) and not self._caption_has_visual_refs(existing["caption"])
+            if richer and self.replace_image_caption(
+                run, existing, caption.render(), label.render(), reserved=reserved,
+            ):
                 existing["caption"] = caption
                 existing["label"] = label
-                identifier = existing["metadata"]["imageId"]
-                existing["text"].update({"type": "text", "text": f"Image {identifier}\n{caption.render()}"})
-                existing["metadata"]["caption"] = label.render()
             if self.record_image(run, delivery, coalesced=True):
                 existing["deliveries"].append(delivery)
             return
@@ -801,21 +863,26 @@ class Runtime:
         # only the completed response can say which coordinate maps survived.
         passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
         passive_image = dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))})
-        if run["publishing"]:
-            run["output"].check_image(text, block, run["remainingBlocks"])
-            run["stream"].check_image(passive_text, passive_image, ())
+        if not run["output"].admits(text, block, reserved=reserved) or (
+            run["publishing"] and not run["stream"].admits(passive_text, passive_image)
+        ):
+            if not OutputBuffer().admits(text, block):
+                raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} This image does not fit in a single MCP response.")
+            self.defer_image(run, prepared, reserved)
+            return
         self.emit(text, progress=passive_text)
         text_block = run["output"].content[-1]
         try:
             self.emit(block, progress=passive_image)
         except Exception:
-            text_block.update(passive_text)
+            run["output"].replace((text_block, passive_text))
             raise
         run["imageOutputs"][output_key] = {
             "caption": caption,
             "label": label,
             "text": text_block,
             "metadata": metadata,
+            "block": run["output"].content[-1],
             "deliveries": [delivery],
         }
         self.record_image(run, delivery, coalesced=False)
@@ -838,8 +905,8 @@ class Runtime:
         visual = getattr(caption, "facts", {}).get("visualText")
         return isinstance(visual, dict) and bool(visual.get("lines"))
 
-    @staticmethod
-    def reconcile_image_hints(run, acknowledged, pending_point=None):
+    @classmethod
+    def reconcile_image_hints(cls, run, acknowledged, pending_point=None):
         """Describe usable maps and identify an exact newly delivered point mapping."""
         images = []
         current_windows = {}
@@ -876,8 +943,15 @@ class Runtime:
                     # The final caption must fit the budget reserved for its original hints.
                     notes.append("\n" + note)
             note = "".join(notes)
-            image["text"]["text"] = f"Image {metadata['imageId']}\n{caption.render(eligible)}{note}"
-            metadata["caption"] = label.render(eligible) + note
+            current_caption = caption.render(eligible)
+            current_label = label.render(eligible)
+            replaced = cls.replace_image_caption(run, image, current_caption + note, current_label + note)
+            if note and not replaced:
+                replaced = cls.replace_image_caption(run, image, current_caption, current_label)
+            if not replaced:
+                cls.replace_image_caption(run, image, "", "")
+                if pending_image == metadata["imageId"]:
+                    pending_image = None
         if pending_image is None:
             return ""
         return (
@@ -924,13 +998,12 @@ class Runtime:
         point_hint = self.reconcile_image_hints(run, acknowledged, pending_point)
         run["active"] = False
         run["phase"] = "finished"
-        result = dict(
-            content=run["output"].content.copy(),
-            _meta={"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
-        )
+        output = run["output"]
+        result = {
+            "_meta": {"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
+        }
         if run["dragResults"]:
             result["_meta"]["computer-use"]["dragResults"] = [record for _original, record in run["dragResults"]]
-        message = None
         if isinstance(error, _ExecutionCancelled):
             # The supervising host supplies the user-facing stop notice.
             result["isError"] = True
@@ -963,15 +1036,13 @@ class Runtime:
                 if isinstance(error, StopIteration) and not reason:
                     reason = "no next item."
                 message = (type(error).__name__ + ": " + reason)[:limit] + hints
-            result["content"].append(dict(type="text", text=message))
+            if not output.append_terminal_diagnostic(message):
+                output.reclaim_stdout_for_diagnostic(message)
+                result["_meta"]["computer-use"]["terminalDiagnostic"] = message
             result["isError"] = True
-        elif not result["content"]:
-            result["content"].append(
-                dict(
-                    type="text",
-                    text=("Completed (no output)."),
-                )
-            )
+        elif not output.content:
+            output.append({"type": "text", "text": "Completed (no output)."})
+        result["content"] = output.content.copy()
         completed = self.executor.take_activity_reports()
         if completed:
             result["completedActivity"] = completed
@@ -1113,6 +1184,7 @@ class Runtime:
             observations=ObservationOutput(self.presenter),
             images=[],
             imageOutputs={},
+            deferredImages=set(),
             pending=set(),
             observationLogs=deque(),
             actions=ActionPresentation(),
@@ -1166,6 +1238,11 @@ class Runtime:
             await self.executor.aclose()
         finally:
             self.presenter.close()
+            for _, name, value, _ in self._captured_images:
+                if self.task_namespace.get(name) is value:
+                    self.task_namespace.pop(name)
+            self._captured_images.clear()
+            self._captured_image_bytes = 0
             self.presentation_images.clear()
             set_drag_result_handler(None)
 

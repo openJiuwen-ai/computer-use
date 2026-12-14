@@ -425,11 +425,6 @@ import ApplicationServices
             guard AXUIElementGetPid(result, &owner) == .success, owner == pid else { return nil }
             return result
         }
-        // Preserve the main-window fallback when a bridge leaves a defunct
-        // AXFocusedWindow object without any usable capture hint.
-        let fallback = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { key in
-            nativeElement(root, key).map { (key, $0) }
-        }.first { Self.hint($0.1, onWindowsRead: onWindowsRead, queryTiming: queryTiming) != nil }
         func finish(_ selected: AXUIElement?, source: String) -> AXUIElement? {
             if let diagnosticStage {
                 var fields: [String: Any] = [
@@ -449,8 +444,8 @@ import ApplicationServices
             }
             return selected
         }
-        func attachedSheet(_ window: AXUIElement?) -> AXUIElement? {
-            guard var window else { return nil }
+        func attachedSheet(_ base: AXUIElement) -> AXUIElement {
+            var window = base
             var seen = [AXUIElement]()
             while seen.count < 16 && !seen.contains(where: { CFEqual($0, window) }) {
                 seen.append(window)
@@ -468,30 +463,24 @@ import ApplicationServices
             }
             return window
         }
-        let focus = nativeElement(root, kAXFocusedUIElementAttribute)
-        guard let focus, attribute(focus, kAXRoleAttribute) is String else {
-            let selected = attachedSheet(fallback?.1)
-            let source =
-                fallback.map { entry in
-                    selected.map { CFEqual($0, entry.1) } == true ? entry.0 : entry.0 + "/attached-sheet"
-                } ?? "none"
-            return finish(selected, source: source)
-        }
-        // Confirm a known receiver in its own subtree first. If it is absent,
-        // still look for a different actual owner; a preference never proves
-        // focus and must not mask a new popup or another document.
-        let owner =
-            NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindow") {
-                owningWindow(focus, pid: pid, within: expected, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
-            }
-            ?? (expected == nil ? nil : NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindowFallback") {
-                owningWindow(focus, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
-            })
-        let base = owner ?? fallback?.1
-        let selected = attachedSheet(base)
-        var source = owner == nil ? fallback?.0 ?? "none" : "AXFocusedUIElement/owning-window"
-        if let base, let selected, !CFEqual(base, selected) { source += "/attached-sheet" }
-        return finish(selected, source: source)
+        let receiver = WindowSelection.inputReceiver(
+            focusedOwner: {
+                guard let focus = nativeElement(root, kAXFocusedUIElementAttribute),
+                    attribute(focus, kAXRoleAttribute) is String else { return nil }
+                // A preferred window narrows the first lookup. It does not
+                // hide a different actual owner, such as a new popup.
+                return NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindow") {
+                    owningWindow(focus, pid: pid, within: expected, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
+                } ?? (expected == nil ? nil : NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindowFallback") {
+                    owningWindow(focus, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
+                })
+            }, fallback: {
+                // A defunct AXFocusedWindow must still permit AXMainWindow.
+                [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { key in
+                    nativeElement(root, key).map { (source: key, window: $0) }
+                }.first { Self.hint($0.window, onWindowsRead: onWindowsRead, queryTiming: queryTiming) != nil }
+            }, attachedSheet: attachedSheet, same: { CFEqual($0, $1) })
+        return finish(receiver.window, source: receiver.source)
     }
 
     static func verifyInputWindow(_ window: WindowMapping) throws {

@@ -203,7 +203,7 @@ class Computer:
 
     @synchronous
     def list_windows(self, *, app_name):
-        """Return visible macOS window metadata for an exact application display name."""
+        """Return visible macOS windows for a display name or unique exact running-app alias."""
         try:
             nonempty(app_name, "app_name")
         except ValueError as error:

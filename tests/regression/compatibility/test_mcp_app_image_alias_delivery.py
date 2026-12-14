@@ -363,13 +363,19 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.execute("app.click(at=p)")
         self.write.arun.assert_awaited_once()
 
-    async def test_omitted_preview_preserves_later_output_and_stays_pending(self):
+    async def test_omitted_preview_keeps_the_diagnostic_and_stays_pending(self):
         await self.execute("observe(window, 'a')")
         await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
         with patch.object(OutputBuffer, "TEXT_LIMIT", 1024):
             result = await self.runtime.execute({"executionId": 3, "code": "p.preview()\nprint('x' * 990)"})
         self.assertFalse(any(b["type"] == "image" for b in result["content"]))
-        self.assertEqual(result["content"][0]["text"], "x" * 990)
+        # The continuation also exceeds the text budget. Retain stdout up to the terminal diagnostic.
+        diagnostic = result["_meta"]["computer-use"]["terminalDiagnostic"]
+        self.assertIn("image continuation did not fit", diagnostic)
+        text = result["content"][0]["text"]
+        self.assertEqual(len(text.encode()), 1024)
+        self.assertTrue(text.startswith("x" * 800))
+        self.assertTrue(text.endswith(diagnostic))
         blocked = await self.runtime.execute({"executionId": 4, "code": "app.click(at=p)"})
         self.assertIn("Click not sent", blocked["content"][-1]["text"])
 
@@ -379,11 +385,30 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.task_namespace["emit_block"] = lambda: self.runtime.emit({"type": "text", "text": "prefix"})
         result = await self.runtime.execute({
             "executionId": 3,
-            "code": "for i in range(125): emit_block()\nprint('before')\np.preview()\nprint('after')",
+            "code": "for i in range(126): emit_block()\nprint('before')\np.preview()\nprint('after')",
         })
         self.assertFalse(any(b["type"] == "image" for b in result["content"]))
         self.assertIn("before\nafter", [block["text"] for block in result["content"]])
         self.assertIn("Output limit reached", result["content"][-1]["text"])
+
+    async def test_deferred_preview_unlocks_only_after_retrieving_the_original_image(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        # One slot between the two prints fits a continuation, but not a caption and an image.
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 3):
+            result = await self.execute("print('before')\noriginal = p.preview()\nprint('after')")
+        before, note, after = result["content"]
+        self.assertEqual((before["text"], after["text"]), ("before", "after"))
+        self.assertIn("print_image(captured_image_1)", note["text"])
+        blocked = await self.runtime.execute({"executionId": 4, "code": "app.click(at=p)"})
+        self.assertIn("Click not sent", blocked["content"][-1]["text"])
+        self.write.arun.assert_not_awaited()
+        fetched = await self.execute("print_image(captured_image_1)")
+        image, = (b for b in fetched["content"] if b["type"] == "image")
+        self.assertEqual(base64.b64decode(image["data"]), self.runtime.task_namespace["original"])
+        await self.execute("app.click(at=p)")
+        self.write.arun.assert_awaited_once()
 
     async def test_window_preview_omission_and_correction_only_gate_the_previewed_point(self):
         await self.execute("observe(window, 'a')")

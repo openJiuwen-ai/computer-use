@@ -205,6 +205,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     directory.applications = AsyncMock(
         return_value={
             "session": "session",
+            "stopReasons": [],
             "applications": [
                 {"id": "editor", "displayName": "Editor", "isRunning": True},
                 {"id": "other", "displayName": "Other", "isRunning": False},
@@ -222,6 +223,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     directory.window_catalogue = AsyncMock(
         return_value={
             "session": "session",
+            "appName": "Editor",
             "observed": {},
             "windows": [
                 {"selector": "editor", "window": {"title": "Document"}, "appIsForeground": True},
@@ -230,10 +232,12 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
             "stopReasons": ["Listing interrupted."],
         }
     )
-    api = Mock(references=refs)
-    api.controller.reader.directory = directory
-    api._publish_window_catalogue.return_value = {"0": 7, "1": 8}
-    choices = asyncio.run(AgentInterfacePipeline.list_windows(api, "Editor"))
+    controller = Mock()
+    controller.reader.directory = directory
+    api = AgentInterfacePipeline(controller, Mock(), Mock())
+    api.references = refs
+    api._publish_window_catalogue = Mock(return_value={"0": 7, "1": 8})
+    choices = asyncio.run(api.list_windows("Editor"))
     assert str(choices).splitlines() == [
         "app=0 window=7 'Document' (foreground app)",
         "app=0 window=8 <untitled> (app foreground unknown)",
@@ -242,7 +246,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     assert [w.window_ref for w in choices.windows] == [7, 8] and choices.stop_reasons == ("Listing interrupted.",)
     directory.window_catalogue.return_value.update(windows=[], stopReasons=[])
     assert (
-        str(asyncio.run(AgentInterfacePipeline.list_windows(api, "Editor")))
+        str(asyncio.run(api.list_windows("Editor")))
         == "No visible windows observed for 'Editor'."
     )
 
