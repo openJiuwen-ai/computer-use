@@ -51,7 +51,8 @@ RUN_SPECIFIC = [
     "I need help with my ridI",
 ]
 
-BUDGET = 10000
+# Allow the named-identity paragraph to include duplicate-target disambiguation.
+BUDGET = 10700
 
 
 @pytest.mark.parametrize("opener", PARAGRAPH_OPENERS)

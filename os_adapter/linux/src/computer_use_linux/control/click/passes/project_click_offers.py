@@ -31,8 +31,8 @@ def project_click_offers(operation, result):
             admission, reason = "ready", None
         elif "enabled" in pending:
             admission, reason = "unavailable", "The selected control is disabled."
-        elif contract.get("scrollIntoView"):
-            admission, reason = "preparationRequired", "The original element needs scrolling into view."
+        elif contract.get("revealTarget"):
+            admission, reason = "preparationRequired", "The original element needs its page or viewport exposed."
             options = ["background"]
         elif pending == ["foreground"] and not action:
             admission, reason = "preparationRequired", "The selected point is currently covered."

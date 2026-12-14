@@ -16,12 +16,13 @@ from types import SimpleNamespace
 import pytest
 from held_drag_test_support import load_linux_source
 
+# Load this checkout before importing backend modules, including in subprocess fixtures.
 load_linux_source()
-from computer_use_linux.contracts.protocol import Failure, Request
-from computer_use_linux.control.native_app_drag import NativeAppDrag
-from computer_use_linux.control.native_drag_session import NativeHeldDrag
-from computer_use_linux.system.app_drag_pointer import AppDragPointer, AppDragWitness
-from computer_use_linux.system.held_input_worker import Frames, HeldInputWorker, send_frame
+from computer_use_linux.contracts.protocol import Failure, Request  # noqa: E402
+from computer_use_linux.control.native_app_drag import NativeAppDrag  # noqa: E402
+from computer_use_linux.control.native_drag_session import NativeHeldDrag  # noqa: E402
+from computer_use_linux.system.app_drag_pointer import AppDragPointer, AppDragWitness  # noqa: E402
+from computer_use_linux.system.held_input_worker import Frames, HeldInputWorker, send_frame  # noqa: E402
 
 SCOPE = ("s", "instance", "window", "surface")
 ROUTE = {"window": 20, "receiver": 21, "pid": 100, "start": "123", "chain": [20, 21], "point": [110, 120]}

@@ -226,11 +226,10 @@ def test_desktop_point_requires_one_captured_display_after_the_delivery_transfor
         {"captured": True, "rect": {"x": 0, "y": 0, "width": 10, "height": 10}},
         {"captured": False, "rect": {"x": 8, "y": 0, "width": 10, "height": 10}},
     ]
-    state = {"observation": {"displays": displays}}
     coordinates = ImageCoordinates((20, 20), (10, 10))
-    assert DesktopStore._check_point(state, coordinates, 3, 2) == (6, 4)
+    assert DesktopStore.map_point(displays, coordinates, 3, 2) == (6, 4)
     for x in (4, 5, 9):
         with pytest.raises(ComputerUseError, match="outside a captured display"):
-            DesktopStore._check_point(state, coordinates, x, 2)
+            DesktopStore.map_point(displays, coordinates, x, 2)
     with pytest.raises(ComputerUseError, match="finite, nonnegative"):
-        DesktopStore._check_point(state, None, 10**1000, 2)
+        DesktopStore.map_point(displays, None, 10**1000, 2)

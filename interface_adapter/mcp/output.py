@@ -51,6 +51,10 @@ class OutputBuffer:
         self._stdout = []
 
     @property
+    def remaining_bytes(self):
+        return self.BYTE_LIMIT - self._bytes
+
+    @property
     def remaining_text_bytes(self):
         return self.TEXT_LIMIT - self._text_bytes
 

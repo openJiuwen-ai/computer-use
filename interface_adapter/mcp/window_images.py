@@ -46,9 +46,11 @@ def independent_window_images(png):
             image = piece.image
             stamp = capture_metadata(image.image)
             local = replace(piece, box=(0, 0, stamp["width"], stamp["height"]))
+            # These pixels fill their own window-local frame. Keep the acquisition
+            # generation, but hit-test against this piece alone.
             child = replace(canvas, png=image.image, pieces=(local,), origin=(0, 0), scale=1,
-                            delivered=None, digest=b"", delivered_coordinates=None, generation=0,
-                            source_canvas=canvas, independent_images=())
+                            delivered=None, digest=b"", delivered_coordinates=None,
+                            source_canvas=None, independent_images=())
             identity = WindowIdentity(piece.window, image.target.surface, image.target.instance)
             alias = next((ref for ref, window in state.windows.items() if window == piece.window), None)
             summary = pipeline.metadata(child, ((identity, image),), (identity,), "single",

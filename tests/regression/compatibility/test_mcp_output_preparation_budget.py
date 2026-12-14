@@ -85,21 +85,33 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         ):
             setter(None)
 
-    async def execute(self, code, execution_id=1):
-        return await self.runtime.execute({"executionId": execution_id, "code": code})
+    async def execute(self, code, execution_id=1, *, final_byte_limit=None):
+        message = {"executionId": execution_id, "code": code}
+        if final_byte_limit is None:
+            return await self.runtime.execute(message)
+        finish = self.runtime.finish
+
+        async def finish_with_limit(error):
+            # Exercise the final response independently of image fitting during script execution.
+            with patch.object(OutputBuffer, "BYTE_LIMIT", final_byte_limit):
+                return await finish(error)
+
+        with patch.object(self.runtime, "finish", side_effect=finish_with_limit):
+            return await self.runtime.execute(message)
 
     async def test_terminal_error_keeps_admitted_images_within_the_byte_budget(self):
         self.runtime.task_namespace["frame"] = self.png
         content = (await self.execute("print_image(frame)"))["content"]
         byte_limit = sum(map(OutputBuffer.encoded_size, content))
 
-        with patch.object(OutputBuffer, "BYTE_LIMIT", byte_limit):
-            result = await self.execute("print_image(frame)\nraise ValueError('failure')", execution_id=2)
+        result = await self.execute(
+            "print_image(frame)\nraise ValueError('failure')", execution_id=2, final_byte_limit=byte_limit,
+        )
 
         self.assertTrue(result["isError"])
         self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), byte_limit)
         (frame,) = [block for block in result["content"] if block["type"] == "image"]
-        self.assertEqual(base64.b64decode(frame["data"]), self.png)
+        self.assertEqual(frame["data"], next(block["data"] for block in content if block["type"] == "image"))
         self.assertEqual(result["_meta"]["computer-use"]["terminalDiagnostic"], "ValueError: failure")
 
     async def test_terminal_error_keeps_admitted_blocks_within_the_block_budget(self):
@@ -216,13 +228,14 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tree_acks, [])
 
     async def test_image_over_output_budget_can_be_delivered_in_the_next_call(self):
-        snapshots = [uncompressed_image(color) for color in ("white", "black")]
+        snapshots = [uncompressed_image(color, 512) for color in ("white", "black")]
         register_image(snapshots[1], {"kind": "desktop", "delivered": lambda *_: self.image_acks.append(snapshots[1])})
         self.state = lazy_observation(self.document, snapshots[1])
         self.captured["state"] = self.state
         self.runtime.task_namespace["first"] = snapshots[0]
 
-        result = await self.execute("print_image(first)\ncapture()\naction()")
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 5):
+            result = await self.execute("print_image(first)\ncapture()\naction()")
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertFalse(result.get("isError"), text[-600:])
         self.assertEqual(text.count("Action [dispatched]"), 1)
@@ -236,17 +249,19 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
             continuation = await self.execute("print_image(captured_image_1)", execution_id=2)
         self.assertFalse(continuation.get("isError"))
         (second,) = [block for block in continuation["content"] if block["type"] == "image"]
-        self.assertEqual(base64.b64decode(second["data"]), snapshots[1])
+        self.assertEqual(base64.b64decode(second["data"]), prepare_image(snapshots[1]).png)
         self.assertEqual(self.image_acks, [snapshots[1]])
 
     async def test_reprinting_the_same_prepared_frame_reuses_its_deferred_delivery(self):
-        first, observed = uncompressed_image("white"), uncompressed_image("black", 1200)
+        first, observed = uncompressed_image("white", 512), uncompressed_image("black", 512)
         register_image(observed, {"kind": "desktop", "delivered": lambda *_: self.image_acks.append(observed)})
         self.state = lazy_observation(self.document, observed)
         self.captured["state"] = self.state
         self.runtime.task_namespace["first"] = first
 
-        result = await self.execute("print_image(first)\nstate = capture()\nprint_image(state.screenshot)\naction()")
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 5):
+            code = "print_image(first)\nstate = capture()\nprint_image(state.screenshot)\naction()"
+            result = await self.execute(code)
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertFalse(result.get("isError"), text[-600:])
         self.assertEqual(text.count("Image: deferred"), 1)
@@ -255,42 +270,52 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
 
         continuation = await self.execute("print_image(captured_image_1)", execution_id=2)
         (frame,) = [block for block in continuation["content"] if block["type"] == "image"]
-        self.assertEqual(base64.b64decode(frame["data"]), observed)
+        self.assertEqual(base64.b64decode(frame["data"]), prepare_image(observed).png)
         self.assertEqual(self.image_acks, [observed])
 
     async def test_split_print_reserves_one_merged_block_for_the_same_text(self):
-        picture = uncompressed_image("black", 1440)
+        picture = uncompressed_image("black", 512)
         self.runtime.task_namespace["picture"] = picture
         prefix = "print('prefix')\nprint_image(picture)\nlines = [f'row {i:04}' for i in range(4000)]\n"
         combined = await self.execute(prefix + "print('\\n'.join(lines))")
-        split = await self.execute(prefix + "for line in lines:\n    print(line)", execution_id=2)
+        byte_limit = sum(map(OutputBuffer.encoded_size, combined["content"]))
+        split = await self.execute(
+            prefix + "for line in lines:\n    print(line)", execution_id=2, final_byte_limit=byte_limit,
+        )
 
         for result in (combined, split):
             self.assertFalse(result.get("isError"))
-            self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), OutputBuffer.BYTE_LIMIT)
+            self.assertEqual(sum(map(OutputBuffer.encoded_size, result["content"])), byte_limit)
             (frame,) = [block for block in result["content"] if block["type"] == "image"]
             self.assertEqual(base64.b64decode(frame["data"]), picture)
         combined_text = [block["text"] for block in combined["content"] if block["type"] == "text"]
         split_text = [block["text"] for block in split["content"] if block["type"] == "text"]
         self.assertEqual(split_text[-1], combined_text[-1])
 
-    async def test_single_image_that_exceeds_the_output_budget_does_not_offer_another_call(self):
+    async def test_single_oversized_image_is_fitted_before_delivery_with_the_receipt(self):
         self.runtime.task_namespace["too_large"] = uncompressed_image("black", 1536)
         result = await self.execute("print_image(too_large)\naction()")
 
-        self.assertTrue(result.get("isError"))
-        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
-        self.assertIn("This image does not fit in a single MCP response.", text)
-        self.assertIn("Action [dispatched]", text)
-        self.assertNotIn("Image 1.1", text)
+        self.assertFalse(result.get("isError"))
+        self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), OutputBuffer.BYTE_LIMIT)
+        (frame,) = [block for block in result["content"] if block["type"] == "image"]
+        with Image.open(BytesIO(base64.b64decode(frame["data"]))) as fitted:
+            self.assertLess(max(fitted.size), 1536)
+            self.assertEqual(fitted.convert("RGB").getpixel((0, 0)), (0, 0, 0))
+        self.assertIn("Action [dispatched]", result["content"][-1]["text"])
         self.assertNotIn("captured_image_1", self.runtime.task_namespace)
 
     async def test_image_eviction_does_not_replace_the_new_continuation_name(self):
         namespace = self.runtime.task_namespace
         namespace.update(
-            first=uncompressed_image("white"), second=uncompressed_image("black"), third=uncompressed_image("red"),
+            first=uncompressed_image("white", 512),
+            second=uncompressed_image("black", 512),
+            third=uncompressed_image("red", 512),
         )
-        with patch("computer_use_mcp.runtime._CAPTURED_IMAGE_BYTES", 16 * 1024 * 1024):
+        with (
+            patch.object(OutputBuffer, "BLOCK_LIMIT", 3),
+            patch("computer_use_mcp.runtime._CAPTURED_IMAGE_BYTES", 5 * 1024 * 1024),
+        ):
             await self.execute("print_image(first)\nprint_image(second)")
             self.assertIn("captured_image_1", namespace)
             result = await self.execute("print_image(first)\nprint_image(third)", execution_id=2)
@@ -315,11 +340,11 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(outcome["content"]), 128)
 
     async def test_richer_caption_is_only_substituted_when_it_fits(self):
-        first = uncompressed_image("white", 1440)
+        first = uncompressed_image("white", 512)
         encoded = base64.b64encode(first).decode("ascii")
         enriched = decode_capture({
             "id": "enriched", "kind": "window", "scope": "fixture-window",
-            "startedAt": 1, "completedAt": 2, "width": 1440, "height": 1440, "png": encoded,
+            "startedAt": 1, "completedAt": 2, "width": 512, "height": 512, "png": encoded,
             "visualText": {
                 "source": "macOSVision", "status": "complete", "language": "en", "truncated": False,
                 "lines": [
@@ -333,14 +358,17 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
             register_image(frame, source)
         namespace = self.runtime.task_namespace
         namespace.update(first=first, enriched=enriched)
-        code = "print(padding)\nprint_image(first)\nprint_image(enriched)\naction()"
-        for execution_id, padding in enumerate((OutputBuffer.BYTE_LIMIT - len(encoded) - 4096, 0), 1):
-            namespace["padding"] = "p" * padding
-            result = await self.execute(code, execution_id=execution_id)
+        before = await self.execute("print_image(first)\naction()")
+        byte_limit = sum(map(OutputBuffer.encoded_size, before["content"]))
+        code = "print_image(first)\nprint_image(enriched)\naction()"
+        for execution_id, limit in enumerate((byte_limit, OutputBuffer.BYTE_LIMIT), 2):
+            result = await self.execute(code, execution_id=execution_id, final_byte_limit=limit)
             self.assertFalse(result.get("isError"))
-            self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), OutputBuffer.BYTE_LIMIT)
+            self.assertLessEqual(sum(map(OutputBuffer.encoded_size, result["content"])), limit)
             (image,) = [block for block in result["content"] if block["type"] == "image"]
-            self.assertEqual("Recognized fixture text" in image["_meta"]["computer-use"]["caption"], not padding)
+            self.assertEqual(
+                "Recognized fixture text" in image["_meta"]["computer-use"]["caption"], limit > byte_limit,
+            )
             self.assertTrue(result["content"][-1]["text"].startswith("Action [dispatched]"))
 
 

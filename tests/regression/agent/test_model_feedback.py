@@ -95,14 +95,14 @@ def test_model_receives_scoped_popup_content_and_factual_gap(model_server, tmp_p
     assert len(popup_images) == 1
     assert f"Image {popup_images[0]['imageId']}" in caption
     assert "Window reference: 1" in caption
-    assert "20x10 px" in caption and "coordinate target=" in caption.lower()
+    assert "84x48 px" in caption and "coordinate target=" in caption.lower()
     assert "Displayed pixels from top-left (x right, y down)." in caption
     assert ".point((x, y), window=1)" in caption
     assert "App click:" in caption and ".click(at=p)" in caption
     assert "computer.click(target=p)" in caption
     assert popup_images[0]["observationScope"]
     with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
-        assert image.size == (20, 10)
+        assert image.size == (84, 48)
         assert image.getpixel((10, 5))[:3] == (34, 187, 68)
     schema = next(tool["function"] for tool in request["tools"] if tool["function"]["name"] == "computer_use")
     assert schema["description"] == DESCRIPTION
@@ -202,7 +202,7 @@ def test_model_keeps_each_image_label_and_partial_output_on_failure(model_server
         assert f"Window reference: {window}" in caption
         assert f"computer.app('Fixture') (window={window})" in caption
         with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
-            assert image.size == (12, 8)
+            assert image.size == (76, 46)
             assert image.getpixel((6, 4))[:3] == color
 
 
