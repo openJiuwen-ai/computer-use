@@ -134,7 +134,13 @@ class ComputerUseRail(AgentRail):
         contradict a verified change elsewhere in the same call.
         """
         progress = data.get("execution_progress") or {}
-        receipts = [item for item in progress.get("receipts") or () if isinstance(item, dict)]
+        # Progress retains only the last eight receipts. Captions use absolute
+        # action numbers even after the first receipts have fallen out.
+        receipts = {
+            item.get("number", position): item
+            for position, item in enumerate(progress.get("receipts") or (), 1)
+            if isinstance(item, dict)
+        }
         repeated = False
         for item in data.get("multimodal", ()):
             scope, url = item.get("observation_scope"), item.get("data_url")
@@ -150,7 +156,7 @@ class ComputerUseRail(AgentRail):
             if match is None:
                 continue
             action = int(match.group(1))
-            receipt = receipts[action - 1] if 1 <= action <= len(receipts) else None
+            receipt = receipts.get(action)
             status = str((receipt or {}).get("status") or "")
             if status not in ("dispatched", "verified") or before is None:
                 continue
