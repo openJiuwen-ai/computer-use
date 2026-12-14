@@ -158,7 +158,147 @@ MCP returns text diffs by default to reduce repeated context. To discover, write
 
 ## Feature tree
 
-- [ ] TODO: Add the feature tree.
+The feature tree covers **16 capabilities in 6 categories**. You can manage apps and windows, inspect the UI, send input, watch actions as they run, integrate an agent, and use an isolated desktop. Compare [platform support](#platform-support) across macOS, Windows and Linux.
+
+[View the full feature tree (Chinese)](docs/backend-feature-tree.md)
+
+```text
+CUA
+├─ Apps and windows
+│  ├─ APP-01 Find and launch apps → list_apps() / app(selector) → App.read()
+│  ├─ APP-02 List and select windows → App.read(window=...)
+│  └─ APP-03 Close and reopen windows → App menus, buttons or shortcuts
+├─ Observation
+│  ├─ OBS-01 Query the accessibility tree → read(view="tree") / read_text()
+│  ├─ OBS-02 Screenshots and coordinates → read(view="image") / point() / preview()
+│  └─ OBS-03 OCR and VisualRef → read(view="both", visual="always") / VisualRef
+├─ Input and actions
+│  ├─ INPUT-01 Mouse input → click() / scroll() / drag() / begin_drag()
+│  ├─ INPUT-02 Keyboard and focus → type_text() / paste() / press_key() / focus()
+│  └─ INPUT-03 Native control actions → Element.perform_action() / open_menu()
+├─ Execution visibility
+│  ├─ SHOW-01 Picture-in-picture preview → window_preview() / PreviewStream
+│  └─ SHOW-02 Virtual cursor → Set COMPUTER_USE_POINTER=0 to hide it.
+├─ Runtime and integration
+│  ├─ RUN-01 Python SDK → Computer / App / Element
+│  ├─ RUN-02 MCP → computer_use / computer_use_reset
+│  ├─ RUN-03 DeepAgent → computer-use-agent / ComputerUseToolkit
+│  └─ RUN-04 Host plugin → No standalone package
+└─ Isolated desktop (Windows only)
+   └─ DESK-01 Isolated desktop session → computer-use-mcp --desktop isolated
+```
+
+### Platform support
+
+✓ Supported　　— Unavailable
+
+<table>
+  <thead>
+    <tr>
+      <th>Category</th>
+      <th>ID / Capability</th>
+      <th>macOS</th>
+      <th>Windows</th>
+      <th>Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">Apps and windows</td>
+      <td>APP-01 Find and launch apps</td>
+      <td>✓ Find installed or running apps and launch in the background</td>
+      <td>✓ List apps with windows and launch by name or ID</td>
+      <td>✓ Find and launch apps via AT-SPI and Gio. Some <code>.desktop</code> launch modes are unavailable.</td>
+    </tr>
+    <tr>
+      <td>APP-02 List and select windows</td>
+      <td>✓ Select an app or window. List windows with <code>list_windows()</code>.</td>
+      <td>✓ Select an app or window, including by exact title</td>
+      <td>✓ Pick a window from the results of <code>App.read()</code></td>
+    </tr>
+    <tr>
+      <td>APP-03 Close and reopen windows</td>
+      <td>✓ Close windows and request a new one in the background with <code>App.reopen()</code></td>
+      <td>✓ Close a window and reopen it through the app</td>
+      <td>✓ Use app-provided actions or, on X11, interact with the UI</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">Observation</td>
+      <td>OBS-01 Query the accessibility tree</td>
+      <td>✓ Query controls, menus and paginated text via AX</td>
+      <td>✓ Read controls, menus and text exposed through UIA</td>
+      <td>✓ Read via AT-SPI, including on Wayland</td>
+    </tr>
+    <tr>
+      <td>OBS-02 Screenshots and coordinates</td>
+      <td>✓ Capture apps, windows or the desktop and select points</td>
+      <td>✓ Capture the desktop or a window. Hidden or minimized windows may be unavailable.</td>
+      <td>✓ Capture windows or the desktop and map points on X11</td>
+    </tr>
+    <tr>
+      <td>OBS-03 OCR and VisualRef</td>
+      <td>✓ Locate text regions with Vision</td>
+      <td>✓ Locate text regions with system OCR</td>
+      <td>— No built-in OCR. A vision model can read X11 screenshots.</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">Input and actions</td>
+      <td>INPUT-01 Mouse input</td>
+      <td>✓ Click, scroll or drag in one or more steps</td>
+      <td>✓ Click, scroll or drag in one or more steps</td>
+      <td>✓ Click, scroll and drag on X11. Hold a drag across calls, globally or in a specific window.</td>
+    </tr>
+    <tr>
+      <td>INPUT-02 Keyboard and focus</td>
+      <td>✓ Type, replace, paste, press keys and focus controls</td>
+      <td>✓ Type, replace, paste, press keys and focus controls. Pasted text stays on the clipboard.</td>
+      <td>✓ X11 supports keystrokes and targeted paste. Apps may expose EditableText for direct edits.</td>
+    </tr>
+    <tr>
+      <td>INPUT-03 Native control actions</td>
+      <td>✓ AX control and menu actions</td>
+      <td>✓ UIA control and menu actions</td>
+      <td>✓ AT-SPI actions exposed by the app, including on Wayland</td>
+    </tr>
+    <tr>
+      <td rowspan="2" align="center" valign="middle">Execution visibility</td>
+      <td>SHOW-01 Picture-in-picture preview</td>
+      <td>✓ Preview a single window or combine windows from one app</td>
+      <td>✓ Live preview of one window</td>
+      <td>— On-demand X11 screenshots only</td>
+    </tr>
+    <tr>
+      <td>SHOW-02 Virtual cursor</td>
+      <td>✓ Click, drag, scroll and text entry cues</td>
+      <td>✓ Click, drag, scroll and text entry cues</td>
+      <td>✓ Click, drag, scroll and text entry cues on X11</td>
+    </tr>
+    <tr>
+      <td rowspan="4" align="center" valign="middle">Runtime and integration</td>
+      <td>RUN-01 Python SDK</td>
+      <td colspan="3">✓ Use Python to interact with apps, controls or the entire desktop.</td>
+    </tr>
+    <tr>
+      <td>RUN-02 MCP</td>
+      <td colspan="3">✓ Run code in a persistent Python session and reset it as needed. Desktop actions on Linux require a graphical session.</td>
+    </tr>
+    <tr>
+      <td>RUN-03 DeepAgent</td>
+      <td colspan="3">✓ Run the reference agent or add desktop tools to an existing agent.</td>
+    </tr>
+    <tr>
+      <td>RUN-04 Host plugin</td>
+      <td colspan="3">— No standalone host plugin is available.</td>
+    </tr>
+    <tr>
+      <td rowspan="1" align="center" valign="middle">Isolated desktop</td>
+      <td>DESK-01 Isolated desktop session</td>
+      <td>— Unavailable</td>
+      <td>✓ Run and preview tasks in a Windows child session</td>
+      <td>— Unavailable</td>
+    </tr>
+  </tbody>
+</table>
 
 ## Contributing
 
@@ -167,6 +307,7 @@ Issues and pull requests are welcome. Before submitting, please make sure that:
 1. Native driver changes come with instructions that build cleanly on a local machine.
 2. Engine-layer changes introduce no dependency on any agent framework.
 3. New behavior is covered by unit tests or a reproducible probe script.
+4. Changes to features or platform support are reflected in both READMEs and the [detailed feature tree](docs/backend-feature-tree.md).
 
 See [AGENTS.md](AGENTS.md) for project guidelines.
 
