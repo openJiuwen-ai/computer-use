@@ -13,5 +13,6 @@
 | !83 | 2026-12-09 | [公共 !83 · \[WIP\]feat(sdk): 导出可跨会话重定位的 Element 控件路径](../../../features/2026/12/F_20261209_1417_public-pr-83.md) |
 | !84 | 2026-12-09 | [公共 !84 · feat: add JiuwenSwarm Computer Use plugin](../../../features/2026/12/F_20261209_1515_public-pr-84.md) |
 | !85 | 2026-12-09 | [编码 Agent 文档改为直接维护 Markdown 目录](../../../changes/2026/12/C_20261209_1723_markdown-history-navigation.md) |
+| !85 | 2026-12-14 | [按故障定位开发入口并关联原问题的后续证据](../../../changes/2026/12/C_20261214_agent-troubleshooting-and-history-navigation.md) |
 
 [上一级索引](INDEX.md)

@@ -1,31 +1,31 @@
 # GitCode 公共 issue · 0001–0025
 
-| 原编号 | 日期 | 档案 |
-| --- | --- | --- |
-| #1 | 2026-11-03 | [\[Linux\] 公共 #1 · 建议补充 Linux 下 Wayland 环境限制与主流发行版依赖说明](../../../issues/2026/11/I_20261103_0136_public-issue-1.md) |
-| #2 | 2026-11-09 | [公共 #2 · \[Feature\]: computer use支持多路径优选](../../../issues/2026/11/I_20261109_1735_public-issue-2.md) |
-| #3 | 2026-11-09 | [公共 #3 · \[Feature\]: Computer Use 首版本实现](../../../issues/2026/11/I_20261109_2126_public-issue-3.md) |
-| #4 | 2026-11-09 | [公共 #4 · \[Feature\]: Computer Use 支持 Compilation（经验 JIT 编译）](../../../issues/2026/11/I_20261109_2127_public-issue-4.md) |
-| #5 | 2026-11-09 | [公共 #5 · \[Feature\]: Computer Use 支持 Decisions / systemone 接口](../../../issues/2026/11/I_20261109_2138_public-issue-5.md) |
-| #6 | 2026-11-10 | [公共 #6 · \[Roadmap\]: openJiuwen computer-use 2026 Q4Roadmaps](../../../issues/2026/11/I_20261110_1404_public-issue-6.md) |
-| #7 | 2026-11-10 | [公共 #7 · \[文档\]: README 徽章要求 Python 3.12，pyproject 仍允许 3.11](../../../issues/2026/11/I_20261110_1801_public-issue-7.md) |
-| #8 | 2026-11-11 | [\[macOS\] 公共 #8 · \[Bug\]: macOS driver fails to build with Swift 6.3.3 actor isolation diagnostics](../../../issues/2026/11/I_20261111_1715_public-issue-8.md) |
-| #9 | 2026-11-06 | [公共 #9 · computer use功能增强建议](../../../issues/2026/11/I_20261106_2356_public-issue-9.md) |
-| #10 | 2026-11-18 | [公共 #10 · \[Feature\]: 增加本地 CodeCheck 检查，减少 CI 等待和重复整改](../../../issues/2026/11/I_20261118_1653_public-issue-10.md) |
-| #11 | 2026-11-19 | [公共 #11 · \[Feature\]: 保持AX 优先的 OCR 视觉引用](../../../issues/2026/11/I_20261119_1805_public-issue-11.md) |
-| #12 | 2026-11-20 | [公共 #12 · \[Bug\]: 补充回归测试用例](../../../issues/2026/11/I_20261120_1806_public-issue-12.md) |
-| #13 | 2026-11-23 | [\[macOS\] 公共 #13 · \[Bug\]: 开发时支持MacOS编译出与父进程共享权限的包，以避免每次出包都要重新授权，降低开发迭代成本](../../../issues/2026/11/I_20261123_2031_public-issue-13.md) |
-| #14 | 2026-11-25 | [公共 #14 · \[Doc\]: 增加安全策略说明文档](../../../issues/2026/11/I_20261125_1448_public-issue-14.md) |
-| #15 | 2026-11-26 | [公共 #15 · \[Feature\]: osworld cua agent 代码](../../../issues/2026/11/I_20261126_1533_public-issue-15.md) |
-| #16 | 2026-11-28 | [公共 #16 · \[Bug\]: AGENTS.md 指向仓库外 cua-docs 的链接无法访问](../../../issues/2026/11/I_20261128_1612_public-issue-16.md) |
-| #17 | 2026-11-30 | [公共 #17 · \[Feature\]: 多窗口后台输入的接收者绑定、活动态与派发回执](../../../issues/2026/11/I_20261130_2330_public-issue-17.md) |
-| #18 | 2026-12-01 | [公共 #18 · \[Feature\]: 增加后台化的交互模式](../../../issues/2026/12/I_20261201_1533_public-issue-18.md) |
-| #19 | 2026-12-01 | [公共 #19 · 滑块拖动类操作优化](../../../issues/2026/12/I_20261201_1958_public-issue-19.md) |
-| #20 | 2026-12-02 | [\[Linux\] 公共 #20 · \[Bug\]: Linux: a key sent while LibreOffice Calc's Name Box has focus makes soffice.bin grow by 3 GB (Ubuntu 22.04) or stay busy for 48 s (24.04)](../../../issues/2026/12/I_20261202_1642_public-issue-20.md) |
-| #21 | 2026-12-02 | [公共 #21 · \[Feature\]: win独立桌面执行cua](../../../issues/2026/12/I_20261202_1804_public-issue-21.md) |
-| #22 | 2026-12-08 | [公共 #22 · 预编译 wheel 无法跨 CPython 小版本安装](../../../issues/2026/12/I_20261208_1042_public-issue-22.md) |
-| #23 | 2026-12-08 | [公共 #23 · \[Feature\]: computer-use 插件化](../../../issues/2026/12/I_20261208_1200_public-issue-23.md) |
-| #24 | 2026-12-08 | [公共 #24 · \[Bug\]: mac源码构建 第4步提示Jiuwen CUA 尚未构建](../../../issues/2026/12/I_20261208_1516_public-issue-24.md) |
-| #25 | 2026-12-08 | [公共 #25 · \[Feature\]: Computer Use 与浏览器使用能力统一](../../../issues/2026/12/I_20261208_1530_public-issue-25.md) |
+| 原编号 | 日期 | 档案 | 关联的 GitCode PR 记录 |
+| --- | --- | --- | --- |
+| #1 | 2026-11-03 | [\[Linux\] 公共 #1 · 建议补充 Linux 下 Wayland 环境限制与主流发行版依赖说明](../../../issues/2026/11/I_20261103_0136_public-issue-1.md) | [!27](../../../changes/2026/11/C_20261116_0942_public-pr-27.md) |
+| #2 | 2026-11-09 | [公共 #2 · \[Feature\]: computer use支持多路径优选](../../../issues/2026/11/I_20261109_1735_public-issue-2.md) | [!16](../../../features/2026/11/F_20261110_1008_public-pr-16.md) |
+| #3 | 2026-11-09 | [公共 #3 · \[Feature\]: Computer Use 首版本实现](../../../issues/2026/11/I_20261109_2126_public-issue-3.md) | [!10](../../../features/2026/11/F_20261110_2045_public-pr-10.md) · [!18](../../../features/2026/11/F_20261112_1146_public-pr-18.md) · [!23](../../../features/2026/11/F_20261113_1422_public-pr-23.md) · [!27](../../../changes/2026/11/C_20261116_0942_public-pr-27.md) · [!28](../../../changes/2026/11/C_20261116_1156_public-pr-28.md) · [!32](../../../features/2026/11/F_20261117_2028_public-pr-32.md) · [!33](../../../features/2026/11/F_20261117_2241_public-pr-33.md) · [!36](../../../changes/2026/11/C_20261119_1131_public-pr-36.md) |
+| #4 | 2026-11-09 | [公共 #4 · \[Feature\]: Computer Use 支持 Compilation（经验 JIT 编译）](../../../issues/2026/11/I_20261109_2127_public-issue-4.md) | [!25](../../../features/2026/11/F_20261113_1039_public-pr-25.md) · [!57](../../../features/2026/12/F_20261202_1753_public-pr-57.md) · [!71](../../../features/2026/12/F_20261207_1958_public-pr-71.md) · [!72](../../../features/2026/12/F_20261207_2025_public-pr-72.md) · [!83](../../../features/2026/12/F_20261209_1417_public-pr-83.md) |
+| #5 | 2026-11-09 | [公共 #5 · \[Feature\]: Computer Use 支持 Decisions / systemone 接口](../../../issues/2026/11/I_20261109_2138_public-issue-5.md) | [!58](../../../features/2026/12/F_20261202_1756_public-pr-58.md) · [!78](../../../bugfix/2026/12/B_20261209_0015_public-pr-78.md) |
+| #6 | 2026-11-10 | [公共 #6 · \[Roadmap\]: openJiuwen computer-use 2026 Q4Roadmaps](../../../issues/2026/11/I_20261110_1404_public-issue-6.md) | — |
+| #7 | 2026-11-10 | [公共 #7 · \[文档\]: README 徽章要求 Python 3.12，pyproject 仍允许 3.11](../../../issues/2026/11/I_20261110_1801_public-issue-7.md) | [!10](../../../features/2026/11/F_20261110_2045_public-pr-10.md) |
+| #8 | 2026-11-11 | [\[macOS\] 公共 #8 · \[Bug\]: macOS driver fails to build with Swift 6.3.3 actor isolation diagnostics](../../../issues/2026/11/I_20261111_1715_public-issue-8.md) | [!20](../../../bugfix/2026/11/B_20261111_1726_public-pr-20.md) · [!21](../../../bugfix/2026/11/B_20261112_1508_public-pr-21.md) · [!22](../../../bugfix/2026/11/B_20261112_1113_public-pr-22.md) |
+| #9 | 2026-11-06 | [公共 #9 · computer use功能增强建议](../../../issues/2026/11/I_20261106_2356_public-issue-9.md) | — |
+| #10 | 2026-11-18 | [公共 #10 · \[Feature\]: 增加本地 CodeCheck 检查，减少 CI 等待和重复整改](../../../issues/2026/11/I_20261118_1653_public-issue-10.md) | [!34](../../../changes/2026/11/C_20261118_1141_public-pr-34.md) |
+| #11 | 2026-11-19 | [公共 #11 · \[Feature\]: 保持AX 优先的 OCR 视觉引用](../../../issues/2026/11/I_20261119_1805_public-issue-11.md) | [!38](../../../features/2026/11/F_20261123_1241_public-pr-38.md) |
+| #12 | 2026-11-20 | [公共 #12 · \[Bug\]: 补充回归测试用例](../../../issues/2026/11/I_20261120_1806_public-issue-12.md) | [!39](../../../bugfix/2026/11/B_20261123_2053_public-pr-39.md) |
+| #13 | 2026-11-23 | [\[macOS\] 公共 #13 · \[Bug\]: 开发时支持MacOS编译出与父进程共享权限的包，以避免每次出包都要重新授权，降低开发迭代成本](../../../issues/2026/11/I_20261123_2031_public-issue-13.md) | [!40](../../../bugfix/2026/11/B_20261125_1033_public-pr-40.md) |
+| #14 | 2026-11-25 | [公共 #14 · \[Doc\]: 增加安全策略说明文档](../../../issues/2026/11/I_20261125_1448_public-issue-14.md) | [!41](../../../changes/2026/11/C_20261126_1523_public-pr-41.md) |
+| #15 | 2026-11-26 | [公共 #15 · \[Feature\]: osworld cua agent 代码](../../../issues/2026/11/I_20261126_1533_public-issue-15.md) | [!46](../../../features/2026/11/F_20261126_2018_public-pr-46.md) · [!63](../../../changes/2026/12/C_20261203_1627_public-pr-63.md) |
+| #16 | 2026-11-28 | [公共 #16 · \[Bug\]: AGENTS.md 指向仓库外 cua-docs 的链接无法访问](../../../issues/2026/11/I_20261128_1612_public-issue-16.md) | [!43](../../../changes/2026/11/C_20261126_0947_public-pr-43.md) |
+| #17 | 2026-11-30 | [公共 #17 · \[Feature\]: 多窗口后台输入的接收者绑定、活动态与派发回执](../../../issues/2026/11/I_20261130_2330_public-issue-17.md) | — |
+| #18 | 2026-12-01 | [公共 #18 · \[Feature\]: 增加后台化的交互模式](../../../issues/2026/12/I_20261201_1533_public-issue-18.md) | [!47](../../../features/2026/12/F_20261201_1606_public-pr-47.md) · [!48](../../../features/2026/12/F_20261201_1952_public-pr-48.md) · [!49](../../../features/2026/12/F_20261201_1617_public-pr-49.md) · [!50](../../../features/2026/12/F_20261201_2139_public-pr-50.md) · [!53](../../../features/2026/12/F_20261202_1531_public-pr-53.md) · [!55](../../../features/2026/12/F_20261202_1636_public-pr-55.md) · [!59](../../../features/2026/12/F_20261204_1048_public-pr-59.md) · [!64](../../../features/2026/12/F_20261203_1728_public-pr-64.md) · [!65](../../../changes/2026/12/C_20261203_1748_public-pr-65.md) · [!66](../../../changes/2026/12/C_20261203_1756_public-pr-66.md) · [!67](../../../changes/2026/12/C_20261204_1757_public-pr-67.md) · [!68](../../../changes/2026/12/C_20261203_1853_public-pr-68.md) · [!69](../../../features/2026/12/F_20261204_1148_public-pr-69.md) · [!81](../../../bugfix/2026/12/B_20261209_1043_public-pr-81.md) |
+| #19 | 2026-12-01 | [公共 #19 · 滑块拖动类操作优化](../../../issues/2026/12/I_20261201_1958_public-issue-19.md) | [!51](../../../bugfix/2026/12/B_20261202_1659_public-pr-51.md) · [!52](../../../bugfix/2026/12/B_20261201_2020_public-pr-52.md) · [!54](../../../changes/2026/12/C_20261202_1753_public-pr-54.md) · [!70](../../../features/2026/12/F_20261209_1502_public-pr-70.md) · [!76](../../../changes/2026/12/C_20261208_1953_public-pr-76.md) · [!79](../../../features/2026/12/F_20261209_0209_public-pr-79.md) · [!80](../../../changes/2026/12/C_20261209_0209_public-pr-80.md) |
+| #20 | 2026-12-02 | [\[Linux\] 公共 #20 · \[Bug\]: Linux: a key sent while LibreOffice Calc's Name Box has focus makes soffice.bin grow by 3 GB (Ubuntu 22.04) or stay busy for 48 s (24.04)](../../../issues/2026/12/I_20261202_1642_public-issue-20.md) | [!56](../../../bugfix/2026/12/B_20261202_1647_public-pr-56.md) |
+| #21 | 2026-12-02 | [公共 #21 · \[Feature\]: win独立桌面执行cua](../../../issues/2026/12/I_20261202_1804_public-issue-21.md) | — |
+| #22 | 2026-12-08 | [公共 #22 · 预编译 wheel 无法跨 CPython 小版本安装](../../../issues/2026/12/I_20261208_1042_public-issue-22.md) | [!73](../../../bugfix/2026/12/B_20261208_1038_public-pr-73.md) |
+| #23 | 2026-12-08 | [公共 #23 · \[Feature\]: computer-use 插件化](../../../issues/2026/12/I_20261208_1200_public-issue-23.md) | [!84](../../../features/2026/12/F_20261209_1515_public-pr-84.md) |
+| #24 | 2026-12-08 | [公共 #24 · \[Bug\]: mac源码构建 第4步提示Jiuwen CUA 尚未构建](../../../issues/2026/12/I_20261208_1516_public-issue-24.md) | [!75](../../../changes/2026/12/C_20261208_1941_public-pr-75.md) |
+| #25 | 2026-12-08 | [公共 #25 · \[Feature\]: Computer Use 与浏览器使用能力统一](../../../issues/2026/12/I_20261208_1530_public-issue-25.md) | — |
 
 [上一级索引](INDEX.md)

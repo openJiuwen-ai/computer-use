@@ -1,5 +1,7 @@
 # 延迟、预算与性能
 
+[2026-12-09 编目](../../../COVERAGE.md)的主题分页。查该主题的后续事件，在仓库根目录用 `rg -l '^topics: .*performance' .agents/agent-docs/history`。
+
 - [2026-12](2026-12/INDEX.md)（13 条）
 - [2026-11](2026-11/INDEX.md)（115 条）
 - [2026-10](2026-10/INDEX.md)（60 条）

@@ -2,6 +2,8 @@
 
 Computer Use 让 Agent 观察和操作桌面。Agent 决定下一步，SDK 负责把这次操作交付给正确目标，系统后端负责实际采集与派发。开发和检视代码时，遵循适用于全仓的[项目开发准则](.agents/agent-docs/project/INDEX.md)。
 
+从 [Coding Agent 工作台](.agents/INDEX.md) 按任务进入。改功能查[源码与测试](.agents/agent-docs/project/modules/INDEX.md)，排查异常查[故障定位手册](.agents/agent-docs/project/troubleshooting/INDEX.md)，追溯旧案查[原问题号或 PR](.agents/agent-docs/history/indexes/sources/INDEX.md)。全文检索时显式指定隐藏目录，如 `rg -n -F '| CUA-0415 |' .agents/agent-docs/history/indexes/sources/cua`。
+
 ## 仓库结构
 
 - `computer_use_agent/` 组装 openJiuwen DeepAgent，管理模型、对话和工具循环。[CLI 入口](computer_use_agent/cli/main.py)
@@ -25,9 +27,10 @@ Computer Use 让 Agent 观察和操作桌面。Agent 决定下一步，SDK 负�
 
 - 保持公开 SDK 同步并可独立导入。模型与 Agent 框架的依赖放在 Agent 层，MCP 与参考 Agent 共用引擎的桌面操作语义。
 - 将检查放在依赖它的机制和阶段。一条路线不可用时，在本次调用内评估其他合格路线。输入可能已经派发时，保留已知进度，避免重复执行。
-- 改动前可按症状或旧问题号查[演进档案](.agents/agent-docs/history/INDEX.md)。现行手册、历史记录和来源索引都从 [.agents 目录](.agents/INDEX.md) 进入。
+- 参考[演进档案](.agents/agent-docs/history/INDEX.md)中的反例时，核对后续修订、复验范围和当前检出。用实际接收者和控件能力解释原因，应用名和版本用于复现。
 
 ## 验证与提交
 
 - 缺陷修复附最小回归，确认修前失败、修后通过，再验证相邻正常行为和原任务链。改动原生派发时，在对应平台核对实际接收者和输入次数。[测试与实机验证](.agents/agent-docs/project/development/INDEX.md)
-- PR 写明问题、修改位置、验证命令和实际结果。`.agents/` 下只存放 Markdown 文件，索引和来源清单也直接在文档中维护。追加历史记录时同步更新相关目录，并从根指引或原问题号验证能打开新记录。[编目约定](.agents/agent-docs/project/development/history.md)
+- PR 写明问题、修改位置、验证命令和实际结果。行为变化时更新对应手册，可复用的诊断方法写入故障定位页。
+- `.agents/` 只存放 Markdown。按[编目约定](.agents/agent-docs/project/development/history.md)追加历史事件，同步相关目录，从根指引或原问题号核验能打开新记录和关联证据。

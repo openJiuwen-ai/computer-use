@@ -1,6 +1,8 @@
 # 项目手册与开发准则
 
-Computer Use 把明确的操作意图落实到真实桌面。模型判断要做什么、结果是否满足业务目标；SDK 承担目标解析、准备、派发、清理和有界恢复。下面的准则适用于全仓。初次开发先读[项目与架构](architecture.md)，再按本页末尾的表进入负责该行为的模块。
+Computer Use 把明确的操作意图落实到真实桌面。模型判断要做什么、结果是否满足业务目标。SDK 承担目标解析、准备、派发、清理和有界恢复。下面的准则适用于全仓。
+
+初次开发从[项目架构](architecture.md)进入。已有异常时，从[故障定位手册](troubleshooting/INDEX.md)选择能区分原因的对照，再查[执行契约](specs/INDEX.md)与[源码责任](modules/INDEX.md)。
 
 ## 开发中最容易引入的错误
 
@@ -34,10 +36,12 @@ Computer Use 把明确的操作意图落实到真实桌面。模型判断要做�
 | 要做的事 | 说明与入口 |
 | --- | --- |
 | 了解参考 Agent、MCP、Engine（SDK）和三个系统后端的分工，追踪一次读写 | [项目架构](architecture.md) · [按源码模块定位](modules/INDEX.md) · [项目概览](overview.md) |
-| 窗口读不到、编号错位、压缩后点错行、回执缺内容 | [观察、身份与交付](specs/observation.md) |
-| 普通点击被拒、后台输入错投、输入可能执行了两次 | [目标、输入与恢复](specs/input.md) |
+| 窗口读不到、编号缺失、压缩后点错行 | [观察缺失](troubleshooting/missing-observation.md) · [错投](troubleshooting/wrong-target.md) · [观察契约](specs/observation.md) |
+| 普通点击被拒、已派发却无效、输入可能执行了两次 | [误拒绝](troubleshooting/rejected-actions.md) · [操作无效](troubleshooting/ineffective-actions.md) · [重复执行](troubleshooting/repeated-actions.md) · [输入契约](specs/input.md) |
+| 后台调用干扰用户、操作耗时长 | [前台干扰](troubleshooting/foreground-interference.md) · [性能与预算](troubleshooting/performance.md) |
 | 维护 MCP、参考 Agent、画中画或编译经验 | [接入与运行时](modules/integration.md) |
 | 准备驱动、执行 Agent、选最小回归、核对实际二进制 | [开发与验证](development/INDEX.md) |
-| 按问题号、公共 PR、提交或时间追查历史原因 | [实际故障与证据](../history/CASES.md) · [演进档案](../history/INDEX.md) · [来源覆盖](../history/COVERAGE.md) |
+| 按问题号、公共 PR、提交或时间追查历史原因 | [实际故障与证据](../history/CASES.md) · [编号与时间](../history/indexes/INDEX.md) · [来源覆盖](../history/COVERAGE.md) |
+| 更新开发约定、记录新证据 | [文档维护与归档](development/history.md) · [演进档案](../history/INDEX.md) |
 
 开发准则的形成过程见[项目阶段实施方案](../history/designs/2026/11/D-20261102-doc-ga-incremental-improvement-plan.md)和[早期会话复盘](../history/designs/2026/11/D-20261103-doc-session-lessons-to-design-principles-20261103.md)。[返回文档目录](../INDEX.md)

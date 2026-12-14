@@ -16,4 +16,6 @@
 
 平台机制从具体行为进入。[macOS 定向输入、接收者与前台](addressed-input.md) · [Windows UI Automation 与窗口命中](automation-patterns.md) · [Linux AT-SPI 与桌面输入](desktop-input.md)
 
+需要判断修改落在哪一层时，先查[故障定位手册](../troubleshooting/INDEX.md)里的最小对照，再查[公共契约](../specs/INDEX.md)。选择测试范围见[开发与验证](../development/INDEX.md)。
+
 [返回项目手册](../INDEX.md)

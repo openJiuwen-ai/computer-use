@@ -7,7 +7,7 @@ Computer Use 服务于能理解界面的 Agent。调用方给出目标和人的�
 | SDK 调用方 | 同步方法；某次观察里的原窗口、原元素和图像点；输入后的回执 | [公开接口](../../../computer_use_engine/__init__.pyi) · [观察](specs/observation.md) · [输入](specs/input.md) |
 | 平台驱动开发者 | 当前机制需要哪些真实系统事实、准备影响谁、怎样确认收到输入 | [模块及平台实现](modules/INDEX.md) |
 | Agent 宿主开发者 | 模型实际看到的工具说明、文字和图像；取消及会话结束由谁负责 | [接入与运行时](modules/integration.md) |
-| 修复和验收人员 | 故障版本、首次偏差、接收者证据，以及邻近应成功的原任务 | [开发与验证](development/INDEX.md) · [历史主题](../history/indexes/topics/INDEX.md) |
+| 修复和验收人员 | 故障版本、首次偏差、接收者证据，以及邻近应成功的原任务 | [按现象定位](troubleshooting/INDEX.md) · [开发与验证](development/INDEX.md) · [历史案例](../history/CASES.md) |
 
 区分三种版本事实。源码说明当前检出能走的路径；公共 PR 的目标、状态和提交说明哪些改动已经合入；宿主实际加载的包和驱动决定用户遇到的行为。性能、前后台覆盖和系统权限须在对应平台核实。[架构](architecture.md) · [编目范围与版本](../history/COVERAGE.md) · [SDK 使用说明](../../../README_CN.md)
 

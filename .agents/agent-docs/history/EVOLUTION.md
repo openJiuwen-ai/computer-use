@@ -30,6 +30,10 @@ MCP Apps 的画中画、无障碍压缩与差量、分段拖动及全量回归�
 
 Windows 独立桌面、拖动反馈和应用句柄复用有已合入记录。路由输出与 Linux 已选页面误拒在独立修复中处理。macOS 窗口绑定、Decisions 和可复用经验按对应 PR 状态查阅。 [!59](features/2026/12/F_20261204_1048_public-pr-59.md) · [!70](features/2026/12/F_20261209_1502_public-pr-70.md) · [!71](features/2026/12/F_20261207_1958_public-pr-71.md) · [!77](bugfix/2026/12/B_20261209_1121_public-pr-77.md) · [!81](bugfix/2026/12/B_20261209_1043_public-pr-81.md) · [!58](features/2026/12/F_20261202_1756_public-pr-58.md) · [!72](features/2026/12/F_20261207_2025_public-pr-72.md)
 
+## 12 月 · 开发经验与证据检索
+
+开发准则、源码职责和验证入口进入现行手册。历史按事件保存，后续把常见故障的对照方法整理到定位页，并从原问题号直接链接调查和修订。[首次编目](changes/2026/12/C_20261209_1543_project-guide-history-backfill.md) · [目录维护](changes/2026/12/C_20261209_1723_markdown-history-navigation.md) · [故障定位与关联证据](changes/2026/12/C_20261214_agent-troubleshooting-and-history-navigation.md)
+
 ## 从一次症状追到修复
 
 日历的日期字段已被点击展开，后续观察又将其收起。原问题和修复分别保存首次能确认的现象及后来取得的机制证据。[原始问题](issues/2026/12/I_20261208_0125_date-fields-collapse.md) · [修复和相邻回归](bugfix/2026/12/B_20261209_1031_selection-range-observation.md)
