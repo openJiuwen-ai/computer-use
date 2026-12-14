@@ -200,10 +200,14 @@ class Runtime:
         # Receipt/stdout progress remains available to the supervisor if the
         # worker is interrupted. The final response is assembled from ordered
         # slots so superseded automatic observations need not reach the model.
+        output = block if progress is None else progress
+        if run["publishing"]:
+            # The supervisor already has all script output, including later
+            # receipts. Its merge boundaries differ from the final response.
+            run["stream"].append(dict(output), merge_text)
         run["output"].append(dict(block), merge_text)
         if not run["publishing"]:
             run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text})
-        output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
         if receipt is not None:
             message["receipt"] = receipt
@@ -238,6 +242,7 @@ class Runtime:
     def publish_output(self, run, *, complete):
         """Commit baselines and image authority only for retained output slots."""
         run["publishing"] = True
+        run["stream"] = run["output"]
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
@@ -250,11 +255,12 @@ class Runtime:
 
         # These blocks already fit while the script ran. Captures inserted
         # during final publication must leave room for subsequent receipts.
-        reserved = sum(map(text_cost, entries))
+        run["remainingBlocks"] = deque(entry for entry in entries if entry["kind"] == "block")
+        reserved = sum(map(text_cost, run["remainingBlocks"]))
         for entry in entries:
             try:
                 if entry["kind"] == "block":
-                    reserved -= text_cost(entry)
+                    reserved -= text_cost(run["remainingBlocks"].popleft())
                     run["output"].append(dict(entry["block"]), entry["merge"])
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"])
@@ -794,10 +800,14 @@ class Runtime:
         # An interrupted worker can return the images already streamed, but
         # only the completed response can say which coordinate maps survived.
         passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
+        passive_image = dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))})
+        if run["publishing"]:
+            run["output"].check_image(text, block, run["remainingBlocks"])
+            run["stream"].check_image(passive_text, passive_image, ())
         self.emit(text, progress=passive_text)
         text_block = run["output"].content[-1]
         try:
-            self.emit(block, progress=dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))}))
+            self.emit(block, progress=passive_image)
         except Exception:
             text_block.update(passive_text)
             raise
@@ -1029,7 +1039,7 @@ class Runtime:
         with (
             execution_scope(self.executor, cancellation),
             lookup_continuation_scope(),
-            point_preview_output(self.present_point_preview),
+            point_preview_output(self.executor, self.present_point_preview),
         ):
             sys.settrace(trace)
             try:

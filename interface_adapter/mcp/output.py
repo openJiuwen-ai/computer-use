@@ -8,6 +8,8 @@ ObservationPresenter and per-execution ObservationOutput; co-location does not
 share their state across processes. Delivered baselines persist for this session.
 """
 
+from copy import copy
+
 from computer_use.client.images import image_output_scope
 from computer_use.identity import WeakIdentityMap
 from computer_use.interaction.read.delivery.baseline.model import BaselineInput
@@ -46,12 +48,33 @@ class OutputBuffer:
     def remaining_text_bytes(self):
         return self.TEXT_LIMIT - self._text_bytes
 
+    @staticmethod
+    def _block_bytes(block):
+        # PNG payloads are base64. For unescaped ASCII the JSON string grows
+        # by exactly its length, without serializing megabytes for each budget.
+        data = block.get("data") if block["type"] == "image" else None
+        plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+        if plain_ascii and '"' not in data and "\\" not in data:
+            return len(data) + len(utf8(dumps(dict(block, data=""))))
+        return len(utf8(dumps(block)))
+
+    def check_image(self, caption, image, following):
+        """Check a complete image slot without emitting or acknowledging either block."""
+        trial = copy(self)
+        trial.content = self.content.copy()
+        # The caption starts a new block. Only the trial's later text blocks
+        # can be merged, so previous output is never modified.
+        trial.append(caption)
+        trial.append(image)
+        for entry in following:
+            trial.append(dict(entry["block"]), entry["merge"])
+
     def append(self, block, merge_text=False):
         last = self.content[-1] if self.content else None
         append = (
             merge_text and self._merge_text and last is not None and last["type"] == "text" and block["type"] == "text"
         )
-        size = len(utf8(dumps(block["text"] if append else block)))
+        size = len(utf8(dumps(block["text"]))) if append else self._block_bytes(block)
         if self._bytes + size > self.BYTE_LIMIT or not append and len(self.content) >= 128:
             raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this block was omitted.")
         text_bytes = len(utf8(block["text"])) + (1 if append else 0) if block["type"] == "text" else 0

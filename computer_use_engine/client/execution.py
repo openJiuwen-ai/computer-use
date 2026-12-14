@@ -100,6 +100,7 @@ class SessionExecutor:
         self._tasks = set()
         self._resources = {}
         self.preview_targets = None
+        self.point_preview_output = None
         self._held_drags = {}
         self._resource_cleanup = asyncio.Lock()
         self._early_activity_reports = {}
@@ -350,7 +351,8 @@ class SessionExecutor:
                 failure.update(driverGeneration=identity[0], driverSession=identity[1])
             reports.append(failure)
 
-    async def drain(self, cancellation):
+    @staticmethod
+    async def drain(cancellation):
         await cancellation.drain()
 
     async def aclose(self):

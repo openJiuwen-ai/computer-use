@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Persistent App scope, observations, and delivered-coordinate state."""
+"""Persistent App scope and observations."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ class AppState:
         delivered: Capture identity and delivery epoch, when delivered to the model.
         delivered_pixels: Exact window identity, digest, and delivery epoch.
         capture_expired: Whether the delivered image's coordinate mapping has expired.
-        delivered_coordinates: Model-image pixels mapped to the retained window PNG.
     """
 
     selector: str
@@ -51,7 +50,6 @@ class AppState:
     delivered: tuple[str | None, int] | None = None
     delivered_pixels: tuple[Binding, bytes, int] | None = None
     capture_expired: bool = False
-    delivered_coordinates: ImageCoordinates | None = None
 
     @property
     def application(self):
@@ -66,5 +64,4 @@ if TYPE_CHECKING:
     from computer_use.interaction.read.accessibility.snapshot import ReadSnapshot
     from computer_use.protocol.records import NativeDirectory as DirectoryFacts
     from computer_use.protocol.records import Record
-    from computer_use.session.image_coordinates import ImageCoordinates
     from computer_use.session.interfaces import WindowIdentity

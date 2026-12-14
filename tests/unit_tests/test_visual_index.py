@@ -47,13 +47,13 @@ def _line(text, x, y, width, height):
     return {"text": text, "rect": {"x": x, "y": y, "width": width, "height": height}}
 
 
-def test_macos_vision_capture_metadata_reaches_the_visual_index():
+def _vision_capture():
     import base64
 
-    from computer_use.protocol.captures import capture_metadata, decode_capture
+    from computer_use.protocol.captures import decode_capture
 
     png = _png(300, 200)
-    image = decode_capture(
+    return decode_capture(
         {
             "id": "capture-mac",
             "kind": "window",
@@ -69,6 +69,11 @@ def test_macos_vision_capture_metadata_reaches_the_visual_index():
         "surface-mac",
     )
 
+
+def test_macos_vision_capture_metadata_reaches_the_visual_index():
+    from computer_use.protocol.captures import capture_metadata
+
+    image = _vision_capture()
     metadata = capture_metadata(image)
     index = build_visual_index(image, frame_id="capture-mac", metadata=metadata)
 
@@ -808,39 +813,30 @@ def test_visual_element_rejects_stale_frame():
     assert "v1 'Save'" in raised.value.detail
 
 
-def test_visual_element_click_uses_delivered_center(monkeypatch):
-    class Executor:
-        def register(self, controller):
-            pass
+def test_visual_element_click_uses_delivered_center():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-        def run(self, operation):
-            return asyncio.run(operation())
+    from computer_use import Computer
+    from computer_use.native.contracts import Binding
+    from computer_use.session.interface_images import ImagePiece, InterfaceImage
 
-    class State:
-        delivered_coordinates = ImageCoordinates(source_size=(200, 100), delivered_size=(100, 50))
-
-    class Controller:
-        _executor = Executor()
-
-        def state(self, owner):
-            return State()
-
-    calls = []
-
-    async def point_action(self, intent, args):
-        calls.append((intent, args, self._center_delivered))
-        return "receipt"
-
-    monkeypatch.setattr(VisualElement, "_point_action", point_action)
-    element = VisualElement(
-        Controller(),
-        object(),
-        VisualElementRecord(ref=1, label="Export", rect=(20, 20, 60, 20)),
-        _internal=True,
-    )
-
-    assert element.click() == "receipt"
-    assert calls == [("click", {"button": "left", "count": 1}, (25.0, 15.0))]
+    png = _vision_capture()
+    coordinates = ImageCoordinates((300, 200), (214, 138), margins=(64, 38))
+    binding = Binding("s", "app", "w", "surface-mac", capture="capture-mac")
+    piece = ImagePiece("w", SimpleNamespace(target=binding, image=png), (0, 0, 300, 200))
+    with Computer() as computer:
+        app = computer.app("Designer")
+        app._instance.delivered_image = InterfaceImage(png, (piece,), (), delivered_coordinates=coordinates)
+        app._visual = build_visual_index(png)
+        app._visual_frame = app._visual.frame_id
+        controller = computer._controller
+        controller.run = AsyncMock(return_value="receipt")
+        assert app.element(VisualRef(1)).click() == "receipt"
+        request = controller.run.call_args.args[0]
+        assert request.intent == "click" and request.options == {"button": "left", "count": 1}
+        assert request.points == ((25.0, 15.0),)
+        assert request.image.png is png
 
 
 def test_observation_with_visual_prepends_legend_and_keeps_source_screenshot():
