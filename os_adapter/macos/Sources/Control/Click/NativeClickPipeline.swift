@@ -78,7 +78,7 @@ import ApplicationServices
                             presentationElement = access.scopes.retainedForegroundSource(command.target)?.element
                         case .capturedCell(let cell): presentationElement = cell.cell
                         case .coordinateMenuPress(let press): presentationElement = press.element
-                        case .menu(let unit, _, _, _), .menuPointer(let unit): presentationElement = unit.element
+                        case .menu(let unit, _, _), .menuPointer(let unit): presentationElement = unit.element
                         case .element(let unit): presentationElement = unit.member ?? unit.element
                         case .captured(let unit):
                             if let start = plan.pointer?.start, let point = try? unit.point(start) {
@@ -137,7 +137,7 @@ import ApplicationServices
             switch plan.target {
             case .element(let unit): application = unit.application
             case .captured(let unit): application = unit.application
-            case .menu(let unit, _, _, _): application = unit.application
+            case .menu(let unit, _, _): application = unit.application
             case .menuPointer(let unit): application = unit.application
             case .capturedCell(let cell): application = cell.application
             case .coordinateMenuPress(let press): application = press.application
