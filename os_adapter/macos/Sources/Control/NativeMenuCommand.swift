@@ -12,7 +12,7 @@ import ApplicationServices
     private let retire: @MainActor (AXUIElement, String) -> Void
     private(set) var references: [String]
     private(set) var path: [AXUIElement]
-    private var expected: [Key]?
+    private var expectedLeaf: Key?
     private var originalItems = [AXUIElement: Key]()
 
     init(
@@ -132,9 +132,9 @@ import ApplicationServices
             }
             keys.append(key)
         }
-        guard keys.last?.role == kAXMenuItemRole else { return .none }
+        guard let leaf = keys.last, leaf.role == kAXMenuItemRole else { return .none }
         return .prepared(onPost: {
-            self.expected = keys
+            self.expectedLeaf = leaf
             self.originalItems = items
         }) {
             guard unique else { return false }
@@ -180,20 +180,20 @@ import ApplicationServices
     }
 
     func requireCurrent() throws {
-        guard let expected else { return }
-        guard NativeMenuCommandPolicy.hasSubmenu(path.last!) == false else {
+        guard let expectedLeaf else { return }
+        let leaf = path.last!
+        guard NativeMenuCommandPolicy.hasSubmenu(leaf) == false else {
             throw DriverError("the prepared item is no longer a menu command", code: .staleTarget)
         }
-        for index in 1..<path.count {
-            guard let key = try Key.read(path[index]) else {
-                throw DriverError("the prepared menu command could not be read", code: .observationIncomplete)
-            }
-            if key != expected[index - 1] {
-                // Refilling an NSMenu can preserve the AX object at an ordinal
-                // while assigning it a different command. Retire that binding.
-                retire(path.last!, references[0])
-                throw DriverError("the prepared menu command changed before dispatch", code: .staleTarget)
-            }
+        // The retained path already passed native identity and membership checks.
+        // Ancestor metadata can change on activation. Only recovery needs the full path of keys.
+        guard let key = try Key.read(leaf) else {
+            throw DriverError("the prepared menu command could not be read", code: .observationIncomplete)
+        }
+        if key != expectedLeaf {
+            // Refilling an NSMenu can give the same AX object a different command.
+            retire(leaf, references[0])
+            throw DriverError("the prepared menu command changed before dispatch", code: .staleTarget)
         }
         // The selected item may have stayed put while other slots changed.
         // Check its siblings once. A missing sibling sample cannot block it.

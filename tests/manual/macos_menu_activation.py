@@ -72,7 +72,7 @@ def exercise(computer, bundle, mode, expected, *, stable_first=False):
                 time.sleep(0.05)
             assert window, f"Test window not ready for {mode}"
             app = computer.app(window.app_id)
-            path = ["Commands", "Group"] if mode == "nested" else ["Commands"]
+            path = ["Commands", "Group"] if mode in ("nested", "ancestor-identifier") else ["Commands"]
             view = app.read(window=window.window_ref, menu_path=path, full=True)
             item = item_from(app, view)
             siblings = {"reused-swap": ["Other"], "reused-rotate": ["Other", "Third"]}
@@ -81,6 +81,9 @@ def exercise(computer, bundle, mode, expected, *, stable_first=False):
             assert json.loads(state.read_bytes()) == {"activations": 0, "calls": [], "front": False}
             error = "input_unavailable" if mode == "disabled" else "stale_target"
             check_click(stable if stable_first else item, expected_error=None if expected else error)
+            if mode == "ancestor-identifier":
+                # The first click must leave the selected Element usable without a new read.
+                check_click(item)
             if mode == "rebuilt" or mode.startswith("reused"):
                 # The operation's replacement must never change the caller's old Element.
                 check_click(item, expected_error="stale_target")
@@ -124,6 +127,7 @@ if __name__ == "__main__":
         ):
             exercise(sdk, fixture, scenario, ["new"])
         exercise(sdk, fixture, "intact", ["old"])
+        exercise(sdk, fixture, "ancestor-identifier", ["old", "old"])
         exercise(sdk, fixture, "reused-rotate", ["stable"], stable_first=True)
         for scenario in (
             "removed",
@@ -132,6 +136,7 @@ if __name__ == "__main__":
             "reused-duplicate",
             "old-twin",
             "identifier",
+            "leaf-identifier",
             "changed",
             "modifier",
             "disabled",

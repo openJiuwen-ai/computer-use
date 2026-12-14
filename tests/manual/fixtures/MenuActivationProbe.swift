@@ -23,15 +23,21 @@ final class Receiver: NSObject, NSApplicationDelegate {
 
     func menu(rebuilt: Bool) -> NSMenu {
         let parent = NSMenu(title: "Commands")
-        let menu = mode == "nested" ? NSMenu(title: "Group") : parent
-        if menu !== parent { parent.addItem(withTitle: "Group", action: nil, keyEquivalent: "").submenu = menu }
+        let menu = ["nested", "ancestor-identifier"].contains(mode) ? NSMenu(title: "Group") : parent
+        if menu !== parent {
+            let group = parent.addItem(withTitle: "Group", action: nil, keyEquivalent: "")
+            group.submenu = menu
+            if mode == "ancestor-identifier" { group.setAccessibilityIdentifier("before-menu-preparation") }
+        }
         menu.autoenablesItems = false
         func add(_ title: String, _ callback: String, _ key: String) {
             let item = menu.addItem(withTitle: title, action: #selector(invoke(_:)), keyEquivalent: key)
             item.representedObject = callback
             item.target = self
             item.isEnabled = !rebuilt || mode != "disabled"
-            if mode == "identifier" { item.setAccessibilityIdentifier(rebuilt ? "different-id" : "original-id") }
+            if mode == "identifier" || mode == "leaf-identifier" {
+                item.setAccessibilityIdentifier(rebuilt ? "different-id" : "original-id")
+            }
             if mode == "reused-id" { item.setAccessibilityIdentifier(callback == "wrong" ? "b" : "a") }
             if rebuilt && mode == "modifier" { item.keyEquivalentModifierMask = [.command, .shift] }
             if mode == "no-shortcut" { item.keyEquivalent = "" }
@@ -57,6 +63,11 @@ final class Receiver: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         activations += 1
         guard mode != "intact" else { return }
+        if mode == "ancestor-identifier" || mode == "leaf-identifier" {
+            // The first item is either the Group opener or the command itself. All AX objects stay put.
+            branch.submenu!.items[0].setAccessibilityIdentifier("after-menu-preparation")
+            return
+        }
         let replacement = menu(rebuilt: true)
         if mode.hasPrefix("reused") {
             // AppKit can reuse an AX handle at the same index when an NSMenu is refilled in place.
