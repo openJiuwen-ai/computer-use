@@ -43,15 +43,15 @@ import CoreGraphics
                 parameters: operation.request.parameters, source: Input.source(),
                 takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
                 check: check, onDispatch: dispatched,
-                post: { event in
-                    AgentPointer.current?.move(to: event.location, window: nil, dragging: event.type != .leftMouseUp)
+                post: { [pointer = AgentPointer.current] event in
+                    pointer?.heldEvent(event, window: nil)
                     let effect = NativeInputActivity.begin(
                         device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                     event.post(tap: .cghidEventTap)
                     effect?.returned()
                 }, postRelease: { event in event.post(tap: .cghidEventTap) },
                 onEnded: { [pointer = AgentPointer.current] point in
-                    pointer?.move(to: point, window: nil, dragging: false)
+                    pointer?.ended(at: point, window: nil)
                 },
                 onPosted: posted)
         case "drag_move":

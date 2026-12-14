@@ -237,6 +237,10 @@ def test_linux_source_build_wheel_launches_installed_driver(installed, monkeypat
     driver_package.mkdir(parents=True)
     (driver_package / "__init__.py").touch()
     (driver_package / "__main__.py").write_text("def main():\n    return 7\n", encoding="utf-8")
+    assets = tmp_path / "os_adapter/assets/agent-pointer"
+    assets.mkdir(parents=True)
+    for name in ("cursor.svg", "motion.json"):
+        (assets / name).write_bytes((ROOT / "os_adapter/assets/agent-pointer" / name).read_bytes())
 
     run = native.run
 
@@ -248,6 +252,8 @@ def test_linux_source_build_wheel_launches_installed_driver(installed, monkeypat
 
     monkeypatch.setattr(native, "run", run_during_packaging)
     native.stage_linux_runtime(tmp_path, runtime)
+    for name in ("cursor.svg", "motion.json"):
+        assert (runtime / "computer_use_linux/agent-pointer" / name).read_bytes() == (assets / name).read_bytes()
 
     def unexpected_setup(*args, **kwargs):
         pytest.fail("The installed driver attempted runtime setup.")

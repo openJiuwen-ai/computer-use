@@ -12,7 +12,7 @@ private final class AgentPointerArtworkLayer: CALayer {
 /// Reusable visual component. Needs only AppKit/QuartzCore and generated assets;
 /// knows nothing about apps, windows, accessibility, input or desktop policy.
 @MainActor final class AgentPointerAppearance {
-    enum State { case active, idle, dragging }
+    enum State { case active, idle, pressed, holding, dragging }
     private typealias Style = AgentPointerAssets
     let layer = CALayer()
     private let entrance = CALayer()
@@ -20,6 +20,11 @@ private final class AgentPointerArtworkLayer: CALayer {
     private let body = AgentPointerArtworkLayer()
     private let flash = CAShapeLayer()
     private let ring = CAShapeLayer()
+    private let repeatRing = CAShapeLayer()
+    private let down = CAShapeLayer()
+    private let held = CAShapeLayer()
+    private let accent = CAShapeLayer()
+    private var state = State.active
     private var movementEndsAt: CFTimeInterval = 0
     private var dragging = false
     private var reducedMotion = false
@@ -27,7 +32,10 @@ private final class AgentPointerArtworkLayer: CALayer {
     init() {
         // Motion layers keep their origin at the hotspot. Only the artwork has
         // finite bounds, positioned so its SVG origin shares the same hotspot.
-        for value in [layer, entrance, glyph, body, flash, ring] { value.anchorPoint = .zero }
+        for value in [layer, entrance, glyph, body, flash, ring, repeatRing, down, held, accent] {
+            value.anchorPoint = .zero
+            value.actions = ["opacity": NSNull(), "path": NSNull(), "strokeColor": NSNull()]
+        }
         body.bounds = CGRect(origin: .zero, size: Style.size)
         body.position = CGPoint(x: -Style.hotspot.x, y: Style.hotspot.y - Style.size.height)
         body.needsDisplayOnBoundsChange = true
@@ -35,15 +43,28 @@ private final class AgentPointerArtworkLayer: CALayer {
         flash.path = Style.path()
         flash.fillColor = Style.reducedMotionPressedColor
         flash.opacity = 0
+        for shape in [ring, repeatRing, down, held, accent] {
+            shape.strokeColor = Style.rippleColor
+            shape.fillColor = nil
+            shape.lineWidth = Style.rippleWidth
+            shape.opacity = 0
+        }
         ring.path = Self.circle(Style.rippleToRadius)
-        ring.strokeColor = Style.rippleColor
-        ring.fillColor = nil
-        ring.lineWidth = Style.rippleWidth
-        ring.opacity = 0
+        repeatRing.path = ring.path
+        down.path = Self.circle(Style.feedbackRingRadius)
+        held.path = Self.circle(Style.feedbackRingRadius + 2)
+        accent.lineCap = .round
+        accent.lineJoin = .round
+        accent.shadowColor = CGColor(gray: 0, alpha: 0.7)
+        accent.shadowOffset = .zero
+        accent.shadowOpacity = 0.65
+        accent.shadowRadius = 0.8
         glyph.addSublayer(body)
         glyph.addSublayer(flash)
         entrance.addSublayer(ring)
         entrance.addSublayer(glyph)
+        for shape in [repeatRing, down, held] { entrance.insertSublayer(shape, below: glyph) }
+        entrance.addSublayer(accent)
         layer.addSublayer(entrance)
     }
 
@@ -53,10 +74,17 @@ private final class AgentPointerArtworkLayer: CALayer {
         cancelFeedback()
         layer.removeAnimation(forKey: "move")
         movementEndsAt = 0
-        setDragging(dragging)
+        setDragging(state == .dragging)
     }
 
     func setState(_ state: State) {
+        guard self.state != state else { return }
+        self.state = state
+        down.opacity = [.pressed, .holding, .dragging].contains(state) ? 1 : 0
+        held.opacity = state == .holding ? 0.65 : 0
+        accent.removeAnimation(forKey: "feedback")
+        accent.opacity = state == .dragging ? 1 : 0
+        if state == .dragging { accent.path = Self.mark("drag") }
         setDragging(state == .dragging)
         setOpacity(state == .idle ? Float(Style.idleOpacity) : 1)
     }
@@ -84,7 +112,9 @@ private final class AgentPointerArtworkLayer: CALayer {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if body.contentsScale != scale { body.setNeedsDisplay() }
-        for value in [layer, entrance, glyph, body, flash, ring] { value.contentsScale = scale }
+        for value in [layer, entrance, glyph, body, flash, ring, repeatRing, down, held, accent] {
+            value.contentsScale = scale
+        }
         layer.isHidden = false
         layer.position = position
         if !animated || appear || reducedMotion {
@@ -114,7 +144,8 @@ private final class AgentPointerArtworkLayer: CALayer {
 
     private func setDragging(_ value: Bool) {
         dragging = value
-        let scale: CGFloat = value && !reducedMotion ? Style.dragScale : 1
+        let pressed = state == .pressed || state == .holding
+        let scale: CGFloat = reducedMotion ? 1 : value ? Style.dragScale : pressed ? Style.pressScales[1] : 1
         let current = glyph.value(forKeyPath: "transform.scale") as? CGFloat ?? 1
         guard current != scale else { return }
         let from = glyph.presentation()?.value(forKeyPath: "transform.scale") ?? current
@@ -129,7 +160,7 @@ private final class AgentPointerArtworkLayer: CALayer {
         CATransaction.commit()
     }
 
-    func click(count: Int = 1) {
+    func click(count: Int = 1, button: String = "left") {
         cancelFeedback()
         let delay = max(0, movementEndsAt - CACurrentMediaTime())
         if reducedMotion {
@@ -151,20 +182,30 @@ private final class AgentPointerArtworkLayer: CALayer {
         fade.duration = Style.rippleDuration
         ripple.animations = [expansion, fade]
         ripple.duration = Style.rippleDuration
-        ripple.beginTime = CACurrentMediaTime() + delay
+        let start = CACurrentMediaTime() + delay
+        ripple.beginTime = start
+        ring.strokeColor = button == "right" ? Style.feedbackSecondaryColor : Style.rippleColor
         ring.add(ripple, forKey: "feedback")
-        if !dragging {
+        if count > 1 {
+            repeatRing.strokeColor = ring.strokeColor
+            ripple.beginTime += Style.pressDoubleDuration / 2
+            repeatRing.add(ripple, forKey: "feedback")
+        }
+        if button == "middle" { indicate("middle") }
+        if !dragging && count > 0 {
             let press = CAKeyframeAnimation(keyPath: "transform.scale")
             press.values = count > 1 ? Style.pressDoubleScales : Style.pressScales
             press.keyTimes = (count > 1 ? Style.pressDoubleTimes : Style.pressTimes).map { NSNumber(value: $0) }
             press.duration = count > 1 ? Style.pressDoubleDuration : Style.pressDuration
-            press.beginTime = ripple.beginTime
+            press.beginTime = start
             glyph.add(press, forKey: "feedback")
         }
     }
 
     func cancelFeedback() {
         ring.removeAllAnimations()
+        repeatRing.removeAllAnimations()
+        accent.removeAllAnimations()
         glyph.removeAnimation(forKey: "feedback")
         flash.removeAllAnimations()
     }
@@ -177,12 +218,46 @@ private final class AgentPointerArtworkLayer: CALayer {
     }
 
     func stop() {
+        cancelFeedback()
         for value in [layer, entrance, glyph, body, flash, ring] { value.removeAllAnimations() }
         layer.removeFromSuperlayer()
     }
 
     private static func circle(_ radius: CGFloat) -> CGPath {
         CGPath(ellipseIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2), transform: nil)
+    }
+
+    func indicate(_ direction: String) {
+        guard !dragging else { return }
+        accent.path = Self.mark(direction)
+        let cue = CAKeyframeAnimation(keyPath: "opacity")
+        cue.values = [1, 1, 0]
+        cue.keyTimes = [0, 0.75, 1]
+        cue.duration = Style.feedbackScroll
+        cue.beginTime = max(CACurrentMediaTime(), movementEndsAt)
+        accent.add(cue, forKey: "feedback")
+    }
+
+    private static func mark(_ kind: String) -> CGPath {
+        let path = CGMutablePath()
+        if kind == "drag" {
+            for offset in [-3, 0, 3] {
+                path.move(to: CGPoint(x: 12 + offset, y: -12 + offset))
+                path.addLine(to: CGPoint(x: 14 + offset, y: -14 + offset))
+            }
+        } else if kind == "middle" {
+            path.addRoundedRect(in: CGRect(x: 10, y: -17, width: 3, height: 6), cornerWidth: 1.5, cornerHeight: 1.5)
+        } else {
+            let dx: CGFloat = kind == "left" ? -1 : kind == "right" ? 1 : 0
+            let dy: CGFloat = kind == "up" ? 1 : kind == "down" ? -1 : 0
+            for step: CGFloat in [-1.25, 1.75] {
+                let x = 14 + dx * step, y = -14 + dy * step
+                path.move(to: CGPoint(x: x - dy * 2.25, y: y + dx * 2.25))
+                path.addLine(to: CGPoint(x: x + dx * 2.25, y: y + dy * 2.25))
+                path.addLine(to: CGPoint(x: x + dy * 2.25, y: y - dx * 2.25))
+            }
+        }
+        return path
     }
 
     nonisolated static func duration(from: CGPoint, to: CGPoint, dragging: Bool = false) -> Double {

@@ -31,6 +31,62 @@ namespace ComputerUse.Windows
         Window target;
         PointF? offset;
         string operation, intent;
+        string button, direction;
+        int requestedCount;
+        double heldAt;
+        volatile Window heldWindow;
+        sealed class HeldFrame
+        {
+            internal NativePointerPoint Point;
+            internal string Phase;
+            internal Window Window;
+            internal double Time;
+        }
+        HeldFrame pendingHold;
+
+        internal void Held(NativePointerPoint point, string phase)
+        {
+            if (!enabled || stopping) return;
+            Interlocked.Exchange(ref pendingHold, new HeldFrame
+            {
+                Point = point, Phase = phase, Time = Now, Window = heldWindow
+            });
+        }
+
+        // Window queries stay on the decoration thread, never the input owner.
+        void UpdateHold()
+        {
+            var frame = Interlocked.Exchange(ref pendingHold, null);
+            if (frame == null) return;
+            PointF? point = new PointF(frame.Point.X, frame.Point.Y);
+            if (frame.Window != null)
+            {
+                try
+                {
+                    Rectangle bounds = Native.Bounds(frame.Window.Handle);
+                    point = new PointF(frame.Point.X - bounds.X, frame.Point.Y - bounds.Y);
+                }
+                catch
+                {
+                    // Losing the surface also hides the marker. Still retire its held state on UP.
+                    point = null;
+                }
+            }
+            lock (gate)
+            {
+                SetTarget(frame.Window, point);
+                direction = null;
+                button = "left";
+                dragging = frame.Phase == "drag";
+                heldAt = frame.Phase == "release" ? 0 : frame.Time;
+                if (heldAt == 0)
+                {
+                    pulseAt = endedAt = frame.Time;
+                    pulseCount = 0;
+                    pulse++;
+                }
+            }
+        }
         Dictionary<string, object> original;
         long version, activity, pulse, lastNotice;
         int pulseCount = 1, captureDepth;
@@ -189,7 +245,7 @@ namespace ComputerUse.Windows
                 {
                     selectionAimed = true;
                     if (nodes.TryGetValue(selected, out location))
-                        Aim(location.Window, location.Offset, intent != "scroll" && intent != "key", 1);
+                        Aim(location.Window, location.Offset, intent != "scroll" && intent != "key", requestedCount);
                     else
                         Aim(Selected(binding), null, false, 1);
                     return;
@@ -264,11 +320,12 @@ namespace ComputerUse.Windows
                 if (stopping)
                     return;
                 SetTarget(window, point);
+                bool released = dragging && !drag;
                 dragging = drag;
-                if (press && point.HasValue)
+                if ((press || released || direction != null) && point.HasValue)
                 {
                     pulse++;
-                    pulseCount = count;
+                    pulseCount = released ? 0 : count;
                     pulseAt = Now;
                 }
             }
@@ -283,14 +340,23 @@ namespace ComputerUse.Windows
                 operation = id;
                 original = new Dictionary<string, object>(binding);
                 intent = (string)requestIntent["kind"];
+                var parameters = Wire.Object(requestIntent["parameters"]);
+                button = parameters.ContainsKey("button") ? parameters["button"] as string : "left";
+                direction = intent == "scroll" ? parameters["direction"] as string : null;
+                requestedCount = intent == "click" && parameters.ContainsKey("count") ? Convert.ToInt32(parameters["count"]) : 1;
                 active = true;
-                dragging = false;
-                selectionAimed = false;
+                if (heldAt == 0) dragging = false;
+                // Drag feedback comes from the paired input owner, including timeout and cancellation.
+                selectionAimed = intent == "drag_begin" || intent == "drag_move" || intent == "drag_end";
                 beganAt = Now;
+                pulseAt = 0;
+                pulse++;
                 activity++;
                 lastNotice = 0;
             }
 
+            if (intent == "drag_begin") heldWindow = Selected(binding);
+            if (selectionAimed) return;
             if (binding["capture"] != null)
                 return; // The pointer unit provides the actual mapped physical position.
             if (binding["node"] != null)
@@ -307,7 +373,7 @@ namespace ComputerUse.Windows
                     "paste"
                 }.Contains(intent);
                 if (nodes.TryGetValue((string)binding["node"], out location) && location.Window.Scope == binding["surface"] as string)
-                    Aim(location.Window, location.Offset, press, 1);
+                    Aim(location.Window, location.Offset, press, requestedCount);
                 else
                     Aim(Selected(binding), null, false, 1);
             }
@@ -370,7 +436,7 @@ namespace ComputerUse.Windows
                 if (!active)
                     return;
                 active = false;
-                dragging = false;
+                if (heldAt == 0) dragging = false;
                 endedAt = Now;
                 operation = null;
                 original = null;
@@ -476,7 +542,10 @@ namespace ComputerUse.Windows
                         PointF? nextOffset;
                         long revision, action, feedback;
                         double begin, end, press;
+                        double downAt;
+                        string pressedButton, scroll;
                         bool busy, drag;
+                        UpdateHold();
                         lock (gate)
                         {
                             next = target;
@@ -487,7 +556,10 @@ namespace ComputerUse.Windows
                             begin = beganAt;
                             end = endedAt;
                             press = pulseAt;
-                            busy = active;
+                            downAt = heldAt;
+                            pressedButton = button;
+                            scroll = direction;
+                            busy = active || downAt > 0;
                             drag = dragging;
                             count = pulseCount;
                         }
@@ -530,7 +602,7 @@ namespace ComputerUse.Windows
 
                         if (feedback != seenPulse)
                         {
-                            pressedAt = press;
+                            pressedAt = press > 0 && !reduced ? Math.Max(press, movedAt + moveDuration) : press;
                             seenPulse = feedback;
                         }
 
@@ -563,19 +635,12 @@ namespace ComputerUse.Windows
                             graphics.TranslateTransform(point.X - position.X, point.Y - position.Y);
                             graphics.ScaleTransform(scale, scale);
                             double elapsed = now - pressedAt;
-                            if (!reduced && pressedAt > 0 && elapsed < AgentPointerAssets.RippleDuration)
-                            {
-                                double f = elapsed / AgentPointerAssets.RippleDuration, radius = AgentPointerAssets.RippleFromRadius + (AgentPointerAssets.RippleToRadius - AgentPointerAssets.RippleFromRadius) * f;
-                                using (var pen = new Pen(Color.FromArgb((int)(255 * AgentPointerAssets.RippleFromOpacity * (1 - f)), AgentPointerAssets.RippleColor), (float)AgentPointerAssets.RippleWidth))
-                                    graphics.DrawEllipse(pen, (float)-radius, (float)-radius, (float)(radius * 2), (float)(radius * 2));
-                            }
-
-                            double pressDuration = count == 2 ? AgentPointerAssets.PressDoubleDuration : AgentPointerAssets.PressDuration;
-                            float bodyScale = (float)(drag ? AgentPointerAssets.DragScale : reduced ? 1 : AgentPointerVisualState.Press(pressedAt > 0 ? elapsed / pressDuration : 1, count));
+                            float bodyScale = AgentPointerArtwork.Feedback(graphics, reduced, pressedAt > 0 ? elapsed : -1,
+                                count, pressedButton, scroll, drag, downAt > 0 ? now - downAt : -1);
                             graphics.ScaleTransform(bodyScale, bodyScale);
                             graphics.TranslateTransform(-AgentPointerAssets.Hotspot.X, -AgentPointerAssets.Hotspot.Y);
                             AgentPointerAssets.Draw(graphics);
-                            if (reduced && pressedAt > 0 && elapsed < AgentPointerAssets.ReducedMotionFlash)
+                            if (reduced && scroll == null && pressedAt > 0 && elapsed < AgentPointerAssets.ReducedMotionFlash)
                                 using (var path = AgentPointerAssets.Path())
                                 using (var brush = new SolidBrush(Color.FromArgb(90, AgentPointerAssets.ReducedMotionPressedColor)))
                                     graphics.FillPath(brush, path);

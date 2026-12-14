@@ -13,8 +13,10 @@ The following commands use Debian 13. On other distributions, install the equiva
 ```sh
 sudo apt update
 sudo apt install build-essential python3-gi python3-venv at-spi2-core \
-  gir1.2-atspi-2.0 libx11-6 libxkbcommon0
+  gir1.2-atspi-2.0 libx11-6 libxkbcommon0 gir1.2-gdkpixbuf-2.0 librsvg2-common
 ```
+
+The X11 agent pointer uses GdkPixbuf and librsvg to load the artwork and X Shape 1.1 to let clicks pass through. A compositor enables the translucent halo. Without one, the driver draws just the shaped glyph. Missing display dependencies disable only the marker. Mouse input continues to work.
 
 Linux uses two Python environments.
 

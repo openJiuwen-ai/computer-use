@@ -52,6 +52,14 @@ namespace ComputerUse.Windows
         CancellationTokenSource active;
         INativeDragInput input;
         Held held, ended;
+        internal Action<NativePointerPoint, string> Display;
+
+        void Indicate(string phase)
+        {
+            // The display sink publishes a scalar snapshot only. It cannot veto a gesture or its cleanup.
+            try { if (Display != null) Display(held.Point, phase); }
+            catch (Exception) { }
+        }
         bool stopping;
         internal static double Uptime { get { return Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency; } }
 
@@ -223,6 +231,7 @@ namespace ComputerUse.Windows
                 }
             }
             var closed = held;
+            if (closed.Pressed) Indicate("release");
             if (closed.ReleaseDispatch == null) closed.ReleaseDispatch = needsUp ? "dispatched" : "notDispatched";
             closed.Pressed = false;
             closed.Uncertain = false;
@@ -314,6 +323,7 @@ namespace ComputerUse.Windows
                     if (!directed) { send(new[] { Move(point, held.Canvas) }); r.Wait(15); }
                     held.Deadline = Uptime + value.Timeout;
                     send(new[] { new NativePointerEvent(2, point.X, point.Y) });
+                    Indicate("press");
                 }
                 else if (kind == "drag_move")
                 {
@@ -339,6 +349,7 @@ namespace ComputerUse.Windows
                                                            (int)Math.Round(from.Y + ((double)to.Y - from.Y) * step / count));
                         send(new[] { Move(point, canvas) });
                         held.Point = point;
+                        Indicate("drag");
                     }
                 }
                 else if (held != null)

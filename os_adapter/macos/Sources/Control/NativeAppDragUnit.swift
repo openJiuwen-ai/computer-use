@@ -137,8 +137,8 @@ import ApplicationServices
             parameters: parameters, source: Input.source(),
             takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
             check: check, onDispatch: dispatch,
-            post: { event in
-                AgentPointer.current?.move(to: event.location, window: window, dragging: event.type != .leftMouseUp)
+            post: { [pointer = AgentPointer.current] event in
+                pointer?.heldEvent(event, window: currentEventWindow)
                 if event.type == .leftMouseUp {
                     // Cleanup has its own process/window check and no dependency
                     // on a capture or on the ended public operation.
@@ -148,7 +148,7 @@ import ApplicationServices
                                           presenterPID: window.pid, presenterWindow: window.id)
                 }
             }, postRelease: { event in _ = postRelease(event, {}) },
-            onEnded: { [pointer = AgentPointer.current] point in pointer?.move(to: point, window: window, dragging: false) },
+            onEnded: { [pointer = AgentPointer.current] point in pointer?.ended(at: point, window: currentEventWindow) },
             onPosted: receipt.recordAccepted, scope: scope, validateOwner: validate,
             makeEvent: { type, point, source in
                 try NativeAppDragEvents.event(type, at: point, source: source, window: eventWindow.id)

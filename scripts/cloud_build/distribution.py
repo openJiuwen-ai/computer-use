@@ -83,11 +83,11 @@ def fingerprint(root, target):
             "computer_use_engine/interaction/read/presentation/formatting.py",
         )
         inputs.extend(root / name for name in shared_inputs)
-        inputs.extend(
-            p
-            for p in (root / "os_adapter/assets/agent-pointer").rglob("*")
-            if p.is_file() and p.suffix in (".svg", ".json")
-        )
+    inputs.extend(
+        p
+        for p in (root / "os_adapter/assets/agent-pointer").rglob("*")
+        if p.is_file() and p.suffix in (".svg", ".json")
+    )
     hashes = {
         path.relative_to(root).as_posix(): digest(path.read_bytes().replace(b"\r\n", b"\n"))
         for path in inputs
@@ -129,6 +129,7 @@ def build_backend(root, target, output, commit):
                 source,
                 ignore=shutil.ignore_patterns(".venv", ".build", "build", "dist", "*.egg-info", "__pycache__"),
             )
+            shutil.copytree(root / "os_adapter/assets/agent-pointer", source / "src/computer_use_linux/agent-pointer")
             _build_wheel(source, staging)
             (wheel,) = staging.glob("*.whl")
             files = {f"os_adapter/linux/.build/{wheel.name}": wheel, LINUX_LOCK: source / "requirements.lock"}

@@ -117,7 +117,7 @@ def motion_schema(m):
                 "invalid animation keyframe times",
             )
 
-    keys(m, "version hotspot move appearMs idle press ripple drag reducedMotion")
+    keys(m, "version hotspot move appearMs idle press ripple drag feedback reducedMotion")
     require(type(m["version"]) in (int, float) and m["version"] == 1, "unsupported motion version")
     array(m["hotspot"], length=2)
     numeric(m["appearMs"], positive=True)
@@ -127,12 +127,13 @@ def motion_schema(m):
         "press": "durationMs scales times doubleDurationMs doubleScales doubleTimes",
         "ripple": "durationMs fromRadius toRadius fromOpacity color width",
         "drag": "minMs maxMs pointsPerSecond scale transitionMs",
+        "feedback": "secondaryColor holdMs ringRadius scrollMs",
         "reducedMotion": "pressedColor flashMs holdUntil",
     }
     for group, fields in groups.items():
         keys(m[group], fields)
         for key, value in m[group].items():
-            if key in ("color", "pressedColor"):
+            if key in ("color", "pressedColor", "secondaryColor"):
                 color(value)
             elif key == "easing":
                 array(value, length=4, unit=True)

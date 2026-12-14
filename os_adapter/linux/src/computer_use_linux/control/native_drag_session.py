@@ -70,9 +70,12 @@ def unknown_state(identifier):
 class _Owner:
     """One process generation. Its lease outlives its process until confirmed UP."""
 
-    def __init__(self, identifier, fd, launch, recover, stopped=None, scope=None, route=None, dispose=lambda: None):
+    def __init__(
+        self, identifier, fd, launch, recover, stopped=None, scope=None, route=None, dispose=lambda: None, feedback=None
+    ):
         self.identifier, self.fd, self.scope, self.route = identifier, fd, scope, route
         self.recover = recover
+        self.feedback = feedback
         self.dispose = dispose
         self.stopped = stopped
         self.state = unknown_state(identifier)
@@ -175,6 +178,8 @@ class _Owner:
                 self.terminal_at = time.monotonic()
             if frame["event"] == "reply":
                 self.replies[frame["id"]] = frame
+            if self.feedback and frame["event"] in ("progress", "terminal"):
+                self.feedback.held(self.state)
             self.condition.notify_all()
         if frame["event"] == "releasing":
             self.send({"action": "release_ack"})
@@ -237,6 +242,8 @@ class _Owner:
                 os.close(self.fd)
                 self.fd = None
             self.channel.close()
+            if self.feedback and self.terminal_at is None:
+                self.feedback.release()
             self.dispose()
             with self.condition:
                 self.completed.set()
@@ -416,7 +423,7 @@ class NativeHeldDrag:
 
                 self.current = _Owner(
                     params["gestureId"], fd, launch, recover, getattr(self.backend, "stopped", None),
-                    scope, app_route, dispose
+                    scope, app_route, dispose, feedback=getattr(self.backend.desktop, "agent_pointer", None)
                 )
                 owner = self.current
         else:

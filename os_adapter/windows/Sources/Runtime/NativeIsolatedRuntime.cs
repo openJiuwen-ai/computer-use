@@ -74,6 +74,7 @@ namespace ComputerUse.Windows
             this.globalInputAllowed = globalInputAllowed;
             heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
                 CreateAppDragInput);
+            heldDrag.Display = pointer.Held;
             heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
             try

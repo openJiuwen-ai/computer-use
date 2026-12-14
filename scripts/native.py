@@ -177,6 +177,7 @@ def stage_linux_runtime(root, destination):
         native / "src/computer_use_linux", destination / "computer_use_linux",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    shutil.copytree(root / "os_adapter/assets/agent-pointer", destination / "computer_use_linux/agent-pointer")
     (destination / "__main__.py").write_text(
         "import sys\nimport sysconfig\n\n"
         "if (\n"

@@ -93,6 +93,7 @@ namespace ComputerUse.Windows
                         send(new[] { plan.Move(i) });
                     }
                     send(new[] { new NativePointerEvent(plan.Up) });
+                    op.Indicate(plan.Point(plan.PointCount - 1));
                 }
                 receipt["dispatch"] = "dispatched";
                 receipt["detail"] = "SendInput accepted " + submitted + " global pointer events.";

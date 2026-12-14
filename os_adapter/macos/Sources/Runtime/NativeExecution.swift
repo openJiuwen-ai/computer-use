@@ -138,7 +138,11 @@ import ApplicationServices
                 return true
             }
         }
-        let activity = mode == "write" && !op.request.isApplicationLifecycle ? state.pointer.begin() : nil
+        let activity = mode == "write" && !op.request.isApplicationLifecycle
+            ? state.pointer.begin(
+                button: op.request.parameters["button"] as? String ?? "left",
+                direction: op.request.kind == "scroll" ? op.request.parameters["direction"] as? String : nil)
+            : nil
         pointerActivity = activity
         let use = op.activityUse
         op.onClose = { [weak self] success in

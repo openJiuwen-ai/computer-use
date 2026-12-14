@@ -156,6 +156,7 @@ import ApplicationServices
     }
 
     func aimPointer(_ binding: [String: Any], intent: NativeIntent, receiver: String?) {
+        guard !["drag_begin", "drag_move", "drag_end"].contains(intent.kind) else { return }
         guard let ref = binding["node"] as? String ?? receiver else { return }
         let mapping = (binding["surface"] as? String).flatMap { directory.surface($0)?.native?.mapping }
         AgentPointer.current?.aim(

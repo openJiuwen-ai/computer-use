@@ -1,73 +1,78 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="50.4" height="50.4" viewBox="0 0 50.4 50.4" fill="none">
-  <title>A — 冷瓷白 · 圆形渐隐光晕</title>
-  <desc>Porcelain-white agent pointer with a circular grey-blue halo fading smoothly to transparent. Canvas 50.4x50.4; hotspot 18.9,17.85; halo radius 23.625; peak halo opacity 40%.</desc>
+  <title>霜青 · 柔光纸飞机</title>
+  <desc>Porcelain and turquoise folded paper in a soft cyan halo. Hotspot (18.9, 17.85) at the nose, measured from the upper left.</desc>
   <defs>
-    <path id="shape" d="M 20.72175 18.92625
-      L 30.04575 25.4625
-      C 30.64425 25.8825 30.49725 26.8275 29.77275 27.00075
-      L 26.36025 27.80925
-      C 25.60425 27.98775 24.93225 28.4235 24.465 29.043
-      L 22.83225 31.21125
-      C 22.365 31.83075 21.38325 31.584 21.273 30.81225
-      L 19.7925 19.4775
-      C 19.719 18.9525 20.29125 18.6165 20.72175 18.92625
-      Z "/>
-    <path id="halo-shape" d="M 48.825 25.2
-      C 48.825 38.247726825 38.247726825 48.825 25.2 48.825
-      C 12.152273175 48.825 1.575 38.247726825 1.575 25.2
-      C 1.575 12.152273175 12.152273175 1.575 25.2 1.575
-      C 38.247726825 1.575 48.825 12.152273175 48.825 25.2 Z"/>
-    <radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="25.2" cy="25.2" r="23.625">
-      <stop offset="0" stop-color="#A5BBCB" stop-opacity="0.4000000"/>
-      <stop offset="0.0625" stop-color="#A5BBCB" stop-opacity="0.3931670"/>
-      <stop offset="0.125" stop-color="#A5BBCB" stop-opacity="0.3731670"/>
-      <stop offset="0.1875" stop-color="#A5BBCB" stop-opacity="0.3414652"/>
-      <stop offset="0.25" stop-color="#A5BBCB" stop-opacity="0.3003956"/>
-      <stop offset="0.3125" stop-color="#A5BBCB" stop-opacity="0.2529991"/>
-      <stop offset="0.375" stop-color="#A5BBCB" stop-opacity="0.2027972"/>
-      <stop offset="0.4375" stop-color="#A5BBCB" stop-opacity="0.1535004"/>
-      <stop offset="0.5" stop-color="#A5BBCB" stop-opacity="0.1086523"/>
-      <stop offset="0.5625" stop-color="#A5BBCB" stop-opacity="0.0712086"/>
-      <stop offset="0.625" stop-color="#A5BBCB" stop-opacity="0.0430522"/>
-      <stop offset="0.6875" stop-color="#A5BBCB" stop-opacity="0.0244419"/>
-      <stop offset="0.75" stop-color="#A5BBCB" stop-opacity="0.0133984"/>
-      <stop offset="0.8125" stop-color="#A5BBCB" stop-opacity="0.0062800"/>
-      <stop offset="0.875" stop-color="#A5BBCB" stop-opacity="0.0020599"/>
-      <stop offset="0.9375" stop-color="#A5BBCB" stop-opacity="0.0002841"/>
-      <stop offset="1" stop-color="#A5BBCB" stop-opacity="0.0000000"/>
+    <path id="halo-shape" d="M 49.7 25.2 C 49.7 38.731 38.731 49.7 25.2 49.7 C 11.669 49.7 0.7 38.731 0.7 25.2 C 0.7 11.669 11.669 0.7 25.2 0.7 C 38.731 0.7 49.7 11.669 49.7 25.2 Z"/>
+    <radialGradient id="halo" gradientUnits="userSpaceOnUse" cx="25.2" cy="25.2" r="24.5">
+      <stop offset="0" stop-color="#78FFF2" stop-opacity="0.4992"/>
+      <stop offset="0.24" stop-color="#38EADD" stop-opacity="0.4128"/>
+      <stop offset="0.39" stop-color="#38EADD" stop-opacity="0.3072"/>
+      <stop offset="0.54" stop-color="#1ABED0" stop-opacity="0.2112"/>
+      <stop offset="0.66" stop-color="#0BA7C0" stop-opacity="0.168"/>
+      <stop offset="0.73" stop-color="#149DBE" stop-opacity="0.1536"/>
+      <stop offset="0.8" stop-color="#149DBE" stop-opacity="0.095"/>
+      <stop offset="0.89" stop-color="#198AB9" stop-opacity="0.0307"/>
+      <stop offset="0.97" stop-color="#198AB9" stop-opacity="0.0029"/>
+      <stop offset="1" stop-color="#198AB9" stop-opacity="0"/>
     </radialGradient>
+    <path id="shape" d="M 19.268 18.219
+      L 33.786 24.081
+      C 33.964 24.152 33.964 24.223 33.785 24.293
+      L 27.294 26.84
+      C 27.029 26.944 26.839 27.127 26.725 27.388
+      L 24.295 32.932
+      C 24.216 33.112 24.146 33.108 24.085 32.922 Z"/>
     <clipPath id="inside"><use href="#shape"/></clipPath>
-    <linearGradient id="body-tone" gradientUnits="userSpaceOnUse" x1="21" y1="18.9" x2="28.14" y2="31.5">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="1"/>
-      <stop offset="0.45" stop-color="#F3F4F4" stop-opacity="1"/>
-      <stop offset="0.8" stop-color="#DDE3E6" stop-opacity="1"/>
-      <stop offset="1" stop-color="#BCCBD1" stop-opacity="1"/>
+    <linearGradient id="lake" gradientUnits="userSpaceOnUse" x1="27.692" y1="25.404" x2="23.77" y2="30.002">
+      <stop offset="0" stop-color="#075870"/>
+      <stop offset="0.125" stop-color="#1DADBA"/>
+      <stop offset="0.7" stop-color="#56D2D1"/>
+      <stop offset="1" stop-color="#9AF2E1"/>
     </linearGradient>
-    <radialGradient id="soft-light" gradientUnits="userSpaceOnUse" cx="21.105" cy="19.53" r="8.61">
-      <stop stop-color="#FFFFFF" stop-opacity="0.36"/>
-      <stop offset=".52" stop-color="#FFFFFF" stop-opacity="0.058"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="rim" gradientUnits="userSpaceOnUse" x1="19.95" y1="18.9" x2="28.35" y2="30.975">
-      <stop stop-color="#FFFFFF" stop-opacity=".92"/>
-      <stop offset=".40" stop-color="#F3F8FF" stop-opacity=".60"/>
-      <stop offset=".64" stop-color="#CCD8E8" stop-opacity=".10"/>
-      <stop offset="1" stop-color="#E5EEF7" stop-opacity=".58"/>
+    <linearGradient id="silk" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="24.03" y2="32.981">
+      <stop offset="0" stop-color="#F1FFFE" stop-opacity="0.55"/>
+      <stop offset="0.46" stop-color="#50D2E3" stop-opacity="0"/>
+      <stop offset="0.83" stop-color="#1795BB" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#0B6898" stop-opacity="0.4"/>
     </linearGradient>
-    <linearGradient id="glint" gradientUnits="userSpaceOnUse" x1="20.475" y1="19.635" x2="22.26" y2="27.09">
-      <stop stop-color="#FFFFFF" stop-opacity="0.24"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    <linearGradient id="edge-lit" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="24.177" y2="33.202">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="0.42" stop-color="#F3FFFF" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#B5F7F9" stop-opacity="0.54"/>
+    </linearGradient>
+    <linearGradient id="porcelain" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="33.684" y2="25.22">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.44" stop-color="#E8FEFE"/>
+      <stop offset="1" stop-color="#A3EEE8"/>
+    </linearGradient>
+    <linearGradient id="reverse" gradientUnits="userSpaceOnUse" x1="26.896" y1="26.996" x2="34.053" y2="24.188">
+      <stop offset="0" stop-color="#0A4058"/>
+      <stop offset="1" stop-color="#2797A8"/>
+    </linearGradient>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="27.007" y2="31.853">
+      <stop offset="0" stop-color="#0E293A"/>
+      <stop offset="0.63" stop-color="#215266"/>
+      <stop offset="1" stop-color="#114F69"/>
+    </linearGradient>
+    <linearGradient id="crease" gradientUnits="userSpaceOnUse" x1="19.268" y1="18.219" x2="27.692" y2="25.404">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.05"/>
+      <stop offset="0.38" stop-color="#FFFFFF" stop-opacity="0.76"/>
+      <stop offset="1" stop-color="#DCFFFF" stop-opacity="1"/>
     </linearGradient>
     <filter id="shadow" x="-40%" y="-30%" width="180%" height="175%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="0.4725" stdDeviation="0.6825" flood-color="#1D2C40" flood-opacity="0.16"/>
+      <feDropShadow dx="0" dy="0.689" stdDeviation="0.689" flood-color="#0C2A3D" flood-opacity="0.19"/>
     </filter>
   </defs>
   <use href="#halo-shape" fill="url(#halo)"/>
-  <use id="body" href="#shape" fill="url(#body-tone)" filter="url(#shadow)"/>
-  <use href="#shape" fill="url(#soft-light)"/>
-  <use href="#shape" stroke="#40515D" stroke-opacity="0.85" stroke-width="0.945" stroke-linejoin="round"/>
+  <use href="#shape" fill="#F8FFFF" stroke="#F8FFFF" stroke-width="1.277" stroke-opacity=".94" stroke-linejoin="round" filter="url(#shadow)"/>
+  <use id="body" href="#shape" fill="url(#lake)"/>
   <g clip-path="url(#inside)">
-    <use href="#shape" stroke="url(#rim)" stroke-width="0.399" stroke-linejoin="round"/>
-    <path d="M 20.475 19.74 L 21.063 24.171 C 21.2415 25.4205 21.4935 26.2395 21.924 27.048" stroke="url(#glint)" stroke-width="0.231" stroke-linecap="round"/>
+    <use href="#shape" fill="url(#silk)"/>
+    <path d="M 19.268 18.219 L 34.053 24.188 L 26.896 26.996 L 27.692 25.404 Z" fill="url(#reverse)"/>
+    <path d="M 19.268 18.219 L 34.053 24.188 L 27.692 25.404 Z" fill="url(#porcelain)"/>
+    <path d="M 19.268 18.219 L 27.692 25.404" stroke="url(#crease)" stroke-width="0.16" stroke-linecap="round"/>
+    <path d="M 27.692 25.404 L 34.053 24.188" stroke="#F7FFFF" stroke-opacity=".8" stroke-width="0.168"/>
+    <path d="M 19.268 18.219 L 24.177 33.202" stroke="url(#edge-lit)" stroke-width="0.849"/>
   </g>
+  <use href="#shape" stroke="url(#ink)" stroke-width="0.546" stroke-linejoin="round"/>
 </svg>

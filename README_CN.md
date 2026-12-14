@@ -104,6 +104,8 @@ uv run --python 3.12 --no-sync computer-use-permissions
 
 ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
 
+macOS、Windows 和 Linux X11 默认用带光晕的纸飞机标记 Agent 的鼠标操作。机头指向操作位置，按住、拖拽和滚动时会显示相应标记。系统光标保持原样。在启动驱动前设置 `COMPUTER_USE_POINTER=0` 可关闭这层显示。[Linux 显示依赖](docs/build-from-source/linux.md)。
+
 </details>
 
 <details>

@@ -45,9 +45,11 @@ import QuartzCore
         private var semantic = false
         private var pulsed = false
         private var succeeded = true
-        init(_ owner: AgentPointer, generation: UInt64) {
+        private var direction: String?
+        init(_ owner: AgentPointer, generation: UInt64, direction: String?) {
             self.owner = owner
             self.generation = generation
+            self.direction = direction
         }
 
         func aim(element: AXUIElement?, window: WindowGeometry.WindowMapping?, pulse: Bool, count: Int = 1) {
@@ -57,7 +59,8 @@ import QuartzCore
             semantic = true
             owner?.set(
                 .init(window: window, point: nil, element: element), generation: generation,
-                pulses: pulse && !pulsed ? count : 0)
+                pulses: pulse && !pulsed ? count : 0, direction: direction)
+            direction = nil
             pulsed = pulsed || pulse
         }
 
@@ -70,11 +73,32 @@ import QuartzCore
             guard !semantic else { return }
             owner?.set(
                 .init(window: window, point: point, element: nil), generation: generation,
-                pulses: pulse && !pulsed ? count : 0, dragging: dragging)
+                pulses: pulse && !pulsed ? count : 0, dragging: dragging, direction: direction)
+            direction = nil
             pulsed = pulsed || pulse
         }
 
         func recordOutcome(success: Bool) { succeeded = success }
+
+        // The owner retains this activity until the real button pair ends, even between requests.
+        func heldEvent(_ event: CGEvent, window: WindowGeometry.WindowMapping?) {
+            guard let owner, owner.enabled, !owner.closed else { return }
+            if event.type == .leftMouseDown && generation == owner.generation {
+                owner.hold.begin(generation, at: event.location, now: ProcessInfo.processInfo.systemUptime)
+            }
+            guard owner.hold.owner == generation, event.type != .leftMouseUp else { return }
+            owner.hold.move(generation, to: event.location)
+            owner.set(.init(window: window, point: event.location, element: nil),
+                      generation: generation, pulses: 0, held: true)
+        }
+
+        func ended(at point: CGPoint, window: WindowGeometry.WindowMapping?) {
+            guard let owner, owner.hold.end(generation) else { return }
+            if !owner.active { owner.visualState.finish(at: ProcessInfo.processInfo.systemUptime) }
+            owner.releasePending = true
+            owner.set(.init(window: window, point: point, element: nil),
+                      generation: generation, pulses: 0, dragging: false, held: true)
+        }
         func finish(success: Bool) { owner?.finish(generation: generation, success: success && succeeded) }
     }
 
@@ -110,6 +134,10 @@ import QuartzCore
     private var busy = false
     private var pulsePending = 0
     private var dragging = false
+    private var hold = AgentPointerHold()
+    private var releasePending = false
+    private var button = "left"
+    private var direction: String?
     private var lastQuery: TimeInterval = 0
     private var lastPaint: TimeInterval = 0
     private var timer: Timer?
@@ -118,16 +146,23 @@ import QuartzCore
     private var shownWindow: CGWindowID?
     private var shownPID: pid_t?
 
-    func begin() -> Activity {
+    private func clearFeedback() {
+        direction = nil
+        releasePending = false
+        pulsePending = 0
+        appearance?.cancelFeedback()
+    }
+
+    func begin(button: String = "left", direction: String? = nil) -> Activity {
         generation &+= 1
         // A command boundary is not movement. Keep even a not-yet-painted
         // target; only set() or stop() invalidates its geometry resolution.
         visualState.begin()
-        pulsePending = 0
+        self.button = button
         dragging = false
-        appearance?.cancelFeedback()
+        clearFeedback()
         updateAppearance()
-        return Activity(self, generation: generation)
+        return Activity(self, generation: generation, direction: direction)
     }
 
     /// Reads do not move an onscreen target. Keep the new observed surface so
@@ -137,9 +172,8 @@ import QuartzCore
         observedWindow = window
         guard !active, target == nil else { return }
         revision &+= 1
-        pulsePending = 0
         panel?.orderOut(nil)
-        appearance?.cancelFeedback()
+        clearFeedback()
         visualState.observeNewWindow(at: ProcessInfo.processInfo.systemUptime)
         target = Target(
             window: window, point: nil, element: nil,
@@ -166,12 +200,14 @@ import QuartzCore
         target = Target(window: window, point: nil, element: nil, restingOffset: offset)
         observedWindow = nil
         revision &+= 1
-        pulsePending = 0
-        appearance?.cancelFeedback()// Recovery is observation, not another operation or a click.
+        clearFeedback()
     }
 
-    private func set(_ target: Target, generation: UInt64, pulses: Int, dragging: Bool? = nil) {
-        guard enabled, !closed, self.generation == generation, active else { return }
+    private func set(
+        _ target: Target, generation: UInt64, pulses: Int, dragging: Bool? = nil, direction: String? = nil,
+        held: Bool = false
+    ) {
+        guard enabled, !closed, held || (self.generation == generation && active) else { return }
         if self.target?.window?.id != target.window?.id || self.target?.window?.pid != target.window?.pid {
             panel?.orderOut(nil)
             appearance?.cancelFeedback()
@@ -186,8 +222,10 @@ import QuartzCore
         observedWindow = nil
         revision &+= 1
         pulsePending = max(pulsePending, pulses)
+        if let direction { self.direction = direction }
         rememberAnchor(anchored)
         if let dragging {
+            if self.dragging && !dragging { releasePending = true }
             self.dragging = dragging
             updateAppearance()
         }
@@ -212,10 +250,7 @@ import QuartzCore
         updateAppearance()
         // Failure cancels feedback, not the attempted position. Do not move
         // back to an older control or discard unresolved geometry.
-        if !success {
-            pulsePending = 0
-            appearance?.cancelFeedback()
-        }
+        if !success { clearFeedback() }
         if target == nil { hide() }
     }
 
@@ -236,7 +271,8 @@ import QuartzCore
         target = nil
         observedWindow = nil
         anchors.removeAll()
-        pulsePending = 0
+        clearFeedback()
+        hold = AgentPointerHold()
         dragging = false
         // Retiring the panel must not leave an AppKit order-out animation
         // running after the driver exits.
@@ -262,13 +298,14 @@ import QuartzCore
 
     private func updateAppearance() {
         appearance?.setReducedMotion(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        let idle = visualState.opacity(at: ProcessInfo.processInfo.systemUptime) < 1
-        appearance?.setState(dragging ? .dragging : idle ? .idle : .active)
+        let now = ProcessInfo.processInfo.systemUptime
+        let idle = visualState.opacity(at: now) < 1
+        appearance?.setState(hold.state(at: now) ?? (dragging ? .dragging : idle ? .idle : .active))
     }
 
     private func tick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if visualState.expireIfIdle(at: now) {
+        if hold.owner == nil && visualState.expireIfIdle(at: now) {
             // Close the panel, stop animation/timers and release target handles.
             // Keep the expired state until a new operation begins; reads alone
             // must not resurrect the decoration. Revision rejects late AX results.
@@ -314,13 +351,13 @@ import QuartzCore
                         self.draw(picture)
                     } else {
                         self.panel?.orderOut(nil)
-                        self.pulsePending = 0
+                        self.clearFeedback()
                     }
                 } else {
                     self.panel?.orderOut(nil)
                     // Keep the latest intent, never fall back to an older
                     // control just because the window/AX geometry is unavailable.
-                    self.pulsePending = 0
+                    self.clearFeedback()
                     if case .offscreen = picture { self.recoverObservedWindow() }
                 }
             }
@@ -450,9 +487,13 @@ import QuartzCore
         appearance.moveTo(
             position, animated: !newWindow && !movedWindow, appear: newWindow,
             scale: panel.screen?.backingScaleFactor ?? 2)
-        if pulsePending > 0 {
-            appearance.click(count: pulsePending)
+        if let direction {
+            appearance.indicate(direction)
+            self.direction = nil
+        } else if pulsePending > 0 || releasePending {
+            appearance.click(count: pulsePending, button: button)
             pulsePending = 0
+            releasePending = false
         }
         // Keep decoration immediately above its actual surface, at the same
         // level. WindowServer then composites transparent recording overlays,

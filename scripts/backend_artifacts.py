@@ -66,7 +66,7 @@ def fingerprint(root, target):
             root / "computer_use_engine/json.py",
             root / "computer_use_engine/interaction/read/presentation/formatting.py",
         ))
-        directories.append(root / "os_adapter/assets/agent-pointer")
+    directories.append(root / "os_adapter/assets/agent-pointer")
 
     def source_name(name):
         return not (name.startswith(".") or name in ("__pycache__", "build", "dist") or name.endswith(".egg-info"))

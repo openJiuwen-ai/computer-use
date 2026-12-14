@@ -132,6 +132,7 @@ def build_backend(root, target, directory):
                 source,
                 ignore=shutil.ignore_patterns(".venv", ".build", "build", "dist", "*.egg-info", "__pycache__"),
             )
+            shutil.copytree(root / "os_adapter/assets/agent-pointer", source / "src/computer_use_linux/agent-pointer")
             subprocess.run(
                 [sys.executable, "-m", "build", "--wheel", "--outdir", str(output), str(source)],
                 check=True,

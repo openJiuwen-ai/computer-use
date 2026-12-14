@@ -12,6 +12,69 @@ namespace ComputerUse.Windows
     {
         const int GradientResolution = 4;
 
+        static void Ring(Graphics graphics, Color color, double radius)
+        {
+            float r = (float)radius;
+            using (var pen = new Pen(color, (float)AgentPointerAssets.RippleWidth))
+                graphics.DrawEllipse(pen, -r, -r, r * 2, r * 2);
+        }
+
+        static void Mark(Graphics graphics, string cue, Pen pen)
+        {
+            if (cue == "drag")
+            {
+                for (int i = -3; i <= 3; i += 3)
+                    graphics.DrawLine(pen, 12 + i, 12 - i, 14 + i, 14 - i);
+            }
+            else if (cue == "middle")
+                graphics.DrawEllipse(pen, 10, 11, 3, 6);
+            else
+            {
+                int dx = cue == "left" ? -1 : cue == "right" ? 1 : 0;
+                int dy = cue == "up" ? -1 : cue == "down" ? 1 : 0;
+                for (float step = -1.25f; step < 2; step += 3)
+                {
+                    float x = 14 + dx * step, y = 14 + dy * step;
+                    graphics.DrawLines(pen, new[] { new PointF(x - dy * 2.25f, y + dx * 2.25f),
+                        new PointF(x + dx * 2.25f, y + dy * 2.25f), new PointF(x + dy * 2.25f, y - dx * 2.25f) });
+                }
+            }
+        }
+
+        // All positions are logical offsets from the hotspot. Negative time means no active effect.
+        internal static float Feedback(Graphics graphics, bool reduced, double elapsed, int count,
+            string button, string direction, bool drag, double held)
+        {
+            var color = button == "right" ? AgentPointerAssets.FeedbackSecondaryColor : AgentPointerAssets.RippleColor;
+            if (held >= 0 || drag)
+            {
+                Ring(graphics, color, AgentPointerAssets.FeedbackRingRadius);
+                if (!drag && held >= AgentPointerAssets.FeedbackHold)
+                    Ring(graphics, Color.FromArgb(165, color), AgentPointerAssets.FeedbackRingRadius + 2);
+            }
+            string cue = drag ? "drag" : elapsed >= 0 && elapsed < AgentPointerAssets.FeedbackScroll
+                ? direction ?? (button == "middle" ? "middle" : null) : null;
+            if (cue != null)
+            {
+                using (var edge = new Pen(Color.White, 2.2f)) Mark(graphics, cue, edge);
+                using (var ink = new Pen(Color.FromArgb(23, 100, 117), 1.2f)) Mark(graphics, cue, ink);
+            }
+            if (reduced) return 1;
+            if (drag) return (float)AgentPointerAssets.DragScale;
+            if (held >= 0) return (float)AgentPointerAssets.PressScales[1];
+            if (direction != null || elapsed < 0) return 1;
+            for (int i = 0; i < (count == 2 ? 2 : 1); i++)
+            {
+                double f = (elapsed - i * AgentPointerAssets.PressDoubleDuration / 2) / AgentPointerAssets.RippleDuration;
+                if (f < 0 || f >= 1) continue;
+                double radius = AgentPointerAssets.RippleFromRadius +
+                    (AgentPointerAssets.RippleToRadius - AgentPointerAssets.RippleFromRadius) * f;
+                Ring(graphics, Color.FromArgb((int)(255 * AgentPointerAssets.RippleFromOpacity * (1 - f)), color), radius);
+            }
+            double duration = count == 2 ? AgentPointerAssets.PressDoubleDuration : AgentPointerAssets.PressDuration;
+            return count == 0 ? 1 : (float)AgentPointerVisualState.Press(elapsed / duration, count);
+        }
+
         internal static RectangleF Bounds
         {
             get
