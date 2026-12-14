@@ -669,7 +669,7 @@ class ExecutionSession:
                 # Detailed diagnostics belong to this result. Recovery retains a short progress record.
                 **{
                     key: worker_meta[key]
-                    for key in ("receipts", "failure", "dragResults", "verification")
+                    for key in ("receipts", "failure", "dragResults", "verification", "terminalDiagnostic")
                     if key in worker_meta
                 },
                 **({"experienceCalls": calls} if calls else {}),

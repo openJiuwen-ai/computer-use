@@ -139,7 +139,9 @@ Existing Elements and image points retain their bindings. Name and path lookups 
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
 On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
-same-name instances. Select a row from `catalogue.windows` and call `computer.app(row.app_id).read(window=row.window_ref)`.
+same-name instances. If a display name has no match, an exact bundle name can identify a single running app, such as
+`TextEdit` when its display name is localized. Select a row from `catalogue.windows` and call
+`computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.
 On macOS and Windows, `app.close_window(ref)` requests normal window closure. The caller handles save prompts.
 
