@@ -6,6 +6,7 @@ import subprocess
 import sys
 import sysconfig
 import zipfile
+from importlib.machinery import PathFinder
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -88,6 +89,35 @@ def test_native_sdk_build_keeps_architecture_outputs_separate(monkeypatch, tmp_p
     read_engine_build.build_read_engine(tmp_path, first_output)
     assert first_output.read_text(encoding="utf-8") == first.target
     assert second_output.read_text(encoding="utf-8") == second.target
+
+
+def test_source_rebuild_retires_only_the_shadowing_interpreter_artifact(monkeypatch, tmp_path):
+    build = read_engine_build.host_build()
+    if build is None:
+        pytest.skip("Unsupported Rust build host")
+    crate = tmp_path / "computer_use_engine/interaction/read/accessibility"
+    crate.mkdir(parents=True)
+    (crate / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.85.1"\n', encoding="utf-8")
+    legacy = crate / ("_ax_read" + sysconfig.get_config_var("EXT_SUFFIX"))
+    unrelated = crate / "_ax_read.other.so"
+    legacy.write_bytes(b"old")
+    unrelated.write_bytes(b"unrelated")
+    assert PathFinder.find_spec("_ax_read", [str(crate)]).origin == str(legacy)
+
+    def compile_target(command, **_options):
+        target_dir = Path(command[command.index("--target-dir") + 1])
+        library = target_dir / build.target / "release" / build.library
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"new")
+
+    monkeypatch.setattr(read_engine_build, "_rust_commands", lambda *_: ("rustc", "cargo"))
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: "rustc 1.85.1 (fixture)")
+    monkeypatch.setattr(subprocess, "run", compile_target)
+    monkeypatch.setattr(read_engine_build, "_read_engine_notice", lambda *_args: "license fixture")
+    output = read_engine_build.build_read_engine(tmp_path)
+    assert PathFinder.find_spec("_ax_read", [str(crate)]).origin == str(output)
+    assert unrelated.read_bytes() == b"unrelated"
+    assert output.read_bytes() == b"new"
 
 
 def frozen_driver_archive(output, target, *, protocol=None):
