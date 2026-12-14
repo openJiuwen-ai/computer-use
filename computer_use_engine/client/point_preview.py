@@ -21,8 +21,12 @@ from .images import register_image
 def point_preview_output(executor, publish):
     """Keep the host's delivery context with the session, even in script-created threads."""
     context = copy_context()
+
+    def publish_preview(png):
+        return context.copy().run(publish, png)
+
     previous = executor.point_preview_output
-    executor.point_preview_output = lambda png: context.copy().run(publish, png)
+    executor.point_preview_output = publish_preview
     try:
         yield
     finally:
