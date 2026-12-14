@@ -140,18 +140,20 @@ import ApplicationServices
         }
         let activity = mode == "write" && !op.request.isApplicationLifecycle
             ? state.pointer.begin(
-                button: op.request.parameters["button"] as? String ?? "left",
+                kind: op.request.kind,
+                key: op.request.kind == "key" ? op.request.parameters["key"] as? String : nil,
+                global: op.request.globalInput, button: op.request.parameters["button"] as? String ?? "left",
                 direction: op.request.kind == "scroll" ? op.request.parameters["direction"] as? String : nil)
             : nil
         pointerActivity = activity
         let use = op.activityUse
         op.onClose = { [weak self] success in
-            activity?.finish(success: success)
             if let use { SyntheticFocusCoordinator.shared.finish(use) }
             // A normal per-method finish (including a screenshot read) does
             // not end the gesture. Capture revocation does not revoke direct
             // global input; operation expiry/cancellation still releases it.
             self?.drags.operationClosed(success: success, reason: op.stopReason)
+            activity?.finish(success: success)
         }
         current = op
         retained[op.token] = op
@@ -175,9 +177,11 @@ import ApplicationServices
             ) {
               try await AgentPointer.$current.withValue(activity) {
                 do {
-                    return try await DriverPipeline.perform(
+                    let result = try await DriverPipeline.perform(
                         method, raw, timeoutMs: timeoutMs, operation: self.operation, resource: self.resourceAccess,
                         query: self.queryAccess, control: self.controlAccess, launch: self.launchAccess)
+                    if case .observation(let graph) = result { state.pointer.index(graph) }
+                    return result
                 } catch {
                     activity?.recordOutcome(success: false)
                     throw error

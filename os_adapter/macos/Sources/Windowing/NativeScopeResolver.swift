@@ -160,8 +160,7 @@ import ApplicationServices
         guard let ref = binding["node"] as? String ?? receiver else { return }
         let mapping = (binding["surface"] as? String).flatMap { directory.surface($0)?.native?.mapping }
         AgentPointer.current?.aim(
-            element: applications.visualElement(ref), window: mapping,
-            pulse: !["key", "scroll", "drag"].contains(intent.kind), count: intent.parameters["count"] as? Int ?? 1)
+            reference: ref, window: mapping, pulse: intent.kind == "click", count: intent.parameters["count"] as? Int ?? 1)
     }
 
     func inputScope(_ raw: Any?, canonicalize: Bool = false) throws -> NativeInputScope {

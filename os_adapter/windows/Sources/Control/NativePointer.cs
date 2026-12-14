@@ -530,7 +530,6 @@ namespace ComputerUse.Windows
                     "the native click recipient changed during click preparation; no requested input was sent");
             double firstDown = 0;
             object firstRecipient = plan.DispatchRecipient;
-            operation.Indicate(plan.Point(0), true, plan.Count);
             try
             {
                 for (int i = 0; i < plan.Count; i++)
@@ -588,6 +587,7 @@ namespace ComputerUse.Windows
                         throw new Failure(operation.Click.HasRequestedInput ? "execution_unknown" : "input_unavailable",
                                           "SendInput accepted " + sent + "/" + events.Length +
                                               " pointer events; input was not replayed");
+                    if (i == 0) operation.Indicate(plan.Point(0), true, plan.Count);
                 }
 
                 operation.Click.Completed();
@@ -777,16 +777,16 @@ namespace ComputerUse.Windows
                     }
                     if (plan.Kind == "drag")
                     {
-                        operation.Indicate(plan.Point(0), true, 1, true);
                         Send(operation, plan, new[] { plan.Move(0), new NativePointerEvent(plan.Down) }, r, result,
                              ref down);
+                        operation.Indicate(plan.Point(0), dragging: true);
                         for (int i = 1; i < plan.PointCount; i++)
                         {
                             r.Wait(12);
                             if (!Guard(contract, i, true, r).Ready)
                                 throw new Failure("input_unavailable", "the original window lost the drag receiver");
-                            operation.Indicate(plan.Point(i), dragging: true);
                             Send(operation, plan, new[] { plan.Move(i) }, r, result, ref down);
+                            operation.Indicate(plan.Point(i), dragging: true);
                         }
 
                         Send(operation, plan, new[] { new NativePointerEvent(plan.Up) }, r, result, ref down);
@@ -794,13 +794,12 @@ namespace ComputerUse.Windows
                     }
                     else if (plan.Kind == "scroll")
                     {
-                        operation.Indicate(plan.Point(0));
                         PrepareWheelPoint(plan, preparation, r, contract);
                         Send(operation, plan, new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result, ref down);
+                        operation.Indicate(plan.Point(0));
                     }
                     else
                     {
-                        operation.Indicate(plan.Point(0), true, plan.Count);
                         var timing = ClickTiming();
                         double firstDown = Wire.Now;
                         object firstRecipient = plan.DispatchRecipient;
@@ -826,6 +825,7 @@ namespace ComputerUse.Windows
                                  new[] { plan.Move(0), new NativePointerEvent(plan.Down),
                                          new NativePointerEvent(plan.Up) },
                                  r, result, ref down);
+                            if (i == 0) operation.Indicate(plan.Point(0), true, plan.Count);
                         }
                     }
 

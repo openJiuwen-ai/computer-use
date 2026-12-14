@@ -54,10 +54,10 @@ namespace ComputerUse.Windows
         Held held, ended;
         internal Action<NativePointerPoint, string> Display;
 
-        void Indicate(string phase)
+        void Indicate(NativePointerPoint point, string phase)
         {
             // The display sink publishes a scalar snapshot only. It cannot veto a gesture or its cleanup.
-            try { if (Display != null) Display(held.Point, phase); }
+            try { if (Display != null) Display(point, phase); }
             catch (Exception) { }
         }
         bool stopping;
@@ -231,7 +231,7 @@ namespace ComputerUse.Windows
                 }
             }
             var closed = held;
-            if (closed.Pressed) Indicate("release");
+            bool wasPressed = closed.Pressed;
             if (closed.ReleaseDispatch == null) closed.ReleaseDispatch = needsUp ? "dispatched" : "notDispatched";
             closed.Pressed = false;
             closed.Uncertain = false;
@@ -240,6 +240,7 @@ namespace ComputerUse.Windows
             closed.Lease = null;
             held = null;
             ended = closed;
+            if (wasPressed) Indicate(closed.Point, "release");
             return true;
         }
 
@@ -323,7 +324,7 @@ namespace ComputerUse.Windows
                     if (!directed) { send(new[] { Move(point, held.Canvas) }); r.Wait(15); }
                     held.Deadline = Uptime + value.Timeout;
                     send(new[] { new NativePointerEvent(2, point.X, point.Y) });
-                    Indicate("press");
+                    Indicate(held.Point, "press");
                 }
                 else if (kind == "drag_move")
                 {
@@ -349,7 +350,7 @@ namespace ComputerUse.Windows
                                                            (int)Math.Round(from.Y + ((double)to.Y - from.Y) * step / count));
                         send(new[] { Move(point, canvas) });
                         held.Point = point;
-                        Indicate("drag");
+                        Indicate(held.Point, "drag");
                     }
                 }
                 else if (held != null)

@@ -82,6 +82,9 @@ namespace ComputerUse.Windows
                 float radius = (float)(AgentPointerAssets.RippleToRadius + AgentPointerAssets.RippleWidth / 2);
                 var artwork = new RectangleF(-AgentPointerAssets.Hotspot.X, -AgentPointerAssets.Hotspot.Y, AgentPointerAssets.Size.Width, AgentPointerAssets.Size.Height);
                 var bounds = RectangleF.Union(artwork, new RectangleF(-radius, -radius, radius * 2, radius * 2));
+                // All paper glyphs extend at most 38 of their 56 logical points from the tip.
+                float reach = AgentPointerAssets.Size.Width * 38 / 56;
+                bounds = RectangleF.Union(bounds, new RectangleF(-reach, -reach, reach * 2, reach * 2));
                 bounds.Inflate(1, 1); // Leave room for fractional-pixel antialiasing.
                 return bounds;
             }

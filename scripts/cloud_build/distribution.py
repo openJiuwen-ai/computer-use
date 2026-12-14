@@ -86,10 +86,12 @@ def fingerprint(root, target):
     inputs.extend(
         p
         for p in (root / "os_adapter/assets/agent-pointer").rglob("*")
-        if p.is_file() and p.suffix in (".svg", ".json")
+        if p.is_file() and p.suffix in (".svg", ".json", ".png")
     )
     hashes = {
-        path.relative_to(root).as_posix(): digest(path.read_bytes().replace(b"\r\n", b"\n"))
+        path.relative_to(root).as_posix(): digest(
+            path.read_bytes() if path.suffix == ".png" else path.read_bytes().replace(b"\r\n", b"\n")
+        )
         for path in inputs
         if path.name not in ("AgentPointerAssets.swift", "AgentPointerAssets.cs")
     }

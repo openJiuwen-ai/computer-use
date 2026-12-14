@@ -3,6 +3,7 @@
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 from itertools import pairwise
@@ -56,31 +57,64 @@ static class RenderProbe
 """
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows GDI+")
+def build_and_run(tmp_path, sources, *args, resources=()):
+    executable = tmp_path / "RenderProbe.exe"
+    if sys.platform == "win32":
+        compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        if not compiler.is_file():
+            pytest.skip("requires the Windows backend C# compiler")
+        runner, flags = [], subprocess.CREATE_NO_WINDOW
+        compile_probe = [compiler, "-nologo", "-platform:x64"]
+    else:
+        if not shutil.which("mcs") or not shutil.which("mono"):
+            pytest.skip("requires Mono and libgdiplus or Windows .NET Framework")
+        runner, flags = ["mono"], 0
+        compile_probe = ["mcs", "-sdk:4.8", "-langversion:5"]
+
+    compile_probe.extend(
+        [
+            "-reference:System.Drawing.dll",
+            "-reference:System.Web.Extensions.dll",
+            "-reference:System.Windows.Forms.dll",
+            "-nowarn:0649",  # Native fields filled only on a Win32 desktop
+            "-warnaserror+",
+            f"-out:{executable}",
+            *(f"-resource:{path},AgentPointer.{path.name}" for path in resources),
+            *sources,
+        ]
+    )
+    for command in (compile_probe, [*runner, executable, *args]):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, creationflags=flags, check=False)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_bounded_publisher_text_cues_and_all_scales(tmp_path, monkeypatch):
+    monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
+    source = ROOT / "os_adapter/windows/Sources"
+    assets = ROOT / "os_adapter/assets/agent-pointer"
+    build_and_run(
+        tmp_path,
+        [
+            *sorted((ROOT / "tests/native/agent_pointer").glob("*.cs")),
+            *sorted((source / "AgentPointer").glob("*.cs")),
+            source / "Preview/DesktopDecorationWindow.cs",
+            source / "Contracts/Wire.cs",
+        ],
+        resources=[assets / "roles.json", *sorted((assets / "glyphs").glob("*.png"))],
+    )
+
+
 def test_virtual_pointer_diagonal_has_continuous_coverage(tmp_path):
-    compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    if not compiler.is_file():
-        pytest.skip("requires the Windows backend C# compiler")
-    preview = ROOT / "os_adapter/windows/Sources/Preview"
+    preview = ROOT / "os_adapter/windows/Sources/AgentPointer"
     probe = tmp_path / "RenderProbe.cs"
     probe.write_text(RENDER_PROBE, encoding="utf-8")
-    executable = tmp_path / "RenderProbe.exe"
-    compile_probe = [
-        compiler,
-        "/nologo",
-        "/platform:x64",
-        "/reference:System.Drawing.dll",
-        f"/out:{executable}",
-        probe,
-        preview / "AgentPointerArtwork.cs",
-        preview / "AgentPointerAssets.cs",
-    ]
     scales = (100, 125, 150, 200)
-    for command in (compile_probe, [executable, tmp_path, *map(str, scales)]):
-        result = subprocess.run(
-            command, capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW, check=False
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
+    build_and_run(
+        tmp_path,
+        [probe, preview / "AgentPointerArtwork.cs", preview / "AgentPointerAssets.cs"],
+        tmp_path,
+        *map(str, scales),
+    )
 
     # Follow the straight upper wing, excluding the nose and the returning edge at the wingtip.
     svg = (ROOT / "os_adapter/assets/agent-pointer/cursor.svg").read_text(encoding="utf-8")

@@ -9,40 +9,97 @@ from held_drag_test_support import load_linux_source
 from PIL import Image, ImageChops
 
 load_linux_source()
-pointer = importlib.import_module("computer_use_linux.system.agent_pointer")
+pointer = importlib.import_module("computer_use_linux.agent_pointer.display")
+publisher = importlib.import_module("computer_use_linux.agent_pointer.publisher")
 
 
 def test_opt_out_never_starts_the_renderer(monkeypatch):
     monkeypatch.setenv("COMPUTER_USE_POINTER", "0")
-    display = pointer.AgentPointer()
-    display.show((50, 60), "click")
-    with display.hidden(capture=True):
-        assert display.latest is None and display.window_id is None
-    display.close()
+    assert importlib.import_module("computer_use_linux.agent_pointer").connect() is None
 
 
-def test_held_progress_preserves_press_time_and_ends_once(monkeypatch):
-    monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
-    display = pointer.AgentPointer()
-    monkeypatch.setattr(display, "_run", lambda: None)
-    state = {"state": "holding", "position": {"x": 50, "y": 60}}
-    display.held(state)
-    first = display.latest
-    display.held(state)
-    assert display.latest is first and first.kind == "press"
-    display.held(dict(state, position={"x": 62, "y": 64}))
-    assert display.latest.kind == "drag"
-    display.held({"state": "expired"})
-    last = display.latest
-    assert last.point == (62, 64) and last.kind == "release"
-    display.release()
-    assert display.latest is last
-    display.close()
+def test_held_progress_preserves_press_time_and_ends_once():
+    data = publisher.Notices()
+    state = ("held", "holding", {"x": 50, "y": 60})
+    assert data.notice(state)["kind"] == "press"
+    assert data.notice(state) is None
+    assert data.notice(("held", "holding", {"x": 62, "y": 64}))["kind"] == "drag"
+    last = data.notice(("held", "released", None))
+    assert last["point"] == (62, 64) and last["kind"] == "drop"
+    assert data.notice(("release",)) is None
+    assert data.notice(state)["kind"] == "press"
+    assert data.notice(("held", "expired", None))["kind"] == "release"
+
+
+def test_observed_role_and_position_and_shortcut_are_display_only():
+    from computer_use_linux.contracts.native_observation import value
+
+    events = publisher.Notices()
+    graph = {
+        "kind": "observation",
+        "nodes": [
+            {
+                "id": "n",
+                "properties": [
+                    {"key": ["linux.atspi", "role"], "value": value("entry")},
+                    {
+                        "key": ["linux.atspi", "Component.extents"],
+                        "value": value({"x": 50, "y": 20, "width": 80, "height": 20}),
+                    },
+                    {"key": ["linux.atspi", "name"], "value": value("secret")},
+                ],
+            }
+        ],
+    }
+    published = importlib.import_module("computer_use_linux.agent_pointer").published
+    queue = []
+    published(queue, "inspect", {}, graph)
+    assert events.notice(queue.pop()) is None
+    for kind, key, role in (
+        ("insert", "", "text"),
+        ("replace", "", "text"),
+        ("paste", "", "text"),
+        ("key", "ctrl+c", "copy"),
+        ("key", "ctrl+=", "zoom-in"),
+        ("key", "F1", "help"),
+        ("openMenu", "", "context-menu"),
+    ):
+        params = {
+            "mode": "write",
+            "target": {"node": "n"},
+            "intent": {"kind": kind, "parameters": {"text": "secret", "key": key}},
+        }
+        published(queue, "begin", params, {})
+        assert "secret" not in repr(queue)
+        notice = events.notice(queue.pop())
+        assert notice == {"kind": "begin", "point": (90, 30), "role": role, "globalInput": False}
+    state = pointer.Display()
+    state.accept(notice, 0.0, lambda: pytest.fail("must not use the physical mouse for a directed target"))
+    assert state.latest.active and state.latest.point == (90, 30)
+    state.accept({"kind": "finish"}, 0.6, None)
+    assert not state.latest.active
+    state.accept({"kind": "begin", "globalInput": True, "role": "text"}, 1, lambda: (10, 20))
+    assert state.latest.point == (10, 20) and state.latest.role == "text"
+    assert state.latest.physical  # Only here may a vertical I-beam at the same point override text.
+
+
+def test_glyph_coverage_and_transitions():
+    pytest.importorskip("Xlib")
+    paint = importlib.import_module("computer_use_linux.agent_pointer.x11")
+    images = {paint.role_image(name).tobytes() for name in paint.RULES["glyphs"]}
+    assert len(images) == 30
+    state = pointer.Sample((1, 2), "begin", 0, role="text", active=True)
+    assert [paint.role_for(state, t) for t in (0, 649, 650, 1800)] == ["text", "text", "progress", "wait"]
+    assert paint.role_for(state, 1, "vertical-text") == "vertical-text"
+    click = pointer.Sample((1, 2), "click", 0, role="link")
+    assert paint.role_for(click, 150) is None and paint.role_for(click, 350) == "link"
+    assert paint.role_for(pointer.Sample((1, 2), "drag", 0), 75, "no-drop") == "no-drop"
+    assert paint.role_for(pointer.Sample((1, 2), "drag", 0), 75, "not-allowed") == "no-drop"
 
 
 def test_feedback_is_distinct_for_buttons_hold_and_release():
     pytest.importorskip("Xlib")
-    paint = importlib.import_module("computer_use_linux.system.agent_pointer_x11")
+    paint = importlib.import_module("computer_use_linux.agent_pointer.x11")
     art = Image.new("RGBA", (202, 202))
 
     def draw(kind="click", ms=70, **kwargs):
@@ -57,3 +114,67 @@ def test_feedback_is_distinct_for_buttons_hold_and_release():
     assert draw("drag").tobytes() != draw("press").tobytes()
     assert draw("release", ms=340).getbbox() is None
     assert len({draw("scroll", direction=d).tobytes() for d in ("up", "down", "left", "right")}) == 4
+
+
+def test_uncomposited_silhouette_keeps_the_pixel_threshold_and_row_boundaries():
+    pytest.importorskip("Xlib")
+    paint = importlib.import_module("computer_use_linux.agent_pointer.x11")
+    alpha = Image.frombytes("L", (4, 3), bytes([111, 112, 254, 255, 112, 0, 0, 255, 0, 0, 0, 0]))
+    assert list(paint.bounding_runs(alpha)) == [(1, 0, 3, 1), (0, 1, 1, 1), (3, 1, 1, 1)]
+
+
+def test_text_uses_the_observed_receiver_when_the_request_targets_a_window():
+    from computer_use_linux.agent_pointer import published
+    from computer_use_linux.contracts.native_observation import value
+
+    events = publisher.Notices()
+    queue = []
+    bounds = {"x": 70, "y": 200, "width": 50, "height": 40}
+    properties = [
+        {"key": ["linux.atspi", "role"], "value": value("document text")},
+        {"key": ["linux.atspi", "editable"], "value": value(True)},
+        {"key": ["linux.atspi", "Component.extents"], "value": value(bounds)},
+    ]
+    graph = {"kind": "observation", "nodes": [{"id": "n", "properties": properties}]}
+    published(queue, "inspect", {}, graph)
+    events.notice(queue.pop())
+    assert events.notice(("begin", "click", "n", "", "left", 1, False))["role"] == "text"
+    events.notice(("begin", "insert", None, "", "left", 1, False))
+    context = {"kind": "inputContext", "binding": {"node": None}, "input": {"editor": "n"}}
+    published(queue, "inspect", {}, context)
+    assert events.notice(queue.pop()) == {"kind": "begin", "role": "text", "point": (95, 220)}
+
+
+def test_capture_restores_a_hold_without_replaying_the_press():
+    state = pointer.Display()
+    state.accept({"kind": "press", "point": [50, 80]}, 0, None)
+    state.accept({"kind": "hide"}, 0.3, None)
+    assert state.hidden
+    state.accept({"kind": "finish"}, 0.5, None)
+    assert not state.hidden and state.latest.kind == "press" and state.latest.at == 0
+
+
+def test_observed_disabled_and_unavailable_controls_are_distinct():
+    from computer_use_linux.contracts.native_observation import value
+
+    events = publisher.Notices()
+    fields = [
+        {"key": ["linux.atspi", "Component.extents"], "value": value({"x": 1, "y": 2, "width": 50, "height": 40})},
+        {"key": ["linux.atspi", "role"], "value": value("push button")},
+    ]
+    for flag, expected in ((None, "hover"), (False, "not-allowed"), (True, "hover")):
+        extra = {"key": ["linux.atspi", "sensitive"], "value": value(flag) if flag is not None else None}
+        events.notice(("observation", [{"id": "b", "properties": [*fields, extra]}]))
+        assert events.notice(("begin", "click", "b", "", "left", 1, False))["role"] == expected
+
+
+def test_failed_mailbox_wakeup_cannot_abort_publication():
+    class Unavailable:
+        def empty(self):
+            raise RuntimeError("display offline")
+
+    mailbox = importlib.import_module("computer_use_linux.agent_pointer").Mailbox()
+    mailbox._wake = Unavailable()
+    mailbox.append(("show", (4, 8), "press"))
+    mailbox.append(("release",))
+    mailbox.append(None)

@@ -278,8 +278,6 @@ import CoreGraphics
     }
 
     func read(maxDimension: Int = 4096, retainedCaptures: Set<String> = [], retainWindow: (NativeWindows.Window, NSRunningApplication) -> [String: Any]) async throws -> [String: Any] {
-        AgentPointer.beginDesktopCapture()
-        defer { AgentPointer.endDesktopCapture() }
         try RequestDiagnostics.checkObservationBudget()
         try BackgroundTarget.validateDesktop()
         let geometry = try Self.geometry(maxDimension: maxDimension)

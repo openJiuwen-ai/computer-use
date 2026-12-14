@@ -22,9 +22,8 @@ namespace ComputerUse.Windows
         readonly Func<string, bool, INativeRuntime> createRuntime;
         readonly Func<object> checkpoint;
         readonly Func<bool> recycle;
-        readonly Func<object> pointerCheckpoint;
         readonly Func<string, object> captureCheckpoint;
-        readonly Action stopDisplay;
+        readonly Action onDisconnect;
         object latestCheckpoint;
         INativeRuntime native;
         const int version = 6;
@@ -34,7 +33,7 @@ namespace ComputerUse.Windows
         CancellationTokenSource cancellation;
         internal Driver(Func<string, bool, INativeRuntime> createRuntime, string session = null,
                         Func<object> checkpoint = null, Func<bool> recycle = null,
-                        Func<object> pointerCheckpoint = null, Action stopDisplay = null,
+                        Action onDisconnect = null,
                         Func<string, object> captureCheckpoint = null)
         {
             if (createRuntime == null)
@@ -43,9 +42,8 @@ namespace ComputerUse.Windows
             this.session = session ?? Guid.NewGuid().ToString();
             this.checkpoint = checkpoint;
             this.recycle = recycle;
-            this.pointerCheckpoint = pointerCheckpoint;
             this.captureCheckpoint = captureCheckpoint;
-            this.stopDisplay = stopDisplay;
+            this.onDisconnect = onDisconnect;
         }
 
         void Write(string line)
@@ -55,12 +53,6 @@ namespace ComputerUse.Windows
                 Console.Out.WriteLine(line);
                 Console.Out.Flush();
             }
-        }
-
-        internal void Display(object notice)
-        {
-            if (!stopping)
-                Write(Wire.Json(Wire.Obj("visualPointer", notice)));
         }
 
         void Reply(long id, object payload, bool remember = false)
@@ -82,8 +74,6 @@ namespace ComputerUse.Windows
                 {
                     response["windowCheckpoint"] = latestCheckpoint ?? new object[0];
                     response["recycleReadWorker"] = recycle != null && recycle();
-                    if (pointerCheckpoint != null)
-                        response["pointerCheckpoint"] = pointerCheckpoint();
                 }
             }
             object result;
@@ -137,12 +127,12 @@ namespace ComputerUse.Windows
 
             try
             {
-                if (stopDisplay != null)
-                    stopDisplay();
+                if (onDisconnect != null)
+                    onDisconnect();
             }
             catch
             {
-            } // Clear before potentially slow input cleanup.
+            }
         }
 
         void Receive(string line)

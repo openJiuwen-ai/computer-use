@@ -178,11 +178,11 @@ class _Owner:
                 self.terminal_at = time.monotonic()
             if frame["event"] == "reply":
                 self.replies[frame["id"]] = frame
-            if self.feedback and frame["event"] in ("progress", "terminal"):
-                self.feedback.held(self.state)
             self.condition.notify_all()
         if frame["event"] == "releasing":
             self.send({"action": "release_ack"})
+        elif self.feedback is not None and frame["event"] in ("progress", "terminal"):
+            self.feedback(("held", self.state.get("state"), self.state.get("position")))
 
     def _supervise(self):
         frames = Frames(self.channel)
@@ -242,12 +242,12 @@ class _Owner:
                 os.close(self.fd)
                 self.fd = None
             self.channel.close()
-            if self.feedback and self.terminal_at is None:
-                self.feedback.release()
             self.dispose()
             with self.condition:
                 self.completed.set()
                 self.condition.notify_all()
+            if self.feedback is not None and self.terminal_at is None:
+                self.feedback(("release",))
 
 
 class NativeHeldDrag:
@@ -423,7 +423,7 @@ class NativeHeldDrag:
 
                 self.current = _Owner(
                     params["gestureId"], fd, launch, recover, getattr(self.backend, "stopped", None),
-                    scope, app_route, dispose, feedback=getattr(self.backend.desktop, "agent_pointer", None)
+                    scope, app_route, dispose, feedback=getattr(self.backend.desktop, "notify_pointer", None)
                 )
                 owner = self.current
         else:

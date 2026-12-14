@@ -80,7 +80,9 @@ def fingerprint(root, target):
                 if source_name(name) and name not in GENERATED and path.is_file():
                     files.append(path)
     inputs = {
-        path.relative_to(root).as_posix(): sha256(path.read_bytes().replace(b"\r\n", b"\n"))
+        path.relative_to(root).as_posix(): sha256(
+            path.read_bytes() if path.suffix == ".png" else path.read_bytes().replace(b"\r\n", b"\n")
+        )
         for path in sorted(set(files))
     }
     return sha256(canonical({"format": FORMAT, "target": target, "protocol": protocol_version(root), "inputs": inputs}))

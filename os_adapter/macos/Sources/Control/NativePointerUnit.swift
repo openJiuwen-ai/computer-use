@@ -806,14 +806,14 @@ enum NativePointerDeliveryPolicy {
             entry = event
         }
         func post(_ event: CGEvent, point: CGPoint) {
+            BackgroundEvents.post(event, window: eventWindow, point: point,
+                                  presenterPID: hostEventWindow.pid, presenterWindow: hostEventWindow.id,
+                                  sourceTime: bufferedSecondPress?.sourceTime(for: event))
             AgentPointer.current?.move(
                 to: point, window: hostEventWindow,
                 pulse: request.kind == .click
                     && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type), count: request.count,
                 dragging: request.kind == .drag ? (event.type == .leftMouseDown || event.type == .leftMouseDragged) : nil)
-            BackgroundEvents.post(event, window: eventWindow, point: point,
-                                  presenterPID: hostEventWindow.pid, presenterWindow: hostEventWindow.id,
-                                  sourceTime: bufferedSecondPress?.sourceTime(for: event))
         }
         func queryRecipient(continuingDrag: Bool, pressPoint: CGPoint? = nil) throws {
             try target.validate(input: true)

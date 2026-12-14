@@ -1,0 +1,175 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Pipes;
+using System.Threading;
+
+namespace ComputerUse.Windows
+{
+    static class WindowsPointerTests
+    {
+        static void Require(bool ok, string label)
+        {
+            if (!ok) throw new InvalidOperationException(label);
+        }
+
+        static void StallConsumer()
+        {
+            var ready = new ManualResetEvent(false);
+            var resume = new ManualResetEvent(false);
+            var closed = new ManualResetEvent(false);
+            int count = 0;
+            var queue = new AgentPointerMailbox<int>(items =>
+            {
+                ready.Set();
+                resume.WaitOne();
+                foreach (int item in items) count++;
+                closed.Set();
+            });
+            Require(ready.WaitOne(2000), "reader not running");
+            try
+            {
+                var writer = new Thread(() =>
+                {
+                    for (int i = 0; i < 100000; i++) queue.Post(i);
+                    queue.Dispose();
+                });
+                writer.Start();
+                Require(writer.Join(2000), "a stalled UI blocked publication or close");
+            }
+            finally { resume.Set(); }
+            Require(closed.WaitOne(2000) && count == 32, "queue is not bounded");
+            using (var failed = new AgentPointerMailbox<int>(items => { throw new IOException("no renderer"); }))
+                failed.Post(1);
+        }
+
+        static void CheckWorkerPipe()
+        {
+            string session = Guid.NewGuid().ToString("N"), operation = Guid.NewGuid().ToString("N");
+            string name = "ComputerUse.Pointer." + AgentPointerFrame.Tag(session);
+            using (var server = new NamedPipeServerStream(name, PipeDirection.In, 1))
+            using (AgentPointerFeedback.Connect(session))
+            {
+                var point = new NativePointerPoint { X = 21, Y = 39 };
+                AgentPointerFeedback.Point(operation, point, true, 2, false);
+                server.WaitForConnection();
+                using (var input = new StreamReader(server))
+                {
+                    string json = input.ReadLine();
+                    Require(!json.Contains(session) && !json.Contains(operation), "unredacted token");
+                    var frame = Wire.Serializer().Deserialize<AgentPointerFrame>(json);
+                    Require(frame.Id == AgentPointerFrame.Tag(operation) && frame.X == 21 && frame.Y == 39
+                            && frame.Pulse && frame.Count == 2, "lost worker cue");
+                    // Stop consuming. Filling the pipe must never stall the synthetic input owner.
+                    var writer = new Thread(() =>
+                    {
+                        for (int i = 0; i < 50000; i++)
+                            AgentPointerFeedback.Point(operation, point, false, 1, true);
+                    });
+                    writer.Start();
+                    Require(writer.Join(2000), "worker waited on an unread UI pipe");
+                }
+            }
+        }
+
+        static object Property(string name, object data)
+        {
+            return Wire.Obj("key", new[] { "windows.uia", name }, "value", Wire.Obj("data", data));
+        }
+
+        static void CheckProjection()
+        {
+            var scene = new AgentPointerProjection();
+            var window = Wire.Obj("handle", 112, "pid", 23, "started", "50000", "surface", "privateSurface",
+                                  "name", "privateTitle");
+            scene.Checkpoint(new object[] { window });
+            var rect = Wire.Obj("fields", new object[] {
+                new object[] { "x", Wire.Obj("data", 10) }, new object[] { "y", Wire.Obj("data", 20) },
+                new object[] { "width", Wire.Obj("data", 100) }, new object[] { "height", Wire.Obj("data", 40) }
+            });
+            var row = Wire.Obj("kind", "element", "id", "privateNode", "properties", new object[] {
+                Property("BoundingRectangle", rect), Wire.Obj("property", 0), Property("Name", "privateTitle")
+            });
+            var details = new object[] { new object[] { "surface", Wire.Obj("data", "privateSurface") } };
+            var graph = Wire.Obj("kind", "observation", "nodes", new object[] { row }, "read", Wire.Obj("details", details),
+                                 "propertyPool", new object[] { Property("ControlType", 50004) });
+            Require(scene.Observe("inspect", graph).Window.Handle == 112, "observation");
+            var target = Wire.Obj("surface", "privateSurface", "node", "privateNode");
+            foreach (string kind in new[] { "click", "insert", "replace", "paste", "key", "openMenu" })
+            {
+                var parameters = Wire.Obj("text", "privateInput", "key", "ctrl+c");
+                var intent = Wire.Obj("kind", kind, "parameters", parameters);
+                var cue = scene.Begin("privateOperation", Wire.Obj("target", target, "intent", intent));
+                string json = Wire.Json(cue);
+                Require(!json.Contains("private") && !json.Contains("ctrl+c"), "payload leak");
+                var value = Wire.Serializer().Deserialize<AgentPointerFrame>(json);
+                Require(value.X == 60 && value.Y == 40 && value.Window.Pid == 23, "position");
+                Require(value.Role == (kind == "key" ? "copy" : kind == "openMenu" ? "context-menu" : "text"), "role");
+                Require(value.Pulse == (kind == "click"), "unexpected click");
+                Require(scene.End(true).Id == cue.Id, "incorrect operation");
+            }
+            Require(AgentPointerCursor.Resolve(null, "not-allowed", true, true, false, false, 2) == "no-drop", "rejection");
+            var click = Wire.Obj("kind", "click", "parameters", Wire.Obj());
+            var args = Wire.Obj("target", target, "intent", click);
+            row["properties"] = new object[] {
+                Property("BoundingRectangle", rect), Property("ControlType", 50029), Property("GridItem.Row", 0)
+            };
+            scene.Observe("inspect", graph);
+            Require(scene.Begin("row", args).Role == null, "a data item alone need not be a cell");
+            row["properties"] = new object[] {
+                Property("BoundingRectangle", rect), Property("GridItem.Row", 0), Property("GridItem.Column", 0)
+            };
+            scene.Observe("inspect", graph);
+            Require(scene.Begin("cell", args).Role == "cell", "grid coordinates");
+            row["properties"] = new object[] {
+                Property("BoundingRectangle", rect), Property("ControlType", 50000), Property("IsEnabled", false)
+            };
+            scene.Observe("inspect", graph);
+            Require(scene.Begin("button", args).Role == "not-allowed", "disabled control");
+            Require(AgentPointerCursor.Resolve(null, null, false, false, false, true, 0) == "drop", "drop");
+            Require(AgentPointerCursor.Resolve("link", null, false, false, false, false, .65) == "progress", "busy");
+            Require(AgentPointerCursor.Resolve("text", null, false, false, false, false, 1.8) == "wait", "wait");
+            foreach (string role in new[] { "copy", "zoom-in", "zoom-out", "context-menu", "help" })
+                Require(AgentPointerCursor.Resolve(role, "link", false, false, false, false, 0) == role, "shortcut");
+            foreach (string kind in new[] { "drag_move", "drag_end", "click" })
+            {
+                var intent = Wire.Obj("kind", kind, "parameters", Wire.Obj());
+                var cue = scene.Begin("op", Wire.Obj("target", target, "intent", intent));
+                Require(cue.ContinuesHold == (kind != "click"), "stale hold");
+            }
+        }
+
+        static void CheckGraphics()
+        {
+            var rules = AgentPointerRoles.Load();
+            Require(rules.glyphs != null && rules.glyphs.Count == 30, "resources");
+            using (var cursor = new AgentPointerCursor())
+            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
+            foreach (string name in rules.glyphs.Keys)
+            {
+                int side = (int)Math.Ceiling(AgentPointerArtwork.Bounds.Width * scale) + 1;
+                using (var image = new Bitmap(side, side, PixelFormat.Format32bppPArgb))
+                using (var g = Graphics.FromImage(image))
+                {
+                    g.TranslateTransform(side / 2f, side / 2f);
+                    g.ScaleTransform(scale, scale);
+                    Require(cursor.Draw(g, name, 2, false), "missing glyph " + name);
+                    Require(image.GetPixel(side / 2, side / 2).A > 0, "transparent hotspot " + name);
+                }
+            }
+        }
+
+        static void Main()
+        {
+            StallConsumer();
+            CheckWorkerPipe();
+            CheckProjection();
+            CheckGraphics();
+            Console.WriteLine("Pointer mailbox, projected text/roles and 120 rendered symbols passed.");
+        }
+    }
+}

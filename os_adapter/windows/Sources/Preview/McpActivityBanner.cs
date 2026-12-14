@@ -35,7 +35,7 @@ namespace ComputerUse.Windows
             this.displayName = displayName;
             this.dispatcher = dispatcher;
             keyboardCallback = OnKey;
-            window = new DesktopDecorationWindow(DesktopDecorationWindow.BannerTitle, Paint, excludeFromCapture: true);
+            window = new DesktopDecorationWindow(DesktopDecorationWindow.BannerTitle);
         }
 
         internal static int Run()

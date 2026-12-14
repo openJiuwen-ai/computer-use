@@ -56,7 +56,7 @@ namespace ComputerUse.Windows
         readonly INativeHeldDrag heldDrag;
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
-        readonly Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer;
+        readonly Action<string, NativePointerPoint, bool, int, bool> displayPointer;
         readonly Dictionary<string, string> finished = new Dictionary<string, string>();
         readonly Queue<string> finishedOrder = new Queue<string>();
         string operation;
@@ -99,7 +99,7 @@ namespace ComputerUse.Windows
         internal NativeRuntime(
             string session, INativeReadBackend reader, NativeExecution writer = null,
             INativeCaptureBackend capture = null,
-            Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer = null,
+            Action<string, NativePointerPoint, bool, int, bool> displayPointer = null,
             NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null)
         {
             this.session = session;
@@ -296,9 +296,8 @@ namespace ComputerUse.Windows
                 if (write != null && !installation && displayPointer != null)
                 {
                     string displayOperation = operation;
-                    var displayTarget = new Dictionary<string, object>(target);
                     write.DisplayPointer = (point, pulse, count, dragging) =>
-                        displayPointer(displayOperation, displayTarget, point, pulse, count, dragging);
+                        displayPointer(displayOperation, point, pulse, count, dragging);
                 }
 
                 var begun = Wire.Obj("operation", operation, "target", new Dictionary<string, object>(original),

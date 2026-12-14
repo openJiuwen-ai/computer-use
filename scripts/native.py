@@ -58,6 +58,7 @@ def build_mac_os(root=None, *, configuration="release", parent_process=False):
             staged = Path(temporary) / executable.name
             shutil.copy2(binary, staged)
             staged.replace(executable)
+        shutil.copytree(native.parent / "assets/agent-pointer", executable.parent / "agent-pointer", dirs_exist_ok=True)
     else:
         executable = _bundle_macos_driver(root, binary)
     report(executable)
@@ -106,6 +107,7 @@ def _write_macos_bundle(bundle, native, binary):
     resources = bundle / "Contents/Resources"
     resources.mkdir(parents=True, exist_ok=True)
     shutil.copy2(native / "Resources/AppIcon.icns", resources)
+    shutil.copytree(native.parent / "assets/agent-pointer", resources / "agent-pointer")
     (bundle / "Contents/Info.plist").write_text(
         """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -377,6 +379,7 @@ def build_windows(root=None):
         "WPF/UIAutomationClient.dll",
         "WPF/UIAutomationTypes.dll",
     )
+    pointer = native.parent / "assets/agent-pointer"
     arguments = [
         "/nologo",
         "/target:exe",
@@ -386,6 +389,8 @@ def build_windows(root=None):
         f"/out:{output}",
         *(f"/reference:{framework / name}" for name in references),
         f"/reference:{interop}",
+        f"/resource:{pointer / 'roles.json'},AgentPointer.roles.json",
+        *(f"/resource:{png},AgentPointer.{png.name}" for png in sorted((pointer / "glyphs").glob("*.png"))),
         *sources,
     ]
     # Deep checkouts can exceed the Win32 command-line limit once every source

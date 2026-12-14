@@ -718,10 +718,10 @@ def generate_pointer_assets(check=False, root=None):
     )
     digest = hashlib.sha256((svg + "\x00" + motion).encode()).hexdigest()
     asset = compile_assets(svg, motion)
-    output = root / "os_adapter/macos/Sources/Preview/AgentPointerAssets.swift"
+    output = root / "os_adapter/macos/Sources/AgentPointer/AgentPointerAssets.swift"
     for path, source in (
         (output, swift_source(asset, digest)),
-        (root / "os_adapter/windows/Sources/Preview/AgentPointerAssets.cs", csharp_source(asset, digest)),
+        (root / "os_adapter/windows/Sources/AgentPointer/AgentPointerAssets.cs", csharp_source(asset, digest)),
     ):
         old = path.read_text(encoding="utf-8") if path.exists() else None
         if check:

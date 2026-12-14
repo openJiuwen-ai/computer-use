@@ -13,4 +13,4 @@ dependencies = ["python-xlib==0.33", "Pillow==11.3.0"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-computer_use_linux = ["agent-pointer/*.json", "agent-pointer/*.svg"]
+computer_use_linux = ["agent-pointer/*.json", "agent-pointer/*.svg", "agent-pointer/glyphs/*.png"]

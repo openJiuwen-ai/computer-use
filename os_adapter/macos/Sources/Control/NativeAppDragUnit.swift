@@ -138,7 +138,6 @@ import ApplicationServices
             takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
             check: check, onDispatch: dispatch,
             post: { [pointer = AgentPointer.current] event in
-                pointer?.heldEvent(event, window: currentEventWindow)
                 if event.type == .leftMouseUp {
                     // Cleanup has its own process/window check and no dependency
                     // on a capture or on the ended public operation.
@@ -147,6 +146,7 @@ import ApplicationServices
                     BackgroundEvents.post(event, window: currentEventWindow, point: event.location,
                                           presenterPID: window.pid, presenterWindow: window.id)
                 }
+                pointer?.heldEvent(event.type, at: event.location, window: currentEventWindow)
             }, postRelease: { event in _ = postRelease(event, {}) },
             onEnded: { [pointer = AgentPointer.current] point in pointer?.ended(at: point, window: currentEventWindow) },
             onPosted: receipt.recordAccepted, scope: scope, validateOwner: validate,

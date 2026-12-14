@@ -2,6 +2,7 @@
 
 import AppKit
 import QuartzCore
+import ImageIO
 
 /// Rasterized by Core Animation at the current screen scale from generated SVG
 /// drawing commands. The artwork remains independent of motion and input.
@@ -17,6 +18,11 @@ private final class AgentPointerArtworkLayer: CALayer {
     let layer = CALayer()
     private let entrance = CALayer()
     private let glyph = CALayer()
+    private let symbol = CALayer()
+    private let folder: URL?
+    private let roles: AgentPointerRoles?
+    private var images = [String: CGImage]()
+    private(set) var visibleRole: String?
     private let body = AgentPointerArtworkLayer()
     private let flash = CAShapeLayer()
     private let ring = CAShapeLayer()
@@ -29,7 +35,9 @@ private final class AgentPointerArtworkLayer: CALayer {
     private var dragging = false
     private var reducedMotion = false
 
-    init() {
+    init(folder: URL? = AgentPointerRoles.folder) {
+        self.folder = folder
+        roles = .load(from: folder)
         // Motion layers keep their origin at the hotspot. Only the artwork has
         // finite bounds, positioned so its SVG origin shares the same hotspot.
         for value in [layer, entrance, glyph, body, flash, ring, repeatRing, down, held, accent] {
@@ -66,11 +74,48 @@ private final class AgentPointerArtworkLayer: CALayer {
         for shape in [repeatRing, down, held] { entrance.insertSublayer(shape, below: glyph) }
         entrance.addSublayer(accent)
         layer.addSublayer(entrance)
+        symbol.isHidden = true
+        layer.addSublayer(symbol)
+    }
+
+    func show(_ role: String?) {
+        guard role != visibleRole else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        symbol.removeAnimation(forKey: "spin")
+        visibleRole = nil
+        symbol.isHidden = true
+        entrance.isHidden = false
+        guard let role, let tip = roles?.glyphs[role], tip.count == 2,
+            let file = folder?.appendingPathComponent("glyphs").appendingPathComponent(role + ".png")
+        else { return }
+        if images[role] == nil, let source = CGImageSourceCreateWithURL(file as CFURL, nil) {
+            images[role] = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let image = images[role] else { return }
+        symbol.contents = image
+        symbol.bounds = CGRect(origin: .zero, size: Style.size)
+        symbol.position = CGPoint(x: (28 - tip[0]) * Style.size.width / 56, y: (tip[1] - 28) * Style.size.height / 56)
+        symbol.isHidden = false
+        entrance.isHidden = true
+        visibleRole = role
+        if role == "wait" && !reducedMotion {
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.byValue = -2 * Double.pi
+            spin.duration = 1.2
+            spin.repeatCount = .infinity
+            symbol.add(spin, forKey: "spin")
+        }
     }
 
     func setReducedMotion(_ value: Bool) {
         guard reducedMotion != value else { return }
         reducedMotion = value
+        if visibleRole == "wait" {
+            show(nil)
+            show("wait")
+        }
         cancelFeedback()
         layer.removeAnimation(forKey: "move")
         movementEndsAt = 0

@@ -1,22 +1,76 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""An input-transparent X11 decoration on a connection owned by the display thread."""
+"""An input-transparent X11 decoration on a connection owned by the UI process."""
 
+import io
 import math
-import time
+import re
 from contextlib import AbstractContextManager
+from functools import lru_cache
 from itertools import pairwise
 from xml.etree import ElementTree
 
 from PIL import Image, ImageDraw
 from Xlib import X, display
 from Xlib.ext import shape
+from Xlib.protocol import rq
 
-from .agent_pointer_assets import MOTION, SVG
+from .assets import MOTION, RULES, SVG, glyph
 
 _SIZE = math.ceil(float(ElementTree.fromstring(SVG).attrib["width"]))
 _SAMPLES = 4
 _TIP = tuple(round(v * _SAMPLES) for v in MOTION["hotspot"])
+
+
+class _CursorName(rq.ReplyRequest):
+    # XFixes 2 GetCursorImageAndName, xfixesproto.h. python-xlib exposes only
+    # GetCursorImage. The name atom gives us the theme's role without pixel guessing.
+    _request = rq.Struct(rq.Card8("opcode"), rq.Opcode(25), rq.RequestLength())
+    _reply = rq.Struct(
+        rq.ReplyCode(),
+        rq.Pad(1),
+        rq.Card16("sequence_number"),
+        rq.ReplyLength(),
+        rq.Int16("x"),
+        rq.Int16("y"),
+        rq.Pad(12),
+        rq.Card32("name"),
+        rq.Pad(4),
+        rq.Binary("payload"),
+    )
+
+
+@lru_cache(maxsize=30)
+def role_image(role):
+    try:
+        with Image.open(io.BytesIO(glyph(role))) as icon:
+            return icon.convert("RGBA").resize((_SIZE, _SIZE), Image.Resampling.LANCZOS)
+    except (OSError, ValueError):
+        return None
+
+
+def role_for(sample, elapsed, native=None):
+    if sample.kind == "drop" and elapsed < 380:
+        return "drop"
+    if sample.kind == "press" or elapsed < 0:
+        return None
+    if sample.kind in ("click", "release") and elapsed < (
+        MOTION["ripple"]["durationMs"] + (sample.count - 1) * MOTION["press"]["doubleDurationMs"] / 2
+    ):
+        return None
+    if sample.kind == "scroll" and elapsed < MOTION["feedback"]["scrollMs"]:
+        return None
+    if sample.kind == "drag":
+        if native == "not-allowed":
+            return "no-drop"
+        return native if native in ("no-drop", "copy", "alias", "grabbing", "move") else None
+    if sample.active and elapsed >= 650:
+        return "wait" if elapsed >= 1800 else "progress"
+    if sample.role == "text" and native != "vertical-text":
+        return "text"
+    if sample.role in ("copy", "zoom-in", "zoom-out", "help", "context-menu"):
+        return sample.role
+    return native or sample.role
 
 
 def artwork():
@@ -112,17 +166,16 @@ def frame(image, sample, elapsed):
     return canvas.resize((_SIZE, _SIZE), Image.Resampling.LANCZOS)
 
 
+_OPAQUE = re.compile(rb"[\x70-\xff]+")
+
+
 def bounding_runs(alpha):
     """On non-composited screens use the glyph silhouette instead of an opaque rectangle."""
+    raw = alpha.tobytes()
     for y in range(alpha.height):
-        start = None
-        for x in range(alpha.width + 1):
-            if x < alpha.width and alpha.getpixel((x, y)) >= 112:
-                if start is None:
-                    start = x
-            elif start is not None:
-                yield (start, y, x - start, 1)
-                start = None
+        start = y * alpha.width
+        for run in _OPAQUE.finditer(raw, start, start + alpha.width):
+            yield (run.start() - start, y, run.end() - run.start(), 1)
 
 
 class Overlay(AbstractContextManager):
@@ -132,6 +185,11 @@ class Overlay(AbstractContextManager):
         self.visible = False
         self.sample = None
         self.duration = 0
+        self.names = {}
+        try:
+            self.cursor_names = self.connection.xfixes_query_version().major_version >= 2
+        except Exception:  # noqa: BLE001 - older X servers still support the ordinary gesture cues
+            self.cursor_names = False
         try:
             self._create()
         except Exception:
@@ -177,37 +235,41 @@ class Overlay(AbstractContextManager):
             background_pixel=0,
             colormap=screen.root.create_colormap(visual_id, X.AllocNone),
         )
+        self.window.set_wm_class("computer-use", "AgentPointer")
         self.window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
         if self.window.shape_get_rectangles(shape.SK.Input).rectangles:
             raise RuntimeError("The pointer decoration would receive input")
         self.gc = self.window.create_gc()
 
-    def hide(self, *, capture=False):
+    def hide(self):
         if self.visible:
-            # Unmap is synchronous with the server, but a compositor can still present
-            # the old pixels until its next frame. Observe only the affected patch.
-            wait = capture and self.alpha
-            if wait:
-                screen = self.connection.screen()
-                x, y = self.position
-                x = min(max(0, x + round(MOTION["hotspot"][0])), screen.width_in_pixels - 14)
-                y = min(max(0, y + round(MOTION["hotspot"][1])), screen.height_in_pixels - 14)
-
-                def patch():
-                    return screen.root.get_image(x, y, 14, 14, X.ZPixmap, 0xFFFFFFFF).data
-
-                before = patch()
             self.window.unmap()
-            self.connection.sync()
+            self.connection.flush()
             self.visible = False
-            if wait:
-                deadline = time.monotonic() + 0.05
-                while time.monotonic() < deadline and patch() == before:
-                    time.sleep(0.002)
+
+    def current_point(self):
+        position = self.connection.screen().root.query_pointer()
+        return position.root_x, position.root_y
+
+    def system_role(self, point):
+        if self.cursor_names:
+            try:
+                d = self.connection.display
+                cursor = _CursorName(display=d, opcode=d.get_extension_major("XFIXES"))
+                if cursor.name and point == (cursor.x, cursor.y):
+                    if cursor.name not in self.names:
+                        name = self.connection.get_atom_name(cursor.name).lower()
+                        self.names[cursor.name] = RULES["cursors"].get(name)
+                    return self.names[cursor.name]
+            except Exception:  # noqa: BLE001 - a theme or extension failure has no bearing on other cues
+                self.cursor_names = False
+        return None
 
     def draw(self, sample, now):
         elapsed = max(0, (now - sample.at) * 1000)
-        if elapsed >= 30000 and sample.kind not in ("press", "drag"):
+        # A real hold can last 60 seconds. Also bound stale feedback if an end frame was dropped.
+        lifetime = 65000 if sample.active or sample.kind in ("press", "drag") else 30000
+        if elapsed >= lifetime:
             self.hide()
             return None
         # Click and wheel cues follow the tip to their target. Held motion already has
@@ -226,14 +288,28 @@ class Overlay(AbstractContextManager):
             fraction = t * t * (3 - 2 * t)
             self.point = tuple(a + (b - a) * fraction for a, b in zip(self.start, sample.point))
         elapsed -= self.duration
-        image = frame(self.art, sample, elapsed)
+        native = self.system_role(sample.point) if sample.physical and elapsed >= 0 else None
+        role = role_for(sample, elapsed, native)
+        image = role_image(role) if role in RULES["glyphs"] else None
+        if image is None:
+            image = frame(self.art, sample, elapsed)
+            hotspot = MOTION["hotspot"]
+        else:
+            hotspot = tuple(value * _SIZE / 56 for value in RULES["glyphs"][role])
+            if role == "wait":
+                image = image.rotate(-elapsed * 0.3, Image.Resampling.BICUBIC)
+            idle = MOTION["idle"]
+            if elapsed >= idle["delayMs"] and not sample.active and sample.kind != "drag":
+                opacity = 1 - (1 - idle["opacity"]) * min(1, (elapsed - idle["delayMs"]) / idle["fadeMs"])
+                image = image.copy()
+                image.putalpha(image.getchannel("A").point(lambda value: value * opacity))
         if self.alpha:
             data = image.convert("RGBa").tobytes("raw", "BGRa" if self.little else "aRGB")
         else:
             runs = list(bounding_runs(image.getchannel("A")))
             self.window.shape_rectangles(shape.SO.Set, shape.SK.Bounding, X.Unsorted, 0, 0, runs)
             data = image.convert("RGB").tobytes("raw", "BGRX" if self.little else "XRGB")
-        x, y = (round(a - b) for a, b in zip(self.point, MOTION["hotspot"]))
+        x, y = (round(a - b) for a, b in zip(self.point, hotspot))
         self.position = (x, y)
         self.window.configure(x=x, y=y, stack_mode=X.Above)
         if not self.visible:
@@ -243,11 +319,19 @@ class Overlay(AbstractContextManager):
         self.connection.flush()
         if elapsed < 0:
             return 1 / 60
+        if sample.kind == "drop" and elapsed < 380:
+            return (380 - elapsed) / 1000
+        if sample.active:
+            if elapsed < 650:
+                return (650 - elapsed) / 1000
+            if elapsed < 1800:
+                return (1800 - elapsed) / 1000
+            return 1 / 24
         if sample.kind == "press":
             remaining = MOTION["feedback"]["holdMs"] - elapsed
-            return remaining / 1000 if remaining > 0 else None
+            return remaining / 1000 if remaining > 0 else (lifetime - elapsed) / 1000
         if sample.kind == "drag":
-            return None
+            return min(0.1, (lifetime - elapsed) / 1000)
         if sample.kind == "scroll" and elapsed < MOTION["feedback"]["scrollMs"]:
             return (MOTION["feedback"]["scrollMs"] - elapsed) / 1000
         if sample.kind in ("click", "release"):
@@ -257,7 +341,10 @@ class Overlay(AbstractContextManager):
         idle = MOTION["idle"]["delayMs"]
         if idle <= elapsed < idle + MOTION["idle"]["fadeMs"]:
             return 1 / 60
-        return ((idle if elapsed < idle else 30000) - elapsed) / 1000
+        wait = ((idle if elapsed < idle else lifetime) - elapsed) / 1000
+        if role == "wait":
+            return min(1 / 24, wait)
+        return min(0.2, wait) if sample.physical else wait
 
     def __exit__(self, *args):
         self.connection.close()

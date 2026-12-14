@@ -43,7 +43,7 @@ namespace ComputerUse.Windows
         readonly bool globalInputAllowed;
         readonly NativeDragSession heldDrag;
         readonly NativeDragBridge heldBridge;
-        readonly AgentPointer pointer = new AgentPointer();
+        readonly AgentPointer pointer;
         INativeWorkerProcess child;
         readonly Func<INativeWorkerProcess> createChild;
         public string WorkerRetirementReason { get; private set; }
@@ -74,6 +74,7 @@ namespace ComputerUse.Windows
             this.globalInputAllowed = globalInputAllowed;
             heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
                 CreateAppDragInput);
+            pointer = new AgentPointer(session);
             heldDrag.Display = pointer.Held;
             heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
@@ -191,21 +192,7 @@ namespace ComputerUse.Windows
                 string line = child.Poll(20);
                 if (line != null)
                 {
-                    var value = Wire.Object(Wire.Serializer().DeserializeObject(line));
-                    if (value.ContainsKey("visualPointer"))
-                    {
-                        try
-                        {
-                            pointer.Notice(value["visualPointer"]);
-                        }
-                        catch
-                        {
-                        }
-
-                        continue;
-                    }
-
-                    return value;
+                    return Wire.Object(Wire.Serializer().DeserializeObject(line));
                 }
             }
         }
@@ -347,7 +334,6 @@ namespace ComputerUse.Windows
         {
             if (method == "dragState") return heldDrag.State(parameters, request);
             using (request.Token.Register(() => StopHeldDrag("cancelled")))
-            using (var isolation = method == "capture" ? pointer.IsolateCapture() : null)
             {
                 try
                 {
@@ -358,7 +344,7 @@ namespace ComputerUse.Windows
                     try
                     {
                         if (writing || method == "begin")
-                            pointer.Outcome(false);
+                            pointer.Cancel();
                         if (retired || child == null)
                             pointer.End(false);
                     }
@@ -505,15 +491,7 @@ namespace ComputerUse.Windows
             else
             {
                 Checkpoint(response["windowCheckpoint"], before);
-                try
-                {
-                    pointer.Checkpoint(windows, generations);
-                    if (response.ContainsKey("pointerCheckpoint"))
-                        pointer.Notice(response["pointerCheckpoint"]);
-                }
-                catch
-                {
-                }
+                pointer.Checkpoint(response["windowCheckpoint"]);
                 if (response.ContainsKey("recycleReadWorker") && Equals(response["recycleReadWorker"], true))
                 {
                     if (writeRequest)
@@ -549,24 +527,10 @@ namespace ComputerUse.Windows
                 operation = (string)Wire.Object(result)["operation"];
                 writing = Equals(parameters["mode"], "write");
                 readDeadline = request.Deadline;
-                if (writing && !NativeBinding.IsInstallation(Wire.Object(parameters["target"])))
-                    try
-                    {
-                        pointer.Begin(operation, Wire.Object(parameters["target"]), Wire.Object(parameters["intent"]));
-                    }
-                    catch
-                    {
-                    }
+                if (writing) pointer.Begin(operation, parameters);
             }
             if (!retired && (method == "inspect" || method == "capture"))
-                try
-                {
-                    pointer.Observe(method, parameters, result);
-                }
-                catch
-                {
-                }
-
+                pointer.Observe(method, result);
             if (method == "finish")
             {
                 pointer.End();
@@ -574,8 +538,8 @@ namespace ComputerUse.Windows
                 writing = false;
             }
 
-            if (method == "execute" && Wire.Object(result)["errorCode"] != null)
-                pointer.Outcome(false);
+            if (method == "execute")
+                pointer.Receipt(result);
             return result;
         }
 
@@ -603,11 +567,11 @@ namespace ComputerUse.Windows
                 retiredCleanup = "unknown";
             }
         }
-        internal void StopDisplay()
+        internal void OnDisconnect()
         {
+            StopHeldDrag("connection_closed");
             preview.Configure(null);
             pointer.Dispose();
-            StopHeldDrag("connection_closed");
         }
 
         public void Close()
@@ -621,7 +585,6 @@ namespace ComputerUse.Windows
                 WorkerDisposalFailure = "held input owner: " + error.Message;
             }
             preview.Configure(null);
-            pointer.Dispose();
             if (child != null)
             {
                 bool stopped = false;
@@ -651,6 +614,7 @@ namespace ComputerUse.Windows
                     child = null;
                 }
             }
+            pointer.Dispose();
         }
     }
 }

@@ -108,7 +108,7 @@ def test_native_fingerprint_tracks_pointer_build_inputs(checkout):
     linux = artifacts.fingerprint(checkout, "linux-x86_64")
     with (checkout / "computer_use_engine/paths.py").open("a") as stream:
         stream.write("\n# SDK runtime path change\n")
-    generated = checkout / "os_adapter/macos/Sources/Preview/AgentPointerAssets.swift"
+    generated = checkout / "os_adapter/macos/Sources/AgentPointer/AgentPointerAssets.swift"
     generated.write_text("// regenerated during native build\n", encoding="utf-8")
     assert artifacts.fingerprint(checkout, target) == original
 
@@ -117,6 +117,8 @@ def test_native_fingerprint_tracks_pointer_build_inputs(checkout):
         "computer_use_engine/interaction/read/presentation/formatting.py",
         "os_adapter/assets/agent-pointer/cursor.svg",
         "os_adapter/assets/agent-pointer/motion.json",
+        "os_adapter/assets/agent-pointer/roles.json",
+        "os_adapter/assets/agent-pointer/glyphs/text.png",
     )
     for name in pointer_inputs:
         path = checkout / name
@@ -143,7 +145,7 @@ def test_pointer_compiler_runs_without_an_sdk_extension(monkeypatch):
 
 def test_frostwing_is_current_in_all_three_backends(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "os_adapter/linux/src"))
-    from computer_use_linux.system import agent_pointer_assets as linux
+    from computer_use_linux.agent_pointer import assets as linux
 
     pointer.generate_pointer_assets(root=ROOT, check=True)
     source = ROOT / "os_adapter/assets/agent-pointer"
@@ -436,7 +438,7 @@ def test_linux_backend_wheel_build_needs_no_native_desktop(checkout, tmp_path, d
     assert ".venv" not in name
     with zipfile.ZipFile(archive) as outer, zipfile.ZipFile(io.BytesIO(outer.read(name))) as inner:
         assert "computer_use_linux/__init__.py" in inner.namelist()
-        for asset in ("cursor.svg", "motion.json"):
+        for asset in ("cursor.svg", "motion.json", "roles.json", "glyphs/text.png", "glyphs/drop.png"):
             expected = (checkout / "os_adapter/assets/agent-pointer" / asset).read_bytes()
             assert inner.read("computer_use_linux/agent-pointer/" + asset) == expected
 

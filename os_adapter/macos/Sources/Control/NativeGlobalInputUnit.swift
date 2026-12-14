@@ -44,11 +44,11 @@ import CoreGraphics
                 takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
                 check: check, onDispatch: dispatched,
                 post: { [pointer = AgentPointer.current] event in
-                    pointer?.heldEvent(event, window: nil)
                     let effect = NativeInputActivity.begin(
                         device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                     event.post(tap: .cghidEventTap)
                     effect?.returned()
+                    pointer?.heldEvent(event.type, at: event.location, window: nil)
                 }, postRelease: { event in event.post(tap: .cghidEventTap) },
                 onEnded: { [pointer = AgentPointer.current] point in
                     pointer?.ended(at: point, window: nil)
@@ -99,16 +99,16 @@ import CoreGraphics
             try await deliverPointer(sequence, receipt: receipt, check: check, onDispatch: dispatched,
                                      beforeUnheldEvent: { exposed = try window?.exposedPoint() }) { event, planned in
                 let point = exposed ?? planned
-                AgentPointer.current?.move(
-                    to: point, window: nil,
-                    pulse: request.kind == .click
-                        && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
-                    count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
                 event.location = point
                 let effect = NativeInputActivity.begin(
                     device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                 event.post(tap: .cghidEventTap)
                 effect?.returned()
+                AgentPointer.current?.move(
+                    to: point, window: nil,
+                    pulse: request.kind == .click
+                        && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
+                    count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
             }
         case "key", "insert", "paste":
             let keyboardDispatch: NativeUnitBoundary.Dispatch = { checkEndpoint in

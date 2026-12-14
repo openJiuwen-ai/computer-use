@@ -8,12 +8,10 @@ import io
 import logging
 import os
 import time
-from contextlib import nullcontext
 
 from computer_use_linux.contracts.input_authority import require_global_input
 from computer_use_linux.contracts.protocol import Failure, finite, integer, now, require, token
 from computer_use_linux.objects.registry import Window
-from computer_use_linux.system.agent_pointer import AgentPointer
 from computer_use_linux.system.x11_pointer import PointerCallbacks, PointerPlacementChanged
 
 _RESOURCE_UNQUERIED = object()
@@ -56,10 +54,23 @@ class X11:
         self.keys, self.buttons = set(), set()
         self.watched = set()
         self.window_captures = None
-        self.agent_pointer = AgentPointer()
         self.can_input = self.d.has_extension("XTEST")
         self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
         self.d.sync()
+        try:
+            from computer_use_linux.agent_pointer import connect
+
+            self.agent_pointer = connect()
+        except Exception:  # noqa: BLE001 - optional decoration must never veto a desktop connection
+            self.agent_pointer = None
+
+    def notify_pointer(self, event):
+        # Keep an exception at the optional UI boundary out of paired input and lease cleanup.
+        try:
+            if self.agent_pointer is not None:
+                self.agent_pointer.append(event)
+        except Exception:  # noqa: BLE001
+            return
 
     def atom(self, name):
         return self.d.intern_atom(name)
@@ -144,12 +155,9 @@ class X11:
         if managed is None:
             gap(notes, "No EWMH client catalogue; only mapped root windows can be enumerated.")
         # Override-redirect menus/popups are absent from EWMH's managed client list.
-        pointer = getattr(self, "agent_pointer", None)
         for w in self.root.query_tree().children:
             if ctx:
                 ctx.check()
-            if pointer and w.id == pointer.window_id:
-                continue
             try:
                 attrs = w.get_attributes()
                 matches_ids = (
@@ -174,6 +182,8 @@ class X11:
                 ctx.check()
             try:
                 item = self.info(int(xid))
+                if getattr(item, "wm_class", ()) == ("computer-use", "AgentPointer") and item.override_redirect:
+                    continue
                 if item.rect[2] > 1 and item.rect[3] > 1:
                     result.append(item)
             except Exception as error:
@@ -332,11 +342,6 @@ class X11:
                 return
             result = window.translate_coords(self.root, *point)
             child = result.child
-            pointer = getattr(self, "agent_pointer", None)
-            if pointer and pointer.window_id and getattr(child, "id", None) == pointer.window_id:
-                # TranslateCoordinates may use the bounding shape even with an empty input region.
-                with pointer.hidden():
-                    child = window.translate_coords(self.root, *point).child
             if not child or not hasattr(child, "id") or child.id == window.id:
                 break
             window = child
@@ -491,9 +496,7 @@ class X11:
             kind = "window"
         else:
             geom = self.root.get_geometry()
-            pointer = getattr(self, "agent_pointer", None)
-            with pointer.hidden(capture=True) if pointer else nullcontext():
-                image = self.read_pixels(self.root, geom.width, geom.height)
+            image = self.read_pixels(self.root, geom.width, geom.height)
             current = self.root.get_geometry()
             if (current.width, current.height) != (geom.width, geom.height):
                 raise Failure("Desktop geometry changed during capture.", "stale_target")
@@ -770,7 +773,6 @@ class X11:
         ctx.check()
         number = plan["button"]
         dragging = validate if validate_drag is None else validate_drag
-        pointer = getattr(self, "agent_pointer", None)
 
         def send(kind, detail=0, x=0, y=0):
             if event_progress is not None:
@@ -790,15 +792,13 @@ class X11:
                 # release, but never another requested press or gesture replay.
                 self.buttons.add(number)
                 send(self.xlib.ButtonPress, number)
-                if pointer:
-                    pointer.show(plan["points"][0], "press")
+                self.notify_pointer(("show", plan["points"][0], "press"))
                 for x, y in plan["motion"]:
                     ctx.pause(0.012)
                     dragging()
                     ctx.check()
                     send(self.xlib.MotionNotify, x=x, y=y)
-                    if pointer:
-                        pointer.show((x, y), "drag")
+                    self.notify_pointer(("show", (x, y), "drag"))
             else:
                 for index in range(plan["count"]):
                     validate()
@@ -807,10 +807,10 @@ class X11:
                     send(self.xlib.ButtonPress, number)
                     send(self.xlib.ButtonRelease, number)
                     self.buttons.discard(number)
-                    if pointer and (index == 0 or kind == "scroll"):
-                        pointer.show(plan["points"][0], kind, button=button, count=count, direction=direction)
                     if kind == "scroll":
                         scroll_step_complete()
+                    if index == 0 or kind == "scroll":
+                        self.notify_pointer(("show", plan["points"][0], kind, button, count, direction))
                     if index + 1 < plan["count"]:
                         ctx.pause(0.035)
         finally:
@@ -820,8 +820,8 @@ class X11:
                 else:
                     self.release(event_progress=event_progress)
             finally:
-                if pointer and kind == "drag":
-                    pointer.release()
+                if kind == "drag":
+                    self.notify_pointer(("release",))
 
     # Forward the same atomic gesture and validation contract.
     # pylint: disable-next=too-many-arguments
@@ -870,8 +870,6 @@ class X11:
             )
 
     def close(self):
-        if pointer := getattr(self, "agent_pointer", None):
-            pointer.close()
         try:
             self.release()
         finally:
@@ -884,3 +882,4 @@ class X11:
                         self.text_keyboard.close()
                 finally:
                     self.d.close()
+                    self.notify_pointer(None)

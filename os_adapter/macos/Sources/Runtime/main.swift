@@ -9,6 +9,10 @@ import Darwin
 if let status = ForegroundActivation.runIfRequested(CommandLine.arguments) { exit(status) }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+if arguments == ["--agent-pointer"] {
+    AgentPointerDisplay.run()
+    exit(0)
+}
 if arguments == ["--capture-service"] {
     do { try CaptureServiceHost(CaptureEndpoint()).serve(); exit(0) }
     catch { diagnose("capture service: \(error)"); exit(1) }

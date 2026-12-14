@@ -1,0 +1,85 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Private X11 UI process. stdin is a read-only pipe, never the driver protocol."""
+
+import json
+import os
+import select
+import sys
+import time
+from dataclasses import dataclass, replace
+
+
+@dataclass(frozen=True)
+class Sample:
+    point: tuple
+    kind: str
+    at: float
+    count: int = 1
+    button: str = "left"
+    direction: str | None = None
+    role: str | None = None
+    physical: bool = False
+    active: bool = False
+
+
+class Display:
+    def __init__(self):
+        self.latest = None
+        self.hidden = False
+
+    def accept(self, message, now, current_point):
+        kind = message["kind"]
+        if kind == "hide":
+            self.hidden = True
+        elif kind == "finish":
+            self.hidden = False
+            if self.latest and self.latest.active:
+                self.latest = replace(self.latest, active=False, at=now)
+        else:
+            point = message.get("point")
+            physical = message.get("physical", False)
+            if not point and message.get("globalInput") and message.get("role"):
+                point = current_point()
+                physical = True
+            if not point:
+                return
+            self.hidden = False
+            self.latest = Sample(
+                tuple(point),
+                kind,
+                now,
+                message.get("count", 1),
+                message.get("button", "left"),
+                message.get("direction"),
+                message.get("role"),
+                physical,
+                kind == "begin",
+            )
+
+
+def main():
+    from .x11 import Overlay
+
+    state = Display()
+    stream = sys.stdin.fileno()
+    pending = b""
+    delay = None
+    with Overlay() as overlay:
+        while True:
+            if select.select([stream], [], [], delay)[0]:
+                chunk = os.read(stream, 65536)
+                if not chunk:
+                    return
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    state.accept(json.loads(line), time.monotonic(), overlay.current_point)
+            delay = None
+            if state.hidden:
+                overlay.hide()
+            elif state.latest:
+                delay = overlay.draw(state.latest, time.monotonic())
+
+
+if __name__ == "__main__":
+    main()
