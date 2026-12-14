@@ -155,3 +155,63 @@ def test_mapped_mcp_reply_without_trees_keeps_evidence_under_text_budget():
 
     assert not trim_tool_text(messages, budget=100, head=80)
     assert messages[0].content == first.content
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_element_fallback_budget_trims_only_older_observation_blocks(is_error):
+    header = (
+        "Element 915:\nTree: full\n"
+        'Presentation fallback for 915: uncompressed collected facts (ValueError: "invalid local layout").\n'
+    )
+    original = header + "915 table cell: collected fact\n" * 3000
+    latest = header + "915 table cell: changed fact\n" * 3200
+    receipt = "Action [dispatched]: #1 press_key Down"
+    printed = "Printed selection evidence: " + "selected row\n" * 200
+    error = "ComputerUseError: observation failed after dispatch\nEffect: possible"
+    result = _result(receipt, original, printed, error)
+    result["isError"] = is_error
+    first = _message(result, MARKER)
+    latest_result = _result(latest)
+    latest_message = _message(latest_result)
+    messages = [first, latest_message]
+    for message, raw in zip(messages, (result, latest_result)):
+        remember_observations(message, raw)
+
+    assert trim_tool_text(messages)
+    assert len(messages[0].content) < len(first.content)
+    assert header in messages[0].content
+    assert "dropped from the model's history" in messages[0].content
+    for evidence in (MARKER, receipt, printed, error):
+        assert evidence in messages[0].content
+    assert messages[-1].content == latest
+    assert result["content"] == _result(receipt, original, printed, error)["content"]
+    assert not trim_tool_text(messages)
+
+
+def test_identical_element_trees_without_surface_identity_are_not_deduplicated():
+    # Element references are local to a driver session. The delivered header
+    # does not identify that session or its window, so equality is not scope.
+    result = _result("Element 915:\nTree: full\n915 table cell: same text")
+    messages = [_message(result), _message(result)]
+    for message in messages:
+        remember_observations(message, result)
+    assert not compact_observations(messages)
+    assert all(message.content == messages[0].content for message in messages)
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "Printed business evidence:\nElement 915:\nTree: full\n",
+        "Element 915: printed business evidence\nTree: full\n",
+        "Element 915:\nPrinted business evidence\nTree: full\n",
+    ],
+)
+def test_element_like_business_prints_are_not_registered_as_observations(heading):
+    result = _result(heading + "Keep this business fact\n" * 1000)
+    first = _message(result)
+    remember_observations(first, result)
+    messages = [first, ToolMessage(content="Latest observation", tool_call_id="latest")]
+
+    assert not trim_tool_text(messages, budget=100, head=80)
+    assert messages[0].content == first.content

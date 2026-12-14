@@ -34,6 +34,7 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_ELEMENT_HEADER = re.compile(r"^Element \d+:\nTree: ")
 _TREE = re.compile(r"^Tree: ", re.MULTILINE)
 _FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
 
@@ -61,9 +62,13 @@ def remember_observations(message, result):
         if block["type"] == "text":
             body = block["text"]
             end = offset + len(body)
-            if _APP_HEADER.match(body) and _TREE.search(body):
-                # Diffs can be trimmed for budget, but never deduplicated as a baseline.
-                digest = _digest(body) if _FULL_TREE.search(body) else None
+            scoped_tree = _APP_HEADER.match(body) and _TREE.search(body)
+            if scoped_tree or _ELEMENT_HEADER.match(body):
+                # Element reads are separate observation blocks, including raw
+                # presentation fallbacks. Their header lacks surface/session
+                # identity, so trim for budget without cross-reply deduplication.
+                # Diffs likewise cannot replace a full baseline.
+                digest = _digest(body) if scoped_tree and _FULL_TREE.search(body) else None
                 observations.append((offset, end, digest))
             offset = end + 2
     # A matched MCP reply with no trees still has known evidence boundaries.
