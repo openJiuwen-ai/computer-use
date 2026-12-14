@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from computer_use.native import driver_exec
+from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.session import ExecutionSession
 from computer_use_mcp.worker_lifecycle import STDERR_BYTES
 from mcp import ClientSession, StdioServerParameters
@@ -44,11 +45,11 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
 
         async def spawn(*args, **kwargs):
             runtime = next(
-                (i for i in range(len(args) - 1) if args[i : i + 2] == ("-m", "computer_use_mcp.runtime")),
+                (i for i in range(len(args) - 1) if args[i:i + 2] == ("-m", "computer_use_mcp.runtime")),
                 None,
             )
             if runtime is not None and os.environ.get("MCP_FIXTURE_FAULT"):
-                args = (*args[:runtime], str(FIXTURE), "--worker", *args[runtime + 2 :])
+                args = (*args[:runtime], str(FIXTURE), "--worker", *args[runtime + 2:])
             child = await original(*args, **kwargs)
             self.children.append(child)
             return child
@@ -69,6 +70,33 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
 
     def events(self):
         return [json.loads(line) for line in self.session._journal.path.read_text().splitlines()]
+
+    async def test_public_stdio_preserves_terminal_error_when_text_is_full(self):
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "computer_use_mcp"],
+            cwd=ROOT,
+            env={**os.environ, **self.env},
+        )
+        async with (
+            stdio_client(params) as (read, write),
+            ClientSession(read, write, read_timeout_seconds=timedelta(seconds=15)) as client,
+        ):
+            await client.initialize()
+            result = await client.call_tool(
+                "computer_use", {"code": f"print('x' * {OutputBuffer.TEXT_LIMIT})\nraise ValueError('full output')"}
+            )
+            ordinary_error = await client.call_tool("computer_use", {"code": "raise ValueError('ordinary')"})
+
+        self.assertTrue(result.isError)
+        (content,) = result.content
+        self.assertIn("ValueError: full output", content.text)
+        self.assertTrue(content.text.startswith("x" * 1024))
+        self.assertLessEqual(len(content.text.encode("utf-8")), OutputBuffer.TEXT_LIMIT)
+        self.assertEqual(result.meta["computer-use"]["terminalDiagnostic"], "ValueError: full output")
+        self.assertTrue(ordinary_error.isError)
+        self.assertEqual([block.text for block in ordinary_error.content], ["ValueError: ordinary"])
+        self.assertNotIn("terminalDiagnostic", ordinary_error.meta["computer-use"])
 
     async def test_public_stdio_tool_reports_deep_import_failure_without_executing_code(self):
         params = StdioServerParameters(
@@ -371,12 +399,12 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
         original_drain = writer.drain
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def blockedDrain():
+        async def blocked_drain():
             await original_drain()
             entered.set()
             await release.wait()
 
-        with patch.object(writer, "drain", blockedDrain):
+        with patch.object(writer, "drain", blocked_drain):
             try:
                 pending = self.session.execute(
                     "counter += 1\nprint('sent:' + str(counter))\nwhile True:\n    time.sleep(0.01)"
@@ -426,13 +454,13 @@ class WorkerFailureTests(unittest.IsolatedAsyncioTestCase):
         original_drain = writer.drain
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def blockedDrain():
+        async def blocked_drain():
             await original_drain()
             entered.set()
             await release.wait()
 
         with (
-            patch.object(writer, "drain", blockedDrain),
+            patch.object(writer, "drain", blocked_drain),
             patch("computer_use_mcp.session.CLEANUP_TIMEOUT_SECONDS", 0.05),
         ):
             try:

@@ -27,7 +27,7 @@ final class AddressedPointerTests: XCTestCase {
         XCTAssertEqual(requirement(button, hit: .ownedControlPart, exact: false), .contentReceiver)
         XCTAssertNil(requirement(button, hit: .rejected, exact: false))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(.ownedControlPart, requirement: .addressedWindow,
-            exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
     }
 
     @MainActor func testOptionalDragActivityKeepsUnrelatedWindowsOutsideItsScope() {
@@ -132,11 +132,11 @@ final class AddressedPointerTests: XCTestCase {
             kind: .click, foreground: false, windowKind: .keyRequiring, focus: .otherWindow,
             backgroundPrepared: false, requirement: requirement))
         XCTAssertTrue(NativeElementPointerUnit.allowsDispatchBasis(
-            .exactHit, requirement: requirement, exactOriginalHit: true, hasMember: false, requiresExactElementHit: true))
+            .exactHit, requirement: requirement, exactOriginalHit: true, hasMember: false, hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
-            .rejected, requirement: requirement, exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            .rejected, requirement: requirement, exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
         XCTAssertFalse(NativeElementPointerUnit.allowsDispatchBasis(
-            .ownedControlPart, requirement: requirement, exactOriginalHit: false, hasMember: false, requiresExactElementHit: true))
+            .ownedControlPart, requirement: requirement, exactOriginalHit: false, hasMember: false, hitRequirement: .exactElement))
     }
 
     func testSameWindowObscuredButtonRequiresAnIndependentControlAndAnExactAlternateHit() {
