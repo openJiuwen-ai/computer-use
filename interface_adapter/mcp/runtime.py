@@ -41,6 +41,7 @@ from computer_use.client.images import (
     image_point_hints,
     require_image_delivery,
 )
+from computer_use.client.point_preview import point_preview_output
 from computer_use.client.result_presentation import result_receipt
 from computer_use.compile import ExperienceLibrary
 from computer_use.diagnostics import _register_observation_diagnostic, _register_pipeline_transport
@@ -51,6 +52,7 @@ from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
 from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import observation_delivered
+from computer_use.session.images import presented_capture
 from computer_use.session.observation import (
     CapturedObservationText,
     LazyObservation,
@@ -70,7 +72,7 @@ from computer_use.session.operations import (
 from computer_use.types import DragFeedback
 
 from .drag_presentation import drag_result_record
-from .image_delivery import prepare_image, project_document
+from .image_delivery import ImageBudget, fit_image, prepare_image, project_document
 from .image_presentation import PresentationImages
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer
 from .preview.targets import PreviewTargets
@@ -492,14 +494,58 @@ class Runtime:
         run = _runs.get()
         if run is None:
             return prepare_image(png)
+        prepared = self._source_delivery(run, png)
+        budget = ImageBudget(run["output"])
+        for entry in run["outputEntries"]:
+            if entry["kind"] == "image":
+                budget.reserve(entry["delivery"])
+            elif entry["kind"] == "observation" and not entry["superseded"]:
+                delivery = entry["observation"].get("imageDelivery")
+                if delivery is not None:
+                    budget.reserve(delivery)
+        ready = self._fit_delivery(run, prepared, budget, budget.remaining)
+        operation = current_operation_budget()
+        if operation is not None:
+            operation.checkpoint()
+        return ready[1]
+
+    def _fit_delivery(self, run, prepared, budget, available):
+        fingerprint, delivery, data, metadata, scope, members = prepared
+        key = budget.key(delivery)
+        if members:
+            fitted = tuple(
+                self._fit_delivery(run, member, budget, share)
+                for member, share in zip(members, budget.member_shares(delivery.members))
+            )
+            if any(a is not b for a, b in zip(fitted, members)):
+                result = replace(delivery, members=tuple(member[1] for member in fitted))
+                prepared = (fingerprint, result, data, metadata, scope, fitted)
+        elif not budget.contains(delivery):
+            previous = run["imageVariants"].get(key)
+            if previous is not None and budget.contains(previous[1]):
+                # Equal frames from the same coordinate domain share pixels,
+                # while each acknowledgement keeps its own native capture.
+                result = replace(previous[1], source=delivery.source)
+                prepared = (fingerprint, result, previous[2], metadata, scope, ())
+            elif delivery.base64_bytes > available:
+                operation = current_operation_budget()
+                if operation is not None:
+                    operation.checkpoint()
+                intact = fingerprint == hashlib.sha256(delivery.source).digest()
+                result = fit_image(delivery, available, source_intact=intact)
+                data = base64.b64encode(result.png).decode("ascii")
+                prepared = (fingerprint, result, data, metadata, scope, ())
+            budget.reserve(prepared[1])
+        run["imageVariants"][key] = prepared
+        run["preparedImages"][id(delivery.source)] = prepared
+        run["preparedDeliveries"][id(prepared[1])] = prepared
+        return prepared
+
+    def _source_delivery(self, run, png):
         presented = self.presentation_images.prepared(png)
         if presented is not None:
-            # Reprinting this exact public view retains its original source and
-            # inverse. It cannot adopt the last image's dimensions or binding.
-            run["preparedDeliveries"][id(presented[1])] = presented
-            for member in presented[5]:
-                run["preparedDeliveries"][id(member[1])] = member
-            return presented[1]
+            return presented
+        png = presented_capture(png)
         fingerprint = hashlib.sha256(png).digest()
         cached = run["preparedImages"].get(id(png))
         if cached is None or cached[0] != fingerprint or cached[1].source is not png:
@@ -511,24 +557,18 @@ class Runtime:
             if budget is not None:
                 budget.checkpoint()
             delivery = prepare_image(png)
-            members = independent_window_images(png)
+            members = tuple(self._source_delivery(run, member) for member in independent_window_images(png))
             if members:
-                delivery = replace(delivery, members=tuple(self.prepared_image(member) for member in members))
+                delivery = replace(delivery, members=tuple(member[1] for member in members))
             cached = (
                 fingerprint,
                 delivery,
                 base64.b64encode(delivery.png).decode("ascii"),
                 image_metadata(png),
                 image_output_scope(png),
-                tuple(run["preparedDeliveries"][id(member)] for member in delivery.members),
+                members,
             )
-            run["preparedImages"][id(png)] = cached
-            # Slots retain their original encoding even if the caller mutates
-            # this source object and prepares another delivery before finish.
-            run["preparedDeliveries"][id(delivery)] = cached
-            if budget is not None:
-                budget.checkpoint()
-        return cached[1]
+        return cached
 
     def present_observation(self, observation):
         """Retain source facts separately from model-facing image geometry."""
@@ -547,13 +587,24 @@ class Runtime:
         else:
             png = observation_screenshot(original)
         delivery = self.prepared_image(png) if png is not None else None
-        if view is not None:
+        coordinates = delivery.coordinates if delivery is not None else None
+        previous = view.coordinates if view is not None else None
+        marked_frame = previous if marked is png else None
+        if (
+            marked_frame is not None and coordinates is not None
+            and coordinates.source_size == marked_frame.delivered_size
+        ):
+            # OCR drew on the existing presentation. The marked copy's own
+            # resize therefore starts in that frame, not the native desktop.
+            coordinates = marked_frame.followed_by(coordinates)
+        resized = previous is not None and coordinates is not None and previous != coordinates
+        if view is not None and not resized:
             presented = dict(observation, state=original, document=view.document, sourceState=original)
         elif document is not None and delivery is not None:
-            projected = project_document(document, delivery.coordinates, independent_windows=bool(delivery.members))
+            projected = project_document(document, coordinates, independent_windows=bool(delivery.members))
             screenshot = self.presentation_images.create(run["preparedDeliveries"][id(delivery)])
-            if isinstance(original, LazyObservation):
-                bind_observation_presentation(original, projected, screenshot)
+            if view is None and isinstance(original, LazyObservation):
+                bind_observation_presentation(original, projected, screenshot, coordinates=coordinates)
                 state = original
             else:
                 state = lazy_observation(projected, screenshot)
@@ -667,21 +718,33 @@ class Runtime:
             self.emit(dict(type="text", text="" if end in (None, "\n") else end), True)
         emit_ordinary()
 
+    def present_point_preview(self, png):
+        """Keep the queued preview independent of edits to its public PNG, as with observations."""
+        if not self.executor.is_owner:
+            return self.executor.call(self.present_point_preview, png)
+        delivery = self._queue_image(png)
+        return self.presentation_images.create(_runs.get()["preparedDeliveries"][id(delivery)])
+
     def print_image(self, png):
         if not self.executor.is_owner:
             self.executor.call(self.print_image, png)
             return
         if not isinstance(png, (bytes, bytearray, memoryview)):
             raise TypeError("print_image() expects PNG bytes, such as state.screenshot.")
+        self._queue_image(png)
+
+    def _queue_image(self, png):
         run = _runs.get()
-        delivery = self.prepared_image(png)
         if run is not None and run["active"] and not run["publishing"]:
             # Put the observation/caption before its explicit image, including
             # related popup views captured before this parent-window read.
             self.flush_observations(run, explicit=True)
+            delivery = self.prepared_image(png)
             run["outputEntries"].append({"kind": "image", "delivery": delivery})
-            return
+            return delivery
+        delivery = self.prepared_image(png)
         self.emit_image(delivery)
+        return delivery
 
     def emit_image(self, delivery, *, captured_after_action=None):
         if delivery.members:
@@ -693,7 +756,7 @@ class Runtime:
         prepared = run["preparedDeliveries"][id(delivery)] if run is not None else None
         source_matches = prepared is None or prepared[0] == hashlib.sha256(png).digest()
         scope = image_output_scope(png) if source_matches else None
-        output_key = (scope if scope is not None else ("source", id(png)), hashlib.sha256(delivery.png).digest())
+        output_key = delivery.output_key(scope)
         context_shown = run is not None and run["imageContexts"].has(png)
         # Mutated bytes cannot borrow their replacement's provenance or map.
         # The immutable encoded output still depicts the originally printed image.
@@ -841,7 +904,7 @@ class Runtime:
         acknowledged = set()
         for delivery in run["images"]:
             if run["preparedDeliveries"][id(delivery)][0] == hashlib.sha256(delivery.source).digest():
-                image_delivered(delivery.source, delivery.coordinates)
+                image_delivered(delivery.source, delivery.coordinates, pixels=delivery.png)
                 acknowledged.add(id(delivery))
         for state in run["deliveredObservations"]:
             observation_delivered(state)
@@ -963,7 +1026,11 @@ class Runtime:
             return trace
 
         previous = sys.gettrace()
-        with execution_scope(self.executor, cancellation), lookup_continuation_scope():
+        with (
+            execution_scope(self.executor, cancellation),
+            lookup_continuation_scope(),
+            point_preview_output(self.present_point_preview),
+        ):
             sys.settrace(trace)
             try:
                 run["evaluationStarted"] = True
@@ -1043,6 +1110,7 @@ class Runtime:
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},
+            imageVariants={},
             presentations={},
             deliveredObservations=[],
             cancellation=ExecutionCancellation() if cancellation is None else cancellation,

@@ -155,6 +155,32 @@ p = computer.point((120, 80))         # From a desktop screenshot already receiv
 computer.click(target=p)
 ```
 
+To aim a screenshot click, preview the point in one tool call.
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+Window and desktop screenshots have right and bottom rulers starting at zero. Their ticks span the whole PNG,
+including the margins. Screenshot content starts at `(0, 0)`. Use points inside the content for input.
+
+MCP returns a 3x magnified crop with a crosshair at the selected point. Both images place the horizontal ruler
+below the content and the vertical ruler to its right. The full screenshot has ticks every 20 pixels and labels
+every 100. The crop has ticks every 5 original screenshot pixels and labels every 20, in that same coordinate system.
+To correct the aim, use `p = p.at((x, y))` and call `p.preview()` again. The corrected point stays on the original
+screenshot even after a new read of the same window.
+Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
+the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
+
+![Queue screenshot with full-canvas rulers](assets/screenshot-point-rulers.png)
+
+![3x preview of point (1437, 633) on the same screenshot](assets/screenshot-point-zoom.png)
+
+If a later read delivers a new window image, existing points keep their original mapping. Calling `app.point()` again
+selects from the newly delivered image.
+
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
 

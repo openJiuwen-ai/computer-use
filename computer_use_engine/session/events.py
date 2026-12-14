@@ -131,7 +131,10 @@ def observation_completed(observation):
     if _observation_handler:
         _observation_handler(dict(kind="observed", observation=observation))
     else:
+        from computer_use.interaction.read.delivery.screenshot import present_sdk_screenshot
+
         observation_delivered(observation["state"])
+        present_sdk_screenshot(observation["state"])
 
 
 def explicit_observation_completed(observation):
