@@ -47,7 +47,7 @@ def _line(text, x, y, width, height):
     return {"text": text, "rect": {"x": x, "y": y, "width": width, "height": height}}
 
 
-def _vision_capture():
+def _vision_capture(capture_id="capture-mac"):
     import base64
 
     from computer_use.protocol.captures import decode_capture
@@ -55,7 +55,7 @@ def _vision_capture():
     png = _png(300, 200)
     return decode_capture(
         {
-            "id": "capture-mac",
+            "id": capture_id,
             "kind": "window",
             "scope": "surface-mac",
             "startedAt": 1,
@@ -813,30 +813,54 @@ def test_visual_element_rejects_stale_frame():
     assert "v1 'Save'" in raised.value.detail
 
 
-def test_visual_element_click_uses_delivered_center():
+def _delivered_vision_image(capture_id):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
 
-    from computer_use import Computer
     from computer_use.native.contracts import Binding
     from computer_use.session.interface_images import ImagePiece, InterfaceImage
 
-    png = _vision_capture()
+    png = _vision_capture(capture_id)
     coordinates = ImageCoordinates((300, 200), (214, 138), margins=(64, 38))
-    binding = Binding("s", "app", "w", "surface-mac", capture="capture-mac")
+    binding = Binding("s", "app", "w", "surface-mac", capture=capture_id)
     piece = ImagePiece("w", SimpleNamespace(target=binding, image=png), (0, 0, 300, 200))
+    return InterfaceImage(png, (piece,), (), delivered_coordinates=coordinates)
+
+
+@pytest.fixture
+def visual_app():
+    from unittest.mock import AsyncMock
+
+    from computer_use import Computer
+
     with Computer() as computer:
         app = computer.app("Designer")
-        app._instance.delivered_image = InterfaceImage(png, (piece,), (), delivered_coordinates=coordinates)
-        app._visual = build_visual_index(png)
+        app._instance.delivered_image = _delivered_vision_image("capture-mac")
+        app._visual = build_visual_index(app._instance.delivered_image.png)
         app._visual_frame = app._visual.frame_id
-        controller = computer._controller
-        controller.run = AsyncMock(return_value="receipt")
-        assert app.element(VisualRef(1)).click() == "receipt"
-        request = controller.run.call_args.args[0]
-        assert request.intent == "click" and request.options == {"button": "left", "count": 1}
-        assert request.points == ((25.0, 15.0),)
-        assert request.image.png is png
+        computer._controller.run = AsyncMock(return_value="receipt")
+        yield app, computer._controller.run
+
+
+def test_visual_element_click_uses_delivered_center(visual_app):
+    app, run = visual_app
+    assert app.element(VisualRef(1)).click() == "receipt"
+    request = run.call_args.args[0]
+    assert request.intent == "click" and request.options == {"button": "left", "count": 1}
+    assert request.points == ((25.0, 15.0),)
+    assert request.image.png is app._instance.delivered_image.png
+
+
+def test_visual_element_rejects_another_capture_with_identical_pixels(visual_app):
+    app, run = visual_app
+    element = app.element(VisualRef(1))
+    # Another handle can replace the shared image without updating this handle's OCR index.
+    other = _delivered_vision_image("second-capture")
+    assert bytes(other.png) == bytes(app._instance.delivered_image.png)
+    app._instance.delivered_image = other
+    with pytest.raises(ComputerUseError) as raised:
+        element.click()
+    assert raised.value.code == "stale_frame"
+    run.assert_not_called()
 
 
 def test_observation_with_visual_prepends_legend_and_keeps_source_screenshot():
