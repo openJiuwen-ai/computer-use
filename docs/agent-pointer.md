@@ -61,6 +61,12 @@ uv run pytest tests/regression/test_agent_pointer_isolation.py tests/unit_tests/
 swift test --package-path os_adapter/macos --filter AgentPointer
 ```
 
+macOS 上还可以用仓库自带的临时编辑器核验真实效果。测试关闭全局输入，挂起当前驱动自己的光标子进程后读取窗口并继续打字，再结束该子进程，检查文本逐次追加、窗口未抢占前台且驱动未重连。需要辅助功能和屏幕录制权限。
+
+```sh
+env -u COMPUTER_USE_POINTER COMPUTER_USE_MACOS_DRIVER=parent uv run python tests/manual/macos_agent_pointer.py
+```
+
 仅在隔离的 Linux X11 测试显示器上运行真实输入测试。该测试会派发按键和鼠标事件，检查点击穿透、首帧截图、显示异常以及拖动释放。
 
 ```sh

@@ -26,11 +26,7 @@ class Notices:
             props = node.get("properties")
             if not props:
                 continue
-            fields = {
-                p["key"][1]: p["value"]["data"]
-                for p in props
-                if p.get("value") and p["key"][1] in facts
-            }
+            fields = {p["key"][1]: p["value"]["data"] for p in props if p.get("value") and p["key"][1] in facts}
             if fields.get("showing") is False or fields.get("visible") is False:
                 self.nodes.pop(node["id"], None)
                 continue

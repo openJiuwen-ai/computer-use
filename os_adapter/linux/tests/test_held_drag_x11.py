@@ -298,6 +298,7 @@ def test_long_hold_is_distinct_from_idle_and_lost_release_is_bounded(desktop):
 
 
 def test_real_xfixes_names_only_apply_at_the_agent_point(desktop):
+    from computer_use_linux.agent_pointer.assets import RULES
     from computer_use_linux.agent_pointer.x11 import Overlay
     from Xlib.protocol import rq
 
@@ -317,14 +318,11 @@ def test_real_xfixes_names_only_apply_at_the_agent_point(desktop):
     font = client.open_font("cursor")
     desktop.native.pointer_sequence("click", ((155, 140),), request())
     with Overlay() as renderer:
-        for name, role in (
-            ("xterm", "text"),
-            ("vertical-text", "vertical-text"),
-            ("nwse-resize", "nwse-resize"),
-            ("dnd-none", "no-drop"),
-            ("hand2", "link"),
-            ("custom", None),
-        ):
+        # Exercise the server's atom round trip for each configured theme spelling.
+        names = RULES["cursors"]
+        assert set(names.values()) == set(RULES["glyphs"]) - {"hover", "drop"}
+        assert names["xterm"] == "text" and names["hand2"] == "link" and names["dnd-none"] == "no-drop"
+        for name, role in [*names.items(), ("custom", None)]:
             cursor = font.create_glyph_cursor(font, 152, 153, (0, 0, 0), (65535, 65535, 65535))
             NameCursor(
                 display=client.display, opcode=client.display.get_extension_major("XFIXES"), cursor=cursor, name=name
