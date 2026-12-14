@@ -69,6 +69,21 @@ def test_no_effect_is_a_result():
         assert value in INSTRUCTIONS
 
 
+def test_uncertain_or_unchanged_observation_does_not_authorize_replay():
+    """A delayed or nonvisual write can keep the same frame after dispatch."""
+    assert "Unconfirmed input does not prove a stale frame" in INSTRUCTIONS
+    assert "Identical observations do not prove that an action had no effect" in INSTRUCTIONS
+    assert "unconfirmed means the frame is stale" not in INSTRUCTIONS
+    assert "the form refusing it" not in INSTRUCTIONS
+
+
+def test_composer_retained_text_is_not_proof_of_failed_delivery():
+    """Some composers retain a draft after creating the destination record."""
+    assert "Text remaining in the editor is not proof of failed delivery" in INSTRUCTIONS
+    assert "Retry only after evidence that the intended write did not occur" in INSTRUCTIONS
+    assert "if the text is still there,\nselect all, delete it, and enter it again" not in INSTRUCTIONS
+
+
 @pytest.mark.parametrize("rule", [
     "Read a rejection as the specification.",
     "Launch once and observe before launching again",

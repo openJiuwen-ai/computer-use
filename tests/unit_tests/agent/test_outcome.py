@@ -239,3 +239,9 @@ def test_later_unsent_step_keeps_earlier_dispatch(status):
     assert data["content"].startswith(LAST_STEP_UNSENT_MARKER)
     assert "Action [dispatched]" in data["content"]
     assert error.startswith(LAST_STEP_UNSENT_MARKER)
+
+
+@pytest.mark.parametrize("effect", ["confirmed", "complete"])
+def test_unknown_effect_spellings_are_not_no_input_evidence(effect):
+    # The SDK protocol only admits none/possible/partial.
+    assert effect_of(f"Effect: {effect}") is None

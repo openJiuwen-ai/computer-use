@@ -17,7 +17,7 @@ from typing import Any, Mapping
 _UNCONFIRMED = "unconfirmed"
 _NONE = "none"
 
-_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial|confirmed|complete)\b", re.MULTILINE)
+_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial)\b", re.MULTILINE)
 _RECEIPT = re.compile(r"^Action \[(dispatched|unknown|uncertain)\b", re.MULTILINE)
 _BARE = re.compile(r"^dispatched$", re.MULTILINE)
 _SCOPE = re.compile(

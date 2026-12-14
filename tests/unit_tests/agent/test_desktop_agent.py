@@ -105,6 +105,55 @@ def _mcp_text(*texts, is_error=False):
     return CallToolResult(isError=is_error, content=[TextContent(type="text", text=text) for text in texts])
 
 
+@pytest.mark.parametrize("status", ["verified", "dispatched"])
+def test_model_receives_unchanged_pixels_without_losing_action_evidence(model_server, tmp_path, status):
+    import base64
+    from io import BytesIO
+
+    from mcp.types import ImageContent
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buffer, format="PNG")
+    pixels = base64.b64encode(buffer.getvalue()).decode()
+
+    def result(after_action):
+        scope = {"observationScope": "editor-window"}
+        receipts = []
+        text = "Editor is visible"
+        if after_action:
+            scope["capturedAfterAction"] = 1
+            receipts = [{"number": 1, "status": status, "target": "Editor", "intent": "key"}]
+            text = f"Action [{status}]: Save input"
+        return CallToolResult(
+            content=[TextContent(type="text", text=text), ImageContent(
+                type="image", mimeType="image/png", data=pixels, **{"_meta": {"computer-use": scope}},
+            )],
+            **{"_meta": {"computer-use": {"progress": {
+                "executionId": 2 if after_action else 1, "completion": "finished", "receipts": receipts,
+            }}}},
+        )
+
+    server = model_server([tool_call("observe()"), tool_call("save()"), answer("I will inspect the saved result.")])
+    events = []
+
+    async def run():
+        async with create_agent(
+            server.model(), config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
+            on_event=lambda kind, data: events.append((kind, data)),
+        ) as agent:
+            agent.toolkit.connection.call = AsyncMock(side_effect=[result(False), result(True)])
+            await agent.invoke({"query": "Save the document."})
+
+    asyncio.run(run())
+    delivered = "\n".join(message["content"] for message in server.requests[2]["messages"] if message["role"] == "tool")
+    assert f"Action [{status}]: Save input" in delivered
+    assert "This does not establish that the action had no effect" in delivered
+    assert "click moved nothing" not in delivered
+    raw = [data["result"] for kind, data in events if kind == "tool_result"][-1]
+    assert raw["_meta"]["computer-use"]["progress"]["receipts"][0]["status"] == status
+
+
 def test_agent_keeps_distinct_tree_baselines_and_diffs(model_server, tmp_path):
     def tree(window, mode, body):
         return (
