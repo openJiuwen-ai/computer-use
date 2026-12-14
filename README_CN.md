@@ -156,7 +156,147 @@ MCP 默认返回文字差异，减少重复上下文。在会话中调用 `compu
 
 ## 特性树
 
-- [ ] TODO：补充特性树。
+特性树按任务分为 **6 大类、16 项能力**。主要包括应用与窗口管理、界面观察、输入操作、执行可视化、运行与接入、独立桌面。查看[能力总表](#能力总表)对比三端支持情况。
+
+[查看完整特性树](docs/backend-feature-tree.md)
+
+```text
+CUA
+├─ 找应用窗口
+│  ├─ APP-01 应用发现与启动 → list_apps() / app(selector) → App.read()
+│  ├─ APP-02 窗口目录选择 → App.read(window=...)
+│  └─ APP-03 窗口关闭与重新打开 → 应用菜单、按钮或快捷键
+├─ 看界面
+│  ├─ OBS-01 无障碍树查询与处理 → read(view="tree") / read_text()
+│  ├─ OBS-02 截图与坐标映射 → read(view="image") / point() / preview()
+│  └─ OBS-03 OCR 与视觉引用 → read(view="both", visual="always") / VisualRef
+├─ 输入操作
+│  ├─ INPUT-01 模拟鼠标 → click() / scroll() / drag() / begin_drag()
+│  ├─ INPUT-02 模拟键盘 → type_text() / paste() / press_key() / focus()
+│  └─ INPUT-03 元素原生动作 → Element.perform_action() / open_menu()
+├─ 执行可视化
+│  ├─ SHOW-01 画中画 → window_preview() / PreviewStream
+│  └─ SHOW-02 虚拟光标 → 自动显示，可用 COMPUTER_USE_POINTER=0 关闭
+├─ 运行与接入
+│  ├─ RUN-01 SDK → Computer / App / Element
+│  ├─ RUN-02 MCP → computer_use / computer_use_reset
+│  ├─ RUN-03 DeepAgent → computer-use-agent / ComputerUseToolkit
+│  └─ RUN-04 插件 → 尚未提供独立插件包
+└─ 独立桌面（仅 Windows）
+   └─ DESK-01 独立桌面会话 → computer-use-mcp --desktop isolated
+```
+
+### 能力总表
+
+✓ 支持　　— 暂不支持
+
+<table>
+  <thead>
+    <tr>
+      <th>大类</th>
+      <th>ID / 子能力</th>
+      <th>macOS</th>
+      <th>Windows</th>
+      <th>Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">找应用窗口</td>
+      <td>APP-01 应用发现与启动</td>
+      <td>✓ 查找已安装或正在运行的应用，按需后台启动</td>
+      <td>✓ 列出有窗口的应用，按名称或标识查找并启动</td>
+      <td>✓ 通过 AT-SPI 和 Gio 查找并启动应用，部分 <code>.desktop</code> 启动方式受限</td>
+    </tr>
+    <tr>
+      <td>APP-02 窗口目录选择</td>
+      <td>✓ 按应用或窗口操作，可用 <code>list_windows()</code> 列出窗口</td>
+      <td>✓ 选择应用或窗口，可按完整标题匹配</td>
+      <td>✓ 从 <code>App.read()</code> 返回的结果中选择窗口</td>
+    </tr>
+    <tr>
+      <td>APP-03 窗口关闭与重新打开</td>
+      <td>✓ 正常关窗，还可用 <code>App.reopen()</code> 请求后台重开</td>
+      <td>✓ 关窗后可通过应用界面重新开窗</td>
+      <td>✓ 使用应用提供的窗口动作，或在 X11 下操作界面</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">看界面</td>
+      <td>OBS-01 无障碍树查询与处理</td>
+      <td>✓ 通过 AX 查控件、读菜单和分页文本</td>
+      <td>✓ 通过 UIA 读取应用公开的控件、菜单和文本</td>
+      <td>✓ 通过 AT-SPI 读取，Wayland 下也可用</td>
+    </tr>
+    <tr>
+      <td>OBS-02 截图与坐标映射</td>
+      <td>✓ 截取应用、窗口或桌面，按图选点</td>
+      <td>✓ 截取窗口或桌面，隐藏或最小化的窗口受限</td>
+      <td>✓ X11 支持窗口和桌面截图、坐标映射</td>
+    </tr>
+    <tr>
+      <td>OBS-03 OCR 与视觉引用</td>
+      <td>✓ Vision 识字，按文字区域定位</td>
+      <td>✓ 系统 OCR 识字，按文字区域定位</td>
+      <td>— 无内置 OCR，可把 X11 截图交给视觉模型</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">输入操作</td>
+      <td>INPUT-01 模拟鼠标</td>
+      <td>✓ 点击、滚动、拖动，按住后可分步调整</td>
+      <td>✓ 点击、滚动、拖动，按住后可分步调整</td>
+      <td>✓ X11 支持点击、滚动和拖动，可按住鼠标分步调整</td>
+    </tr>
+    <tr>
+      <td>INPUT-02 模拟键盘</td>
+      <td>✓ 输入、替换、粘贴、按键和设置焦点</td>
+      <td>✓ 输入、替换、粘贴、按键和设置焦点。粘贴后保留新的剪贴板内容</td>
+      <td>✓ X11 支持按键和定向粘贴。应用提供 EditableText 时可直接编辑</td>
+    </tr>
+    <tr>
+      <td>INPUT-03 元素原生动作</td>
+      <td>✓ 执行 AX 控件和菜单动作</td>
+      <td>✓ 执行 UIA 控件和菜单动作</td>
+      <td>✓ 执行应用公开的 AT-SPI 动作，Wayland 下也可用</td>
+    </tr>
+    <tr>
+      <td rowspan="2" align="center" valign="middle">执行可视化</td>
+      <td>SHOW-01 画中画</td>
+      <td>✓ 实时预览，可合成同一应用的多个窗口</td>
+      <td>✓ 实时预览单个窗口</td>
+      <td>— 无实时预览，可按需截取 X11 画面</td>
+    </tr>
+    <tr>
+      <td>SHOW-02 虚拟光标</td>
+      <td>✓ 显示指针、点击和拖动状态</td>
+      <td>✓ 显示指针和操作位置</td>
+      <td>— 暂不支持</td>
+    </tr>
+    <tr>
+      <td rowspan="4" align="center" valign="middle">运行与接入</td>
+      <td>RUN-01 SDK</td>
+      <td colspan="3">✓ 通过 Python 操作应用、控件或整个桌面。</td>
+    </tr>
+    <tr>
+      <td>RUN-02 MCP</td>
+      <td colspan="3">✓ 多次调用共用一个 Python 会话，可按需重置。Linux 上的桌面操作需要图形会话。</td>
+    </tr>
+    <tr>
+      <td>RUN-03 DeepAgent</td>
+      <td colspan="3">✓ 运行参考 Agent，或将桌面工具接入已有 Agent。</td>
+    </tr>
+    <tr>
+      <td>RUN-04 插件</td>
+      <td colspan="3">— 暂未提供独立的宿主插件包。</td>
+    </tr>
+    <tr>
+      <td rowspan="1" align="center" valign="middle">独立桌面</td>
+      <td>DESK-01 独立桌面会话</td>
+      <td>— 暂不支持</td>
+      <td>✓ 在 Windows 子会话中执行并预览</td>
+      <td>— 暂不支持</td>
+    </tr>
+  </tbody>
+</table>
 
 ## 参与贡献
 
@@ -165,6 +305,7 @@ MCP 默认返回文字差异，减少重复上下文。在会话中调用 `compu
 1. 原生驱动改动附带可在本机编译通过的说明；
 2. 引擎层改动不引入对任何智能体框架的依赖；
 3. 新增行为有对应的单元测试或可复现的探针脚本。
+4. 能力或平台支持范围有变化时，同步更新中英文 README 和[特性树详文](docs/backend-feature-tree.md)。
 
 项目约定见 [AGENTS.md](AGENTS.md)。
 
