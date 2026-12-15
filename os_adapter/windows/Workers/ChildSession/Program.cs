@@ -18,7 +18,6 @@ namespace ComputerUse.ChildSession
         [STAThread]
         private static int Main()
         {
-            NativeSession.InitializeDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -56,7 +55,7 @@ namespace ComputerUse.ChildSession
         internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
-        // pixel = 1:1 RDP surface with scroll (sharp). fit = SmartSizing overview (soft).
+        // pixel = 1:1 after Connected (sharp). fit = keep SmartSizing overview.
         internal static string PreviewScale;
 
         internal static void Load()
@@ -73,17 +72,11 @@ namespace ComputerUse.ChildSession
             PreviewVisible = !string.Equals(
                 Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW"), "hidden", StringComparison.OrdinalIgnoreCase);
             TopMost = Environment.GetEnvironmentVariable("CUA_CHILD_TOPMOST") == "1";
-            PreviewScale = NormalizeScale(Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE"));
+            var scale = Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE");
+            PreviewScale = string.Equals(scale, ScaleFit, StringComparison.OrdinalIgnoreCase) ? ScaleFit : ScalePixel;
             if (Width < 320 || Height < 240)
                 throw new InvalidOperationException("Invalid isolated desktop size.");
             HostLog.Path = LogPath;
-        }
-
-        internal static string NormalizeScale(string value)
-        {
-            if (string.Equals(value, ScaleFit, StringComparison.OrdinalIgnoreCase))
-                return ScaleFit;
-            return ScalePixel;
         }
 
         internal static bool IsPixelScale()
@@ -132,31 +125,20 @@ namespace ComputerUse.ChildSession
     internal sealed class SessionHost : IDisposable
     {
         private readonly PreviewForm form;
-        private readonly Panel viewport;
         private readonly RdpSurface surface;
         private readonly uint consoleSession;
         private object remote;
         private object advanced;
         private bool linked;
         private bool sessionPublished;
+        private bool scaleHandlersArmed;
 
         internal SessionHost()
         {
             consoleSession = NativeSession.ActiveConsole();
             form = new PreviewForm();
-            viewport = new Panel
-            {
-                Dock = DockStyle.Fill,
-                AutoScroll = false,
-            };
-            surface = new RdpSurface();
-            viewport.Controls.Add(surface);
-            form.Controls.Add(viewport);
-            form.DoubleClick += OnPreviewDoubleClick;
-            viewport.DoubleClick += OnPreviewDoubleClick;
-            surface.DoubleClick += OnPreviewDoubleClick;
-            ApplyPreviewLayout();
-            UpdateTitle();
+            surface = new RdpSurface { Dock = DockStyle.Fill };
+            form.Controls.Add(surface);
         }
 
         internal void Run()
@@ -189,6 +171,9 @@ namespace ComputerUse.ChildSession
                 {
                     linked = true;
                     HostLog.Write("connected");
+                    ApplyPreviewScale();
+                    ArmScaleHandlers();
+                    UpdateTitle();
                 }
                 // WTSGetChildSessionId can lag behind Connected; keep retrying until it appears.
                 if (state == 1 && !sessionPublished
@@ -226,40 +211,35 @@ namespace ComputerUse.ChildSession
             }
         }
 
-        private void OnPreviewDoubleClick(object sender, EventArgs e)
+        private void ArmScaleHandlers()
         {
-            if (!HostSettings.PreviewVisible)
+            if (scaleHandlersArmed || !HostSettings.PreviewVisible)
                 return;
-            HostSettings.ToggleScale();
-            ApplySmartSizing();
-            ApplyPreviewLayout();
-            UpdateTitle();
-            HostLog.Write("preview_scale toggled to " + HostSettings.PreviewScale);
+            scaleHandlersArmed = true;
+            form.KeyPreview = true;
+            form.KeyDown += OnPreviewKeyDown;
+            form.DoubleClick += OnPreviewDoubleClick;
         }
 
-        private void ApplyPreviewLayout()
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (!HostSettings.PreviewVisible)
-            {
-                form.ApplyHiddenLayout();
-                surface.Dock = DockStyle.Fill;
-                surface.Size = viewport.ClientSize;
-                viewport.AutoScroll = false;
+            if (e.KeyCode != Keys.F2)
                 return;
-            }
-            form.ApplyVisibleLayout();
-            if (HostSettings.IsPixelScale())
-            {
-                viewport.AutoScroll = true;
-                surface.Dock = DockStyle.None;
-                surface.Location = Point.Empty;
-                surface.Size = new Size(HostSettings.Width, HostSettings.Height);
-            }
-            else
-            {
-                viewport.AutoScroll = false;
-                surface.Dock = DockStyle.Fill;
-            }
+            e.Handled = true;
+            TogglePreviewScale();
+        }
+
+        private void OnPreviewDoubleClick(object sender, EventArgs e)
+        {
+            TogglePreviewScale();
+        }
+
+        private void TogglePreviewScale()
+        {
+            HostSettings.ToggleScale();
+            ApplyPreviewScale();
+            UpdateTitle();
+            HostLog.Write("preview_scale toggled to " + HostSettings.PreviewScale);
         }
 
         private void UpdateTitle()
@@ -270,8 +250,34 @@ namespace ComputerUse.ChildSession
                 return;
             }
             form.Text = HostSettings.IsPixelScale()
-                ? "Computer Use - isolated desktop (pixel 1:1, double-click for fit)"
-                : "Computer Use - isolated desktop (fit, double-click for pixel)";
+                ? "Computer Use - isolated desktop (pixel 1:1; F2 for fit)"
+                : "Computer Use - isolated desktop (fit; F2 for pixel)";
+        }
+
+        private void ApplyPreviewScale()
+        {
+            if (advanced == null || !HostSettings.PreviewVisible)
+                return;
+            try
+            {
+                Dynamic.Set(advanced, "SmartSizing", !HostSettings.IsPixelScale());
+            }
+            catch (Exception error)
+            {
+                HostLog.Write("SmartSizing: " + error.Message);
+            }
+            if (HostSettings.IsPixelScale())
+            {
+                form.AutoScroll = true;
+                surface.Dock = DockStyle.None;
+                surface.Location = Point.Empty;
+                surface.Size = new Size(HostSettings.Width, HostSettings.Height);
+            }
+            else
+            {
+                form.AutoScroll = false;
+                surface.Dock = DockStyle.Fill;
+            }
         }
 
         private void ConfigureRemote()
@@ -289,7 +295,8 @@ namespace ComputerUse.ChildSession
             Dynamic.Set(advanced, "AuthenticationLevel", 0);
             Dynamic.Set(advanced, "NetworkConnectionType", 6);
             Dynamic.Set(advanced, "NegotiateSecurityLayer", false);
-            ApplySmartSizing();
+            // Connect always with SmartSizing; pixel layout is applied after Connected.
+            Dynamic.Set(advanced, "SmartSizing", true);
             foreach (var name in new[]
             {
                 "RedirectClipboard", "RedirectPrinters", "RedirectSmartCards", "RedirectDrives", "RedirectDevices"
@@ -325,20 +332,6 @@ namespace ComputerUse.ChildSession
             if (!RdpOptions.IsChildSession(remote))
                 throw new InvalidOperationException(
                     "ConnectToChildSession was not accepted; refusing to connect as a normal RDP session.");
-        }
-
-        private void ApplySmartSizing()
-        {
-            if (advanced == null)
-                return;
-            try
-            {
-                Dynamic.Set(advanced, "SmartSizing", !HostSettings.IsPixelScale());
-            }
-            catch (Exception error)
-            {
-                HostLog.Write("SmartSizing: " + error.Message);
-            }
         }
 
         private static bool OwnerAlive(int pid)
@@ -424,7 +417,6 @@ namespace ComputerUse.ChildSession
             CloseRemote();
             form.Dispose();
             surface.Dispose();
-            viewport.Dispose();
         }
     }
 
@@ -435,18 +427,19 @@ namespace ComputerUse.ChildSession
             Text = "Computer Use - isolated desktop";
             ShowInTaskbar = true;
             StartPosition = FormStartPosition.Manual;
+            LayoutPreview();
         }
 
-        internal void ApplyHiddenLayout()
+        private void LayoutPreview()
         {
-            FormBorderStyle = FormBorderStyle.None;
-            ClientSize = new Size(320, 200);
-            Location = new Point(-32000, -32000);
-            Opacity = 0;
-        }
-
-        internal void ApplyVisibleLayout()
-        {
+            if (!HostSettings.PreviewVisible)
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ClientSize = new Size(320, 200);
+                Location = new Point(-32000, -32000);
+                Opacity = 0;
+                return;
+            }
             var work = Screen.PrimaryScreen.WorkingArea;
             // Cap to the working area so a large CUA_CHILD_PREVIEW_WIDTH still fits.
             var previewWidth = Math.Min(HostSettings.PreviewWidth, Math.Max(320, work.Width - 48));
@@ -456,20 +449,16 @@ namespace ComputerUse.ChildSession
                 previewHeight = Math.Max(240, work.Height - 48);
                 previewWidth = Math.Max(320, previewHeight * HostSettings.Width / HostSettings.Height);
             }
+            // Sizable + maximize: RDP surface is Dock.Fill, so enlarging scales the
+            // same session framebuffer instead of staying stuck at a soft 520px strip.
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimumSize = new Size(360, 280);
-            // Keep the current client size when toggling scale so the viewport does not jump.
-            if (ClientSize.Width < 360 || ClientSize.Height < 240 || Opacity < 1)
-                ClientSize = new Size(previewWidth, previewHeight);
-            if (Opacity < 1 || Left <= -10000)
-            {
-                var left = work.Right - ClientSize.Width - 24 - HostSettings.PreviewSlot * (ClientSize.Width + 16);
-                if (left < work.Left)
-                    left = work.Left + 24;
-                Location = new Point(left, work.Top + 24);
-            }
-            Opacity = 1;
+            ClientSize = new Size(previewWidth, previewHeight);
+            var left = work.Right - previewWidth - 24 - HostSettings.PreviewSlot * (previewWidth + 16);
+            if (left < work.Left)
+                left = work.Left + 24;
+            Location = new Point(left, work.Top + 24);
             TopMost = HostSettings.TopMost;
         }
 
@@ -608,21 +597,6 @@ namespace ComputerUse.ChildSession
 
         [DllImport("wtsapi32.dll", SetLastError = true)]
         private static extern bool WTSGetChildSessionId(out uint sessionId);
-
-        [DllImport("user32.dll")]
-        private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-
-        internal static void InitializeDpiAwareness()
-        {
-            try
-            {
-                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-                SetProcessDpiAwarenessContext(new IntPtr(-4));
-            }
-            catch
-            {
-            }
-        }
 
         internal static uint ActiveConsole()
         {

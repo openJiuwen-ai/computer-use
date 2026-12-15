@@ -366,7 +366,8 @@ Add another MCP connector; the command is unchanged except for `--desktop isolat
 The client still sees `computer_use` and `computer_use_reset`. A resizable preview window appears by
 default (about 960px client width; maximize to see more). Preview scaling defaults to **`pixel`**
 (sharp 1:1 RDP surface with scrollbars). Use `--isolated-preview-scale fit` for a SmartSizing
-overview of the whole desktop (softer text). Double-click the preview to toggle pixel / fit.
+overview of the whole desktop (softer text). Double-click the preview chrome/scroll area or press **F2** to toggle pixel / fit
+(the RDP surface itself does not accept DoubleClick).
 Use `--isolated-preview hidden`, `--isolated-topmost`, `--isolated-preview-width 1280` (viewport
 only; does not change the isolated desktop resolution), and `--isolated-size 1872x1248` to change it.
 A second child session does not connect, so do not run parallel isolated tasks through child
