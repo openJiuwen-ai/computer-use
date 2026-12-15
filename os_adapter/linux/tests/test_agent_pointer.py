@@ -3,6 +3,8 @@
 """Display-only behavior, with no connection to a live desktop."""
 
 import importlib
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from held_drag_test_support import load_linux_source
@@ -123,6 +125,37 @@ def test_uncomposited_silhouette_keeps_the_pixel_threshold_and_row_boundaries():
     assert list(paint.bounding_runs(alpha)) == [(1, 0, 3, 1), (0, 1, 1, 1), (3, 1, 1, 1)]
 
 
+def test_overlay_selects_the_first_compatible_32_bit_visual_or_falls_back():
+    pytest.importorskip("Xlib")
+    paint = importlib.import_module("computer_use_linux.agent_pointer.x11")
+    rgb = SimpleNamespace(visual_class=paint.X.TrueColor, red_mask=0xFF0000)
+    bgr = SimpleNamespace(visual_class=paint.X.TrueColor, red_mask=0xFF)
+    indexed = SimpleNamespace(visual_class=paint.X.PseudoColor, red_mask=0xFF0000)
+    depths = [SimpleNamespace(depth=24, visuals=[rgb]), SimpleNamespace(depth=32, visuals=[bgr, indexed])]
+    assert paint.alpha_visual(depths) is None
+    depths.append(SimpleNamespace(depth=32, visuals=[rgb, SimpleNamespace(**vars(rgb))]))
+    assert paint.alpha_visual(depths) is rgb
+
+
+def test_late_context_and_dispatch_neither_interrupt_a_hold_nor_repeat_a_click():
+    from computer_use_linux.contracts.native_observation import value
+
+    events = publisher.Notices()
+    bounds = {"x": 10, "y": 20, "width": 80, "height": 40}
+    extent = {"key": ["linux.atspi", "Component.extents"], "value": value(bounds)}
+    events.notice(("observation", [{"id": "n", "properties": [extent]}]))
+    events.notice(("begin", "click", "n", "", "left", 1, False))
+    events.notice(("show", (50, 40), "press"))
+    context = ("context", "n", "link")
+    assert events.notice(context) is None
+    assert events.notice(("dispatch",)) is None
+    assert events.notice(("release",))["kind"] == "release"
+    assert events.notice(context) == {"kind": "begin", "point": (50, 40), "role": "link"}
+    assert events.notice(("dispatch",))["kind"] == "click"
+    assert events.notice(context) is None
+    assert events.notice(("dispatch",)) is None
+
+
 def test_text_uses_the_observed_receiver_when_the_request_targets_a_window():
     from computer_use_linux.agent_pointer import published
     from computer_use_linux.contracts.native_observation import value
@@ -168,13 +201,23 @@ def test_observed_disabled_and_unavailable_controls_are_distinct():
         assert events.notice(("begin", "click", "b", "", "left", 1, False))["role"] == expected
 
 
-def test_failed_mailbox_wakeup_cannot_abort_publication():
-    class Unavailable:
-        def empty(self):
-            raise RuntimeError("display offline")
-
+def test_full_mailbox_keeps_the_latest_32_events_without_a_consumer():
     mailbox = importlib.import_module("computer_use_linux.agent_pointer").Mailbox()
-    mailbox._wake = Unavailable()
+    for i in range(5000):
+        mailbox.append(("show", (i, 8), "click"))
+    assert mailbox.take() == ("show", (4968, 8), "click")
+
+
+def test_failed_mailbox_wakeup_cannot_abort_publication(monkeypatch):
+    module = importlib.import_module("computer_use_linux.agent_pointer")
+    wake = Mock()
+    wake.empty.side_effect = RuntimeError("display offline")
+    monkeypatch.setattr(module, "SimpleQueue", lambda: wake)
+    mailbox = module.Mailbox()
     mailbox.append(("show", (4, 8), "press"))
     mailbox.append(("release",))
     mailbox.append(None)
+    assert wake.empty.call_count == 3
+    assert mailbox.take() == ("show", (4, 8), "press")
+    assert mailbox.take() == ("release",)
+    assert mailbox.take() is None

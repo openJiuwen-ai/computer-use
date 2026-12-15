@@ -83,6 +83,9 @@ class Notices:
             return None
         if name == "show":
             return self._gesture(*args)
+        # Late target or dispatch notices must not interrupt a hold or repeat a pulse.
+        if name in ("context", "dispatch") and (self.held or self.pulsed):
+            return None
         if name == "held":
             state, position = args
             if state == "holding" and position:
@@ -105,15 +108,15 @@ class Notices:
             self.held = self.moved = False
             if self.role or point or globally:
                 return {"kind": "begin", "point": point, "role": self.role, "globalInput": globally}
-        elif name == "context" and not self.held:
+        elif name == "context":
             node, native_role = args
-            if self.kind and node and self.node in (None, node) and not self.pulsed:
+            if self.kind and node and self.node in (None, node):
                 self.node = node
                 point, element = self._aim()
                 self.role = self.role or RULES["elements"].get(str(native_role).lower()) or element
                 if point and self.role:
                     return {"kind": "begin", "point": point, "role": self.role}
-        elif name == "dispatch" and not self.held and not self.pulsed and self.kind == "click":
+        elif name == "dispatch" and self.kind == "click":
             point, _ = self._aim()
             if point:
                 self.pulsed = True

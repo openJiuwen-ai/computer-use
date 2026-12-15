@@ -178,12 +178,24 @@ def bounding_runs(alpha):
             yield (run.start() - start, y, run.end() - run.start(), 1)
 
 
+def alpha_visual(depths):
+    """Find a 32-bit visual compatible with the overlay's pixel layout."""
+    for depth in depths:
+        if depth.depth != 32:
+            continue
+        for visual in depth.visuals:
+            if visual.visual_class == X.TrueColor and visual.red_mask == 0xFF0000:
+                return visual
+    return None
+
+
 class Overlay(AbstractContextManager):
     def __init__(self):
         self.art = artwork()
         self.connection = display.Display()
         self.visible = False
         self.sample = None
+        self.start = self.point = None
         self.duration = 0
         self.names = {}
         try:
@@ -203,16 +215,7 @@ class Overlay(AbstractContextManager):
         if (version.major_version, version.minor_version) < (1, 1):
             raise RuntimeError("X Shape input regions unavailable")
         manager = d.get_selection_owner(d.intern_atom(f"_NET_WM_CM_S{d.get_default_screen()}"))
-        visual = next(
-            (
-                v
-                for depth in screen.allowed_depths
-                if depth.depth == 32
-                for v in depth.visuals
-                if v.visual_class == X.TrueColor and v.red_mask == 0xFF0000
-            ),
-            None,
-        )
+        visual = alpha_visual(screen.allowed_depths)
         self.alpha = bool(manager and visual)
         self.depth = 32 if self.alpha else screen.root_depth
         visual_id = visual.visual_id if self.alpha else screen.root_visual
@@ -310,7 +313,6 @@ class Overlay(AbstractContextManager):
             self.window.shape_rectangles(shape.SO.Set, shape.SK.Bounding, X.Unsorted, 0, 0, runs)
             data = image.convert("RGB").tobytes("raw", "BGRX" if self.little else "XRGB")
         x, y = (round(a - b) for a, b in zip(self.point, hotspot))
-        self.position = (x, y)
         self.window.configure(x=x, y=y, stack_mode=X.Above)
         if not self.visible:
             self.window.map()

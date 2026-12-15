@@ -24,8 +24,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture
-def desktop(monkeypatch):
+@pytest.fixture(name="desktop")
+def x11_desktop(monkeypatch):
     monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
     from computer_use_linux.control.native_drag_session import NativeHeldDrag
@@ -91,11 +91,11 @@ def overlay(native):
             ):
                 return w
         time.sleep(0.005)
-    pytest.fail("The visual pointer was not mapped")
+    raise AssertionError("The visual pointer was not mapped")
 
 
-@pytest.fixture
-def recorded(desktop, monkeypatch):
+@pytest.fixture(name="recorded")
+def recorded_frames(desktop, monkeypatch):
     from computer_use_linux.agent_pointer.publisher import Notices
 
     records = []
@@ -115,7 +115,7 @@ def recorded(desktop, monkeypatch):
             if records and records[-1]["kind"] == kind:
                 return records.pop()
             time.sleep(0.005)
-        pytest.fail(f"Missing {kind} in {records}")
+        raise AssertionError(f"Missing {kind} in {records}")
 
     return take
 
@@ -213,7 +213,6 @@ def test_stalled_renderer_and_full_queue_never_gate_input_or_capture(desktop, mo
     try:
         for i in range(5000):
             native.agent_pointer.append(("show", (100 + i % 25, 90), "click"))
-        assert len(native.agent_pointer._events) <= 32
         native.require_hit(SimpleNamespace(window=SimpleNamespace(key=desktop.window.id)), (165, 145))
         native.pointer_sequence("click", ((165, 145),), request())
         native.pointer_sequence("drag", ((165, 145), (200, 140)), request())
