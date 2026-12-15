@@ -1,0 +1,110 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Own an isolated Chrome process or attach only to a caller-selected local page."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def chrome_binary(executable: str | None) -> str:
+    """Resolve an installed Chrome without a second Playwright browser download."""
+    if executable:
+        return str(Path(executable).expanduser().resolve(strict=True))
+    if sys.platform == "darwin":
+        candidates = [
+            root / "Google Chrome.app/Contents/MacOS/Google Chrome"
+            for root in (Path("/Applications"), Path.home() / "Applications")
+        ]
+    elif sys.platform == "win32":
+        candidates = [
+            Path(os.environ[name]) / "Google/Chrome/Application/chrome.exe"
+            for name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+            if name in os.environ
+        ]
+    else:
+        candidates = []
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    for name in ("google-chrome", "chromium", "chromium-browser"):
+        match = shutil.which(name)
+        if match:
+            return match
+    raise FileNotFoundError("Chrome was not found. Install Chrome or pass its executable path.")
+
+
+def check_endpoint(endpoint: str, target_id: str | None) -> None:
+    """An address alone does not identify either the owner or the intended tab."""
+    parts = urlsplit(endpoint)
+    if (
+        not target_id
+        or parts.scheme not in {"ws", "http"}
+        or parts.hostname not in {"localhost", "127.0.0.1", "::1"}
+        or not parts.port
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("Attach requires a local CDP endpoint and an explicit target_id.")
+
+
+class ManagedChrome:
+    """The new profile's DevToolsActivePort owns port selection, never a shared default."""
+
+    def __init__(self):
+        self.process: asyncio.subprocess.Process | None = None
+        self._profile: tempfile.TemporaryDirectory | None = None
+
+    async def start(self, executable: str | None, headless: bool) -> str:
+        binary = chrome_binary(executable)
+        self._profile = tempfile.TemporaryDirectory(prefix="computer-use-chrome-")
+        args = [
+            binary,
+            f"--user-data-dir={self._profile.name}",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            "--no-default-browser-check",
+            "--no-first-run",
+            "--disable-background-networking",
+        ]
+        if headless:
+            args.append("--headless=new")
+        self.process = await asyncio.create_subprocess_exec(
+            *args,
+            "about:blank",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        port_file = Path(self._profile.name) / "DevToolsActivePort"
+        async with asyncio.timeout(20):
+            while self.process.returncode is None:
+                if port_file.is_file():
+                    lines = port_file.read_text(encoding="ascii").splitlines()
+                    if len(lines) == 2 and lines[0].isdigit() and lines[1].startswith("/devtools/browser/"):
+                        return f"ws://127.0.0.1:{lines[0]}{lines[1]}"
+                await asyncio.sleep(0.05)
+        raise RuntimeError("Managed Chrome exited before its debugging endpoint was ready.")
+
+    async def close(self) -> None:
+        """Terminate only the process we launched; never search by profile or name."""
+        proc = self.process
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), 3)
+            except TimeoutError:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), 3)
+            except ProcessLookupError:
+                await proc.wait()
+        if self._profile is not None:
+            await asyncio.to_thread(self._profile.cleanup)
