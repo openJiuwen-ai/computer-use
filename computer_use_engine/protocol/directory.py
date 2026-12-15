@@ -201,7 +201,10 @@ def decode_directory(value):
                 raise ValueError(scope_error)
             if len(paths) > 1 or any(not path or not path.startswith("/") for path in paths):
                 raise ValueError(scope_error)
-            if "installation" in result and any(not item["isRunning"] for item in result["applications"]):
+            # A confirmed process exit may expose only the exact retained installation.
+            entries = result["applications"]
+            original = len(entries) == 1 and entries[0]["id"] == result.get("installation")
+            if "installation" in result and not original and any(not item["isRunning"] for item in entries):
                 raise ValueError(scope_error)
         identifiers = [item["id"] for item in result["applications"]]
         if len(set(identifiers)) != len(identifiers):

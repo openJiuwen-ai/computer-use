@@ -59,6 +59,32 @@ import XCTest
         XCTAssertEqual(pauses, 1)
     }
 
+    func testLaunchWaitsForInstallationEvidenceAndRejectsAPositiveMismatch() async throws {
+        let app = try registeredApp()
+        let target = BackgroundTarget(app, registrations: ApplicationRegistrationHistory(), applicationForPID: { _ in app })
+        let installation = try XCTUnwrap(NSWorkspace.shared.runningApplications.lazy.compactMap { item in
+            item.bundleURL.flatMap { try? NativeInstallation(path: $0.path) }
+        }.first)
+        var pauses = 0
+        try await ApplicationDiscovery.waitForLaunchObservation(
+            target, presentationReady: { true }, installationReady: {
+                try installation.confirmsLaunch(bundle: nil, executable: pauses == 0 ? nil : installation.executable)
+            }, applicationForPID: { _ in app }, attempts: 2, pause: { pauses += 1 })
+        XCTAssertEqual(pauses, 1)
+        XCTAssertThrowsError(try installation.confirmsLaunch(
+            bundle: URL(fileURLWithPath: "/other.app"), executable: installation.executable)) { error in
+            XCTAssertEqual((error as? DriverError)?.code, .staleTarget)
+        }
+        do {
+            try await ApplicationDiscovery.waitForLaunchObservation(
+                target, presentationReady: { true }, installationReady: { false },
+                applicationForPID: { _ in app }, attempts: 1)
+            XCTFail("An unidentified process cannot be returned as the requested installation")
+        } catch let error as DriverError {
+            XCTAssertEqual(error.code, .observationIncomplete)
+        }
+    }
+
     func testConflictingRegistrationDuringWindowWaitCannotCompleteTheOriginalLaunch() async throws {
         let app = try registeredApp()
         let replacement = try XCTUnwrap(NSWorkspace.shared.runningApplications.first {

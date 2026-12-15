@@ -166,14 +166,21 @@ import AppKit
     /// read. A launch receipt only confirms the original process; a windowless
     /// app need not post NSApplicationDidFinishLaunching to earn that receipt.
     static func waitForLaunchObservation(
-        _ target: BackgroundTarget, presentationReady: () -> Bool,
+        _ target: BackgroundTarget, presentationReady: () -> Bool, installationReady: () throws -> Bool = { true },
         applicationForPID: (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
         attempts: Int = 50, pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(100)) }
     ) async throws {
         for attempt in 0..<attempts {
             try RequestDiagnostics.checkCancellation()
             let registered = try target.launchRegistrationReady(applicationForPID: applicationForPID)
-            if registered && (attempt + 1 == attempts || presentationReady()) { return }
+            if registered {
+                let identified = try installationReady()
+                if identified && (attempt + 1 == attempts || presentationReady()) { return }
+                if !identified && attempt + 1 == attempts {
+                    throw DriverError("the launched process has not published its installation identity",
+                                      code: .observationIncomplete)
+                }
+            }
             if attempt + 1 < attempts { try await pause() }
         }
         throw DriverError(

@@ -16,7 +16,8 @@ import AppKit
         return configuration
     }
 
-    func perform(check: () throws -> Void, onDispatch: () throws -> Void) async throws -> (
+    func perform(check: () throws -> Void, onDispatch: () throws -> Void,
+                 opened: (NSRunningApplication) -> Void) async throws -> (
         application: [String: Any], launched: Bool
     ) {
         try check()
@@ -46,12 +47,11 @@ import AppKit
             app = try await NSWorkspace.shared.openApplication(at: installation.url, configuration: configuration)
             launched = true
         }
-        guard app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path else {
-            throw DriverError("LaunchServices returned a different application installation", code: .staleTarget)
-        }
-        try await ApplicationDiscovery.waitForLaunchObservation(BackgroundTarget(app)) {
-            !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty
-        }
+        opened(app)
+        try await ApplicationDiscovery.waitForLaunchObservation(
+            BackgroundTarget(app),
+            presentationReady: { !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty },
+            installationReady: { try installation.confirmsLaunch(bundle: app.bundleURL, executable: app.executableURL) })
         try check()
         guard let entry = discovery.nativeEntry(for: app) else {
             throw DriverError(

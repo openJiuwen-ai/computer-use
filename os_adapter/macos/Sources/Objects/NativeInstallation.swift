@@ -38,6 +38,18 @@ struct NativeInstallation: Hashable {
         files = try [url, self.executable, url.appendingPathComponent("Contents/Info.plist")].map(FileIdentity.init)
     }
 
+    /// A registered process may publish its URLs after openApplication returns.
+    /// The executable can identify it while the bundle is still unavailable.
+    func confirmsLaunch(bundle: URL?, executable process: URL?) throws -> Bool {
+        if let bundle {
+            guard bundle.standardizedFileURL.resolvingSymlinksInPath().path == url.path else {
+                throw DriverError("LaunchServices returned a different application installation", code: .staleTarget)
+            }
+            return true
+        }
+        return process?.standardizedFileURL.resolvingSymlinksInPath().path == executable.path
+    }
+
     func validate() throws {
         guard let current = try? NativeInstallation(path: url.path), current == self else {
             throw DriverError(

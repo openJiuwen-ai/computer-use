@@ -83,6 +83,7 @@ def test_absolute_startup_uses_the_installation_from_the_first_lookup(monkeypatc
     controller = session_controller(port())
     choices = directory(window("one"), window("two"))
     controller.reader.directory.applications = AsyncMock(return_value=applications(INSTALLATION, path=PATH))
+
     # If the path (e.g. a symlink) changed after discovery, only the original
     # installation identity may reach the native launch unit.
     async def collect(read, query, **_):
@@ -252,3 +253,78 @@ def test_ended_application_wire_never_conflicts_with_live_rows():
     }
     with pytest.raises(ValueError, match="conflicting ended application lifetime"):
         decode_directory(wire)
+
+
+@pytest.mark.parametrize("allow_startup", [True, False])
+def test_original_installation_can_start_again_after_confirmed_process_exit(monkeypatch, allow_startup):
+    controller = session_controller(port())
+    choices = directory(window("one"), window("two"))
+    controller.reader.directory.applications = AsyncMock(return_value=applications(INSTALLATION))
+    wire = {
+        "kind": "applications", "platform": "macos", "observed": choices["observed"],
+        **applications(INSTALLATION, installation=INSTALLATION["id"]),
+    }
+    with pytest.raises(ValueError, match="invalid exact application scope"):
+        decode_directory({**wire, "applications": [{**INSTALLATION, "id": "different"}]})
+    ended = decode_directory(wire)
+
+    async def collect(_read, query, **_):
+        return choices if query["kind"] == "surfaces" else ended
+
+    controller.reader.directory.collect = AsyncMock(side_effect=collect)
+    controller.reader._startup_directory = AsyncMock(return_value=(RUNNING, choices))
+    failure = ComputerUseError(
+        {"code": "execution_failed", "target": "application", "effect": "possible", "detail": "lost"}
+    )
+    started = {"dispatch": "dispatched", "detail": "Started.", "application": RUNNING}
+    dispatch = AsyncMock(side_effect=[failure, started])
+    monkeypatch.setattr(WritePipeline, "run_in_call", dispatch)
+
+    async def retry():
+        with pytest.raises(ComputerUseError):
+            await resolve(controller, App(controller, {"selector": PATH}, _internal=True), "tree")
+        dispatch.assert_awaited_once()
+        later = App(controller, {"selector": PATH}, _internal=True)
+        if not allow_startup:
+            with pytest.raises(ComputerUseError, match="launch is disabled"):
+                await resolve(controller, later, "tree", allow_startup=False)
+            dispatch.assert_awaited_once()
+            return
+        directory_after, _ = await resolve(controller, later, "tree")
+        assert directory_after is choices
+        assert [call.args[1].application for call in dispatch.await_args_list] == ["installed", "installed"]
+
+    asyncio.run(retry())
+
+
+def test_expired_installation_does_not_trap_future_lookup_or_rebind_old_handle(monkeypatch):
+    controller = session_controller(port())
+    choices = directory(window("one"), window("two"))
+    controller.reader.directory.applications = AsyncMock(
+        side_effect=[applications(INSTALLATION), applications(RUNNING)]
+    )
+    controller.reader.directory.scoped_surfaces = AsyncMock(return_value=choices)
+    stale = ComputerUseError({"code": "stale_target", "target": "application", "effect": "none", "detail": "expired"})
+
+    async def collect(_read, query, **_):
+        if query.get("installation") == "installed":
+            raise stale
+        return choices
+
+    controller.reader.directory.collect = AsyncMock(side_effect=collect)
+    lost = ComputerUseError(
+        {"code": "execution_failed", "target": "application", "effect": "possible", "detail": "lost"}
+    )
+    dispatch = AsyncMock(side_effect=lost)
+    monkeypatch.setattr(WritePipeline, "run_in_call", dispatch)
+
+    async def verify():
+        with pytest.raises(ComputerUseError, match="lost"):
+            await resolve(controller, App(controller, {"selector": PATH}, _internal=True), "tree")
+        with pytest.raises(ComputerUseError, match="expired"):
+            await resolve(controller, App(controller, {"selector": PATH}, _internal=True), "tree")
+        current, _ = await resolve(controller, App(controller, {"selector": PATH}, _internal=True), "tree")
+        assert current is choices
+        dispatch.assert_awaited_once()
+
+    asyncio.run(verify())
