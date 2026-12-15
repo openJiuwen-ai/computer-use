@@ -68,6 +68,9 @@ class Intent:
     kind: str
     parameters: Mapping[str, Any] = field(default_factory=dict)
     global_input: bool = False
+    # A captured alias denotes this exact provider name, even if a later
+    # catalogue reuses the old name as another action's description.
+    action_key: str | None = None
 
     def __post_init__(self):
         if self.kind not in INTENTS:
