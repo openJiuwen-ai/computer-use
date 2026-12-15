@@ -58,7 +58,7 @@ final class NativeClickExposurePreparationTests: XCTestCase {
             let roles = [role, kAXGroupRole, kAXStaticTextRole, kAXGroupRole]
             let parents: [Int?] = [1, nil, 0, nil]
             return NativeOwnedElementHit.matches(
-                0, hit: hit, frame: .zero, plainClick: true, same: ==,
+                0, hit: hit, frame: .zero, click: .plain, same: ==,
                 role: { roles[$0] }, parent: { parents[$0] }, inWindow: { _ in true },
                 passive: { _, _ in true }, hitFrame: { _ in .zero },
                 webControlLabel: { _ in title }, requiresToggleLabel: true)
