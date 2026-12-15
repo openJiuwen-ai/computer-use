@@ -55,7 +55,7 @@ namespace ComputerUse.ChildSession
         internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
-        // pixel = 1:1 after Connected (sharp). fit = keep SmartSizing overview.
+        // fit = SmartSizing overview (default). pixel = 1:1 after Connected (sharp).
         internal static string PreviewScale;
 
         internal static void Load()
@@ -73,7 +73,7 @@ namespace ComputerUse.ChildSession
                 Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW"), "hidden", StringComparison.OrdinalIgnoreCase);
             TopMost = Environment.GetEnvironmentVariable("CUA_CHILD_TOPMOST") == "1";
             var scale = Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE");
-            PreviewScale = string.Equals(scale, ScaleFit, StringComparison.OrdinalIgnoreCase) ? ScaleFit : ScalePixel;
+            PreviewScale = string.Equals(scale, ScalePixel, StringComparison.OrdinalIgnoreCase) ? ScalePixel : ScaleFit;
             if (Width < 320 || Height < 240)
                 throw new InvalidOperationException("Invalid isolated desktop size.");
             HostLog.Path = LogPath;

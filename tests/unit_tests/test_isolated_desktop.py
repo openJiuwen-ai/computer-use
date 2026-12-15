@@ -258,16 +258,16 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert session._process is not None  # pylint: disable=protected-access
 
 
-def test_normalize_preview_scale_defaults_to_pixel():
-    assert isolated.normalize_preview_scale(None) == "pixel"
-    assert isolated.normalize_preview_scale("") == "pixel"
-    assert isolated.normalize_preview_scale("PIXEL") == "pixel"
-    assert isolated.normalize_preview_scale("fit") == "fit"
+def test_normalize_preview_scale_defaults_to_fit():
+    assert isolated.normalize_preview_scale(None) == "fit"
+    assert isolated.normalize_preview_scale("") == "fit"
     assert isolated.normalize_preview_scale("FIT") == "fit"
-    assert isolated.normalize_preview_scale("unknown") == "pixel"
+    assert isolated.normalize_preview_scale("pixel") == "pixel"
+    assert isolated.normalize_preview_scale("PIXEL") == "pixel"
+    assert isolated.normalize_preview_scale("unknown") == "fit"
 
 
-def test_child_session_defaults_to_pixel_preview_scale(tmp_path, monkeypatch):
+def test_child_session_defaults_to_fit_preview_scale(tmp_path, monkeypatch):
     host = tmp_path / "computer-use-child-session.exe"
     host.write_bytes(b"host")
     launched = {}
@@ -289,7 +289,7 @@ def test_child_session_defaults_to_pixel_preview_scale(tmp_path, monkeypatch):
         start_program="explorer.exe",
     )
     session.start()
-    assert launched["kwargs"]["env"]["CUA_CHILD_PREVIEW_SCALE"] == "pixel"
+    assert launched["kwargs"]["env"]["CUA_CHILD_PREVIEW_SCALE"] == "fit"
 
 
 def test_wait_ready_returns_when_token_exists(tmp_path):

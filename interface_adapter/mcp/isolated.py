@@ -86,10 +86,10 @@ PREVIEW_SCALES = (PREVIEW_SCALE_PIXEL, PREVIEW_SCALE_FIT)
 
 
 def normalize_preview_scale(value) -> str:
-    """Return ``pixel`` (1:1) or ``fit`` (SmartSizing); unknown values become pixel."""
-    if isinstance(value, str) and value.strip().casefold() == PREVIEW_SCALE_FIT:
-        return PREVIEW_SCALE_FIT
-    return PREVIEW_SCALE_PIXEL
+    """Return ``fit`` (SmartSizing) or ``pixel`` (1:1); unknown values become fit."""
+    if isinstance(value, str) and value.strip().casefold() == PREVIEW_SCALE_PIXEL:
+        return PREVIEW_SCALE_PIXEL
+    return PREVIEW_SCALE_FIT
 CONSOLE_LOGON = 2  # LOGON32_LOGON_INTERACTIVE
 DEFAULT_PROVIDER = 0
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
@@ -593,7 +593,7 @@ class ChildSession:
         topmost=False,
         preview_slot=0,
         preview_width=960,
-        preview_scale=PREVIEW_SCALE_PIXEL,
+        preview_scale=PREVIEW_SCALE_FIT,
         timeout=READY_TIMEOUT_SECONDS,
     ):
         self.credential = credential
@@ -704,7 +704,7 @@ def run_isolated(
     size=DEFAULT_SIZE,
     topmost=False,
     preview_width=960,
-    preview_scale=PREVIEW_SCALE_PIXEL,
+    preview_scale=PREVIEW_SCALE_FIT,
     worker_args=(),
     timeout=READY_TIMEOUT_SECONDS,
 ):
