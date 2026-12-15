@@ -336,9 +336,12 @@ computer-use-isolated enroll --force
 ```
 
 客户端看到的仍然是 `computer_use` 和 `computer_use_reset` 两个工具，调用方式不变。
-需要预览时默认会在主桌面显示可缩放的监视窗口（默认客户区宽约 960 像素，可最大化）；
+需要预览时默认会在主桌面显示可缩放的监视窗口（默认客户区宽约 960 像素，可最大化）。
+默认缩放为 **`pixel`（1:1 锐利，可滚动）**，适合看清文字；`--isolated-preview-scale fit` 则用
+SmartSizing 整桌缩放入窗（总览更方便，文字会软）。预览窗内**双击**可在 pixel / fit 间切换。
 可用 `--isolated-preview hidden` 隐藏，`--isolated-topmost` 置顶，
-`--isolated-preview-width 1280` 加大初始预览宽度，`--isolated-size 1872x1248` 指定独立桌面尺寸。
+`--isolated-preview-width 1280` 加大初始视口宽度（只影响监视窗大小，不改变独立桌面分辨率），
+`--isolated-size 1872x1248` 指定独立桌面尺寸。
 
 child session 是单实例的：第二个 `ConnectToChildSession` 连接会停在“连接中”，不会建立，
 因此不要为并行任务同时启动多个隔离桌面实例。需要并行且互不干扰时，使用多个虚拟机，

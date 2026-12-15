@@ -284,6 +284,15 @@ def cli(argv=None):
         help="Client width in pixels for the main-desktop preview window (default: %(default)s).",
     )
     isolated.add_argument(
+        "--isolated-preview-scale",
+        choices=("pixel", "fit"),
+        default="pixel",
+        help=(
+            "Preview scaling: pixel keeps a sharp 1:1 RDP surface with scrollbars; "
+            "fit uses SmartSizing to show the whole desktop (default: %(default)s)."
+        ),
+    )
+    isolated.add_argument(
         "--isolated-timeout",
         type=int,
         default=120,
@@ -314,6 +323,7 @@ def cli(argv=None):
                 size=(width, height),
                 topmost=args.isolated_topmost,
                 preview_width=args.isolated_preview_width,
+                preview_scale=args.isolated_preview_scale,
                 worker_args=tuple(worker_args),
                 timeout=args.isolated_timeout,
             )

@@ -240,6 +240,7 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
         topmost=True,
         preview_slot=2,
         preview_width=1280,
+        preview_scale="fit",
     )
     session.start()
 
@@ -252,8 +253,43 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert environment["CUA_CHILD_TOPMOST"] == "1"
     assert environment["CUA_CHILD_PREVIEW_SLOT"] == "2"
     assert environment["CUA_CHILD_PREVIEW_WIDTH"] == "1280"
+    assert environment["CUA_CHILD_PREVIEW_SCALE"] == "fit"
     assert environment["CUA_CHILD_LOG"] == str(session.log)
     assert session._process is not None  # pylint: disable=protected-access
+
+
+def test_normalize_preview_scale_defaults_to_pixel():
+    assert isolated.normalize_preview_scale(None) == "pixel"
+    assert isolated.normalize_preview_scale("") == "pixel"
+    assert isolated.normalize_preview_scale("PIXEL") == "pixel"
+    assert isolated.normalize_preview_scale("fit") == "fit"
+    assert isolated.normalize_preview_scale("FIT") == "fit"
+    assert isolated.normalize_preview_scale("unknown") == "pixel"
+
+
+def test_child_session_defaults_to_pixel_preview_scale(tmp_path, monkeypatch):
+    host = tmp_path / "computer-use-child-session.exe"
+    host.write_bytes(b"host")
+    launched = {}
+
+    class _FakeProcess(_Process):
+        def __init__(self, *args, **kwargs):
+            launched["kwargs"] = kwargs
+            super().__init__()
+
+    monkeypatch.setattr(isolated, "os", _WindowsOs())
+    monkeypatch.setattr(isolated, "_child_session_host", lambda: host)
+    monkeypatch.setattr(isolated.subprocess, "Popen", _FakeProcess)
+    monkeypatch.setattr(isolated.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    session = isolated.ChildSession(
+        isolated.Credential("admin", "DESKTOP", "secret"),
+        port=1,
+        root=tmp_path / "session-default-scale",
+        start_program="explorer.exe",
+    )
+    session.start()
+    assert launched["kwargs"]["env"]["CUA_CHILD_PREVIEW_SCALE"] == "pixel"
 
 
 def test_wait_ready_returns_when_token_exists(tmp_path):

@@ -80,6 +80,16 @@ def _child_session_host():
 
 
 DEFAULT_SIZE = (1872, 1248)
+PREVIEW_SCALE_PIXEL = "pixel"
+PREVIEW_SCALE_FIT = "fit"
+PREVIEW_SCALES = (PREVIEW_SCALE_PIXEL, PREVIEW_SCALE_FIT)
+
+
+def normalize_preview_scale(value) -> str:
+    """Return ``pixel`` (1:1) or ``fit`` (SmartSizing); unknown values become pixel."""
+    if isinstance(value, str) and value.strip().casefold() == PREVIEW_SCALE_FIT:
+        return PREVIEW_SCALE_FIT
+    return PREVIEW_SCALE_PIXEL
 CONSOLE_LOGON = 2  # LOGON32_LOGON_INTERACTIVE
 DEFAULT_PROVIDER = 0
 CRYPTPROTECT_UI_FORBIDDEN = 0x1
@@ -583,6 +593,7 @@ class ChildSession:
         topmost=False,
         preview_slot=0,
         preview_width=960,
+        preview_scale=PREVIEW_SCALE_PIXEL,
         timeout=READY_TIMEOUT_SECONDS,
     ):
         self.credential = credential
@@ -596,6 +607,7 @@ class ChildSession:
         self.topmost = topmost
         self.preview_slot = preview_slot
         self.preview_width = max(320, int(preview_width))
+        self.preview_scale = normalize_preview_scale(preview_scale)
         self.timeout = timeout
         self.log = self.root / "creator.log"
         self._process = None
@@ -617,6 +629,7 @@ class ChildSession:
             CUA_CHILD_TOPMOST="1" if self.topmost else "0",
             CUA_CHILD_PREVIEW_SLOT=str(self.preview_slot),
             CUA_CHILD_PREVIEW_WIDTH=str(self.preview_width),
+            CUA_CHILD_PREVIEW_SCALE=self.preview_scale,
             CUA_CHILD_LOG=str(self.log),
             CUA_CHILD_OWNER_PID=str(os.getpid()),
         )
@@ -691,6 +704,7 @@ def run_isolated(
     size=DEFAULT_SIZE,
     topmost=False,
     preview_width=960,
+    preview_scale=PREVIEW_SCALE_PIXEL,
     worker_args=(),
     timeout=READY_TIMEOUT_SECONDS,
 ):
@@ -743,6 +757,7 @@ def run_isolated(
                 topmost=topmost,
                 preview_slot=preview_slot,
                 preview_width=preview_width,
+                preview_scale=preview_scale,
                 timeout=timeout,
             )
 
