@@ -42,7 +42,7 @@ fn name(item: &Value) -> Option<&str> {
     item.get("key").or_else(|| item.get("name"))?.as_str()
 }
 
-/// Native name -> public key. Reserve actual names first. Disambiguate by
+/// Native name -> public key. Reserve names and callable descriptions first. Disambiguate by
 /// identity, never by the order in which a provider enumerated its actions.
 pub(crate) fn aliases(items: &[Value]) -> HashMap<&str, String> {
     let mut result = HashMap::new();
@@ -50,11 +50,18 @@ pub(crate) fn aliases(items: &[Value]) -> HashMap<&str, String> {
         return result;
     }
     let mut reserved: HashSet<_> = items.iter().filter_map(name).map(str::to_owned).collect();
+    let mut descriptions = HashMap::new();
     let mut proposed = HashMap::new();
     for item in items {
-        let Some(raw) = name(item).filter(|raw| !identifier(raw)) else { continue };
-        let label = item.get("description").and_then(Value::as_str).and_then(english)
-            .or_else(|| english(raw));
+        let Some(raw) = name(item) else { continue };
+        let description = item.get("description").and_then(Value::as_str);
+        if let Some(text) = description {
+            if descriptions.insert(text, raw).is_some_and(|owner| owner != raw) {
+                reserved.insert(text.to_owned());
+            }
+        }
+        if identifier(raw) { continue; }
+        let label = description.and_then(english).or_else(|| english(raw));
         proposed.entry(raw).and_modify(|prior| {
             if *prior != label { *prior = None; }
         }).or_insert(label);
@@ -66,18 +73,37 @@ pub(crate) fn aliases(items: &[Value]) -> HashMap<&str, String> {
     let mut names: Vec<_> = proposed.into_iter().collect();
     names.sort_unstable();
     for (raw, label) in names {
-        let key = if let Some(label) = label.filter(|s| reserved.insert((*s).to_owned())) {
+        let mut claim = |key: &str| {
+            descriptions.get(key).is_none_or(|owner| *owner == raw) && reserved.insert(key.to_owned())
+        };
+        let key = if let Some(label) = label.filter(|s| claim(s)) {
             label.to_owned()
         } else {
             let digest = Sha256::digest(raw.as_bytes());
             let mut key = format!("{}_{:08x}", label.unwrap_or("CustomAction"),
                 u32::from_be_bytes(digest[..4].try_into().unwrap()));
-            while !reserved.insert(key.clone()) { key.push('_'); }
+            while !claim(&key) { key.push('_'); }
             key
         };
         result.insert(raw, key);
     }
     result
+}
+
+/// Identity mappings also pin a named action against later description matches.
+pub(crate) fn bindings(catalogue: &Value) -> HashMap<String, &str> {
+    let rows = items(catalogue);
+    let native = rows.iter().filter_map(name).filter(|raw| identifier(raw));
+    aliases(rows).into_iter().map(|(raw, key)| (key, raw))
+        .chain(native.map(|raw| (raw.to_owned(), raw))).collect()
+}
+
+pub(crate) fn explanation<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    let text = item.get("description")?.as_str()?.trim();
+    if text.is_empty() || Some(text) == name(item) || english(text) == Some(key) {
+        return None;
+    }
+    Some(text)
 }
 
 pub(crate) fn items(catalogue: &Value) -> &[Value] {

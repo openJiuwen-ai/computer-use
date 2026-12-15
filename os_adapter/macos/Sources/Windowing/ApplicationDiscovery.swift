@@ -6,6 +6,12 @@ import AppKit
 /// AX trees, window capture and foreground selection play no part in identity.
 @MainActor final class ApplicationDiscovery {
     private let instances = ApplicationInstances<NSRunningApplication>()
+    private let reportedBundleURL: (NSRunningApplication) -> URL?
+    private var confirmedLaunches = [NSRunningApplication: NativeInstallation]()
+
+    init(reportedBundleURL: @escaping (NSRunningApplication) -> URL? = { $0.bundleURL }) {
+        self.reportedBundleURL = reportedBundleURL
+    }
     var endedApplicationIDs: [String] { instances.ended }
     private var applicationRoots: [URL] {
         ["/Applications", "/System/Applications", "/System/Library/CoreServices", NSHomeDirectory() + "/Applications"]
@@ -14,12 +20,34 @@ import AppKit
 
     private var running: [NSRunningApplication] {
         instances.retire { $0.isTerminated || NativeProcessIdentity.isGone($0.processIdentifier) }
-        return Array(
-            Set(
-                NSWorkspace.shared.runningApplications.filter {
-                    !$0.isTerminated && $0.processIdentifier > 0 && !NativeProcessIdentity.isGone($0.processIdentifier)
-                        && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
-                }))
+        let live = Set(NSWorkspace.shared.runningApplications).union(confirmedLaunches.keys).filter {
+            !$0.isTerminated && $0.processIdentifier > 0 && !NativeProcessIdentity.isGone($0.processIdentifier)
+                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        }
+        confirmedLaunches = confirmedLaunches.filter { live.contains($0.key) }
+        return Array(live)
+    }
+
+    /// LaunchServices can register a live instance before publishing its bundle.
+    /// The catalogue and last pre-dispatch lookup must agree during that gap.
+    private func bundleURL(for app: NSRunningApplication) -> URL? {
+        if let reported = reportedBundleURL(app) {
+            confirmedLaunches.removeValue(forKey: app)
+            return reported
+        }
+        guard let installation = confirmedLaunches[app], (try? installation.validate()) != nil else { return nil }
+        return installation.url
+    }
+
+    func confirmsLaunch(of installation: NativeInstallation, for app: NSRunningApplication) throws -> Bool {
+        let bundle = bundleURL(for: app)
+        guard try installation.confirmsLaunch(bundle: bundle, executable: app.executableURL) else { return false }
+        if bundle == nil { confirmedLaunches[app] = installation }
+        return true
+    }
+
+    func runningInstances(of installation: NativeInstallation) -> [NSRunningApplication] {
+        running.filter { bundleURL(for: $0)?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path }
     }
 
     func selector(for app: NSRunningApplication) -> String? {
@@ -46,7 +74,7 @@ import AppKit
                     .filter { !$0.isEmpty }.prefix(2).map { String($0.prefix(512)) })]
             }
             return ApplicationCatalog.Running(
-                id: id, url: app.bundleURL, identifier: app.bundleIdentifier, name: app.localizedName,
+                id: id, url: bundleURL(for: app), identifier: app.bundleIdentifier, name: app.localizedName,
                 regularUI: app.activationPolicy == .regular)
         }
         return ApplicationCatalog.list(roots: applicationRoots, running: active, path: path, continuing: continuing)
@@ -59,13 +87,14 @@ import AppKit
 
     func nativeEntry(for app: NSRunningApplication) -> [String: Any]? {
         guard let id = selector(for: app) else { return nil }
+        let url = bundleURL(for: app)
         let name =
-            [app.localizedName, app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent]
+            [app.localizedName, app.bundleIdentifier, url?.deletingPathExtension().lastPathComponent]
             .compactMap { $0 }.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             ?? "Unnamed application"
         return ApplicationCatalog.Entry(
             id: id, displayName: name, isRunning: true,
-            path: app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path, identifier: app.bundleIdentifier
+            path: url?.standardizedFileURL.resolvingSymlinksInPath().path, identifier: app.bundleIdentifier
         ).nativeJSON
     }
 
@@ -73,11 +102,11 @@ import AppKit
 
     private func matches(_ app: NSRunningApplication, _ selector: String) -> Bool {
         if selector.hasPrefix("/") {
-            return app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath()
-                == URL(fileURLWithPath: selector).standardizedFileURL.resolvingSymlinksInPath()
+            return bundleURL(for: app)?.standardizedFileURL.resolvingSymlinksInPath().path
+                == URL(fileURLWithPath: selector).standardizedFileURL.resolvingSymlinksInPath().path
         }
         return app.bundleIdentifier == selector || sameName(app.localizedName, selector)
-            || sameName(app.bundleURL?.deletingPathExtension().lastPathComponent, selector)
+            || sameName(bundleURL(for: app)?.deletingPathExtension().lastPathComponent, selector)
     }
 
     private func installed(_ selector: String) throws -> URL {
@@ -91,7 +120,7 @@ import AppKit
         }
         var candidates = Set<URL>()
         for app in NSWorkspace.shared.runningApplications where matches(app, selector) {
-            if let url = app.bundleURL { candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath()) }
+            if let url = bundleURL(for: app) { candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath()) }
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: selector) {
             candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath())
@@ -155,7 +184,8 @@ import AppKit
         }
         let url = try installed(selector)
         if let existing = try choose(
-            active.filter { $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath() == url }, selector: selector)
+            active.filter { bundleURL(for: $0)?.standardizedFileURL.resolvingSymlinksInPath().path == url.path },
+            selector: selector)
         {
             return .running(existing)
         }

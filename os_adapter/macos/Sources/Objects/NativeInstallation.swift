@@ -34,8 +34,11 @@ struct NativeInstallation: Hashable {
         guard url.pathExtension.lowercased() == "app", let executable = Bundle(url: url)?.executableURL else {
             throw DriverError("observed installation is not an executable application bundle", code: .invalidRequest)
         }
-        self.executable = executable.standardizedFileURL.resolvingSymlinksInPath()
-        files = try [url, self.executable, url.appendingPathComponent("Contents/Info.plist")].map(FileIdentity.init)
+        // Keep the bundle's own entry point. Resolving the final symlink is
+        // appropriate for file identity, but can erase which .app owns it.
+        self.executable = executable.standardizedFileURL
+        let binary = self.executable.resolvingSymlinksInPath()
+        files = try [url, binary, url.appendingPathComponent("Contents/Info.plist")].map(FileIdentity.init)
     }
 
     /// A registered process may publish its URLs after openApplication returns.
@@ -47,7 +50,7 @@ struct NativeInstallation: Hashable {
             }
             return true
         }
-        return process?.standardizedFileURL.resolvingSymlinksInPath().path == executable.path
+        return executable.path.hasPrefix(url.path + "/") && process?.standardizedFileURL.path == executable.path
     }
 
     func validate() throws {

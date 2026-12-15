@@ -389,7 +389,7 @@ def test_short_action_list_keeps_the_complete_captured_catalogue(native_read):
     for complete, hint in [(True, "2 more actions"), (False, "more action details")]:
         snap = _capture(native_read, "Tasks", actions=actions, actions_complete=complete, **options)
         document = _document(snap)
-        assert '"Custom1", "Custom2"' in document.text
+        assert '"Custom1" ("Command"), "Custom2" ("Command")' in document.text
         assert f"{hint} (details: element 0)" in document.text
         details = snap.numbered.element_details("0", ("session", None, None, "surface", None))
         assert all(action["name"] in details for action in actions)
@@ -406,6 +406,6 @@ def test_localized_action_has_one_callable_english_key_on_the_original_element(n
     assert 'Actions: "AXShowMenu", "Delete"' in document.text
     assert "Target:" not in document.text
     rows, _ = snap.numbered.retained_bindings(scope, False)
-    assert rows[0]["action_aliases"] == {"Delete": raw}
+    assert rows[0]["action_aliases"] == {"AXShowMenu": "AXShowMenu", "Delete": raw}
     details = snap.numbered.element_details("0", scope)
     assert '"Delete"' in details and "Target:" not in details

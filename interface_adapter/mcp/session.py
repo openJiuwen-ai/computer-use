@@ -284,10 +284,24 @@ class ExecutionSession:
             deadline=loop.time() + self.timeout_ms / 1000,
         )
 
+        # A script can wait while a worker thread is inside a native call.
+        # Keep the script's allowance separate from every in-flight trace.
+        script_deadline = pending["deadline"]
+        wait_deadline = 0.0
+        command_deadlines = {}
+
         def stalled():
             self.reset(f"Execution exceeded {self.timeout_ms} ms without native command progress.")
 
+        def schedule():
+            deadline = min(script_deadline, min(command_deadlines.values(), default=script_deadline))
+            if pending["timer"] is not None:
+                pending["timer"].cancel()
+            pending["deadline"] = deadline
+            pending["timer"] = loop.call_at(deadline, stalled)
+
         def account_wait(seconds):
+            nonlocal script_deadline, wait_deadline
             # One bounded allowance per invocation. A sleep cannot impersonate
             # command progress or extend cleanup after the user presses Esc.
             if pending["userStopped"] or type(seconds) not in (int, float) or not 0 < seconds <= 60:
@@ -295,17 +309,23 @@ class ExecutionSession:
             extra = min(seconds, pending["waitAllowance"])
             if extra:
                 pending["waitAllowance"] -= extra
-                pending["deadline"] += extra
-                pending["timer"].cancel()
-                pending["timer"] = loop.call_at(pending["deadline"], stalled)
+                script_deadline += extra
+                wait_deadline = script_deadline
+                schedule()
 
-        def progress():
+        def progress(event=None):
+            nonlocal script_deadline
             if pending["userStopped"]:
                 return
-            if pending["timer"] is not None:
-                pending["timer"].cancel()
-            pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
-            pending["deadline"] = loop.time() + self.timeout_ms / 1000
+            deadline = loop.time() + self.timeout_ms / 1000
+            script_deadline = max(deadline, wait_deadline)
+            trace = event.get("traceId") if event is not None else None
+            if isinstance(trace, str):
+                if event["kind"] == "command_start":
+                    command_deadlines[trace] = deadline
+                else:
+                    command_deadlines.pop(trace, None)
+            schedule()
             try:
                 if on_progress is not None:
                     result = on_progress()
@@ -323,7 +343,7 @@ class ExecutionSession:
                 pending["cancel"].cancel()
 
         pending.update(progress=progress, cleanup=cleanup, account_wait=account_wait)
-        pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
+        schedule()
         self._pending = pending
         if signal is not None:
 
@@ -523,7 +543,7 @@ class ExecutionSession:
                 if isinstance(message, EncodedObservationDiagnostic):
                     self._journal.record_observation(message.header_json, message.result_json)
                     if self._pending is not None and message.event["executionId"] == self._pending["id"]:
-                        self._pending["progress"]()
+                        self._pending["progress"](message.event)
                     continue
                 if not isinstance(message, dict):
                     raise ValueError("Execution process returned invalid output.")
@@ -548,7 +568,7 @@ class ExecutionSession:
                         if pending is not None and message.get("executionId") == pending["id"]:
                             kind = event.get("kind")
                             if kind in ("command_start", "command_end"):
-                                pending["progress"]()
+                                pending["progress"](event)
                             elif kind == "script_wait":
                                 pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":

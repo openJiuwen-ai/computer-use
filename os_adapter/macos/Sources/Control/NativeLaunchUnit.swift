@@ -7,6 +7,9 @@ import AppKit
 @MainActor struct NativeLaunchUnit {
     let installation: NativeInstallation
     let discovery: ApplicationDiscovery
+    var openApplication: @MainActor (URL, NSWorkspace.OpenConfiguration) async throws -> NSRunningApplication = {
+        try await NSWorkspace.shared.openApplication(at: $0, configuration: $1)
+    }
 
     static func backgroundConfiguration() -> NSWorkspace.OpenConfiguration {
         let configuration = NSWorkspace.OpenConfiguration()
@@ -22,10 +25,7 @@ import AppKit
     ) {
         try check()
         try installation.validate()
-        let matches = NSWorkspace.shared.runningApplications.filter {
-            !$0.isTerminated
-                && $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path
-        }
+        let matches = discovery.runningInstances(of: installation)
         guard matches.count <= 1 else {
             throw DriverError(
                 "several running instances now match the selected installation", code: .ambiguousTarget,
@@ -44,14 +44,14 @@ import AppKit
             let activity = NativeInputActivity.begin(
                 device: .application, transport: .launch, mechanism: "NSWorkspace.openApplication")
             defer { activity?.returned() }
-            app = try await NSWorkspace.shared.openApplication(at: installation.url, configuration: configuration)
+            app = try await openApplication(installation.url, configuration)
             launched = true
         }
         opened(app)
         try await ApplicationDiscovery.waitForLaunchObservation(
             BackgroundTarget(app),
             presentationReady: { !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty },
-            installationReady: { try installation.confirmsLaunch(bundle: app.bundleURL, executable: app.executableURL) })
+            installationReady: { try discovery.confirmsLaunch(of: installation, for: app) })
         try check()
         guard let entry = discovery.nativeEntry(for: app) else {
             throw DriverError(

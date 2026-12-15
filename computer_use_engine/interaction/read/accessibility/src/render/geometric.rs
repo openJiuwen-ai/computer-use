@@ -210,7 +210,7 @@ impl<'a> WriterOptions<'a> {
                 let labels: Vec<_> = group
                     .actions
                     .iter()
-                    .map(|action| super::quoted(&action.label))
+                    .map(super::atoms::action_spelling)
                     .collect();
                 statements.push(format!(
                     "Secondary Actions [elements {}]: {}",
@@ -790,7 +790,7 @@ impl<'a> Writer<'a> {
                         {
                             continue;
                         }
-                        let label = super::quoted(&action.label);
+                        let label = super::atoms::action_spelling(action);
                         if let Some((_, labels)) = actions
                             .iter_mut()
                             .find(|(owner, _)| *owner == action.reference.as_str())

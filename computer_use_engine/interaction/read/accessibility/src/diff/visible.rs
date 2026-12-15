@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::signature::{hex, sha256};
+use super::signature::{hex, sequence, sha256};
 use crate::render::{RenderedPart, RenderedSnapshot};
 
 pub(crate) fn lines(snapshot: &RenderedSnapshot) -> Vec<&str> {
@@ -28,6 +28,18 @@ fn key(line: &str) -> String {
 
 pub(crate) fn capture(snapshot: &RenderedSnapshot) -> Vec<String> {
     lines(snapshot).into_iter().map(key).collect()
+}
+
+// Visible text already covers the English keys. Retain only a fingerprint of
+// the translations, so a new command behind the same key is observable too.
+fn action_signature(actions: &Value) -> String {
+    let keys = crate::action_keys::aliases(crate::action_keys::items(actions));
+    if keys.is_empty() { return String::new(); }
+    let mut bindings: Vec<_> = keys.into_iter().map(|(raw, label)| {
+        sequence(&[sha256(label.as_bytes()), sha256(raw.as_bytes())])
+    }).collect();
+    bindings.sort_unstable();
+    hex(sequence(&bindings))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,7 +201,7 @@ pub(crate) fn prepare(
                 reference: reference.clone(),
                 depth: indent,
                 parent: None,
-                signature: String::new(),
+                signature: node.field("actions").map(action_signature).unwrap_or_default(),
                 content: String::new(),
                 action_catalogue_complete: node
                     .field("actions")

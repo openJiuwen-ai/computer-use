@@ -417,8 +417,7 @@ pub(crate) fn retain_bindings<'a>(
                         && item.get("value").and_then(|value| value.get("ownership")).and_then(Value::as_str) == Some("outside")
                 });
         let action_aliases = native.get(token).and_then(|row| row.get("actions"))
-            .map(|catalogue| crate::action_keys::aliases(crate::action_keys::items(catalogue))
-                .into_iter().map(|(raw, key)| (key, raw)).collect()).unwrap_or_default();
+            .map(crate::action_keys::bindings).unwrap_or_default();
         elements.push(ElementBinding {
             reference,
             action_aliases,

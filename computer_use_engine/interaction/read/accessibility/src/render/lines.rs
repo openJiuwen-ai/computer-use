@@ -707,7 +707,7 @@ pub(crate) fn actions(
         {
             continue;
         }
-        let label = quoted(keys.get(name).map(String::as_str).unwrap_or(name));
+        let label = super::atoms::action_caption(keys.get(name).map(String::as_str).unwrap_or(name), action);
         pairs.push((name.to_owned(), label.clone()));
         if !labels.contains(&label) {
             labels.push(label);

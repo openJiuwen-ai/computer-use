@@ -1064,7 +1064,7 @@ class Runtime:
         def sleep(seconds):
             run = _runs.get()
             on_script_thread = run is not None and run.get("script_thread") == threading.get_ident()
-            if not on_script_thread or type(seconds) not in (int, float) or not 1 <= seconds <= 60:
+            if not on_script_thread or type(seconds) not in (int, float) or not 0 < seconds <= 60:
                 return time.sleep(seconds)
             self.diagnostic({"kind": "script_wait", "seconds": seconds})
             if run["cancellation"].cancelled.wait(seconds):

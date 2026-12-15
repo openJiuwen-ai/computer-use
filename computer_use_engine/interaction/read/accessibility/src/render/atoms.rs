@@ -1358,8 +1358,8 @@ pub(crate) struct AtomStyle<'a> {
     pub(crate) include_native_notes: bool,
 }
 
-fn standard_ax_command(action: &Action) -> bool {
-    matches!((action.name.as_str(), action.record.text("kind")),
+fn standard_ax_command(action: &Value) -> bool {
+    matches!((action.text("name").unwrap_or_default(), action.text("kind")),
         ("AXShowMenu", Some("show_menu")) | ("AXPress", Some("invoke"))
         | ("AXConfirm", Some("confirm")) | ("AXCancel", Some("cancel"))
         | ("AXRaise", Some("raise")) | ("AXIncrement", Some("increment"))
@@ -1367,8 +1367,18 @@ fn standard_ax_command(action: &Action) -> bool {
     )
 }
 
-fn action_spelling(action: &Action) -> String {
-    let mut text = quoted(&action.label);
+pub(super) fn action_caption(key: &str, record: &Value) -> String {
+    let label = quoted(key);
+    if standard_ax_command(record) { return label; }
+    let Some(description) = crate::action_keys::explanation(record, key) else { return label };
+    if let Some((end, _)) = description.char_indices().nth(80) {
+        return format!("{label} ({}… see details)", quoted(&description[..end]));
+    }
+    format!("{label} ({})", quoted(description))
+}
+
+pub(super) fn action_spelling(action: &Action) -> String {
+    let mut text = action_caption(&action.label, &action.record);
     if action.record.get("available").and_then(Value::as_bool) == Some(false) {
         text.push_str(" (unavailable)");
     }
@@ -1556,7 +1566,7 @@ pub(crate) fn atom_lines(atom: &Atom, style: &AtomStyle<'_>, atoms: &AtomPlan) -
     }
     for (owner, actions) in actions {
         let label = if owner == atom.reference {
-            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(a)) {
+            if atoms.captured_details && actions.iter().any(|a| standard_ax_command(&a.record)) {
                 "Actions".to_owned()
             } else {
                 "Secondary Actions".to_owned()

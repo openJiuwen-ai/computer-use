@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from copy import deepcopy
 from importlib.resources import files
 from itertools import chain
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import computer_use as sdk
@@ -146,8 +145,9 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
 def test_mcp_preloaded_namespace():
     # Exercise the real namespace builder without starting the worker or opening a driver.
     handle = object()
-    host = SimpleNamespace(computer_factory=lambda: handle, print=print, print_image=object())
-    scope = Runtime.namespace(host)
+    host = object.__new__(Runtime)
+    host.computer_factory = lambda: handle
+    scope = host.namespace()
     assert {name: value for name, value in scope.items() if not name.startswith("__")} == {
         "computer": handle,
         "ClickOption": sdk.ClickOption,
