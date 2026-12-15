@@ -2,9 +2,19 @@
 
 `tests/regression/` 包含原生协议回放、读写行为矩阵、MCP 和 Agent 交付、平台模拟与打包测试。测试代码、夹具和 SDK 一起维护。适用于同一个契约的快速 UT 仍放在 `tests/unit_tests/`。
 
-## 运行
+## 流水线单元测试
 
-从仓库根目录执行。直接运行 `pytest` 或显式指定 `tests/unit_tests` 均只收集 UT。回归任务显式传入自己的收集范围。
+从仓库根目录执行以下命令，安装依赖和运行单测一步完成。可在命令末尾追加 `-k`、`--cov` 等 pytest 参数。
+
+```sh
+uv run --no-project tests/run_unit_tests.py
+```
+
+入口在临时环境中安装可编辑的 SDK 和 `test`、`build` 依赖组，报告写入 `outputs/unit_test_report.html`。省略 `--no-project` 或提前执行 `uv sync` 都会让 uv 检查项目锁文件。首次生成锁文件时，uv 会解析所有可选依赖，包括 Agent 间接引入的 `caio`。
+
+## 包含 Agent 的单测与回归测试
+
+上面的单测环境会按 `tests/unit_tests/agent/conftest.py` 跳过依赖 openJiuwen 的用例。需要覆盖 Agent 时，使用 Python 3.11–3.13，按以下方式准备环境并选择测试范围。直接运行 `pytest` 只收集单测，回归测试需要显式指定目录。
 
 ```sh
 uv sync --no-default-groups --group test --group build --extra agent

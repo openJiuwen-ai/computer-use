@@ -46,7 +46,7 @@ SDK 保持单一执行主干，接入层复用能力。Pipeline 显式组合，P
 ## 开发与验证
 
 - `uv run --no-dev computer-use-build`：构建或准备本机驱动。
-- `uv run pytest tests/unit_tests`：运行 Python 单元测试。
+- `uv run --no-project tests/run_unit_tests.py`：在独立环境中运行流水线单测。包含 Agent 的完整测试见 [回归测试说明](tests/regression/README.md)。
 - `uv run ruff check .`：静态检查；格式遵循 Ruff 配置，行宽 120。
 
 **修复必须附带最小回归测试。** 对于已发现的问题，修复时必须同步构建能复现原问题的最小回归测试，确认修复前失败、修复后通过，以固定修复后的预期行为并防止问题再次出现。
