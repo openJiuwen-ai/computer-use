@@ -363,10 +363,11 @@ Add another MCP connector; the command is unchanged except for `--desktop isolat
 }
 ```
 
-The client still sees `computer_use` and `computer_use_reset`. A preview appears in the lower-right
-corner by default; use `--isolated-preview hidden`, `--isolated-topmost`, and
-`--isolated-size 1872x1248` to change it. A second child session does not connect, so do not run
-parallel isolated tasks through child sessions; use one virtual machine per parallel task.
+The client still sees `computer_use` and `computer_use_reset`. A resizable preview window appears by
+default (about 960px client width; maximize for a sharper view). Use `--isolated-preview hidden`,
+`--isolated-topmost`, `--isolated-preview-width 1280`, and `--isolated-size 1872x1248` to change it.
+A second child session does not connect, so do not run parallel isolated tasks through child
+sessions; use one virtual machine per parallel task.
 
 ### 5.3 Boundaries
 

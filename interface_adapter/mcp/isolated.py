@@ -582,6 +582,7 @@ class ChildSession:
         preview=True,
         topmost=False,
         preview_slot=0,
+        preview_width=960,
         timeout=READY_TIMEOUT_SECONDS,
     ):
         self.credential = credential
@@ -594,6 +595,7 @@ class ChildSession:
         self.preview = preview
         self.topmost = topmost
         self.preview_slot = preview_slot
+        self.preview_width = max(320, int(preview_width))
         self.timeout = timeout
         self.log = self.root / "creator.log"
         self._process = None
@@ -614,6 +616,7 @@ class ChildSession:
             CUA_CHILD_PREVIEW="visible" if self.preview else "hidden",
             CUA_CHILD_TOPMOST="1" if self.topmost else "0",
             CUA_CHILD_PREVIEW_SLOT=str(self.preview_slot),
+            CUA_CHILD_PREVIEW_WIDTH=str(self.preview_width),
             CUA_CHILD_LOG=str(self.log),
             CUA_CHILD_OWNER_PID=str(os.getpid()),
         )
@@ -682,7 +685,15 @@ class ChildSession:
                 subprocess.run([logoff, str(session_id)], check=False, capture_output=True)
 
 
-def run_isolated(*, preview=True, size=DEFAULT_SIZE, topmost=False, worker_args=(), timeout=READY_TIMEOUT_SECONDS):
+def run_isolated(
+    *,
+    preview=True,
+    size=DEFAULT_SIZE,
+    topmost=False,
+    preview_width=960,
+    worker_args=(),
+    timeout=READY_TIMEOUT_SECONDS,
+):
     """Create the child session, then relay MCP stdio to the worker inside it."""
     if os.name != "nt":
         raise RuntimeError("The isolated desktop is only available on Windows.")
@@ -731,6 +742,7 @@ def run_isolated(*, preview=True, size=DEFAULT_SIZE, topmost=False, worker_args=
                 preview=preview,
                 topmost=topmost,
                 preview_slot=preview_slot,
+                preview_width=preview_width,
                 timeout=timeout,
             )
 

@@ -278,6 +278,12 @@ def cli(argv=None):
         help="Keep the isolated preview above other windows.",
     )
     isolated.add_argument(
+        "--isolated-preview-width",
+        type=int,
+        default=960,
+        help="Client width in pixels for the main-desktop preview window (default: %(default)s).",
+    )
+    isolated.add_argument(
         "--isolated-timeout",
         type=int,
         default=120,
@@ -293,6 +299,8 @@ def cli(argv=None):
             parser.error("--isolated-size must look like 1872x1248")
         if width < 320 or height < 240:
             parser.error("--isolated-size must be at least 320x240")
+        if args.isolated_preview_width < 320:
+            parser.error("--isolated-preview-width must be at least 320")
         if args.isolated_timeout < 10:
             parser.error("--isolated-timeout must be at least 10 seconds")
         worker_args = [
@@ -305,6 +313,7 @@ def cli(argv=None):
                 preview=args.isolated_preview == "visible",
                 size=(width, height),
                 topmost=args.isolated_topmost,
+                preview_width=args.isolated_preview_width,
                 worker_args=tuple(worker_args),
                 timeout=args.isolated_timeout,
             )

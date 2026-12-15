@@ -47,6 +47,10 @@ namespace ComputerUse.ChildSession
         internal static int Height;
         internal static int OwnerPid;
         internal static int PreviewSlot;
+        // Preview window client width in pixels. The isolated desktop itself stays
+        // at Width×Height; this only controls how large the main-desktop monitor is.
+        // 520 made text soft; 960 is a clearer default while still fitting typical screens.
+        internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
 
@@ -60,6 +64,7 @@ namespace ComputerUse.ChildSession
             Height = ParseInt("CUA_CHILD_HEIGHT", 1248);
             OwnerPid = ParseInt("CUA_CHILD_OWNER_PID", 0);
             PreviewSlot = ParseInt("CUA_CHILD_PREVIEW_SLOT", 0) % 4;
+            PreviewWidth = Math.Max(320, ParseInt("CUA_CHILD_PREVIEW_WIDTH", 960));
             PreviewVisible = !string.Equals(
                 Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW"), "hidden", StringComparison.OrdinalIgnoreCase);
             TopMost = Environment.GetEnvironmentVariable("CUA_CHILD_TOPMOST") == "1";
@@ -124,6 +129,7 @@ namespace ComputerUse.ChildSession
                 "creator start user=" + HostSettings.Account
                 + " size=" + HostSettings.Width + "x" + HostSettings.Height
                 + " preview=" + HostSettings.PreviewVisible
+                + " preview_width=" + HostSettings.PreviewWidth
                 + " start=" + HostSettings.StartProgram);
 
             form.Show();
@@ -342,11 +348,20 @@ namespace ComputerUse.ChildSession
                 Opacity = 0;
                 return;
             }
-            const int previewWidth = 520;
-            var previewHeight = previewWidth * HostSettings.Height / HostSettings.Width;
             var work = Screen.PrimaryScreen.WorkingArea;
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
+            // Cap to the working area so a large CUA_CHILD_PREVIEW_WIDTH still fits.
+            var previewWidth = Math.Min(HostSettings.PreviewWidth, Math.Max(320, work.Width - 48));
+            var previewHeight = Math.Max(240, previewWidth * HostSettings.Height / HostSettings.Width);
+            if (previewHeight > work.Height - 48)
+            {
+                previewHeight = Math.Max(240, work.Height - 48);
+                previewWidth = Math.Max(320, previewHeight * HostSettings.Width / HostSettings.Height);
+            }
+            // Sizable + maximize: RDP surface is Dock.Fill, so enlarging scales the
+            // same session framebuffer instead of staying stuck at a soft 520px strip.
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimumSize = new Size(360, 280);
             ClientSize = new Size(previewWidth, previewHeight);
             var left = work.Right - previewWidth - 24 - HostSettings.PreviewSlot * (previewWidth + 16);
             if (left < work.Left)

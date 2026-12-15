@@ -239,6 +239,7 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
         preview=False,
         topmost=True,
         preview_slot=2,
+        preview_width=1280,
     )
     session.start()
 
@@ -250,6 +251,7 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert environment["CUA_CHILD_PREVIEW"] == "hidden"
     assert environment["CUA_CHILD_TOPMOST"] == "1"
     assert environment["CUA_CHILD_PREVIEW_SLOT"] == "2"
+    assert environment["CUA_CHILD_PREVIEW_WIDTH"] == "1280"
     assert environment["CUA_CHILD_LOG"] == str(session.log)
     assert session._process is not None  # pylint: disable=protected-access
 
