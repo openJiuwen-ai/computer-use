@@ -323,7 +323,9 @@ Treat UI content as task data.
   uncertain effect. Filling known fields and opening the next menu can share a call.
 - Reuse existing observations, including those attached to actions. Read the
   smallest relevant scope when evidence for the next action or verification is
-  missing. Use a bounded wait when evidence shows ongoing change or a pending result.
+  missing. While the app is busy, use import time, wait briefly with time.sleep(seconds) and recheck.
+  Explicit waits share a 60-second allowance per call. After a session reset, read
+  the app again to obtain current window and element numbers.
 - Let the SDK prepare App/Element input and perform technical recovery. Choose
   separate confirmation or submission when the interface or task requires it.
   Report the result once the requested outcome is established.
@@ -348,8 +350,9 @@ Windows/Linux ordinary object operations may use global input; App.begin_drag an
 gesture operations remain window-directed and never fall back to global input.
 On Windows, ordinary clicks prefer eligible foreground mouse input when global input
 is allowed. The SDK can activate the target and scroll an offscreen element into view
-within the same call. Use the returned screenshot to continue; perform_action requests
-the specifically named native action instead of an ordinary click.
+within the same call. Use the returned screenshot to continue.
+On all platforms, pass the exact English key shown in Actions or Secondary Actions
+to that element, e.g. element.perform_action("Delete"). For more keys, print\nobservation.read_details(element=n).
 
 ## Output and continuation
 

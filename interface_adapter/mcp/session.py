@@ -280,11 +280,24 @@ class ExecutionSession:
             cancel=None,
             sent=False,
             userStopped=False,
+            waitAllowance=60.0,
             deadline=loop.time() + self.timeout_ms / 1000,
         )
 
         def stalled():
             self.reset(f"Execution exceeded {self.timeout_ms} ms without native command progress.")
+
+        def account_wait(seconds):
+            # One bounded allowance per invocation. A sleep cannot impersonate
+            # command progress or extend cleanup after the user presses Esc.
+            if pending["userStopped"] or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return
+            extra = min(seconds, pending["waitAllowance"])
+            if extra:
+                pending["waitAllowance"] -= extra
+                pending["deadline"] += extra
+                pending["timer"].cancel()
+                pending["timer"] = loop.call_at(pending["deadline"], stalled)
 
         def progress():
             if pending["userStopped"]:
@@ -309,7 +322,7 @@ class ExecutionSession:
             if pending["cancel"] is not None:
                 pending["cancel"].cancel()
 
-        pending.update(progress=progress, cleanup=cleanup)
+        pending.update(progress=progress, cleanup=cleanup, account_wait=account_wait)
         pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
         self._pending = pending
         if signal is not None:
@@ -536,6 +549,8 @@ class ExecutionSession:
                             kind = event.get("kind")
                             if kind in ("command_start", "command_end"):
                                 pending["progress"]()
+                            elif kind == "script_wait":
+                                pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":
                                 pending["experienceCalls"][event["index"]] = event["call"]
                             elif (

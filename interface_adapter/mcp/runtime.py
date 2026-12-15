@@ -15,6 +15,9 @@ import os
 import pprint
 import signal
 import sys
+import threading
+import time
+import types
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import replace
@@ -1052,6 +1055,31 @@ class Runtime:
         self.send(result)
         return result
 
+    def script_builtins(self):
+        """Account only for explicit waits on the script thread.
+
+        Imports by SDK modules, the driver and other threads retain the
+        interpreter's time module and ordinary stall deadlines.
+        """
+        def sleep(seconds):
+            run = _runs.get()
+            on_script_thread = run is not None and run.get("script_thread") == threading.get_ident()
+            if not on_script_thread or type(seconds) not in (int, float) or not 1 <= seconds <= 60:
+                return time.sleep(seconds)
+            self.diagnostic({"kind": "script_wait", "seconds": seconds})
+            if run["cancellation"].cancelled.wait(seconds):
+                raise _ExecutionCancelled("Tool execution cancelled during a wait.")
+            return None
+
+        script_time = types.ModuleType("time")
+        vars(script_time).update(vars(time), sleep=sleep)
+
+        def import_module(name, *args, **kwargs):
+            module = builtins.__import__(name, *args, **kwargs)
+            return script_time if module is time else module
+
+        return {**vars(builtins), "__import__": import_module}
+
     def namespace(self):
         if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
             library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
@@ -1060,7 +1088,7 @@ class Runtime:
             computer = self.computer_factory()
         namespace = dict(
             __name__="__computer_use__",
-            __builtins__=builtins,
+            __builtins__=self.script_builtins(),
             computer=computer,
             print=self.print,
             print_image=self.print_image,
@@ -1114,6 +1142,7 @@ class Runtime:
         ):
             sys.settrace(trace)
             try:
+                run["script_thread"] = threading.get_ident()
                 run["evaluationStarted"] = True
                 exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
             except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary
