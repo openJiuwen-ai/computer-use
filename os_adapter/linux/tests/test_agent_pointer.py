@@ -71,6 +71,18 @@ def test_opt_out_never_starts_the_renderer(monkeypatch):
     assert desktop.activity is None
 
 
+@pytest.mark.parametrize(("registration", "parent"), [(-1, 41), (0, 42)])
+def test_renderer_returns_without_opening_x11_when_parent_cannot_be_bound(monkeypatch, registration, parent):
+    import ctypes
+
+    kernel = SimpleNamespace(prctl=Mock(return_value=registration))
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: kernel)
+    monkeypatch.setattr(pointer, "os", SimpleNamespace(getppid=lambda: parent))
+    monkeypatch.setitem(sys.modules, "computer_use_linux.agent_pointer.x11", None)
+    assert not pointer.bind_parent(41)
+    assert pointer.main(parent=41) is None
+
+
 def test_held_progress_preserves_press_time_and_ends_once():
     data = publisher.Notices()
     state = ("held", "holding", 50, 60, None)

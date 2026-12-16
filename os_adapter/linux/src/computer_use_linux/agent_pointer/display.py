@@ -69,11 +69,13 @@ def bind_parent(parent):
     import ctypes
     import signal
 
-    if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
-        raise SystemExit
+    return ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == parent
 
 
-def main():
+def main(parent=None):
+    if parent is not None and not bind_parent(parent):
+        return
+
     from .x11 import Overlay
 
     state = Display()

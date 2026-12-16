@@ -161,9 +161,7 @@ def launch():
     # Reuse exactly the installed payload even under the bundled driver's python -I.
     bootstrap = (
         "import sys; sys.path.insert(0,sys.argv.pop(1)); "
-        "from computer_use_linux.agent_pointer.display import bind_parent; "
-        "bind_parent(int(sys.argv.pop(1))); "
-        "from computer_use_linux.agent_pointer.display import main; main()"
+        "from computer_use_linux.agent_pointer.display import main; main(parent=int(sys.argv.pop(1)))"
     )
     process = subprocess.Popen(
         [sys.executable, "-I", "-c", bootstrap, str(Path(__file__).resolve().parents[2]), str(os.getpid())],
