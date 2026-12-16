@@ -72,7 +72,7 @@ import Foundation
         let group = Int64.random(in: 1...Int64(Int16.max))
         let releaseDesktop: () -> Void
         let post: (CGEvent) -> Void
-        let onEnded: (CGPoint) -> Void
+        let activity = NativePointerActivity.current
         let validateOwner: () throws -> Void
         let makeEvent: ((CGEventType, CGPoint, CGEventSource) throws -> CGEvent)?
         let windowID: UInt32?
@@ -84,7 +84,7 @@ import Foundation
 
         init(request: Request, scope: Scope, source: CGEventSource, releaseDesktop: @escaping () -> Void,
              post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
-             onEnded: @escaping (CGPoint) -> Void, validateOwner: @escaping () throws -> Void,
+             validateOwner: @escaping () throws -> Void,
              makeEvent: ((CGEventType, CGPoint, CGEventSource) throws -> CGEvent)?, windowID: UInt32?,
              releaseEvent: ((CGEvent, () -> Void) -> Bool)?, deadlineRelease: (@Sendable (CGEvent) -> Bool)?) {
             id = request.id
@@ -95,7 +95,6 @@ import Foundation
             timeout = Double(request.timeoutMs!) / 1000
             self.releaseDesktop = releaseDesktop
             self.post = post
-            self.onEnded = onEnded
             self.validateOwner = validateOwner
             self.makeEvent = makeEvent
             self.windowID = windowID
@@ -175,7 +174,7 @@ import Foundation
     func begin(parameters: [String: Any], source: CGEventSource, takeDesktop: () throws -> (() -> Void),
                check: () throws -> Void, onDispatch: () throws -> Void,
                post: @escaping (CGEvent) -> Void, postRelease: @escaping @Sendable (CGEvent) -> Void,
-               onEnded: @escaping (CGPoint) -> Void = { _ in }, onPosted: () -> Void,
+               onPosted: () -> Void,
                scope: Scope = .global, validateOwner: @escaping () throws -> Void = {},
                makeEvent: ((CGEventType, CGPoint, CGEventSource) throws -> CGEvent)? = nil,
                windowID: UInt32? = nil, releaseEvent: ((CGEvent, () -> Void) -> Bool)? = nil,
@@ -187,7 +186,7 @@ import Foundation
         // lease or posting any input. Allocation failure has no desktop effect.
         var releaseDesktop: (() -> Void)?
         let value = Held(request: request, scope: scope, source: source, releaseDesktop: { releaseDesktop?() },
-                         post: post, postRelease: postRelease, onEnded: onEnded,
+                         post: post, postRelease: postRelease,
                          validateOwner: validateOwner, makeEvent: makeEvent, windowID: windowID,
                          releaseEvent: releaseEvent, deadlineRelease: deadlineRelease)
         let move = try value.event(.mouseMoved, at: value.point)
@@ -211,6 +210,7 @@ import Foundation
                 }
             }
             onPosted()
+            value.activity?.heldEvent(.leftMouseDown, at: value.point)
             try await Task.sleep(for: .milliseconds(12))
             try checkHeld(value, check: check)
             try value.pair.send(tracking, post: post)
@@ -261,6 +261,7 @@ import Foundation
                 try value.pair.send(event, post: value.post)
                 value.point = point
                 onPosted()
+                value.activity?.heldEvent(.leftMouseDragged, at: point)
             }
         } catch {
             await finish(value, reason: Task.isCancelled ? .cancelled : .operationFailed)
@@ -322,7 +323,6 @@ import Foundation
         } else {
             released = value.pair.release(post: { event in onRelease?(); value.post(event) }, reason: reason)
         }
-        value.onEnded(value.point)
         ending = Task { @MainActor [weak self] in
             await value.pair.settle()
             value.releaseDesktop()
@@ -330,6 +330,7 @@ import Foundation
             self.lastEnded = (value.id, value.scope, value.pair)
             self.held = nil
             self.ending = nil
+            value.activity?.ended(at: value.point, dispatch: value.pair.snapshot().releaseDispatch)
         }
         return released
     }

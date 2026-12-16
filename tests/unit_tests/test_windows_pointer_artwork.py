@@ -99,6 +99,9 @@ def test_bounded_publisher_text_cues_and_all_scales(tmp_path, monkeypatch):
             *sorted((source / "AgentPointer").glob("*.cs")),
             source / "Preview/DesktopDecorationWindow.cs",
             source / "Contracts/Wire.cs",
+            source / "Contracts/NativeActivity.cs",
+            source / "Contracts/NativeExecutionHealth.cs",
+            source / "Runtime/NativeChildProcess.cs",
         ],
         resources=[assets / "roles.json", *sorted((assets / "glyphs").glob("*.png"))],
     )

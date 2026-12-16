@@ -28,6 +28,7 @@ pytestmark = pytest.mark.skipif(
 def x11_desktop(monkeypatch):
     monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
+    from computer_use_linux.__main__ import start_display
     from computer_use_linux.control.native_drag_session import NativeHeldDrag
     from computer_use_linux.system.x11 import X11
     from Xlib import X, display
@@ -49,6 +50,8 @@ def x11_desktop(monkeypatch):
     window.map()
     observer.sync()
     native = X11(lambda _xid: None, allow_global_input=True)
+    assert native.activity is None
+    start_display(native)
     manager = NativeHeldDrag(SimpleNamespace(desktop=native))
     yield SimpleNamespace(x=X, observer=observer, window=window, native=native, manager=manager)
     manager.close()
@@ -81,12 +84,18 @@ def events(desktop):
     return output
 
 
-def overlay(native):
+def test_unrelated_window_with_same_class_is_still_discoverable(desktop):
+    desktop.window.set_wm_class("computer-use", "AgentPointer")
+    desktop.observer.sync()
+    assert desktop.window.id in {item.key for item in desktop.native.windows()}
+
+
+def overlay(native, parent=None):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         for w in native.root.query_tree().children:
             if (
-                w.get_wm_class() == ("computer-use", "AgentPointer")
+                w.get_wm_class() == (f"computer-use-{parent or os.getpid()}", "AgentPointer")
                 and w.get_attributes().map_state == native.xlib.IsViewable
             ):
                 return w
@@ -153,9 +162,7 @@ def test_agent_pointer_is_inert_and_withdraws_on_desktop_read(desktop, recorded)
     assert received == [3, 3, 1]
     # Only the test observer can wait for the asynchronous decoration. The first
     # frame can still contain it. The production capture never waits or retries.
-    from computer_use_linux.agent_pointer import published
-
-    published(native.agent_pointer, "begin", {"mode": "read", "target": {}}, {})
+    native.activity.completed("begin", {"mode": "read", "target": {}}, {}, None)
     deadline = time.monotonic() + 1
     while True:
         after, _ = native.capture(None, "test", request())
@@ -185,13 +192,19 @@ def test_missing_display_dependencies_do_not_change_click_delivery(desktop, monk
 
 
 def test_throwing_ui_sink_cannot_abort_a_click_or_release(desktop, monkeypatch):
-    def offline(_event):
+    from computer_use_linux.agent_pointer.publisher import Notices
+
+    called = threading.Event()
+
+    def offline(_self, _event):
+        called.set()
         raise RuntimeError("display failed")
 
     native, x = desktop.native, desktop.x
     with monkeypatch.context() as patch:
-        patch.setattr(native.agent_pointer, "append", offline)
+        patch.setattr(Notices, "notice", offline)
         native.pointer_sequence("click", ((160, 140),), request(), count=2)
+        assert called.wait(1)
         native.pointer_sequence("drag", ((165, 145), (200, 140)), request())
         identifier = str(uuid.uuid4())
         desktop.manager.execute(command("drag_begin", identifier), request())
@@ -216,16 +229,28 @@ def test_stalled_renderer_and_full_queue_never_gate_input_or_capture(desktop, mo
 
     monkeypatch.setattr(publisher, "launch", track)
     native, x = desktop.native, desktop.x
+    before, _ = native.capture(None, "test", request(), max_dimension=256)
     native.pointer_sequence("click", ((160, 140),), request())
     overlay(native)
     process = launched[0]
     process.send_signal(signal.SIGSTOP)
     try:
+        _, status = os.waitpid(process.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        # Check capture before a full pipe can cause the subscriber to retire
+        # the suspended process. X11 may still composite the previous image.
+        native.activity.post("read", None)
+        image, _ = native.capture(None, "test", request(), max_dimension=256)
+        assert image["png"] and (image["width"], image["height"]) == (before["width"], before["height"])
+        assert process.poll() is None
         for i in range(5000):
-            native.agent_pointer.append(("show", (100 + i % 25, 90), "click"))
+            native.activity.post("click", 100 + i % 25, 90, "left", 1, None)
         native.require_hit(SimpleNamespace(window=SimpleNamespace(key=desktop.window.id)), (165, 145))
         native.pointer_sequence("click", ((165, 145),), request())
+        assert process.poll() is None
         native.pointer_sequence("drag", ((165, 145), (200, 140)), request())
+        # Repeat under back pressure, then verify automatic button release.
+        native.activity.post("read", None)
         image, _ = native.capture(None, "test", request(), max_dimension=256)
         assert image["png"]
         identifier = str(uuid.uuid4())
@@ -415,7 +440,7 @@ def test_protocol_input_and_first_desktop_frame(desktop):
         original = capture()
         point = (160, 140)
         action("click", x=point[0], y=point[1])
-        window = overlay(desktop.native)
+        window = overlay(desktop.native, process.pid)
         assert [e.detail for e in events(desktop) if e.type == x.ButtonPress] == [1]
         action("insert", text="sample")
         deadline = time.monotonic() + 1
@@ -431,6 +456,13 @@ def test_protocol_input_and_first_desktop_frame(desktop):
         typed = "".join(XK.keysym_to_string(d.keycode_to_keysym(e.detail, 0)) for e in keys if e.type == x.KeyPress)
         assert typed == "sample" and len(keys) == 12
         assert d.get_input_focus().focus == desktop.window
+        # An X server may return the preceding frame immediately after a hide.
+        # Only the test waits for the compositor, never the production capture.
+        assert capture()
+        deadline = time.monotonic() + 2
+        while window.get_attributes().map_state == x.IsViewable and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert window.get_attributes().map_state != x.IsViewable
         assert capture() == original
     finally:
         process.stdin.close()

@@ -43,16 +43,12 @@ import CoreGraphics
                 parameters: operation.request.parameters, source: Input.source(),
                 takeDesktop: { let lease = try operation.takeDesktopLease(); return { lease.release() } },
                 check: check, onDispatch: dispatched,
-                post: { [pointer = AgentPointer.current] event in
+                post: { event in
                     let effect = NativeInputActivity.begin(
                         device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                     event.post(tap: .cghidEventTap)
                     effect?.returned()
-                    pointer?.heldEvent(event.type, at: event.location, window: nil)
                 }, postRelease: { event in event.post(tap: .cghidEventTap) },
-                onEnded: { [pointer = AgentPointer.current] point in
-                    pointer?.ended(at: point, window: nil)
-                },
                 onPosted: posted)
         case "drag_move":
             try await drags.move(
@@ -104,11 +100,8 @@ import CoreGraphics
                     device: .mouse, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
                 event.post(tap: .cghidEventTap)
                 effect?.returned()
-                AgentPointer.current?.move(
-                    to: point, window: nil,
-                    pulse: request.kind == .click
-                        && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type),
-                    count: request.count, dragging: request.kind == .drag ? event.type != .leftMouseUp : nil)
+                NativePointerActivity.current?.posted(
+                    event.type, at: point, window: nil, kind: request.kind, count: request.count)
             }
         case "key", "insert", "paste":
             let keyboardDispatch: NativeUnitBoundary.Dispatch = { checkEndpoint in

@@ -198,14 +198,6 @@ class Server:
             ctx.pump = self.backend.pump
             result = self.native.perform(raw["method"], raw["params"], ctx)
             reply = dict(result=result)
-            try:
-                notices = getattr(getattr(self.backend, "desktop", None), "agent_pointer", None)
-                if notices is not None:
-                    from computer_use_linux.agent_pointer import published
-
-                    published(notices, raw["method"], raw["params"], result)
-            except Exception:  # noqa: BLE001, S110 - UI telemetry cannot change the completed reply
-                pass
         except Failure as error:
             if error.target == "desktop":
                 error.target = ctx.target
@@ -234,3 +226,10 @@ class Server:
             self.write(stored)
         else:
             self.reply(identifier, **reply)
+        if accepted and isinstance(result, dict):
+            try:
+                activity = getattr(getattr(self.backend, "desktop", None), "activity", None)
+                if activity is not None:
+                    activity.completed(raw["method"], raw["params"], result, stored if encoded_observation else None)
+            except Exception:  # noqa: BLE001, S110 - a malformed optional fact must not terminate the session
+                pass

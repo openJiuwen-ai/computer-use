@@ -34,6 +34,9 @@ class Display:
             self.hidden, self.latest = True, None
         elif kind == "hide":
             self.hidden = True
+            # A late finish after a desktop read must not replay an old pulse.
+            if self.latest and self.latest.kind not in ("press", "drag"):
+                self.latest = None
         elif kind == "finish":
             self.hidden = self.latest is None
             if self.latest and self.latest.active:
@@ -58,6 +61,16 @@ class Display:
                 physical,
                 kind == "begin",
             )
+
+
+def bind_parent(parent):
+    # Linux PR_SET_PDEATHSIG also covers a stopped renderer and a killed driver.
+    # Check the parent again to cover its death between spawn and prctl.
+    import ctypes
+    import signal
+
+    if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+        raise SystemExit
 
 
 def main():

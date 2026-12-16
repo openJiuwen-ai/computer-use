@@ -104,7 +104,7 @@ For DeepAgent, install with `--extra agent` instead of `--extra mcp`, then [conf
 
 ComputerUseEngine and MCP support standard CPython 3.11–3.15; DeepAgent supports 3.11–3.13. The Linux driver also needs a system Python 3.11+ that can load PyGObject. Debian 13's AT-SPI has been verified; Debian 12's version can time out during app enumeration. Prebuilt wheels must match the operating system, architecture, and applicable glibc requirements. See the [platform build guides](docs/build-from-source.en.md).
 
-On macOS, Windows and Linux X11, a softly lit paper plane marks the agent’s actions. Clicks, holds, drags and scrolling have distinct cues. Text entry can show an I-beam. The driver never waits for the separate display process, and the system cursor stays unchanged. Set `COMPUTER_USE_POINTER=0` before starting the driver to hide the marker. See [pointer states and platform limits (Chinese)](docs/agent-pointer.md) and [Linux display dependencies](docs/build-from-source/linux.en.md).
+On macOS, Windows and Linux X11, a softly lit paper plane marks the agent’s actions. Clicks, holds, drags and scrolling have distinct cues. Text entry can show an I-beam. The driver never waits for the separate display process, and the system cursor stays unchanged. Windows hides the marker if capture exclusion cannot be verified. On X11 the marker hides asynchronously and may appear in a desktop screenshot. Set `COMPUTER_USE_POINTER=0` before starting the driver to hide the marker. See [pointer states and platform limits (Chinese)](docs/agent-pointer.md) and [Linux display dependencies](docs/build-from-source/linux.en.md).
 
 </details>
 

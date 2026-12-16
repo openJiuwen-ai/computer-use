@@ -43,7 +43,7 @@ namespace ComputerUse.Windows
         readonly bool globalInputAllowed;
         readonly NativeDragSession heldDrag;
         readonly NativeDragBridge heldBridge;
-        readonly AgentPointer pointer;
+        readonly NativeMailbox<NativeActivity> activity;
         INativeWorkerProcess child;
         readonly Func<INativeWorkerProcess> createChild;
         public string WorkerRetirementReason { get; private set; }
@@ -68,14 +68,15 @@ namespace ComputerUse.Windows
                 return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1" }).ToArray();
             }
         }
-        internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
+        internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null,
+                                       NativeMailbox<NativeActivity> activity = null)
         {
             this.session = session;
             this.globalInputAllowed = globalInputAllowed;
             heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
                 CreateAppDragInput);
-            pointer = new AgentPointer(session);
-            heldDrag.Display = pointer.Held;
+            this.activity = activity;
+            heldDrag.Activity = activity;
             heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
             try
@@ -86,7 +87,6 @@ namespace ComputerUse.Windows
             {
                 heldBridge.Dispose();
                 heldDrag.Dispose();
-                pointer.Dispose();
                 throw;
             }
         }
@@ -143,11 +143,12 @@ namespace ComputerUse.Windows
             {
                 child.Send(Wire.Obj("session", session, "heldPipe", heldBridge.Name, "windows", windows.Values.ToArray(),
                                     "captures", captures.Checkpoints(CaptureScopeRetained)));
-                var ready = Receive(request, Wire.Now + 5000);
+                string ignored;
+                var ready = Receive(request, Wire.Now + 5000, out ignored);
                 if (!ready.ContainsKey("ready") || !Equals(ready["ready"], true))
                     throw new InvalidOperationException("native worker bootstrap failed");
                 child.Send(Wire.Obj("version", 6, "id", 0, "method", "hello", "params", Wire.Obj("globalInputAllowed", globalInputAllowed)));
-                var hello = Receive(request, Wire.Now + 5000);
+                var hello = Receive(request, Wire.Now + 5000, out ignored);
                 var result = Wire.Object(hello["result"]);
                 if (!Equals(result["globalInputAllowed"], globalInputAllowed))
                     throw new Failure("invalid_request", "native worker input permission differs from this session");
@@ -181,7 +182,7 @@ namespace ComputerUse.Windows
             captures.Retain(capture);
         }
 
-        Dictionary<string, object> Receive(Request request, double limit)
+        Dictionary<string, object> Receive(Request request, double limit, out string line)
         {
             while (true)
             {
@@ -189,7 +190,7 @@ namespace ComputerUse.Windows
                 if (Wire.Now >= limit)
                     throw new Failure("observation_unavailable",
                                       "native provider did not return within the isolated read budget");
-                string line = child.Poll(20);
+                line = child.Poll(20);
                 if (line != null)
                 {
                     return Wire.Object(Wire.Serializer().DeserializeObject(line));
@@ -282,13 +283,7 @@ namespace ComputerUse.Windows
             retiredOperation = operation;
             retiredCleanup = "failed";
             bool stopped = StopOwnedWorker();
-            try
-            {
-                pointer.End(false);
-            }
-            catch
-            {
-            }
+            if (activity != null) activity.Post(new NativeActivity { Kind = "failed" });
             object raw;
             if (response.TryGetValue("result", out raw))
             {
@@ -341,16 +336,8 @@ namespace ComputerUse.Windows
                 }
                 catch
                 {
-                    try
-                    {
-                        if (writing || method == "begin")
-                            pointer.Cancel();
-                        if (retired || child == null)
-                            pointer.End(false);
-                    }
-                    catch
-                    {
-                    }
+                    if (activity != null && (writing || method == "begin"))
+                        activity.Post(new NativeActivity { Kind = retired || child == null ? "failed" : "cancel" });
 
                     throw;
                 }
@@ -392,6 +379,7 @@ namespace ComputerUse.Windows
             child.Send(Wire.Obj("version", 6, "session", session, "id", id, "method", method, "params", parameters,
                                 "timeoutMs", Math.Max(1, Math.Min(120000, (int)(request.Deadline - Wire.Now)))));
             Dictionary<string, object> response;
+            string line;
             int cleanupGraceMs = 750;
             try
             {
@@ -400,7 +388,7 @@ namespace ComputerUse.Windows
                 try
                 {
                     response = Receive(request, writeRequest ? request.Deadline
-                                                             : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs));
+                                                             : Math.Min(request.Deadline, Wire.Now + Request.IsolatedReadMs), out line);
                 }
                 catch (Failure interrupted)
                 {
@@ -411,7 +399,7 @@ namespace ComputerUse.Windows
                     CancelChild(id);
                     var cleanup = new Request(CancellationToken.None, cleanupGraceMs);
                     cleanupGraceMs = 0;
-                    response = Receive(cleanup, cleanup.Deadline);
+                    response = Receive(cleanup, cleanup.Deadline, out line);
                     if (Convert.ToInt64(response["id"]) != id || !Equals(response["session"], session))
                         throw new Failure("execution_unknown", "the interrupted write returned a different request");
                     // The child may see our cancellation frame before its own local timer.
@@ -491,7 +479,6 @@ namespace ComputerUse.Windows
             else
             {
                 Checkpoint(response["windowCheckpoint"], before);
-                pointer.Checkpoint(response["windowCheckpoint"]);
                 if (response.ContainsKey("recycleReadWorker") && Equals(response["recycleReadWorker"], true))
                 {
                     if (writeRequest)
@@ -527,19 +514,14 @@ namespace ComputerUse.Windows
                 operation = (string)Wire.Object(result)["operation"];
                 writing = Equals(parameters["mode"], "write");
                 readDeadline = request.Deadline;
-                if (writing) pointer.Begin(operation, parameters);
             }
-            if (!retired && (method == "inspect" || method == "capture"))
-                pointer.Observe(method, result);
             if (method == "finish")
             {
-                pointer.End();
                 operation = null;
                 writing = false;
             }
 
-            if (method == "execute")
-                pointer.Receipt(result);
+            if (!retired) NativeActivity.Completed(activity, method, operation, parameters, result, line, windows);
             return result;
         }
 
@@ -547,8 +529,8 @@ namespace ComputerUse.Windows
         {
             if (retired)
                 return;
-            if (writing && Wire.Now >= readDeadline)
-                pointer.End(false);
+            if (activity != null && writing && Wire.Now >= readDeadline)
+                activity.Post(new NativeActivity { Kind = "failed" });
             if (recycleRequested && Wire.Now >= readDeadline)
                 EndInterruptedRead();
         }
@@ -571,7 +553,6 @@ namespace ComputerUse.Windows
         {
             StopHeldDrag("connection_closed");
             preview.Configure(null);
-            pointer.Dispose();
         }
 
         public void Close()
@@ -614,7 +595,6 @@ namespace ComputerUse.Windows
                     child = null;
                 }
             }
-            pointer.Dispose();
         }
     }
 }

@@ -4,17 +4,7 @@ import Foundation
 import CoreGraphics
 import Darwin
 
-struct AgentPointerSurface: Codable, Sendable {
-    let id: CGWindowID
-    let pid: pid_t
-    let frame: CGRect
-}
-
-extension AgentPointerSurface {
-    init(_ window: WindowGeometry.WindowMapping) {
-        self.init(id: window.id, pid: window.pid, frame: window.frame)
-    }
-}
+typealias AgentPointerSurface = NativePointerActivity.Window
 
 /// The only wire type. No user content, keypresses, application handles or operation tokens.
 struct AgentPointerFrame: Codable, Sendable {
@@ -52,89 +42,66 @@ struct AgentPointerRoles: Decodable, Sendable {
     }
 }
 
-enum AgentPointerNotice: Sendable {
-    case begin(AgentPointerFrame, intent: String, shortcut: String?)
-    case index(Snapshot)
-    case aim(AgentPointerFrame, reference: String)
-    case frame(AgentPointerFrame)
-
-    // The publication is frozen. Its auxiliary raw records contain Any. The consumer
-    // reads only the typed Swift point/size/string cases, never raw records or handles.
-    struct Snapshot: @unchecked Sendable {
-        let nodes: [NativeObservationEncoding.PublishedNode]
-    }
-}
-
 struct AgentPointerPublisher {
     let roles: AgentPointerRoles?
-    private var elements = [String: (CGPoint, String?, TimeInterval)]()
-    private var aimed: AgentPointerFrame?
-    private var pointerIntent: NativePointerIntent.Kind?
+    private var index = AgentPointerIndex()
+    private var intent: String?
     private var intentRole: String?
+    private var targeted = false, pulsed = false
+    private var direction: String?
+    private var count = 1
 
     init(roles: AgentPointerRoles?) { self.roles = roles }
 
-    mutating func frame(_ notice: AgentPointerNotice, now: TimeInterval) -> AgentPointerFrame? {
-        switch notice {
-        case .index(let snapshot):
-            for node in snapshot.nodes.prefix(4096) {
-                guard let fields = node.properties else { continue }
-                var origin: CGPoint?, size: CGSize?, role: String?, subrole: String?
-                var editable = false, disabled = false, busy = false
-                for case .field(let field) in fields {
-                    switch (field.name, field.value) {
-                    case ("AXPosition", .point(let x, let y)): origin = .init(x: x, y: y)
-                    case ("AXSize", .size(let w, let h)): size = .init(width: w, height: h)
-                    case ("AXEditable", .boolean(true)): editable = true
-                    case ("AXEnabled", .boolean(false)): disabled = true
-                    case ("AXElementBusy", .boolean(true)): busy = true
-                    case ("AXRole", .string(let name)): role = roles?.elements[name.lowercased()]
-                    case ("AXSubrole", .string(let name)): subrole = roles?.elements[name.lowercased()]
-                    default: break
-                    }
-                }
-                guard let origin, let size else { continue }
-                let rect = CGRect(origin: origin, size: size)
-                guard AgentPointerGeometry.valid(rect) else { elements[node.id] = nil; continue }
-                if elements.count >= 8192 { elements.removeAll(keepingCapacity: true) }
-                let base = editable ? "text" : subrole ?? role
-                let cue = disabled ? "not-allowed" : busy ? "progress" : base
-                elements[node.id] = (CGPoint(x: rect.midX, y: rect.midY), cue, now)
-            }
+    mutating func frame(_ event: NativePointerActivity.Event, now: TimeInterval) -> AgentPointerFrame? {
+        switch event {
+        case .observation(let line):
+            autoreleasepool { index.update(line, roles: roles, now: now) }
             return nil
-        case .begin(var frame, let intent, let shortcut):
-            aimed = nil
-            pointerIntent = NativePointerIntent.Kind(rawValue: intent)
-            intentRole = roles?.intents[intent] ?? shortcut.flatMap { roles?.keys[$0.lowercased()] }
-            frame.role = intentRole
-            frame.continuesHold = intent == "drag_move" || intent == "drag_end"
-            return frame
-        case .aim(var frame, let reference):
-            if let (point, role, sample) = elements[reference], now - sample <= 30,
-                frame.window?.frame.contains(point) != false
-            {
-                frame.point = point
-                frame.role = intentRole ?? role
-                aimed = frame
-            } else {
-                frame.role = intentRole
-                frame.pulses = nil
+        case .begin(let id, let kind, let key, let global, let button, let clicks, let scroll):
+            targeted = false
+            pulsed = false
+            count = clicks
+            direction = kind == "scroll" ? scroll : nil
+            intent = kind
+            intentRole = roles?.intents[kind] ?? key.flatMap { roles?.keys[$0.lowercased()] }
+            return .init(kind: .begin, generation: id, role: intentRole, button: button, global: global,
+                         continuesHold: kind == "drag_move" || kind == "drag_end")
+        case .window(let id, let window):
+            return .init(kind: .observe, generation: id, window: window)
+        case .target(let id, let reference, let window):
+            guard !targeted, intent?.hasPrefix("drag_") != true else { return nil }
+            guard let (point, role) = index.lookup(reference, in: window, now: now) else {
+                return .init(kind: .aim, generation: id, window: window, role: intentRole)
             }
-            return frame
-        case .frame(var frame):
-            if frame.kind == .move, let aimed, aimed.generation == frame.generation {
-                // An editor activation is preparation. A real pointer dispatch supersedes
-                // the sampled centre, but its feedback may already have been emitted.
-                guard pointerIntent != nil, frame.point != nil else { return nil }
-                if (aimed.pulses ?? 0) > 0 { frame.pulses = 0 }
-                if aimed.direction != nil { frame.direction = nil }
-            }
-            if frame.kind == .stop { elements.removeAll() }
-            return frame
+            targeted = true
+            pulsed = intent == "click"
+            defer { direction = nil }
+            return .init(kind: .aim, generation: id, window: window, point: point, role: intentRole ?? role,
+                         pulses: pulsed ? count : 0, direction: direction)
+        case .posted(let id, let type, let point, let window, let kind, let clicks):
+            // A dispatch can refine an observed centre without replaying a pulse.
+            if targeted && NativePointerIntent.Kind(rawValue: intent ?? "") == nil { return nil }
+            let click = !pulsed && kind == "click" && [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type)
+            pulsed = pulsed || click
+            defer { direction = nil }
+            return .init(kind: .move, generation: id, window: window, point: point,
+                         pulses: click ? clicks : 0, direction: direction, dragging: kind == "drag" ? type != .leftMouseUp : nil)
+        case .held(let id, let type, let point, let window):
+            guard type == .leftMouseDown || type == .leftMouseDragged || type == .mouseMoved else { return nil }
+            return .init(kind: type == .leftMouseDown ? .down : .held, generation: id,
+                         window: window, point: point)
+        case .released(let id, let point, let window, let dispatch):
+            return .init(kind: .ended, generation: id, window: window, point: point, success: dispatch == "dispatched")
+        case .finish(let id, let success):
+            return .init(kind: .finish, generation: id, success: success)
+        case .stop(let id):
+            index = AgentPointerIndex()
+            return .init(kind: .stop, generation: id)
         }
     }
 
-    static func forward(_ events: AsyncStream<AgentPointerNotice>, executable: URL) async {
+    static func forward(_ events: AsyncStream<NativePointerActivity.Event>, executable: URL) async {
         var publisher = AgentPointerPublisher(roles: .load(from: AgentPointerRoles.folder))
         let encoder = JSONEncoder()
         let process = Process(), input = Pipe()
@@ -163,9 +130,9 @@ struct AgentPointerPublisher {
                 do { try process.run() } catch { return }
                 started = true
                 if let identity = NativeProcessIdentity.read(process.processIdentifier) {
-                    await AgentPointer.register(identity)
+                    await NativeDesktopDecoration.register(identity)
                     process.terminationHandler = { _ in
-                        Task { @MainActor in AgentPointer.unregister(identity) }
+                        Task { @MainActor in NativeDesktopDecoration.unregister(identity) }
                     }
                 }
             }

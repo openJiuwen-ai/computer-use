@@ -37,7 +37,7 @@ namespace ComputerUse.Windows
         }
     }
 
-    // Consumes immutable publication dictionaries on the relay thread only.
+    // Private decoded data belongs to this relay alone.
     // The UI gets no application names, typed values, key codes or node references.
     internal sealed class AgentPointerProjection
     {
@@ -165,33 +165,44 @@ namespace ComputerUse.Windows
             return frame;
         }
 
-        internal AgentPointerFrame Begin(string id, Dictionary<string, object> parameters)
+        internal AgentPointerFrame Project(NativeActivity item)
         {
-            var binding = Wire.Object(parameters["target"]);
-            if (binding.ContainsKey("application")) return null;
-            operation = AgentPointerFrame.Tag(id);
-            var request = Wire.Object(parameters["intent"]);
-            var options = Wire.Object(request["parameters"]);
-            intent = (string)request["kind"];
-            surface = Text(binding, "surface");
-            role = AgentPointerRoles.Lookup(roles.intents, intent);
-            if (intent == "key") role = AgentPointerRoles.Lookup(roles.keys, Text(options, "key"));
-            selected = intent.StartsWith("drag_", StringComparison.Ordinal);
-            count = options.ContainsKey("count") ? Convert.ToInt32(options["count"]) : 1;
-            var frame = Aim("begin", selected ? null : Text(binding, "node"));
-            frame.ContinuesHold = intent == "drag_move" || intent == "drag_end";
-            frame.Physical = binding.ContainsKey("global");
-            frame.Button = Text(options, "button") ?? "left";
-            frame.Direction = Text(options, "direction");
-            return frame;
+            if (item.Surface != null && item.Handle != 0)
+                windows[item.Surface] = new AgentPointerSurface { Handle = item.Handle, Pid = item.Pid, Started = item.Started };
+            switch (item.Kind)
+            {
+                case "inspect":
+                    var message = Wire.Object(Wire.Serializer().DeserializeObject(item.Inspection));
+                    if (message.ContainsKey("windowCheckpoint")) Checkpoint(message["windowCheckpoint"]);
+                    return Observe(message["result"]);
+                case "capture": return ObservedWindow(item.Surface);
+                case "begin":
+                    operation = AgentPointerFrame.Tag(item.Operation);
+                    intent = item.Intent;
+                    surface = item.Surface;
+                    role = AgentPointerRoles.Lookup(roles.intents, intent);
+                    if (intent == "key") role = AgentPointerRoles.Lookup(roles.keys, item.Shortcut);
+                    selected = intent.StartsWith("drag_", StringComparison.Ordinal);
+                    count = item.Count;
+                    var frame = Aim("begin", selected ? null : item.Node);
+                    frame.ContinuesHold = intent == "drag_move" || intent == "drag_end";
+                    frame.Physical = item.Global;
+                    frame.Button = item.Button ?? "left";
+                    frame.Direction = item.Direction;
+                    return frame;
+                case "finish": return End(true);
+                case "failed": return End(false);
+                case "cancel": return new AgentPointerFrame { Kind = "cancel" };
+                default: return new AgentPointerFrame { Kind = item.Kind, X = item.X, Y = item.Y, Physical = true };
+            }
         }
 
-        internal AgentPointerFrame Observe(string method, object raw)
+        internal AgentPointerFrame Observe(object raw)
         {
             var result = Wire.Object(raw);
             var kind = Text(result, "kind");
             string scope;
-            if (method == "inspect" && kind == "surfaces")
+            if (kind == "surfaces")
             {
                 foreach (var row in Wire.Array(result["surfaces"]).Select(Wire.Object))
                 {
@@ -200,7 +211,7 @@ namespace ComputerUse.Windows
                 }
                 return null;
             }
-            if (method == "inspect" && kind == "observation")
+            if (kind == "observation")
             {
                 var details = Wire.Array(Wire.Object(result["read"])["details"]).Select(Wire.Array);
                 var entry = details.FirstOrDefault(item => Equals(item[0], "surface"));
@@ -209,8 +220,6 @@ namespace ComputerUse.Windows
                 if (scope == null) return null;
                 Index(scope, result);
             }
-            else if (method == "capture" && kind == "capture")
-                scope = Text(Wire.Object(result["binding"]), "surface");
             else if (kind == "inputContext" && operation != null && !selected)
             {
                 var binding = Wire.Object(result["binding"]);
@@ -224,6 +233,11 @@ namespace ComputerUse.Windows
                 return node == null ? null : Aim("aim", node);
             }
             else return null;
+            return ObservedWindow(scope);
+        }
+
+        AgentPointerFrame ObservedWindow(string scope)
+        {
             var window = Window(scope);
             return window == null ? null : new AgentPointerFrame { Kind = "observe", Window = window };
         }

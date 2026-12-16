@@ -75,27 +75,27 @@ namespace ComputerUse.Windows
                 {
                     PrepareWheelPoint(plan, preparation, r, effects: effects);
                     send(new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) });
-                    op.Indicate(start);
+                    op.PointerEvent(start, "scroll");
                 }
                 else if (kind == "click")
                     for (int i = 0; i < plan.Count; i++)
                     {
                         if (i > 0) r.Wait(60);
                         send(new[] { plan.Move(0), new NativePointerEvent(plan.Down), new NativePointerEvent(plan.Up) });
-                        if (i == 0) op.Indicate(start, true, plan.Count);
+                        if (i == 0) op.PointerEvent(start, "click", plan.Count);
                     }
                 else
                 {
                     send(new[] { plan.Move(0), new NativePointerEvent(plan.Down) });
-                    op.Indicate(start, dragging: true);
+                    op.PointerEvent(start, "drag");
                     for (int i = 1; i < plan.PointCount; i++)
                     {
                         r.Wait(12);
                         send(new[] { plan.Move(i) });
-                        op.Indicate(plan.Point(i), dragging: true);
+                        op.PointerEvent(plan.Point(i), "drag");
                     }
                     send(new[] { new NativePointerEvent(plan.Up) });
-                    op.Indicate(plan.Point(plan.PointCount - 1));
+                    op.PointerEvent(plan.Point(plan.PointCount - 1), "release");
                 }
                 receipt["dispatch"] = "dispatched";
                 receipt["detail"] = "SendInput accepted " + submitted + " global pointer events.";

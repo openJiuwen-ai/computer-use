@@ -109,6 +109,36 @@ def test_segmented_motion_keeps_one_pair_and_original_deadline(scene):
     assert len(scene.events()) == before
 
 
+def test_held_owner_finishes_while_the_subscriber_is_stalled(scene, monkeypatch):
+    from computer_use_linux.__main__ import start_display
+    from computer_use_linux.agent_pointer.publisher import Notices
+
+    manager, identifier = scene.manager, scene.identifier
+    desktop = manager.backend.desktop
+    seen, resume, timed_out = threading.Event(), threading.Event(), threading.Event()
+
+    def stalled(_self, _event):
+        seen.set()
+        if not resume.wait(4):
+            timed_out.set()
+        raise OSError("display disconnected")
+
+    monkeypatch.delenv("COMPUTER_USE_POINTER", raising=False)
+    monkeypatch.setattr(Notices, "notice", stalled)
+    start_display(desktop)
+    try:
+        manager.execute(intent("drag_begin", identifier, timeout=5000), request())
+        assert seen.wait(1)
+        manager.execute(intent("drag_move", identifier, 88, 20), request())
+        manager.execute(intent("drag_end", identifier), request())
+        assert complete(scene)["endReason"] == "explicit_release"
+        assert [event[0] for event in scene.events() if event[0] in (4, 5)] == [4, 5]
+        assert not timed_out.is_set()
+    finally:
+        resume.set()
+        desktop.activity.post("close")
+
+
 def test_expiry_runs_without_further_calls_or_observation_progress(scene):
     scene.manager.execute(intent("drag_begin", scene.identifier), request())
     state = complete(scene)
@@ -519,19 +549,11 @@ def test_bad_intent_rejected_before_dispatch(field, value):
 @pytest.mark.parametrize("fail", [False, True])
 def test_held_drag_feedback_requires_confirmed_release(scene, fail):
     from computer_use_linux.agent_pointer.publisher import Notices
+    from computer_use_linux.contracts.activity import Activity
 
     notices, frames = Notices(), []
     manager, identifier = scene.manager, scene.identifier
-    ended = threading.Event()
-
-    def notify(event):
-        frame = notices.notice(event)
-        if frame:
-            frames.append(frame["kind"])
-            if frame["kind"] in ("drop", "release", "cancel"):
-                ended.set()
-
-    manager.backend.desktop.notify_pointer = notify
+    stream = manager.backend.desktop.activity = Activity()
     if fail:
         scene.modes.update(owner="fail_release", recovery="fail_release")
     manager.execute(intent("drag_begin", identifier, timeout=5000), request())
@@ -541,7 +563,12 @@ def test_held_drag_feedback_requires_confirmed_release(scene, fail):
     assert state["state"] == ("unknown" if fail else "released")
     if fail:
         assert result["error"]["code"] == "execution_unknown"
-    assert ended.wait(1)
+    # Drain only after the gesture, including its release, has finished.
+    stream.post("close")
+    for event in iter(stream.take, ("close",)):
+        frame = notices.notice(event)
+        if frame:
+            frames.append(frame["kind"])
     assert frames[0] == "press" and "drag" in frames
     assert frames[-1] == ("cancel" if fail else "drop")
     assert frames.count("drop") == int(not fail)

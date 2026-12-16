@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Threading;
 
 namespace ComputerUse.Windows
@@ -23,7 +24,7 @@ namespace ComputerUse.Windows
             var resume = new ManualResetEvent(false);
             var closed = new ManualResetEvent(false);
             int count = 0;
-            var queue = new AgentPointerMailbox<int>(items =>
+            var queue = AgentPointerReader.Start<int>(items =>
             {
                 ready.Set();
                 resume.WaitOne();
@@ -43,7 +44,7 @@ namespace ComputerUse.Windows
             }
             finally { resume.Set(); }
             Require(closed.WaitOne(2000) && count == 32, "queue is not bounded");
-            using (var failed = new AgentPointerMailbox<int>(items => { throw new IOException("no renderer"); }))
+            using (var failed = AgentPointerReader.Start<int>(items => { throw new IOException("no renderer"); }))
                 failed.Post(1);
         }
 
@@ -52,10 +53,10 @@ namespace ComputerUse.Windows
             string session = Guid.NewGuid().ToString("N"), operation = Guid.NewGuid().ToString("N");
             string name = "ComputerUse.Pointer." + AgentPointerFrame.Tag(session);
             using (var server = new NamedPipeServerStream(name, PipeDirection.In, 1))
-            using (AgentPointerFeedback.Connect(session))
+            using (var activity = AgentPointerFeedback.Connect(session))
             {
-                var point = new NativePointerPoint { X = 21, Y = 39 };
-                AgentPointerFeedback.Point(operation, point, true, 2, false);
+                var point = new NativeActivity { Kind = "click", Operation = operation, X = 21, Y = 39, Count = 2 };
+                activity.Post(point);
                 server.WaitForConnection();
                 using (var input = new StreamReader(server))
                 {
@@ -68,7 +69,7 @@ namespace ComputerUse.Windows
                     var writer = new Thread(() =>
                     {
                         for (int i = 0; i < 50000; i++)
-                            AgentPointerFeedback.Point(operation, point, false, 1, true);
+                            activity.Post(point);
                     });
                     writer.Start();
                     Require(writer.Join(2000), "worker waited on an unread UI pipe");
@@ -81,12 +82,55 @@ namespace ComputerUse.Windows
             return Wire.Obj("key", new[] { "windows.uia", name }, "value", Wire.Obj("data", data));
         }
 
+        static AgentPointerFrame Begin(AgentPointerProjection scene, string operation, Dictionary<string, object> parameters)
+        {
+            var queue = new NativeMailbox<NativeActivity>();
+            parameters["mode"] = "write";
+            NativeActivity.Completed(queue, "begin", operation, parameters, null, null);
+            queue.Dispose();
+            return scene.Project(queue.Read().Single());
+        }
+
+        static void CheckIsolation()
+        {
+            foreach (var field in typeof(NativeActivity).GetFields(
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance))
+                Require(field.FieldType.IsPrimitive || field.FieldType == typeof(string), "mutable activity reference");
+
+            var queue = new NativeMailbox<NativeActivity>();
+            var options = Wire.Obj("key", "ctrl+c", "text", "privateInput");
+            var target = Wire.Obj("surface", "s", "node", "n");
+            var parameters = Wire.Obj("target", target, "mode", "write", "intent", Wire.Obj("kind", "key", "parameters", options));
+            NativeActivity.Completed(queue, "begin", "id", parameters, null, "privateWire");
+            var receipt = Wire.Obj("errorCode", "execution_unknown", "dispatch", "partial");
+            NativeActivity.Completed(queue, "execute", "id", null, receipt, "privateReceipt");
+            var capture = Wire.Obj("kind", "capture", "binding", target, "image", "privateImage");
+            NativeActivity.Completed(queue, "capture", "id", null, capture, "privateImage");
+            options["key"] = "modified";
+            target["surface"] = "moved";
+            receipt["errorCode"] = null;
+            queue.Dispose();
+            var facts = queue.Read().ToArray();
+            Require(facts.Length == 3 && facts[0].Shortcut == "ctrl+c" && facts[1].Kind == "cancel"
+                    && facts[2].Surface == "s" && facts.All(f => f.Inspection == null), "shared reply or command");
+            queue.Post(new NativeActivity { Kind = "late" });
+        }
+
         static void CheckProjection()
         {
             var scene = new AgentPointerProjection();
             var window = Wire.Obj("handle", 112, "pid", 23, "started", "50000", "surface", "privateSurface",
                                   "name", "privateTitle");
-            scene.Checkpoint(new object[] { window });
+            var capture = Wire.Obj("kind", "capture", "binding", Wire.Obj("surface", "privateSurface"));
+            var checkpoint = new Dictionary<string, Dictionary<string, object>> { { "privateSurface", window } };
+            var captured = new NativeMailbox<NativeActivity>();
+            NativeActivity.Completed(captured, "capture", null, null, capture, "privateImage", checkpoint);
+            captured.Dispose();
+            window["handle"] = 115;
+            var snapshot = captured.Read().Single();
+            Require(snapshot.Inspection == null && scene.Project(snapshot).Window.Handle == 112,
+                    "capture before inspection or retaining mutable checkpoint");
+            window["handle"] = 112;
             var rect = Wire.Obj("fields", new object[] {
                 new object[] { "x", Wire.Obj("data", 10) }, new object[] { "y", Wire.Obj("data", 20) },
                 new object[] { "width", Wire.Obj("data", 100) }, new object[] { "height", Wire.Obj("data", 40) }
@@ -97,13 +141,19 @@ namespace ComputerUse.Windows
             var details = new object[] { new object[] { "surface", Wire.Obj("data", "privateSurface") } };
             var graph = Wire.Obj("kind", "observation", "nodes", new object[] { row }, "read", Wire.Obj("details", details),
                                  "propertyPool", new object[] { Property("ControlType", 50004) });
-            Require(scene.Observe("inspect", graph).Window.Handle == 112, "observation");
+            var queue = new NativeMailbox<NativeActivity>();
+            var line = Wire.Json(Wire.Obj("windowCheckpoint", new object[] { window }, "result", graph));
+            NativeActivity.Completed(queue, "inspect", null, null, graph, line);
+            queue.Dispose();
+            row["id"] = "changed";
+            Require(scene.Project(queue.Read().Single()).Window.Handle == 112, "frozen observation");
+            row["id"] = "privateNode";
             var target = Wire.Obj("surface", "privateSurface", "node", "privateNode");
             foreach (string kind in new[] { "click", "insert", "replace", "paste", "key", "openMenu" })
             {
                 var parameters = Wire.Obj("text", "privateInput", "key", "ctrl+c");
                 var intent = Wire.Obj("kind", kind, "parameters", parameters);
-                var cue = scene.Begin("privateOperation", Wire.Obj("target", target, "intent", intent));
+                var cue = Begin(scene, "privateOperation", Wire.Obj("target", target, "intent", intent));
                 string json = Wire.Json(cue);
                 Require(!json.Contains("private") && !json.Contains("ctrl+c"), "payload leak");
                 var value = Wire.Serializer().Deserialize<AgentPointerFrame>(json);
@@ -122,10 +172,10 @@ namespace ComputerUse.Windows
                 Property("BoundingRectangle", outer), Property("NativeWindowHandle", 112)
             });
             graph["nodes"] = new object[] { row, root };
-            scene.Observe("inspect", graph);
+            scene.Observe(graph);
             scene.Checkpoint(new object[] { window });
             var write = Wire.Obj("kind", "insert", "parameters", Wire.Obj());
-            var moved = scene.Begin("moved", Wire.Obj("target", target, "intent", write));
+            var moved = Begin(scene, "moved", Wire.Obj("target", target, "intent", write));
             Require(moved.X == 40 && moved.Y == 80 && moved.Role == "text", "stale screen coordinates after move");
             var screen = new Rectangle(120, -40, 500, 300);
             moved = Wire.Serializer().Deserialize<AgentPointerFrame>(Wire.Json(moved));
@@ -139,10 +189,10 @@ namespace ComputerUse.Windows
             scene.End(true);
             // A window directory also identifies the root when UIA omitted its native handle.
             var surface = Wire.Obj("surface", "privateSurface", "node", "root");
-            scene.Observe("inspect", Wire.Obj("kind", "surfaces", "surfaces", new object[] { surface }));
+            scene.Observe(Wire.Obj("kind", "surfaces", "surfaces", new object[] { surface }));
             root["properties"] = new object[] { Property("BoundingRectangle", outer) };
-            scene.Observe("inspect", graph);
-            var byRoot = scene.Begin("root", Wire.Obj("target", target, "intent", write));
+            scene.Observe(graph);
+            var byRoot = Begin(scene, "root", Wire.Obj("target", target, "intent", write));
             Require(AgentPointerDisplay.TargetPoint(byRoot, screen, true) == new PointF(40, 80),
                     "window directory root lost");
             scene.End(true);
@@ -152,18 +202,18 @@ namespace ComputerUse.Windows
             row["properties"] = new object[] {
                 Property("BoundingRectangle", rect), Property("ControlType", 50029), Property("GridItem.Row", 0)
             };
-            scene.Observe("inspect", graph);
-            Require(scene.Begin("row", args).Role == null, "a data item alone need not be a cell");
+            scene.Observe(graph);
+            Require(Begin(scene, "row", args).Role == null, "a data item alone need not be a cell");
             row["properties"] = new object[] {
                 Property("BoundingRectangle", rect), Property("GridItem.Row", 0), Property("GridItem.Column", 0)
             };
-            scene.Observe("inspect", graph);
-            Require(scene.Begin("cell", args).Role == "cell", "grid coordinates");
+            scene.Observe(graph);
+            Require(Begin(scene, "cell", args).Role == "cell", "grid coordinates");
             row["properties"] = new object[] {
                 Property("BoundingRectangle", rect), Property("ControlType", 50000), Property("IsEnabled", false)
             };
-            scene.Observe("inspect", graph);
-            Require(scene.Begin("button", args).Role == "not-allowed", "disabled control");
+            scene.Observe(graph);
+            Require(Begin(scene, "button", args).Role == "not-allowed", "disabled control");
             Require(AgentPointerCursor.Resolve(null, null, false, false, false, true, 0) == "drop", "drop");
             Require(AgentPointerCursor.Resolve("link", null, false, false, false, false, .65) == "progress", "busy");
             Require(AgentPointerCursor.Resolve("text", null, false, false, false, false, 1.8) == "wait", "wait");
@@ -172,7 +222,7 @@ namespace ComputerUse.Windows
             foreach (string kind in new[] { "drag_move", "drag_end", "click" })
             {
                 var intent = Wire.Obj("kind", kind, "parameters", Wire.Obj());
-                var cue = scene.Begin("op", Wire.Obj("target", target, "intent", intent));
+                var cue = Begin(scene, "op", Wire.Obj("target", target, "intent", intent));
                 Require(cue.ContinuesHold == (kind != "click"), "stale hold");
             }
         }
@@ -203,6 +253,7 @@ namespace ComputerUse.Windows
             StallConsumer();
             CheckWorkerPipe();
             CheckProjection();
+            CheckIsolation();
             CheckGraphics();
             Console.WriteLine("Pointer mailbox, projected text/roles and 120 rendered symbols passed.");
         }

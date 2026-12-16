@@ -56,7 +56,7 @@ namespace ComputerUse.Windows
         readonly INativeHeldDrag heldDrag;
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
-        readonly Action<string, NativePointerPoint, bool, int, bool> displayPointer;
+        readonly NativeMailbox<NativeActivity> activity;
         readonly Dictionary<string, string> finished = new Dictionary<string, string>();
         readonly Queue<string> finishedOrder = new Queue<string>();
         string operation;
@@ -99,7 +99,7 @@ namespace ComputerUse.Windows
         internal NativeRuntime(
             string session, INativeReadBackend reader, NativeExecution writer = null,
             INativeCaptureBackend capture = null,
-            Action<string, NativePointerPoint, bool, int, bool> displayPointer = null,
+            NativeMailbox<NativeActivity> activity = null,
             NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null)
         {
             this.session = session;
@@ -109,7 +109,7 @@ namespace ComputerUse.Windows
             this.writer = writer;
             this.launch = launch;
             this.capture = capture;
-            this.displayPointer = displayPointer;
+            this.activity = activity;
             captures = new NativeCapturePipeline(capture, binding, FinishCurrent, Expire);
             queries = new NativeQueryPipeline(
                 reader, raw => NativeBinding.Resolve(raw, session, allowInstallation: launch != null),
@@ -293,11 +293,10 @@ namespace ComputerUse.Windows
                 highStep = 0;
                 write = writable ? new NativeWriteOperation(target, intent, clickV1, clickVersion == "v3",
                                                             intentEvidence, actionIntentOffers) : null;
-                if (write != null && !installation && displayPointer != null)
+                if (write != null && !installation)
                 {
-                    string displayOperation = operation;
-                    write.DisplayPointer = (point, pulse, count, dragging) =>
-                        displayPointer(displayOperation, point, pulse, count, dragging);
+                    write.Activity = activity;
+                    write.Operation = operation;
                 }
 
                 var begun = Wire.Obj("operation", operation, "target", new Dictionary<string, object>(original),

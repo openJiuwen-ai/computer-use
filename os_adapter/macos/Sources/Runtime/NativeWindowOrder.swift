@@ -181,7 +181,7 @@ import Foundation
     }
 
     static func regularWindows(
-        in rows: [[String: Any]], isDecoration: @MainActor ([String: Any]) -> Bool = AgentPointer.isDecoration
+        in rows: [[String: Any]], isDecoration: @MainActor ([String: Any]) -> Bool = NativeDesktopDecoration.isDecoration
     ) -> [Window] {
         rows.compactMap { row in
             guard row[kCGWindowLayer as String] as? Int == 0,

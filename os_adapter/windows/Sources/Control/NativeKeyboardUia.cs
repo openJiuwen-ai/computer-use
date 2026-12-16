@@ -277,7 +277,7 @@ namespace ComputerUse.Windows
                 throw new Failure("input_unavailable",
                                   "the selected window lost foreground before editor preparation; no click sent");
             var click = new NativeWriteOperation(target.Binding, Wire.Obj("kind", "click", "parameters", Wire.Obj())) {
-                DisplayPointer = operation.DisplayPointer
+                Activity = operation.Activity, Operation = operation.Operation
             };
             click.Bind(target.Binding, target.Within);
             var facts = Wire.Object(pointer.Inspect(click, target.Binding, target.Within, r));

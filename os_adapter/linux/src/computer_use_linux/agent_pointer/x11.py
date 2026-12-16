@@ -4,6 +4,7 @@
 
 import io
 import math
+import os
 import re
 from contextlib import AbstractContextManager
 from functools import lru_cache
@@ -241,7 +242,7 @@ class Overlay(AbstractContextManager):
             background_pixel=0,
             colormap=screen.root.create_colormap(visual_id, X.AllocNone),
         )
-        self.window.set_wm_class("computer-use", "AgentPointer")
+        self.window.set_wm_class(f"computer-use-{os.getppid()}", "AgentPointer")
         self.window.shape_rectangles(shape.SO.Set, shape.SK.Input, X.Unsorted, 0, 0, [])
         if self.window.shape_get_rectangles(shape.SK.Input).rectangles:
             raise RuntimeError("The pointer decoration would receive input")

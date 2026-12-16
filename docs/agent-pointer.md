@@ -1,6 +1,6 @@
 # Agent 光标
 
-macOS、Windows 和 Linux X11 默认显示带光晕的纸飞机。它标记 Agent 的操作点，保留用户自己的系统光标。要关闭显示，在启动驱动前设置 `COMPUTER_USE_POINTER=0`。
+macOS、Windows 和 Linux X11 默认启用带光晕的纸飞机。Windows 需能确认窗口已从系统截图中排除。它标记 Agent 的操作点，保留用户自己的系统光标。要关闭显示，在启动驱动前设置 `COMPUTER_USE_POINTER=0`。
 
 **文本输入支持 I 形提示。** 插入、替换和粘贴可以直接触发。定向输入优先标记已有观察中的控件中心，也可以使用同一窗口里已知的编辑器或焦点控件。全局输入缺少控件坐标时可以用当前鼠标位置提示活动。图标无法指示精确的字符插入位置、输入法候选位置或选区边界。显示层不跟踪用户打字，不读取输入内容来判断状态。
 
@@ -46,20 +46,24 @@ macOS、Windows 和 Linux X11 默认显示带光晕的纸飞机。它标记 Agen
 
 三端按 [motion.json](../os_adapter/assets/agent-pointer/motion.json) 中的 `display.scale` 将光标、光晕和动效放大到设计尺寸的 1.728 倍。缩放围绕各图形的热点进行，实际输入坐标保持不变。
 
-驱动只向长度有限的队列投递通知。显示模块在后台读取已发布的记录，独立的 UI 进程绘制穿透窗口。发给 UI 的消息只含位置、窗口定位信息、匿名序号与绘制提示，不含键入的文本、截图或控件树。系统光标识别只发生在 UI 进程内。显示不额外请求无障碍信息，不修改系统光标或焦点，不向执行端发送指令或回执。
+光标模块只在驱动启动入口接入。输入、截图和请求处理代码不调用显示模块。驱动通过单向队列发布操作事实，每个队列最多保留 32 条通知。macOS 和 Linux 在写出观察回执后复用已编码的行，Windows 复用已校验的工作进程观察回复。后台订阅者从这些不可变数据中提取位置和控件类型，不再查询控件，也不持有执行对象或修改回执。
 
-队列拥塞允许丢帧。显示缺失、停滞或崩溃时，输入、释放、取消与截图都不等待 UI，也不重放操作。显示恢复前可能短时缺少动画或停留在旧位置。各平台的约束如下。
+绘制在独立进程中完成。跨进程的显示消息只含位置、窗口定位信息、匿名序号与绘制提示，不含输入文本、截图或控件树。只有绘制进程识别系统光标。它不修改系统光标或焦点，没有控制执行端的通道。
+
+队列拥塞时允许丢帧。显示缺失、停滞或崩溃时，输入、释放、取消、截图和驱动退出都不等待 UI，也不重放操作。显示恢复前可能缺少动画或停留在旧位置。拖动结束时，只有已知松键派发成功才显示放下动画。
 
 - [macOS 显示模块](../os_adapter/macos/Sources/AgentPointer/) 将 [NSCursor.currentSystem](https://developer.apple.com/documentation/appkit/nscursor/currentsystem) 的图像与已知图像匹配。该属性可以为空。桌面截图用 [ScreenCaptureKit 的排除列表](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init%28display%3Aexcludingwindows%3A%29) 排除可见及暂时隐藏的装饰窗口。截图期间新建的光标窗口会推迟到下一次可绘制时再显示，采图不等待显示进程。应用目录按进程身份过滤当前驱动的光标助手。实际点击和滚动位置优先于观察到的控件中心。
-- [Windows 显示模块](../os_adapter/windows/Sources/AgentPointer/) 将 [GetCursorInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorinfo) 返回的句柄与[系统预定义光标](https://learn.microsoft.com/en-us/windows/win32/menurc/about-cursors) 匹配。控件提示使用窗口内坐标，窗口平移时一同移动。优先采用本次观察中窗口根节点的边界。只观察子树时，显示模块在后台采样窗口位置，采样前发生的移动可能造成偏差。相同的尺寸调整箭头不能可靠区分窗口边框和表格分隔线。装饰窗口请求 [WDA_EXCLUDEFROMCAPTURE](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)。Windows 10 2004 以前会退回 WDA_MONITOR，不能保证每种录制方式都能排除该窗口。
-- [Linux 显示模块](../os_adapter/linux/src/computer_use_linux/agent_pointer/) 使用 [X Shape](https://www.x.org/releases/X11R7.7/doc/xextproto/shape.html) 的空输入区域。XFixes 2 可读取主题提供的光标名称，未命名的图形不做形状猜测。[XGetImage](https://www.x.org/releases/X11R7.5/doc/man/man3/XGetImage.3.html) 读取根窗口时没有排除窗口列表。桌面读取开始后异步隐藏标记，繁忙或挂起时首帧仍可能带光标。释放结果未知时清除拖动提示，不播放放下动画。仅在解释器退出时为回收挂起的显示进程预留最多 600 毫秒。没有合成器时仅绘制轮廓。Wayland 会话没有此 X11 叠层，详见 [Linux 依赖](build-from-source/linux.md)。
+- [Windows 显示模块](../os_adapter/windows/Sources/AgentPointer/) 将 [GetCursorInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorinfo) 返回的句柄与[系统预定义光标](https://learn.microsoft.com/en-us/windows/win32/menurc/about-cursors) 匹配。控件提示使用窗口内坐标，窗口平移时一同移动。优先采用本次观察中窗口根节点的边界。只观察子树时，显示模块在后台采样窗口位置，采样前发生的移动可能造成偏差。相同的尺寸调整箭头不能可靠区分窗口边框和表格分隔线。光标窗口在显示前申请 [WDA_EXCLUDEFROMCAPTURE](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)，并[读回设置](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowdisplayaffinity)。Windows 10 2004 以前的系统或无法确认排除成功时不显示光标。截图流程保持不变。
+- [Linux 显示模块](../os_adapter/linux/src/computer_use_linux/agent_pointer/) 使用 [X Shape](https://www.x.org/releases/X11R7.7/doc/xextproto/shape.html) 的空输入区域。XFixes 2 可读取主题提供的光标名称，未命名的图形不做形状猜测。[XGetImage](https://www.x.org/releases/X11R7.5/doc/man/man3/XGetImage.3.html) 读取根窗口时没有排除窗口列表。保留 X11 同屏显示。桌面读取开始时仅发出异步隐藏通知，截图不等隐藏完成，不为此重试。首帧可能包含光标。读操作结束后，显示模块在后台检查自己的管道。若已经绘制过的进程仍未读取隐藏通知，显示模块会将其回收，下次操作再启动。窗口消失前，后续截图也可能带光标。驱动退出时无需等待绘制进程。没有合成器时仅绘制轮廓。Wayland 会话没有此 X11 叠层，详见 [Linux 依赖](build-from-source/linux.md)。
 
 ## 验证入口
 
 在仓库根目录运行基础检查。Windows 绘制测试需要 .NET Framework 4.8，或具备 libgdiplus 的 Mono。后者仅覆盖可移植逻辑。
 
 ```sh
-uv run pytest tests/regression/test_agent_pointer_isolation.py tests/unit_tests/test_windows_pointer_artwork.py os_adapter/linux/tests/test_agent_pointer.py
+uv run pytest tests/regression/test_agent_pointer_isolation.py tests/unit_tests/test_windows_pointer_artwork.py \
+    os_adapter/linux/tests/test_agent_pointer.py os_adapter/linux/tests/test_held_drag.py
+dotnet run --project tests/native/windows/IntentTests.csproj -c Release
 swift test --package-path os_adapter/macos --filter AgentPointer
 ```
 
@@ -75,7 +79,7 @@ macOS 上还可以用仓库自带的临时编辑器核验真实效果。测试�
 env -u COMPUTER_USE_POINTER COMPUTER_USE_MACOS_DRIVER=parent uv run python tests/manual/macos_agent_pointer.py
 ```
 
-仅在隔离的 Linux X11 测试显示器上运行真实输入测试。该测试会派发按键和鼠标事件，检查点击穿透、首帧截图、显示异常以及拖动释放。
+仅在隔离的 Linux X11 测试显示器上运行真实输入测试。该测试会派发按键和鼠标事件，检查点击穿透、首帧截图、拖动释放以及绘制挂起和队列拥塞时的操作与截图。
 
 ```sh
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 CUA_X11_NATIVE_TEST=1 \

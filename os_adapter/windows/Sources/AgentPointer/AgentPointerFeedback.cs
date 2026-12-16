@@ -1,7 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
@@ -11,44 +10,25 @@ using System.Threading;
 
 namespace ComputerUse.Windows
 {
-    // Neither end has a return channel. The driver publishes into a bounded
-    // mailbox. Only its background consumer can touch a file, pipe or process.
-    internal sealed class AgentPointerMailbox<T> : IDisposable
+    // Only the subscriber starts threads. A failed or stalled subscriber cannot
+    // call back into the producer, its input owner or the driver's stdout.
+    internal static class AgentPointerReader
     {
-        readonly BlockingCollection<T> items = new BlockingCollection<T>(32);
-        volatile bool closed;
-
-        internal AgentPointerMailbox(Action<IEnumerable<T>> consume)
+        internal static NativeMailbox<T> Start<T>(Action<IEnumerable<T>> consume)
         {
             try
             {
-                if (Environment.GetEnvironmentVariable("COMPUTER_USE_POINTER") == "0")
-                {
-                    closed = true;
-                    return;
-                }
+                if (Environment.GetEnvironmentVariable("COMPUTER_USE_POINTER") == "0") return null;
+                var events = new NativeMailbox<T>();
                 new Thread(() =>
                 {
-                    try { consume(items.GetConsumingEnumerable()); }
+                    try { consume(events.Read()); }
                     catch (Exception) { }
-                    finally { closed = true; }
+                    finally { events.Dispose(); }
                 }) { IsBackground = true, Name = "Pointer notices" }.Start();
+                return events;
             }
-            catch (Exception) { closed = true; }
-        }
-
-        internal void Post(T item)
-        {
-            if (closed) return;
-            try { items.TryAdd(item, 0); }
-            catch (Exception) { }
-        }
-
-        public void Dispose()
-        {
-            closed = true;
-            try { items.CompleteAdding(); }
-            catch (Exception) { }
+            catch (Exception) { return null; }
         }
     }
 
@@ -88,11 +68,9 @@ namespace ComputerUse.Windows
     // and gesture hints travel from the worker directly to the UI.
     internal static class AgentPointerFeedback
     {
-        static AgentPointerMailbox<AgentPointerFrame> output;
-
-        internal static IDisposable Connect(string session)
+        internal static NativeMailbox<NativeActivity> Connect(string session)
         {
-            return output = new AgentPointerMailbox<AgentPointerFrame>(frames =>
+            return AgentPointerReader.Start<NativeActivity>(frames =>
             {
                 string pipe = "ComputerUse.Pointer." + AgentPointerFrame.Tag(session);
                 using (var stream = frames.GetEnumerator())
@@ -104,20 +82,16 @@ namespace ComputerUse.Windows
                         using (var writer = new StreamWriter(channel, new UTF8Encoding(false)) { AutoFlush = true })
                             do
                             {
-                                var frame = stream.Current;
-                                frame.Id = AgentPointerFrame.Tag(frame.Id);
-                                writer.WriteLine(Wire.Json(frame));
+                                var item = stream.Current;
+                                writer.WriteLine(Wire.Json(new AgentPointerFrame {
+                                    Kind = "move", Id = AgentPointerFrame.Tag(item.Operation),
+                                    X = item.X, Y = item.Y, Pulse = item.Kind == "click", Count = item.Count,
+                                    Drag = item.Kind == "drag", Physical = true
+                                }));
                             } while (stream.MoveNext());
                     }
                 }
             });
-        }
-
-        internal static void Point(string operation, NativePointerPoint point, bool pulse, int count, bool dragging)
-        {
-            if (output != null)
-                output.Post(new AgentPointerFrame { Kind = "move", Id = operation, X = point.X, Y = point.Y,
-                    Pulse = pulse, Count = count, Drag = dragging, Physical = true });
         }
     }
 }

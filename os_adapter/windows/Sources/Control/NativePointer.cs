@@ -294,7 +294,7 @@ namespace ComputerUse.Windows
             r.Check();
             bool geometryDeferred = state.MinimizedCapture || plan.Element != null && plan.Element.GeometryDeferred;
             if (!geometryDeferred)
-                operation.Indicate(state.ProjectedPoint ?? plan.Point(0));
+                operation.PointerEvent(state.ProjectedPoint ?? plan.Point(0), "target");
             var contract = new NativeInputContract {
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "pointer_sequence",         Supported = true,
                 Target = new Dictionary<string, object>(target),  Within = (string[])within.Clone(), Pointer = plan
@@ -587,7 +587,7 @@ namespace ComputerUse.Windows
                         throw new Failure(operation.Click.HasRequestedInput ? "execution_unknown" : "input_unavailable",
                                           "SendInput accepted " + sent + "/" + events.Length +
                                               " pointer events; input was not replayed");
-                    if (i == 0) operation.Indicate(plan.Point(0), true, plan.Count);
+                    if (i == 0) operation.PointerEvent(plan.Point(0), "click", plan.Count);
                 }
 
                 operation.Click.Completed();
@@ -779,24 +779,24 @@ namespace ComputerUse.Windows
                     {
                         Send(operation, plan, new[] { plan.Move(0), new NativePointerEvent(plan.Down) }, r, result,
                              ref down);
-                        operation.Indicate(plan.Point(0), dragging: true);
+                        operation.PointerEvent(plan.Point(0), "drag");
                         for (int i = 1; i < plan.PointCount; i++)
                         {
                             r.Wait(12);
                             if (!Guard(contract, i, true, r).Ready)
                                 throw new Failure("input_unavailable", "the original window lost the drag receiver");
                             Send(operation, plan, new[] { plan.Move(i) }, r, result, ref down);
-                            operation.Indicate(plan.Point(i), dragging: true);
+                            operation.PointerEvent(plan.Point(i), "drag");
                         }
 
                         Send(operation, plan, new[] { new NativePointerEvent(plan.Up) }, r, result, ref down);
-                        operation.Indicate(plan.Point(plan.PointCount - 1));
+                        operation.PointerEvent(plan.Point(plan.PointCount - 1), "release");
                     }
                     else if (plan.Kind == "scroll")
                     {
                         PrepareWheelPoint(plan, preparation, r, contract);
                         Send(operation, plan, new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result, ref down);
-                        operation.Indicate(plan.Point(0));
+                        operation.PointerEvent(plan.Point(0), "scroll");
                     }
                     else
                     {
@@ -825,7 +825,7 @@ namespace ComputerUse.Windows
                                  new[] { plan.Move(0), new NativePointerEvent(plan.Down),
                                          new NativePointerEvent(plan.Up) },
                                  r, result, ref down);
-                            if (i == 0) operation.Indicate(plan.Point(0), true, plan.Count);
+                            if (i == 0) operation.PointerEvent(plan.Point(0), "click", plan.Count);
                         }
                     }
 

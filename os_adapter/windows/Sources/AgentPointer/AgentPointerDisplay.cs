@@ -237,6 +237,12 @@ namespace ComputerUse.Windows
                     Aim(frame, heldWindow, reduced, now);
                     heldWindow = null;
                     return;
+                case "recipientGone":
+                    heldWindow = null;
+                    offset = null;
+                    drag = false;
+                    down = 0;
+                    goto case "cancel";
                 case "cancel":
                 case "failed":
                     role = null;
@@ -259,6 +265,11 @@ namespace ComputerUse.Windows
                 using (var window = new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle))
                 using (var timer = new System.Windows.Forms.Timer { Interval = 16 })
                 {
+                    // Earlier builds treat WDA_EXCLUDEFROMCAPTURE as WDA_MONITOR.
+                    // Suppress this decoration rather than replacing the target with a black box.
+                    if (!window.CaptureExcluded) return;
+                    if (FileVersionInfo.GetVersionInfo(Path.Combine(Environment.SystemDirectory, "user32.dll")).FileBuildPart < 19041)
+                        return;
                     bool reduced = DesktopDecorationWindow.ReducedMotion();
                     timer.Tick += (sender, args) =>
                     {

@@ -90,6 +90,55 @@ final class AgentPointerTests: XCTestCase {
         }
     }
 
+    private func observation(_ node: NativeObservationEncoding.PublishedNode) throws -> NativePointerActivity.Event {
+        let graph = NativeObservationEncoding.Publication(
+            session: "session", roots: [node.id], nodes: [node], read: [:], metadataValues: [])
+        return .observation(try XCTUnwrap(NativeObservationLine.encode(graph, id: 1, session: "session", version: 6)))
+    }
+
+    private func begin(_ id: UInt64, _ kind: String, key: String? = nil) -> NativePointerActivity.Event {
+        .begin(id, kind: kind, key: key, global: false, button: "left", count: 1,
+               direction: kind == "scroll" ? "down" : nil)
+    }
+
+    func testInvalidObservationOnlyLosesTheHint() throws {
+        var publisher = AgentPointerPublisher(roles: .load(from: folder))
+        XCTAssertNil(publisher.frame(.observation(Data("truncated".utf8)), now: 0))
+        _ = publisher.frame(begin(1, "click"), now: 1)
+        let point = CGPoint(x: 51, y: 92)
+        let event = NativePointerActivity.Event.posted(1, .leftMouseDown, point, nil, "click", 1)
+        XCTAssertEqual(publisher.frame(event, now: 2)?.point, point)
+        XCTAssertEqual(publisher.frame(.finish(1, true), now: 3)?.success, true)
+    }
+
+    @MainActor func testHeldSessionReportsLostRecipientAfterLeaseCleanup() async throws {
+        let (stream, sink) = AsyncStream<NativePointerActivity.Event>.makeStream()
+        let activity = NativePointerActivity.Operation(sink, generation: 8)
+        let owner = NativeDragSession(), identifier = UUID().uuidString
+        let source = try XCTUnwrap(CGEventSource(stateID: .privateState))
+        var released = false
+        try await NativePointerActivity.$current.withValue(activity) {
+            try await owner.begin(
+                parameters: ["gestureId": identifier, "x": 50, "y": 80, "timeoutMs": 4000],
+                source: source, takeDesktop: { { released = true } }, check: {}, onDispatch: {},
+                post: { _ in }, postRelease: { _ in }, onPosted: {}, releaseEvent: { _, _ in false })
+        }
+        _ = try await owner.end(parameters: ["gestureId": identifier], onDispatch: {}, onPosted: {
+            XCTFail("The absent recipient never received an up")
+        })
+        XCTAssertTrue(released)
+        sink.finish()
+        var publisher = AgentPointerPublisher(roles: nil)
+        var frames = [AgentPointerFrame]()
+        for await event in stream {
+            if let frame = publisher.frame(event, now: 1) { frames.append(frame) }
+        }
+        XCTAssertEqual(frames.first?.kind, .down)
+        XCTAssertEqual(frames.last?.kind, .ended)
+        XCTAssertEqual(frames.last?.generation, 8)
+        XCTAssertEqual(frames.last?.success, false)
+    }
+
     func testNoUserPayloadOrRequeryForTextAndShortcuts() throws {
         let rules = try XCTUnwrap(AgentPointerRoles.load(from: folder))
         var publisher = AgentPointerPublisher(roles: rules)
@@ -100,43 +149,67 @@ final class AgentPointerTests: XCTestCase {
             .field(.init(namespace: "macos.ax", name: "AXSize", capturedValue: .size(120, 30))),
             .field(.init(namespace: "macos.ax", name: "AXValue", capturedValue: .string("secret")))
         ])
-        XCTAssertNil(publisher.frame(.index(.init(nodes: [node])), now: 0))
-        let begin = AgentPointerFrame(kind: .begin, generation: 1)
+        XCTAssertNil(publisher.frame(try observation(node), now: 0))
         for intent in ["insert", "replace", "paste"] {
-            let cue = publisher.frame(.begin(begin, intent: intent, shortcut: nil), now: 1)
+            let cue = publisher.frame(begin(1, intent), now: 1)
             XCTAssertEqual(cue?.role, "text")
         }
-        let shortcut = publisher.frame(.begin(begin, intent: "key", shortcut: "super+c"), now: 2)
+        let shortcut = publisher.frame(begin(1, "key", key: "super+c"), now: 2)
         XCTAssertEqual(shortcut?.role, "copy")
-        _ = publisher.frame(.begin(begin, intent: "click", shortcut: nil), now: 3)
-        let aim = AgentPointerNotice.aim(.init(kind: .aim, generation: 1), reference: node.id)
+        _ = publisher.frame(begin(1, "click"), now: 3)
+        let aim = NativePointerActivity.Event.target(1, node.id, nil)
         let cue = try XCTUnwrap(publisher.frame(aim, now: 3))
         XCTAssertEqual(cue.point, CGPoint(x: 100, y: 65))
         XCTAssertEqual(cue.role, "text")
         let payload = String(decoding: try JSONEncoder().encode(cue), as: UTF8.self)
         XCTAssertFalse(payload.contains("secret") || payload.contains("private-reference"))
-        XCTAssertNil(publisher.frame(.frame(.init(kind: .move, generation: 1)), now: 4))
-        _ = publisher.frame(.begin(begin, intent: "click", shortcut: nil), now: 31)
+        XCTAssertNil(publisher.frame(aim, now: 4))
+        _ = publisher.frame(begin(1, "click"), now: 31)
         XCTAssertNil(publisher.frame(aim, now: 31)?.point)
-        XCTAssertNotNil(publisher.frame(.frame(.init(kind: .move, generation: 1)), now: 31))
+        XCTAssertNotNil(publisher.frame(.posted(1, .mouseMoved, .zero, nil, "click", 1), now: 31))
     }
 
     @MainActor func testPreparationCannotConsumeTheRequestedScrollDirection() async {
-        let (stream, sink) = AsyncStream<AgentPointerNotice>.makeStream()
-        let activity = AgentPointer.Activity(sink, generation: 4, direction: "up")
+        let (stream, sink) = AsyncStream<NativePointerActivity.Event>.makeStream()
+        var publisher = AgentPointerPublisher(roles: nil)
+        _ = publisher.frame(.begin(4, kind: "scroll", key: nil, global: false, button: "left",
+                                   count: 1, direction: "up"), now: 0)
+        let activity = NativePointerActivity.Operation(sink, generation: 4)
         NativeInputActivity.$stage.withValue(.preparation) {
-            activity.move(to: .zero, window: nil)
+            activity.posted(.leftMouseDown, at: .zero, window: nil, kind: .click, count: 1)
         }
         let actual = CGPoint(x: 100, y: 112)
-        activity.move(to: actual, window: nil)
+        activity.posted(.scrollWheel, at: actual, window: nil, kind: .scroll, count: 1)
         sink.finish()
         var moves = [AgentPointerFrame]()
         for await event in stream {
-            if case .frame(let frame) = event { moves.append(frame) }
+            if let frame = publisher.frame(event, now: 1) { moves.append(frame) }
         }
         XCTAssertEqual(moves.count, 1)
         XCTAssertEqual(moves.first?.point, actual)
         XCTAssertEqual(moves.first?.direction, "up")
+    }
+
+    @MainActor func testUnattendedStreamKeepsTheReleaseAndTheActualOutcome() async throws {
+        let (events, sink) = AsyncStream<NativePointerActivity.Event>.makeStream(bufferingPolicy: .bufferingNewest(32))
+        let stream = NativePointerActivity(sink)
+        let activity = try XCTUnwrap(stream.begin("drag_begin", parameters: [:], global: true))
+        for i in 0..<5000 {
+            activity.heldEvent(.leftMouseDragged, at: CGPoint(x: i, y: 4))
+        }
+        activity.ended(at: CGPoint(x: 5000, y: 4), dispatch: "dispatched")
+        activity.recordOutcome(success: false)
+        activity.finish(success: true)
+        stream.shutdown()
+        var frames = [AgentPointerFrame]()
+        var publisher = AgentPointerPublisher(roles: nil)
+        for await event in events {
+            if let frame = publisher.frame(event, now: 1) { frames.append(frame) }
+        }
+        XCTAssertEqual(frames.count, 32)
+        XCTAssertEqual(frames.dropLast().last?.kind, .ended)
+        XCTAssertEqual(frames.dropLast().last?.point, CGPoint(x: 5000, y: 4))
+        XCTAssertEqual(frames.last?.success, false)
     }
 
     func testDispatchRepositionsObservedElementWithoutRepeatingFeedback() throws {
@@ -145,24 +218,22 @@ final class AgentPointerTests: XCTestCase {
             .field(.init(namespace: "macos.ax", name: "AXPosition", capturedValue: .point(60, 200))),
             .field(.init(namespace: "macos.ax", name: "AXSize", capturedValue: .size(80, 24)))
         ])
-        _ = publisher.frame(.index(.init(nodes: [node])), now: 0)
+        _ = publisher.frame(try observation(node), now: 0)
         for action in ["click", "scroll", "insert"] {
-            let begin = AgentPointerFrame(kind: .begin, generation: 1)
-            _ = publisher.frame(.begin(begin, intent: action, shortcut: nil), now: 1)
-            let hint = AgentPointerFrame(kind: .aim, generation: 1, pulses: action == "click" ? 1 : 0,
-                                         direction: action == "scroll" ? "down" : nil)
-            let aim = try XCTUnwrap(publisher.frame(.aim(hint, reference: node.id), now: 2))
+                _ = publisher.frame(begin(1, action), now: 1)
+            let aim = try XCTUnwrap(publisher.frame(.target(1, node.id, nil), now: 2))
             XCTAssertEqual(aim.point, CGPoint(x: 100, y: 212))
-            let actual = AgentPointerFrame(kind: .move, generation: 1, point: CGPoint(x: 100, y: 112),
-                                           pulses: action == "scroll" ? 0 : 1, direction: hint.direction)
-            let dispatch = publisher.frame(.frame(actual), now: 3)
+            let actual = CGPoint(x: 100, y: 112)
+            let event = NativePointerActivity.Event.posted(
+                1, .leftMouseDown, actual, nil, action == "scroll" ? "scroll" : "click", 1)
+            let dispatch = publisher.frame(event, now: 3)
             if action == "insert" {
                 XCTAssertNil(dispatch, "preparing an editor must not redirect a text cue")
             } else {
                 let move = try XCTUnwrap(dispatch)
-                XCTAssertEqual(move.point, actual.point)
-                XCTAssertEqual((aim.pulses ?? 0) + (move.pulses ?? 0), hint.pulses)
-                XCTAssertEqual([aim.direction, move.direction].compactMap { $0 }, [hint.direction].compactMap { $0 })
+                XCTAssertEqual(move.point, actual)
+                XCTAssertEqual((aim.pulses ?? 0) + (move.pulses ?? 0), action == "click" ? 1 : 0)
+                XCTAssertEqual([aim.direction, move.direction].compactMap { $0 }, action == "scroll" ? ["down"] : [])
             }
         }
     }
@@ -175,20 +246,17 @@ final class AgentPointerTests: XCTestCase {
             .field(.init(namespace: "macos.ax", name: "AXPosition", capturedValue: .point(20, 20))),
             .field(.init(namespace: "macos.ax", name: "AXSize", capturedValue: .size(80, 20)))
         ])
-        _ = publisher.frame(.index(.init(nodes: [node])), now: 0)
-        let begin = AgentPointerFrame(kind: .begin, generation: 2)
+        _ = publisher.frame(try observation(node), now: 0)
         for kind in ["drag_move", "drag_end", "click"] {
-            let cue = try XCTUnwrap(publisher.frame(.begin(begin, intent: kind, shortcut: nil), now: 1))
+            let cue = try XCTUnwrap(publisher.frame(begin(2, kind), now: 1))
             XCTAssertEqual(cue.continuesHold, kind != "click")
         }
-        let aim = AgentPointerNotice.aim(.init(kind: .aim, generation: 2), reference: node.id)
+        let aim = NativePointerActivity.Event.target(2, node.id, nil)
         XCTAssertEqual(publisher.frame(aim, now: 2)?.role, "text")
     }
 
     func testStatusFlagsComeOnlyFromExistingObservation() throws {
         var publisher = AgentPointerPublisher(roles: .load(from: folder))
-        let begin = AgentPointerFrame(kind: .begin, generation: 3)
-        _ = publisher.frame(.begin(begin, intent: "click", shortcut: nil), now: 0)
         for (field, value, expected) in [("AXEnabled", false, "not-allowed"), ("AXElementBusy", true, "progress"),
                                          ("AXEnabled", true, "hover")] {
             let node = NativeObservationEncoding.PublishedNode(id: "button", properties: [
@@ -197,8 +265,9 @@ final class AgentPointerTests: XCTestCase {
                 .field(.init(namespace: "macos.ax", name: "AXPosition", capturedValue: .point(30, 40))),
                 .field(.init(namespace: "macos.ax", name: "AXSize", capturedValue: .size(40, 40)))
             ])
-            _ = publisher.frame(.index(.init(nodes: [node])), now: 1)
-            let aim = AgentPointerNotice.aim(.init(kind: .aim, generation: 3), reference: node.id)
+            _ = publisher.frame(begin(3, "click"), now: 0)
+            _ = publisher.frame(try observation(node), now: 1)
+            let aim = NativePointerActivity.Event.target(3, node.id, nil)
             XCTAssertEqual(publisher.frame(aim, now: 1)?.role, expected)
         }
     }

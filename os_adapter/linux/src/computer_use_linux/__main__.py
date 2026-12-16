@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import sys
+import threading
 
 from computer_use_linux.runtime.resources import check_permissions
 from computer_use_linux.runtime.server import Server
@@ -19,7 +20,34 @@ from computer_use_linux.runtime.server import Server
 def native_backend(mode, stopped):
     from computer_use_linux.runtime.native_backend import NativeBackend
 
-    return NativeBackend(mode, stopped)
+    backend = NativeBackend(mode, stopped)
+    start_display(backend.desktop)
+    return backend
+
+
+def start_display(desktop):
+    # Only the session has a subscriber. X11 connections used by input owners,
+    # recovery and permission probes must not start presentation threads.
+    if getattr(desktop, "session_type", None) != "x11" or os.environ.get("COMPUTER_USE_POINTER") == "0":
+        return
+    try:
+        from computer_use_linux.contracts.activity import Activity
+
+        activity = Activity()
+        threading.Thread(target=_display, args=(activity.take,), daemon=True, name="Pointer notices").start()
+        desktop.decoration_class = (f"computer-use-{os.getpid()}", "AgentPointer")
+        desktop.activity = activity
+    except Exception:  # noqa: BLE001 - presentation is optional
+        return
+
+
+def _display(take):
+    try:
+        from computer_use_linux.agent_pointer.publisher import forward
+
+        forward(take)
+    except Exception:  # noqa: BLE001 - even an absent presentation package is optional
+        return
 
 
 def main():

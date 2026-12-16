@@ -12,7 +12,7 @@ import ApplicationServices
     let preview = WindowPreviewStream()
     let drags = NativeDragSession()
     var current: NativeOperation?
-    var pointerActivity: AgentPointer.Activity?
+    var pointerActivity: NativePointerActivity.Operation?
     var retained = [String: NativeOperation]()
     var order = [String]()
     var contracts = [String: [NativePrimitiveContract]]()
@@ -139,12 +139,7 @@ import ApplicationServices
             }
         }
         let activity = mode == "write" && !op.request.isApplicationLifecycle
-            ? state.pointer.begin(
-                kind: op.request.kind,
-                key: op.request.kind == "key" ? op.request.parameters["key"] as? String : nil,
-                global: op.request.globalInput, button: op.request.parameters["button"] as? String ?? "left",
-                direction: op.request.kind == "scroll" ? op.request.parameters["direction"] as? String : nil)
-            : nil
+            ? state.pointer.begin(op.request.kind, parameters: op.request.parameters, global: op.request.globalInput) : nil
         pointerActivity = activity
         let use = op.activityUse
         op.onClose = { [weak self] success in
@@ -175,13 +170,11 @@ import ApplicationServices
             try await NativeInputAuthorization.$globalInputRequested.withValue(
                 token != nil && token == current?.token && current?.request.globalInput == true
             ) {
-              try await AgentPointer.$current.withValue(activity) {
+              try await NativePointerActivity.$current.withValue(activity) {
                 do {
-                    let result = try await DriverPipeline.perform(
+                    return try await DriverPipeline.perform(
                         method, raw, timeoutMs: timeoutMs, operation: self.operation, resource: self.resourceAccess,
                         query: self.queryAccess, control: self.controlAccess, launch: self.launchAccess)
-                    if case .observation(let graph) = result { state.pointer.index(graph) }
-                    return result
                 } catch {
                     activity?.recordOutcome(success: false)
                     throw error

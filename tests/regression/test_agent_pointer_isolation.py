@@ -28,16 +28,66 @@ def test_display_never_decodes_the_execute_receipt_on_the_request_thread():
     # A display-only dictionary lookup used to be able to fail an already dispatched operation.
     runtime = (WINDOWS / "Runtime/NativeIsolatedRuntime.cs").read_text(encoding="utf-8")
     assert 'Wire.Object(result)["errorCode"]' not in runtime
-    assert "pointer.Receipt(result)" in runtime
+    assert "pointer.Receipt(result)" not in runtime
+    assert "pointer.Observe(method, result)" not in runtime
+    projector = (WINDOWS / "AgentPointer/AgentPointer.cs").read_text(encoding="utf-8")
+    assert "delegate AgentPointerFrame" not in projector
+
+
+def test_input_owners_have_no_display_callbacks():
+    for source in ("Control/NativeDragSession.cs", "Runtime/NativeWriteOperation.cs", "Runtime/NativeRuntime.cs"):
+        code = (WINDOWS / source).read_text(encoding="utf-8")
+        assert "DisplayPointer" not in code and "displayPointer" not in code and "> Display;" not in code
+        assert "AgentPointer" not in code
+    for source in ("runtime/server.py", "control/native_drag_session.py", "system/x11.py"):
+        code = (LINUX / source).read_text(encoding="utf-8")
+        assert "agent_pointer import" not in code
+        assert "notify_pointer" not in code and "self.feedback(" not in code
+
+
+def test_only_entry_points_depend_on_the_pointer_frontends():
+    for base, suffix, entry, folder, token in (
+        (MAC, "swift", "Runtime/main.swift", "AgentPointer", "AgentPointer"),
+        (WINDOWS, "cs", "Runtime/Program.cs", "AgentPointer", "AgentPointer"),
+        (LINUX, "py", "__main__.py", "agent_pointer", "agent_pointer"),
+    ):
+        for path in base.rglob(f"*.{suffix}"):
+            if path == base / entry or base / folder in path.parents:
+                continue
+            code = path.read_text(encoding="utf-8")
+            # Windows discovery recognises the two existing native window properties.
+            if path == WINDOWS / "Preview/DesktopDecorationWindow.cs":
+                code = code.replace("ComputerUse.AgentPointer.", "")
+            assert token not in code, path
+
+
+def test_macos_observation_publication_is_immutable_and_after_reply():
+    publisher = (MAC / "AgentPointer/AgentPointerPublisher.swift").read_text(encoding="utf-8")
+    assert "@unchecked Sendable" not in publisher
+    assert "NativeObservationEncoding.PublishedNode" not in publisher
+    driver = (MAC / "Runtime/Driver.swift").read_text(encoding="utf-8")
+    assert driver.index("try send(id, line") < driver.index(".published(line)")
+    assert driver.index("try send(id, data") < driver.index(".published(data)")
+
+
+def test_windows_does_not_present_pointer_if_capture_exclusion_failed():
+    window = (WINDOWS / "Preview/DesktopDecorationWindow.cs").read_text(encoding="utf-8")
+    assert "captureExcluded = SetWindowDisplayAffinity" in window
+    assert "if (!window.CaptureExcluded)" in (WINDOWS / "AgentPointer/AgentPointerDisplay.cs").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_disconnect_owns_held_release_even_if_the_ui_never_exits():
     runtime = (WINDOWS / "Runtime/NativeIsolatedRuntime.cs").read_text(encoding="utf-8")
     assert "StopDisplay(" not in runtime
     close = runtime.split("public void Close()", 1)[1]
-    assert close.index("heldDrag.Dispose()") < close.index("child.Stop(") < close.index("pointer.Dispose()")
+    assert close.index("heldDrag.Dispose()") < close.index("child.Stop(")
+    assert "AgentPointer" not in runtime and "pointer.Dispose()" not in runtime
     ui = (WINDOWS / "AgentPointer/AgentPointer.cs").read_text(encoding="utf-8")
     assert "StopHeldDrag" not in ui and "CancelChild" not in ui
+    assert "new NativeChildProcess(" in ui
+    assert "WaitForExit" not in ui and "QueueUserWorkItem" not in ui
 
 
 def test_frontends_are_separate_from_the_publisher_and_input_mechanisms():

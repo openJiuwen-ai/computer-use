@@ -21,6 +21,8 @@ namespace ComputerUse.Windows
         const string Property = "ComputerUse.AgentPointer.decoration.v1";
         static readonly IntPtr magic = new IntPtr(0x435541);
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+        readonly bool captureExcluded;
+        internal bool CaptureExcluded { get { return captureExcluded; } }
         bool visible;
         volatile bool stopped;
         internal DesktopDecorationWindow(string title)
@@ -28,7 +30,9 @@ namespace ComputerUse.Windows
             CreateHandle(new CreateParams { Caption = title, Style = unchecked((int)0x88000000), ExStyle = 0x080800a0, Width = 1, Height = 1 }); // POPUP|DISABLED; NOACTIVATE|LAYERED|TRANSPARENT|TOOLWINDOW
             SetProp(Handle, Property, magic);
             // WDA_EXCLUDEFROMCAPTURE. No capture request waits for any decoration HWND.
-            SetWindowDisplayAffinity(Handle, 0x11);
+            uint affinity;
+            captureExcluded = SetWindowDisplayAffinity(Handle, 0x11)
+                && GetWindowDisplayAffinity(Handle, out affinity) && affinity == 0x11;
         }
 
         internal static bool IsDecoration(IntPtr handle)
@@ -212,6 +216,8 @@ namespace ComputerUse.Windows
         static extern bool SetProp(IntPtr handle, string name, IntPtr value);
         [DllImport("user32.dll")]
         static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
+        [DllImport("user32.dll")]
+        static extern bool GetWindowDisplayAffinity(IntPtr handle, out uint affinity);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr GetProp(IntPtr handle, string name);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]

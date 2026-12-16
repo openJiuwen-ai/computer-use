@@ -15,11 +15,11 @@ final class AgentPointerIntegrationTests: XCTestCase {
     @MainActor func testRendererIsNotSelectableEvenBeforeItCreatesAWindow() async throws {
         let executable = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
             .appendingPathComponent("computer-use-driver")
-        let (stream, sink) = AsyncStream<AgentPointerNotice>.makeStream()
+        let (stream, sink) = AsyncStream<NativePointerActivity.Event>.makeStream()
         let relay = Task.detached { await AgentPointerPublisher.forward(stream, executable: executable) }
         defer { sink.finish(); relay.cancel() }
-        sink.yield(.begin(.init(kind: .begin, generation: 1), intent: "click", shortcut: nil))
-        sink.yield(.frame(.init(kind: .finish, generation: 1, success: true)))
+        sink.yield(.begin(1, kind: "click", key: nil, global: false, button: "left", count: 1, direction: nil))
+        sink.yield(.finish(1, true))
         var renderer: NSRunningApplication?
         for _ in 0..<100 {
             renderer = NSWorkspace.shared.runningApplications.first {
@@ -78,7 +78,7 @@ final class AgentPointerIntegrationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(400))
             let windows = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true).windows
             XCTAssertTrue(windows.contains {
-                $0.title == AgentPointer.windowTitle && $0.owningApplication?.processID == getpid()
+                $0.title == NativeDesktopDecoration.windowTitle && $0.owningApplication?.processID == getpid()
             })
             XCTAssertTrue(windows.contains { $0.windowID == surface.id })
             let next = try await DesktopCapture.localPixels(geometry)

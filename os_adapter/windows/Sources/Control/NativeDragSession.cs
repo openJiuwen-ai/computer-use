@@ -52,13 +52,12 @@ namespace ComputerUse.Windows
         CancellationTokenSource active;
         INativeDragInput input;
         Held held, ended;
-        internal Action<NativePointerPoint, string> Display;
+        internal NativeMailbox<NativeActivity> Activity;
 
-        void Indicate(NativePointerPoint point, string phase)
+        void PointerEvent(NativePointerPoint point, string phase)
         {
-            // The display sink publishes a scalar snapshot only. It cannot veto a gesture or its cleanup.
-            try { if (Display != null) Display(point, phase); }
-            catch (Exception) { }
+            if (Activity != null)
+                Activity.Post(new NativeActivity { Kind = phase, X = point.X, Y = point.Y });
         }
         bool stopping;
         internal static double Uptime { get { return Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency; } }
@@ -240,7 +239,8 @@ namespace ComputerUse.Windows
             closed.Lease = null;
             held = null;
             ended = closed;
-            if (wasPressed) Indicate(closed.Point, "release");
+            if (wasPressed)
+                PointerEvent(closed.Point, closed.ReleaseDispatch == "dispatched" ? "release" : "recipientGone");
             return true;
         }
 
@@ -324,7 +324,7 @@ namespace ComputerUse.Windows
                     if (!directed) { send(new[] { Move(point, held.Canvas) }); r.Wait(15); }
                     held.Deadline = Uptime + value.Timeout;
                     send(new[] { new NativePointerEvent(2, point.X, point.Y) });
-                    Indicate(held.Point, "press");
+                    PointerEvent(held.Point, "press");
                 }
                 else if (kind == "drag_move")
                 {
@@ -350,7 +350,7 @@ namespace ComputerUse.Windows
                                                            (int)Math.Round(from.Y + ((double)to.Y - from.Y) * step / count));
                         send(new[] { Move(point, canvas) });
                         held.Point = point;
-                        Indicate(held.Point, "drag");
+                        PointerEvent(held.Point, "drag");
                     }
                 }
                 else if (held != null)

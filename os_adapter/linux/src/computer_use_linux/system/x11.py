@@ -23,6 +23,8 @@ _LOG = logging.getLogger(__name__)
 
 class X11:
     session_type = "x11"
+    activity = None
+    decoration_class = None
     can_capture = True
     can_app_drag = True
     notes = []
@@ -57,20 +59,6 @@ class X11:
         self.can_input = self.d.has_extension("XTEST")
         self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
         self.d.sync()
-        try:
-            from computer_use_linux.agent_pointer import connect
-
-            self.agent_pointer = connect()
-        except Exception:  # noqa: BLE001 - optional decoration must never veto a desktop connection
-            self.agent_pointer = None
-
-    def notify_pointer(self, event):
-        # Keep an exception at the optional UI boundary out of paired input and lease cleanup.
-        try:
-            if self.agent_pointer is not None:
-                self.agent_pointer.append(event)
-        except Exception:  # noqa: BLE001
-            return
 
     def atom(self, name):
         return self.d.intern_atom(name)
@@ -182,7 +170,11 @@ class X11:
                 ctx.check()
             try:
                 item = self.info(int(xid))
-                if getattr(item, "wm_class", ()) == ("computer-use", "AgentPointer") and item.override_redirect:
+                if (
+                    self.decoration_class
+                    and getattr(item, "wm_class", ()) == self.decoration_class
+                    and item.override_redirect
+                ):
                     continue
                 if item.rect[2] > 1 and item.rect[3] > 1:
                     result.append(item)
@@ -792,13 +784,15 @@ class X11:
                 # release, but never another requested press or gesture replay.
                 self.buttons.add(number)
                 send(self.xlib.ButtonPress, number)
-                self.notify_pointer(("show", plan["points"][0], "press"))
+                if self.activity is not None:
+                    self.activity.post("press", *plan["points"][0])
                 for x, y in plan["motion"]:
                     ctx.pause(0.012)
                     dragging()
                     ctx.check()
                     send(self.xlib.MotionNotify, x=x, y=y)
-                    self.notify_pointer(("show", (x, y), "drag"))
+                    if self.activity is not None:
+                        self.activity.post("drag", x, y)
             else:
                 for index in range(plan["count"]):
                     validate()
@@ -809,8 +803,8 @@ class X11:
                     self.buttons.discard(number)
                     if kind == "scroll":
                         scroll_step_complete()
-                    if index == 0 or kind == "scroll":
-                        self.notify_pointer(("show", plan["points"][0], kind, button, count, direction))
+                    if self.activity is not None and (index == 0 or kind == "scroll"):
+                        self.activity.post(kind, *plan["points"][0], button, count, direction)
                     if index + 1 < plan["count"]:
                         ctx.pause(0.035)
         finally:
@@ -820,8 +814,8 @@ class X11:
                 else:
                     self.release(event_progress=event_progress)
             finally:
-                if kind == "drag":
-                    self.notify_pointer(("cancel",) if number in self.buttons else ("release",))
+                if kind == "drag" and self.activity is not None:
+                    self.activity.post("release", number not in self.buttons)
 
     # Forward the same atomic gesture and validation contract.
     # pylint: disable-next=too-many-arguments
@@ -882,4 +876,5 @@ class X11:
                         self.text_keyboard.close()
                 finally:
                     self.d.close()
-                    self.notify_pointer(None)
+                    if self.activity is not None:
+                        self.activity.post("close")

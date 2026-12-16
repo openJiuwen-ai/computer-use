@@ -17,8 +17,8 @@ import CoreGraphics
     private let state: NativeDesktopState
     private var closePickerSetup: (@MainActor () async -> Void)?
 
-    init(pickerOnly: Bool = false) {
-        state = NativeDesktopState(sharing: WindowSharing(pickerOnly: pickerOnly))
+    init(pickerOnly: Bool = false, pointer: NativePointerActivity = NativePointerActivity()) {
+        state = NativeDesktopState(sharing: WindowSharing(pickerOnly: pickerOnly), pointer: pointer)
     }
 
     func preparePickerCapture(_ setup: PickerCaptureStartup) {
@@ -65,12 +65,13 @@ import CoreGraphics
         try FileHandle.standardOutput.write(contentsOf: data)
     }
 
-    private func reply(_ id: Int64, _ payload: [String: Any], remember: Bool = false) {
+    private func reply(_ id: Int64, _ payload: [String: Any], remember: Bool = false, observation: Bool = false) {
         do {
             let value = payload.merging(["version": wireVersion, "session": session, "id": id]) { _, envelope in envelope }
             var data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .fragmentsAllowed])
             data.append(10)
             try send(id, data, remember: remember)
+            if observation { state.pointer.published(data) }
         } catch { shutdown(code: 1) }
     }
 
@@ -81,9 +82,10 @@ import CoreGraphics
             }
             if let line {
                 try send(id, line, remember: true)
+                state.pointer.published(line)
             } else {
                 NativeMetrics.measureDiagnostic(.observationFallbackReply) {
-                    reply(id, ["result": observation.record()], remember: true)
+                    reply(id, ["result": observation.record()], remember: true, observation: true)
                 }
             }
         } catch { shutdown(code: 1) }
