@@ -1,7 +1,7 @@
 {
   "version": 1,
   "hotspot": [18.9, 17.85],
-  "display": { "scale": 1.2 },
+  "display": { "scale": 1.44 },
   "move": { "minMs": 120, "maxMs": 280, "pointsPerSecond": 1800, "easing": [0.42, 0, 0.58, 1] },
   "appearMs": 120,
   "idle": { "delayMs": 5000, "opacity": 0.6, "fadeMs": 300, "wakeMs": 100 },

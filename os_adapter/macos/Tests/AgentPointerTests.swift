@@ -24,12 +24,13 @@ final class AgentPointerTests: XCTestCase {
         let nose = CGPoint(x: tip.x, y: art.bounds.height - tip.y)
         XCTAssertEqual(art.convert(nose, to: host).x, target.x, accuracy: 0.001)
         XCTAssertEqual(art.convert(nose, to: host).y, target.y, accuracy: 0.001)
-        XCTAssertEqual(art.convert(art.bounds, to: host).width, 60.48, accuracy: 0.001)
-        XCTAssertEqual(art.contentsScale, 2.4, accuracy: 0.001)
+        let side = AgentPointerAssets.size.width * AgentPointerAssets.displayScale
+        XCTAssertEqual(art.convert(art.bounds, to: host).width, side, accuracy: 0.001)
+        XCTAssertEqual(art.contentsScale, 2 * AgentPointerAssets.displayScale, accuracy: 0.001)
         view.show("text")
         let text = try XCTUnwrap(view.layer.sublayers?.last)
         let frame = text.convert(text.bounds, to: host)
-        XCTAssertEqual(frame.width, 60.48, accuracy: 0.001)
+        XCTAssertEqual(frame.width, side, accuracy: 0.001)
         XCTAssertEqual(frame.midX, target.x, accuracy: 0.001)
         XCTAssertEqual(frame.midY, target.y, accuracy: 0.001)
     }
