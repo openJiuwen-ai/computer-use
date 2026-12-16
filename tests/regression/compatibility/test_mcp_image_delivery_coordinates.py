@@ -321,7 +321,8 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
 
                 self.capture((1120, 600), ref="desktop:new")
                 await self.execute("new = read()")
-                result = await self.execute("p = p.at((520, 128))\np.preview()")
+                result = await self.execute("page = obs.read_details()\np = p.at((520, 128))\np.preview()")
+                self.assertEqual(result["content"][0]["text"], self.runtime.task_namespace["page"].text)
                 (detail,) = [block for block in result["content"] if block["type"] == "image"]
                 self.assertIn("2048x657", detail["_meta"]["computer-use"]["caption"])
                 result = await self.execute("computer.click(target=p)")

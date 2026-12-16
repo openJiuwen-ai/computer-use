@@ -70,11 +70,11 @@ If permissions are missing, open System Settings and the **Jiuwen CUA** permissi
 2. If the app is absent, drag it from the guide into the list. If dragging is unavailable, click **Copy App Path**, click **+** in System Settings, press **Shift-Command-G**, paste the path, and open the app. Then enable the switch.
 3. If macOS asks you to quit and reopen the app, follow the prompt and run the permission check again.
 
-Open an app with a window, such as Calculator. The first command lists running apps. Replace `APP_ID` in the second with an ID from the list. Expect controls or text from the window and a nonzero screenshot byte count.
+Open an app with a window, such as Calculator. The first command prints the application list. Replace `APP_ID` in the second with the ID of a running app from the list. Expect controls or text from the window and a nonzero screenshot byte count.
 
 ```sh
-.venv/bin/python -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.venv/bin/python -c "from computer_use import Computer; o = Computer().app('APP_ID').read(view='both'); print(o.text); print(len(o.screenshot or b''))"
+.venv/bin/python -c "from computer_use import Computer; Computer().list_apps()"
+.venv/bin/python -c "from computer_use import Computer; Computer().app('APP_ID').read(view='both')"
 ```
 
 ## Troubleshooting

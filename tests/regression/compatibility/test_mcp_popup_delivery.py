@@ -301,7 +301,7 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
         _, initial = await call(
             inspect.getsource(popup_fixture) + f"\nglobals().update(vars(popup_fixture({failure!r})))\napp.read()"
         )
-        assert "Unchanged parent control" in initial
+        assert initial.count("Unchanged parent control") == 1
         match = re.search(r"(\d+) button Add application", initial)
         assert match is not None, initial
         # No explicit read, private collector call, or manually published observation.
