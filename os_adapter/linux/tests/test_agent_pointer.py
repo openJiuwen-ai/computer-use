@@ -104,6 +104,22 @@ def test_glyph_coverage_and_transitions():
     assert paint.role_for(pointer.Sample((1, 2), "drag", 0), 75, "not-allowed") == "no-drop"
 
 
+def test_display_scale_keeps_the_plane_and_text_on_the_same_target():
+    pytest.importorskip("Xlib")
+    paint = importlib.import_module("computer_use_linux.agent_pointer.x11")
+    overlay = paint.Overlay.__new__(paint.Overlay)
+    overlay.window = overlay.connection = Mock()
+    overlay.gc, overlay.art = Mock(), Image.new("RGBA", (202, 202))
+    overlay.alpha = overlay.little = True
+    overlay.depth, overlay.visible, overlay.sample = 32, False, None
+    for role, offset in ((None, (22.5, 21.25)), ("text", (30, 30))):
+        overlay.draw(pointer.Sample((125, 90), "begin", 0, role=role), 0)
+        assert overlay.window.put_image.call_args.args[3:5] == (60, 60)
+        origin = overlay.window.configure.call_args.kwargs
+        assert abs(origin["x"] + offset[0] - 125) <= 0.5
+        assert abs(origin["y"] + offset[1] - 90) <= 0.5
+
+
 def test_feedback_is_distinct_for_buttons_hold_and_release():
     pytest.importorskip("Xlib")
     paint = importlib.import_module("computer_use_linux.agent_pointer.x11")

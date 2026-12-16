@@ -12,6 +12,28 @@ final class AgentPointerTests: XCTestCase {
             .deletingLastPathComponent().appendingPathComponent("assets/agent-pointer")
     }
 
+    @MainActor func testDisplayScaleKeepsThePaperPlaneAndTextHotspotsFixed() throws {
+        let host = CALayer()
+        let view = AgentPointerAppearance(folder: folder)
+        host.addSublayer(view.layer)
+        let target = CGPoint(x: 80, y: 90)
+        view.moveTo(target, animated: false, scale: 2)
+        let layers = try XCTUnwrap(view.layer.sublayers?.first?.sublayers)
+        let art = try XCTUnwrap(layers.first { !($0 is CAShapeLayer) }?.sublayers?.first)
+        let tip = AgentPointerAssets.hotspot
+        let nose = CGPoint(x: tip.x, y: art.bounds.height - tip.y)
+        XCTAssertEqual(art.convert(nose, to: host).x, target.x, accuracy: 0.001)
+        XCTAssertEqual(art.convert(nose, to: host).y, target.y, accuracy: 0.001)
+        XCTAssertEqual(art.convert(art.bounds, to: host).width, 60.48, accuracy: 0.001)
+        XCTAssertEqual(art.contentsScale, 2.4, accuracy: 0.001)
+        view.show("text")
+        let text = try XCTUnwrap(view.layer.sublayers?.last)
+        let frame = text.convert(text.bounds, to: host)
+        XCTAssertEqual(frame.width, 60.48, accuracy: 0.001)
+        XCTAssertEqual(frame.midX, target.x, accuracy: 0.001)
+        XCTAssertEqual(frame.midY, target.y, accuracy: 0.001)
+    }
+
     @MainActor func testAllRoleImagesAndSafeMissingAssetFallback() throws {
         let rules = try XCTUnwrap(AgentPointerRoles.load(from: folder))
         XCTAssertEqual(rules.glyphs.count, 30)

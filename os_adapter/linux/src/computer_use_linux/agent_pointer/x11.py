@@ -17,7 +17,9 @@ from Xlib.protocol import rq
 
 from .assets import MOTION, RULES, SVG, glyph
 
-_SIZE = math.ceil(float(ElementTree.fromstring(SVG).attrib["width"]))
+_ART_SIZE = float(ElementTree.fromstring(SVG).attrib["width"])
+_SIZE = round(_ART_SIZE * MOTION["display"]["scale"])
+_HOTSPOT = tuple(v * _SIZE / _ART_SIZE for v in MOTION["hotspot"])
 _SAMPLES = 4
 _TIP = tuple(round(v * _SAMPLES) for v in MOTION["hotspot"])
 
@@ -81,7 +83,8 @@ def artwork():
 
     # Oversample the SVG once. Keep viewBox coordinates, including the tip, in logical pixels.
     loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
-    loader.set_size(_SIZE * _SAMPLES, _SIZE * _SAMPLES)
+    side = round(_ART_SIZE * _SAMPLES)
+    loader.set_size(side, side)
     loader.write(SVG.encode())
     loader.close()
     pixbuf = loader.get_pixbuf()
@@ -296,7 +299,7 @@ class Overlay(AbstractContextManager):
         image = role_image(role) if role in RULES["glyphs"] else None
         if image is None:
             image = frame(self.art, sample, elapsed)
-            hotspot = MOTION["hotspot"]
+            hotspot = _HOTSPOT
         else:
             hotspot = tuple(value * _SIZE / 56 for value in RULES["glyphs"][role])
             if role == "wait":

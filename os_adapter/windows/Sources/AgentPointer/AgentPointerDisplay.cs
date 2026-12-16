@@ -287,7 +287,7 @@ namespace ComputerUse.Windows
             var point = Position(now);
             if (surface != null) point = new PointF(point.X + frame.X, point.Y + frame.Y);
             if (!frame.Contains(Point.Round(point))) { window.Hide(); return; }
-            float scale = DesktopDecorationWindow.Scale(point);
+            float scale = DesktopDecorationWindow.Scale(point) * (float)AgentPointerAssets.DisplayScale;
             var bounds = AgentPointerArtwork.Bounds;
             var position = new Point((int)Math.Floor(point.X + bounds.Left * scale),
                                      (int)Math.Floor(point.Y + bounds.Top * scale));

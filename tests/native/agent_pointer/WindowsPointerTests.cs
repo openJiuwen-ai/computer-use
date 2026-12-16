@@ -182,9 +182,10 @@ namespace ComputerUse.Windows
             var rules = AgentPointerRoles.Load();
             Require(rules.glyphs != null && rules.glyphs.Count == 30, "resources");
             using (var cursor = new AgentPointerCursor())
-            foreach (float scale in new[] { 1f, 1.25f, 1.5f, 2f })
+            foreach (float dpi in new[] { 1f, 1.25f, 1.5f, 2f })
             foreach (string name in rules.glyphs.Keys)
             {
+                float scale = dpi * (float)AgentPointerAssets.DisplayScale;
                 int side = (int)Math.Ceiling(AgentPointerArtwork.Bounds.Width * scale) + 1;
                 using (var image = new Bitmap(side, side, PixelFormat.Format32bppPArgb))
                 using (var g = Graphics.FromImage(image))

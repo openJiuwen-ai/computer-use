@@ -44,6 +44,7 @@ private final class AgentPointerArtworkLayer: CALayer {
             value.anchorPoint = .zero
             value.actions = ["opacity": NSNull(), "path": NSNull(), "strokeColor": NSNull()]
         }
+        layer.setAffineTransform(CGAffineTransform(scaleX: Style.displayScale, y: Style.displayScale))
         body.bounds = CGRect(origin: .zero, size: Style.size)
         body.position = CGPoint(x: -Style.hotspot.x, y: Style.hotspot.y - Style.size.height)
         body.needsDisplayOnBoundsChange = true
@@ -156,9 +157,10 @@ private final class AgentPointerArtworkLayer: CALayer {
         let changed = layer.position != position
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if body.contentsScale != scale { body.setNeedsDisplay() }
+        let rasterScale = scale * Style.displayScale
+        if body.contentsScale != rasterScale { body.setNeedsDisplay() }
         for value in [layer, entrance, glyph, body, flash, ring, repeatRing, down, held, accent] {
-            value.contentsScale = scale
+            value.contentsScale = rasterScale
         }
         layer.isHidden = false
         layer.position = position

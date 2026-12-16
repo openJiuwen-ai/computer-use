@@ -117,11 +117,12 @@ def motion_schema(m):
                 "invalid animation keyframe times",
             )
 
-    keys(m, "version hotspot move appearMs idle press ripple drag feedback reducedMotion")
+    keys(m, "version hotspot display move appearMs idle press ripple drag feedback reducedMotion")
     require(type(m["version"]) in (int, float) and m["version"] == 1, "unsupported motion version")
     array(m["hotspot"], length=2)
     numeric(m["appearMs"], positive=True)
     groups = {
+        "display": "scale",
         "move": "minMs maxMs pointsPerSecond easing",
         "idle": "delayMs opacity fadeMs wakeMs",
         "press": "durationMs scales times doubleDurationMs doubleScales doubleTimes",
