@@ -59,7 +59,8 @@ namespace ComputerUse.ChildSession
         internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
-        // fit = SmartSizing overview (default). pixel = 1:1 after Connected (sharp).
+        // fit = whole desktop, live-scaled into the current window (default).
+        // pixel = native 1:1 crop inside the same window.
         internal static string PreviewScale;
 
         internal static void Load()
@@ -129,6 +130,7 @@ namespace ComputerUse.ChildSession
     internal sealed class SessionHost : IDisposable
     {
         private readonly PreviewForm form;
+        private readonly NativeDesktopHost desktop;
         private readonly RdpSurface surface;
         private readonly uint consoleSession;
         private object remote;
@@ -141,8 +143,9 @@ namespace ComputerUse.ChildSession
         {
             consoleSession = NativeSession.ActiveConsole();
             form = new PreviewForm();
+            desktop = new NativeDesktopHost();
             surface = new RdpSurface { Dock = DockStyle.Fill };
-            form.Controls.Add(surface);
+            desktop.Controls.Add(surface);
         }
 
         internal void Run()
@@ -156,6 +159,8 @@ namespace ComputerUse.ChildSession
                 + " start=" + HostSettings.StartProgram);
 
             form.Show();
+            desktop.Show();
+            desktop.HideFromUser();
             ArmScaleHandlers();
             surface.CreateControl();
             remote = surface.ControlObject;
@@ -176,6 +181,7 @@ namespace ComputerUse.ChildSession
                 {
                     linked = true;
                     HostLog.Write("connected");
+                    form.AttachDesktopPreview(desktop);
                     ApplyPreviewScale();
                     UpdateTitle();
                 }
@@ -244,33 +250,31 @@ namespace ComputerUse.ChildSession
                 return;
             }
             form.Text = HostSettings.IsPixelScale()
-                ? "Computer Use - isolated desktop (pixel 1:1; F2 for fit)"
-                : "Computer Use - isolated desktop (fit; F2 for pixel)";
+                ? "Computer Use - isolated desktop (pixel; double-click title for fit)"
+                : "Computer Use - isolated desktop (fit; double-click title for pixel)";
         }
 
         private void ApplyPreviewScale()
         {
             if (advanced == null || !HostSettings.PreviewVisible)
                 return;
+            form.LockPreviewBounds();
             try
             {
-                Dynamic.Set(advanced, "SmartSizing", !HostSettings.IsPixelScale());
+                // Keep the isolated desktop at native pixels; the preview window
+                // shows a live DWM thumbnail of that framebuffer.
+                Dynamic.Set(advanced, "SmartSizing", false);
             }
             catch (Exception error)
             {
                 HostLog.Write("SmartSizing: " + error.Message);
             }
-            if (HostSettings.IsPixelScale())
+            surface.Dock = DockStyle.Fill;
+            form.LayoutDesktopPreview();
+            form.RestorePreviewBounds();
+            if (form.IsHandleCreated)
             {
-                form.AutoScroll = true;
-                surface.Dock = DockStyle.None;
-                surface.Location = Point.Empty;
-                surface.Size = new Size(HostSettings.Width, HostSettings.Height);
-            }
-            else
-            {
-                form.AutoScroll = false;
-                surface.Dock = DockStyle.Fill;
+                form.BeginInvoke(new Action(form.RestorePreviewBounds));
             }
         }
 
@@ -408,7 +412,9 @@ namespace ComputerUse.ChildSession
 
         public void Dispose()
         {
+            form.DetachDesktopPreview();
             CloseRemote();
+            desktop.Dispose();
             form.Dispose();
             surface.Dispose();
         }
@@ -443,8 +449,7 @@ namespace ComputerUse.ChildSession
                 previewHeight = Math.Max(240, work.Height - 48);
                 previewWidth = Math.Max(320, previewHeight * HostSettings.Width / HostSettings.Height);
             }
-            // Sizable + maximize: RDP surface is Dock.Fill, so enlarging scales the
-            // same session framebuffer instead of staying stuck at a soft 520px strip.
+            // Sizable + maximize: the live desktop thumbnail follows the client size.
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimumSize = new Size(360, 280);
@@ -500,6 +505,115 @@ namespace ComputerUse.ChildSession
             return MaActivate;
         }
 
+        private Rectangle lockedBounds;
+        private FormWindowState lockedState;
+        private bool boundsLocked;
+        private IntPtr thumbnail;
+        private NativeDesktopHost desktopSource;
+
+        internal static Rectangle FitInside(Size source, Size dest)
+        {
+            if (source.Width <= 0 || source.Height <= 0 || dest.Width <= 0 || dest.Height <= 0)
+                return new Rectangle(Point.Empty, dest);
+            var scale = Math.Min(dest.Width / (float)source.Width, dest.Height / (float)source.Height);
+            var width = Math.Max(1, (int)Math.Round(source.Width * scale));
+            var height = Math.Max(1, (int)Math.Round(source.Height * scale));
+            return new Rectangle((dest.Width - width) / 2, (dest.Height - height) / 2, width, height);
+        }
+
+        internal void AttachDesktopPreview(NativeDesktopHost source)
+        {
+            desktopSource = source;
+            if (!HostSettings.PreviewVisible || source == null || !IsHandleCreated || !source.IsHandleCreated)
+                return;
+            DetachDesktopPreview();
+            desktopSource = source;
+            var hr = DwmPreview.Register(Handle, source.Handle, out thumbnail);
+            if (hr != 0)
+            {
+                thumbnail = IntPtr.Zero;
+                HostLog.Write("preview thumbnail register failed: 0x" + hr.ToString("X"));
+                return;
+            }
+            HostLog.Write("preview thumbnail attached");
+            LayoutDesktopPreview();
+        }
+
+        internal void DetachDesktopPreview()
+        {
+            if (thumbnail == IntPtr.Zero)
+                return;
+            DwmPreview.Unregister(thumbnail);
+            thumbnail = IntPtr.Zero;
+        }
+
+        internal void LayoutDesktopPreview()
+        {
+            if (!HostSettings.PreviewVisible)
+                return;
+            var desktopSize = new Size(HostSettings.Width, HostSettings.Height);
+            if (HostSettings.IsPixelScale())
+            {
+                AutoScroll = true;
+                AutoScrollMinSize = desktopSize;
+            }
+            else
+            {
+                AutoScroll = false;
+                AutoScrollMinSize = Size.Empty;
+                AutoScrollPosition = Point.Empty;
+            }
+            if (thumbnail == IntPtr.Zero)
+                return;
+            Rectangle dest;
+            if (HostSettings.IsPixelScale())
+            {
+                dest = new Rectangle(AutoScrollPosition.X, AutoScrollPosition.Y, desktopSize.Width, desktopSize.Height);
+            }
+            else
+            {
+                dest = FitInside(desktopSize, ClientSize);
+            }
+            var hr = DwmPreview.Place(thumbnail, dest);
+            if (hr != 0)
+                HostLog.Write("preview thumbnail layout failed: 0x" + hr.ToString("X"));
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutDesktopPreview();
+        }
+
+        protected override void OnScroll(ScrollEventArgs se)
+        {
+            base.OnScroll(se);
+            LayoutDesktopPreview();
+        }
+
+        internal void LockPreviewBounds()
+        {
+            lockedState = WindowState;
+            lockedBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            boundsLocked = true;
+        }
+
+        internal void RestorePreviewBounds()
+        {
+            if (!boundsLocked)
+                return;
+            if (lockedState == FormWindowState.Maximized)
+            {
+                if (WindowState != FormWindowState.Maximized)
+                    WindowState = FormWindowState.Maximized;
+                return;
+            }
+            if (WindowState != FormWindowState.Normal)
+                WindowState = FormWindowState.Normal;
+            if (Bounds != lockedBounds)
+                Bounds = lockedBounds;
+        }
+
         internal void RequestScaleToggle()
         {
             var handler = ScaleToggleRequested;
@@ -536,6 +650,136 @@ namespace ComputerUse.ChildSession
                 return;
             }
             base.WndProc(ref m);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            DetachDesktopPreview();
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class NativeDesktopHost : Form
+    {
+        private const int DwmwaCloak = 13;
+        private const int HwndBottom = 1;
+        private const uint SwpNoActivate = 0x0010;
+        private const uint SwpNoMove = 0x0002;
+        private const uint SwpNoSize = 0x0001;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
+
+        internal NativeDesktopHost()
+        {
+            Text = "Computer Use - isolated desktop source";
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            FormBorderStyle = FormBorderStyle.None;
+            ClientSize = new Size(HostSettings.Width, HostSettings.Height);
+            // DWM stops composing fully off-screen windows, so keep the native
+            // framebuffer on-screen and hide it from the user instead.
+            var work = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(work.Left, work.Top);
+            Opacity = 0;
+        }
+
+        internal void HideFromUser()
+        {
+            if (!IsHandleCreated)
+                return;
+            var cloak = 1;
+            DwmSetWindowAttribute(Handle, DwmwaCloak, ref cloak, sizeof(int));
+            SetWindowPos(Handle, (IntPtr)HwndBottom, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate);
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                parameters.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                parameters.ExStyle |= 0x00000020; // WS_EX_TRANSPARENT
+                return parameters;
+            }
+        }
+    }
+
+    internal static class DwmPreview
+    {
+        private const int DestRect = 0x00000001;
+        private const int Opacity = 0x00000004;
+        private const int Visible = 0x00000008;
+        private const int SourceClientAreaOnly = 0x00000010;
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmRegisterThumbnail(IntPtr dest, IntPtr src, out IntPtr thumb);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmUnregisterThumbnail(IntPtr thumb);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmUpdateThumbnailProperties(IntPtr thumb, ref ThumbnailProperties props);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect
+        {
+            internal int Left;
+            internal int Top;
+            internal int Right;
+            internal int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ThumbnailProperties
+        {
+            internal int Flags;
+            internal NativeRect Destination;
+            internal NativeRect Source;
+            internal byte Opacity;
+            [MarshalAs(UnmanagedType.Bool)]
+            internal bool Visible;
+            [MarshalAs(UnmanagedType.Bool)]
+            internal bool SourceClientAreaOnly;
+        }
+
+        internal static int Register(IntPtr dest, IntPtr src, out IntPtr thumb)
+        {
+            return DwmRegisterThumbnail(dest, src, out thumb);
+        }
+
+        internal static void Unregister(IntPtr thumb)
+        {
+            if (thumb != IntPtr.Zero)
+                DwmUnregisterThumbnail(thumb);
+        }
+
+        internal static int Place(IntPtr thumb, Rectangle dest)
+        {
+            var props = new ThumbnailProperties
+            {
+                Flags = DestRect | Opacity | Visible | SourceClientAreaOnly,
+                Destination = new NativeRect
+                {
+                    Left = dest.Left,
+                    Top = dest.Top,
+                    Right = dest.Right,
+                    Bottom = dest.Bottom
+                },
+                Opacity = 255,
+                Visible = true,
+                SourceClientAreaOnly = true
+            };
+            return DwmUpdateThumbnailProperties(thumb, ref props);
         }
     }
 
@@ -709,6 +953,19 @@ namespace ComputerUse.ChildSession
             };
             form.Show();
             Application.DoEvents();
+            form.LockPreviewBounds();
+            var kept = form.Bounds;
+            form.Bounds = new Rectangle(kept.X, kept.Y, kept.Width + 400, kept.Height + 300);
+            form.RestorePreviewBounds();
+            Application.DoEvents();
+            if (form.Bounds != kept)
+                throw new InvalidOperationException("pixel layout must keep the current preview window size");
+            var fitted = PreviewForm.FitInside(new Size(1872, 1248), new Size(960, 640));
+            if (fitted.Width != 960 || fitted.Height != 640 || fitted.X != 0 || fitted.Y != 0)
+                throw new InvalidOperationException("fit must scale the whole desktop into the current preview window");
+            var letterbox = PreviewForm.FitInside(new Size(1872, 1248), new Size(960, 500));
+            if (letterbox.Width != 750 || letterbox.Height != 500 || letterbox.X != 105)
+                throw new InvalidOperationException("fit must letterbox instead of cropping the desktop");
 
             var client = (IntPtr)((12 << 16) | 12);
             SendMessage(surface.Handle, 0x0201, (IntPtr)1, client);

@@ -86,7 +86,7 @@ PREVIEW_SCALES = (PREVIEW_SCALE_PIXEL, PREVIEW_SCALE_FIT)
 
 
 def normalize_preview_scale(value) -> str:
-    """Return ``fit`` (SmartSizing) or ``pixel`` (1:1); unknown values become fit."""
+    """Return ``fit`` (whole desktop scaled into the window) or ``pixel`` (1:1); unknown values become fit."""
     if isinstance(value, str) and value.strip().casefold() == PREVIEW_SCALE_PIXEL:
         return PREVIEW_SCALE_PIXEL
     return PREVIEW_SCALE_FIT

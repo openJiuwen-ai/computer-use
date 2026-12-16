@@ -436,3 +436,14 @@ def test_preview_caption_double_click_toggles_scale_without_maximizing(tmp_path)
     )
     completed = subprocess.run([probe], check=True, timeout=15, capture_output=True, text=True)
     assert "preview scale toggle ok" in completed.stdout
+    source_text = source.read_text(encoding="utf-8")
+    assert "F2 for pixel" not in source_text
+    assert "F2 for fit" not in source_text
+    assert "double-click title for pixel" in source_text
+    assert "DwmRegisterThumbnail" in source_text
+    assert "NativeDesktopHost" in source_text
+    assert "HideFromUser" in source_text
+    assert "Opacity = 0" in source_text
+    assert "FitInside" in source_text
+    assert "PrintWindow" not in source_text
+    assert "Location = new Point(-32000, -32000)" not in source_text.split("class NativeDesktopHost")[1].split("class DwmPreview")[0]

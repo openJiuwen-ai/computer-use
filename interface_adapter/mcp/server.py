@@ -288,8 +288,9 @@ def cli(argv=None):
         choices=("pixel", "fit"),
         default="fit",
         help=(
-            "Preview scaling: fit uses SmartSizing to show the whole desktop (default); "
-            "pixel keeps a sharp 1:1 RDP surface with scrollbars."
+            "Preview scaling: fit paints the isolated desktop at native pixels and scales "
+            "the whole desktop into the current preview window (default); pixel keeps the "
+            "preview window size and shows a sharp 1:1 view with scrolling."
         ),
     )
     isolated.add_argument(
