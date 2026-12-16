@@ -30,10 +30,12 @@ class Display:
 
     def accept(self, message, now, current_point):
         kind = message["kind"]
-        if kind == "hide":
+        if kind == "cancel":
+            self.hidden, self.latest = True, None
+        elif kind == "hide":
             self.hidden = True
         elif kind == "finish":
-            self.hidden = False
+            self.hidden = self.latest is None
             if self.latest and self.latest.active:
                 self.latest = replace(self.latest, active=False, at=now)
         else:

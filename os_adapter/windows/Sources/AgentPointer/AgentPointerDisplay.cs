@@ -102,15 +102,23 @@ namespace ComputerUse.Windows
             return new PointF(from.X + (goal.X - from.X) * fraction, from.Y + (goal.Y - from.Y) * fraction);
         }
 
+        internal static PointF? TargetPoint(AgentPointerFrame frame, Rectangle bounds, bool window)
+        {
+            var point = new PointF(frame.X.Value, frame.Y.Value);
+            if (window && !frame.WindowLocal) point = new PointF(point.X - bounds.X, point.Y - bounds.Y);
+            var area = window ? new Rectangle(Point.Empty, bounds.Size) : bounds;
+            return area.Contains(Point.Round(point)) ? point : (PointF?)null;
+        }
+
         void Aim(AgentPointerFrame frame, AgentPointerSurface window, bool reduced, double now)
         {
             var bounds = Bounds(window);
             PointF point;
             if (frame.X.HasValue && frame.Y.HasValue)
             {
-                point = new PointF(frame.X.Value, frame.Y.Value);
-                if (!bounds.Contains(Point.Round(point))) { offset = null; return; }
-                if (window != null) point = new PointF(point.X - bounds.X, point.Y - bounds.Y);
+                var target = TargetPoint(frame, bounds, window != null);
+                if (!target.HasValue) { offset = null; return; }
+                point = target.Value;
             }
             else if (window != null)
             {

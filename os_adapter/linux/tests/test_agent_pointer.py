@@ -3,6 +3,11 @@
 """Display-only behavior, with no connection to a live desktop."""
 
 import importlib
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -221,3 +226,76 @@ def test_failed_mailbox_wakeup_cannot_abort_publication(monkeypatch):
     assert mailbox.take() == ("show", (4, 8), "press")
     assert mailbox.take() == ("release",)
     assert mailbox.take() is None
+
+
+@pytest.mark.parametrize("fail", [True, False])
+def test_drag_feedback_follows_the_actual_release(fail):
+    from computer_use_linux.contracts.protocol import Failure
+    from computer_use_linux.system.x11 import X11
+
+    native = X11.__new__(X11)
+    native.can_input = native.allow_global_input = True
+    native.require_idle_input = Mock()
+    native.xlib = SimpleNamespace(MotionNotify=6, ButtonPress=4, ButtonRelease=5, KeyRelease=3)
+    native.root = SimpleNamespace(get_geometry=lambda: SimpleNamespace(width=400, height=300))
+    native.keys, native.buttons, native.agent_pointer = set(), set(), []
+
+    def inject(kind, *_args):
+        if fail and kind == native.xlib.ButtonRelease:
+            raise OSError("release failed")
+
+    native._event = inject  # pylint: disable=protected-access
+    points = ((50, 70), (130, 80))
+    if fail:
+        with pytest.raises(Failure) as error:
+            native.pointer_sequence("drag", points, Mock())
+        assert error.value.code == "execution_unknown" and native.buttons == {1}
+    else:
+        native.pointer_sequence("drag", points, Mock())
+        assert not native.buttons
+    stream, display = publisher.Notices(), pointer.Display()
+    for event in native.agent_pointer:
+        display.accept(stream.notice(event), 0, None)
+    display.accept({"kind": "finish"}, 1, None)
+    assert not stream.held
+    if fail:
+        assert display.hidden and display.latest is None
+    else:
+        assert display.latest.kind == "drop" and display.latest.point == points[-1]
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="Requires POSIX process control")
+def test_shutting_down_reaps_stopped_renderer():
+    # A real interpreter shutdown can terminate daemon threads between EOF and kill.
+    driver = """
+import os, signal, subprocess, sys, threading
+from computer_use_linux.agent_pointer import connect, publisher
+
+launched = threading.Event()
+
+def launch():
+    child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
+    os.kill(child.pid, signal.SIGSTOP)
+    os.waitpid(child.pid, os.WUNTRACED)
+    print(child.pid, flush=True)
+    launched.set()
+    return child
+
+publisher.launch = launch
+mailbox = connect()
+mailbox.append(("show", (30, 40), "press"))
+assert launched.wait(3)
+mailbox.append(None)
+"""
+    env = dict(os.environ, COMPUTER_USE_POINTER="1", PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    parent = subprocess.run([sys.executable, "-c", driver], env=env, stdout=subprocess.PIPE, timeout=6, check=True)
+    pid = int(parent.stdout)
+    try:
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass

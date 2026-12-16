@@ -821,7 +821,7 @@ class X11:
                     self.release(event_progress=event_progress)
             finally:
                 if kind == "drag":
-                    self.notify_pointer(("release",))
+                    self.notify_pointer(("cancel",) if number in self.buttons else ("release",))
 
     # Forward the same atomic gesture and validation contract.
     # pylint: disable-next=too-many-arguments

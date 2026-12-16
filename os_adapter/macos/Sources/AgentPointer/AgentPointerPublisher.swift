@@ -68,7 +68,8 @@ enum AgentPointerNotice: Sendable {
 struct AgentPointerPublisher {
     let roles: AgentPointerRoles?
     private var elements = [String: (CGPoint, String?, TimeInterval)]()
-    private var semantic = false
+    private var aimed: AgentPointerFrame?
+    private var pointerIntent: NativePointerIntent.Kind?
     private var intentRole: String?
 
     init(roles: AgentPointerRoles?) { self.roles = roles }
@@ -102,7 +103,8 @@ struct AgentPointerPublisher {
             }
             return nil
         case .begin(var frame, let intent, let shortcut):
-            semantic = false
+            aimed = nil
+            pointerIntent = NativePointerIntent.Kind(rawValue: intent)
             intentRole = roles?.intents[intent] ?? shortcut.flatMap { roles?.keys[$0.lowercased()] }
             frame.role = intentRole
             frame.continuesHold = intent == "drag_move" || intent == "drag_end"
@@ -113,15 +115,20 @@ struct AgentPointerPublisher {
             {
                 frame.point = point
                 frame.role = intentRole ?? role
-                semantic = true
+                aimed = frame
             } else {
                 frame.role = intentRole
                 frame.pulses = nil
             }
             return frame
-        case .frame(let frame):
-            // Preparation never replaces an already located semantic target.
-            if semantic && frame.kind == .move { return nil }
+        case .frame(var frame):
+            if frame.kind == .move, let aimed, aimed.generation == frame.generation {
+                // An editor activation is preparation. A real pointer dispatch supersedes
+                // the sampled centre, but its feedback may already have been emitted.
+                guard pointerIntent != nil, frame.point != nil else { return nil }
+                if (aimed.pulses ?? 0) > 0 { frame.pulses = 0 }
+                if aimed.direction != nil { frame.direction = nil }
+            }
             if frame.kind == .stop { elements.removeAll() }
             return frame
         }
@@ -155,6 +162,12 @@ struct AgentPointerPublisher {
                 guard frame.kind != .stop && frame.kind != .finish else { continue }
                 do { try process.run() } catch { return }
                 started = true
+                if let identity = NativeProcessIdentity.read(process.processIdentifier) {
+                    await AgentPointer.register(identity)
+                    process.terminationHandler = { _ in
+                        Task { @MainActor in AgentPointer.unregister(identity) }
+                    }
+                }
             }
             data.append(10)
             // One nonblocking, atomic write. The driver already ignores SIGPIPE.

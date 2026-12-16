@@ -48,9 +48,9 @@ macOS、Windows 和 Linux X11 默认显示带光晕的纸飞机。它标记 Agen
 
 队列拥塞允许丢帧。显示缺失、停滞或崩溃时，输入、释放、取消与截图都不等待 UI，也不重放操作。显示恢复前可能短时缺少动画或停留在旧位置。各平台的约束如下。
 
-- [macOS 显示模块](../os_adapter/macos/Sources/AgentPointer/) 将 [NSCursor.currentSystem](https://developer.apple.com/documentation/appkit/nscursor/currentsystem) 的图像与已知图像匹配。该属性可以为空。桌面截图用 [ScreenCaptureKit 的排除列表](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init%28display%3Aexcludingwindows%3A%29) 过滤已识别的装饰窗口。
-- [Windows 显示模块](../os_adapter/windows/Sources/AgentPointer/) 将 [GetCursorInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorinfo) 返回的句柄与[系统预定义光标](https://learn.microsoft.com/en-us/windows/win32/menurc/about-cursors) 匹配。相同的尺寸调整箭头不能可靠区分窗口边框和表格分隔线。装饰窗口请求 [WDA_EXCLUDEFROMCAPTURE](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)。Windows 10 2004 以前会退回 WDA_MONITOR，不能保证每种录制方式都能排除该窗口。
-- [Linux 显示模块](../os_adapter/linux/src/computer_use_linux/agent_pointer/) 使用 [X Shape](https://www.x.org/releases/X11R7.7/doc/xextproto/shape.html) 的空输入区域。XFixes 2 可读取主题提供的光标名称，未命名的图形不做形状猜测。[XGetImage](https://www.x.org/releases/X11R7.5/doc/man/man3/XGetImage.3.html) 读取根窗口时没有排除窗口列表。桌面读取开始后异步隐藏标记，繁忙或挂起时首帧仍可能带光标。没有合成器时仅绘制轮廓。Wayland 会话没有此 X11 叠层，详见 [Linux 依赖](build-from-source/linux.md)。
+- [macOS 显示模块](../os_adapter/macos/Sources/AgentPointer/) 将 [NSCursor.currentSystem](https://developer.apple.com/documentation/appkit/nscursor/currentsystem) 的图像与已知图像匹配。该属性可以为空。桌面截图用 [ScreenCaptureKit 的排除列表](https://developer.apple.com/documentation/screencapturekit/sccontentfilter/init%28display%3Aexcludingwindows%3A%29) 排除可见及暂时隐藏的装饰窗口。截图期间新建的光标窗口会推迟到下一次可绘制时再显示，采图不等待显示进程。应用目录按进程身份过滤当前驱动的光标助手。实际点击和滚动位置优先于观察到的控件中心。
+- [Windows 显示模块](../os_adapter/windows/Sources/AgentPointer/) 将 [GetCursorInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getcursorinfo) 返回的句柄与[系统预定义光标](https://learn.microsoft.com/en-us/windows/win32/menurc/about-cursors) 匹配。控件提示使用窗口内坐标，窗口平移时一同移动。优先采用本次观察中窗口根节点的边界。只观察子树时，显示模块在后台采样窗口位置，采样前发生的移动可能造成偏差。相同的尺寸调整箭头不能可靠区分窗口边框和表格分隔线。装饰窗口请求 [WDA_EXCLUDEFROMCAPTURE](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity)。Windows 10 2004 以前会退回 WDA_MONITOR，不能保证每种录制方式都能排除该窗口。
+- [Linux 显示模块](../os_adapter/linux/src/computer_use_linux/agent_pointer/) 使用 [X Shape](https://www.x.org/releases/X11R7.7/doc/xextproto/shape.html) 的空输入区域。XFixes 2 可读取主题提供的光标名称，未命名的图形不做形状猜测。[XGetImage](https://www.x.org/releases/X11R7.5/doc/man/man3/XGetImage.3.html) 读取根窗口时没有排除窗口列表。桌面读取开始后异步隐藏标记，繁忙或挂起时首帧仍可能带光标。释放结果未知时清除拖动提示，不播放放下动画。仅在解释器退出时为回收挂起的显示进程预留最多 600 毫秒。没有合成器时仅绘制轮廓。Wayland 会话没有此 X11 叠层，详见 [Linux 依赖](build-from-source/linux.md)。
 
 ## 验证入口
 
@@ -59,6 +59,12 @@ macOS、Windows 和 Linux X11 默认显示带光晕的纸飞机。它标记 Agen
 ```sh
 uv run pytest tests/regression/test_agent_pointer_isolation.py tests/unit_tests/test_windows_pointer_artwork.py os_adapter/linux/tests/test_agent_pointer.py
 swift test --package-path os_adapter/macos --filter AgentPointer
+```
+
+在已登录并允许屏幕录制的 macOS 上，可用白色测试窗口验证桌面截图。测试会在窗口枚举完成后首次显示光标，比较返回 PNG 中相同区域的像素，并检查应用目录。测试不会保存截图。
+
+```sh
+CUA_POINTER_INTEGRATION=1 swift test --package-path os_adapter/macos --filter AgentPointerIntegrationTests
 ```
 
 macOS 上还可以用仓库自带的临时编辑器核验真实效果。测试关闭全局输入，挂起当前驱动自己的光标子进程后读取窗口并继续打字，再结束该子进程，检查文本逐次追加、窗口未抢占前台且驱动未重连。需要辅助功能和屏幕录制权限。

@@ -22,7 +22,7 @@ import AppKit
         instances.retire { $0.isTerminated || NativeProcessIdentity.isGone($0.processIdentifier) }
         let live = Set(NSWorkspace.shared.runningApplications).union(confirmedLaunches.keys).filter {
             !$0.isTerminated && $0.processIdentifier > 0 && !NativeProcessIdentity.isGone($0.processIdentifier)
-                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !AgentPointer.isRenderer($0)
         }
         confirmedLaunches = confirmedLaunches.filter { live.contains($0.key) }
         return Array(live)
@@ -51,7 +51,8 @@ import AppKit
     }
 
     func selector(for app: NSRunningApplication) -> String? {
-        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier) else {
+        guard !app.isTerminated, app.processIdentifier > 0, !NativeProcessIdentity.isGone(app.processIdentifier),
+              !AgentPointer.isRenderer(app) else {
             return nil
         }
         return instances.id(for: app)
@@ -119,7 +120,7 @@ import AppKit
             return url
         }
         var candidates = Set<URL>()
-        for app in NSWorkspace.shared.runningApplications where matches(app, selector) {
+        for app in NSWorkspace.shared.runningApplications where !AgentPointer.isRenderer(app) && matches(app, selector) {
             if let url = bundleURL(for: app) { candidates.insert(url.standardizedFileURL.resolvingSymlinksInPath()) }
         }
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: selector) {

@@ -112,6 +112,40 @@ namespace ComputerUse.Windows
                 Require(value.Pulse == (kind == "click"), "unexpected click");
                 Require(scene.End(true).Id == cue.Id, "incorrect operation");
             }
+            // Observe an element before the top-level window in the same graph. A subsequent
+            // checkpoint after a move must not reinterpret the old screen point in the new frame.
+            var outer = Wire.Obj("fields", new object[] {
+                new object[] { "x", Wire.Obj("data", 20) }, new object[] { "y", Wire.Obj("data", -40) },
+                new object[] { "width", Wire.Obj("data", 500) }, new object[] { "height", Wire.Obj("data", 300) }
+            });
+            var root = Wire.Obj("kind", "element", "id", "root", "properties", new object[] {
+                Property("BoundingRectangle", outer), Property("NativeWindowHandle", 112)
+            });
+            graph["nodes"] = new object[] { row, root };
+            scene.Observe("inspect", graph);
+            scene.Checkpoint(new object[] { window });
+            var write = Wire.Obj("kind", "insert", "parameters", Wire.Obj());
+            var moved = scene.Begin("moved", Wire.Obj("target", target, "intent", write));
+            Require(moved.X == 40 && moved.Y == 80 && moved.Role == "text", "stale screen coordinates after move");
+            var screen = new Rectangle(120, -40, 500, 300);
+            moved = Wire.Serializer().Deserialize<AgentPointerFrame>(Wire.Json(moved));
+            Require(AgentPointerDisplay.TargetPoint(moved, screen, true) == new PointF(40, 80),
+                    "moved control should be visible 40 points from the left edge");
+            var physical = new AgentPointerFrame { Kind = "move", X = 160, Y = 40 };
+            Require(AgentPointerDisplay.TargetPoint(physical, screen, true) == new PointF(40, 80),
+                    "worker dispatch is still in screen coordinates");
+            Require(AgentPointerDisplay.TargetPoint(physical, screen, false) == new PointF(160, 40),
+                    "desktop dispatch was translated");
+            scene.End(true);
+            // A window directory also identifies the root when UIA omitted its native handle.
+            var surface = Wire.Obj("surface", "privateSurface", "node", "root");
+            scene.Observe("inspect", Wire.Obj("kind", "surfaces", "surfaces", new object[] { surface }));
+            root["properties"] = new object[] { Property("BoundingRectangle", outer) };
+            scene.Observe("inspect", graph);
+            var byRoot = scene.Begin("root", Wire.Obj("target", target, "intent", write));
+            Require(AgentPointerDisplay.TargetPoint(byRoot, screen, true) == new PointF(40, 80),
+                    "window directory root lost");
+            scene.End(true);
             Require(AgentPointerCursor.Resolve(null, "not-allowed", true, true, false, false, 2) == "no-drop", "rejection");
             var click = Wire.Obj("kind", "click", "parameters", Wire.Obj());
             var args = Wire.Obj("target", target, "intent", click);

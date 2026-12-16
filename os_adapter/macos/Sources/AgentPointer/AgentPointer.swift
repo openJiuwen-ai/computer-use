@@ -8,6 +8,23 @@ import AppKit
     @TaskLocal static var current: Activity?
     static let windowTitle = "Computer Use Agent Pointer · v1"
 
+    // A helper registers with LaunchServices before it has any visible windows.
+    // Track its actual process lifetime, not an application name or a reusable PID.
+    private static var renderers = [pid_t: NativeProcessIdentity]()
+
+    static func register(_ identity: NativeProcessIdentity) {
+        renderers[identity.pid] = identity
+    }
+
+    static func unregister(_ identity: NativeProcessIdentity) {
+        if renderers[identity.pid] == identity { renderers[identity.pid] = nil }
+    }
+
+    static func isRenderer(_ app: NSRunningApplication) -> Bool {
+        guard let owner = renderers[app.processIdentifier] else { return false }
+        return NativeProcessIdentity.read(owner.pid) == owner
+    }
+
     static func isDecoration(id: CGWindowID, pid: pid_t, title: String?) -> Bool {
         title == windowTitle && NSRunningApplication(processIdentifier: pid)?.executableURL == Bundle.main.executableURL
     }
@@ -78,6 +95,7 @@ import AppKit
             to point: CGPoint, window: WindowGeometry.WindowMapping?, pulse: Bool = false, count: Int = 1,
             dragging: Bool? = nil
         ) {
+            guard NativeInputActivity.stage != .preparation else { return }
             let frame = AgentPointerFrame(
                 kind: .move, generation: generation, window: window.map(AgentPointerSurface.init), point: point,
                 pulses: pulse && !pulsed ? count : 0, direction: direction, dragging: dragging)

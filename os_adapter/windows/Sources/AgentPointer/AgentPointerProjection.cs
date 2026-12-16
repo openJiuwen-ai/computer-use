@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -44,12 +45,14 @@ namespace ComputerUse.Windows
         {
             internal string Surface, Role;
             internal float X, Y;
+            internal bool WindowLocal;
             internal double At;
         }
 
         readonly AgentPointerRoles roles = AgentPointerRoles.Load();
         readonly Dictionary<string, AgentPointerSurface> windows = new Dictionary<string, AgentPointerSurface>();
         readonly Dictionary<string, Location> nodes = new Dictionary<string, Location>();
+        readonly Dictionary<string, string> roots = new Dictionary<string, string>();
         string operation, surface, intent, role;
         bool selected;
         int count;
@@ -82,12 +85,17 @@ namespace ComputerUse.Windows
         void Index(string scope, Dictionary<string, object> graph)
         {
             var pool = graph.ContainsKey("propertyPool") ? Wire.Array(graph["propertyPool"]) : null;
+            var window = Window(scope);
+            string root;
+            roots.TryGetValue(scope, out root);
+            var observed = new List<Location>();
+            PointF? origin = null;
             double now = Wire.Now;
             foreach (var value in Wire.Array(graph["nodes"]).Take(4096))
             {
                 var row = Wire.Object(value);
                 if (!Equals(row["kind"], "element") || row["properties"] == null) continue;
-                object rectangle = null, controlType = null;
+                object rectangle = null, controlType = null, handle = null;
                 bool offscreen = false, hasRect = false, disabled = false, gridRow = false, gridColumn = false;
                 foreach (var entry in Wire.Array(row["properties"]))
                 {
@@ -97,6 +105,7 @@ namespace ComputerUse.Windows
                     object data = property["value"] == null ? null : Wire.Object(property["value"])["data"];
                     if (Equals(key[1], "BoundingRectangle")) { hasRect = true; rectangle = data; }
                     if (Equals(key[1], "ControlType")) controlType = data;
+                    if (Equals(key[1], "NativeWindowHandle")) handle = data;
                     if (Equals(key[1], "IsOffscreen")) offscreen = Equals(data, true);
                     if (Equals(key[1], "IsEnabled")) disabled = Equals(data, false);
                     if (Equals(key[1], "GridItem.Row")) gridRow = data is int && (int)data >= 0;
@@ -109,6 +118,8 @@ namespace ComputerUse.Windows
                 var rect = Wire.Array(Wire.Object(rectangle)["fields"]).Select(Wire.Array)
                     .ToDictionary(item => (string)item[0], item => Convert.ToSingle(Wire.Object(item[1])["data"]));
                 if (!(rect["width"] > 0 && rect["height"] > 0)) continue;
+                if (id == root || (window != null && handle != null && Convert.ToInt64(handle) == window.Handle))
+                    origin = new PointF(rect["x"], rect["y"]);
                 if (nodes.Count >= 8192) nodes.Clear();
                 var cue = AgentPointerRoles.Lookup(roles.elements, controlType);
                 if (gridRow && gridColumn && cue == null) cue = "cell";
@@ -117,6 +128,22 @@ namespace ComputerUse.Windows
                     X = rect["x"] + rect["width"] / 2, Y = rect["y"] + rect["height"] / 2,
                     Surface = scope, Role = cue, At = now
                 };
+                observed.Add(nodes[id]);
+            }
+
+            // Prefer the HWND's rectangle from this very UIA publication. For a subtree
+            // without its root, sample once on this background relay, never at write time.
+            if (observed.Count == 0 || window == null) return;
+            if (!origin.HasValue)
+            {
+                try { origin = Native.Bounds(new IntPtr(window.Handle)).Location; }
+                catch (Exception) { return; }
+            }
+            foreach (var location in observed)
+            {
+                location.X -= origin.Value.X;
+                location.Y -= origin.Value.Y;
+                location.WindowLocal = true;
             }
         }
 
@@ -128,6 +155,7 @@ namespace ComputerUse.Windows
             if (node != null && nodes.TryGetValue(node, out item) && item.Surface == surface &&
                 frame.Window != null && Wire.Now - item.At <= 30000)
             {
+                frame.WindowLocal = item.WindowLocal;
                 frame.X = item.X;
                 frame.Y = item.Y;
                 frame.Role = role ?? item.Role;
@@ -163,6 +191,15 @@ namespace ComputerUse.Windows
             var result = Wire.Object(raw);
             var kind = Text(result, "kind");
             string scope;
+            if (method == "inspect" && kind == "surfaces")
+            {
+                foreach (var row in Wire.Array(result["surfaces"]).Select(Wire.Object))
+                {
+                    if (roots.Count >= 8192) roots.Clear();
+                    roots[(string)row["surface"]] = Text(row, "node");
+                }
+                return null;
+            }
             if (method == "inspect" && kind == "observation")
             {
                 var details = Wire.Array(Wire.Object(result["read"])["details"]).Select(Wire.Array);

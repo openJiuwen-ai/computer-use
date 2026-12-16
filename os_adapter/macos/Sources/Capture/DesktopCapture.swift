@@ -221,10 +221,16 @@ import CoreGraphics
         }
     }
 
-    static func localPixels(_ geometry: DesktopGeometry) async throws -> DesktopPixels {
+    static func localPixels(
+        _ geometry: DesktopGeometry,
+        catalogue: @MainActor (Bool, Bool) async throws -> SCShareableContent = ScreenCaptureReply.catalogue
+    ) async throws -> DesktopPixels {
         var captured: Set<CGDirectDisplayID>, failures: [CGDirectDisplayID: String]
         try RequestDiagnostics.checkObservationBudget()
-        let content = try await ScreenCaptureReply.catalogue(false, onScreenWindowsOnly: true)
+        let visibility = AgentPointerCapture()
+        defer { visibility.finish() }
+        // An existing panel can be ordered back in between enumeration and capture.
+        let content = try await catalogue(false, false)
         try RequestDiagnostics.checkObservationBudget()
         guard
             let canvas = CGContext(

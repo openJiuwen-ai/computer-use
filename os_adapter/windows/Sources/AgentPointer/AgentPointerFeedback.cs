@@ -65,6 +65,7 @@ namespace ComputerUse.Windows
         public bool Drag { get; set; }
         public bool ContinuesHold { get; set; }
         public bool Pulse { get; set; }
+        public bool WindowLocal { get; set; }
         public float? X { get; set; }
         public float? Y { get; set; }
         public AgentPointerSurface Window { get; set; }

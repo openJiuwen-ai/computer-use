@@ -2,6 +2,7 @@
 
 """Write-only, lossy UI event sink. No rendering, provider calls or IPC on the sender."""
 
+import atexit
 import os
 import threading
 from collections import deque
@@ -37,6 +38,12 @@ def connect():
         return None
     events = Mailbox()
 
+    def shutdown():
+        # Only interpreter exit drains the worker. Input, release and desktop
+        # retirement never join it, even if the renderer has been suspended.
+        events.append(None)
+        worker.join(timeout=0.6)
+
     def consume():
         try:
             from .publisher import forward
@@ -46,8 +53,15 @@ def connect():
             return
         finally:
             events.retire()
+            atexit.unregister(shutdown)
 
-    threading.Thread(target=consume, daemon=True, name="Pointer notices").start()
+    worker = threading.Thread(target=consume, daemon=True, name="Pointer notices")
+    atexit.register(shutdown)
+    try:
+        worker.start()
+    except RuntimeError:
+        atexit.unregister(shutdown)
+        return None
     return events
 
 

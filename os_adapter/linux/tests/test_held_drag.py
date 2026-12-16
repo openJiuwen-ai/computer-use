@@ -44,8 +44,8 @@ def intent(kind, identifier, x=10, y=20, timeout=1000):
     return drag.drag_intent({"kind": kind, "parameters": params})
 
 
-@pytest.fixture
-def scene(tmp_path, monkeypatch):
+@pytest.fixture(name="scene")
+def held_drag_scene(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("DISPLAY", ":test-held-input")
     log = tmp_path / "events.jsonl"
@@ -514,3 +514,35 @@ def test_bad_intent_rejected_before_dispatch(field, value):
     value_intent["parameters"][field] = value
     with pytest.raises(protocol.Failure):
         drag.drag_intent(value_intent)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_held_drag_feedback_requires_confirmed_release(scene, fail):
+    from computer_use_linux.agent_pointer.publisher import Notices
+
+    notices, frames = Notices(), []
+    manager, identifier = scene.manager, scene.identifier
+    ended = threading.Event()
+
+    def notify(event):
+        frame = notices.notice(event)
+        if frame:
+            frames.append(frame["kind"])
+            if frame["kind"] in ("drop", "release", "cancel"):
+                ended.set()
+
+    manager.backend.desktop.notify_pointer = notify
+    if fail:
+        scene.modes.update(owner="fail_release", recovery="fail_release")
+    manager.execute(intent("drag_begin", identifier, timeout=5000), request())
+    manager.execute(intent("drag_move", identifier, 88, 20), request())
+    result = manager.execute(intent("drag_end", identifier), request())
+    state = complete(scene)
+    assert state["state"] == ("unknown" if fail else "released")
+    if fail:
+        assert result["error"]["code"] == "execution_unknown"
+    assert ended.wait(1)
+    assert frames[0] == "press" and "drag" in frames
+    assert frames[-1] == ("cancel" if fail else "drop")
+    assert frames.count("drop") == int(not fail)
+    assert not notices.held

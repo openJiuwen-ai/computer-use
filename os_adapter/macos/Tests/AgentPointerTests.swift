@@ -98,6 +98,52 @@ final class AgentPointerTests: XCTestCase {
         XCTAssertNotNil(publisher.frame(.frame(.init(kind: .move, generation: 1)), now: 31))
     }
 
+    @MainActor func testPreparationCannotConsumeTheRequestedScrollDirection() async {
+        let (stream, sink) = AsyncStream<AgentPointerNotice>.makeStream()
+        let activity = AgentPointer.Activity(sink, generation: 4, direction: "up")
+        NativeInputActivity.$stage.withValue(.preparation) {
+            activity.move(to: .zero, window: nil)
+        }
+        let actual = CGPoint(x: 100, y: 112)
+        activity.move(to: actual, window: nil)
+        sink.finish()
+        var moves = [AgentPointerFrame]()
+        for await event in stream {
+            if case .frame(let frame) = event { moves.append(frame) }
+        }
+        XCTAssertEqual(moves.count, 1)
+        XCTAssertEqual(moves.first?.point, actual)
+        XCTAssertEqual(moves.first?.direction, "up")
+    }
+
+    func testDispatchRepositionsObservedElementWithoutRepeatingFeedback() throws {
+        var publisher = AgentPointerPublisher(roles: .load(from: folder))
+        let node = NativeObservationEncoding.PublishedNode(id: "button", properties: [
+            .field(.init(namespace: "macos.ax", name: "AXPosition", capturedValue: .point(60, 200))),
+            .field(.init(namespace: "macos.ax", name: "AXSize", capturedValue: .size(80, 24)))
+        ])
+        _ = publisher.frame(.index(.init(nodes: [node])), now: 0)
+        for action in ["click", "scroll", "insert"] {
+            let begin = AgentPointerFrame(kind: .begin, generation: 1)
+            _ = publisher.frame(.begin(begin, intent: action, shortcut: nil), now: 1)
+            let hint = AgentPointerFrame(kind: .aim, generation: 1, pulses: action == "click" ? 1 : 0,
+                                         direction: action == "scroll" ? "down" : nil)
+            let aim = try XCTUnwrap(publisher.frame(.aim(hint, reference: node.id), now: 2))
+            XCTAssertEqual(aim.point, CGPoint(x: 100, y: 212))
+            let actual = AgentPointerFrame(kind: .move, generation: 1, point: CGPoint(x: 100, y: 112),
+                                           pulses: action == "scroll" ? 0 : 1, direction: hint.direction)
+            let dispatch = publisher.frame(.frame(actual), now: 3)
+            if action == "insert" {
+                XCTAssertNil(dispatch, "preparing an editor must not redirect a text cue")
+            } else {
+                let move = try XCTUnwrap(dispatch)
+                XCTAssertEqual(move.point, actual.point)
+                XCTAssertEqual((aim.pulses ?? 0) + (move.pulses ?? 0), hint.pulses)
+                XCTAssertEqual([aim.direction, move.direction].compactMap { $0 }, [hint.direction].compactMap { $0 })
+            }
+        }
+    }
+
     func testEditableDocumentAndLostHoldRecovery() throws {
         var publisher = AgentPointerPublisher(roles: .load(from: folder))
         let node = NativeObservationEncoding.PublishedNode(id: "editor", properties: [

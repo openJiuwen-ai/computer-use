@@ -182,7 +182,14 @@ class _Owner:
         if frame["event"] == "releasing":
             self.send({"action": "release_ack"})
         elif self.feedback is not None and frame["event"] in ("progress", "terminal"):
-            self.feedback(("held", self.state.get("state"), self.state.get("position")))
+            self._notify_held()
+
+    def _notify_held(self):
+        state = self.state
+        if state.get("releaseDispatch") == "notDispatched":
+            self.feedback(("cancel",))
+        else:
+            self.feedback(("held", state.get("state"), state.get("position")))
 
     def _supervise(self):
         frames = Frames(self.channel)
@@ -247,7 +254,7 @@ class _Owner:
                 self.completed.set()
                 self.condition.notify_all()
             if self.feedback is not None and self.terminal_at is None:
-                self.feedback(("release",))
+                self._notify_held()
 
 
 class NativeHeldDrag:

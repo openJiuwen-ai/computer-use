@@ -92,9 +92,13 @@ class Notices:
                 point = (position["x"], position["y"])
                 if not self.held or self.point != point:
                     return self._gesture(point, "drag" if self.held else "press")
-            else:
-                return self._gesture(self.point, "release")
-        elif name == "release":
+                return None
+            name = "release" if state in ("released", "expired") else "cancel"
+        if name == "cancel":
+            self.held = self.moved = False
+            self.point = None
+            return {"kind": "cancel"}
+        if name == "release":
             return self._gesture(self.point, "release")
         elif name == "hide":
             return {"kind": "hide"}
@@ -179,4 +183,4 @@ def forward(events):
                 process.wait(timeout=0.3)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait()
+                process.wait(timeout=0.2)

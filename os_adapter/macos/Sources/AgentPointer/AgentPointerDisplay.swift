@@ -402,6 +402,8 @@ import QuartzCore
     private func draw(_ picture: Picture) {
         if panel == nil { createPanel() }
         guard let panel, let appearance else { return }
+        // A new panel missed by an in-flight capture can appear on the next timer tick.
+        if !panel.isVisible && AgentPointerCapture.inProgress { return }
         let frame = AgentPointerGeometry.appKit(picture.frame, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)
         let newWindow = shownWindow != picture.windowID || shownPID != picture.pid
         let movedWindow = panel.frame != frame
@@ -445,7 +447,7 @@ import QuartzCore
 
     private func createPanel() {
         let panel = PointerPanel(
-            contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            contentRect: CGRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = AgentPointer.windowTitle
         panel.isReleasedWhenClosed = false
         panel.isOpaque = false
