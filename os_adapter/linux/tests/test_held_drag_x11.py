@@ -121,7 +121,10 @@ def recorded_frames(desktop, monkeypatch):
 
 
 def test_agent_pointer_is_inert_and_withdraws_on_desktop_read(desktop, recorded):
+    from xml.etree import ElementTree
+
     pytest.importorskip("gi")
+    from computer_use_linux.agent_pointer.assets import MOTION, SVG
     from Xlib.ext import shape
 
     native, x = desktop.native, desktop.x
@@ -133,7 +136,14 @@ def test_agent_pointer_is_inert_and_withdraws_on_desktop_read(desktop, recorded)
     assert (feedback["point"], feedback["count"], feedback["button"]) == (point, 2, "right")
     window = overlay(native)
     assert not window.shape_get_rectangles(shape.SK.Input).rectangles
-    assert (window.get_geometry().x, window.get_geometry().y) == (141, 122)
+    # The decoration's origin moves with its size. Its painted tip stays on the button event.
+    geometry = window.get_geometry()
+    design = float(ElementTree.fromstring(SVG).attrib["width"])
+    side = round(design * MOTION["display"]["scale"])
+    assert (geometry.width, geometry.height) == (side, side)
+    tip_x, tip_y = MOTION["hotspot"]
+    assert abs(geometry.x + tip_x * side / design - point[0]) <= 0.5
+    assert abs(geometry.y + tip_y * side / design - point[1]) <= 0.5
     assert window.id not in {item.key for item in native.windows()}
     assert native.d.get_input_focus().focus == focus
     native.require_hit(SimpleNamespace(window=SimpleNamespace(key=desktop.window.id)), (165, 145))
@@ -403,7 +413,8 @@ def test_protocol_input_and_first_desktop_frame(desktop):
     try:
         assert rpc("hello", globalInputAllowed=True)["platform"] == "linux"
         original = capture()
-        action("click", x=160, y=140)
+        point = (160, 140)
+        action("click", x=point[0], y=point[1])
         window = overlay(desktop.native)
         assert [e.detail for e in events(desktop) if e.type == x.ButtonPress] == [1]
         action("insert", text="sample")
@@ -411,7 +422,7 @@ def test_protocol_input_and_first_desktop_frame(desktop):
         # The I-beam has a centered tip. Observe the actual overlay through a separate X connection.
         while time.monotonic() < deadline:
             frame = window.get_geometry()
-            if (frame.x, frame.y) == (134, 114):
+            if abs(frame.x + frame.width / 2 - point[0]) <= 0.5 and abs(frame.y + frame.height / 2 - point[1]) <= 0.5:
                 break
             time.sleep(0.005)
         else:
