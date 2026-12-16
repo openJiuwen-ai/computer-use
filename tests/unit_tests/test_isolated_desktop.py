@@ -241,7 +241,7 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
         preview=False,
         topmost=True,
         preview_slot=2,
-        preview_width=1280,
+        size=isolated.DEFAULT_SIZE,
     )
     session.start()
 
@@ -253,9 +253,44 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert environment["CUA_CHILD_PREVIEW"] == "hidden"
     assert environment["CUA_CHILD_TOPMOST"] == "1"
     assert environment["CUA_CHILD_PREVIEW_SLOT"] == "2"
-    assert environment["CUA_CHILD_PREVIEW_WIDTH"] == "1280"
+    assert "CUA_CHILD_PREVIEW_WIDTH" not in environment
+    assert environment["CUA_CHILD_WIDTH"] == "1872"
+    assert environment["CUA_CHILD_HEIGHT"] == "1248"
+    assert "CUA_CHILD_AUTO_SIZE" not in environment
+    assert "CUA_CHILD_PREVIEW_MATCH" not in environment
     assert "CUA_CHILD_PREVIEW_SCALE" not in environment
     assert environment["CUA_CHILD_LOG"] == str(session.log)
+    assert session._process is not None  # pylint: disable=protected-access
+
+
+def test_omitted_isolated_size_follows_the_screen(tmp_path, monkeypatch):
+    host = tmp_path / "computer-use-child-session.exe"
+    host.write_bytes(b"host")
+    launched = {}
+
+    class _FakeProcess(_Process):
+        def __init__(self, *args, **kwargs):
+            launched["kwargs"] = kwargs
+            super().__init__()
+
+    monkeypatch.setattr(isolated, "os", _WindowsOs())
+    monkeypatch.setattr(isolated, "_child_session_host", lambda: host)
+    monkeypatch.setattr(isolated.subprocess, "Popen", _FakeProcess)
+    monkeypatch.setattr(isolated.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    session = isolated.ChildSession(
+        isolated.Credential("admin", "DESKTOP", "secret"),
+        port=1,
+        root=tmp_path / "session-auto",
+        start_program="explorer.exe",
+    )
+    session.start()
+    environment = launched["kwargs"]["env"]
+    assert environment["CUA_CHILD_AUTO_SIZE"] == "1"
+    assert "CUA_CHILD_PREVIEW_WIDTH" not in environment
+    assert "CUA_CHILD_PREVIEW_MATCH" not in environment
+    assert "CUA_CHILD_WIDTH" not in environment
+    assert "CUA_CHILD_HEIGHT" not in environment
     assert session._process is not None  # pylint: disable=protected-access
 
 
@@ -264,7 +299,9 @@ def test_isolated_preview_has_no_scale_mode():
     server = (root / "interface_adapter/mcp/server.py").read_text(encoding="utf-8")
     host = (root / "interface_adapter/mcp/isolated.py").read_text(encoding="utf-8")
     assert "--isolated-preview-scale" not in server
+    assert "--isolated-preview-width" not in server
     assert "preview_scale" not in host
+    assert "preview_width" not in host
     assert "CUA_CHILD_PREVIEW_SCALE" not in host
 
 
@@ -420,8 +457,9 @@ def test_preview_stays_fixed_and_shows_the_whole_desktop(tmp_path):
     assert "DwmRegisterThumbnail" in source_text
     assert "preview live fit" in source_text
     assert "FitClientSize" in source_text
-    assert "FormBorderStyle.FixedSingle" in source_text
-    assert "MaximizeBox = false" in source_text
+    assert "FormBorderStyle.Sizable" in source_text
+    assert "MaximizeBox = true" in source_text
+    assert "FormBorderStyle.FixedSingle" not in source_text
     assert "SetProcessDpiAwarenessContext" in source_text
     assert "NativeDesktopHost" in source_text
     assert "HideFromUser" in source_text

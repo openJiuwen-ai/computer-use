@@ -269,19 +269,12 @@ def cli(argv=None):
     )
     isolated.add_argument(
         "--isolated-size",
-        default="1872x1248",
-        help="Isolated desktop size (default: %(default)s).",
+        help="Isolated desktop size, such as 1872x1248. Omit to fit the primary screen.",
     )
     isolated.add_argument(
         "--isolated-topmost",
         action="store_true",
         help="Keep the isolated preview above other windows.",
-    )
-    isolated.add_argument(
-        "--isolated-preview-width",
-        type=int,
-        default=960,
-        help="Client width in pixels for the main-desktop preview window (default: %(default)s).",
     )
     isolated.add_argument(
         "--isolated-timeout",
@@ -293,14 +286,15 @@ def cli(argv=None):
     if args.desktop == "isolated":
         from .isolated import run_isolated
 
-        try:
-            width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
-        except ValueError:
-            parser.error("--isolated-size must look like 1872x1248")
-        if width < 320 or height < 240:
-            parser.error("--isolated-size must be at least 320x240")
-        if args.isolated_preview_width < 320:
-            parser.error("--isolated-preview-width must be at least 320")
+        size = None
+        if args.isolated_size:
+            try:
+                width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
+            except ValueError:
+                parser.error("--isolated-size must look like 1872x1248")
+            if width < 320 or height < 240:
+                parser.error("--isolated-size must be at least 320x240")
+            size = (width, height)
         if args.isolated_timeout < 10:
             parser.error("--isolated-timeout must be at least 10 seconds")
         worker_args = [
@@ -311,9 +305,8 @@ def cli(argv=None):
         try:
             run_isolated(
                 preview=args.isolated_preview == "visible",
-                size=(width, height),
+                size=size,
                 topmost=args.isolated_topmost,
-                preview_width=args.isolated_preview_width,
                 worker_args=tuple(worker_args),
                 timeout=args.isolated_timeout,
             )

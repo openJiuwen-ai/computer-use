@@ -578,11 +578,10 @@ class ChildSession:
         port,
         root,
         start_program="explorer.exe",
-        size=DEFAULT_SIZE,
+        size=None,
         preview=True,
         topmost=False,
         preview_slot=0,
-        preview_width=960,
         timeout=READY_TIMEOUT_SECONDS,
     ):
         self.credential = credential
@@ -591,11 +590,11 @@ class ChildSession:
         # breaks Linux tests that temporarily pretend to be Windows.
         self.root = root if isinstance(root, Path) else Path(root)
         self.start_program = start_program
-        self.size = size
+        self.auto_size = size is None
+        self.size = None if size is None else (int(size[0]), int(size[1]))
         self.preview = preview
         self.topmost = topmost
         self.preview_slot = preview_slot
-        self.preview_width = max(320, int(preview_width))
         self.timeout = timeout
         self.log = self.root / "creator.log"
         self._process = None
@@ -611,15 +610,22 @@ class ChildSession:
             CUA_CHILD_PASSWORD=self.credential.password,
             CUA_CHILD_USER=self.credential.account,
             CUA_CHILD_START_PROGRAM=self.start_program,
-            CUA_CHILD_WIDTH=str(self.size[0]),
-            CUA_CHILD_HEIGHT=str(self.size[1]),
             CUA_CHILD_PREVIEW="visible" if self.preview else "hidden",
             CUA_CHILD_TOPMOST="1" if self.topmost else "0",
             CUA_CHILD_PREVIEW_SLOT=str(self.preview_slot),
-            CUA_CHILD_PREVIEW_WIDTH=str(self.preview_width),
             CUA_CHILD_LOG=str(self.log),
             CUA_CHILD_OWNER_PID=str(os.getpid()),
         )
+        if self.auto_size:
+            environment.pop("CUA_CHILD_WIDTH", None)
+            environment.pop("CUA_CHILD_HEIGHT", None)
+            environment["CUA_CHILD_AUTO_SIZE"] = "1"
+        else:
+            environment.pop("CUA_CHILD_AUTO_SIZE", None)
+            environment["CUA_CHILD_WIDTH"] = str(self.size[0])
+            environment["CUA_CHILD_HEIGHT"] = str(self.size[1])
+        environment.pop("CUA_CHILD_PREVIEW_WIDTH", None)
+        environment.pop("CUA_CHILD_PREVIEW_MATCH", None)
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self._process = subprocess.Popen(
             [str(host)],
@@ -688,9 +694,8 @@ class ChildSession:
 def run_isolated(
     *,
     preview=True,
-    size=DEFAULT_SIZE,
+    size=None,
     topmost=False,
-    preview_width=960,
     worker_args=(),
     timeout=READY_TIMEOUT_SECONDS,
 ):
@@ -742,7 +747,6 @@ def run_isolated(
                 preview=preview,
                 topmost=topmost,
                 preview_slot=preview_slot,
-                preview_width=preview_width,
                 timeout=timeout,
             )
 

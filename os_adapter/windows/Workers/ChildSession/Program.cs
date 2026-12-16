@@ -50,13 +50,12 @@ namespace ComputerUse.ChildSession
         internal static string LogPath;
         internal static int Width;
         internal static int Height;
+        internal static bool AutoSize;
         internal static int OwnerPid;
         internal static int PreviewSlot;
-        // Preview window client width in pixels. The isolated desktop itself stays
-        // at Width×Height; this only controls how large the main-desktop viewport is.
-        internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
+        internal const int ScreenMargin = 16;
 
         internal static void Load()
         {
@@ -64,17 +63,42 @@ namespace ComputerUse.ChildSession
             Password = Require("CUA_CHILD_PASSWORD");
             StartProgram = Require("CUA_CHILD_START_PROGRAM");
             LogPath = Environment.GetEnvironmentVariable("CUA_CHILD_LOG") ?? "";
-            Width = ParseInt("CUA_CHILD_WIDTH", 1872);
-            Height = ParseInt("CUA_CHILD_HEIGHT", 1248);
+            AutoSize = Environment.GetEnvironmentVariable("CUA_CHILD_AUTO_SIZE") == "1";
+            if (!AutoSize)
+            {
+                Width = ParseInt("CUA_CHILD_WIDTH", 1872);
+                Height = ParseInt("CUA_CHILD_HEIGHT", 1248);
+                if (Width < 320 || Height < 240)
+                    throw new InvalidOperationException("Invalid isolated desktop size.");
+            }
             OwnerPid = ParseInt("CUA_CHILD_OWNER_PID", 0);
             PreviewSlot = ParseInt("CUA_CHILD_PREVIEW_SLOT", 0) % 4;
-            PreviewWidth = Math.Max(320, ParseInt("CUA_CHILD_PREVIEW_WIDTH", 960));
             PreviewVisible = !string.Equals(
                 Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW"), "hidden", StringComparison.OrdinalIgnoreCase);
             TopMost = Environment.GetEnvironmentVariable("CUA_CHILD_TOPMOST") == "1";
-            if (Width < 320 || Height < 240)
-                throw new InvalidOperationException("Invalid isolated desktop size.");
             HostLog.Path = LogPath;
+        }
+
+        // Largest client area whose window still fits on the work area.
+        internal static Size FitOnScreen(Size work, Size chrome, int margin)
+        {
+            var width = Math.Max(320, work.Width - margin * 2 - Math.Max(0, chrome.Width));
+            var height = Math.Max(240, work.Height - margin * 2 - Math.Max(0, chrome.Height));
+            return new Size(width, height);
+        }
+
+        // Open at 1:1 when the desktop fits. Otherwise use the largest window that
+        // still shows the whole desktop.
+        internal static Size InitialPreviewClient(Size desktop, Size maxClient)
+        {
+            if (desktop.Width <= 0 || desktop.Height <= 0)
+                return maxClient;
+            if (desktop.Width <= maxClient.Width && desktop.Height <= maxClient.Height)
+                return desktop;
+            var scale = Math.Min(maxClient.Width / (float)desktop.Width, maxClient.Height / (float)desktop.Height);
+            return new Size(
+                Math.Max(1, (int)Math.Round(desktop.Width * scale)),
+                Math.Max(1, (int)Math.Round(desktop.Height * scale)));
         }
 
         internal static float DpiScale()
@@ -143,8 +167,8 @@ namespace ComputerUse.ChildSession
             HostLog.Write(
                 "creator start user=" + HostSettings.Account
                 + " size=" + HostSettings.Width + "x" + HostSettings.Height
+                + (HostSettings.AutoSize ? " (screen)" : "")
                 + " preview=" + HostSettings.PreviewVisible
-                + " preview_width=" + HostSettings.PreviewWidth
                 + " start=" + HostSettings.StartProgram);
 
             form.Show();
@@ -230,11 +254,10 @@ namespace ComputerUse.ChildSession
             applyingPreview = true;
             try
             {
-                form.LockPreviewBounds();
                 try
                 {
                     // Native 1:1 whenever the preview client can hold the desktop.
-                    // Scale with a live thumbnail only when fit must shrink the desktop.
+                    // Scale with a live thumbnail only when the window is smaller.
                     Dynamic.Set(advanced, "SmartSizing", false);
                 }
                 catch (Exception error)
@@ -250,11 +273,6 @@ namespace ComputerUse.ChildSession
                     ShowLiveDesktop(desktopSize);
                 else
                     ShowScaledDesktop();
-                form.RestorePreviewBounds();
-                if (form.IsHandleCreated)
-                {
-                    form.BeginInvoke(new Action(form.RestorePreviewBounds));
-                }
             }
             finally
             {
@@ -451,40 +469,59 @@ namespace ComputerUse.ChildSession
             LayoutPreview();
         }
 
+        private Size MeasureChrome()
+        {
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
+            ClientSize = new Size(320, 240);
+            return new Size(
+                Math.Max(0, Width - ClientSize.Width),
+                Math.Max(0, Height - ClientSize.Height));
+        }
+
         private void LayoutPreview()
         {
+            var screen = Screen.PrimaryScreen;
+            var work = screen != null ? screen.WorkingArea : new Rectangle(0, 0, 1872, 1248);
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
+            SizeGripStyle = SizeGripStyle.Show;
+            var chrome = MeasureChrome();
+            if (HostSettings.AutoSize)
+            {
+                var fitted = HostSettings.FitOnScreen(work.Size, chrome, HostSettings.ScreenMargin);
+                HostSettings.Width = fitted.Width;
+                HostSettings.Height = fitted.Height;
+            }
             if (!HostSettings.PreviewVisible)
             {
                 FormBorderStyle = FormBorderStyle.None;
+                MaximizeBox = false;
                 ClientSize = new Size(320, 200);
                 Location = new Point(-32000, -32000);
                 Opacity = 0;
                 return;
             }
-            var work = Screen.PrimaryScreen.WorkingArea;
-            // PreviewWidth stays a logical size; the process is DPI-aware so the
-            // on-screen viewport keeps the same physical size as before.
-            var requestedWidth = Math.Max(320, (int)Math.Round(HostSettings.PreviewWidth * HostSettings.DpiScale()));
-            var previewWidth = Math.Min(requestedWidth, Math.Max(320, work.Width - 48));
-            var previewHeight = Math.Max(240, previewWidth * HostSettings.Height / HostSettings.Width);
-            if (previewHeight > work.Height - 48)
-            {
-                previewHeight = Math.Max(240, work.Height - 48);
-                previewWidth = Math.Max(320, previewHeight * HostSettings.Width / HostSettings.Height);
-            }
-            // Fixed viewport: preview size does not change the isolated desktop.
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox = false;
-            MinimizeBox = true;
-            SizeGripStyle = SizeGripStyle.Hide;
             MinimumSize = new Size(
                 Math.Max(360, (int)Math.Round(360 * HostSettings.DpiScale())),
                 Math.Max(280, (int)Math.Round(280 * HostSettings.DpiScale())));
-            ClientSize = new Size(previewWidth, previewHeight);
-            var left = work.Right - previewWidth - 24 - HostSettings.PreviewSlot * (previewWidth + 16);
-            if (left < work.Left)
-                left = work.Left + 24;
-            Location = new Point(left, work.Top + 24);
+            var maxClient = HostSettings.FitOnScreen(work.Size, chrome, HostSettings.ScreenMargin);
+            var client = HostSettings.InitialPreviewClient(
+                new Size(HostSettings.Width, HostSettings.Height), maxClient);
+            ClientSize = client;
+            if (HostSettings.AutoSize)
+            {
+                HostSettings.Width = ClientSize.Width;
+                HostSettings.Height = ClientSize.Height;
+            }
+            var outerWidth = ClientSize.Width + chrome.Width;
+            var left = work.Right - HostSettings.ScreenMargin - outerWidth;
+            left -= HostSettings.PreviewSlot * 24;
+            if (left < work.Left + HostSettings.ScreenMargin)
+                left = work.Left + HostSettings.ScreenMargin;
+            Location = new Point(left, work.Top + HostSettings.ScreenMargin);
             TopMost = HostSettings.TopMost;
         }
 
@@ -987,9 +1024,20 @@ namespace ComputerUse.ChildSession
             form.RestorePreviewBounds();
             Application.DoEvents();
             if (form.Bounds != kept)
-                throw new InvalidOperationException("layout must keep the current preview window size");
-            if (form.FormBorderStyle != FormBorderStyle.FixedSingle || form.MaximizeBox)
-                throw new InvalidOperationException("preview window must stay fixed-size");
+                throw new InvalidOperationException("layout restore must put back the preview window size");
+            if (form.FormBorderStyle != FormBorderStyle.Sizable || !form.MaximizeBox)
+                throw new InvalidOperationException("preview window must be resizable");
+            var resized = new Rectangle(
+                form.Bounds.X,
+                form.Bounds.Y,
+                Math.Max(form.MinimumSize.Width, form.Bounds.Width - 80),
+                Math.Max(form.MinimumSize.Height, form.Bounds.Height - 60));
+            form.Bounds = resized;
+            Application.DoEvents();
+            if (form.WindowState != FormWindowState.Normal
+                || form.Bounds.Width != resized.Width
+                || form.Bounds.Height != resized.Height)
+                throw new InvalidOperationException("resized preview bounds did not stick");
             form.WindowState = FormWindowState.Minimized;
             Application.DoEvents();
             form.RestorePreviewBounds();
@@ -998,6 +1046,21 @@ namespace ComputerUse.ChildSession
                 throw new InvalidOperationException("minimize must stay minimized");
             form.WindowState = FormWindowState.Normal;
             Application.DoEvents();
+            var screenFit = HostSettings.FitOnScreen(new Size(1560, 992), new Size(16, 39), 16);
+            if (screenFit.Width != 1512 || screenFit.Height != 921)
+                throw new InvalidOperationException("automatic desktop must use the work area left after chrome and margin");
+            if (screenFit.Width + 16 + 32 > 1560 || screenFit.Height + 39 + 32 > 992)
+                throw new InvalidOperationException("automatic desktop must leave room for the preview frame");
+            var tiny = HostSettings.FitOnScreen(new Size(100, 100), new Size(40, 80), 16);
+            if (tiny.Width != 320 || tiny.Height != 240)
+                throw new InvalidOperationException("automatic desktop must stay at least 320x240");
+            var opened = HostSettings.InitialPreviewClient(new Size(800, 600), new Size(1512, 921));
+            if (opened.Width != 800 || opened.Height != 600)
+                throw new InvalidOperationException("a desktop that fits must open at 1:1");
+            var shrunk = HostSettings.InitialPreviewClient(new Size(1872, 1248), new Size(1512, 921));
+            if (shrunk.Width != 1382 || shrunk.Height != 921)
+                throw new InvalidOperationException("a desktop larger than the screen must open scaled to the work area");
+
             var fitted = PreviewForm.FitInside(new Size(1872, 1248), new Size(960, 640));
             if (fitted.Width != 960 || fitted.Height != 640 || fitted.X != 0 || fitted.Y != 0)
                 throw new InvalidOperationException("fit must scale the whole desktop into the current preview window");
@@ -1012,10 +1075,17 @@ namespace ComputerUse.ChildSession
             if (IsZoomed(form.Handle) || form.WindowState == FormWindowState.Maximized)
                 throw new InvalidOperationException("client double-click maximized the preview");
 
+            form.WindowState = FormWindowState.Maximized;
+            Application.DoEvents();
+            if (form.WindowState != FormWindowState.Maximized && !IsZoomed(form.Handle))
+                throw new InvalidOperationException("preview window did not maximize");
+            form.WindowState = FormWindowState.Normal;
+            Application.DoEvents();
+            if (form.WindowState != FormWindowState.Normal)
+                throw new InvalidOperationException("preview window did not restore from maximized");
+
             SendMessage(form.Handle, PreviewForm.WmNcLButtonDblClk, (IntPtr)PreviewForm.HtCaption, IntPtr.Zero);
             Application.DoEvents();
-            if (IsZoomed(form.Handle) || form.WindowState == FormWindowState.Maximized)
-                throw new InvalidOperationException("caption double-click maximized the preview");
 
             var activateClient = SendMessage(
                 form.Handle,
@@ -1033,6 +1103,21 @@ namespace ComputerUse.ChildSession
                 throw new InvalidOperationException("clicking the caption did not allow keyboard focus");
 
             form.Close();
+
+            Environment.SetEnvironmentVariable("CUA_CHILD_AUTO_SIZE", "1");
+            HostSettings.Load();
+            var automatic = new PreviewForm();
+            automatic.Show();
+            Application.DoEvents();
+            var area = Screen.PrimaryScreen.WorkingArea;
+            if (automatic.Bounds.Left < area.Left || automatic.Bounds.Top < area.Top
+                || automatic.Bounds.Right > area.Right || automatic.Bounds.Bottom > area.Bottom)
+                throw new InvalidOperationException("automatic preview must fit the working area");
+            if (HostSettings.Width != automatic.ClientSize.Width || HostSettings.Height != automatic.ClientSize.Height)
+                throw new InvalidOperationException("automatic desktop must match the preview client");
+            if (HostSettings.Width < 320 || HostSettings.Height < 240)
+                throw new InvalidOperationException("automatic desktop is below the minimum size");
+            automatic.Close();
             Console.WriteLine("preview layout ok");
             return 0;
         }
