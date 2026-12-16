@@ -649,10 +649,14 @@ fn compare_visible<'a>(
     let mut originals = None;
     let mut renumbered = Vec::new();
     let mut paired = HashSet::new();
+    let mut note_changes = compare_model_notes(&before.model_notes, display);
     for node in &after.nodes {
         let id = node.reference.as_str();
         if let Some(index) = old.get(id) {
             let prior = &before.nodes[*index];
+            if prior.signature != node.signature {
+                note_changes.push(format!("Action mapping changed for element {id} (see read_details)."));
+            }
             if prior.coverage != node.coverage {
                 changes.insert(id, Change::Modified);
                 coverage_changed.insert(id);
@@ -690,7 +694,7 @@ fn compare_visible<'a>(
         display, viewport_notes: compare_viewport_notes(before, after, &new), new, changes, missing,
         context, expanded: Default::default(), coverage_changed, action_catalogue_completed,
         hunks: Some(visible::between(lines.0, lines.1)), renumbered, reading_changed: Default::default(),
-        note_changes: compare_model_notes(&before.model_notes, display),
+        note_changes,
         layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
     }
 }

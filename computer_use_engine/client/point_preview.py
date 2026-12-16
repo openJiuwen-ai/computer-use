@@ -3,7 +3,7 @@
 """Retained screenshot pixels and delivery of an explicitly previewed point."""
 
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import copy_context
 from dataclasses import dataclass, field
 
 from computer_use.diagnostics import local_failure
@@ -16,16 +16,21 @@ from computer_use.visual.rulers import render_screenshot
 
 from .images import register_image
 
-_output = ContextVar("computer_use_point_preview_output", default=None)
-
 
 @contextmanager
-def point_preview_output(publish):
-    token = _output.set(publish)
+def point_preview_output(executor, publish):
+    """Keep the host's delivery context with the session, even in script-created threads."""
+    context = copy_context()
+
+    def publish_preview(png):
+        return context.copy().run(publish, png)
+
+    previous = executor.point_preview_output
+    executor.point_preview_output = publish_preview
     try:
         yield
     finally:
-        _output.reset(token)
+        executor.point_preview_output = previous
 
 
 @dataclass
@@ -41,8 +46,7 @@ class PointPreview:
         pixels, displayed = retained_point_pixels(png)
         return cls(point, pixels, coordinates, displayed)
 
-    def draw(self) -> PNG:
-        publish = _output.get()
+    def draw(self, publish=None) -> PNG:
         ticket = object()
         # A second preview needs its own acknowledgement, including after a failed publication.
         if publish is not None:

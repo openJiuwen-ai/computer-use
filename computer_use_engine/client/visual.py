@@ -80,46 +80,34 @@ class VisualElement:
             detail += f" Current elements: {hints}."
         raise local_failure(detail, "stale_frame")
 
-    @property
-    def _center_delivered(self):
-        center = self._element.center
-        state = getattr(self._controller, "state", None)
-        if state is None:
-            return center
-        try:
-            coordinates = state(self._owner).delivered_coordinates
-        except Exception:  # noqa: BLE001 - fake controllers and unobserved owners fall back to the source image
-            return center
-        if coordinates is None:
-            return center
-        return coordinates.delivered_point(center)
-
-    @property
-    def target(self):
-        """Retain the region center in the owner's delivered image."""
-        self._require_current_frame()
-        return self._owner.point(self._center_delivered, window=self._window)
-
-    async def _point_action(self, intent, args):
+    async def _retain_target(self):
         from computer_use.interaction.agent.scope import request_scope
 
-        from . import parameters
-        from .targets import image_target, target_request
+        from .targets import visual_target
 
         self._require_current_frame()
         owner = await request_scope(self._controller, self._owner, self._window)
-        point = parameters.point(self._center_delivered)
         try:
-            target = image_target(self._controller, owner, point)
+            return visual_target(self._controller, owner, self._element)
         except ComputerUseError as error:
-            if "image mapping" in (error.detail or ""):
+            if error.code == "snapshot_expired":
                 raise local_failure(
                     "visual reference requires a delivered image; read in one call, then act in a later call",
                     "stale_target",
                 ) from error
             raise
-        request = target_request(self._controller, target, intent, args, owner=owner)
-        return await self._controller.run(request)
+
+    @property
+    @synchronous
+    async def target(self):
+        """Retain the region center in the owner's delivered image."""
+        return await self._retain_target()
+
+    async def _point_action(self, intent, args):
+        from .targets import target_request
+
+        target = await self._retain_target()
+        return await self._controller.run(target_request(self._controller, target, intent, args))
 
     @synchronous
     async def click(self, options=None):

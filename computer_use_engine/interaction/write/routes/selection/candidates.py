@@ -88,6 +88,8 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
     if intent.kind == "action":
         name = intent.parameters.get("action")
         exact = [p for p in candidates if p.action == name]
+        if not exact and intent.action_key is not None:
+            refuse("input_unavailable", facts, f"Action {intent.action_key!r} is no longer offered on this element.")
         matches = exact or [p for p in candidates if p.action_description == name]
         if len(matches) > 1:
             refuse("ambiguous_target", facts, "More than one native action matches this name.")

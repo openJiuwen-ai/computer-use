@@ -11,6 +11,7 @@ from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.interaction.write.ui.pipeline import input_image, note_pending_point_image
 from computer_use.native.contracts import Binding, Intent
+from computer_use.visual.index import visual_frame_id
 
 from .execution import on_session
 from .parameters import point as validate_point
@@ -49,7 +50,7 @@ class Target:
         """Return a 3x crop with a crosshair at this screenshot point. MCP displays the PNG automatically."""
         if self._preview is None:
             raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
-        return self._preview.draw()
+        return self._preview.draw(self._executor.point_preview_output)
 
     @property
     def _executor(self):
@@ -195,6 +196,22 @@ def image_target(controller, owner, point):
         if error.code == "invalid_request":
             note_pending_point_image(controller, owner, error, after=image.generation)
         raise
+
+
+def visual_target(controller, owner, element):
+    """Project one OCR center through the exact delivered canvas that supplied it."""
+    image = input_image(controller, owner, current=False)
+    # A different App handle can advance the window's delivery independently
+    # of this handle's visual index, including while a new read is pending.
+    if visual_frame_id(image.png) != element.frame_id:
+        raise local_failure(
+            "The visual reference does not match the delivered image. Use the matching frame in a later call.",
+            "stale_frame",
+        )
+    point = element.center
+    if image.delivered_coordinates is not None:
+        point = image.delivered_coordinates.delivered_point(point)
+    return _window_point(controller, owner, point, replace(image))
 
 
 def _window_point(controller, owner, point, image, preview=None):

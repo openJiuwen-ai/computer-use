@@ -405,7 +405,7 @@ mod tests {
             let atom = root.atoms.atoms.get_mut(&id).unwrap();
             atom.actions = vec![Action {
                 source: id, reference: atom.reference.clone(), name: "Apply".into(), label: "Apply".into(),
-                ambiguous: false, toolbar_invoke: false, item_invoke: false, catalogue_index: 0,
+                toolbar_invoke: false, item_invoke: false, catalogue_index: 0,
                 record: Value::Map(vec![
                     ("name".into(), string("Apply")), ("kind".into(), string("custom")),
                     ("available".into(), Value::Bool(available)), ("target".into(), Value::Seq(vec![string(target)])),

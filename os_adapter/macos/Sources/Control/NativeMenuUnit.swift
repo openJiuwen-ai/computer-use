@@ -8,9 +8,12 @@ import ApplicationServices
 @MainActor struct NativeMenuUnit {
     let application: NSRunningApplication
     let window: AXUIElement?
-    let element: AXUIElement
     let root: AXUIElement
-    let path: [AXUIElement]
+    let command: NativeMenuCommand
+    var element: AXUIElement { command.path.last! }
+    var path: [AXUIElement] { command.path }
+    var node: String { command.references.last! }
+    var within: [String] { Array(command.references.dropLast()) }
     var attachedDialogs: NativeMenuAttachedDialogs? = nil
 
     struct Branch {
@@ -46,10 +49,8 @@ import ApplicationServices
     }
 
     private func validatePath() throws {
-        guard path.last.map({ CFEqual($0, element) }) == true else {
-            throw DriverError("the selected native menu path changed", code: .staleTarget)
-        }
         try Self.requireMembership(path, root: root)
+        try command.requireCurrent()
     }
 
     static func requireMembership(_ path: [AXUIElement], root: AXUIElement) throws {
@@ -321,23 +322,24 @@ import ApplicationServices
     }
 
     func prepare(
-        check: @escaping @MainActor () throws -> Void,
+        check originalCheck: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
         onNativePreparation deliveredPreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
         onFocusOutcome: @escaping @MainActor (NativeFocusOutcome) -> Void = { _ in },
         observeOutcome: Bool = false,
-        refreshMenu: Bool = true
+        refreshMenu: Bool = true, recoverCommand: Bool = false
     ) async throws {
+        var activation = NativeMenuCommand.Activation.none
         let onNativePreparation: @MainActor (NativePreparationEffect) -> Void = { event in
+            activation.record(event)
             if let scope = NativeForegroundRestorationScope.current { scope.record(event) }
             else if event.phase == .willSend {
                 NativeForegroundResponsibility.current?.recordPotentialForegroundEffect(target: background.capturedProcessIdentity)
             }
             deliveredPreparation(event)
         }
-        try check()
-        let semanticBranches = refreshMenu ? try branches() : nil
-        if semanticBranches == nil { try validatePath() }
+        try originalCheck()
+        try validatePath()
         guard let window else { return }
         let initial = NativeMenuContext(application: application)
         // Selecting a document only helps establish an unconfirmed receiver.
@@ -349,7 +351,7 @@ import ApplicationServices
             }
             func set(_ object: AXUIElement, _ attribute: String, _ value: CFTypeRef) throws -> Bool {
                 guard AXAccess.writable(object, attribute).value == true else { return false }
-                try check()
+                try originalCheck()
                 onPreparation("menu context " + attribute)
                 onNativePreparation(
                     .init(kind: .windowSelection, phase: .willSend, detail: "menu context " + attribute, window: nil))
@@ -374,11 +376,15 @@ import ApplicationServices
         // document titles are optional and may themselves be interactive.
         // In the background a disabled item can still indicate missing window
         // preparation, so recheck the original menu receiver after local preparation.
+        // Focus preparation rechecks the binding immediately after posting.
+        // Limit recovery to these checks, before opening any menu.
+        let check: @MainActor () throws -> Void = { try activation.check(originalCheck) }
         if try !receiverReady()
             || (!background.isForeground && AXAccess.read(element, kAXEnabledAttribute).value as? Bool == false)
         {
             do {
                 let mapping = try NativeWindowUnit(application: application, window: window).mapping()
+                if recoverCommand { activation = try command.beforeActivation(pid: application.processIdentifier) }
                 let outcome = try await NativeFocusPipeline.prepare(
                     background, window: mapping, nativeWindow: window, onPreparation: onPreparation,
                     onCleanupUnknown: onCleanupUnknown, beforeAction: check, onNativePreparation: onNativePreparation,
@@ -398,12 +404,14 @@ import ApplicationServices
             throw NativePreparationUnavailable(
                 description: "background menu context could not be established; no menu command was sent")
         }
-        // NSMenu may retain both stale false AND stale true values after a
-        // document switch. Validate its observed parent path on every command.
-        guard let semanticBranches else { return }
+        // A retained AX item may now point at a different command in the
+        // same NSMenu. Verify it before opening any ancestors.
+        if case .posted = activation { try activation.check { try validatePath() } }
+        activation = .none
+        guard refreshMenu else { return }
         try await withTracking(
-            semanticBranches, check: check, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,
-            onNativePreparation: onNativePreparation)
+            Self.ancestorBranches(path), check: originalCheck, onPreparation: onPreparation,
+            onCleanupUnknown: onCleanupUnknown, onNativePreparation: onNativePreparation)
         if AXAccess.read(element, kAXEnabledAttribute).value as? Bool == false {
             throw DriverError("the menu command remains disabled in the selected document", code: .inputUnavailable)
         }
@@ -433,7 +441,7 @@ import ApplicationServices
         }
         if try !receiverReady() {
             try await prepare(check: check, onPreparation: onPreparation, onCleanupUnknown: onCleanupUnknown,
-                              onNativePreparation: onNativePreparation, refreshMenu: false)
+                              onNativePreparation: onNativePreparation, refreshMenu: false, recoverCommand: true)
         }
         let branches = try branches()
         guard let menu = branches.last?.menu else {

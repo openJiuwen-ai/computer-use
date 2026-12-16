@@ -748,12 +748,6 @@ class App:
 
         presentation = observation_presentation(result)
         coordinates = presentation.coordinates if presentation is not None else None
-        state = getattr(self._controller, "state", None)
-        if coordinates is None and state is not None:
-            try:
-                coordinates = state(self).delivered_coordinates
-            except Exception:  # noqa: BLE001 - a display mapping is optional presentation evidence
-                coordinates = None
         marked = render_marks(screenshot, index, coordinates=coordinates) if index.elements else None
         return result.with_visual(index, marked)
 

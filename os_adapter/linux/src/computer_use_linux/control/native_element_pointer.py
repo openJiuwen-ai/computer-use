@@ -464,7 +464,7 @@ class NativeElementPointer(NativePointer):
         if parent is None or self.ax.native_key(parent) != self.ax.native_key(container):
             return None
         index = self._optional_fact(ctx, "Accessible", "get_index_in_parent", page)
-        if type(index) is not int or index < 0:
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
             return None
         child = self._optional_fact(ctx, "Accessible", "get_child_at_index", container, index)
         return index if child is not None and self.ax.native_key(child) == self.ax.native_key(page) else None
@@ -533,7 +533,12 @@ class NativeElementPointer(NativePointer):
         self.target.validate_scope(contract["target"], (*contract["within"], ref), ctx)
         index = self._page_index(container, branch, ctx)
         require(index is not None, "The enclosing page left its selection container.", "stale_target")
-        if self.target.call("Selection", "is_child_selected", container, index):
+        selected = self._optional_fact(ctx, "Selection", "is_child_selected", container, index)
+        if selected is None:
+            # No selection has been sent. The caller revalidates the original
+            # element before trying its independent Component.scroll_to route.
+            return False
+        if selected:
             return True
         index = self._page_index(container, branch, ctx)
         require(index is not None, "The enclosing page changed before selection.", "stale_target")

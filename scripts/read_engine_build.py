@@ -254,4 +254,12 @@ def build_read_engine(root, output=None):
         pending_notice.write_text(notice, encoding="utf-8", newline="\n")
         pending_notice.replace(destination)
         pending.replace(output)
+    # CPython tries its interpreter-specific suffix before abi3. Retire just
+    # this host's legacy in-place build after publishing its replacement.
+    if output == crate / build.filename:
+        suffix = sysconfig.get_config_var("EXT_SUFFIX")
+        if suffix and "_ax_read" + suffix != build.filename:
+            legacy = crate / ("_ax_read" + suffix)
+            if legacy.is_file():
+                legacy.replace(target_dir / legacy.name)
     return output
