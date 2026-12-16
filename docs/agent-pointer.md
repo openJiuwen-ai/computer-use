@@ -44,7 +44,7 @@ macOS、Windows 和 Linux X11 默认显示带光晕的纸飞机。它标记 Agen
 
 ## 显示与执行的边界
 
-三端按 [motion.json](../os_adapter/assets/agent-pointer/motion.json) 中的 `display.scale` 将光标、光晕和动效放大到设计尺寸的 1.44 倍。缩放围绕各图形的热点进行，实际输入坐标保持不变。
+三端按 [motion.json](../os_adapter/assets/agent-pointer/motion.json) 中的 `display.scale` 将光标、光晕和动效放大到设计尺寸的 1.728 倍。缩放围绕各图形的热点进行，实际输入坐标保持不变。
 
 驱动只向长度有限的队列投递通知。显示模块在后台读取已发布的记录，独立的 UI 进程绘制穿透窗口。发给 UI 的消息只含位置、窗口定位信息、匿名序号与绘制提示，不含键入的文本、截图或控件树。系统光标识别只发生在 UI 进程内。显示不额外请求无障碍信息，不修改系统光标或焦点，不向执行端发送指令或回执。
 
