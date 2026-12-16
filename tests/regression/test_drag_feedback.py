@@ -80,12 +80,18 @@ def inputs(controller):
     return [r.intent.kind for r in controller.actions if isinstance(r, ComputerInput)]
 
 
-def test_move_and_observe_returns_new_image_and_native_state_without_releasing():
+def test_move_and_observe_returns_new_image_and_native_state_without_releasing(capsys):
     controller = FeedbackController()
     with computer_for_controller(controller) as computer:
         app = computer.app("Editor")
         gesture = computer.begin_drag((10, 20))
+        state = gesture.status()
+        assert state["remainingMs"] == 19900
+        assert capsys.readouterr().out.count("19900") == 1
         feedback = gesture.move_and_observe((50, 60), app=app, window=7)
+        output = capsys.readouterr().out
+        assert "new window observation" in output and "fresh-window-image" not in output
+        assert output.count("19900") == 1
         assert feedback.action.intent == "drag_move"
         assert feedback.observation.screenshot == b"fresh-window-image"
         assert feedback.gesture["remainingMs"] == 19900

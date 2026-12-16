@@ -31,7 +31,9 @@ import ApplicationServices
                     receipt.dispatch = "unknown"
                     op.recordInputDispatch()
                     access.recordEffect()
-                })
+                    access.directory.recordLaunch(nil, for: installation)
+                },
+                opened: { access.directory.recordLaunch($0, for: installation) })
             receipt.dispatch = launch.launched ? "dispatched" : "notDispatched"
             receipt.application = launch.application
             receipt.confirmation = "confirmed"

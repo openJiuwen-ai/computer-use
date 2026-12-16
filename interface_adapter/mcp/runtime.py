@@ -12,9 +12,11 @@ import io
 import json
 import logging
 import os
-import pprint
 import signal
 import sys
+import threading
+import time
+import types
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import replace
@@ -51,7 +53,6 @@ from computer_use.identity import Record, WeakIdentityMap
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
-from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import observation_delivered
 from computer_use.session.images import presented_capture
 from computer_use.session.observation import (
@@ -70,6 +71,7 @@ from computer_use.session.operations import (
     application_activity_scope,
     current_operation_budget,
 )
+from computer_use.session.results import display_read_results, is_text_page, read_value_text
 from computer_use.types import DragFeedback
 
 from .drag_presentation import drag_result_record
@@ -129,7 +131,6 @@ class Runtime:
         self._next_captured_image = 0
         self._captured_images = deque()
         self._captured_image_bytes = 0
-        self._text_page_labels = WeakIdentityMap()
         require_image_delivery()
         set_execution_guard(self.guard)
         handler = self.diagnostic
@@ -205,11 +206,17 @@ class Runtime:
         # Receipt/stdout progress remains available to the supervisor if the
         # worker is interrupted. The final response is assembled from ordered
         # slots so superseded automatic observations need not reach the model.
+        output = block if progress is None else progress
+        if run["publishing"]:
+            # The supervisor already has all script output, including later
+            # receipts. Its merge boundaries differ from the final response.
+            run["stream"].append(dict(output), merge_text)
         run["output"].append(dict(block), merge_text)
         if not run["publishing"]:
             run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
-        output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
+        if stdout:
+            message["stdout"] = True
         if receipt is not None:
             message["receipt"] = receipt
         self.send(message)
@@ -243,6 +250,7 @@ class Runtime:
     def publish_output(self, run, *, complete):
         """Commit baselines and image authority only for retained output slots."""
         run["publishing"] = True
+        run["stream"] = run["output"]
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
@@ -268,6 +276,8 @@ class Runtime:
                     reserved.text -= cost.text
                     reserved.blocks -= cost.blocks
                     run["output"].append(dict(entry["block"]), entry["merge"], stdout=entry["stdout"])
+                elif entry["kind"] == "read":
+                    run["output"].append_read(entry["block"]["text"])
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"], reserved=reserved)
                 else:
@@ -304,7 +314,7 @@ class Runtime:
         namespace[name] = state
         self._captured_observations.append((name, state))
         return message + (
-            f"\npage = {name}.read_details()\nprint(page)"
+            f"\npage = {name}.read_details()  # Automatically prints the captured page."
             f"\nContinue with {name}.read_details(cursor=page.next) when page.next is set."
         )
 
@@ -372,9 +382,45 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        ref = source.get("ref")
-        label = "Captured text." if ref is None else f"Captured text from element {ref}."
-        self._text_page_labels.set(page, label)
+
+    def read_result(self, value):
+        # Observation and drag events already carry their images and delivery context.
+        # Formatting the returned observation here would materialize its full accessibility tree.
+        if isinstance(value, (LazyObservation, DragFeedback)):
+            return
+        if not self.executor.is_owner:
+            self.executor.call(self.read_result, value)
+            return
+        run = _runs.get()
+        if run is None or not run["active"]:
+            return
+        if any(original is value for original, _ in run["dragResults"]):
+            return
+        self.flush_observations(run)
+        text = read_value_text(value)
+        preview = run["output"].append_read(text)
+        if preview is None:
+            return
+        index, shown = preview
+        entry = {"kind": "read", "block": {"type": "text", "text": shown}}
+        run["outputEntries"].append(entry)
+        self.send({"output": entry["block"], "readResult": True, "executionId": run["id"]})
+        if shown is text:
+            run["readResults"][id(value)] = (value, index, entry)
+
+    def pin_printed_read(self, run, value):
+        """Reserve an unchanged preview once. Omitted reads and edited lists print normally."""
+        displayed = run["readResults"].get(id(value))
+        if displayed is None:
+            return False
+        original, index, entry = displayed
+        if original is not value or read_value_text(value) != entry["block"]["text"]:
+            return False
+        if entry["kind"] == "read":
+            run["output"].pin_read(index)
+            entry.update(kind="block", merge=True, stdout=True)
+            self.send({"pinRead": index, "executionId": run["id"]})
+        return True
 
     def observation(self, event):
         if not self.executor.is_owner:
@@ -661,15 +707,14 @@ class Runtime:
         if file is not None and file not in (sys.stdout, sys.stderr):
             _original_print(*values, sep=sep, end=end, file=file, flush=flush)
             return
+        if len(values) == 1 and end in (None, "\n") and self.pin_printed_read(run, values[0]):
+            return
         ordinary = []
 
         def emit_ordinary():
             if not ordinary:
                 return
-            text = (" " if sep is None else sep).join(
-                value if isinstance(value, str) else pprint.pformat(value, depth=6, sort_dicts=False)
-                for value in ordinary
-            )
+            text = (" " if sep is None else sep).join(read_value_text(value) for value in ordinary)
             if end not in (None, "\n"):
                 text += end
             self.emit(dict(type="text", text=text), True, stdout=True)
@@ -687,15 +732,9 @@ class Runtime:
                     self.drag_result(feedback, error=value)
                 ordinary.append(failure_text(value))
                 continue
-            label = self._text_page_labels.get(value)
-            if label is not None or isinstance(value, CapturedDetailPage):
+            if is_text_page(value):
                 self.flush_observations(run)
-                text = value.text or "Empty text."
-                if label is not None:
-                    text = f"{label}\n{text}"
-                if value.next is not None:
-                    text += f"\nNext cursor: {value.next!r}"
-                ordinary.append(text)
+                ordinary.append(value)
                 continue
             receipt = result_receipt(value)
             if receipt is not None:
@@ -854,18 +893,21 @@ class Runtime:
         block = {"type": "image", "mimeType": "image/png", "data": data, "_meta": {"computer-use": metadata}}
         if run is None or not run["active"]:
             return
-        if not run["output"].admits(text, block, reserved=reserved):
+        # An interrupted worker can return the images already streamed, but
+        # only the completed response can say which coordinate maps survived.
+        passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
+        passive_image = dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))})
+        if not run["output"].admits(text, block, reserved=reserved) or (
+            run["publishing"] and not run["stream"].admits(passive_text, passive_image)
+        ):
             if not OutputBuffer().admits(text, block):
                 raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} This image does not fit in a single MCP response.")
             self.defer_image(run, prepared, reserved)
             return
-        # An interrupted worker can return the images already streamed, but
-        # only the completed response can say which coordinate maps survived.
-        passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
         self.emit(text, progress=passive_text)
         text_block = run["output"].content[-1]
         try:
-            self.emit(block, progress=dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))}))
+            self.emit(block, progress=passive_image)
         except Exception:
             run["output"].replace((text_block, passive_text))
             raise
@@ -996,6 +1038,7 @@ class Runtime:
         }
         if run["dragResults"]:
             result["_meta"]["computer-use"]["dragResults"] = [record for _original, record in run["dragResults"]]
+        message = None
         if isinstance(error, _ExecutionCancelled):
             # The supervising host supplies the user-facing stop notice.
             result["isError"] = True
@@ -1028,13 +1071,12 @@ class Runtime:
                 if isinstance(error, StopIteration) and not reason:
                     reason = "no next item."
                 message = (type(error).__name__ + ": " + reason)[:limit] + hints
-            if not output.append_terminal_diagnostic(message):
-                output.reclaim_stdout_for_diagnostic(message)
-                result["_meta"]["computer-use"]["terminalDiagnostic"] = message
             result["isError"] = True
-        elif not output.content:
-            output.append({"type": "text", "text": "Completed (no output)."})
-        result["content"] = output.content.copy()
+        result["content"] = output.final_content(
+            message, metadata=result["_meta"]["computer-use"], stopped=run["cancellation"].cancelled.is_set()
+        )
+        if error is None and not result["content"]:
+            result["content"].append({"type": "text", "text": "Completed (no output)."})
         completed = self.executor.take_activity_reports()
         if completed:
             result["completedActivity"] = completed
@@ -1044,6 +1086,31 @@ class Runtime:
         self.send(result)
         return result
 
+    def script_builtins(self):
+        """Account only for explicit waits on the script thread.
+
+        Imports by SDK modules, the driver and other threads retain the
+        interpreter's time module and ordinary stall deadlines.
+        """
+        def sleep(seconds):
+            run = _runs.get()
+            on_script_thread = run is not None and run.get("script_thread") == threading.get_ident()
+            if not on_script_thread or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return time.sleep(seconds)
+            self.diagnostic({"kind": "script_wait", "seconds": seconds})
+            if run["cancellation"].cancelled.wait(seconds):
+                raise _ExecutionCancelled("Tool execution cancelled during a wait.")
+            return None
+
+        script_time = types.ModuleType("time")
+        vars(script_time).update(vars(time), sleep=sleep)
+
+        def import_module(name, *args, **kwargs):
+            module = builtins.__import__(name, *args, **kwargs)
+            return script_time if module is time else module
+
+        return {**vars(builtins), "__import__": import_module}
+
     def namespace(self):
         if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
             library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
@@ -1052,7 +1119,7 @@ class Runtime:
             computer = self.computer_factory()
         namespace = dict(
             __name__="__computer_use__",
-            __builtins__=builtins,
+            __builtins__=self.script_builtins(),
             computer=computer,
             print=self.print,
             print_image=self.print_image,
@@ -1102,10 +1169,12 @@ class Runtime:
         with (
             execution_scope(self.executor, cancellation),
             lookup_continuation_scope(),
-            point_preview_output(self.present_point_preview),
+            point_preview_output(self.executor, self.present_point_preview),
+            display_read_results(self.read_result),
         ):
             sys.settrace(trace)
             try:
+                run["script_thread"] = threading.get_ident()
                 run["evaluationStarted"] = True
                 exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
             except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary
@@ -1181,6 +1250,7 @@ class Runtime:
             observationLogs=deque(),
             actions=ActionPresentation(),
             dragResults=[],
+            readResults={},
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},

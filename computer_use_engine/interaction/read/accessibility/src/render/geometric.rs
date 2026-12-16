@@ -203,21 +203,14 @@ impl<'a> WriterOptions<'a> {
                 if let [action] = group.actions.as_slice() {
                     if action.toolbar_invoke {
                         statements.push(format!("Activate elements {} with perform_action({})",
-                            refs(&group.refs)?, super::quoted(&action.name)));
+                            refs(&group.refs)?, super::quoted(&action.label)));
                         continue;
                     }
                 }
                 let labels: Vec<_> = group
                     .actions
                     .iter()
-                    .map(|action| {
-                        let label = field(&action.label);
-                        if action.ambiguous {
-                            format!("{label} [name: {}]", super::quoted(&action.name))
-                        } else {
-                            label
-                        }
-                    })
+                    .map(super::atoms::action_spelling)
                     .collect();
                 statements.push(format!(
                     "Secondary Actions [elements {}]: {}",
@@ -797,10 +790,7 @@ impl<'a> Writer<'a> {
                         {
                             continue;
                         }
-                        let mut label = field(&action.label);
-                        if action.ambiguous {
-                            label.push_str(&format!(" [name: {}]", super::quoted(&action.name)));
-                        }
+                        let label = super::atoms::action_spelling(action);
                         if let Some((_, labels)) = actions
                             .iter_mut()
                             .find(|(owner, _)| *owner == action.reference.as_str())

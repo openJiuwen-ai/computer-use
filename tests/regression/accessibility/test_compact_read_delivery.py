@@ -92,12 +92,11 @@ def _capture(
             menu["properties"].append(action_catalogue(actions, True))
             raw["nodes"].append(menu)
             items.append({"nativeType": "AXUIElement", "data": {"ref": token}})
+        details = {"relation": True, "certainty": "confirmed", "state": "complete", "total": len(items)}
         raw["nodes"][0]["properties"].append({
             "key": ["macos.ax", "AXChildren"],
             "value": {"nativeType": "CFArray", "data": {"items": items}},
-            "read": {"complete": True, "details": [[key, provider(value)] for key, value in (
-                ("relation", True), ("certainty", "confirmed"), ("state", "complete"), ("total", len(items)),
-            )]},
+            "read": {"complete": True, "details": [[key, provider(item)] for key, item in details.items()]},
         })
     if children_total is not None:
         items = []
@@ -160,7 +159,7 @@ def test_compact_tree_exposes_menu_open_action_for_its_control(native_read):
     after_native = _capture(native_read, "Repeat", actions=(primary, show_menu, scroll_into_view), **options)
     before, after = _document(before_native), _document(after_native)
 
-    expected = '0 menu button Repeat, Actions: AXShowMenu'
+    expected = '0 menu button Repeat, Actions: "AXShowMenu"'
     assert expected in after.text.splitlines()
     assert "Triggers the action" not in after.text
     assert "Scroll to visible" not in after.text
@@ -179,8 +178,8 @@ def test_named_menu_command_is_visible_without_a_popup_flag(native_read):
     plain = _capture(native_read, "Button", **options)
     with_popup = _capture(native_read, "Button", has_popup=True, **options)
 
-    assert "Actions: AXShowMenu" in _document(with_popup).text
-    assert "Actions: AXShowMenu" in _document(plain).text
+    assert 'Actions: "AXShowMenu"' in _document(with_popup).text
+    assert 'Actions: "AXShowMenu"' in _document(plain).text
     assert "AXShowMenu" in plain.numbered.element_details("0", ("session", None, None, "surface", None))
 
 
@@ -192,7 +191,7 @@ def test_repeated_menu_action_is_shown_on_each_control(native_read):
     )
     lines = _document(frame).text.splitlines()
     for number, name in enumerate(("Repeat", "Time zone", "Duration"), start=1):
-        assert any(line.strip() == f'{number} menu button {name}, Actions: AXShowMenu' for line in lines)
+        assert any(line.strip() == f'{number} menu button {name}, Actions: "AXShowMenu"' for line in lines)
 
 
 def test_compact_tree_defers_bare_hover_actions_to_element_details(native_read):
@@ -212,7 +211,9 @@ def test_compact_tree_defers_bare_hover_actions_to_element_details(native_read):
 
     described = {"name": "AXShowAlternateUI", "description": "Reveal the edit controls"}
     with_description = _capture(native_read, "Repeat", actions=(menu_action, described), **options)
-    assert "Reveal the edit controls" in _document(with_description).text
+    assert '"AXShowAlternateUI"' in _document(with_description).text
+    details = with_description.numbered.element_details("0", ("session", None, None, "surface", None))
+    assert "Reveal the edit controls" in details
 
 
 def test_native_diff_overrides_action_catalogue_coverage_for_one_reference(native_read):
@@ -322,7 +323,7 @@ def test_details_only_action_does_not_add_a_compact_diff(native_read):
     document = _document(visible)
     plan = plan_document_diff(baseline, document, before.refs, visible.refs)
     assert plan.mode == "diff"
-    expected = "0 button Button, Secondary Actions: AppSpecificAction"
+    expected = '0 button Button, Secondary Actions: "AppSpecificAction"'
     assert expected in document.text.splitlines()
     assert f"~{expected}" in render_document(document, plan, public_api=True).splitlines()
 
@@ -337,16 +338,13 @@ def test_folded_caption_identity_does_not_refresh_its_row(native_read):
             {"key": ["toolkit", "actions"], "value": typed("CFArray", {"items": []}), "read": {"complete": True}},
         ]
         if child is not None:
+            details = {"relation": True, "certainty": "confirmed", "state": "complete", "total": 1}
             properties.append({
                 "key": ["macos.ax", "AXChildren"],
                 "value": typed("CFArray", {"items": [typed("AXUIElement", {"ref": child})]}),
                 "read": {
                     "complete": True,
-                    "details": [
-                        [key, typed("provider", item)]
-                        for key, item in (("relation", True), ("certainty", "confirmed"),
-                                          ("state", "complete"), ("total", 1))
-                    ],
+                    "details": [[key, typed("provider", item)] for key, item in details.items()],
                 },
             })
         if value is not None:
@@ -391,8 +389,23 @@ def test_short_action_list_keeps_the_complete_captured_catalogue(native_read):
     for complete, hint in [(True, "2 more actions"), (False, "more action details")]:
         snap = _capture(native_read, "Tasks", actions=actions, actions_complete=complete, **options)
         document = _document(snap)
-        assert 'Command [name: "Custom1"], Command [name: "Custom2"]' in document.text
+        assert '"Custom1" ("Command"), "Custom2" ("Command")' in document.text
         assert f"{hint} (details: element 0)" in document.text
         details = snap.numbered.element_details("0", ("session", None, None, "surface", None))
         assert all(action["name"] in details for action in actions)
         assert plan_document_diff(document, document, snap.refs, snap.refs).mode == "unchanged"
+
+
+def test_localized_action_has_one_callable_english_key_on_the_original_element(native_read):
+    raw = "Name:删除\nTarget:0x0\nSelector:(null)"
+    actions = [{"name": "AXShowMenu", "description": "显示菜单"}, {"name": raw, "description": "删除"}]
+    snap = _capture(native_read, "Note", actions=actions, actions_complete=True, role="AXCell",
+                    features=("nativeActionIntents",))
+    scope = ("session", None, None, "surface", None)
+    document = _document(snap)
+    assert 'Actions: "AXShowMenu", "Delete"' in document.text
+    assert "Target:" not in document.text
+    rows, _ = snap.numbered.retained_bindings(scope, False)
+    assert rows[0]["action_aliases"] == {"AXShowMenu": "AXShowMenu", "Delete": raw}
+    details = snap.numbered.element_details("0", scope)
+    assert '"Delete"' in details and "Target:" not in details

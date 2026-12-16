@@ -15,7 +15,7 @@ from computer_use.native.preview import is_preview_event
 from computer_use.session.operations import env_milliseconds
 
 from .diagnostics import Journal
-from .output import OutputBuffer, is_output
+from .output import USER_STOP_NOTICE, OutputBuffer, is_output
 from .worker_lifecycle import EXIT_SETTLE_SECONDS, READY_ENV, WorkerLifecycle, WorkerStartupFailure
 from .worker_transport import (
     FRAMED_PROTOCOL,
@@ -29,7 +29,6 @@ from .worker_transport import (
 CLEANUP_TIMEOUT_SECONDS = 5
 
 RESET_NOTICE = "Execution session cleared. Python variables and handles cleared."
-USER_STOP_NOTICE = "Execution stopped by the user (Esc)."
 
 _LOG = logging.getLogger(__name__)
 
@@ -280,19 +279,52 @@ class ExecutionSession:
             cancel=None,
             sent=False,
             userStopped=False,
+            waitAllowance=60.0,
             deadline=loop.time() + self.timeout_ms / 1000,
         )
+
+        # A script can wait while a worker thread is inside a native call.
+        # Keep the script's allowance separate from every in-flight trace.
+        script_deadline = pending["deadline"]
+        wait_deadline = 0.0
+        command_deadlines = {}
 
         def stalled():
             self.reset(f"Execution exceeded {self.timeout_ms} ms without native command progress.")
 
-        def progress():
-            if pending["userStopped"]:
-                return
+        def schedule():
+            deadline = min(script_deadline, min(command_deadlines.values(), default=script_deadline))
             if pending["timer"] is not None:
                 pending["timer"].cancel()
-            pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
-            pending["deadline"] = loop.time() + self.timeout_ms / 1000
+            pending["deadline"] = deadline
+            pending["timer"] = loop.call_at(deadline, stalled)
+
+        def account_wait(seconds):
+            nonlocal script_deadline, wait_deadline
+            # One bounded allowance per invocation. A sleep cannot impersonate
+            # command progress or extend cleanup after the user presses Esc.
+            if pending["userStopped"] or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return
+            extra = min(seconds, pending["waitAllowance"])
+            if extra:
+                pending["waitAllowance"] -= extra
+                script_deadline += extra
+                wait_deadline = script_deadline
+                schedule()
+
+        def progress(event=None):
+            nonlocal script_deadline
+            if pending["userStopped"]:
+                return
+            deadline = loop.time() + self.timeout_ms / 1000
+            script_deadline = max(deadline, wait_deadline)
+            trace = event.get("traceId") if event is not None else None
+            if isinstance(trace, str):
+                if event["kind"] == "command_start":
+                    command_deadlines[trace] = deadline
+                else:
+                    command_deadlines.pop(trace, None)
+            schedule()
             try:
                 if on_progress is not None:
                     result = on_progress()
@@ -309,8 +341,8 @@ class ExecutionSession:
             if pending["cancel"] is not None:
                 pending["cancel"].cancel()
 
-        pending.update(progress=progress, cleanup=cleanup)
-        pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
+        pending.update(progress=progress, cleanup=cleanup, account_wait=account_wait)
+        schedule()
         self._pending = pending
         if signal is not None:
 
@@ -510,7 +542,7 @@ class ExecutionSession:
                 if isinstance(message, EncodedObservationDiagnostic):
                     self._journal.record_observation(message.header_json, message.result_json)
                     if self._pending is not None and message.event["executionId"] == self._pending["id"]:
-                        self._pending["progress"]()
+                        self._pending["progress"](message.event)
                     continue
                 if not isinstance(message, dict):
                     raise ValueError("Execution process returned invalid output.")
@@ -535,7 +567,9 @@ class ExecutionSession:
                         if pending is not None and message.get("executionId") == pending["id"]:
                             kind = event.get("kind")
                             if kind in ("command_start", "command_end"):
-                                pending["progress"]()
+                                pending["progress"](event)
+                            elif kind == "script_wait":
+                                pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":
                                 pending["experienceCalls"][event["index"]] = event["call"]
                             elif (
@@ -543,6 +577,10 @@ class ExecutionSession:
                                 and not pending["userStopped"]
                             ):
                                 self._banner.show(pending["id"], self._stop_by_user)
+                elif "pinRead" in message:
+                    pending = self._pending
+                    if pending is not None and message.get("executionId") == pending["id"]:
+                        pending["output"].pin_read(message["pinRead"])
                 elif "output" in message:
                     pending = self._pending
                     if pending is None or message.get("executionId") != pending["id"]:
@@ -562,7 +600,12 @@ class ExecutionSession:
                             else block,
                         )
                     )
-                    pending["output"].append(block, message.get("mergeText") is True)
+                    if message.get("readResult") is True:
+                        pending["output"].append_read(block["text"])
+                    else:
+                        pending["output"].append(
+                            block, message.get("mergeText") is True, stdout=message.get("stdout") is True
+                        )
                 else:
                     if not isinstance(message.get("content"), list) or any(
                         not is_output(block) for block in message["content"]
@@ -774,16 +817,19 @@ class ExecutionSession:
                         self._retiring = None
 
                 retired.add_done_callback(clear)
-            result = execution_error(
-                "\n".join(
-                    part
-                    for part in (reason, dispatch, failure if failure is not None else RESET_NOTICE)
-                    if part is not None
-                )
+            diagnostic = "\n".join(
+                part
+                for part in (reason, dispatch, failure if failure is not None else RESET_NOTICE)
+                if part is not None
             )
-            result["content"] = (self._pending["output"].content.copy() if self._pending is not None else []) + result[
-                "content"
-            ]
+            if self._pending is not None:
+                metadata = {}
+                content = self._pending["output"].final_content(
+                    diagnostic, metadata=metadata, stopped=self._pending["userStopped"]
+                )
+                result = {"content": content, "isError": True, "_meta": {"computer-use": metadata}}
+            else:
+                result = execution_error(diagnostic)
             self._journal.record(dict(kind="execution_reset", reason=reason, complete=failure is None))
             self._finish(result, interrupted=True)
             if failure is not None:

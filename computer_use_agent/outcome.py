@@ -12,7 +12,10 @@ refusal; earlier receipts in the same call still stand.
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
+
+from computer_use.errors import confirmed_no_requested_input
 
 _UNCONFIRMED = "unconfirmed"
 _NONE = "none"
@@ -24,13 +27,11 @@ _SCOPE = re.compile(
     r"outside the (?:selected window's captured scope|captured windows|confirmed visible)",
     re.IGNORECASE,
 )
-# The native click path gives up when it cannot bring an element into the
-# viewport: the control exists, the preparation moved the document a little, and
-# no input was sent. It still reports ``Effect: possible``, so the model reads a
-# click that may have landed, re-reads, finds nothing, and retries the same stale
-# handle (community_meal sent one Publish element four times, then scrolled for
-# the rest of its budget). Nothing was sent; say so and name the way forward.
-_NOT_SENT = re.compile(r"no requested (?:click|input|key|text) sent", re.IGNORECASE)
+# Only match the diagnostic line. Observations can contain the same words.
+_NOT_SENT = re.compile(
+    r"^ComputerUseError: .*?no requested (?:click|input|key|text) (?:was )?sent\b", re.IGNORECASE | re.MULTILINE
+)
+_VIEWPORT = re.compile(r"viewport progress|bounded scroll preparation", re.IGNORECASE)
 
 MARKER = (
     "OUTCOME: unconfirmed - the input may already have been delivered; this is not the same as "
@@ -47,18 +48,17 @@ SCOPE_MARKER = (
 )
 
 UNSENT_MARKER = (
-    "NOT SENT: nothing was clicked - the control exists but sits outside the area the engine "
-    "could bring into view, so the app is unchanged and there is no effect to verify. Scroll the "
-    "form or its list until the control is on screen, read the window again, and click the "
-    "element that read returns: the handle from an earlier frame is stale and cannot be prepared. "
-    "Scrolling further in the same frame will not give the old handle a viewport.\n\n"
+    "NOT SENT. The requested input was not dispatched. Preparation may have changed focus, "
+    "selection or the visible area. Check the affected state before continuing.\n\n"
 )
 
 LAST_STEP_UNSENT_MARKER = (
-    "NOT SENT (last step only): a later action in this call was refused before input left the "
-    "agent. Earlier Action [dispatched]/verified receipts in the same result still stand — "
-    "read those surfaces before repeating them. For the refused step, scroll into view, re-read, "
-    "and click the element from the new frame.\n\n"
+    "NOT SENT (last step only). Earlier actions still count. Preparation for the last step "
+    "may also have changed the app. Check the affected state before continuing.\n\n"
+)
+
+_VIEWPORT_HINT = (
+    "Scroll the control into view and read the window again. Use the fresh reference if the old one is stale.\n\n"
 )
 
 
@@ -66,7 +66,10 @@ def strip_annotation(text: str) -> str:
     """Remove one exact agent-owned prefix when matching original tool evidence."""
     for marker in (MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER):
         if text.startswith(marker):
-            return text[len(marker):]
+            original = text[len(marker):]
+            if marker in (UNSENT_MARKER, LAST_STEP_UNSENT_MARKER):
+                return original.removeprefix(_VIEWPORT_HINT)
+            return original
     return text
 
 
@@ -89,11 +92,7 @@ def effect_of(text: str) -> str | None:
         return None
     effects = {value for value in _EFFECT.findall(text)}
     unconfirmed = bool(effects & {"possible", "partial"} or _RECEIPT.search(text) or _BARE.search(text))
-    # "no requested X sent" means nothing left the agent. The native path still
-    # prints Effect: possible on that refusal — ignore that false label. An
-    # Action [dispatched] earlier in the same call still counts as unconfirmed.
-    if _NOT_SENT.search(text):
-        return _UNCONFIRMED if (_RECEIPT.search(text) or _BARE.search(text)) else _NONE
+    # An unsent request can still have preparation or cleanup effects.
     if unconfirmed:
         return _UNCONFIRMED
     if effects:
@@ -106,47 +105,54 @@ def outside_scope(text: str) -> bool:
     return bool(isinstance(text, str) and _SCOPE.search(text))
 
 
-def unsent_input(text: str) -> bool:
-    """Whether the engine refused before sending anything."""
-    return bool(isinstance(text, str) and _NOT_SENT.search(text))
+def _marker(text, *, prior_dispatch=False, failure=None):
+    """Separate dispatch of the requested operation from effects of preparation."""
+    failure = failure or {}
+    impact = failure.get("impact")
+    receipt = failure.get("receipt") or {}
+    diagnostic = _NOT_SENT.search(text)
+    if receipt.get("status") in ("dispatched", "verified") or failure.get("effect") == "partial":
+        return MARKER
+    if (diagnostic and not impact) or confirmed_no_requested_input(impact):
+        marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
+        if diagnostic and _VIEWPORT.search(diagnostic.group()):
+            marker += _VIEWPORT_HINT
+        return marker
+    if outside_scope(text):
+        return SCOPE_MARKER
+    if failure.get("effect") == "possible" or effect_of(text) == _UNCONFIRMED:
+        return MARKER
+    return ""
 
 
 def annotate(text: str, *, prior_dispatch: bool = False) -> str:
     """Prefix an uncertain result with the reading the model must apply to it."""
-    if unsent_input(text):
-        marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
-        if text.startswith((marker, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER)):
-            return text
-        return marker + text
-    if outside_scope(text):
-        return text if text.startswith(SCOPE_MARKER) else SCOPE_MARKER + text
-    if effect_of(text) != _UNCONFIRMED:
+    if strip_annotation(text) != text:
         return text
-    if text.startswith(MARKER):
-        return text
-    return MARKER + text
+    return _marker(text, prior_dispatch=prior_dispatch) + text
 
 
 def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     """Return the payload and error text a tool call should expose to the model."""
-    progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else None
+    progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else {}
+    failure = progress.get("failure") or {}
     prior_dispatch = _prior_dispatch(progress)
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""
     error_like = error if isinstance(error, str) else ""
-    effect = effect_of(content_like) or effect_of(error_like)
-    scoped = outside_scope(content_like) or outside_scope(error_like)
-    unsent = unsent_input(content_like) or unsent_input(error_like)
-    if effect != _UNCONFIRMED and not scoped and not unsent:
+    if progress.get("completion") == "finished" and not progress.get("isError") and not failure:
+        # A read may display an error verbatim. Older hosts can omit the
+        # receipt list while still publishing numbered dispatch receipts.
+        dispatched = any(item.get("status") == "dispatched" for item in _receipts(progress))
+        if "receipts" not in progress:
+            dispatched = bool(_RECEIPT.search(content_like) or _BARE.search(content_like))
+        marker = MARKER if dispatched else ""
+    else:
+        marker = _marker(error_like or content_like, prior_dispatch=prior_dispatch, failure=failure)
+    if not marker:
         return dict(data), error
-    marked_content = (
-        annotate(content_like, prior_dispatch=prior_dispatch)
-        if content_like
-        else content
-    )
-    marked_error = (
-        annotate(error_like, prior_dispatch=prior_dispatch)
-        if error_like
-        else annotate(content_like, prior_dispatch=prior_dispatch)
-    )
-    return {**data, "content": marked_content}, marked_error
+
+    def prefix(text):
+        return text if strip_annotation(text) != text else marker + text
+
+    return {**data, "content": prefix(content_like) if content_like else content}, prefix(error_like or content_like)

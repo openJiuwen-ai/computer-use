@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from computer_use import VisualRef
 from computer_use.client.computer import App, computer_for_controller
 from computer_use.client.execution import execution_scope
 from computer_use.client.factory import session_controller
@@ -28,6 +29,7 @@ from computer_use.client.host import (
     set_text_page_handler,
 )
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.requests import ObserveUI
 from computer_use.interaction.agent.scope import window_scope
 from computer_use.interaction.query.instances.scope import adopt, display_selection
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
@@ -161,7 +163,9 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             setter(None)
         images_state._delivery_required = self.previous_delivery
 
-    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, *, noise_seed=None):
+    def capture(
+        self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, *, noise_seed=None, visual_text=None,
+    ):
         item = ui._instance.members[key]
         identity = "capture-" + str(len(self.captures))
         buffer = BytesIO()
@@ -177,6 +181,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             {
                 "id": identity,
                 "kind": "window",
+                **({"visualText": visual_text} if visual_text is not None else {}),
                 "scope": target.surface,
                 "startedAt": 1,
                 "completedAt": 2,
@@ -279,6 +284,131 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     def last_target(self):
         return self.write.arun.call_args.args[0].target
+
+    def enable_mock_writes(self):
+        self.controller.port.calls.public_call = nullcontext
+        self.controller.interfaces.write = self.write
+        self.enterContext(patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=self.app._instance.directory),
+        ))
+
+    def visual_read(self, size=(1200, 800)):
+        self.enable_mock_writes()
+        self.controller.port.connection.capabilities = ("nativeVisualText",)
+        self.runtime.task_namespace["VisualRef"] = VisualRef
+        original = self.controller.run
+
+        async def run(request):
+            if not isinstance(request, ObserveUI):
+                return await original(request)
+            visual = {
+                "source": "macOSVision", "status": "complete", "language": "en-US", "truncated": False,
+                "lines": [{"text": "Export", "rect": {"x": 980, "y": 490, "width": 40, "height": 20}}],
+            }
+            if request.owner is self.app:
+                frame = self.capture(self.window, "a", size, "green", visual_text=visual)
+            else:
+                frame = self.capture(self.window, "a", size, "red")
+            return publish(self.controller, self.window, "Observed a", frame.png)
+
+        self.controller.run = run
+        a = ref(self.app, "a")
+        return f"s = app.read(view='image', visual='always', window={a})\nv = app.element(VisualRef(1), window={a})"
+
+    async def test_visual_actions_map_the_delivered_canvas_back_to_the_ocr_center(self):
+        response = await self.execute(self.visual_read((2048, 1536)))
+        block, = (b for b in response["content"] if b["type"] == "image")
+        with Image.open(BytesIO(base64.b64decode(block["data"]))) as delivered:
+            self.assertLess(delivered.width, 2048)
+        for code in ("v.click()", "v.scroll('down')", "app.click(at=v.target)"):
+            with self.subTest(code=code):
+                await self.execute(code)
+                request = self.write.arun.call_args.args[0]
+                self.assertEqual(request.target.capture, "capture-0")
+                self.assertAlmostEqual(request.intent.parameters["x"], 1000)
+                self.assertAlmostEqual(request.intent.parameters["y"], 500)
+
+    async def test_visual_actions_require_their_own_delivered_frame_across_aliases(self):
+        read = self.visual_read()
+        alias_read = f"other = alias.read(view='image', window={ref(self.app, 'a')})"
+        await self.execute(alias_read)
+        pending = await self.runtime.execute({"executionId": 2, "code": read + "\nv.click()"})
+        self.write.arun.assert_not_awaited()
+        self.assertEqual(pending["_meta"]["computer-use"]["failure"]["effect"], "none")
+        await self.execute("p = v.target\nv.click()")
+        self.assertEqual(self.last_target().capture, "capture-1")
+        await self.execute(alias_read)
+        self.write.arun.reset_mock()
+        for code in ("v.click()", "v.scroll('down')", "v.target"):
+            refused = await self.runtime.execute({"executionId": 5, "code": code})
+            self.assertEqual(refused["_meta"]["computer-use"]["failure"]["code"], "stale_frame")
+            self.write.arun.assert_not_awaited()
+        await self.execute("app.click(at=p)")
+        self.assertEqual(self.last_target().capture, "capture-1")
+
+    async def test_thread_pool_preview_is_delivered_before_click(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        code = (
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            f"p = app.point((20, 30), window={ref(self.app, 'a')})\n"
+            "with ThreadPoolExecutor(1) as pool:\n    png = pool.submit(p.preview).result()\n"
+            "app.click(at=p)"
+        )
+        result = await self.runtime.execute({"executionId": 2, "code": code})
+        self.write.arun.assert_not_awaited()
+        self.assertIn("Click not sent", result["content"][-1]["text"])
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+        await self.execute("app.click(at=p)")
+        self.write.arun.assert_awaited_once()
+
+    async def test_omitted_preview_keeps_the_diagnostic_and_stays_pending(self):
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 1024):
+            result = await self.runtime.execute({"executionId": 3, "code": "p.preview()\nprint('x' * 990)"})
+        self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+        # The continuation also exceeds the text budget. Retain stdout up to the terminal diagnostic.
+        diagnostic = result["_meta"]["computer-use"]["terminalDiagnostic"]
+        self.assertIn("image continuation did not fit", diagnostic)
+        text = result["content"][0]["text"]
+        self.assertEqual(len(text.encode()), 1024)
+        self.assertTrue(text.startswith("x" * 800))
+        self.assertTrue(text.endswith(diagnostic))
+        blocked = await self.runtime.execute({"executionId": 4, "code": "app.click(at=p)"})
+        self.assertIn("Click not sent", blocked["content"][-1]["text"])
+
+    async def test_preview_does_not_split_accepted_text_past_the_block_limit(self):
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        self.runtime.task_namespace["emit_block"] = lambda: self.runtime.emit({"type": "text", "text": "prefix"})
+        result = await self.runtime.execute({
+            "executionId": 3,
+            "code": "for i in range(126): emit_block()\nprint('before')\np.preview()\nprint('after')",
+        })
+        self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+        self.assertIn("before\nafter", [block["text"] for block in result["content"]])
+        self.assertIn("Output limit reached", result["content"][-1]["text"])
+
+    async def test_deferred_preview_unlocks_only_after_retrieving_the_original_image(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        # One slot between the two prints fits a continuation, but not a caption and an image.
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 3):
+            result = await self.execute("print('before')\noriginal = p.preview()\nprint('after')")
+        before, note, after = result["content"]
+        self.assertEqual((before["text"], after["text"]), ("before", "after"))
+        self.assertIn("print_image(captured_image_1)", note["text"])
+        blocked = await self.runtime.execute({"executionId": 4, "code": "app.click(at=p)"})
+        self.assertIn("Click not sent", blocked["content"][-1]["text"])
+        self.write.arun.assert_not_awaited()
+        fetched = await self.execute("print_image(captured_image_1)")
+        image, = (b for b in fetched["content"] if b["type"] == "image")
+        self.assertEqual(base64.b64decode(image["data"]), self.runtime.task_namespace["original"])
+        await self.execute("app.click(at=p)")
+        self.write.arun.assert_awaited_once()
 
     async def test_window_preview_omission_and_correction_only_gate_the_previewed_point(self):
         await self.execute("observe(window, 'a')")
