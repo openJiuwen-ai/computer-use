@@ -242,7 +242,6 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
         topmost=True,
         preview_slot=2,
         preview_width=1280,
-        preview_scale="fit",
     )
     session.start()
 
@@ -255,43 +254,18 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert environment["CUA_CHILD_TOPMOST"] == "1"
     assert environment["CUA_CHILD_PREVIEW_SLOT"] == "2"
     assert environment["CUA_CHILD_PREVIEW_WIDTH"] == "1280"
-    assert environment["CUA_CHILD_PREVIEW_SCALE"] == "fit"
+    assert "CUA_CHILD_PREVIEW_SCALE" not in environment
     assert environment["CUA_CHILD_LOG"] == str(session.log)
     assert session._process is not None  # pylint: disable=protected-access
 
 
-def test_normalize_preview_scale_defaults_to_fit():
-    assert isolated.normalize_preview_scale(None) == "fit"
-    assert isolated.normalize_preview_scale("") == "fit"
-    assert isolated.normalize_preview_scale("FIT") == "fit"
-    assert isolated.normalize_preview_scale("pixel") == "pixel"
-    assert isolated.normalize_preview_scale("PIXEL") == "pixel"
-    assert isolated.normalize_preview_scale("unknown") == "fit"
-
-
-def test_child_session_defaults_to_fit_preview_scale(tmp_path, monkeypatch):
-    host = tmp_path / "computer-use-child-session.exe"
-    host.write_bytes(b"host")
-    launched = {}
-
-    class _FakeProcess(_Process):
-        def __init__(self, *args, **kwargs):
-            launched["kwargs"] = kwargs
-            super().__init__()
-
-    monkeypatch.setattr(isolated, "os", _WindowsOs())
-    monkeypatch.setattr(isolated, "_child_session_host", lambda: host)
-    monkeypatch.setattr(isolated.subprocess, "Popen", _FakeProcess)
-    monkeypatch.setattr(isolated.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
-
-    session = isolated.ChildSession(
-        isolated.Credential("admin", "DESKTOP", "secret"),
-        port=1,
-        root=tmp_path / "session-default-scale",
-        start_program="explorer.exe",
-    )
-    session.start()
-    assert launched["kwargs"]["env"]["CUA_CHILD_PREVIEW_SCALE"] == "fit"
+def test_isolated_preview_has_no_scale_mode():
+    root = Path(__file__).resolve().parents[2]
+    server = (root / "interface_adapter/mcp/server.py").read_text(encoding="utf-8")
+    host = (root / "interface_adapter/mcp/isolated.py").read_text(encoding="utf-8")
+    assert "--isolated-preview-scale" not in server
+    assert "preview_scale" not in host
+    assert "CUA_CHILD_PREVIEW_SCALE" not in host
 
 
 def test_wait_ready_returns_when_token_exists(tmp_path):
@@ -416,16 +390,16 @@ def test_clean_removes_launch_task_and_legacy_daemon(monkeypatch, tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Child session preview chrome is Windows-only")
-def test_preview_caption_double_click_toggles_scale_without_maximizing(tmp_path):
+def test_preview_stays_fixed_and_shows_the_whole_desktop(tmp_path):
     root = Path(__file__).resolve().parents[2]
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     source = root / "os_adapter/windows/Workers/ChildSession/Program.cs"
-    probe = tmp_path / "preview-scale-toggle.exe"
+    probe = tmp_path / "preview-layout.exe"
     subprocess.run(
         [
             compiler,
             "/nologo",
-            "/define:PREVIEW_SCALE_TEST",
+            "/define:PREVIEW_LAYOUT_TEST",
             f"/out:{probe}",
             "/reference:System.Windows.Forms.dll",
             "/reference:System.Drawing.dll",
@@ -435,12 +409,20 @@ def test_preview_caption_double_click_toggles_scale_without_maximizing(tmp_path)
         timeout=30,
     )
     completed = subprocess.run([probe], check=True, timeout=15, capture_output=True, text=True)
-    assert "preview scale toggle ok" in completed.stdout
+    assert "preview layout ok" in completed.stdout
     source_text = source.read_text(encoding="utf-8")
+    assert "ScalePixel" not in source_text
+    assert "CUA_CHILD_PREVIEW_SCALE" not in source_text
     assert "F2 for pixel" not in source_text
     assert "F2 for fit" not in source_text
-    assert "double-click title for pixel" in source_text
+    assert "double-click title for pixel" not in source_text
+    assert "preview live pixel" not in source_text
     assert "DwmRegisterThumbnail" in source_text
+    assert "preview live fit" in source_text
+    assert "FitClientSize" in source_text
+    assert "FormBorderStyle.FixedSingle" in source_text
+    assert "MaximizeBox = false" in source_text
+    assert "SetProcessDpiAwarenessContext" in source_text
     assert "NativeDesktopHost" in source_text
     assert "HideFromUser" in source_text
     assert "Opacity = 0" in source_text

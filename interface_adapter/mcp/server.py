@@ -284,16 +284,6 @@ def cli(argv=None):
         help="Client width in pixels for the main-desktop preview window (default: %(default)s).",
     )
     isolated.add_argument(
-        "--isolated-preview-scale",
-        choices=("pixel", "fit"),
-        default="fit",
-        help=(
-            "Preview scaling: fit paints the isolated desktop at native pixels and scales "
-            "the whole desktop into the current preview window (default); pixel keeps the "
-            "preview window size and shows a sharp 1:1 view with scrolling."
-        ),
-    )
-    isolated.add_argument(
         "--isolated-timeout",
         type=int,
         default=120,
@@ -324,7 +314,6 @@ def cli(argv=None):
                 size=(width, height),
                 topmost=args.isolated_topmost,
                 preview_width=args.isolated_preview_width,
-                preview_scale=args.isolated_preview_scale,
                 worker_args=tuple(worker_args),
                 timeout=args.isolated_timeout,
             )

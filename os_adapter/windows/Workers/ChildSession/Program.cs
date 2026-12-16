@@ -18,9 +18,10 @@ namespace ComputerUse.ChildSession
         [STAThread]
         private static int Main()
         {
-#if PREVIEW_SCALE_TEST
-            return PreviewScaleToggleTest.Run();
+#if PREVIEW_LAYOUT_TEST
+            return PreviewLayoutTest.Run();
 #else
+            NativeDpi.Enable();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -43,9 +44,6 @@ namespace ComputerUse.ChildSession
 
     internal static class HostSettings
     {
-        internal const string ScalePixel = "pixel";
-        internal const string ScaleFit = "fit";
-
         internal static string Account;
         internal static string Password;
         internal static string StartProgram;
@@ -59,9 +57,6 @@ namespace ComputerUse.ChildSession
         internal static int PreviewWidth;
         internal static bool PreviewVisible;
         internal static bool TopMost;
-        // fit = whole desktop, live-scaled into the current window (default).
-        // pixel = native 1:1 crop inside the same window.
-        internal static string PreviewScale;
 
         internal static void Load()
         {
@@ -77,21 +72,14 @@ namespace ComputerUse.ChildSession
             PreviewVisible = !string.Equals(
                 Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW"), "hidden", StringComparison.OrdinalIgnoreCase);
             TopMost = Environment.GetEnvironmentVariable("CUA_CHILD_TOPMOST") == "1";
-            var scale = Environment.GetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE");
-            PreviewScale = string.Equals(scale, ScalePixel, StringComparison.OrdinalIgnoreCase) ? ScalePixel : ScaleFit;
             if (Width < 320 || Height < 240)
                 throw new InvalidOperationException("Invalid isolated desktop size.");
             HostLog.Path = LogPath;
         }
 
-        internal static bool IsPixelScale()
+        internal static float DpiScale()
         {
-            return PreviewScale == ScalePixel;
-        }
-
-        internal static void ToggleScale()
-        {
-            PreviewScale = IsPixelScale() ? ScaleFit : ScalePixel;
+            return Math.Max(1f, NativeDpi.SystemDpi() / 96f);
         }
 
         private static string Require(string name)
@@ -138,14 +126,16 @@ namespace ComputerUse.ChildSession
         private bool linked;
         private bool sessionPublished;
         private bool scaleHandlersArmed;
+        private bool applyingPreview;
+        private string lastPreviewPath;
 
         internal SessionHost()
         {
             consoleSession = NativeSession.ActiveConsole();
             form = new PreviewForm();
             desktop = new NativeDesktopHost();
-            surface = new RdpSurface { Dock = DockStyle.Fill };
-            desktop.Controls.Add(surface);
+            surface = new RdpSurface { Dock = DockStyle.None };
+            form.Controls.Add(surface);
         }
 
         internal void Run()
@@ -155,7 +145,6 @@ namespace ComputerUse.ChildSession
                 + " size=" + HostSettings.Width + "x" + HostSettings.Height
                 + " preview=" + HostSettings.PreviewVisible
                 + " preview_width=" + HostSettings.PreviewWidth
-                + " preview_scale=" + HostSettings.PreviewScale
                 + " start=" + HostSettings.StartProgram);
 
             form.Show();
@@ -183,7 +172,6 @@ namespace ComputerUse.ChildSession
                     HostLog.Write("connected");
                     form.AttachDesktopPreview(desktop);
                     ApplyPreviewScale();
-                    UpdateTitle();
                 }
                 // WTSGetChildSessionId can lag behind Connected; keep retrying until it appears.
                 if (state == 1 && !sessionPublished
@@ -209,7 +197,7 @@ namespace ComputerUse.ChildSession
                 }
                 if ((DateTime.UtcNow - lastHeartbeat).TotalSeconds >= 15)
                 {
-                    HostLog.Write("alive connected=" + state + " scale=" + HostSettings.PreviewScale);
+                    HostLog.Write("alive connected=" + state);
                     lastHeartbeat = DateTime.UtcNow;
                 }
                 var current = NativeSession.ActiveConsole();
@@ -226,56 +214,89 @@ namespace ComputerUse.ChildSession
             if (scaleHandlersArmed || !HostSettings.PreviewVisible)
                 return;
             scaleHandlersArmed = true;
-            form.ScaleToggleRequested += OnPreviewScaleToggleRequested;
+            form.ClientLayoutChanged += OnPreviewClientLayoutChanged;
         }
 
-        private void OnPreviewScaleToggleRequested(object sender, EventArgs e)
+        private void OnPreviewClientLayoutChanged(object sender, EventArgs e)
         {
-            TogglePreviewScale();
-        }
-
-        private void TogglePreviewScale()
-        {
-            HostSettings.ToggleScale();
-            ApplyPreviewScale();
-            UpdateTitle();
-            HostLog.Write("preview_scale toggled to " + HostSettings.PreviewScale);
-        }
-
-        private void UpdateTitle()
-        {
-            if (!HostSettings.PreviewVisible)
-            {
-                form.Text = "Computer Use - isolated desktop";
-                return;
-            }
-            form.Text = HostSettings.IsPixelScale()
-                ? "Computer Use - isolated desktop (pixel; double-click title for fit)"
-                : "Computer Use - isolated desktop (fit; double-click title for pixel)";
+            if (linked && form.WindowState != FormWindowState.Minimized)
+                ApplyPreviewScale();
         }
 
         private void ApplyPreviewScale()
         {
-            if (advanced == null || !HostSettings.PreviewVisible)
+            if (advanced == null || !HostSettings.PreviewVisible || applyingPreview)
                 return;
-            form.LockPreviewBounds();
+            applyingPreview = true;
             try
             {
-                // Keep the isolated desktop at native pixels; the preview window
-                // shows a live DWM thumbnail of that framebuffer.
-                Dynamic.Set(advanced, "SmartSizing", false);
+                form.LockPreviewBounds();
+                try
+                {
+                    // Native 1:1 whenever the preview client can hold the desktop.
+                    // Scale with a live thumbnail only when fit must shrink the desktop.
+                    Dynamic.Set(advanced, "SmartSizing", false);
+                }
+                catch (Exception error)
+                {
+                    HostLog.Write("SmartSizing: " + error.Message);
+                }
+                var desktopSize = new Size(HostSettings.Width, HostSettings.Height);
+                // Measure the viewport after scrollbars are cleared so leftover
+                // scroll chrome cannot shrink the fit decision.
+                var fitClient = form.FitClientSize();
+                var fits = fitClient.Width >= desktopSize.Width && fitClient.Height >= desktopSize.Height;
+                if (fits)
+                    ShowLiveDesktop(desktopSize);
+                else
+                    ShowScaledDesktop();
+                form.RestorePreviewBounds();
+                if (form.IsHandleCreated)
+                {
+                    form.BeginInvoke(new Action(form.RestorePreviewBounds));
+                }
             }
-            catch (Exception error)
+            finally
             {
-                HostLog.Write("SmartSizing: " + error.Message);
+                applyingPreview = false;
             }
+        }
+
+        private void ShowLiveDesktop(Size desktopSize)
+        {
+            form.DetachDesktopPreview();
+            if (surface.Parent != form)
+                surface.Parent = form;
+            surface.Dock = DockStyle.None;
+            surface.Size = desktopSize;
+            form.AutoScroll = false;
+            form.AutoScrollMinSize = Size.Empty;
+            surface.Location = new Point(
+                Math.Max(0, (form.ClientSize.Width - desktopSize.Width) / 2),
+                Math.Max(0, (form.ClientSize.Height - desktopSize.Height) / 2));
+            surface.BringToFront();
+            LogPreviewPath("preview live fit");
+        }
+
+        private void ShowScaledDesktop()
+        {
+            if (surface.Parent != desktop)
+                surface.Parent = desktop;
             surface.Dock = DockStyle.Fill;
-            form.LayoutDesktopPreview();
-            form.RestorePreviewBounds();
-            if (form.IsHandleCreated)
-            {
-                form.BeginInvoke(new Action(form.RestorePreviewBounds));
-            }
+            desktop.Show();
+            desktop.HideFromUser();
+            form.AutoScroll = false;
+            form.AutoScrollMinSize = Size.Empty;
+            form.AttachDesktopPreview(desktop);
+            LogPreviewPath("preview scaled fit");
+        }
+
+        private void LogPreviewPath(string path)
+        {
+            if (lastPreviewPath == path)
+                return;
+            lastPreviewPath = path;
+            HostLog.Write(path);
         }
 
         private void ConfigureRemote()
@@ -293,7 +314,7 @@ namespace ComputerUse.ChildSession
             Dynamic.Set(advanced, "AuthenticationLevel", 0);
             Dynamic.Set(advanced, "NetworkConnectionType", 6);
             Dynamic.Set(advanced, "NegotiateSecurityLayer", false);
-            // Connect always with SmartSizing; pixel layout is applied after Connected.
+            // Connect with SmartSizing; the fit layout is applied after Connected.
             Dynamic.Set(advanced, "SmartSizing", true);
             foreach (var name in new[]
             {
@@ -441,18 +462,24 @@ namespace ComputerUse.ChildSession
                 return;
             }
             var work = Screen.PrimaryScreen.WorkingArea;
-            // Cap to the working area so a large CUA_CHILD_PREVIEW_WIDTH still fits.
-            var previewWidth = Math.Min(HostSettings.PreviewWidth, Math.Max(320, work.Width - 48));
+            // PreviewWidth stays a logical size; the process is DPI-aware so the
+            // on-screen viewport keeps the same physical size as before.
+            var requestedWidth = Math.Max(320, (int)Math.Round(HostSettings.PreviewWidth * HostSettings.DpiScale()));
+            var previewWidth = Math.Min(requestedWidth, Math.Max(320, work.Width - 48));
             var previewHeight = Math.Max(240, previewWidth * HostSettings.Height / HostSettings.Width);
             if (previewHeight > work.Height - 48)
             {
                 previewHeight = Math.Max(240, work.Height - 48);
                 previewWidth = Math.Max(320, previewHeight * HostSettings.Width / HostSettings.Height);
             }
-            // Sizable + maximize: the live desktop thumbnail follows the client size.
-            FormBorderStyle = FormBorderStyle.Sizable;
-            MaximizeBox = true;
-            MinimumSize = new Size(360, 280);
+            // Fixed viewport: preview size does not change the isolated desktop.
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            MinimizeBox = true;
+            SizeGripStyle = SizeGripStyle.Hide;
+            MinimumSize = new Size(
+                Math.Max(360, (int)Math.Round(360 * HostSettings.DpiScale())),
+                Math.Max(280, (int)Math.Round(280 * HostSettings.DpiScale())));
             ClientSize = new Size(previewWidth, previewHeight);
             var left = work.Right - previewWidth - 24 - HostSettings.PreviewSlot * (previewWidth + 16);
             if (left < work.Left)
@@ -476,8 +503,6 @@ namespace ComputerUse.ChildSession
             }
         }
 
-        internal event EventHandler ScaleToggleRequested;
-
         internal const int WmMouseActivate = 0x0021;
         internal const int WmNcLButtonDblClk = 0x00A3;
         internal const int HtClient = 1;
@@ -490,11 +515,6 @@ namespace ComputerUse.ChildSession
         internal static int HitTest(IntPtr lParam)
         {
             return unchecked((short)((long)lParam & 0xFFFF));
-        }
-
-        internal static bool IsCaptionDoubleClick(int msg, IntPtr wParam)
-        {
-            return msg == WmNcLButtonDblClk && HitTest(wParam) == HtCaption;
         }
 
         internal static int MouseActivateResult(int hitTest)
@@ -510,6 +530,16 @@ namespace ComputerUse.ChildSession
         private bool boundsLocked;
         private IntPtr thumbnail;
         private NativeDesktopHost desktopSource;
+
+        internal Size FitClientSize()
+        {
+            if (AutoScroll || AutoScrollMinSize.Width > 0 || AutoScrollMinSize.Height > 0)
+            {
+                AutoScroll = false;
+                AutoScrollMinSize = Size.Empty;
+            }
+            return ClientSize;
+        }
 
         internal static Rectangle FitInside(Size source, Size dest)
         {
@@ -551,44 +581,37 @@ namespace ComputerUse.ChildSession
         {
             if (!HostSettings.PreviewVisible)
                 return;
-            var desktopSize = new Size(HostSettings.Width, HostSettings.Height);
-            if (HostSettings.IsPixelScale())
-            {
-                AutoScroll = true;
-                AutoScrollMinSize = desktopSize;
-            }
-            else
-            {
-                AutoScroll = false;
-                AutoScrollMinSize = Size.Empty;
-                AutoScrollPosition = Point.Empty;
-            }
+            AutoScroll = false;
+            AutoScrollMinSize = Size.Empty;
+            AutoScrollPosition = Point.Empty;
             if (thumbnail == IntPtr.Zero)
                 return;
-            Rectangle dest;
-            if (HostSettings.IsPixelScale())
-            {
-                dest = new Rectangle(AutoScrollPosition.X, AutoScrollPosition.Y, desktopSize.Width, desktopSize.Height);
-            }
-            else
-            {
-                dest = FitInside(desktopSize, ClientSize);
-            }
+            var desktopSize = new Size(HostSettings.Width, HostSettings.Height);
+            var dest = FitInside(desktopSize, ClientSize);
             var hr = DwmPreview.Place(thumbnail, dest);
             if (hr != 0)
                 HostLog.Write("preview thumbnail layout failed: 0x" + hr.ToString("X"));
         }
 
+        internal event EventHandler ClientLayoutChanged;
+
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            LayoutDesktopPreview();
+            RaiseClientLayoutChanged();
         }
 
         protected override void OnScroll(ScrollEventArgs se)
         {
             base.OnScroll(se);
-            LayoutDesktopPreview();
+            RaiseClientLayoutChanged();
+        }
+
+        private void RaiseClientLayoutChanged()
+        {
+            var handler = ClientLayoutChanged;
+            if (handler != null)
+                handler(this, EventArgs.Empty);
         }
 
         internal void LockPreviewBounds()
@@ -602,6 +625,9 @@ namespace ComputerUse.ChildSession
         {
             if (!boundsLocked)
                 return;
+            // Layout restore must not undo an explicit minimize.
+            if (WindowState == FormWindowState.Minimized || lockedState == FormWindowState.Minimized)
+                return;
             if (lockedState == FormWindowState.Maximized)
             {
                 if (WindowState != FormWindowState.Maximized)
@@ -614,36 +640,8 @@ namespace ComputerUse.ChildSession
                 Bounds = lockedBounds;
         }
 
-        internal void RequestScaleToggle()
-        {
-            var handler = ScaleToggleRequested;
-            if (handler != null)
-                handler(this, EventArgs.Empty);
-        }
-
-        internal bool TryProcessToggleKey(Keys keyData)
-        {
-            if (keyData != Keys.F2)
-                return false;
-            RequestScaleToggle();
-            return true;
-        }
-
-        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-        {
-            if (TryProcessToggleKey(keyData))
-                return true;
-            return base.ProcessCmdKey(ref msg, keyData);
-        }
-
         protected override void WndProc(ref Message m)
         {
-            if (IsCaptionDoubleClick(m.Msg, m.WParam))
-            {
-                RequestScaleToggle();
-                m.Result = IntPtr.Zero;
-                return;
-            }
             if (m.Msg == WmMouseActivate)
             {
                 m.Result = (IntPtr)MouseActivateResult(HitTest(m.LParam));
@@ -656,6 +654,39 @@ namespace ComputerUse.ChildSession
         {
             DetachDesktopPreview();
             base.Dispose(disposing);
+        }
+    }
+
+    internal static class NativeDpi
+    {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        [DllImport("user32.dll")]
+        private static extern int GetDpiForSystem();
+
+        internal static void Enable()
+        {
+            try
+            {
+                SetProcessDpiAwarenessContext(new IntPtr(-4));
+            }
+            catch
+            {
+            }
+        }
+
+        internal static int SystemDpi()
+        {
+            try
+            {
+                var dpi = GetDpiForSystem();
+                return dpi > 0 ? dpi : 96;
+            }
+            catch
+            {
+                return 96;
+            }
         }
     }
 
@@ -914,8 +945,8 @@ namespace ComputerUse.ChildSession
         }
     }
 
-#if PREVIEW_SCALE_TEST
-    internal static class PreviewScaleToggleTest
+#if PREVIEW_LAYOUT_TEST
+    internal static class PreviewLayoutTest
     {
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
@@ -930,36 +961,43 @@ namespace ComputerUse.ChildSession
             Environment.SetEnvironmentVariable("CUA_CHILD_PASSWORD", "preview-test");
             Environment.SetEnvironmentVariable("CUA_CHILD_START_PROGRAM", "explorer.exe");
             Environment.SetEnvironmentVariable("CUA_CHILD_PREVIEW", "visible");
-            Environment.SetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE", "fit");
             HostSettings.Load();
 
             if (PreviewForm.MouseActivateResult(PreviewForm.HtClient) != PreviewForm.MaNoActivate)
                 throw new InvalidOperationException("client clicks must not activate the preview");
             if (PreviewForm.MouseActivateResult(PreviewForm.HtCaption) != PreviewForm.MaActivate)
-                throw new InvalidOperationException("caption clicks must be able to focus the preview for F2");
-            if (!PreviewForm.IsCaptionDoubleClick(PreviewForm.WmNcLButtonDblClk, (IntPtr)PreviewForm.HtCaption))
-                throw new InvalidOperationException("caption double-click was not recognized");
-            if (PreviewForm.IsCaptionDoubleClick(0x0203, (IntPtr)PreviewForm.HtCaption))
-                throw new InvalidOperationException("client double-click must not be treated as caption toggle");
+                throw new InvalidOperationException("caption clicks must be able to focus the preview");
 
             var form = new PreviewForm();
             var surface = new Panel { Dock = DockStyle.Fill };
             form.Controls.Add(surface);
-            var toggles = 0;
-            form.ScaleToggleRequested += (sender, args) =>
-            {
-                toggles++;
-                HostSettings.ToggleScale();
-            };
             form.Show();
             Application.DoEvents();
+            var unscrolled = form.ClientSize;
+            form.AutoScroll = true;
+            form.AutoScrollMinSize = new Size(unscrolled.Width + 400, unscrolled.Height + 400);
+            Application.DoEvents();
+            if (form.ClientSize.Width >= unscrolled.Width && form.ClientSize.Height >= unscrolled.Height)
+                throw new InvalidOperationException("scrollbars must shrink the preview client");
+            if (form.FitClientSize() != unscrolled)
+                throw new InvalidOperationException("fit must measure the preview client without scrollbars");
             form.LockPreviewBounds();
             var kept = form.Bounds;
             form.Bounds = new Rectangle(kept.X, kept.Y, kept.Width + 400, kept.Height + 300);
             form.RestorePreviewBounds();
             Application.DoEvents();
             if (form.Bounds != kept)
-                throw new InvalidOperationException("pixel layout must keep the current preview window size");
+                throw new InvalidOperationException("layout must keep the current preview window size");
+            if (form.FormBorderStyle != FormBorderStyle.FixedSingle || form.MaximizeBox)
+                throw new InvalidOperationException("preview window must stay fixed-size");
+            form.WindowState = FormWindowState.Minimized;
+            Application.DoEvents();
+            form.RestorePreviewBounds();
+            Application.DoEvents();
+            if (form.WindowState != FormWindowState.Minimized)
+                throw new InvalidOperationException("minimize must stay minimized");
+            form.WindowState = FormWindowState.Normal;
+            Application.DoEvents();
             var fitted = PreviewForm.FitInside(new Size(1872, 1248), new Size(960, 640));
             if (fitted.Width != 960 || fitted.Height != 640 || fitted.X != 0 || fitted.Y != 0)
                 throw new InvalidOperationException("fit must scale the whole desktop into the current preview window");
@@ -971,20 +1009,13 @@ namespace ComputerUse.ChildSession
             SendMessage(surface.Handle, 0x0201, (IntPtr)1, client);
             SendMessage(surface.Handle, 0x0203, (IntPtr)1, client);
             Application.DoEvents();
-            if (toggles != 0)
-                throw new InvalidOperationException("double-click on the covered client must not toggle scale");
+            if (IsZoomed(form.Handle) || form.WindowState == FormWindowState.Maximized)
+                throw new InvalidOperationException("client double-click maximized the preview");
 
             SendMessage(form.Handle, PreviewForm.WmNcLButtonDblClk, (IntPtr)PreviewForm.HtCaption, IntPtr.Zero);
             Application.DoEvents();
-            if (toggles != 1 || HostSettings.PreviewScale != HostSettings.ScalePixel)
-                throw new InvalidOperationException("caption double-click did not switch to pixel");
             if (IsZoomed(form.Handle) || form.WindowState == FormWindowState.Maximized)
-                throw new InvalidOperationException("caption double-click maximized the preview instead of toggling scale");
-
-            if (!form.TryProcessToggleKey(Keys.F2) || toggles != 2 || HostSettings.PreviewScale != HostSettings.ScaleFit)
-                throw new InvalidOperationException("F2 did not toggle the preview scale");
-            if (form.TryProcessToggleKey(Keys.F3))
-                throw new InvalidOperationException("unrelated keys must not toggle the preview scale");
+                throw new InvalidOperationException("caption double-click maximized the preview");
 
             var activateClient = SendMessage(
                 form.Handle,
@@ -1002,7 +1033,7 @@ namespace ComputerUse.ChildSession
                 throw new InvalidOperationException("clicking the caption did not allow keyboard focus");
 
             form.Close();
-            Console.WriteLine("preview scale toggle ok");
+            Console.WriteLine("preview layout ok");
             return 0;
         }
     }

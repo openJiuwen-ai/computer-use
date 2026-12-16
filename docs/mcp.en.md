@@ -363,16 +363,15 @@ Add another MCP connector; the command is unchanged except for `--desktop isolat
 }
 ```
 
-The client still sees `computer_use` and `computer_use_reset`. A resizable preview window appears by
-default (about 960px client width; maximize to see more). Preview scaling defaults to **`fit`**:
-the isolated desktop is painted at native pixels in a hidden full-size host window, and a live
-thumbnail scales the **whole desktop** into the current preview window. Opening the preview shows the full desktop,
-and resizing relays out that thumbnail instead of using soft RDP SmartSizing. Use
-`--isolated-preview-scale pixel` to keep the current preview window size and show a sharp 1:1
-view, scrolling inside that window when the desktop is larger. Double-click the preview title
-bar to toggle fit / pixel; that gesture does not maximize or enlarge the window (use the
-maximize button). The RDP surface itself does not accept DoubleClick, and clicking the picture
-does not steal focus from the main desktop.
+The client still sees `computer_use` and `computer_use_reset`. A fixed-size preview window appears by
+default (about 960px client width). The preview size only affects the monitor view; it does not
+change the isolated desktop resolution. The window cannot be resized by dragging its edges and
+cannot be maximized. When the preview client is large enough, it shows the isolated desktop at
+native 1:1 pixels and still keeps the whole desktop visible. If the window is smaller than the
+desktop, the whole desktop is scaled into the current window. This avoids the extra DPI stretch
+and second shrink that made the preview look soft. Minimize sends the preview to the taskbar and
+does not stop the isolated desktop task. Clicking the picture does not steal focus from the main
+desktop.
 Use `--isolated-preview hidden`, `--isolated-topmost`, `--isolated-preview-width 1280` (viewport
 only; does not change the isolated desktop resolution), and `--isolated-size 1872x1248` to change it.
 A second child session does not connect, so do not run parallel isolated tasks through child
