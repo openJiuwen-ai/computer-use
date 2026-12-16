@@ -302,7 +302,7 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
         # pylint: disable-next=protected-access
         selector = ui._instance.selector
         if controller.reader.pending_launch(selector) is not None:
-            return await observe_application(controller, ui, selector, view)
+            return await observe_application(controller, ui, selector, view, allow_launch=allow_startup)
         applications = (
             await controller.reader.directory.applications(selector=selector)
             if selector.startswith("/")
@@ -312,7 +312,9 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
             applications, selector, controller.transport.capabilities, lookup_installed=lookup_installed,
         )
         if lookup is not None:
-            return await observe_application(controller, ui, selector, view, source_applications=applications)
+            return await observe_application(
+                controller, ui, selector, view, source_applications=applications, allow_launch=allow_startup,
+            )
         if not application["isRunning"]:
             if not allow_startup:
                 raise local_failure("The selected application is not running.", "input_unavailable")
@@ -326,7 +328,7 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
     return directory, None
 
 
-async def observe_application(controller, ui, selector, view, *, source_applications=None):
+async def observe_application(controller, ui, selector, view, *, source_applications=None, allow_launch=True):
     """Collect and adopt the current application scope, retaining any startup receipt."""
     state = controller.state(ui)
 
@@ -341,6 +343,7 @@ async def observe_application(controller, ui, selector, view, *, source_applicat
         read = controller.reader.read
         observed = await read(
             selector, view=view, overview=False, on_scope=remember, source_applications=source_applications,
+            allow_launch=allow_launch,
         )
     except WindowSelectionRequired as choices:
         state.running = RunningApplication(choices.application, choices.display_name, choices.directory["session"])

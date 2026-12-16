@@ -67,7 +67,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
             control_info = captured_control(getattr(request.owner, "_instance", None), request.snapshot)
             if control_info:
                 identity["observed_control"] = control_info
-        intent = plan.mechanism or request.intent
+        intent = plan.native_intent()
         options: Record = {"path": request.path, "query_timeout_ms": request.query_timeout_ms, "_control": control}
         if request.forward_current:
             options["forward_current"] = True

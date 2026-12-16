@@ -396,7 +396,7 @@ fn fields(
         let catalogue = native.get("actions").ok_or(TextError::Invalid("source actions"))?;
         // Captured catalogues keep an immutable item sequence, including when
         // empty. Their diagnostic spelling is the original complete record.
-        supplements.add(format!("Native actions: {}", literal(catalogue)?), reference.to_owned());
+        supplements.add(format!("Native actions: {}", literal(&crate::action_keys::details(catalogue))?), reference.to_owned());
         actions.push(map([("ref", text(reference)), ("kind", text("supplement"))]));
     }
     if !deferred.is_empty() { return Err(TextError::Invalid("native detail destination lacks exact supplement")); }
@@ -688,7 +688,7 @@ mod tests {
         assert_eq!(field(&capabilities[0], "native"), Some("hidden"));
         assert_eq!(field(&capabilities[0], "target"), Some("2"));
         assert_eq!(plan.diagnostic_prefixes, [
-            "Supporting actions [elements 1]: Cancel [name: \"AXCancel\"]; availability unknown",
+            "Supporting actions [elements 1]: \"AXCancel\"; availability unknown",
             "Native capabilities (reported; no performAction name):\n  [elements 2]: focus unavailable",
         ]);
         let Value::Map(values) = &mut snapshot.observation else { unreachable!() };

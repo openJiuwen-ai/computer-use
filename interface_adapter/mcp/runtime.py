@@ -15,6 +15,9 @@ import os
 import pprint
 import signal
 import sys
+import threading
+import time
+import types
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import replace
@@ -205,10 +208,14 @@ class Runtime:
         # Receipt/stdout progress remains available to the supervisor if the
         # worker is interrupted. The final response is assembled from ordered
         # slots so superseded automatic observations need not reach the model.
+        output = block if progress is None else progress
+        if run["publishing"]:
+            # The supervisor already has all script output, including later
+            # receipts. Its merge boundaries differ from the final response.
+            run["stream"].append(dict(output), merge_text)
         run["output"].append(dict(block), merge_text)
         if not run["publishing"]:
             run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
-        output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
         if receipt is not None:
             message["receipt"] = receipt
@@ -243,6 +250,7 @@ class Runtime:
     def publish_output(self, run, *, complete):
         """Commit baselines and image authority only for retained output slots."""
         run["publishing"] = True
+        run["stream"] = run["output"]
         run["output"] = OutputBuffer()
         failure = None
         entries = run["outputEntries"]
@@ -854,18 +862,21 @@ class Runtime:
         block = {"type": "image", "mimeType": "image/png", "data": data, "_meta": {"computer-use": metadata}}
         if run is None or not run["active"]:
             return
-        if not run["output"].admits(text, block, reserved=reserved):
+        # An interrupted worker can return the images already streamed, but
+        # only the completed response can say which coordinate maps survived.
+        passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
+        passive_image = dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))})
+        if not run["output"].admits(text, block, reserved=reserved) or (
+            run["publishing"] and not run["stream"].admits(passive_text, passive_image)
+        ):
             if not OutputBuffer().admits(text, block):
                 raise RuntimeError(f"{OutputBuffer.LIMIT_ERROR} This image does not fit in a single MCP response.")
             self.defer_image(run, prepared, reserved)
             return
-        # An interrupted worker can return the images already streamed, but
-        # only the completed response can say which coordinate maps survived.
-        passive_text = dict(text, text=f"Image {identifier}\n{caption.render(set())}")
         self.emit(text, progress=passive_text)
         text_block = run["output"].content[-1]
         try:
-            self.emit(block, progress=dict(block, _meta={"computer-use": dict(metadata, caption=label.render(set()))}))
+            self.emit(block, progress=passive_image)
         except Exception:
             run["output"].replace((text_block, passive_text))
             raise
@@ -1044,6 +1055,31 @@ class Runtime:
         self.send(result)
         return result
 
+    def script_builtins(self):
+        """Account only for explicit waits on the script thread.
+
+        Imports by SDK modules, the driver and other threads retain the
+        interpreter's time module and ordinary stall deadlines.
+        """
+        def sleep(seconds):
+            run = _runs.get()
+            on_script_thread = run is not None and run.get("script_thread") == threading.get_ident()
+            if not on_script_thread or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return time.sleep(seconds)
+            self.diagnostic({"kind": "script_wait", "seconds": seconds})
+            if run["cancellation"].cancelled.wait(seconds):
+                raise _ExecutionCancelled("Tool execution cancelled during a wait.")
+            return None
+
+        script_time = types.ModuleType("time")
+        vars(script_time).update(vars(time), sleep=sleep)
+
+        def import_module(name, *args, **kwargs):
+            module = builtins.__import__(name, *args, **kwargs)
+            return script_time if module is time else module
+
+        return {**vars(builtins), "__import__": import_module}
+
     def namespace(self):
         if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
             library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
@@ -1052,7 +1088,7 @@ class Runtime:
             computer = self.computer_factory()
         namespace = dict(
             __name__="__computer_use__",
-            __builtins__=builtins,
+            __builtins__=self.script_builtins(),
             computer=computer,
             print=self.print,
             print_image=self.print_image,
@@ -1102,10 +1138,11 @@ class Runtime:
         with (
             execution_scope(self.executor, cancellation),
             lookup_continuation_scope(),
-            point_preview_output(self.present_point_preview),
+            point_preview_output(self.executor, self.present_point_preview),
         ):
             sys.settrace(trace)
             try:
+                run["script_thread"] = threading.get_ident()
                 run["evaluationStarted"] = True
                 exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
             except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary

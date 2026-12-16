@@ -60,6 +60,12 @@ class OutputBuffer:
 
     @staticmethod
     def encoded_size(block):
+        # PNG payloads are base64. For unescaped ASCII the JSON string grows
+        # by exactly its length, without serializing megabytes for each budget.
+        data = block.get("data") if isinstance(block, dict) and block.get("type") == "image" else None
+        plain_ascii = isinstance(data, str) and data.isascii() and data.isprintable()
+        if plain_ascii and '"' not in data and "\\" not in data:
+            return len(data) + len(utf8(dumps(dict(block, data=""))))
         return len(utf8(dumps(block)))
 
     @classmethod
