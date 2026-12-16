@@ -58,11 +58,11 @@ uv pip install --python .venv "$wheel"
 .\.venv\Scripts\computer-use-permissions.exe
 ```
 
-打开一个有窗口的应用，例如记事本。先列出运行中的应用，再用输出中的应用 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字，以及非零截图字节数。
+打开一个有窗口的应用，例如记事本。第一条命令会打印应用列表，从中选一个正在运行的应用，用它的 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字，以及非零截图字节数。
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.\.venv\Scripts\python.exe -c "from computer_use import Computer; o = Computer().app('APP_ID').read(view='both'); print(o.text); print(len(o.screenshot or b''))"
+.\.venv\Scripts\python.exe -c "from computer_use import Computer; Computer().list_apps()"
+.\.venv\Scripts\python.exe -c "from computer_use import Computer; Computer().app('APP_ID').read(view='both')"
 ```
 
 如果要用 `app.read(visual="auto")` 识别截图文字，在「设置 → 时间和语言 → 语言和区域 → 语言功能」为所需语言安装 Windows OCR。
