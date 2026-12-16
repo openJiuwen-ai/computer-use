@@ -18,6 +18,9 @@ namespace ComputerUse.ChildSession
         [STAThread]
         private static int Main()
         {
+#if PREVIEW_SCALE_TEST
+            return PreviewScaleToggleTest.Run();
+#else
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -34,6 +37,7 @@ namespace ComputerUse.ChildSession
                 HostLog.Write("ERROR " + error);
                 return 1;
             }
+#endif
         }
     }
 
@@ -152,6 +156,7 @@ namespace ComputerUse.ChildSession
                 + " start=" + HostSettings.StartProgram);
 
             form.Show();
+            ArmScaleHandlers();
             surface.CreateControl();
             remote = surface.ControlObject;
             ConfigureRemote();
@@ -172,7 +177,6 @@ namespace ComputerUse.ChildSession
                     linked = true;
                     HostLog.Write("connected");
                     ApplyPreviewScale();
-                    ArmScaleHandlers();
                     UpdateTitle();
                 }
                 // WTSGetChildSessionId can lag behind Connected; keep retrying until it appears.
@@ -216,20 +220,10 @@ namespace ComputerUse.ChildSession
             if (scaleHandlersArmed || !HostSettings.PreviewVisible)
                 return;
             scaleHandlersArmed = true;
-            form.KeyPreview = true;
-            form.KeyDown += OnPreviewKeyDown;
-            form.DoubleClick += OnPreviewDoubleClick;
+            form.ScaleToggleRequested += OnPreviewScaleToggleRequested;
         }
 
-        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
-        {
-            if (e.KeyCode != Keys.F2)
-                return;
-            e.Handled = true;
-            TogglePreviewScale();
-        }
-
-        private void OnPreviewDoubleClick(object sender, EventArgs e)
+        private void OnPreviewScaleToggleRequested(object sender, EventArgs e)
         {
             TogglePreviewScale();
         }
@@ -476,6 +470,73 @@ namespace ComputerUse.ChildSession
                 return parameters;
             }
         }
+
+        internal event EventHandler ScaleToggleRequested;
+
+        internal const int WmMouseActivate = 0x0021;
+        internal const int WmNcLButtonDblClk = 0x00A3;
+        internal const int HtClient = 1;
+        internal const int HtCaption = 2;
+        internal const int HtHScroll = 6;
+        internal const int HtVScroll = 7;
+        internal const int MaActivate = 1;
+        internal const int MaNoActivate = 3;
+
+        internal static int HitTest(IntPtr lParam)
+        {
+            return unchecked((short)((long)lParam & 0xFFFF));
+        }
+
+        internal static bool IsCaptionDoubleClick(int msg, IntPtr wParam)
+        {
+            return msg == WmNcLButtonDblClk && HitTest(wParam) == HtCaption;
+        }
+
+        internal static int MouseActivateResult(int hitTest)
+        {
+            // Keep the RDP picture and scrollbars from stealing the main desktop focus.
+            if (hitTest == HtClient || hitTest == HtHScroll || hitTest == HtVScroll)
+                return MaNoActivate;
+            return MaActivate;
+        }
+
+        internal void RequestScaleToggle()
+        {
+            var handler = ScaleToggleRequested;
+            if (handler != null)
+                handler(this, EventArgs.Empty);
+        }
+
+        internal bool TryProcessToggleKey(Keys keyData)
+        {
+            if (keyData != Keys.F2)
+                return false;
+            RequestScaleToggle();
+            return true;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (TryProcessToggleKey(keyData))
+                return true;
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (IsCaptionDoubleClick(m.Msg, m.WParam))
+            {
+                RequestScaleToggle();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WmMouseActivate)
+            {
+                m.Result = (IntPtr)MouseActivateResult(HitTest(m.LParam));
+                return;
+            }
+            base.WndProc(ref m);
+        }
     }
 
     internal sealed class RdpSurface : AxHost
@@ -608,4 +669,85 @@ namespace ComputerUse.ChildSession
             return WTSGetChildSessionId(out sessionId);
         }
     }
+
+#if PREVIEW_SCALE_TEST
+    internal static class PreviewScaleToggleTest
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+
+        internal static int Run()
+        {
+            Application.EnableVisualStyles();
+            Environment.SetEnvironmentVariable("CUA_CHILD_USER", "preview-test");
+            Environment.SetEnvironmentVariable("CUA_CHILD_PASSWORD", "preview-test");
+            Environment.SetEnvironmentVariable("CUA_CHILD_START_PROGRAM", "explorer.exe");
+            Environment.SetEnvironmentVariable("CUA_CHILD_PREVIEW", "visible");
+            Environment.SetEnvironmentVariable("CUA_CHILD_PREVIEW_SCALE", "fit");
+            HostSettings.Load();
+
+            if (PreviewForm.MouseActivateResult(PreviewForm.HtClient) != PreviewForm.MaNoActivate)
+                throw new InvalidOperationException("client clicks must not activate the preview");
+            if (PreviewForm.MouseActivateResult(PreviewForm.HtCaption) != PreviewForm.MaActivate)
+                throw new InvalidOperationException("caption clicks must be able to focus the preview for F2");
+            if (!PreviewForm.IsCaptionDoubleClick(PreviewForm.WmNcLButtonDblClk, (IntPtr)PreviewForm.HtCaption))
+                throw new InvalidOperationException("caption double-click was not recognized");
+            if (PreviewForm.IsCaptionDoubleClick(0x0203, (IntPtr)PreviewForm.HtCaption))
+                throw new InvalidOperationException("client double-click must not be treated as caption toggle");
+
+            var form = new PreviewForm();
+            var surface = new Panel { Dock = DockStyle.Fill };
+            form.Controls.Add(surface);
+            var toggles = 0;
+            form.ScaleToggleRequested += (sender, args) =>
+            {
+                toggles++;
+                HostSettings.ToggleScale();
+            };
+            form.Show();
+            Application.DoEvents();
+
+            var client = (IntPtr)((12 << 16) | 12);
+            SendMessage(surface.Handle, 0x0201, (IntPtr)1, client);
+            SendMessage(surface.Handle, 0x0203, (IntPtr)1, client);
+            Application.DoEvents();
+            if (toggles != 0)
+                throw new InvalidOperationException("double-click on the covered client must not toggle scale");
+
+            SendMessage(form.Handle, PreviewForm.WmNcLButtonDblClk, (IntPtr)PreviewForm.HtCaption, IntPtr.Zero);
+            Application.DoEvents();
+            if (toggles != 1 || HostSettings.PreviewScale != HostSettings.ScalePixel)
+                throw new InvalidOperationException("caption double-click did not switch to pixel");
+            if (IsZoomed(form.Handle) || form.WindowState == FormWindowState.Maximized)
+                throw new InvalidOperationException("caption double-click maximized the preview instead of toggling scale");
+
+            if (!form.TryProcessToggleKey(Keys.F2) || toggles != 2 || HostSettings.PreviewScale != HostSettings.ScaleFit)
+                throw new InvalidOperationException("F2 did not toggle the preview scale");
+            if (form.TryProcessToggleKey(Keys.F3))
+                throw new InvalidOperationException("unrelated keys must not toggle the preview scale");
+
+            var activateClient = SendMessage(
+                form.Handle,
+                PreviewForm.WmMouseActivate,
+                IntPtr.Zero,
+                (IntPtr)(PreviewForm.HtClient | (0x0201 << 16)));
+            if (activateClient.ToInt32() != PreviewForm.MaNoActivate)
+                throw new InvalidOperationException("clicking the preview surface activated the window");
+            var activateCaption = SendMessage(
+                form.Handle,
+                PreviewForm.WmMouseActivate,
+                IntPtr.Zero,
+                (IntPtr)(PreviewForm.HtCaption | (0x0201 << 16)));
+            if (activateCaption.ToInt32() != PreviewForm.MaActivate)
+                throw new InvalidOperationException("clicking the caption did not allow keyboard focus");
+
+            form.Close();
+            Console.WriteLine("preview scale toggle ok");
+            return 0;
+        }
+    }
+#endif
 }

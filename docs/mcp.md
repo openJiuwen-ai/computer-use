@@ -338,8 +338,9 @@ computer-use-isolated enroll --force
 客户端看到的仍然是 `computer_use` 和 `computer_use_reset` 两个工具，调用方式不变。
 需要预览时默认会在主桌面显示可缩放的监视窗口（默认客户区宽约 960 像素，可最大化）。
 默认缩放为 **`fit`（SmartSizing 整桌缩放入窗，与早期预览一致）**；需要看清文字时用
-`--isolated-preview-scale pixel`（1:1 锐利，可滚动）。预览窗标题栏**双击**或按 **F2** 可在
-fit / pixel 间切换（RDP 画面本身不接收双击）。
+`--isolated-preview-scale pixel`（1:1 锐利，可滚动）。预览窗标题栏**双击**可在
+fit / pixel 间切换（不会因此最大化；最大化请点标题栏按钮）。RDP 画面本身不接收双击，
+点画面也不会抢走主桌面焦点。先点一下标题栏让预览窗获得键盘焦点后，再按 **F2** 也可切换。
 可用 `--isolated-preview hidden` 隐藏，`--isolated-topmost` 置顶，
 `--isolated-preview-width 1280` 加大初始视口宽度（只影响监视窗大小，不改变独立桌面分辨率），
 `--isolated-size 1872x1248` 指定独立桌面尺寸。

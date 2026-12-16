@@ -367,8 +367,10 @@ The client still sees `computer_use` and `computer_use_reset`. A resizable previ
 default (about 960px client width; maximize to see more). Preview scaling defaults to **`fit`**
 (SmartSizing overview of the whole desktop, same as the earlier preview). Use
 `--isolated-preview-scale pixel` for a sharp 1:1 RDP surface with scrollbars. Double-click the
-preview chrome or press **F2** to toggle fit / pixel (the RDP surface itself does not accept
-DoubleClick).
+preview title bar to toggle fit / pixel; that gesture does not maximize the window (use the
+maximize button). The RDP surface itself does not accept DoubleClick, and clicking the picture
+does not steal focus from the main desktop. After clicking the title bar so the preview can take
+keyboard focus, **F2** also toggles the scale.
 Use `--isolated-preview hidden`, `--isolated-topmost`, `--isolated-preview-width 1280` (viewport
 only; does not change the isolated desktop resolution), and `--isolated-size 1872x1248` to change it.
 A second child session does not connect, so do not run parallel isolated tasks through child

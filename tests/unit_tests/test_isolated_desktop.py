@@ -4,6 +4,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -411,3 +413,26 @@ def test_clean_removes_launch_task_and_legacy_daemon(monkeypatch, tmp_path):
     monkeypatch.setattr(isolated, "state_directory", lambda *_args, **_kwargs: tmp_path)
     isolated._clean(["--state-dir", str(tmp_path)])  # pylint: disable=protected-access
     assert actions == ["stop", "remove", "credential"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Child session preview chrome is Windows-only")
+def test_preview_caption_double_click_toggles_scale_without_maximizing(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    source = root / "os_adapter/windows/Workers/ChildSession/Program.cs"
+    probe = tmp_path / "preview-scale-toggle.exe"
+    subprocess.run(
+        [
+            compiler,
+            "/nologo",
+            "/define:PREVIEW_SCALE_TEST",
+            f"/out:{probe}",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Drawing.dll",
+            source,
+        ],
+        check=True,
+        timeout=30,
+    )
+    completed = subprocess.run([probe], check=True, timeout=15, capture_output=True, text=True)
+    assert "preview scale toggle ok" in completed.stdout
