@@ -1,0 +1,20 @@
+flowchart TD
+    A["Agent 提出下一步操作"] --> B["引擎核对权限和预算，先查网页控件"]
+    B --> C["找到唯一可用控件"]
+    B --> D["找不到控件，且确认还没有点击"]
+    B --> Z["禁用、歧义、遮挡或权限不足时停下"]
+    C --> E["Playwright 按控件操作"]
+    D --> F["已指定画布区域<br/>返回局部图，请模型找点"]
+    D --> G["请求允许原生输入<br/>核对原窗口和前台标签"]
+    F --> H["CDP 复核色块位置后点击"]
+    G --> I["CUA Driver 复核接收者后点击"]
+    E --> J["重新读取页面，核实实际结果"]
+    H --> J
+    I --> J
+    J --> K["已核实，继续下一步"]
+    J --> L["达到停止条件，交付"]
+    J --> M["结果不明，只查不重试"]
+    classDef web fill:#e4f6ef,stroke:#88bca8,color:#075f4b
+    classDef os fill:#fff3e6,stroke:#e9bc8c,color:#914315
+    class E,F,H,L web
+    class G,I,M os

@@ -1,0 +1,21 @@
+flowchart TD
+    A["WorkSwarm / DSH / Codex"] --> B["CUA Agent 或宿主已有 Agent<br/>通过 Python SDK 或 MCP 发出动作"]
+    B --> C["computer_use_engine<br/>统一动作协议"]
+    C --> D["核对目标、选择执行方式、控制预算与取消、阻止重复动作"]
+    D --> E["browser_adapter"]
+    D --> F["os_adapter"]
+    E --> G["自研 Browser Driver"]
+    G --> H["Playwright"]
+    G --> I["CDP"]
+    F --> J["CUA Driver"]
+    J --> K["系统窗口与输入接口"]
+    H --> L["结构化网页操作"]
+    I --> M["网页内像素操作"]
+    K --> N["操作系统原生输入"]
+    L --> O["同一个 Chrome 实例、同一标签、同一份页面状态"]
+    M --> O
+    N --> O
+    classDef web fill:#e4f6ef,stroke:#88bca8,color:#075f4b
+    classDef os fill:#fff3e6,stroke:#e9bc8c,color:#914315
+    class E,G,H,I,L,M web
+    class F,J,K,N os
