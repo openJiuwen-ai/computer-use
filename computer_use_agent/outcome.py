@@ -135,7 +135,9 @@ def annotate(text: str, *, prior_dispatch: bool = False) -> str:
 def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     """Return the payload and error text a tool call should expose to the model."""
     progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else {}
-    failure = progress.get("failure") or {}
+    # The result carries detailed input impact. The recovery summary omits it.
+    metadata = data.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})
+    failure = metadata.get("failure") or progress.get("failure") or {}
     prior_dispatch = _prior_dispatch(progress)
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""

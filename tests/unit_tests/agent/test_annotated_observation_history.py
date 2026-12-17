@@ -188,6 +188,30 @@ def test_element_fallback_budget_trims_only_older_observation_blocks(is_error):
     assert not trim_tool_text(messages)
 
 
+@pytest.mark.parametrize("header", ["Element 7:", 'Window 0, App: "Editor".'])
+def test_terminal_error_sharing_the_last_tree_survives_history_compaction(header):
+    from computer_use_mcp.output import OutputBuffer
+
+    buffer = OutputBuffer()
+    for _ in range(buffer.BLOCK_LIMIT - 1):
+        buffer.append({"type": "text", "text": "prior output"})
+    tree = header + "\nTree: full\n" + "7 text field: long observation\n" * 100
+    buffer.append({"type": "text", "text": tree})
+    error = "ValueError: operation failed\n\nKeep the full diagnostic."
+    result = {"isError": True, "content": buffer.final_content(error)}
+    assert result["content"][-1]["text"] == tree + "\n\n" + error
+    messages = [_message(result), _message(result)]
+    for message in messages:
+        remember_observations(message, result)
+
+    compact_observations(messages)
+    assert trim_tool_text(messages, budget=1000, head=80)
+    assert header in messages[0].content
+    assert "dropped from the model's history" in messages[0].content
+    assert all(message.content.endswith(error) for message in messages)
+    assert messages[1].content == _message(result).content
+
+
 def test_identical_element_trees_without_surface_identity_are_not_deduplicated():
     # Element references are local to a driver session. The delivered header
     # does not identify that session or its window, so equality is not scope.
