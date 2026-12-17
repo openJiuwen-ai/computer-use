@@ -4,16 +4,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from computer_use.client.computer import computer_for_controller
 from computer_use.client.factory import session_controller
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.native.contracts import Binding
 from computer_use.protocol.directory import decode_directory
+
 from regression.test_compat_d34_read_contracts import directory, window
 from regression.test_compat_observation_budget_delivery import Port
-
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
@@ -26,7 +25,8 @@ def surface(window_id, title):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_read(reverse):
+@pytest.mark.parametrize("prime_directory", [False, True])
+def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_read(reverse, prime_directory):
     native = Port(SimpleNamespace(now=100.0), expired_at="none")
     native.capabilities.add("nativeWindowCatalogue")
     native.connect = AsyncMock(return_value=Binding("session", None, None, None))
@@ -49,7 +49,8 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
                 "kind": "applications", "platform": "macos", "session": "session",
                 "observed": owned["observed"], "stopReasons": [],
                 "applications": [
-                    dict(id=item["selector"], displayName="Fixture", isRunning=True, path=None, identifier=None)
+                    {"id": item["selector"], "displayName": "Fixture", "isRunning": True,
+                     "path": None, "identifier": None}
                     for item in rows
                 ],
             })
@@ -68,21 +69,24 @@ def test_public_window_catalogue_keeps_same_name_instances_and_scopes_the_next_r
     native.directory = discover
     controller.desktop_reader.read = AsyncMock(side_effect=AssertionError("must not capture desktop pixels"))
     with computer_for_controller(controller) as computer:
-        apps = computer.list_apps()
+        apps = computer.list_apps() if prime_directory else None
         catalogue = computer.list_windows(app_name="Fixture")
         assert len(catalogue.windows) == 2 and catalogue.stop_reasons == ()
-        assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
+        if apps is not None:
+            assert [row.app_id for row in catalogue.windows] == [app.id for app in apps]
         new = next(row for row in catalogue.windows if row.app_is_foreground)
         old = next(row for row in catalogue.windows if not row.app_is_foreground)
         assert old.app_id != new.app_id and old.window_ref != new.window_ref
         assert old.title is None and old.app_is_foreground is False
         assert new.title == "project.mlt" and new.app_is_foreground is True
-        assert calls == [{"kind": "applications"}, {"kind": "windowCatalogue", "appName": "Fixture"}]
+        prefix = [{"kind": "applications"}] if prime_directory else []
+        assert calls == [*prefix, {"kind": "windowCatalogue", "appName": "Fixture"}]
         assert not native.queries
-        assert len(native.finished) == 2
+        assert len(native.finished) == len(calls)
         app = computer.app(new.app_id)
         assert "Search" in app.read(window=new.window_ref).text
         assert native.queries and all(query[0].root_window == "owned" for query in native.queries)
+        assert sum(query["kind"] == "applications" for query in calls) == int(prime_directory)
         current_directory = app._instance.directory
         current_members = dict(app._instance.members)
         assert set(current_members) == {"owned", "sibling"}
