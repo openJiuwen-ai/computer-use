@@ -336,21 +336,24 @@ import XCTest
         let identities = [101, 202, 303].map { NativeProcessIdentity(
             pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
         let user = identities[0], target = identities[1], other = identities[2]
-        for (next, keys, shouldReturn) in [(target, 0, true), (target, 1, false), (other, 0, false)] {
-            var samples = 0
-            let owner = NativeForegroundResponsibility(snapshot: {
-                samples += 1
-                return .init(foregroundPID: samples <= 2 ? user.pid : next.pid,
-                             activity: [samples <= 2 ? 0 : UInt32(keys)])
-            }, process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
-            defer { owner.stop() }
-            try await NativeForegroundResponsibility.$current.withValue(owner) {
-                let input = NativeForegroundRestorationScope(target: target, onPreparation: { _ in },
-                    onCleanupUnknown: {}, afterInput: true, inputState: { .notDispatched }, presentation: { .absent })
-                input.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activity", window: nil))
-                let needsReturn = try await input.localPostNeedsReturnBeforeInput()
-                XCTAssertEqual(needsReturn, shouldReturn)
-                XCTAssertEqual(owner.original, user)
+        let phases: [(Bool, CGWindowID?)] = [(false, nil), (false, 91), (true, nil), (true, 91)]
+        for (afterInput, window) in phases {
+            for (next, keys, shouldReturn) in [(target, 0, true), (target, 1, false), (other, 0, false)] {
+                var samples = 0
+                let owner = NativeForegroundResponsibility(snapshot: {
+                    samples += 1
+                    return .init(foregroundPID: samples <= 2 ? user.pid : next.pid,
+                                 activity: [samples <= 2 ? 0 : UInt32(keys)])
+                }, process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+                defer { owner.stop() }
+                try await NativeForegroundResponsibility.$current.withValue(owner) {
+                    let input = NativeForegroundRestorationScope(target: target, onPreparation: { _ in },
+                        onCleanupUnknown: {}, afterInput: afterInput, inputState: { .notDispatched }, presentation: { .absent })
+                    input.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activity", window: window))
+                    let needsReturn = try await input.localPostNeedsReturnBeforeInput()
+                    XCTAssertEqual(needsReturn, shouldReturn)
+                    XCTAssertEqual(owner.original, user)
+                }
             }
         }
     }
@@ -438,6 +441,37 @@ import XCTest
                 let expectedSamples = prepared ? (presentation == .absent ? [user.pid, process.pid] : [user.pid]) : []
                 XCTAssertEqual(samples, expectedSamples)
             }
+        }
+    }
+
+    func testUserTakeoverAfterObservedReturnDoesNotLeaveAnActivationPending() async throws {
+        let identities = [101, 202, 303].map { NativeProcessIdentity(
+            pid: pid_t($0), parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        let user = identities[0], host = identities[1], other = identities[2]
+        for observation in ["notification", "sample", "previousOnly", "pending"] {
+            var front = user.pid, pending = false, activations = 0
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: front, activity: [0]) },
+                process: { pid in identities.first { $0.pid == pid } }, window: { _ in nil }, watchActivation: false)
+            defer { owner.stop() }
+            owner.recordPotentialForegroundEffect(target: host)
+            if observation == "previousOnly" { owner.recordActivation(user) }
+            front = host.pid
+            let outcome = await NativeForegroundRestorationScope.restore(
+                originalPID: user.pid, targetPID: host.pid, touched: true, initialActivity: [0],
+                sample: { owner.state(target: host) }, check: {}, activate: {
+                    activations += 1
+                    if observation == "notification" { owner.recordActivation(user) }
+                    if observation == "sample" { front = user.pid; _ = owner.state(target: host) }
+                    front = other.pid
+                    owner.recordActivation(other)
+                    return true
+                }, wait: { XCTFail("the new foreground belongs to the user") }, onUnsettled: { pending = true })
+            XCTAssertEqual(activations, 1)
+            XCTAssertEqual(outcome, .ownershipLost)
+            XCTAssertEqual(front, other.pid)
+            if observation == "notification" || observation == "sample" {
+                XCTAssertNoThrow(try NativeForegroundRestorationScope.requireSettledActivation(pending), observation)
+            } else { XCTAssertTrue(pending, observation) }
         }
     }
 

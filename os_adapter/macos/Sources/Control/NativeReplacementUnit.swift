@@ -269,15 +269,16 @@ import ApplicationServices
         onPosted()
     }
 
-    /// Only an observed whole range that later became a caret can be restored.
-    /// Query the unchanged literal before rechecking the range: querying Value
-    /// can itself collapse the range in some native editor implementations.
+    /// Recover a collapsed full selection, or a missed keyboard Select All
+    /// that left the original caret untouched. Value queries can themselves
+    /// change selection, so read the range last before the single range write.
     static func restoreCollapsedRange(
-        original: [UInt16], fullObserved: Bool, readText: () -> [UInt16]?,
+        original: [UInt16], fullObserved: Bool, originalCaret: NativeTextSelection? = nil,
+        readText: () -> [UInt16]?,
         readRange: () -> NativeTextSelection?, validateReceiver: () async throws -> Void,
         restore: (Int) throws -> Void
     ) async throws -> Bool {
-        guard fullObserved, !original.isEmpty, let lost = readRange(),
+        guard !original.isEmpty, let lost = readRange(), fullObserved || lost == originalCaret,
             lost.count == original.count, lost.contiguous, lost.location != nil, lost.length == 0,
             readText() == original
         else { return false }
@@ -334,6 +335,7 @@ import ApplicationServices
 
     static func observeFullSelection(
         remaining: inout Int, validate: () async throws -> Void, selected: () -> Bool, refresh: () -> Bool,
+        repair: () async throws -> Void = {},
         pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(25)) },
         pauseAfterRefresh: () async throws -> Void = { try await NativeDirectedInputDelay.wait(25) }
     ) async throws -> Bool {
@@ -341,6 +343,8 @@ import ApplicationServices
             remaining -= 1
             try await validate()
             if selected() { return true }
+            // Reserve the second half of the same budget for confirmation.
+            if remaining == selectionChecks / 2 { try await repair() }
             // Keep the original 25 ms interval. Only a requested renderer
             // publication needs a precise first wake. Every retry samples
             // the live receiver before it reads the original range again.
@@ -426,8 +430,14 @@ import ApplicationServices
                 (1...4096).contains(value.utf16.count) else { return nil }
             return Array(value.utf16)
         }
+        let originalCaret: NativeTextSelection?
+        if selection.keyboardEntry?.isPlainTextControl == true, case .numeric(let range) = before,
+            range.contiguous, range.location != nil, range.length == 0 {
+            originalCaret = range
+        } else { originalCaret = nil }
         let recoveryLiteral: [UInt16]?
-        if selection == .range, case .numeric(let range) = before, !range.full, (1...4096).contains(range.count),
+        if selection == .range || originalCaret != nil, case .numeric(let range) = before,
+            !range.full, (1...4096).contains(range.count),
             let value = boundedLiteral(), value.count == range.count
         {
             recoveryLiteral = value
@@ -495,7 +505,7 @@ import ApplicationServices
             // map markers to the surrounding document even for an independently
             // editable text area. Only a shortened rich-editor selection needs
             // the additional opaque-marker ownership proof.
-            if let recoveryLiteral {
+            if selection == .range, let recoveryLiteral {
                 let range = NativeTextSelection.readBeforeRanges { AXAccess.read(element, $0) }
                 if range?.full == true && range?.count == recoveryLiteral.count {
                     fullOriginalRangeObserved = true
@@ -510,16 +520,34 @@ import ApplicationServices
         // Both initial verification and possible recovery consume the same
         // observation allowance and remain inside the original operation.
         var observationsRemaining = Self.selectionChecks
+        var rangeRecoveryAttempted = false
+        func recoverRange() async throws -> Bool {
+            guard let recoveryLiteral, !rangeRecoveryAttempted,
+                fullOriginalRangeObserved || originalCaret != nil
+            else { return false }
+            rangeRecoveryAttempted = true
+            if originalCaret != nil, AXAccess.writable(element, kAXSelectedTextRangeAttribute).value != true {
+                return false
+            }
+            return try await Self.restoreCollapsedRange(
+                original: recoveryLiteral, fullObserved: fullOriginalRangeObserved, originalCaret: originalCaret,
+                readText: boundedLiteral, readRange: { liveRecoveryRange(recoveryLiteral.count) },
+                validateReceiver: validate,
+                restore: { count in
+                    try selectRange(count: count, check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
+                })
+        }
         func observeFullSelection() async throws -> Bool {
             try await Self.observeFullSelection(
                 remaining: &observationsRemaining, validate: validate, selected: selected,
                 refresh: {
                     guard selection.selectionAction == .range, !before.full, usesLayoutKeys else { return false }
                     return refreshRendererSelection(delivery.processRecipient, pid: applicationPID)
+                }, repair: {
+                    if originalCaret != nil { _ = try await recoverRange() }
                 })
         }
         _ = try await observeFullSelection()
-        var rangeRecoveryAttempted = false
         var receiverRecoveryAttempted = false
         var contentStarted = false
         func validateBeforeContent() async throws -> Bool {
@@ -554,21 +582,7 @@ import ApplicationServices
         }
         func requireFullSelection() async throws {
             if selected() { return }
-            if let recoveryLiteral, !rangeRecoveryAttempted, observationsRemaining > 0 {
-                rangeRecoveryAttempted = true
-                if try await Self.restoreCollapsedRange(
-                    original: recoveryLiteral, fullObserved: fullOriginalRangeObserved, readText: boundedLiteral,
-                    readRange: { liveRecoveryRange(recoveryLiteral.count) },
-                    validateReceiver: validate,
-                    restore: { count in
-                        try selectRange(
-                            count: count, check: beforeSelectionMutation,
-                            onDispatch: onDispatch, onPosted: onPosted)
-                    }), try await observeFullSelection()
-                {
-                    return
-                }
-            }
+            if observationsRemaining > 0, try await recoverRange(), try await observeFullSelection() { return }
             throw DriverError(
                 selection == .selectAll
                     ? "Select All did not produce a stable selection inside the addressed editor; no replacement text sent"

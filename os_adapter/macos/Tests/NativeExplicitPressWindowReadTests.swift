@@ -902,8 +902,8 @@ extension NativeExplicitPressWindowReadTests {
             return try await NativeApplicationContextUnit.prepare(
                 pid: 71, requirement: requirement,
                 sample: { .init(foregroundPID: self.state == .foreground ? 71 : 73, reportedActive: false) },
-                alreadyPosted: { self.posts > 0 }, make: { self.state == .unavailable ? nil : CGEvent(source: nil) },
-                post: { _ in self.posts += 1 }, check: check, onPreparation: onPreparation,
+                alreadyPosted: { _ in self.posts > 0 }, make: { _ in self.state == .unavailable ? nil : CGEvent(source: nil) },
+                post: { _, _ in self.posts += 1 }, check: check, onPreparation: onPreparation,
                 onNativePreparation: onNativePreparation, wait: { XCTFail("optional activity delayed the first AX write") })
         }
     }

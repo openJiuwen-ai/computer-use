@@ -16,9 +16,8 @@ import ApplicationServices
             try BackgroundEvents.requireWindowOwner(request.window)
         }
         // The unit invokes checkOriginalScope at entry, before querying AX.
-        var context = NativeApplicationContextUnit(application: request.target.application)
+        var context = NativeApplicationContextUnit(application: request.target.application, commandWindow: request.window.id)
         if request.preparesWindowCommand {
-            context.commandWindow = request.window.id
             context.beforeInactivePost = { front in
                 try orderColdCommandWindow(request, foreground: front, check: checkOriginalScope)
             }

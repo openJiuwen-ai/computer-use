@@ -2,7 +2,8 @@
 
 import Darwin
 
-enum NativeActivationPost { case process, window }
+// A focused-window application post has no pending title or pointer step.
+enum NativeActivationPost { case process, focusedWindow, window }
 
 /// Submission ownership only. A retained lease never proves that the process
 /// consumed its local activation notification or became an input receiver.

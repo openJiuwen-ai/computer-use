@@ -1227,7 +1227,8 @@ import ApplicationServices
         // AppKit target/action activity is not specific to Web content or role.
         let node = try string(binding["node"], label: "node")
         _ = try applications.readRoot(node)
-        return NativeApplicationContextUnit(application: scope.application)
+        return NativeApplicationContextUnit(
+            application: scope.application, commandWindow: scope.window.flatMap { BackgroundEvents.nativeWindowID($0) })
     }
 
     func applicationKeyboardUnit(_ binding: [String: Any]) throws -> NativeApplicationKeyboardUnit? {

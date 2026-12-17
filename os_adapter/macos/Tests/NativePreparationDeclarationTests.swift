@@ -79,6 +79,37 @@ final class NativePreparationDeclarationTests: XCTestCase {
         XCTAssertEqual(unresolved.pending, ["geometry", "receiver"])
     }
 
+    @MainActor func testMissedSelectAllCanSetOneVerifiedOriginalCaretRangeWithinTheObservationBudget() async throws {
+        let text = Array("A😀Z".utf16)
+        let caret = NativeTextSelection(count: text.count, location: 1, length: 0)
+        for mode in ["unchanged", "moved", "changed", "partial", "unavailable", "late", "unconfirmed"] {
+            var remaining = 12, samples = 0, writes = 0
+            var full = false
+            let confirmed = try await NativeReplacementUnit.observeFullSelection(
+                remaining: &remaining, validate: {}, selected: {
+                    samples += 1
+                    return full || (mode == "late" && samples == 3)
+                }, refresh: { false }, repair: {
+                    _ = try await NativeReplacementUnit.restoreCollapsedRange(
+                        original: text, fullObserved: false, originalCaret: caret,
+                        readText: { mode == "changed" ? Array("B😀Z".utf16) : text },
+                        readRange: {
+                            if mode == "unavailable" { return nil }
+                            if mode == "partial" { return .init(count: text.count, location: 0, length: 1) }
+                            if mode == "moved" { return .init(count: text.count, location: 4, length: 0) }
+                            return caret
+                        }, validateReceiver: {}, restore: { extent in
+                            XCTAssertEqual(extent, 4)
+                            writes += 1
+                            full = mode != "unconfirmed"
+                        })
+                }, pause: {})
+            XCTAssertEqual(writes, ["unchanged", "unconfirmed"].contains(mode) ? 1 : 0, mode)
+            XCTAssertEqual(confirmed, ["unchanged", "late"].contains(mode), mode)
+            XCTAssertEqual(samples + remaining, 12)
+        }
+    }
+
     @MainActor func testPendingRendererSelectionRefreshesOnceAndRequiresAFreshOriginalSample() async throws {
         var remaining = 12
         var samples = ["partial", "full"]

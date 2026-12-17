@@ -368,7 +368,7 @@ import ApplicationServices
         if let presentedMenu {
             // Menu tracking owns the key independently of the document's reported responder.
             // A successful down can close the popup; paired release keeps the captured PID/WID.
-            guard NativePresentedMenu.current(pid: presenter) == presentedMenu else {
+            guard NativePresentedMenu.current(pid: presenter, addressedWindow: presentedMenu.document) == presentedMenu else {
                 throw DriverError("the selected native menu changed before the key press", code: .staleTarget)
             }
             return nil

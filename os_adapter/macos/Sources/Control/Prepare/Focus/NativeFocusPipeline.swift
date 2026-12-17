@@ -205,7 +205,15 @@ import ApplicationServices
         try stages.begin(request)
         let preparedDocument = try await request.preparesWindowCommand && request.preparesApplicationActivity
             ? stages.prepareColdCommand(request) : false
-        if request.preparesApplicationActivity && !preparedDocument { try await stages.applicationContext(request) }
+        var postedActivity = false
+        if request.preparesApplicationActivity && !preparedDocument {
+            var activity = request
+            activity.onNativePreparation = { event in
+                if event.kind == .focusNotification, event.phase == .returned { postedActivity = true }
+                request.onNativePreparation(event)
+            }
+            try await stages.applicationContext(activity)
+        }
         // The optional context checked this window on exit. The planning read
         // needs the application only. Notifications, selection, any later
         // post-restoration sample and confirmation keep the live window check.
@@ -229,10 +237,10 @@ import ApplicationServices
         // deactivation may change the key/main receiver and invalidate receipts.
         let restored = try await stages.finishPreparation(request)
         var restoredState = restored ? try stages.sample(request) : nil
-        if request.preparesApplicationActivity, let state = restoredState, !state.foreground && state.reportedActive == false {
-            // Returning the user's foreground can deactivate the target after
-            // selection. Reestablish local activity once, then use fresh facts:
-            // its notification may itself change the app's key window.
+        if request.preparesApplicationActivity, !postedActivity, let state = restoredState,
+            !state.foreground && state.reportedActive == false {
+            // A selection alone may still need application activity. Repeating
+            // an activation just returned to the user can steal focus again.
             try await stages.applicationContext(request)
             restoredState = try stages.sample(request)
         }

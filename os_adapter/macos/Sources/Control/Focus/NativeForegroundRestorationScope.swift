@@ -18,6 +18,7 @@ import ApplicationServices
         var externalActivation: Bool
         var originalWindowCurrent: Bool = true
         var focusedWindow: NativeForegroundWindow? = nil
+        var originalForegroundObservations: UInt = 0
     }
 
     let target: NativeProcessIdentity?
@@ -188,7 +189,7 @@ import ApplicationServices
     /// returned. Examine only the cold post's short settling interval, then let
     /// the selected mechanism revalidate its receiver before business input.
     func localPostNeedsReturnBeforeInput() async throws -> Bool {
-        guard afterInput, hasLocalFocusPost, let post = responsibility.localFocusPost,
+        guard hasLocalFocusPost, let post = responsibility.localFocusPost,
               let original, let target,
               responsibility.retainedPresentation == nil else { return false }
         let until = min(post.uptime + 0.06, (RequestDiagnostics.deadline ?? .infinity) - 0.1)
@@ -419,6 +420,16 @@ import ApplicationServices
                               "originalPID": original.pid, "phase": "afterInput"])
                 })
         }
+        // A separate prepare_receiver can return long before the next native
+        // command. Settle its cold post here, sharing the same absolute
+        // interval with the final pre-input check. Keep cleanup on cancellation.
+        if hasLocalFocusPost {
+            do { _ = try await localPostNeedsReturnBeforeInput() }
+            catch {
+                _ = try await restoreOwnedForeground(original, target)
+                throw error
+            }
+        }
         if responsibility.activityState(state().activity) == .ownInputPending {
             recordOutcome(.unknown)
             diagnose(["kind": "foreground_return", "reason": "ownHIDCounterPending",
@@ -580,28 +591,34 @@ import ApplicationServices
         if initial.foregroundPID == originalPID && initial.originalWindowCurrent { return .notNeeded }
         guard initial.foregroundPID != nil else { return .unknown }
         guard ownsForeground(initial, targetPID: targetPID, initialActivity: initialActivity) else { return .ownershipLost }
-        var activationMayBePending = false
+        var beforeActivation: UInt?
         func finish(_ outcome: Outcome, current: State) -> Outcome {
-            if activationMayBePending && !(current.originalCurrent && current.foregroundPID == originalPID
-                                          && current.originalWindowCurrent) {
-                onUnsettled()
+            // A later user switch relinquishes ownership without undoing an
+            // observed process return. Same-process window ordering still
+            // requires the original window to be current.
+            let returned = current.originalCurrent && current.foregroundPID == originalPID && current.originalWindowCurrent
+            if let beforeActivation, !returned {
+                let superseded = outcome == .ownershipLost && originalPID != targetPID
+                    && current.originalForegroundObservations != beforeActivation
+                if !superseded { onUnsettled() }
             }
             return outcome
         }
         do {
             try check()
-            guard ownsForeground(sample(), targetPID: targetPID, initialActivity: initialActivity) else {
+            let armed = sample()
+            guard ownsForeground(armed, targetPID: targetPID, initialActivity: initialActivity) else {
                 return .ownershipLost
             }
             // From entry until a definite not-invoked result, the asynchronous
             // helper may have queued activation even if its receipt is lost.
-            activationMayBePending = true
+            beforeActivation = armed.originalForegroundObservations
             do {
                 guard try await activate() else { return .failed }
             } catch let failure as DriverError where failure.effect == nil
                 && [.inputUnavailable, .staleTarget].contains(failure.code)
             {
-                activationMayBePending = false
+                beforeActivation = nil
                 return finish(.unknown, current: sample())
             } catch {
                 // A lost helper receipt does not prove failure or withdrawal.

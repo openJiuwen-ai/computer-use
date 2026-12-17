@@ -404,7 +404,8 @@ import ApplicationServices
                 !(binding.wire["capture"] is String) {
                 switch NativePresentedMenuKey.destination(
                     for: kind, key: op.request.parameters["key"] as? String,
-                    in: NativePresentedMenu.current(pid: unit.application.processIdentifier), window: unit.window,
+                    in: NativePresentedMenu.current(pid: unit.application.processIdentifier,
+                        addressedWindow: documentCommand && kind == .key ? unit.window : nil), window: unit.window,
                     element: unit.element, documentCommand: documentCommand) {
                 case .popup(let menu):
                     declarations.declare(.presentedMenuKey(menu), supported: true, enabled: nil) { _ in NativeReadiness() }

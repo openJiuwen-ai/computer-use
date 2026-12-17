@@ -37,6 +37,33 @@ import ApplicationServices
     var beforeInactivePost: (@MainActor (pid_t) throws -> Bool)? = nil
     var allowsObjectPost: (@MainActor () throws -> Bool)? = nil
 
+    static func activationWindow(
+        _ requirement: Requirement, commandWindow: CGWindowID?, focusedWindow: () -> CGWindowID?
+    ) -> CGWindowID? {
+        if let window = requirement.window { return window }
+        // A zero-number AppKit activation can cause the recipient to order
+        // itself in front. Never substitute the user's other document.
+        guard let commandWindow, commandWindow != 0, focusedWindow() == commandWindow else { return nil }
+        return commandWindow
+    }
+
+    // A presented popup already has an interaction in progress. An earlier
+    // title/row lease on a different window does not call for another post.
+    static func presentedPopup(
+        _ window: CGWindowID?, pid: pid_t, row: (CGWindowID) -> [String: Any]? = { WindowServerInfo.window($0) }
+    ) -> Bool {
+        guard let window, let info = row(window), NativePresentedMenu.isPopup(info, of: pid),
+            (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window
+        else { return false }
+        return (info[kCGWindowIsOnscreen as String] as? Bool) == true
+    }
+
+    /// Missing provider activity must not cause repeated submissions. A
+    /// focused-window receipt alone cannot contradict a fresh inactive report.
+    static func reusePost(_ form: NativeActivationPost?, active: Bool?) -> Bool {
+        form == .process || (form == .focusedWindow && active == nil)
+    }
+
     private static let minimumWriteBudget: TimeInterval = 0.15
     private static let keyboardQuietPeriod: TimeInterval = 0.15
     static var keyboardIdle: TimeInterval {
@@ -105,7 +132,6 @@ import ApplicationServices
             let current = NativeForegroundResponsibility.desktopSnapshot()
             return current.foregroundPID == desktop.foregroundPID && current.activity == desktop.activity
         }
-        let activationWindow = requirement.window
         var inactiveEpoch: UUID?
         func originalKeyWindowStillPrepared() -> Bool {
             guard let commandWindow, coordinator.hasPreparedWindow(process, window: commandWindow, needsKeyWindow: true),
@@ -118,13 +144,14 @@ import ApplicationServices
           try await Self.prepare(
             pid: application.processIdentifier, requirement: requirement,
             sample: {
-                let epoch = activationWindow == nil ? nil : coordinator.observationEpoch(process)
+                let epoch = requirement.window == nil ? nil : coordinator.observationEpoch(process)
                 let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 let active = AXAccess.read(root, kAXFrontmostAttribute).value as? Bool
                 inactiveEpoch = front != nil && front != process.pid && active == false ? epoch : nil
                 // A window notification alone can publish AXFrontmost before content accepts a first click.
                 // A completed title preparation can be reused while its original window is still key.
                 let needsProcessPost = prior == .window && active == true && !originalKeyWindowStillPrepared()
+                    && !Self.presentedPopup(commandWindow, pid: process.pid)
                 return State(foregroundPID: front, reportedActive: active, needsProcessPost: needsProcessPost)
             }, sampleWindowActivity: { remaining in
                 let foregroundPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -135,11 +162,11 @@ import ApplicationServices
                 let pending: Bool
                 if case .unavailable(.noValue) = activity { pending = true } else { pending = false }
                 return State(foregroundPID: foregroundPID, reportedActive: activity.value as? Bool, activityPending: pending)
-            }, alreadyPosted: {
-                if let activationWindow {
+            }, alreadyPosted: { active in
+                if let activationWindow = requirement.window {
                     return coordinator.isAwaitingTitleActivation(target, window: activationWindow)
                 }
-                return coordinator.currentActivationPost(target) == .process
+                return Self.reusePost(coordinator.currentActivationPost(target), active: active)
             }, beforeInactivePost: beforeInactivePost,
             waitForKeyboardGap: {
                 let remaining = (RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
@@ -157,12 +184,17 @@ import ApplicationServices
                 }
                 return true
             },
-            make: {
+            addressedWindow: {
+                Self.activationWindow(requirement, commandWindow: commandWindow) {
+                    AXAccess.element(root, kAXFocusedWindowAttribute).flatMap { BackgroundEvents.nativeWindowID($0) }
+                }
+            },
+            make: { activationWindow in
                 guard let event = SyntheticFocusEvents.applicationActivation(window: activationWindow) else { return nil }
                 coordinator.observe(application.processIdentifier)
                 return event
             },
-            post: { event in
+            post: { event, activationWindow in
                 // A process-wide notification can reorder ordinary windows
                 // while the system foreground PID stays the same. Scope only
                 // the optional order diagnostic to that process.
@@ -170,17 +202,20 @@ import ApplicationServices
                     device: .focus, transport: .process, mechanism: "processApplicationActivationNotification",
                     pid: application.processIdentifier, window: activationWindow, event: event, stage: .preparation,
                     windowOrderScope: activationWindow == nil ? .applicationWindows : .addressedWindow)
-                if let activationWindow {
-                    coordinator.startActivity(process, window: activationWindow, inactiveEpoch: inactiveEpoch)
+                // Only explicit title/row preparations own the corresponding
+                // cleanup evidence. Addressing an ordinary write grants none.
+                if let explicit = requirement.window {
+                    coordinator.startActivity(process, window: explicit, inactiveEpoch: inactiveEpoch)
                 }
                 let postedEpoch = coordinator.submissionEpoch(process)
                 event.postToPid(application.processIdentifier)
-                coordinator.recordLocalActivationPosted(target, process: process,
-                                                       form: activationWindow == nil ? .process : .window, during: postedEpoch)
+                let form: NativeActivationPost = requirement.window != nil ? .window
+                    : activationWindow == nil ? .process : .focusedWindow
+                coordinator.recordLocalActivationPosted(target, process: process, form: form, during: postedEpoch)
                 activity?.returned()
             },
             captureOrder: {
-                guard let commandWindow, activationWindow == nil, let owner = NativeForegroundResponsibility.current,
+                guard let commandWindow, let owner = NativeForegroundResponsibility.current,
                     owner.commandOrder == nil, !owner.hasForegroundObligation,
                     let order = NativeCommandWindowOrder.capture(pid: process.pid, window: commandWindow) else { return nil }
                 return { owner.commandOrder = order }
@@ -200,7 +235,7 @@ import ApplicationServices
             },
             wait: { try await Task.sleep(for: .milliseconds(5)) })
         }
-        if let activationWindow, outcome == .activityObserved {
+        if let activationWindow = requirement.window, outcome == .activityObserved {
             coordinator.observedActivity(process, window: activationWindow)
         }
         if requirement == .activeWhenKnownInactive, outcome == .activityObserved {
@@ -217,11 +252,11 @@ import ApplicationServices
     /// foreground route or prove input readiness.
     static func prepare(
         pid: pid_t, requirement: Requirement = .optional,
-        sample: () throws -> State, sampleWindowActivity: ((TimeInterval) throws -> State)? = nil, alreadyPosted: () -> Bool,
+        sample: () throws -> State, sampleWindowActivity: ((TimeInterval) throws -> State)? = nil, alreadyPosted: (Bool?) -> Bool,
         beforeInactivePost: (@MainActor (pid_t) throws -> Bool)? = nil,
         waitForKeyboardGap: () async throws -> Void = {}, allowObjectPost: () throws -> Bool = { true },
-        make: () -> CGEvent?,
-        post: (CGEvent) -> Void, captureOrder: (() -> (() -> Void)?)? = nil,
+        addressedWindow: () -> CGWindowID? = { nil }, make: (CGWindowID?) -> CGEvent?,
+        post: (CGEvent, CGWindowID?) -> Void, captureOrder: (() -> (() -> Void)?)? = nil,
         check: () throws -> Void, checkObservation: (() throws -> Void)? = nil,
         onPreparation: (String) -> Void, onNativePreparation: (NativePreparationEffect) -> Void,
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -256,25 +291,29 @@ import ApplicationServices
             guard let front = initial.foregroundPID, front != pid else { return try finish(.skipped) }
             // Resume the pending title step for this exact window. Activity in
             // another window alone cannot establish a new window preparation.
-            if initial.reportedActive == true && alreadyPosted() { return try finish(.activityObserved) }
+            if initial.reportedActive == true && alreadyPosted(initial.reportedActive) { return try finish(.activityObserved) }
         case .optional:
             guard let front = initial.foregroundPID, front != pid, initial.reportedActive != true else {
                 return try finish(.skipped)
             }
-            if initial.reportedActive == nil && alreadyPosted() { return try finish(.skipped) }
+            if initial.reportedActive == nil && alreadyPosted(initial.reportedActive) { return try finish(.skipped) }
         case .objectWrite:
             guard let front = initial.foregroundPID, front != pid else { return try finish(.skipped) }
             if initial.reportedActive == true && !initial.needsProcessPost { return try finish(.activityObserved) }
-            if alreadyPosted() { return try finish(.skipped) }
+            if alreadyPosted(initial.reportedActive) { return try finish(.skipped) }
         }
-        guard let event = make() else { return try finish(.unavailable) }
-        if requirement == .objectWrite { try await waitForKeyboardGap() }
+        if requirement == .objectWrite {
+            try await waitForKeyboardGap()
+            try check()
+        }
+        let window = requirement.window ?? (initial.needsProcessPost ? nil : addressedWindow())
+        guard let event = make(window) else { return try finish(.unavailable) }
         try check()
         // The window-local AXRaise, when qualified, precedes the process
         // notification and can already change the user's stack on its own.
-        var armOrder = captureOrder?()
+        var armOrder = window == nil ? captureOrder?() : nil
         if armOrder != nil { try check() }
-        if requirement == .optional, initial.reportedActive == false, let front = initial.foregroundPID,
+        if requirement == .optional, window == nil, initial.reportedActive == false, let front = initial.foregroundPID,
             try beforeInactivePost?(front) == true
         {
             armOrder?()
@@ -292,12 +331,12 @@ import ApplicationServices
         }
         let detail = "process-local application activation notification"
         onPreparation(detail)
-        onNativePreparation(.init(kind: .focusNotification, phase: .willSend, detail: detail, window: requirement.window))
-        post(event)
+        onNativePreparation(.init(kind: .focusNotification, phase: .willSend, detail: detail, window: window))
+        post(event, window)
         armOrder?()
-        onNativePreparation(.init(kind: .focusNotification, phase: .returned, detail: detail, window: requirement.window))
+        onNativePreparation(.init(kind: .focusNotification, phase: .returned, detail: detail, window: window))
         if requirement == .objectWrite { return try finish(.posted) }
-        if requirement.window != nil {
+        if window != nil {
             // A window-addressed notification can take about 100 ms to
             // publish local AXFrontmost. This is one notification, observed
             // under the original request deadline and process fence.
@@ -310,6 +349,7 @@ import ApplicationServices
                 try checkObservation?()
                 guard uptime() <= deadline else { break }
                 if current.reportedActive == true { return try finish(.activityObserved) }
+                if current.foregroundPID == pid { return try finish(.posted) }
                 guard current.reportedActive == false || current.activityPending, deadline - uptime() >= 0.005 else { break }
                 try await wait()
             }

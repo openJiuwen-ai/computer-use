@@ -242,8 +242,8 @@ final class NativeWebKitProviderTests: XCTestCase {
         func prepare(available: Bool) async throws -> NativeApplicationContextUnit.Outcome {
             try await NativeApplicationContextUnit.prepare(
                 pid: 1, requirement: activity, sample: { .init(foregroundPID: 9, reportedActive: active) },
-                alreadyPosted: { posts > 0 }, make: { available ? CGEvent(source: nil) : nil },
-                post: { _ in posts += 1; active = true },
+                alreadyPosted: { _ in posts > 0 }, make: { _ in available ? CGEvent(source: nil) : nil },
+                post: { _, _ in posts += 1; active = true },
                 check: {}, onPreparation: { _ in }, onNativePreparation: { XCTAssertNil($0.window) },
                 wait: { XCTFail("No waits for a ready field") })
         }

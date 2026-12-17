@@ -55,8 +55,8 @@ import XCTest
             return try await NativeApplicationContextUnit.prepare(
                 pid: 101, requirement: requirement,
                 sample: { .init(foregroundPID: 303, reportedActive: self.active) },
-                alreadyPosted: { self.posts > 0 }, make: { self.available ? CGEvent(source: nil) : nil },
-                post: { _ in self.posts += 1; self.active = true },
+                alreadyPosted: { _ in self.posts > 0 }, make: { _ in self.available ? CGEvent(source: nil) : nil },
+                post: { _, _ in self.posts += 1; self.active = true },
                 check: check, onPreparation: onPreparation, onNativePreparation: onNativePreparation,
                 wait: { XCTFail("the observer already reported activity") })
         }

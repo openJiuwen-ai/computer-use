@@ -43,7 +43,8 @@ import ApplicationServices
                         let identity = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
                             element: selected.element, presenterPID: selected.application.processIdentifier)
                     else { return false }
-                    let context = NativeApplicationContextUnit(application: selected.application)
+                    let context = NativeApplicationContextUnit(
+                        application: selected.application, commandWindow: BackgroundEvents.nativeWindowID(selected.window))
                     let outcome = try await context.prepare(
                         requirement: .optional, check: check, onPreparation: receipt.recordPreparation,
                         onCleanupUnknown: receipt.recordCleanupUnknown,

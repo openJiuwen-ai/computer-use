@@ -31,6 +31,9 @@ import ApplicationServices
     private var touched = false
     private var foregroundObligation = false
     private var sawTargetFront = false
+    // An activation and a subsequent takeover can both happen during one
+    // helper call. Only observations newer than that attempt count.
+    private var originalForegroundObservations: UInt = 0
     private(set) var localFocusPost: (process: NativeProcessIdentity, uptime: TimeInterval)?
     private var inputStarted = false
     var commandOrder: NativeCommandWindowOrder?
@@ -121,7 +124,11 @@ import ApplicationServices
 
     func recordActivation(_ identity: NativeProcessIdentity) {
         commandOrder?.observeActivation(identity.pid)
-        guard touched, let original, identity != original else { return }
+        guard touched, let original else { return }
+        if identity == original {
+            originalForegroundObservations &+= 1
+            return
+        }
         if targets.contains(identity) {
             observeForeground(identity.pid)
         } else { ownershipLost = true }
@@ -172,12 +179,15 @@ import ApplicationServices
         if foregroundObligation, activityState(current.activity) == .userActivity { ownershipLost = true }
         if foregroundObligation, let pid = current.foregroundPID, pid != original?.pid,
             !targets.contains(where: { $0.pid == pid }) { ownershipLost = true }
+        let originalCurrent = original.map { process($0.pid) == $0 } ?? false
+        if originalCurrent, current.foregroundPID == original?.pid { originalForegroundObservations &+= 1 }
         return .init(
             foregroundPID: current.foregroundPID,
-            originalCurrent: original.map { process($0.pid) == $0 } ?? false,
+            originalCurrent: originalCurrent,
             targetCurrent: target.map { process($0.pid) == $0 } ?? false,
             activity: current.activity, externalActivation: foregroundObligation && ownershipLost,
-            originalWindowCurrent: originalWindowCurrent, focusedWindow: focusedWindow)
+            originalWindowCurrent: originalWindowCurrent, focusedWindow: focusedWindow,
+            originalForegroundObservations: originalForegroundObservations)
     }
 
     /// The requested-input barrier remains purely local, with no desktop or

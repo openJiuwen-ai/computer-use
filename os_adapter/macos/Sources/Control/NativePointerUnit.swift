@@ -1006,7 +1006,7 @@ enum NativePointerDeliveryPolicy {
                           "replayedPointerEvents": 0,
                           "foregroundPID": NSWorkspace.shared.frontmostApplication?.processIdentifier as Any? ?? NSNull()])
             }
-            let active = try await NativeApplicationContextUnit(application: application).prepare(
+            let active = try await NativeApplicationContextUnit(application: application, commandWindow: window.id).prepare(
                 requirement: .activeWhenKnownInactive, check: checkOriginal,
                 onPreparation: onPreparation, onCleanupUnknown: { onCleanupUnknown() },
                 onNativePreparation: { event in
@@ -1108,7 +1108,8 @@ enum NativePointerDeliveryPolicy {
             }
             let activity: NativeApplicationContextUnit.Outcome
             do {
-                activity = try await NativeApplicationContextUnit(application: application).prepare(
+                activity = try await NativeApplicationContextUnit(
+                    application: application, commandWindow: hostEventWindow.id).prepare(
                     requirement: .activeWhenKnownInactive, check: {
                         try checkOriginal()
                         guard activityPosted || (

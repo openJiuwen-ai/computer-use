@@ -407,7 +407,8 @@ import ApplicationServices
             // press with local application activity alone, even without a key
             // window. Never press an actionable title to establish that state.
             guard webActivity != nil || localRow != nil, cold, !preparation.needed else { return false }
-            let activity = try await NativeApplicationContextUnit(application: pointer.application).prepare(
+            let activity = try await NativeApplicationContextUnit(
+                application: pointer.application, commandWindow: pointer.window.id).prepare(
                 requirement: webActivity ?? .pointerActivity(pointer.window.id), check: check,
                 onPreparation: receipt.recordNonRepeatablePreparation, onCleanupUnknown: receipt.recordCleanupUnknown,
                 onNativePreparation: evidence.record)
