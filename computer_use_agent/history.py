@@ -166,10 +166,36 @@ def compact_screenshots(messages, image_scopes):
     for index, replacements in changes.items():
         message = messages[index]
         blocks = message.content.copy()
+        reply = messages[index - 1]
+        history = _observation_history(reply) if getattr(reply, "metadata", None) else None
         for position, note in replacements.items():
             blocks[position] = {"type": "text", "text": note}
+            if history is not None:
+                blocks[position - 1] = _omitted_label(blocks[position - 1], reply.content, history["observations"])
         messages[index] = message.model_copy(update={"content": blocks})
     return retained, bool(changes)
+
+
+def _omitted_label(label, reply, observations):
+    """Keep the image ID when the tool reply retains an exact copy outside trimmable trees.
+
+    >>> path = "Image 1.1\\nImage: window 400x300 px"
+    >>> label = {"text": "Image loaded from mcp: " + path}
+    >>> _omitted_label(label, path, [])["text"]
+    'Image loaded from mcp: Image 1.1'
+    >>> _omitted_label(label, path, [(0, len(path), None)]) == label
+    True
+    """
+    text = label["text"]
+    heading, _, caption = text.partition("\n")
+    prefix = "Image loaded from mcp: "
+    if not heading.startswith(prefix + "Image ") or not caption.startswith("Image: "):
+        return label
+    path = text.removeprefix(prefix)
+    start = reply.rfind(path)
+    if start < 0 or any(left < start + len(path) and start < right for left, right, _ in observations):
+        return label
+    return {**label, "text": heading}
 
 
 def _tool_produced_image(messages, index) -> bool:
