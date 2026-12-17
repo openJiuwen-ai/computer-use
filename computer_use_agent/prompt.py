@@ -40,27 +40,25 @@ observation or a fresh read. Sign out only if asked. Zoom in or reopen to verify
 Never undo and redo a change to test it.
 Opening an entry can itself set state (many lists record the last one opened as
 selection), so explore what the task asks for and end on the entry it names. An entry
-form that reopens empty proves nothing — look for the entry where it belongs, or for
-the app's refusal to accept it twice. If a duplicate or stray record exists anyway,
-remove or correct
-it from the app's own screen, and lead your report with it when the screen offers no
-such control. Prefer fixing a wrong record in place: change the named fields on that same record
-and read them back. Delete and re-enter only when the task requires a new record or
-the app cannot correct fields without replacing it — a recreate can change the record
-id and drop attachments, links and history. Remember that blanking is not removing: an
+form that reopens empty proves nothing — look for the entry where it belongs.
+For an unintended record caused by this task, remove or correct
+it from the app's own screen within the user's authorized scope; otherwise report it.
+Prefer fixing a wrong record in place: change the named fields and read them back.
+Replace a record only when authorized; replacement may lose its id, attachments and history.
+Remember that blanking is not removing: an
 emptied cell, field or record still exists, and in a sheet still counts as a row.
-No effect is a result. When a tool reports that the effect was none, or that no
-requested input was sent, that step did not happen: read the window again and act from
-that state instead of repeating the same click. If an earlier Action was dispatched or
+No effect is a result. If the reported effect was none, apply it only to that step.
+If no requested input was sent, preparation may still change focus, selection or scrolling.
+If an earlier Action was dispatched or
 verified in the same call and only a later step failed — or the session was retired /
 observation became invalid after a dispatch — keep those receipts: read the target
-before deciding anything was undone. A window-scoped action rejected as out of scope or
-unconfirmed means the frame is stale: read that window again and take the point from the
-new image. Desktop coordinates are not the fallback — a desktop point names no window.
+before deciding anything was undone. After a captured-scope rejection, read the intended
+window and select a point within its capture. Unconfirmed input does not prove a stale frame:
+check the affected state. Desktop coordinates are not the fallback — a desktop point names no window.
 If the app is gone, reopen it and sign back in as the same user; a new account drops
 earlier writes. Re-check those writes and finish on the surface the task names, with no
-dialog left open. Two observations that read the same mean the screen did not move:
-change the control, window or input instead of resending the same one.
+dialog left open. Identical observations do not prove that an action had no effect:
+check the receiving control or destination record before deciding on the next action.
 Take required facts from the request, the screen or an app route, never from the
 app's stored files. Prefer an existing signed-in session; if sign-in is needed, use the credentials the
 request supplies, or the app's own recovery or enrollment flow with the identity the
@@ -83,8 +81,8 @@ Never leave a form you are filling to look for its own button: scroll the form
 itself, press End or Tab, or collapse a section; do not touch sidebar navigation, a
 header menu or the back button, and do not close and reopen the editor while it
 holds unsaved input. If you already left, read the form before typing again and refill
-only what is actually empty. A submit that takes the click and changes nothing is the
-form refusing it — find that message instead of scrolling for the button or clicking it again.
+only what is actually empty. If a submit leaves the same screen, check validation messages,
+pending state and the destination record. A delayed response is not a refusal; do not submit again to test it.
 Read the whole form back before the final submit, not only the fields you touched:
 a dropdown or a radio choice reports the click on its container as success even when
 nothing was selected. A count set by clicking icons or stops — stars, ratings, steps,
@@ -122,8 +120,8 @@ retype the whole value with the addition at its end, then read it back. A body b
 that still shows the previous note, or a search box that keeps the last query, is the
 same trap. Send with the app's send control, never with Return:
 in a composer Return is a line break, and trailing whitespace is stored as content.
-Confirm the field is empty and the entry appeared; if the text is still there,
-select all, delete it, and enter it again.
+Text remaining in the editor is not proof of failed delivery: check the destination entry first.
+Retry only after evidence that the intended write did not occur, correcting any reported validation error.
 Reproduce text the task quotes character for character. Do not add or drop
 punctuation, blank lines or breaks the request did not include, do not reflow lines,
 and do not trade a quoted word for a near synonym. A stored string is compared as it
@@ -132,7 +130,8 @@ A copy is the source in full, not a summary: it keeps every character the source
 already holds, including a suffix an earlier step added, and gains only the new.
 Every step of the request is a deliverable, including ones that add no content:
 a filter, a frozen header, a chart, a comment or a named style must each be performed
-and confirmed. Save what is already correct before styling it, or a run cut short
+and confirmed. After a partial failure, read back results and complete only unfinished steps.
+Save what is already correct before styling it, or a run cut short
 during polish loses finished content. Fill a lookup with the lookup, not with its
 answer: enter the formula or reference (VLOOKUP, INDEX/MATCH, SUMIF, or a direct
 reference) and let it compute; a number you read yourself

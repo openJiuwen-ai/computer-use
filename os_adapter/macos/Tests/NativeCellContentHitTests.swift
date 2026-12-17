@@ -22,10 +22,12 @@ final class NativeCellContentHitTests: XCTestCase {
                      click: NativeOwnedElementHit.Click = .plain) -> Bool {
             let roles = ["AXOutline", "AXRow", "AXCell", wrapper, "AXStaticText"]
             let parents: [Int?] = [nil, 0, 1, wrapperParent, 3]
+            func hitFrame(_ node: Int) -> CGRect? {
+                node == 3 && inset ? frame.insetBy(dx: 8, dy: 8) : frame
+            }
             return NativeOwnedElementHit.matches(2, hit: hit, frame: frame, click: click, same: { $0 == $1 },
                 role: { roles[$0] }, parent: { parents[$0] }, inWindow: { $0 != outside },
-                passive: { node, _ in node != active },
-                hitFrame: { node in node == 3 && inset ? frame.insetBy(dx: 8, dy: 8) : frame })
+                passive: { node, _ in node != active }, hitFrame: hitFrame)
         }
         for wrapper in ["AXCell", "AXUnknown"] {
             XCTAssertTrue(accepts(wrapper, hit: 3))

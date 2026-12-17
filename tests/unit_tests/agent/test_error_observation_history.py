@@ -175,3 +175,50 @@ def test_default_text_budget_keeps_diff_only_failure_evidence_in_model_request(m
     events = [json.loads(line) for line in (journal.directory / "events.jsonl").read_text().splitlines()]
     assert [event["data"]["result"] for event in events if event["kind"] == "tool_result"] == raw_results
     assert [result.model_dump(mode="json", by_alias=True, exclude_none=True) for result in results] == raw_results
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_element_fallback_is_bounded_in_actual_model_request(model_server, tmp_path, is_error):
+    header = (
+        "Element 915:\nTree: full\n"
+        'Presentation fallback for 915: uncompressed collected facts (ValueError: "invalid local layout").\n'
+    )
+    original = header + "915 table cell: previous collected fact\n" * 2300
+    latest = header + "915 table cell: latest collected fact\n" * 2600
+    receipt = "Action [dispatched]: #1 press_key Down"
+    printed = "Printed selection evidence: selected row"
+    error = "ComputerUseError: observation failed after dispatch\nEffect: possible"
+    results = [
+        CallToolResult(
+            isError=is_error,
+            content=[TextContent(type="text", text=text) for text in (receipt, original, printed, error)],
+        ),
+        CallToolResult(content=[TextContent(type="text", text=latest)]),
+    ]
+    raw_results = [result.model_dump(mode="json", by_alias=True, exclude_none=True) for result in results]
+    server = model_server([tool_call("first"), tool_call("second"), answer("Observed")])
+    journal = Journal(tmp_path / "journal")
+
+    async def run():
+        async with create_agent(
+            server.model(),
+            config=AgentConfig(workspace=str(tmp_path), check_desktop=False),
+            on_event=journal.record,
+        ) as agent:
+            agent.toolkit.connection.call = AsyncMock(side_effect=results)
+            await agent.invoke({"query": "Inspect the selected row after each operation."})
+
+    try:
+        asyncio.run(run())
+    finally:
+        journal.close()
+    replies = [message["content"] for message in server.requests[-1]["messages"] if message["role"] == "tool"]
+    assert len(replies) == 2
+    assert sum(map(len, replies)) < MAX_TOOL_CHARS
+    assert "dropped from the model's history" in replies[0]
+    for evidence in (header, receipt, printed, error):
+        assert evidence in replies[0]
+    assert replies[1] == latest
+    events = [json.loads(line) for line in (journal.directory / "events.jsonl").read_text().splitlines()]
+    assert [event["data"]["result"] for event in events if event["kind"] == "tool_result"] == raw_results
+    assert [result.model_dump(mode="json", by_alias=True, exclude_none=True) for result in results] == raw_results
