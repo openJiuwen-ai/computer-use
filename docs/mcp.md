@@ -339,8 +339,14 @@ computer-use-isolated enroll --force
 ```
 
 客户端看到的仍然是 `computer_use` 和 `computer_use_reset` 两个工具，调用方式不变。
-需要预览时默认会在主桌面右下角显示缩略窗口；可用 `--isolated-preview hidden` 隐藏，
-`--isolated-topmost` 置顶，`--isolated-size 1872x1248` 指定独立桌面尺寸。
+需要预览时默认会在主桌面显示可拖边缩放的监视窗口，也可以最大化。
+窗口大小只影响监视画面，不改变独立桌面分辨率。
+打开时，桌面放得进屏幕就按 1:1 显示整桌；放不下就把整桌缩进工作区。
+之后把窗口拖大到能放下桌面时恢复 1:1，拖小则继续把整桌缩进当前窗口。
+点最小化会把预览收到任务栏，不影响独立桌面任务。点画面也不会抢走主桌面焦点。
+不写 `--isolated-size` 时，独立桌面按当前主屏幕工作区自动取一块能以 1:1 完整显示的尺寸，换机器不用改。
+需要固定分辨率时再写 `--isolated-size 1872x1248`。
+可用 `--isolated-preview hidden` 隐藏，`--isolated-topmost` 置顶。
 
 child session 是单实例的：第二个 `ConnectToChildSession` 连接会停在“连接中”，不会建立，
 因此不要为并行任务同时启动多个隔离桌面实例。需要并行且互不干扰时，使用多个虚拟机，

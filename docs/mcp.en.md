@@ -367,10 +367,19 @@ Add another MCP connector; the command is unchanged except for `--desktop isolat
 }
 ```
 
-The client still sees `computer_use` and `computer_use_reset`. A preview appears in the lower-right
-corner by default; use `--isolated-preview hidden`, `--isolated-topmost`, and
-`--isolated-size 1872x1248` to change it. A second child session does not connect, so do not run
-parallel isolated tasks through child sessions; use one virtual machine per parallel task.
+The client still sees `computer_use` and `computer_use_reset`. A resizable preview window appears
+by default, and it can be maximized. The window size only affects the monitor view; it does not
+change the isolated desktop resolution. The window opens at native 1:1 when the desktop fits the
+screen, and scales the whole desktop into the work area when it does not. Dragging the window
+larger than the desktop returns to 1:1; dragging it smaller scales the whole desktop into the
+current window. Minimize sends the preview to the taskbar and does not stop the isolated desktop
+task. Clicking the picture does not steal focus from the main desktop.
+Omit `--isolated-size` and the desktop becomes the largest 1:1 view that fits the primary
+screen's working area, so another machine does not need a new size. Pass
+`--isolated-size 1872x1248` when the resolution must stay fixed.
+Use `--isolated-preview hidden` or `--isolated-topmost` to change the window.
+A second child session does not connect, so do not run parallel isolated tasks through child
+sessions; use one virtual machine per parallel task.
 
 ### 5.3 Boundaries
 
