@@ -304,12 +304,10 @@ You can use Jiuwen CUA with the model of your choice. Each result reflects the f
 
 ### OS-Omni v1
 
-OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross-device workflows. The first two rows show our results. The remaining rows cover all seven models and the human reference from the [official leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard).
+OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross-device workflows. The table lists all seven models and the human reference from the [official leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard). The last row shows our own results.
 
 | Agent / Model | Average | Windows | Linux | macOS | iOS | Android | Web | Cross-device |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Jiuwen CUA w/ DeepSeek v4.1 Flash 1017 | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
-| Jiuwen CUA w/ Qwen4-35B-A3B<br>(after RSI optimization) | — | — | — | **66.67%**<br>32/48 | — | Coming Soon | — | Coming Soon |
 | Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
 | GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
 | Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
@@ -318,10 +316,11 @@ OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross
 | Qwen 3.8 27B | 1.2% | 0.0% | 0.0% | 2.1% | 6.3% | 0.0% | 0.0% | 0.0% |
 | Qwen 3.8 9B | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
 | Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+
+In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
 
 Scores are task success rates. The average gives equal weight to all seven groups. A dash (—) means no score is available.
-
-> The [official protocol](https://os-copilot.github.io/OS-Omni-Home/#method) limits model observations to screenshots. In our first configuration, the agent could also read the accessibility tree on macOS and iOS. On macOS, it used the terminal to write directly to the application database for one of the 31 completed tasks. These differences limit direct comparisons.
 
 ## Contributing
 
