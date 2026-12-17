@@ -7,7 +7,7 @@
 openJiuwen's cross-platform desktop companion.<br>
 Read the screen. Use the app. Check the result.
 
-[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [简体中文](README_CN.md)
+[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [Benchmark](#benchmark) &nbsp; · &nbsp; [简体中文](README_CN.md)
 
 | Baba Is You · Puzzle gameplay | Blender · Scene editing |
 | :---: | :---: |
@@ -297,6 +297,25 @@ CUA
     </tr>
   </tbody>
 </table>
+
+## Benchmark
+
+You can use Jiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
+
+### OS-Omni v1
+
+OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross-device workflows. The table shows four selected models and the human reference from the [official leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard). The last row shows our own results.
+
+| Agent / Model | Average | Windows | Linux | macOS | iOS | Android | Web | Cross-device |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
+| GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
+| Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
+| DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
+| Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+
+In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
 
 ## Contributing
 
