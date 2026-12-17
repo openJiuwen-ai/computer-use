@@ -223,7 +223,7 @@ enum NativeAnchoredWheelHit {
     var pointerRequirement: NativePointerReadiness.Requirement = .contentReceiver
     var readsSystemCursor = false
     var requiresForegroundGeometry = false
-    private var hitRequirement: HitRequirement = .ordinary
+    private(set) var hitRequirement: HitRequirement = .ordinary
     var scrollAnchorRequired = false
     var scrollPageHost: AXUIElement? = nil
     var scrollOrigin: AXUIElement? = nil
