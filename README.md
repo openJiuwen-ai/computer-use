@@ -317,8 +317,6 @@ OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross
 
 In a separate macOS evaluation, Jiuwen CUA with Qwen4-35B-A3B completed **32/48 tasks (66.67%)** after RSI optimization.
 
-Scores are task success rates. The average gives equal weight to all seven groups. A dash (—) means no score is available.
-
 ## Contributing
 
 Issues and pull requests are welcome. Before submitting, please make sure that:
