@@ -28,7 +28,7 @@ namespace ComputerUse.Windows
         readonly Native.POINT start;
         Window capture;
         NativeDesktopEvents.CaptureToken captureToken;
-        readonly DirectedActivation activation, pointerFocus;
+        readonly DirectedActivation activation;
         internal readonly DirectedMenu Menu;
         DirectedQueueState state;
         DirectedDragHandoff handoff;
@@ -123,11 +123,6 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request", "invalid directed gesture");
                 start = Point(command);
                 localEntry = NativeClientPoint.NeedsCapturedEntry(original.Handle);
-                if (original.Handle == root.Handle && Native.BackgroundDocumentSource(root.Handle))
-                {
-                    var focus = new DirectedActivation(root, thread);
-                    if (focus.TrackIdle()) pointerFocus = focus;
-                }
             }
             // Native controls can establish their own capture as soon as
             // DOWN enters the application. Waiting to observe capture after
@@ -152,8 +147,7 @@ namespace ComputerUse.Windows
 
         internal bool Document { get { return activation != null && Menu == null; } }
         internal bool Ended { get { return closed && !Document; } }
-        internal bool CleanupRunning { get { return handoff != null && handoff.Running || activation != null && activation.Releasing ||
-                                                   pointerFocus != null && pointerFocus.Releasing; } }
+        internal bool CleanupRunning { get { return handoff != null && handoff.Running; } }
         internal bool Single { get { return wheel; } }
         internal bool LocalEntry { get { return localEntry; } }
         internal bool TakenOver { get { return handoff != null && handoff.Requested || !owner() || Menu != null && Menu.UserPoint; } }
@@ -177,8 +171,12 @@ namespace ComputerUse.Windows
             Check(original);
             if (closed || NativeDragSession.Uptime >= Deadline)
                 throw new Failure("deadline_exceeded", "directed input lease ended");
-            if (TakenOver) throw new InputTakenOver();
+            CheckOwnership();
             NativeDesktopState.RequireInput();
+        }
+        void CheckOwnership()
+        {
+            if (TakenOver) throw new InputTakenOver();
         }
         Native.GUI Queue()
         {
@@ -425,18 +423,10 @@ namespace ComputerUse.Windows
 
         // The parent never dispatches another DOWN or a mouse UP. A missing
         // reply to an already-entered key release cannot justify another UP.
-        internal void Recover(bool entered, bool acknowledged, bool releasing, bool borrowed, bool activating)
+        internal void Recover(bool entered, bool acknowledged, bool releasing, bool borrowed)
         {
-            try
-            {
-                if (Menu != null) Menu.Cancel();
-                else if (!Document || key) RecoverPair(entered, acknowledged, releasing, borrowed);
-            }
-            finally
-            {
-                if (activating && activation != null) activation.End(true);
-                if (entered && pointerFocus != null && !TakenOver) pointerFocus.End();
-            }
+            if (Menu != null) Menu.Cancel();
+            else if (!Document || key) RecoverPair(entered, acknowledged, releasing, borrowed);
         }
 
         // Recovery copies never dispatch a pointer event. They can release
@@ -551,21 +541,21 @@ namespace ComputerUse.Windows
             if (TakenOver) throw new InputTakenOver();
         }
 
-        internal void Prepare(Dictionary<string, object> command, double until, Func<bool> connected,
-                              Action<DirectedPair> entering)
+        internal object Prepare(Dictionary<string, object> command, double until, Func<bool> connected)
         {
             Wire.Keys(command, "op,id");
             if (activation != null)
             {
                 Validate();
-                activation.Begin((int)Math.Max(1, Math.Min(300, until - NativeDragSession.Uptime)), () => {
+                bool notified = false;
+                bool repositioned = activation.Begin((int)Math.Max(1, Math.Min(300, until - NativeDragSession.Uptime)), () => {
                     if (!connected() || NativeDragSession.Uptime >= until)
                         throw new Failure("input_unavailable", "preparation ended before local activation");
                     Validate();
-                    entering(this);
-                });
+                    notified = true;
+                }, CheckOwnership);
                 Validate();
-                return;
+                return Wire.Obj("activated", notified, "repositioned", repositioned);
             }
             if (!localEntry && !NeedsHandoff || pressed || state != null || handoff != null)
                 throw new Failure("invalid_request", "invalid directed preparation transition");
@@ -585,13 +575,14 @@ namespace ComputerUse.Windows
             }
             if (!connected() || NativeDragSession.Uptime >= until)
                 throw new Failure("input_unavailable", "directed preparation ended before capture");
-            if (!localEntry) return;
+            if (!localEntry) return null;
             var limit = new DirectedDeadline(Math.Min(until, Deadline), connected);
             if (!wheel) beforeButton(limit);
             state = DirectedQueueState.Start(original, thread, StateKey, modifiers, Deadline, () => Approach(limit), button: !wheel);
             if (state == null)
                 throw new Failure("input_unavailable", "the target queue cannot acquire local mouse capture");
             RequireInitialHit(true);
+            return null;
         }
 
         internal object SelectMenu(Dictionary<string, object> command, double until, Func<bool> connected)
@@ -716,16 +707,7 @@ namespace ComputerUse.Windows
                             state.Dispose();
                         }
                     }
-                    finally
-                    {
-                        try { if (handoff != null) handoff.Dispose(); }
-                        finally
-                        {
-                            if (activation != null) activation.End();
-                            if (pointerFocus != null && (pressed || closed || captureSampled) && !TakenOver)
-                                pointerFocus.End();
-                        }
-                    }
+                    finally { if (handoff != null) handoff.Dispose(); }
                 }
             }
         }

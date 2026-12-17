@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
 namespace ComputerUse.Windows
@@ -43,15 +42,7 @@ namespace ComputerUse.Windows
             IntPtr site = top ? window.Handle : parent.Native.CurrentNativeWindowHandle;
             if (top)
             {
-                uint pid;
-                var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
-                var thread = Native.GetWindowThreadProcessId(site, out pid);
-                if (thread == 0 || pid != window.Pid || Native.GetForegroundWindow() == site || Native.IsIconic(site) ||
-                    !Native.GetGUIThreadInfo(thread, ref gui) || gui.MenuOwner != IntPtr.Zero ||
-                    gui.Capture != IntPtr.Zero || gui.MoveSize != IntPtr.Zero) return false;
-                if (gui.Active == IntPtr.Zero ? gui.Focus != IntPtr.Zero :
-                    gui.Active != site || gui.Focus == IntPtr.Zero || !DirectedActivation.LocalFocus(window, thread, gui))
-                    return false;
+                if (!DirectedActivation.CanPrepare(window, menu: true)) return false;
             }
             else if (menuOwner == null || parent.Native.CurrentControlType != ControlType.Menu.Id ||
                      site == IntPtr.Zero || Native.Class(site) != "#32768") return false;
@@ -112,14 +103,16 @@ namespace ComputerUse.Windows
             {
                 var effects = new List<object>();
                 if (entered) effects.Add(MenuEffect("preparation", "focus", "WM_ACTIVATE", submitted));
+                if (entered && menuOwner != null && menuOwner.Repositioned)
+                    effects.Add(MenuEffect("preparation", "application", "SetWindowPos", true));
                 if (submitted) effects.Add(MenuEffect("input", "keyboard", "Win32.Menu", completed));
                 if ((!keep || !completed) && menuOwner != null)
                 {
                     try { menuOwner.Cancel(r); }
                     catch (Exception error) { op.RetireWorker("menu handoff: " + error.Message); }
                     menuOwner = null;
-                    if (entered || submitted) effects.Add(MenuEffect("cleanup", "focus", "local menu release",
-                                                                      op.Cleanup == "complete"));
+                    if (submitted) effects.Add(MenuEffect("cleanup", "keyboard", "local menu release",
+                                                          op.Cleanup == "complete"));
                 }
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects,
                                             "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");

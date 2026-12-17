@@ -144,7 +144,11 @@ namespace ComputerUse.Windows
             try
             {
                 if (op == "menuItem") return active.SelectMenu(command, until, connected);
-                if (op == "prepare") active.Prepare(command, until, connected, Entering);
+                if (op == "prepare")
+                {
+                    var preparation = active.Prepare(command, until, connected);
+                    if (preparation != null) return preparation;
+                }
                 else active.Execute(command, timeout, Pressing, new DirectedDeadline(Math.Min(until, active.Deadline), connected));
             }
             catch (DirectedNotSent error) { error.PointPosted = pair.PostedPoint; throw; }
@@ -181,11 +185,6 @@ namespace ComputerUse.Windows
             // Queue setup can outlive the worker's publication check.
             if (pair.Pasting && (clipboard == null || clipboardId != pair.Id || !clipboard.ConfirmedPublication))
                 throw new Failure("input_unavailable", "clipboard changed before the paste chord; no key sent");
-            Entering(pair);
-        }
-
-        void Entering(DirectedPair pair)
-        {
             output.WriteLine(Wire.Json(Wire.Obj("entering", pair.Id, "borrowed", pair.Borrowed)));
             output.Flush();
         }

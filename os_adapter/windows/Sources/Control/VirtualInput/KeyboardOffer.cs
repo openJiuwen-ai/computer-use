@@ -19,6 +19,50 @@ namespace ComputerUse.Windows
                                       KeyboardSession session, Request request);
     }
 
+    // A host can acknowledge a focus notification without restoring its
+    // editor. Keep separate receipts for the original notification and
+    // any subsequent activation, including a lost reply to the latter.
+    internal sealed class KeyboardPreparation
+    {
+        readonly NativeWriteOperation op;
+        readonly Request request;
+        readonly List<string> preparation;
+        internal readonly List<object> Effects = new List<object>();
+        Dictionary<string, object> last;
+
+        internal KeyboardPreparation(NativeWriteOperation op, Request request, List<string> preparation)
+        {
+            this.op = op;
+            this.request = request;
+            this.preparation = preparation;
+        }
+
+        internal bool Confirmed { get { return last != null && Equals(last["state"], "invoked"); } }
+
+        internal void CheckOwnership() { op.CheckOwnership(); }
+
+        internal void Enter(string mechanism)
+        {
+            request.Check();
+            op.CheckOwnership();
+            request.Effect = true;
+            op.InputRevoked = true;
+            if (last == null) preparation.Add("local keyboard receiver");
+            last = Wire.Obj("stage", "preparation", "device", "focus",
+                            "transport", "process", "mechanism", mechanism, "state", "possible");
+            Effects.Add(last);
+        }
+
+        internal void Acknowledge(bool repositioned = false)
+        {
+            last["state"] = "invoked";
+            if (repositioned)
+                Effects.Add(Wire.Obj("stage", "preparation", "device", "application", "transport", "process",
+                                     "mechanism", "SetWindowPos", "state", "invoked"));
+            op.CheckOwnership();
+        }
+    }
+
     // Only the native driver can construct either capability. Restore is a
     // preparation-only step. A new inspection must offer the pinned receiver
     // before its first character or key can be dispatched.
@@ -26,7 +70,7 @@ namespace ComputerUse.Windows
     {
         internal Func<Request, Action> Document;
         internal INativeWindowKeyboardReceiver WindowShortcut;
-        internal Func<Request, Action, Action, INativeWindowKeyboardReceiver> Restore;
+        internal Func<Request, KeyboardPreparation, INativeWindowKeyboardReceiver> Restore;
 
         internal void Prepare(NativeWriteOperation op, Request r, Dictionary<string, object> result,
                               List<string> preparation)
@@ -34,37 +78,24 @@ namespace ComputerUse.Windows
             if (Restore == null || !op.VirtualKeyboard || op.Keyboard.Prepared != null || op.InputTerminated)
                 throw new Failure("invalid_request", "no outstanding window keyboard preparation");
 
-            var effect = Wire.Obj("stage", "preparation", "device", "focus", "transport", "process",
-                                  "mechanism", "WM_SETFOCUS", "state", "notInvoked");
-            result["impact"] = Wire.Obj("coverage", "complete", "effects", new[] { effect },
+            var trace = new KeyboardPreparation(op, r, preparation);
+            result["impact"] = Wire.Obj("coverage", "complete", "effects", trace.Effects,
                                         "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
             try
             {
                 INativeWindowKeyboardReceiver pinned;
                 try
                 {
-                    pinned = Restore(r, () => {
-                        r.Check();
-                        op.CheckOwnership();
-                        r.Effect = true;
-                        // A lost acknowledgement cannot start another restoration.
-                        op.InputRevoked = true;
-                        preparation.Add("local keyboard receiver");
-                        effect["state"] = "possible";
-                    }, () => {
-                        effect["state"] = "invoked";
-                        op.CheckOwnership();
-                    });
+                    pinned = Restore(r, trace);
                 }
                 catch (Failure error)
                 {
                     // A locally acknowledged restoration may find a button
                     // or another non-editor. Keep the original App HWND.
-                    if (error.Code != "input_unavailable" || WindowShortcut == null ||
-                        !Equals(effect["state"], "invoked")) throw;
+                    if (error.Code != "input_unavailable" || WindowShortcut == null || !trace.Confirmed) throw;
                     pinned = WindowShortcut;
                 }
-                if (pinned == null || !op.InputRevoked || !Equals(effect["state"], "invoked"))
+                if (pinned == null || !op.InputRevoked || !trace.Confirmed)
                     throw new Failure("input_unavailable", "the window did not establish a local keyboard receiver");
                 pinned.Validate(r);
                 op.CheckOwnership();

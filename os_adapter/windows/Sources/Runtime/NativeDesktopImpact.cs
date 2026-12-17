@@ -323,6 +323,10 @@ namespace ComputerUse.Windows
             Executed = true;
             object raw;
             var impact = result.TryGetValue("impact", out raw) && raw != null ? Wire.Object(raw) : Empty("partial");
+            // A frame can cross its previous neighbour and be lowered again
+            // between our two samples. The sender observed that change.
+            var effects = ((System.Collections.IEnumerable)impact["effects"]).Cast<object>().Select(Wire.Object);
+            order |= effects.Any(e => Equals(e["stage"], "preparation") && Equals(e["mechanism"], "SetWindowPos"));
             var end = Update();
             Measure(impact, end);
             result["impact"] = impact;
@@ -341,7 +345,7 @@ namespace ComputerUse.Windows
             // PostMessage or other user activity is not ours to reverse.
             synchronousActivation |= beforeInput && kind == "click" && start.Foreground != target &&
                 end.Foreground == target && Equals(result["dispatch"], "dispatched") &&
-                ((System.Collections.IEnumerable)impact["effects"]).Cast<object>().Select(Wire.Object).Any(e =>
+                effects.Any(e =>
                     Equals(e["stage"], "input") && Equals(e["state"], "invoked") &&
                     Equals(e["mechanism"], "SendMessageTimeoutW"));
         }

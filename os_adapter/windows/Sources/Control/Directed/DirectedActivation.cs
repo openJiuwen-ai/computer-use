@@ -2,188 +2,162 @@
 
 using System;
 using System.Runtime.InteropServices;
-using System.Threading;
 
 namespace ComputerUse.Windows
 {
-    // Some top-level frames forward input to their embedded document only
-    // while the frame is active in its own input queue. Never attach the
-    // sender to that queue or activate a window in the foreground queue.
+    // Activation belongs to the application's GUI thread. A request owns
+    // only its input pair. Inspect the live queue again on every request,
+    // including the first one from a different SDK client.
     internal sealed class DirectedActivation
     {
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        static extern IntPtr CreateWindowEx(uint ex, string cls, string title, uint style, int x, int y, int w,
-                                            int h, IntPtr parent, IntPtr menu, IntPtr module, IntPtr data);
-        [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr window);
-        [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
-        [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
-        [DllImport("user32.dll")] static extern IntPtr SetActiveWindow(IntPtr window);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y,
+                                                                 int width, int height, uint flags);
 
         readonly Window root;
         readonly uint thread;
         readonly bool menu;
-        bool entered, acknowledged, existing;
-        Thread release;
-        internal bool Releasing { get { return release != null && release.IsAlive; } }
+        bool prepared;
+
         internal DirectedActivation(Window root, uint thread, bool menu = false)
         {
-            this.menu = menu;
             this.root = root;
             this.thread = thread;
+            this.menu = menu;
         }
 
-        // Applications commonly give a child editor focus in response to
-        // WM_ACTIVATE. This is still the same root's inactive input queue.
-        // Only a menu may start there. Document keystrokes require the frame.
-        internal static bool LocalFocus(Window root, uint thread, Native.GUI q)
+        // A locally active window can still be completely behind the user's
+        // foreground. Do not borrow its queue during capture or a menu loop.
+        static bool BackgroundQueue(IntPtr handle, uint thread, out Native.GUI q)
+        {
+            q = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            uint pid;
+            var front = Native.GetForegroundWindow();
+            return thread != 0 && front != IntPtr.Zero && front != handle &&
+                   Native.GetWindowThreadProcessId(front, out pid) != thread &&
+                   Native.GenerationTrackingAvailable && Native.IsWindowEnabled(handle) && Native.IsWindowVisible(handle) &&
+                   Native.GetGUIThreadInfo(thread, ref q) && q.MenuOwner == IntPtr.Zero &&
+                   q.MoveSize == IntPtr.Zero && q.Capture == IntPtr.Zero && q.Active != front;
+        }
+
+        // Another frame of this application may own the same background
+        // queue. Its focus is not a receiver for the requested frame.
+        static bool SiblingOwnsFocus(Native.GUI q, uint thread, uint process)
         {
             uint pid;
+            return Native.GetWindowThreadProcessId(q.Active, out pid) == thread && pid == process &&
+                   (q.Focus == IntPtr.Zero || Native.Inside(q.Active, q.Focus));
+        }
+
+        // WM_SETFOCUS restoration is only for a missing local receiver.
+        // Focus in a sibling must not suppress restoration in this frame.
+        internal static bool NeedsFocus(IntPtr handle, bool requireNoCaret = false)
+        {
+            Native.GUI q;
+            return NeedsFocus(handle, requireNoCaret, out q);
+        }
+
+        static bool NeedsFocus(IntPtr handle, bool requireNoCaret, out Native.GUI q)
+        {
+            uint pid;
+            uint thread = Native.GetWindowThreadProcessId(handle, out pid);
+            if (!BackgroundQueue(handle, thread, out q)) return false;
+            if (q.Active != IntPtr.Zero && q.Active != handle)
+                return SiblingOwnsFocus(q, thread, pid) &&
+                       (!requireNoCaret || q.Caret == IntPtr.Zero || Native.Inside(q.Active, q.Caret));
+            return q.Focus == IntPtr.Zero && (!requireNoCaret || q.Caret == IntPtr.Zero);
+        }
+
+        static bool Available(Window root, uint expectedThread, bool menu, out Native.GUI q)
+        {
+            uint pid;
+            uint thread = Native.GetWindowThreadProcessId(root.Handle, out pid);
+            if (!BackgroundQueue(root.Handle, thread, out q) || pid != root.Pid ||
+                expectedThread != 0 && thread != expectedThread || Native.IsIconic(root.Handle))
+                return false;
+            if (q.Active != IntPtr.Zero && q.Active != root.Handle)
+                return SiblingOwnsFocus(q, thread, root.Pid);
+            // A native menu can coexist with its own child editor. Document
+            // keystrokes must still go through the original frame itself.
             return q.Focus == IntPtr.Zero || q.Focus == root.Handle ||
-                   q.Active == root.Handle && Native.IsChild(root.Handle, q.Focus) &&
+                   menu && q.Active == root.Handle && Native.IsChild(root.Handle, q.Focus) &&
                    Native.GetWindowThreadProcessId(q.Focus, out pid) == thread && pid == root.Pid;
         }
 
-        // Do not clear a different window, a new capture, a menu or the
-        // user's own focus. The original queue was idle before this call.
-        bool OriginalQueue(out Native.GUI q, bool optional = false)
+        internal static bool CanPrepare(Window root, bool menu = false)
+        {
+            Native.GUI q;
+            return (menu || Native.BackgroundDocumentSource(root.Handle)) && Available(root, 0, menu, out q);
+        }
+
+        // Some frames raise themselves while processing WM_ACTIVATE even
+        // though the desktop foreground and its keyboard focus never change.
+        // Lower only this frame, only past a window it actually overtook.
+        // Never promote a window, touch its owner or change its topmost band.
+        static bool RestoreOrder(Window root, IntPtr above, long generation, Action validate)
+        {
+            if (above == IntPtr.Zero || Native.GetWindow(root.Handle, 3) == above ||
+                !NativeTargetLayer.IsAbove(root.Handle, above, h => Native.GetWindow(h, 3), Native.IsWindow))
+                return false;
+            root.Validate();
+            if (!Native.IsWindow(above) || Native.Generation(above) != generation ||
+                (Native.GetWindowLongPtr(above, -20).ToInt64() & 8) != 0 ||
+                (Native.GetWindowLongPtr(root.Handle, -20).ToInt64() & 8) != 0)
+                return false;
+            validate();
+            // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            SetWindowPos(root.Handle, above, 0, 0, 0, 0, 1 | 2 | 16 | 512);
+            return true; // A repositioning attempt, not proof of occlusion.
+        }
+
+        static bool Notify(Window root, IntPtr active, int timeout, Action entering, Action validate)
+        {
+            var above = NativeTargetLayer.Above(root.Handle, h => Native.GetWindow(h, 3), Native.IsWindow,
+                Native.IsWindowVisible, DesktopDecorationWindow.IsDecoration, Native.MonitorFromWindow) ?? IntPtr.Zero;
+            var generation = Native.Generation(above);
+            root.Validate();
+            entering();
+            UIntPtr ignored;
+            var previous = active == root.Handle ? IntPtr.Zero : active;
+            if (Native.SendMessageTimeoutRaw(root.Handle, 6, new IntPtr(1), previous,
+                                             1 | 2 | 32, (uint)timeout, out ignored) == IntPtr.Zero)
+                throw new Failure("execution_unknown", "the window did not acknowledge local activation");
+            return RestoreOrder(root, above, generation, validate);
+        }
+
+        // An editor host can select its child only on activation. Give the
+        // original frame that opportunity only while it still has no receiver.
+        internal static void RestoreEditor(Window root, Request request, KeyboardPreparation trace)
+        {
+            Native.GUI q;
+            if (!NeedsFocus(root.Handle, true, out q)) return;
+            int timeout = (int)Math.Max(1, Math.Min(250, request.Deadline - Wire.Now));
+            bool lowered = Notify(root, q.Active, timeout, () => trace.Enter("WM_ACTIVATE"), trace.CheckOwnership);
+            trace.Acknowledge(lowered);
+            request.Check();
+        }
+
+        internal bool Begin(int timeout, Action entering, Action validate)
         {
             root.Validate();
-            q = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
-            uint pid;
-            if (Native.GetWindowThreadProcessId(root.Handle, out pid) != thread || pid != root.Pid ||
-                !Native.GetGUIThreadInfo(thread, ref q))
-            {
-                if (optional) return false;
-                throw new Failure("execution_unknown", "cannot verify the original document input queue");
-            }
-            var front = Native.GetForegroundWindow();
-            return front != IntPtr.Zero && front != root.Handle &&
-                   Native.GetWindowThreadProcessId(front, out pid) != thread && q.Active != front &&
-                   q.MenuOwner == IntPtr.Zero && q.MoveSize == IntPtr.Zero && q.Capture == IntPtr.Zero &&
-                   (q.Active == IntPtr.Zero || q.Active == root.Handle) &&
-                   LocalFocus(root, thread, q);
-        }
-
-        // An addressed mouse press can itself give an inactive frame local
-        // focus. Only balance that transition if this queue started empty.
-        internal bool TrackIdle()
-        {
             Native.GUI q;
-            entered = OriginalQueue(out q, optional: true) && q.Active == IntPtr.Zero && q.Focus == IntPtr.Zero;
-            return entered;
-        }
-
-        internal void Begin(int timeout, Action entering)
-        {
-            Native.GUI q;
-            if (entered || existing || !OriginalQueue(out q) ||
-                (menu ? NativeMenuItem.GetMenu(root.Handle) == IntPtr.Zero : !Native.BackgroundDocumentSource(root.Handle)) ||
-                Native.IsIconic(root.Handle))
+            if (prepared || !Available(root, thread, menu, out q) ||
+                (menu ? NativeMenuItem.GetMenu(root.Handle) == IntPtr.Zero : !Native.BackgroundDocumentSource(root.Handle)))
                 throw new Failure("input_unavailable", "the background queue is no longer available");
-            if (menu && q.Active == root.Handle)
-            {
-                // An earlier application action can have its own local
-                // focus. Do not re-activate it or clear it on release.
-                existing = true;
-                Check();
-                return;
-            }
-            if (q.Active != IntPtr.Zero || q.Focus != IntPtr.Zero)
-                throw new Failure("input_unavailable", "the document queue is no longer inactive");
-            entering();
-            entered = true;
-            Send(6, 1, timeout);
-            acknowledged = true;
+            prepared = true;
+            bool repositioned = false;
+            if (q.Active != root.Handle || q.Focus == IntPtr.Zero)
+                repositioned = Notify(root, q.Active, timeout, entering, validate);
             Check();
+            return repositioned;
         }
 
         internal void Check()
         {
+            root.Validate();
             Native.GUI q;
-            if (!entered && !existing || !OriginalQueue(out q) || q.Active != root.Handle ||
-                (menu ? q.Focus == IntPtr.Zero : q.Focus != root.Handle))
+            if (!prepared || !Available(root, thread, menu, out q) ||
+                q.Active != root.Handle || q.Focus == IntPtr.Zero)
                 throw new Failure("input_unavailable", "the original window did not retain local keyboard focus");
-        }
-
-        void Send(uint message, int value, int timeout)
-        {
-            UIntPtr ignored;
-            if (Native.SendMessageTimeoutRaw(root.Handle, message, new IntPtr(value), IntPtr.Zero,
-                                             1 | 2 | 32, (uint)timeout, out ignored) == IntPtr.Zero)
-                throw new Failure("execution_unknown", "the document frame did not acknowledge its local focus change");
-        }
-
-        // SetFocus(NULL) alone leaves hwndActive pointing into the app.
-        // Transfer it within this inactive queue to an unseen SDK-owned
-        // window. Detaching removes the SDK window from the app's queue.
-        void Drop()
-        {
-            Native.GUI q;
-            if (!OriginalQueue(out q)) return;
-            uint me = Native.GetCurrentThreadId();
-            // Merely hidden (even HWND_MESSAGE) can take the desktop
-            // foreground if the SDK was launched by the foreground app.
-            const uint NoActivate = 0x08000000, ToolWindow = 0x80;
-            var sink = CreateWindowEx(NoActivate | ToolWindow, "Static", "", 0, 0, 0, 0, 0, new IntPtr(-3),
-                                      IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
-            if (sink == IntPtr.Zero)
-                throw new Failure("execution_unknown", "cannot create a local focus release window");
-            try
-            {
-                DirectedQueueTransition.BeforeChange();
-                if (!OriginalQueue(out q)) return;
-                if (!AttachThreadInput(me, thread, true))
-                    throw new Failure("execution_unknown", "cannot release the inactive document queue");
-                try
-                {
-                    if (!OriginalQueue(out q)) return;
-                    if (q.Focus != IntPtr.Zero) SetFocus(IntPtr.Zero);
-                    if (OriginalQueue(out q) && q.Active == root.Handle) SetActiveWindow(sink);
-                }
-                finally
-                {
-                    DirectedQueueTransition.BeforeChange();
-                    if (!AttachThreadInput(me, thread, false) && Native.IsWindow(root.Handle))
-                        throw new Failure("execution_unknown", "document queue detachment was not confirmed");
-                }
-            }
-            finally { DestroyWindow(sink); }
-        }
-
-        internal void End(bool recover = false)
-        {
-            if (!entered && !recover) return;
-            entered = false;
-            try
-            {
-                Native.GUI q;
-                if (!OriginalQueue(out q)) return;
-                if (!acknowledged) Send(0, 0, 500);
-                if (!OriginalQueue(out q)) return;
-                if (q.Active != IntPtr.Zero || q.Focus != IntPtr.Zero)
-                {
-                    Exception error = null;
-                    release = new Thread(() => {
-                        try { Drop(); }
-                        catch (Exception e) { error = e; }
-                    }) { IsBackground = true, Name = "Directed focus release" };
-                    release.Start();
-                    if (!release.Join(500)) throw new Failure("execution_unknown", "local focus release timed out");
-                    if (error != null) throw error;
-                }
-                if (!OriginalQueue(out q)) return;
-                if (q.Active != IntPtr.Zero || q.Focus != IntPtr.Zero)
-                    throw new Failure("execution_unknown", "the document queue retained its keyboard focus");
-                if (menu) return;
-                // The document can outlive the native queue's focus. Give
-                // the original frame its own paired blur notifications.
-                Send(8, 0, 180);
-                if (OriginalQueue(out q) && q.Active == IntPtr.Zero && q.Focus == IntPtr.Zero)
-                    Send(6, 0, 180);
-                if (OriginalQueue(out q) && (q.Active != IntPtr.Zero || q.Focus != IntPtr.Zero))
-                    throw new Failure("execution_unknown", "local keyboard focus returned during handoff");
-            }
-            catch (NativeWindowEnded) { /* No surviving original receiver. */ }
         }
     }
 }

@@ -42,7 +42,7 @@ namespace ComputerUse.Windows
                 throw new Exception("paste lost the selection or rejected a valid insert");
             foreach (var mode in new[] { "success", "unconfirmed", "removed", "reader", "occupied", "replaced", "changedAfterReader", "busy", "changed", "loss", "timeout", "cancelled", "cleanup", "empty", "closed", "publish", "startup", "dispose" })
                 new WindowPasteTests { mode = mode }.Exercise();
-            foreach (var scenario in new[] { "paste", "redirect", "lost", "interrupted", "up", "legacy" })
+            foreach (var scenario in new[] { "paste", "reuse", "redirect", "lost", "interrupted", "up", "legacy" })
                 new WindowPasteTests { mode = scenario }.DocumentPaste();
         }
 
@@ -56,11 +56,11 @@ namespace ComputerUse.Windows
         public void Activate(NativeWindowKey key, Request request, Action<string> entering)
         {
             Check(key.Modifiers == 2 && key.Code == 'V' && !changed);
-            entering("WM_ACTIVATE");
-            events.Add("activate");
+            if (mode != "reuse") entering("WM_ACTIVATE");
+            events.Add("begin");
             if (mode == "redirect") throw new Failure("input_unavailable", "changed local recipient");
         }
-        public void Deactivate() { events.Add("deactivate"); }
+        public void FinishInput() { events.Add("finish"); }
 
         void DocumentPaste()
         {
@@ -73,7 +73,7 @@ namespace ComputerUse.Windows
             try
             {
                 NativePaste.SendDirected(this, op, contract, new Request(CancellationToken.None, 2000, true), result, new List<string>());
-                Check(mode == "paste");
+                Check(mode == "paste" || mode == "reuse");
             }
             catch (Failure error)
             {
@@ -81,13 +81,15 @@ namespace ComputerUse.Windows
             }
             if (mode == "legacy") { Check(events.Count == 0 && !op.Dispatched); return; }
             bool sent = mode != "redirect" && mode != "lost";
-            Check(events.First() == "activate" && events.Last() == "deactivate");
+            Check(events.First() == "begin" && events.Last() == "finish");
             Check(op.Dispatched == sent && events.Count(e => e == "down") == (sent ? 1 : 0));
             Check(events.Count(e => e == "up") == (sent ? 1 : 0));
             Check(!events.Contains("paste") && events.Contains("restore") == (mode != "redirect"));
             if (sent) Check(events.IndexOf("up") < events.IndexOf("restore"));
             if (mode == "paste") Check(events.Contains("observed") && Equals(result["dispatch"], "dispatched"));
             var impact = Wire.Object(result["impact"]);
+            if (mode == "reuse")
+                Check(!Wire.Array(impact["effects"]).Select(Wire.Object).Any(e => Equals(e["device"], "focus")));
             Check(Equals(impact["clipboardRestoration"], mode == "redirect" ? "notUsed" : mode == "lost" ? "ownershipLost" : "restored"));
         }
 

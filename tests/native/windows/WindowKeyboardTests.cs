@@ -488,13 +488,15 @@ namespace ComputerUse.Windows
         public void Activate(NativeWindowKey key, Request request, Action<string> entering)
         {
             Check(inspected && messages.Count == 0 && opened == 0);
-            entering("WM_ACTIVATE");
             opened++;
+            if (activation == "reserved") throw new Failure("input_unavailable", "recipient changed before preparation");
+            if (activation != "reuse") entering("WM_ACTIVATE");
+            if (activation == "order") entering("SetWindowPos");
             if (activation == "prepare") throw new Failure("execution_unknown", "activation interrupted");
             if (activation == "takeover") changedOwner = true;
         }
 
-        public void Deactivate()
+        public void FinishInput()
         {
             Check(opened == 1);
             closed++;
@@ -536,7 +538,10 @@ namespace ComputerUse.Windows
 
         static void ActivationLifetime()
         {
-            foreach (string stage in new[] { "input", "prepare", "takeover", "partial", "cleanup", "key", "empty" })
+            // An already active document still needs a per-call input owner.
+            // Closing that owner must not simulate a focus change.
+            foreach (string stage in new[] { "reuse", "reserved", "order", "input", "prepare", "takeover",
+                                              "partial", "cleanup", "key", "empty" })
             {
                 var local = new WindowKeyboardTests { activation = stage };
                 if (stage == "partial") local.revokeAfter = 1;
@@ -544,18 +549,27 @@ namespace ComputerUse.Windows
                                             stage == "key" ? "BackSpace" : stage == "empty" ? "" : "AB");
                 bool empty = stage == "empty";
                 Check(local.opened == (empty ? 0 : 1) && local.opened == local.closed);
-                if (empty || stage == "prepare" || stage == "takeover") local.Expect();
+                if (empty || stage == "reserved" || stage == "prepare" || stage == "takeover") local.Expect();
                 else if (stage == "partial") local.Expect(258);
                 else if (stage == "key") local.Expect(256, 258, 257);
                 else local.Expect(258, 258);
                 var effects = Wire.Array(Wire.Object(result["impact"])["effects"]).Select(Wire.Object).ToArray();
-                if (empty) { Check(effects.Length == 0); continue; }
+                if (empty || stage == "reserved") { Check(effects.Length == 0); continue; }
+                if (stage == "reuse")
+                {
+                    Check(effects.Length == 1 && Equals(effects[0]["stage"], "input"));
+                    continue;
+                }
                 Check(Equals(effects.First()["stage"], "preparation") &&
                       Equals(effects.First()["state"], stage == "prepare" ? "possible" : "invoked") &&
-                      Equals(effects.Last()["stage"], "cleanup") &&
-                      Equals(effects.Last()["state"], stage == "cleanup" ? "possible" : "invoked"));
+                      effects.Count(e => Equals(e["device"], "focus")) == 1);
+                if (stage == "order")
+                    Check(effects.Length == 3 && Equals(effects[1]["mechanism"], "SetWindowPos") &&
+                          Equals(effects[1]["stage"], "preparation") && Equals(effects[1]["device"], "application") &&
+                          Equals(effects[2]["stage"], "input"));
                 if (stage == "cleanup")
-                    Check(Equals(result["dispatch"], "dispatched") &&
+                    Check(Equals(effects.Last()["stage"], "cleanup") && Equals(effects.Last()["state"], "possible") &&
+                          Equals(result["dispatch"], "dispatched") &&
                           Equals(Wire.Object(result["inputProgress"])["stopReason"], "cleanup"));
             }
         }
@@ -607,13 +621,21 @@ namespace ComputerUse.Windows
                                               virtualInput: true);
             var offer = new KeyboardOffer {
                 WindowShortcut = cold,
-                Restore = (r, entering, acknowledged) => {
-                    entering();
-                    acknowledged();
+                Restore = (r, trace) => {
+                    trace.Enter("WM_SETFOCUS");
+                    trace.Acknowledge();
+                    trace.Enter("WM_ACTIVATE");
+                    trace.Acknowledge();
                     throw new Failure("input_unavailable", "the focused control has no text pattern");
                 }
             };
-            offer.Prepare(op, new Request(CancellationToken.None, 5000, true), Wire.Obj(), new List<string>());
+            var restored = Wire.Obj();
+            var reasons = new List<string>();
+            offer.Prepare(op, new Request(CancellationToken.None, 5000, true), restored, reasons);
+            var notifications = Wire.Array(Wire.Object(restored["impact"])["effects"]).Select(Wire.Object).ToArray();
+            Check(reasons.SequenceEqual(new[] { "local keyboard receiver" }) && notifications.Length == 2 &&
+                  Equals(notifications[0]["mechanism"], "WM_SETFOCUS") && Equals(notifications[1]["mechanism"], "WM_ACTIVATE") &&
+                  notifications.All(n => Equals(n["state"], "invoked")));
             Check(op.Keyboard.Prepared == cold && !op.InputTerminated);
             foreach (var chord in new[] { "ctrl+shift+p", "alt+Left", "super+e", "ctrl+alt+Right", "shift+F2",
                                           "super+alt+ctrl+shift+F12", "ctrl+/", "ctrl+Tab", "shift+alt+F1" })
@@ -673,6 +695,7 @@ namespace ComputerUse.Windows
                       failedInvoke && op.Dispatched && error.Code == "input_unavailable" ||
                       (revokeAfter >= 0 || changedOwner) && error is InputTakenOver ||
                       transfer && op.Dispatched && !available && error.Code == "input_unavailable" ||
+                      activation == "reserved" && !op.Dispatched && !request.Effect && error.Code == "input_unavailable" ||
                       (activation == "prepare" || activation == "cleanup" || failOn != 0) && error.Code == "execution_unknown" ||
                       !fullSelection && op.SelectionPreparationStarted && !op.Dispatched && error.Code == "input_unavailable");
             }

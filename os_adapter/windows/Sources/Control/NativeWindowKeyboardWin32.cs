@@ -20,35 +20,21 @@ namespace ComputerUse.Windows
         }
         [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr window, ref ComboInfo info);
 
-        static bool InactiveThread(IntPtr handle, bool requireNoCaret)
-        {
-            uint pid;
-            uint thread = Native.GetWindowThreadProcessId(handle, out pid);
-            var foreground = Native.GetForegroundWindow();
-            var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
-            return thread != 0 && foreground != IntPtr.Zero &&
-                   thread != Native.GetWindowThreadProcessId(foreground, out pid) &&
-                   Native.GenerationTrackingAvailable && Native.IsWindowEnabled(handle) && Native.IsWindowVisible(handle) &&
-                   Native.GetGUIThreadInfo(thread, ref gui) && gui.Active == IntPtr.Zero && gui.Focus == IntPtr.Zero &&
-                   gui.Capture == IntPtr.Zero && gui.MenuOwner == IntPtr.Zero && gui.MoveSize == IntPtr.Zero &&
-                   (!requireNoCaret || gui.Caret == IntPtr.Zero);
-        }
-
-        static void NotifySource(IntPtr handle, Request request, Action entering, Action acknowledged)
+        static void NotifySource(IntPtr handle, Request request, KeyboardPreparation trace)
         {
             UIntPtr ignored;
-            entering();
+            trace.Enter("WM_SETFOCUS");
             if (Native.SendMessageTimeoutRaw(handle, 7, IntPtr.Zero, IntPtr.Zero, 1 | 2 | 32,
                 (uint)Math.Max(1, Math.Min(250, request.Deadline - Wire.Now)), out ignored) == IntPtr.Zero)
                 throw new Failure("execution_unknown", "the original window did not acknowledge local focus preparation");
-            acknowledged();
+            trace.Acknowledge();
             request.Check();
         }
 
         static bool ColdEditorHost(IntPtr root)
         {
             return !Native.IsIconic(root) && NativeWindowKeyboardFocus.Resolve(root) == IntPtr.Zero &&
-                   InactiveThread(root, true);
+                   DirectedActivation.NeedsFocus(root, requireNoCaret: true);
         }
 
         KeyboardOffer RestoreEditorOffer(NativeWindowRecord window, Dictionary<string, object> target, string[] within,
@@ -58,14 +44,18 @@ namespace ComputerUse.Windows
             if (target["node"] != null || session.Prepared != null || !ColdEditorHost(root.Handle)) return null;
             var original = NativeEditorQuery.InactiveViews(root, key, r);
             if (original.Count == 0) return null;
-            return new KeyboardOffer { Restore = (request, entering, acknowledged) => {
+            return new KeyboardOffer { Restore = (request, trace) => {
                 NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, request), request);
                 NativeInputAccess.RequireWindow(root.Handle);
                 var eligible = NativeEditorQuery.InactiveViews(root, key, request, original);
                 root.Validate();
                 if (eligible.Count == 0 || !ColdEditorHost(root.Handle))
-                    throw new Failure("input_unavailable", "the inactive editor host changed before preparation");
-                NotifySource(root.Handle, request, entering, acknowledged);
+                    throw new Failure("input_unavailable", "the editor host changed before local focus preparation");
+                NotifySource(root.Handle, request, trace);
+                // Only the frame can choose among its child views. Some hosts
+                // acknowledge WM_SETFOCUS but wait for WM_ACTIVATE to do so.
+                if (ColdEditorHost(root.Handle) && NativeEditorQuery.InactiveViews(root, key, request, eligible).Count != 0)
+                    DirectedActivation.RestoreEditor(root, request, trace);
                 NativeEditorQuery.InactiveView editor;
                 if (!eligible.TryGetValue(Native.Focus(root.Handle), out editor))
                     throw new Failure("input_unavailable", "the host did not restore an eligible editor");
@@ -118,9 +108,7 @@ namespace ComputerUse.Windows
                 {
                     local = NativeWindowLocalEditor.Find(store, root.Handle, null, r);
                     if (local != null) receiver = root.Handle;
-                    else if (allowDocument &&
-                             Native.BackgroundDocumentSource(root.Handle) && !Native.IsIconic(root.Handle) &&
-                             InactiveThread(root.Handle, false))
+                    else if (allowDocument && DirectedActivation.CanPrepare(root))
                     {
                         document = NativeWindowDocument.Find(store, root, r);
                         if (document != null) receiver = root.Handle;
@@ -143,9 +131,7 @@ namespace ComputerUse.Windows
                 {
                     receiver = NativeWindowKeyboardFocus.Resolve(root.Handle);
                     var host = store.NativeHandle(node.Element, r);
-                    if (allowDocument &&
-                        Native.BackgroundDocumentSource(root.Handle) && !Native.IsIconic(root.Handle) &&
-                        InactiveThread(root.Handle, false))
+                    if (allowDocument && DirectedActivation.CanPrepare(root))
                         document = NativeWindowDocument.ForEditor(store, root, node, host, r);
                     if (document != null) receiver = root.Handle;
                     else if (!Equals(NativeUiaBoundary.Property(node.Element, AutomationElement.HasKeyboardFocusProperty, r), true))
@@ -305,7 +291,7 @@ namespace ComputerUse.Windows
             {
                 if (document != null)
                     return document.Active ? Native.Focus(root.Handle) == root.Handle :
-                        Native.BackgroundDocumentSource(root.Handle) && InactiveThread(root.Handle, false);
+                        DirectedActivation.CanPrepare(root);
                 if (restoredView) return Native.Focus(root.Handle) == recipient.Handle;
                 var focus = NativeWindowKeyboardFocus.Resolve(root.Handle);
                 return focus == recipient.Handle || focus == IntPtr.Zero && (local != null || WindowOnly);
@@ -327,7 +313,7 @@ namespace ComputerUse.Windows
                 if (document != null) document.Check(false, r);
                 else if (writing && node == null && local == null && Native.BackgroundDocumentSource(recipient.Handle) &&
                     Native.Focus(root.Handle) != recipient.Handle)
-                    throw new Failure("input_unavailable", "the inactive document has no live text receiver; its frame can acknowledge undelivered characters");
+                    throw new Failure("input_unavailable", "the document has no live text receiver; its frame can acknowledge undelivered characters");
                 if (!Native.Inside(root.Handle, recipient.Handle) || (LocalFocusRequired && !QueueMatches()))
                     throw new Failure("input_unavailable", "the original window's local keyboard recipient changed");
                 if (combo != IntPtr.Zero && (ComboEditor(combo) != recipient.Handle || !Native.IsWindowEnabled(combo)))
@@ -677,10 +663,11 @@ namespace ComputerUse.Windows
                 CheckRecipient(request);
                 pair = new DirectedInputClient(owner.pair, (string)binding["surface"], root, recipient);
                 pair.Activate(key, request, () => entering("WM_ACTIVATE"));
+                if (pair.Repositioned) entering("SetWindowPos");
                 document.Activated(writing, key, request, pair, entering);
             }
 
-            public void Deactivate() { if (pair != null) pair.Cancel(currentRequest); }
+            public void FinishInput() { if (pair != null) pair.Cancel(currentRequest); }
 
             public void Reserve(NativeWindowKey key, Request request)
             {

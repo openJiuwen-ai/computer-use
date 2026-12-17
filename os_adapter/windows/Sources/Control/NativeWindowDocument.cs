@@ -11,8 +11,8 @@ namespace ComputerUse.Windows
     // The document provider is often a separate accessibility HWND, not
     // the window which processes key events. Keep both original identities.
     // A provider can report the previous focused edit after a selection.
-    // For an Element we need a fresh focus transition and confirmation
-    // from the retained element, not just the document's frame.
+    // For an Element confirm the retained editor on the live focus branch
+    // even when its frame already has keyboard focus.
     internal sealed class NativeWindowDocument
     {
         readonly Window frame, provider;
@@ -406,8 +406,10 @@ namespace ComputerUse.Windows
             if (!addressed && !writing) return;
             if (addressed)
             {
-                // Act only on the retained peer. This preparation moves
-                // its local focus without synthesizing a click.
+                // An earlier call may already have left this editor focused.
+                // Confirm the live document branch before skipping TAKEFOCUS.
+                // A cached UIA flag alone cannot identify the receiver.
+                if (edit.Native.CurrentHasKeyboardFocus != 0 && EstablishEditor(writing, r)) return;
                 pair.CheckActivation();
                 entering("LegacyIAccessible.Select");
                 selection.Select(1); // SELFLAG_TAKEFOCUS, no text selection

@@ -126,8 +126,23 @@ namespace ComputerUse.Windows
         {
             Post(Open("menu", 60000), 500, request);
             reserved = true;
+            PrepareActivation(request, entering);
+        }
+
+        internal bool Repositioned { get; private set; }
+
+        void PrepareActivation(Request request, Action entering)
+        {
+            // An interrupted exchange may have entered WM_ACTIVATE. A
+            // completed reuse changes neither focus nor the input receipt.
             bool changed = true;
-            try { changed = (bool)Post(Wire.Obj("op", "prepare"), 500, request); }
+            try
+            {
+                var effects = Wire.Object(Post(Wire.Obj("op", "prepare"), 500, request));
+                changed = Wire.Bool(effects, "activated");
+                Repositioned = Wire.Bool(effects, "repositioned");
+            }
+            catch (DirectedNotSent) { changed = false; throw; }
             finally { if (changed) entering(); }
         }
 
@@ -159,15 +174,10 @@ namespace ComputerUse.Windows
             var command = key == null ? Open("documentText", duration) : KeyCommand(key, key.TemporaryPaste ? "documentPaste" : "documentKey");
             var peers = Wire.Object(Post(command, 500, request));
             reserved = true;
-            try
-            {
-                inputOwner = new DirectedInputPeer((int)Wire.Num(peers, "owner", 1, Int32.MaxValue, true));
-                driver = new DirectedInputPeer((int)Wire.Num(peers, "driver", 1, Int32.MaxValue, true));
-                CheckActivation();
-                entering();
-                Post(Wire.Obj("op", "prepare"), 500, request);
-            }
-            catch { Cancel(request); throw; }
+            inputOwner = new DirectedInputPeer((int)Wire.Num(peers, "owner", 1, Int32.MaxValue, true));
+            driver = new DirectedInputPeer((int)Wire.Num(peers, "driver", 1, Int32.MaxValue, true));
+            CheckActivation();
+            PrepareActivation(request, entering);
         }
         internal void CheckActivation()
         {

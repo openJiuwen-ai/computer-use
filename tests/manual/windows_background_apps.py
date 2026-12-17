@@ -11,6 +11,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -87,6 +88,50 @@ def command_palette(hwnd):
         return box.GetCurrentPropertyValue(uia.UIA_ValueValuePropertyId)
 
     return current
+
+
+def cold_editor(matrix):
+    """Start the SDK only after the editor has lost its desktop focus."""
+    portable = Path(os.environ["CUA_TEST_NOTEPADPP"])
+    folder = matrix.folder / "portable"
+    folder.mkdir()
+    config = ("doLocalConf.xml", "disableNppAutoUpdate.xml", "langs.model.xml", "stylers.model.xml")
+    for filename in ("notepad++.exe", *config):
+        shutil.copyfile(portable / filename, folder / filename)
+    first = matrix.folder / (matrix.title + "-first.txt")
+    second = matrix.folder / (matrix.title + "-second.txt")
+    first.write_text("FirstA")
+    second.write_text("SecondB")
+    process = matrix.start(folder / "notepad++.exe", "-multiInst", "-nosession", "-noPlugin", first, second)
+    hwnd = locate_owned(second.name)
+    assert verify_owned(hwnd, process.pid, second.name)
+    arrange(hwnd)
+    user.SetForegroundWindow(wt.HWND(hwnd))
+    (editor,) = [h for h, name in children(hwnd).items() if name == "Scintilla"]
+    wait_for(lambda: desktop()[:2] == [hwnd, editor])
+
+    def query(message, value=0):
+        assert verify_owned(hwnd, process.pid, second.name) and window_pid(editor) == process.pid
+        return user.SendMessageW(wt.HWND(editor), message, value, 0)
+
+    def text():
+        return "".join(chr(query(2007, i)) for i in range(query(2006)))
+
+    assert text() == "SecondB"
+    document = query(2357)
+    query(2025, 7)  # SCI_GOTOPOS
+    with matrix.cover(hwnd):
+        wait_for(lambda: query(2381) == 0)  # SCI_GETFOCUS
+        app = matrix.computer.app(window_title=caption(hwnd))
+        matrix.call("read", lambda: app.read(view="image"), read=True)
+        matrix.call("first", lambda: app.type_text("ok"), lambda: wait_for(lambda: text() == "SecondBok"))
+        matrix.call("reuse", lambda: app.press_key("Left"), lambda: wait_for(lambda: query(2008) == 8))
+        matrix.call("middle", lambda: app.type_text("Z"), lambda: wait_for(lambda: text() == "SecondBoZk"))
+        assert query(2357) == document and query(2008) == 9
+        matrix.report.update(text=text(), caret=query(2008))
+        for case in matrix.report["cases"][-2:]:
+            for attempt in case["attempts"]:
+                assert all(e["mechanism"] not in ("WM_ACTIVATE", "WM_SETFOCUS") for e in attempt["actual"]["effects"])
 
 
 def text_editor(matrix):
@@ -602,6 +647,7 @@ if __name__ == "__main__":
             "explorer": explorer,
             "notepad": text_editor,
             "notepad-tabs": notepad_tabs,
+            "notepadpp-cold": cold_editor,
             "vscode": text_editor,
             "word": office,
             "excel": office,

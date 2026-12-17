@@ -21,7 +21,7 @@ namespace ComputerUse.Windows
         string current;
         bool persistent, menuPrepared, menuOpen, clipboard, closed;
         DirectedPair recovery;
-        bool submitted, activating, entered, acknowledged, releasing, borrowed, recovered;
+        bool submitted, entered, acknowledged, releasing, borrowed, recovered;
         Failure disconnected;
 
         Dictionary<string, object> Receive(int milliseconds)
@@ -100,7 +100,7 @@ namespace ComputerUse.Windows
             clipboard = persistent = menuPrepared = menuOpen = false;
             var previous = recovery;
             recovery = null;
-            submitted = activating = entered = acknowledged = releasing = borrowed = recovered = false;
+            submitted = entered = acknowledged = releasing = borrowed = recovered = false;
             if (previous != null) previous.CloseRecovery();
         }
         public object Call(Dictionary<string, object> parameters, Request request)
@@ -191,15 +191,11 @@ namespace ComputerUse.Windows
                         writer.WriteLine(Wire.Json(prepared));
                         reply = Receive((int)Math.Max(1, until - Wire.Now));
                     }
-                    if ((op == "press" || op == "prepare") && reply.ContainsKey("entering"))
+                    if (op == "press" && reply.ContainsKey("entering"))
                     {
                         if (Wire.Str(reply, "entering") != current) throw new IOException("unexpected press owner");
-                        if (op == "prepare") activating = true;
-                        else
-                        {
-                            entered = true;
-                            borrowed = Wire.Bool(reply, "borrowed");
-                        }
+                        entered = true;
+                        borrowed = Wire.Bool(reply, "borrowed");
                         reply = Receive((int)Math.Max(1, until - Wire.Now));
                     }
                 }
@@ -250,11 +246,7 @@ namespace ComputerUse.Windows
                     return Wire.Bool(reply, "prepare");
                 }
                 if (clip) return reply["ok"];
-                if (op == "prepare" && recovery.Menu != null)
-                {
-                    menuPrepared = true;
-                    return activating;
-                }
+                if (op == "prepare" && recovery.Menu != null) menuPrepared = true;
                 if (op == "menuItem")
                 {
                     var popup = new IntPtr(Int64.Parse(Wire.Str(reply, "ok")));
@@ -313,7 +305,7 @@ namespace ComputerUse.Windows
                         return;
                     }
                     if (status != 0 && submitted && recovery != null)
-                        recovery.Recover(entered, acknowledged, releasing, borrowed, activating);
+                        recovery.Recover(entered, acknowledged, releasing, borrowed);
                     recovered = current != null;
                 }
                 catch (NativeWindowEnded) { recovered = true; }

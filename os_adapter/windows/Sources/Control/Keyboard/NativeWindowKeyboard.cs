@@ -67,7 +67,7 @@ namespace ComputerUse.Windows
     {
         bool RequiresActivation { get; }
         void Activate(NativeWindowKey key, Request request, Action<string> entering);
-        void Deactivate();
+        void FinishInput();
     }
 
     internal interface INativeWindowKeyboardPair
@@ -341,22 +341,26 @@ namespace ComputerUse.Windows
             var activation = op.VirtualKeyboard || paste != null ? receiver as INativeWindowActivation : null;
             var range = contract.Replacement ? receiver as INativeWindowRangeReplacement : null;
             bool useRange = range != null && range.UsesTextRange;
-            bool activating = false, active = false;
+            bool preparing = false, prepared = false;
             var focus = new List<string>();
             Exception releaseError = null;
             Action<NativeWindowKey> activate = keyToPrepare => {
                 if (activation == null || !activation.RequiresActivation) return;
                 r.Check();
                 op.CheckOwnership();
+                // Reserving the input owner and changing application focus
+                // are independent. Even a reuse or failed preparation can
+                // leave a pair that needs to be closed.
+                preparing = true;
                 activation.Activate(keyToPrepare, r, mechanism => {
-                    r.Check();
-                    op.CheckOwnership();
-                    r.Effect = activating = true;
+                    r.Effect = true;
                     if (focus.Count == 0) preparation.Add("local keyboard receiver");
                     if (mechanism == "LegacyIAccessible.Select") preparation.Add("document editor focus");
                     focus.Add(mechanism);
+                    r.Check();
+                    op.CheckOwnership();
                 });
-                active = true;
+                prepared = true;
                 op.CheckOwnership();
                 receiver.CheckRecipient(r);
             };
@@ -545,27 +549,25 @@ namespace ComputerUse.Windows
             finally
             {
                 // Release the clipboard while the same input owner still
-                // holds its independent backup and local keyboard lease.
+                // holds its independent backup and this call's reservation.
                 if (paste != null) paste.Close(preparation);
-                if (activating)
+                if (preparing)
                 {
-                    // Preserve the actual result of the input if release
-                    // fails. In particular, never retype accepted text.
-                    op.InputRevoked = true;
-                    try { activation.Deactivate(); }
+                    if (focus.Count != 0) op.InputRevoked = true;
+                    try { activation.FinishInput(); }
                     catch (Exception error)
                     {
-                        releaseError = new Failure("execution_unknown", "local focus release: " + error.Message);
+                        releaseError = new Failure("execution_unknown", "document input cleanup: " + error.Message);
                         op.RetireWorker(releaseError.Message);
                     }
                 }
-                if (attempted || stopped is InputTakenOver || activating)
+                if (attempted || stopped is InputTakenOver || preparing)
                     InputProgress.Record(op, result, unitName, planned, completed, pending, stopped ?? releaseError, cleanup == "possible");
                 var effects = new List<object>();
                 for (int i = 0; i < focus.Count; i++)
-                    effects.Add(Wire.Obj("stage", "preparation", "device", "focus",
+                    effects.Add(Wire.Obj("stage", "preparation", "device", focus[i] == "SetWindowPos" ? "application" : "focus",
                                          "transport", focus[i] == "LegacyIAccessible.Select" ? "accessibility" : "process",
-                                         "mechanism", focus[i], "state", i < focus.Count - 1 || active ? "invoked" : "possible"));
+                                         "mechanism", focus[i], "state", i < focus.Count - 1 || prepared ? "invoked" : "possible"));
                 if (paste != null) paste.RecordPublication(effects);
                 if (preparation.Contains("selection"))
                     effects.Add(Wire.Obj("stage", "preparation", "device", "element",
@@ -580,7 +582,7 @@ namespace ComputerUse.Windows
                                                   completed > 0 ? "invoked" : "possible"));
                 if (cleanup != null) effects.Add(Effect("cleanup", "keyboard", key.UpMessage == 0x105 ? "WM_SYSKEYUP" : "WM_KEYUP", cleanup));
                 if (paste != null) paste.RecordRestoration(effects);
-                if (activating) effects.Add(Effect("cleanup", "focus", "local keyboard release", releaseError == null ? "invoked" : "possible"));
+                if (releaseError != null) effects.Add(Effect("cleanup", "keyboard", "document input cleanup", "possible"));
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",
                                             "clipboardRestoration", paste == null ? "notUsed" : paste.Restoration);
             }

@@ -182,11 +182,11 @@ namespace ComputerUse.Windows
                 return new KeyboardOffer { Document = req => () => events.Add(1) };
             }
             if (key == "ctrl+a") return new KeyboardOffer { Document = req => () => { req.Deadline = 0; } };
-            return new KeyboardOffer { Restore = (request, entering, acknowledged) => {
-                entering();
+            return new KeyboardOffer { Restore = (request, trace) => {
+                trace.Enter("WM_SETFOCUS");
                 restores++;
                 if (fail) throw new Failure("execution_unknown", "lost notification reply");
-                acknowledged();
+                trace.Acknowledge();
                 if (mismatch) throw new Failure("input_unavailable", "different recipient");
                 active = true;
                 return this;

@@ -74,6 +74,15 @@ def desktop():
     return [user.GetForegroundWindow(), gui.focus, cursor.x, cursor.y]
 
 
+def background_queue(hwnd, expected_thread=None):
+    thread = user.GetWindowThreadProcessId(wt.HWND(hwnd), None)
+    assert thread and (expected_thread is None or thread == expected_thread)
+    gui = GuiThread(size=ctypes.sizeof(GuiThread))
+    assert user.GetGUIThreadInfo(thread, ctypes.byref(gui))
+    assert not any((gui.capture, gui.menu, gui.move))
+    return gui
+
+
 def window_text(hwnd):
     size = user.SendMessageW(hwnd, 0x000E, 0, 0) + 1
     text = ctypes.create_unicode_buffer(size)
@@ -157,12 +166,12 @@ class Matrix:
             for y in [top + 2, (top + bottom) // 2, bottom - 3]
         ]
 
-        def covered(point):
-            return user.GetAncestor(user.WindowFromPoint(point), 2) == front
+        def covering_window(point):
+            return user.GetAncestor(user.WindowFromPoint(point), 2)
 
         # The editor can have focus while DWM is still bringing its window
         # into view. Start the load only once all target points are covered.
-        wait_until(lambda: all(covered(point) for point in samples))
+        wait_until(lambda: all(covering_window(point) == front for point in samples))
         assert desktop() == baseline, "setup changed the original desktop"
         self.report.update(baseline=baseline, guard=outer, covered=targets, sampledPoints=len(samples))
         stop = threading.Event()
@@ -179,8 +188,10 @@ class Matrix:
                         raise AssertionError((self.phase, foreground_identity(now[0], hwnds), baseline, now))
                     sample = samples[self.samples % len(samples)]
                     self.samples += 1
-                    if not covered(sample):
-                        raise AssertionError((self.phase, "target no longer covered", sample.x, sample.y))
+                    covering = covering_window(sample)
+                    if covering != front:
+                        hit = foreground_identity(covering, hwnds)
+                        raise AssertionError((self.phase, "target no longer covered", sample.x, sample.y, hit))
                     if self.report["quiet"]:
                         stop.wait(0.015)
                         continue
@@ -330,15 +341,22 @@ def wpf(matrix):
                 matrix.call("inactive-shift-tab-conflict", lambda: app.press_key("Tab"), refusal=True)
         # Only the original WPF source knows that Neighbor field was last.
         # The SDK must not choose the first edit or leak the first character.
+        queue = background_queue(initial["hwnd"])
+        matrix.report["beforeTyping"] = [queue.active, queue.focus]
         result = matrix.call(
-            "inactive-typing",
+            "background-typing",
             lambda: app.type_text("AX"),
             lambda: read_json(path, lambda s: s["neighbor"] == "neighborAX" and s["text"] == "one two"),
         )
-        prep, sent = result.impact["attempts"]
-        assert prep["dispatch"] == "notDispatched" and prep["mechanism_family"] == "virtualRuntime"
+        attempts = result.impact["attempts"]
+        if queue.focus:
+            assert queue.focus == initial["hwnd"]
+            (sent,) = attempts
+        else:
+            prep, sent = attempts
+            assert prep["dispatch"] == "notDispatched" and prep["mechanism_family"] == "virtualRuntime"
         assert sent["input_progress"]["accepted_at_least"] == 2
-        assert all(item["actual"]["desktop_changes"]["capture"] == "no" for item in (prep, sent))
+        assert all(item["actual"]["desktop_changes"]["capture"] == "no" for item in attempts)
         matrix.call("different-field", lambda: app.element("Search field").type_text("wrong"), refusal=True)
         neighbor = app.element("Neighbor field")
 
@@ -501,6 +519,10 @@ def wpf_navigation(matrix):
     matrix.start(build_wpf(matrix, "WindowsDirectedForm"), matrix.folder, matrix.title, variant)
     path = matrix.folder / "state"
     initial = read_json(path, lambda s: s["focusA"] and s["caretA"] == 4)
+    # A process launched behind the guard can start with a locally focused
+    # editor. This scenario specifically exercises a real loss of focus.
+    user.SetForegroundWindow(wt.HWND(initial["hwnd"]))
+    wait_until(lambda: desktop()[0] == initial["hwnd"])
     with matrix.cover(initial["hwnd"], initial["sibling"]):
         app = matrix.computer.app(window_title=matrix.title)
         matrix.call("read", lambda: app.read(view="tree"), read=True)
@@ -544,6 +566,37 @@ def wpf_navigation(matrix):
                 assert state["downs"] == state["ups"] == 1
 
             matrix.call("click-covered-field", target.click, clicked)
+
+
+def wpf_peer(matrix):
+    """The active receiver on the same GUI thread belongs to another frame."""
+    matrix.start(build_wpf(matrix, "WindowsDirectedForm"), matrix.folder, matrix.title, "navigate")
+    path = matrix.folder / "state"
+    initial = read_json(path, lambda s: s["focusA"] and s["caretA"] == 4)
+    hwnd, peer = initial["hwnd"], initial["sibling"]
+    thread = user.GetWindowThreadProcessId(wt.HWND(hwnd), None)
+    user.SetForegroundWindow(wt.HWND(hwnd))
+    wait_until(lambda: desktop()[0] == hwnd)
+    app = matrix.computer.app(window_title=matrix.title)
+    app.read(view="tree")
+    with matrix.cover(hwnd, peer):
+        receiver = app if matrix.report["scenario"] == "wpf-peer-app" else app.element("First")
+        # Seed only the sibling. The SDK must recover the original frame.
+        assert not background_queue(hwnd, thread).focus
+        user.SendMessageW(wt.HWND(peer), 6, 1, 0)  # WM_ACTIVATE, WA_ACTIVE
+        gui = background_queue(peer, thread)
+        assert gui.active == gui.focus == peer
+        matrix.report.update(target=hwnd, peer=peer, beforeTyping=[gui.active, gui.focus])
+        for name, text, expected in (("switch", "X", "baseX"), ("reuse", "Y", "baseXY")):
+            matrix.call(name, lambda value=text: receiver.type_text(value))
+            state = read_json(path, lambda s, value=expected: s["a"] == value and s["focusA"])
+            assert state["b"] == "adjacent" and state["other"] == "sibling"
+            gui = background_queue(hwnd, thread)
+            assert gui.active == gui.focus == hwnd
+            case = matrix.report["cases"][-1]
+            case["after"] = state
+            effects = [e["mechanism"] for a in case["attempts"] for e in a["actual"]["effects"]]
+            assert effects.count("WM_SETFOCUS") == int(name == "switch")
 
 
 def wpf_form(matrix):
@@ -705,7 +758,8 @@ def win32(matrix):
         # Some native Edit builds ignore Ctrl+A even when focused. Compare
         # the actual control's response, independently of EM_SETSEL.
         handle = initial["editor"]
-        assert desktop()[:2] == [initial["hwnd"], handle]
+        user.SetForegroundWindow(wt.HWND(initial["hwnd"]))
+        wait_until(lambda: desktop()[:2] == [initial["hwnd"], handle])
         reference = matrix.computer.press_key("ctrl+a")
         assert reference.impact["attempts"][0]["route"] == "global_input"
         wait_until(lambda: desktop()[:2] == [initial["hwnd"], handle])
@@ -1077,9 +1131,13 @@ def wpf_handoff_deadline(matrix):
         assert (matrix.report["dispatch"] == "notDispatched") != after_press
 
 
+def browser_values(hwnd, token):
+    return json.loads(caption(hwnd).split(token + "|", 1)[1].split("|")[0])
+
+
 def browser_hit(matrix, app, hwnd, token, variant):
     def observe():
-        values = json.loads(caption(hwnd).split(token + "|", 1)[1].split("|")[0])
+        values = browser_values(hwnd, token)
         matrix.report["state"] = values
         return values
 
@@ -1091,22 +1149,30 @@ def browser_hit(matrix, app, hwnd, token, variant):
     tid = user.GetWindowThreadProcessId(wt.HWND(hwnd), None)
     assert tid
 
-    def returned():
-        gui = GuiThread(size=ctypes.sizeof(GuiThread))
-        assert user.GetWindowThreadProcessId(wt.HWND(hwnd), None) == tid
-        assert user.GetGUIThreadInfo(tid, ctypes.byref(gui))
-        assert not any((gui.active, gui.focus, gui.capture, gui.menu, gui.move))
+    def check_queue(*, active=True):
+        gui = background_queue(hwnd, tid)
+        assert gui.active == gui.focus and gui.active in (None, hwnd), (gui.active, gui.focus)
+        if active is not None:
+            assert bool(gui.active) == active, (gui.active, active)
+        return int(bool(gui.active))
+
+    def check_click(expected, focus_index=3):
+        # A default action can click without local activation. A pointer
+        # event can establish it. In both cases the document should agree
+        # with its own GUI thread and keep the original receiver.
+        expected[focus_index] = check_queue(active=None)
+        wait_until(lambda: observe() == expected)
 
     if variant == "cold-key":
         # The page established its own edit before occlusion. No SDK
         # tree read or click has populated a document receiver yet.
         assert observe() == [0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
         matrix.call("cold-type", lambda: app.type_text("test搜索"))
-        returned()
-        typed = [0, 1, 1, 0, 6, 6, 1]
+        check_queue()
+        typed = [0, 1, 1, 1, 6, 6, 1]
         wait_until(lambda: observe() == [*typed, 0, 0, 0, 0])
         matrix.call("cold-key", lambda: app.press_key("Return"))
-        returned()
+        check_queue()
         wait_until(lambda: observe() == [*typed, 1, 1, 1, 1])
         return
     if variant.endswith("-replace"):
@@ -1124,16 +1190,16 @@ def browser_hit(matrix, app, hwnd, token, variant):
                 assert matrix.report["interrupted"]["progress"]["accepted_at_least"] == 0
             else:
                 raise AssertionError("replacement continued after the editor changed its own selection")
-            returned()
+            check_queue()
             time.sleep(0.5)
-            assert observe() == [1, 1, 0, 0, 0, 0, 0, 0, 1, 0]
+            assert observe() == [1, 1, 1, 0, 0, 0, 0, 0, 1, 0]
             return
         for name, text, state in (
-            ("replace", "替换ok", [2, 1, 0, 4, 0, 4, 0, 0, 0, 0]),
-            ("clear", "", [0, 1, 0, 4, 1, 5, 1, 1, 0, 0]),
+            ("replace", "替换ok", [2, 1, 1, 4, 0, 4, 0, 0, 0, 0]),
+            ("clear", "", [0, 1, 1, 4, 1, 5, 1, 1, 0, 0]),
         ):
             matrix.call(name, lambda t=text: field.type_text(t, replace=True))
-            returned()
+            check_queue()
             wait_until(lambda expected=state: observe() == expected)
             entry = matrix.report["cases"][-1]
             entry["after"] = observe()
@@ -1151,9 +1217,9 @@ def browser_hit(matrix, app, hwnd, token, variant):
             matrix.report["cancelledPaste"] = {"code": error.code, "effect": error.effect, "detail": error.detail}
         else:
             matrix.report["cancelledPaste"] = {"status": result.status}
-        returned()
+        check_queue()
         assert user.CountClipboardFormats() == formats
-        wait_until(lambda: observe() == [1, 0, 0, 1, 1, 1, 0, 0])
+        wait_until(lambda: observe() == [1, 0, 0, 1, 1, 1, 1, 0])
         receipt = matrix.report["cancelledPaste"]
         assert receipt.get("code") == "execution_unknown" and receipt.get("effect") != "none", receipt
         return
@@ -1166,13 +1232,13 @@ def browser_hit(matrix, app, hwnd, token, variant):
             field = app.element("Search field")
             for n, receiver in enumerate((field, app), 1):
                 result = matrix.call(f"occupied-{n}", lambda target=receiver: target.paste("粘贴🐟"))
-                returned()
+                check_queue()
                 actual = result.impact["attempts"][-1]["actual"]
                 assert actual["clipboard_restoration"] == "restored"
                 if clip:
                     clip.verify()
                 assert user.CountClipboardFormats() > 0
-                wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 0, 0])
+                wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 1, 0])
                 matrix.report["cases"][-1].update(after=observe(), seeded=seeded)
         return
     if variant == "paste":
@@ -1182,11 +1248,11 @@ def browser_hit(matrix, app, hwnd, token, variant):
         for n, receiver in enumerate((field, app), start=1):
             assert user.CountClipboardFormats() == 0
             result = matrix.call(f"paste-{n}", lambda target=receiver: target.paste("粘贴🐟"))
-            returned()
+            check_queue()
             assert user.CountClipboardFormats() == 0
             actual = result.impact["attempts"][-1]["actual"]
             assert actual["clipboard_restoration"] == "restored", actual
-            wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 0, 0])
+            wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 1, 0])
             matrix.report["cases"][-1]["after"] = observe()
         # An explicit chord uses the current clipboard, with no publication.
         current = ClipboardFixture(front, matrix.folder)
@@ -1195,28 +1261,28 @@ def browser_hit(matrix, app, hwnd, token, variant):
             sequence = user.GetClipboardSequenceNumber()
             for n, receiver in enumerate((field, app), start=3):
                 matrix.call(f"shortcut-{n}", lambda target=receiver: target.press_key("ctrl+v"))
-                returned()
+                check_queue()
                 current.verify()
                 assert user.GetClipboardSequenceNumber() == sequence
-                wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 0, 0])
+                wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 1, 0])
                 matrix.report["cases"][-1]["after"] = observe()
         return
     if variant == "rich-click":
         field = app.element("Search field")
         initial = [0, 1, 0, 0, 0, 0, 0, 0]
         assert observe() == initial
-        matrix.call("point", lambda: app.click(at=at), lambda: wait_until(lambda: observe() == [1, *initial[1:-1], 1]))
-        returned()
-        matrix.call("element", field.click, lambda: wait_until(lambda: observe() == [1, *initial[1:-1], 2]))
-        returned()
+        matrix.call("point", lambda: app.click(at=at))
+        check_click([1, *initial[1:-1], 1], 2)
+        matrix.call("element", field.click)
+        check_click([1, *initial[1:-1], 2], 2)
         matrix.call("edit", lambda: app.type_text("test搜索"))
-        returned()
-        expected = [1, 1, 0, 6, 6, 0, 1, 2]
+        check_queue()
+        expected = [1, 1, 1, 6, 6, 0, 1, 2]
         wait_until(lambda: observe() == expected)
         # The default action cannot place a caret in a nonempty region.
         # The raw click route can still deliver the requested position.
         matrix.call("nonempty", lambda: app.click(at=at))
-        returned()
+        check_queue()
         wait_until(lambda: observe() == [*expected[:-1], 3])
         return
     if variant in ("rich", "rich-switch"):
@@ -1225,7 +1291,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
         assert observe() == [0, 1, 0, 0, 0, 0, 0, 0]
         field = app.element("Search field")
         matrix.call("plain-group", lambda: app.element("Plain group").type_text("wrong"), refusal=True)
-        returned()
+        check_queue(active=False)
         if variant == "rich-switch":
             try:
                 field.type_text("test搜索")
@@ -1236,40 +1302,40 @@ def browser_hit(matrix, app, hwnd, token, variant):
                 assert progress["stop_reason"] == ("observation" if error.code == "execution_unknown" else "recipientChanged")
             else:
                 raise AssertionError("delivery continued after the editor changed")
-            returned()
+            check_queue()
             time.sleep(0.5)
-            assert observe() == [0, 1, 0, 1, 1, 0, 0, 0]
+            assert observe() == [0, 1, 1, 1, 1, 0, 0, 0]
             assert matrix.report["switch"]["effect"] == "partial"
             return
         matrix.call("first", lambda: field.type_text("test"))
-        returned()
-        wait_until(lambda: observe() == [1, 1, 0, 4, 4, 0, 0, 0])
+        check_queue()
+        wait_until(lambda: observe() == [1, 1, 1, 4, 4, 0, 0, 0])
         matrix.call("rest", lambda: app.type_text("搜索"))
-        returned()
-        wait_until(lambda: observe() == [1, 1, 0, 6, 6, 0, 1, 0])
+        check_queue()
+        wait_until(lambda: observe() == [1, 1, 1, 6, 6, 0, 1, 0])
         return
     if variant == "progress":
         field = app.element("Search field")
         matrix.call("one", lambda: field.type_text("x"))
-        returned()
+        check_queue()
         wait_until(lambda: observe()[5:8] == ["x", 1, 1])
         matrix.call("select", lambda: field.press_key("ctrl+a"))
-        returned()
+        check_queue()
         wait_until(lambda: observe()[5:8] == ["x", 0, 1])
         # Replacing x with x does not increase the length. A filtered
         # character can leave both the text and the caret unchanged.
         for action, text, expected, filtered in (("equal", "xy", "xy", 0), ("filter", "!z", "xyz", 1)):
             matrix.call(action, lambda t=text: field.type_text(t))
-            returned()
+            check_queue()
             wait_until(lambda e=expected: observe()[5:8] == [e, len(e), len(e)])
-            assert observe()[9:] == [1, 0, 1, filtered, 0] and observe()[4] == 0
+            assert observe()[9:] == [1, 1, 1, filtered, 0] and observe()[4] == 0
             matrix.report["cases"][-1]["after"] = observe()
         return
     if variant == "keys":
         field = app.element("Search field")
         matrix.call("start", lambda: field.type_text("one two"))
-        returned()
-        wait_until(lambda: observe() == [0, 0, None, None, 0, "one two", 7, 7, 0, 1, 0, 1])
+        check_queue()
+        wait_until(lambda: observe() == [0, 0, None, None, 0, "one two", 7, 7, 0, 1, 1, 1])
         # Check trusted Down/Up pairs, real modifier flags, selection,
         # history, default action, untouched sibling and final focus.
         actions = [
@@ -1287,7 +1353,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
         for n, (key, code, modifiers, text, start, end) in enumerate(actions, 1):
             receiver = app if n % 2 else field
             pair = [code, modifiers]
-            expected = [n, n, pair, pair, 0, text, start, end, int(n >= 9), 1, 0, int(key != "Tab")]
+            expected = [n, n, pair, pair, 0, text, start, end, int(n >= 9), 1, 1, int(key != "Tab")]
             # With the quiet foreground fixture, hold a real modifier
             # different from the requested one. Check both edges and
             # selection (Ctrl+Left would move a word instead of one char).
@@ -1296,7 +1362,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
                 held = 0x11 if n < 3 else 0x10 if n <= 5 else 0x12
             with foreground_modifier(matrix, held) if held is not None else nullcontext():
                 matrix.call(key, lambda k=key, t=receiver: t.press_key(k))
-                returned()
+                check_queue()
                 wait_until(lambda e=expected: observe() == e)
                 matrix.report["cases"][-1].update(events=observe(), held=held)
         return
@@ -1306,8 +1372,8 @@ def browser_hit(matrix, app, hwnd, token, variant):
     if variant in ("field", "same", "redirect", "stale", "switch", "slow-switch", "app-switch"):
         field = app.element("Untouched" if variant == "stale" else "Search field")
         if variant in ("stale", "app-switch"):
-            matrix.call("point", lambda: app.click(at=at), lambda: wait_until(lambda: observe() == [1, 1, 1, 0, *blank]))
-            returned()
+            matrix.call("point", lambda: app.click(at=at))
+            check_click([1, 1, 1, 0, *blank])
         if variant in ("switch", "slow-switch", "app-switch"):
             receiver = app if variant == "app-switch" else field
             try:
@@ -1319,9 +1385,9 @@ def browser_hit(matrix, app, hwnd, token, variant):
                 assert progress["stop_reason"] == ("observation" if error.code == "execution_unknown" else "recipientChanged")
             else:
                 matrix.report["switch"] = {"status": receipt.status}
-            returned()
+            check_queue()
             time.sleep(0.5)
-            assert observe() == [int(receiver is app), 0, 1, 0, 1, 1, 0, 0, 0, 0, 0], matrix.report["switch"]
+            assert observe() == [int(receiver is app), 0, 1, 1, 1, 1, 0, 0, 0, 0, 0], matrix.report["switch"]
             assert matrix.report["switch"]["effect"] == "partial"
             return
         if variant in ("redirect", "stale"):
@@ -1338,39 +1404,98 @@ def browser_hit(matrix, app, hwnd, token, variant):
                     assert error.code == "input_unavailable"
                 else:
                     raise AssertionError(f"input against a redirected editor: {receipt.status}")
-                returned()
+                check_queue()
                 time.sleep(0.25)
                 expected = int(variant == "stale")
-                assert observe() == [expected, expected, 1, 0, *blank]
+                assert observe() == [expected, expected, 1, 1, *blank]
             return
         matrix.call("field", lambda: field.type_text("test搜索"))
-        returned()
-        typed = [0, 1, 1, 0, 6, 6, 1]
+        check_queue()
+        typed = [0, 1, 1, 1, 6, 6, 1]
         wait_until(lambda: observe() == [*typed, 0, 0, 0, 0])
         matrix.call("field-key", lambda: field.press_key("Return"))
-        returned()
+        check_queue()
         wait_until(lambda: observe() == [*typed, 1, 1, 1, 1])
         return
     if variant == "raw":
         matrix.call("forced", lambda: app.click(at=at, force_pointer=True))
-        wait_until(lambda: observe() == [1, 1, 1, 0, *blank])
-        returned()
+        wait_until(lambda: observe() == [1, 1, 1, 1, *blank])
+        check_queue()
         return
-    matrix.call("point", lambda: app.click(at=at), lambda: wait_until(lambda: observe() == [1, 1, 1, 0, *blank]))
-    matrix.call(
-        "element", app.element("Search field").click, lambda: wait_until(lambda: observe() == [2, 1, 1, 0, *blank])
-    )
-    returned()
+    matrix.call("point", lambda: app.click(at=at))
+    check_click([1, 1, 1, 0, *blank])
+    matrix.call("element", app.element("Search field").click)
+    check_click([2, 1, 1, 0, *blank])
     # A cached native frame may acknowledge every WM_CHAR without a DOM
     # input. Check the original edit, the neighbour, return key pair and
     # the document's own focus independently of the native queue.
-    typed = [2, 1, 1, 0, 6, 6, 1]
-    matrix.call("inactive-document", lambda: app.type_text("test搜索"))
-    returned()
+    typed = [2, 1, 1, 1, 6, 6, 1]
+    matrix.call("retained-document", lambda: app.type_text("test搜索"))
+    check_queue()
     wait_until(lambda: observe() == [*typed, 0, 0, 0, 0])
     matrix.call("enter", lambda: app.press_key("Return"))
-    returned()
+    check_queue()
     wait_until(lambda: observe() == [*typed, 1, 1, 1, 1])
+
+
+def wait_for_search_field(matrix, hwnd, token):
+    # The document can have focus before the browser processes autofocus.
+    # Opening the peer at that point can leave the first page focused on
+    # the body. Establish the intended App receiver before covering it.
+    def ready():
+        state = browser_values(hwnd, token)
+        if desktop()[0] != hwnd or not state[2] or not state[7]:
+            return False
+        matrix.report.setdefault("initialFields", []).append(state)
+        return True
+
+    wait_until(ready)
+
+
+def browser_peers(matrix, exe, profile, page, hwnd, token):
+    """Two independent documents on the same GUI thread must not share a receiver."""
+    peer_token = token + "B"
+    matrix.start(exe, "--user-data-dir=" + str(profile), "--new-window", "--app=" + page + "#" + peer_token)
+    wait_until(lambda: locate_window(lambda title: peer_token + "|" in title))
+    peer = locate_window(lambda title: peer_token + "|" in title)
+    pid = window_pid(hwnd)
+    thread = user.GetWindowThreadProcessId(wt.HWND(hwnd), None)
+    assert peer and peer != hwnd and window_pid(peer) == pid
+    assert thread and user.GetWindowThreadProcessId(wt.HWND(peer), None) == thread
+    matrix.report.update(targets=[hwnd, peer], thread=thread)
+
+    def close_peer():
+        if window_pid(peer) == pid and peer_token + "|" in caption(peer):
+            user.PostMessageW(wt.HWND(peer), 0x10, 0, 0)
+
+    matrix.stack.callback(close_peer)
+    user.SetForegroundWindow(wt.HWND(peer))
+    wait_for_search_field(matrix, peer, peer_token)
+    wait_until(lambda: not browser_values(hwnd, token)[2])
+    first, second = (matrix.computer.app(window_title=caption(h)) for h in (hwnd, peer))
+    first.read(view="image")
+    second.read(view="image")
+    with matrix.cover(hwnd, peer):
+        for name, receiver, frame, char, expected in (
+            ("first", first, hwnd, "a", ["a", ""]),
+            ("second", second, peer, "b", ["a", "b"]),
+            ("first-element", first.element("Search field"), hwnd, "c", ["ac", "b"]),
+            ("second-element", second.element("Search field"), peer, "d", ["ac", "bd"]),
+        ):
+            matrix.call(name, lambda target=receiver, text=char: target.type_text(text))
+
+            def matched(values=expected, target=frame):
+                fields = [browser_values(hwnd, token), browser_values(peer, peer_token)]
+                pair = [field[3] for field in fields]
+                matrix.report["cases"][-1]["fields"] = fields
+                matrix.report["cases"][-1]["values"] = pair
+                current = fields[0 if target == hwnd else 1]
+                return pair == values and current[2] == current[7] == 1
+
+            wait_until(matched)
+            gui = background_queue(frame, thread)
+            matrix.report["cases"][-1]["receiver"] = [gui.active, gui.focus]
+            assert gui.active == gui.focus == frame
 
 
 def browser(matrix):
@@ -1386,6 +1511,31 @@ def browser(matrix):
     query = {"tab": "hit", "raw": "hit", "occupied": "paste", "app-switch": "slow-switch"}.get(variant, variant)
     page = FORM.resolve().as_uri() + ("?" + query if query else "?repeat" if repeat > 1 else "")
     token = matrix.title.replace(" ", "")
+    if variant in ("continuity", "peers"):
+        fixture = matrix.folder / "continuity.html"
+        fixture.write_text(
+            """<!doctype html><input autofocus aria-label="Search field"><script>
+            const field = document.querySelector('input');
+            let focus = 0, blur = 0, open = false, selected = false, commits = 0;
+            function publish() {
+                const state = [focus, blur, +document.hasFocus(), field.value, +open, +selected, commits,
+                               +(document.activeElement === field)];
+                document.title = location.hash.slice(1) + '|' + JSON.stringify(state) + '|';
+            }
+            window.onfocus = () => { focus++; publish(); };
+            window.onblur = () => { blur++; open = selected = false; publish(); };
+            field.onfocus = field.onblur = publish;
+            field.oninput = () => { open = true; publish(); };
+            field.onkeydown = e => {
+                if (e.key === 'ArrowDown') selected = open;
+                if (e.key === 'Enter' && selected) commits++;
+                publish();
+            };
+            publish();
+            </script>""",
+            encoding="utf-8",
+        )
+        page = fixture.resolve().as_uri()
     if variant == "chord":
         # An application can consume Ctrl+V outside an editor. Never
         # inspect the clipboard or let the browser perform a paste.
@@ -1466,6 +1616,17 @@ def browser(matrix):
     def state():
         return form_state(caption(hwnd), token)
 
+    # Establish a genuine transition to the foreground guard. A browser
+    # launched behind another app may initially report document.hasFocus()
+    # even though its top-level window never received foreground input.
+    user.SetForegroundWindow(wt.HWND(hwnd))
+    wait_until(lambda: desktop()[0] == hwnd)
+
+    if variant in ("continuity", "peers"):
+        wait_for_search_field(matrix, hwnd, token)
+        if variant == "peers":
+            return browser_peers(matrix, exe, profile, page, hwnd, token)
+
     if cold:
         # Start with an already occluded tab. No accessibility query,
         # app binding or SDK screenshot while the page was in front.
@@ -1479,6 +1640,38 @@ def browser(matrix):
     app = matrix.computer.app(window_title=initial)
     app.read(view="image")
     with matrix.cover(hwnd):
+        if variant == "continuity":
+            wait_until(lambda: browser_values(hwnd, token)[2] == 0)
+            before = matrix.report["before"] = browser_values(hwnd, token)
+            focus, blur = before[:2]
+            matrix.call("open", lambda: app.type_text("a"))
+            matrix.call("read", lambda: app.read(view="image"), read=True)
+            matrix.computer.close()
+            wait_until(lambda: browser_values(hwnd, token)[3] == "a")
+            matrix.report["closed"] = browser_values(hwnd, token)
+            # A new client must rebind the document, without losing the popup
+            # or reporting a new activation on every call.
+            with Computer() as client:
+                resumed = client.app(window_title=caption(hwnd))
+                matrix.call("read-again", lambda: resumed.read(view="image"), read=True)
+                matrix.call("select", lambda: resumed.press_key("Down"))
+                matrix.call("accept", lambda: resumed.element("Search field").press_key("Return"))
+
+            def committed():
+                after = matrix.report["after"] = browser_values(hwnd, token)
+                return after == [focus + 1, blur, 1, "a", 1, 1, 1, 1]
+
+            wait_until(committed)
+            assert matrix.report["closed"] == [focus + 1, blur, 1, "a", 1, 0, 0, 1]
+            mechanisms = [
+                effect["mechanism"]
+                for case in matrix.report["cases"]
+                for attempt in case.get("attempts", [])
+                for effect in attempt["actual"]["effects"]
+            ]
+            assert mechanisms.count("WM_ACTIVATE") == 1 and "local keyboard release" not in mechanisms, mechanisms
+            assert "LegacyIAccessible.Select" not in mechanisms, mechanisms
+            return
         if variant == "custom":
             matrix.call("custom-receiver", lambda: app.type_text("xy"))
             wait_until(lambda: token + "|xy" in caption(hwnd))
@@ -1586,6 +1779,9 @@ def activation(matrix):
         wait_until(lambda path=path: path.exists() and len(path.read_text().split()) == 4)
     original, editor, _, _ = map(int, (matrix.folder / "front").read_text().split())
     target, _, x, y = map(int, (matrix.folder / "back").read_text().split())
+    # The fixture can be locally active while some other process owns
+    # the foreground. Establish the promised baseline before measuring.
+    user.SetForegroundWindow(wt.HWND(original))
     wait_until(lambda: desktop()[:2] == [original, editor])
     baseline = desktop()
     assert user.GetAncestor(user.WindowFromPoint(wt.POINT(x, y)), 2) == original
@@ -1640,6 +1836,8 @@ SCENARIOS = {
     "wpf-move-app": wpf_navigation,
     "wpf-move-element": wpf_navigation,
     "wpf-move-tab": wpf_navigation,
+    "wpf-peer-app": wpf_peer,
+    "wpf-peer-element": wpf_peer,
     "wpf-app": wpf_form,
     "wpf-element": wpf_form,
     "wpf-replace": wpf_form,
@@ -1647,6 +1845,10 @@ SCENARIOS = {
     "qt": qt,
     "chrome": browser,
     "edge": browser,
+    "chrome-continuity": browser,
+    "edge-continuity": browser,
+    "chrome-peers": browser,
+    "edge-peers": browser,
     "chrome-hit": browser,
     "edge-hit": browser,
     "chrome-keys": browser,

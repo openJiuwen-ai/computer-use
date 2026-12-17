@@ -80,19 +80,19 @@ namespace ComputerUse.Windows
 
                 // Give the source a chance to restore its logical receiver
                 // for any key, including plain Return and function keys.
-                if (!InactiveThread(handle, false) ||
+                if (!DirectedActivation.NeedsFocus(handle) ||
                     node == null && LocalTextBox(window, false, r) == null) return null;
                 if (key == "Tab") RequirePlainQueueKey();
-                return new KeyboardOffer { Restore = (request, entering, acknowledged) => {
+                return new KeyboardOffer { Restore = (request, trace) => {
                     NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, request), request);
                     NativeInputAccess.RequireWindow(handle);
-                    if (!Native.WpfSource(handle) || !InactiveThread(handle, false))
-                        throw new Failure("input_unavailable", "the inactive WPF source changed before preparation");
+                    if (!Native.WpfSource(handle) || !DirectedActivation.NeedsFocus(handle))
+                        throw new Failure("input_unavailable", "the WPF source changed before local focus preparation");
                     if (key == "Tab") RequirePlainQueueKey();
                     // A local focus notification lets HwndKeyboardInputProvider
                     // restore its own logical element. No SetFocus, desktop
                     // activation, simulated Tab or content in this step.
-                    NotifySource(handle, request, entering, acknowledged);
+                    NotifySource(handle, request, trace);
                     var editor = LocalTextBox(window, true, request);
                     if (editor == null || NativeWindowKeyboardFocus.Resolve(handle) != handle ||
                         node != null && NativeReadStore.Runtime(editor) != node.Runtime)

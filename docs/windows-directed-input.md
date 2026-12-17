@@ -36,7 +36,7 @@ Python transport ── begin 能力协商 ── Windows 常驻驱动（本次�
 1. [传输层](../computer_use_engine/native/transport.py)只为 Windows 窗口定向写操作协商 `virtualInput="v1"`。`nativeVirtualInputV1` 对应文字、替换和按键。`nativeDirectedInputV1` 覆盖定向点击、滚动、粘贴、菜单、一次性和分段拖动。驱动必须回显本次协商结果。旧驱动仍使用它支持的合同。桌面点、全局输入和查询不借用此能力。
 2. [NativeRuntime](../os_adapter/windows/Sources/Runtime/NativeRuntime.cs) 在解析操作前开始观察前台归属。原应用、原窗口和元素的身份与实时几何、焦点、捕获分开维护。历史接收者只用于补充空缺，不能压过新出现的有效焦点。局部路线不适用时仍可评估同一次调用内其他合格路线。
 3. [NativeIsolatedRuntime](../os_adapter/windows/Sources/Runtime/NativeIsolatedRuntime.cs) 校验工作进程提交的窗口与常驻驱动保存的身份。各进程独立追踪窗口代次，不跨进程比较局部计数。分段拖动由原连接持有，不能换连接继续使用。读取进程可以在已交付图像后要求更换。驱动先保存窗口和截图绑定，核实旧进程退出，再按需创建新进程。
-4. 对需要配对的动作，[DirectedInputChannel](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputChannel.cs) 按需启动同一驱动可执行文件的输入进程。默认输入进程是常驻驱动的子进程。若上层程序已提供独立输入进程，则通过本地专用管道连接它。两者使用同一套输入命令和交还逻辑。[DirectedInputHost](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputHost.cs) 负责唯一一份活动配对。UIA 工作进程退出时，输入进程仍能处理取消。普通控件动作及文本不要求创建鼠标配对。[文档焦点](../os_adapter/windows/Sources/Control/Directed/DirectedActivation.cs)、[临时剪贴板](../os_adapter/windows/Sources/Control/Directed/DirectedClipboard.cs)和[原生菜单](../os_adapter/windows/Sources/Control/Directed/DirectedMenu.cs)也由独立进程持有结束与清理责任。
+4. 对需要配对的动作，[DirectedInputChannel](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputChannel.cs) 按需启动同一驱动可执行文件的输入进程。默认输入进程是常驻驱动的子进程。若上层程序已提供独立输入进程，则通过本地专用管道连接它。两者使用同一套输入命令和交还逻辑。[DirectedInputHost](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputHost.cs) 负责唯一一份活动配对。UIA 工作进程退出时，输入进程仍能处理取消。普通控件动作及文本不要求创建鼠标配对。输入进程按需建立[窗口局部激活](../os_adapter/windows/Sources/Control/Directed/DirectedActivation.cs)，每次操作结束即释放本次的输入预留，默认保留窗口的局部激活状态。[临时剪贴板](../os_adapter/windows/Sources/Control/Directed/DirectedClipboard.cs)和[原生菜单](../os_adapter/windows/Sources/Control/Directed/DirectedMenu.cs)也由独立进程持有结束与清理责任。
 5. [DirectedPair](../os_adapter/windows/Sources/Control/Directed/DirectedPair.cs) 区分预留、可选准备、按下、移动、松开或取消。预留不发送输入。准备可能改变局部焦点或悬停。进入按下前向常驻驱动交接清理所需的最少信息。只有已绑定的目标可以收消息。松开是否送达无法确定时不会重放。
 6. SDK 分开返回准备、派发、已确认进度、清理和桌面影响。用户可以继续观察目标，判断是否真的点中、改字或滚动。[回执与使用方式](mcp.md#后台输入与回执)给出了字段的含义。
 
@@ -164,7 +164,18 @@ stateDiagram-v2
 
 在部分非前台 WPF 窗口，先取得局部捕获，分别从关联线程和目标线程验证捕获拥有者，再从同一接收窗口的相邻像素发一次无按键移动，最后在请求点按下或滚动。这个移动会改变悬停，回执用 `localMouseEntry` 记录准备。控件由应用命中，SDK 不调用 WPF 控件的事件分发函数。[SetCapture 文档](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcapture) 的保证范围是当前线程的窗口，关联队列下的跨线程行为只在通过实测和本次双向检查时使用。[WPF 的鼠标输入处理](https://github.com/dotnet/wpf/blob/v8.0.34/src/Microsoft.DotNet.Wpf/src/PresentationCore/System/Windows/InterOp/HwndMouseInputProvider.cs#L1170-L1254) 可帮助理解捕获与坐标的影响，不代表所有目标使用同一版本。
 
-部分 Chromium 表面会在原始鼠标按下后自行激活窗口。后台优先使用已核实的主动作。可见按钮须与目标点和控件身份一致。空编辑框在排除密码框、复核空值、[命中对象](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-acchittest)和身份后可使用 [MSAA 默认动作](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-accdodefaultaction)。已有文字时点击位置会影响插入点，不能用任意默认动作代替。要求原始指针或无法使用等价主动作时，按当前客户区和接收窗口派发。若原先失活的文档队列在点击中建立了局部焦点，驱动在确认仍归本次操作后交还。应用仍可能自行置前或忽略消息，需检查回执和实际结果。
+部分 Chromium 表面会在原始鼠标按下后自行激活窗口。后台优先使用已核实的主动作。可见按钮须与目标点和控件身份一致。空编辑框在排除密码框、复核空值、[命中对象](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-acchittest)和身份后可使用 [MSAA 默认动作](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-accdodefaultaction)。已有文字时点击位置会影响插入点，不能用任意默认动作代替。要求原始指针或无法使用等价主动作时，按当前客户区和接收窗口派发。若点击为文档建立了局部焦点，后续输入可以复用，结束点击时仍须释放按键和捕获。应用仍可能自行置前或忽略消息，需检查回执和实际结果。
+
+### 窗口局部激活
+
+Windows 的[系统前台](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getforegroundwindow)和[特定 GUI 线程的活动窗口、焦点与捕获](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)分别观测。后台窗口可以在自己的线程中保持活动。读取、等待和不需要焦点的控件操作不会为此预先发送激活通知。
+
+- 文档输入和原生菜单按需准备。操作前核对原窗口实例、进程、窗口代次、线程及当前队列。此前的点击或其他调用已经使目标具备合适的局部焦点时，直接复用。若同一后台线程的另一个窗口处于活动状态，向本次指定的窗口准备并复核接收者。不能把前一个窗口当成本次的键盘目标。
+- WPF 和具有 Scintilla 子视图的编辑器只在原窗口缺少接收者时尝试恢复局部焦点。同一进程、同一 GUI 线程中属于另一窗口的焦点不妨碍原窗口恢复。宿主可能响应 `WM_SETFOCUS` 却没有选中编辑器。当接收者仍然缺失且原视图与文档仍然有效时，驱动允许宿主通过一次局部激活选择子视图。必须复核实际焦点、编辑器自身的焦点状态和文档标识。不会按视图数量猜测目标。
+- 需要激活时向指定窗口发送一次 [WM_ACTIVATE](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-activate)，随后核对本路操作所需的局部接收者。准备通知本身不传入字符。回执记录每次实际尝试的准备动作。用户切回窗口或发生新的前台操作时，原调用的接管检测和清理规则继续生效。
+- 活动窗口、桌面前台和窗口层级可能分别变化。某些窗口处理激活通知时会自行抬高层级。在确认目标越过了原来位于其上方的窗口、双方仍为原来的普通窗口且操作仍归 SDK 时，驱动只用 [SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) 将目标降回该窗口下方，保留位置、大小、前台和所有者顺序。回执在准备阶段记录这次调用，并通过 `desktop_changes.target_order` 报告已观察到的层级变化。纠正在通知之后发生，无法保证首帧不可见。
+- 激活状态由应用和 Windows 维护。两次输入之间无需关联线程、常驻计时器或缓存编辑器。后续调用包括新客户端都重新检查当下状态。正常结束、取消、断连或 SDK 退出，默认不发送失活、清空焦点或切换到隐藏窗口的指令。成对释放、捕获、修饰键、菜单循环和临时剪贴板仍按各自的归属处理。
+- 保持局部激活可能让建议列表、快速打开框和未提交编辑延续。需要确定、取消或保存时，应执行相应业务动作并检查结果。后台输入仍按原有规则选择路线，只有显式调用 Computer 的全局输入方法才使用全局事件。
 
 ### 文档内的输入和替换
 
@@ -172,11 +183,11 @@ stateDiagram-v2
 
 **第一次读取时窗口已被完全遮住。** [Chromium 的遮挡处理](https://github.com/chromium/chromium/blob/main/content/browser/renderer_host/render_widget_host_view_aura.cc#L816-L865)可能将网页的提供程序窗口转到隐藏父窗口。枚举顶层窗口的子 HWND 因此会遗漏当前网页。[驱动](../os_adapter/windows/Sources/Objects/NativeAccessibleReference.cs)先在原框架内查询 UIA 文档。仅在文档内容尚未出现时才对原框架客户区发起只读 MSAA 命中查询，并在原预算内短暂等待提供程序发布结构。查询本身即使报告 COM 错误，后续结构仍可能更新。查询结果不绑定目标，也不触发点击。最终输入仍要逐项核实文档、接收者和动作。已有文档不重复请求中心点，避免替换提供程序刚计算的命中结果。单独的不可用网页不会阻止读取外框、工具栏或窗口图像。
 
-1. 在非前台且没有本地活跃窗口、焦点或捕获的目标队列上建立短暂的局部接收状态。Element 在保留的对象上请求焦点并核对文档分支、UIA 焦点和 MSAA 接收者。App 优先绑定当前编辑器。自定义编辑器可能没有标准文本角色，此时保留可取得的焦点对象和原窗口局部焦点，仍向原窗口发送字符。明确只读、失焦或失效的控件不能继续接收正文。
+1. 每次按当前窗口、GUI 线程和文档重新解析接收者。Element 先核对原对象是否已经处于文档的实际焦点分支。需要时才请求该对象的焦点，随后核对 UIA 焦点和 MSAA 接收者。App 使用当前编辑器。自定义编辑器可能没有标准文本角色，此时保留可取得的焦点对象和原窗口局部焦点，仍向原窗口发送字符。明确只读、失焦或失效的控件不能继续接收正文。
 2. 在可能改写文字的每个 Unicode 标量之间复核接收者。目标的窗口过程可能先于网页处理程序返回。[Chromium 的命中查询](https://github.com/chromium/chromium/blob/main/ui/accessibility/platform/browser_accessibility_manager.cc#L1914-L1959)可以先返回缓存对象，再异步计算命中结果。驱动请求提供程序更新，观察长度或选区变化。过滤字符等静默编辑可以利用[同一文档内的只读查询](../os_adapter/windows/Sources/Control/NativeDocumentRefresh.cs)观察提供程序是否继续处理请求。查询点不参与选定输入目标，不向应用发送附加鼠标事件。这项观察有实现依赖，不能证明网页业务逻辑已经完成。 若在有界等待后仍未观察到进度，重新核对原接收者及操作归属，继续投递余下文字。若已切换到另一输入框，保留已发进度并停止。
 3. 对有独立可写范围的编辑器，整段替换只选择该编辑器的 [DocumentRange](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextpattern-get_documentrange)，复核焦点、选区和当前端点。页面可能先公布完整选区，再在 `selectionchange` 回调内切换编辑器。驱动须观察提供程序继续处理查询，重新确认同一完整选区后才发送首字符或 Delete。实测选区末端可能越过同一文字节点的空边界。[CompareEndpoints](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-compareendpoints) 的返回值只表示顺序。仅在额外范围仍属于原编辑器，且确认没有文字和嵌入对象时允许这个尾部。禁止凭长度相等断定全选。清空使用已配对的 Delete，回执可包含两个 `keyEvent`。原生 Edit 的 `WM_CLEAR` 仍以一个命令记录。
 4. 已经派发的前缀不会重发。接收者改变、用户接管、消息回执丢失等中断原因分别记录。字符数未变本身不会中断输入。发送成功仅表示完成派发，应用可能过滤、替换或忽略字符。
-5. 完成或中断后仅清理能确认属于这次调用的局部接收状态。用户接管后的焦点优先。不能恢复已经改变的网页内部选区、撤销栈或业务数据。
+5. 完成或中断后释放本次输入占用，保留应用自己形成的编辑状态。用户接管后的焦点优先。不能恢复已经改变的网页内部选区、撤销栈或业务数据。
 
 ### 原生窗口菜单
 
@@ -286,6 +297,8 @@ uv run python tests/manual/windows_background_matrix.py results/wpf-chords wpf-c
 uv run python tests/manual/windows_background_matrix.py results/edge-chord edge-chord
 uv run python tests/manual/windows_background_click.py results/shortcuts --scenario shortcuts
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-app wpf-move-app
+uv run python tests/manual/windows_background_matrix.py results/wpf-peer-app wpf-peer-app
+uv run python tests/manual/windows_background_matrix.py results/wpf-peer-element wpf-peer-element
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-element wpf-move-element
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-tab wpf-move-tab --quiet
 uv run python tests/manual/windows_background_matrix.py results/wpf-entry-press wpf-entry-press --quiet
@@ -309,6 +322,10 @@ uv run python tests/manual/windows_background_matrix.py results/chrome-cold-key 
 uv run python tests/manual/windows_background_matrix.py results/chrome-redirect-replace chrome-redirect-replace
 uv run python tests/manual/windows_background_matrix.py results/edge-shrink-replace edge-shrink-replace
 uv run python tests/manual/windows_background_matrix.py results/edge-keys edge-keys --quiet
+uv run python tests/manual/windows_background_matrix.py results/edge-continuity edge-continuity
+uv run python tests/manual/windows_background_matrix.py results/chrome-continuity chrome-continuity
+uv run python tests/manual/windows_background_matrix.py results/edge-peers edge-peers
+uv run python tests/manual/windows_background_matrix.py results/chrome-peers chrome-peers
 uv run python tests/manual/windows_background_matrix.py results/chrome-slow-switch chrome-slow-switch
 uv run python tests/manual/windows_background_matrix.py results/edge-progress edge-progress
 uv run python tests/manual/windows_background_matrix.py results/chrome-rich-click chrome-rich-click
@@ -319,6 +336,12 @@ uv run python tests/manual/windows_background_matrix.py results/chrome-aria-repl
 `--click-gap` 仅在 SDK 测试副本已完成 DOWN 回报后暂停 280 毫秒，再让驱动继续正常执行。比较原控件保持捕获、应用自行重新捕获同一控件、应用改由另一个控件捕获，以及原本没有捕获却在两次派发之间取得首次捕获的情形。另用不带延迟的正常构建覆盖移动处理内的续接、转移和放弃、移动处理外的新捕获以及发送者或驱动退出。
 
 `--navigation` 只适合无人操作的专用交互桌面。独立编辑框完全覆盖后台窗口，每次输入先按下、松开 End，再输入一个测试字符。测试同时检查 48 次定向点击、每个字符之前的按键完整性、最终文本、焦点和鼠标位置。回执只保存计数、校验结果和测试窗口标识。
+
+`edge-continuity` 和 `chrome-continuity` 在会因失焦关闭建议列表的页面输入、读取、关闭客户端，再由新客户端选择并确认。检查只发了一次激活通知，页面没有额外失焦，建议只提交一次。`edge-peers` 和 `chrome-peers` 在同一 GUI 线程的两个窗口间交替使用 App 和 Element，每次检查活动窗口、焦点及两边的正文。
+
+`wpf-peer-app` 和 `wpf-peer-element` 把同一后台线程的另一个窗口设为活动窗口，检查原窗口能恢复自己的编辑框，第二次输入复用焦点，另一窗口正文不变。
+
+要在 Notepad++ 上验收首次后台输入，将环境变量 `CUA_TEST_NOTEPADPP` 指向已解压的官方 x64 便携版目录，运行 `uv run python tests/manual/windows_background_apps.py results/notepadpp-cold notepadpp-cold`。该用例复制独立的可执行文件和本地配置，打开两个临时文档。窗口被完全遮住后才首次访问 SDK，核对输入、左移、再次插入后的正文与插入点，并检查后两次调用没有重复准备。
 
 `wpf-move-app` 和 `wpf-move-element` 分别用 App 和 Element 在失活后执行导航。后者在真实插入点距末尾一个字符时点击被遮挡的编辑框，检查仅一次按下和松开、插入点移到末尾、相邻控件不变。`wpf-move-tab` 对选中标签页中的同一编辑框重跑。使用 `--quiet` 时额外检查前台按住 Shift 不会把后台导航变成扩选。
 
