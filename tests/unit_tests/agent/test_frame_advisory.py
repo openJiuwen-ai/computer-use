@@ -1,12 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The receipt says dispatched; only the pixels say whether anything moved.
-
-driver_ops (12-09) spent 2403s on one window: 87 turns of click-then-screenshot,
-37 of them scrolling, none of them reading the tree, and the stored account,
-profile, document and payout fields all still wrong at the end. Every click
-reported ``dispatched``. The run had no way to hear that the window never moved.
-"""
+"""Unchanged screenshots describe visible pixels without refuting action evidence."""
 
 import pytest
 
@@ -125,3 +119,16 @@ def test_an_unrelated_still_window_does_not_contradict_a_verified_change():
     }
     assert rail._frame_advisory(first) is None
     assert rail._frame_advisory(second) is None
+
+
+@pytest.mark.parametrize("status", ["verified", "dispatched"])
+def test_identical_pixels_do_not_refute_a_saved_or_nonvisual_effect(status):
+    rail = _rail()
+    rail._frame_advisory(_frame("AAAA", after_action=None))
+    data = _frame("AAAA")
+    data["execution_progress"]["receipts"] = [{"status": status, "intent": "key", "detail": "Save input"}]
+    note = rail._frame_advisory(data)
+    assert "pixels" in note and "receipt" in note
+    assert "moved nothing" not in note
+    assert "before the action" not in note
+    assert "does not establish" in note

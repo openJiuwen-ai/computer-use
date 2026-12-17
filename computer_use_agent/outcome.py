@@ -20,7 +20,7 @@ from computer_use.errors import confirmed_no_requested_input
 _UNCONFIRMED = "unconfirmed"
 _NONE = "none"
 
-_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial|confirmed|complete)\b", re.MULTILINE)
+_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial)\b", re.MULTILINE)
 _RECEIPT = re.compile(r"^Action \[(dispatched|unknown|uncertain)\b", re.MULTILINE)
 _BARE = re.compile(r"^dispatched$", re.MULTILINE)
 _SCOPE = re.compile(
@@ -135,7 +135,9 @@ def annotate(text: str, *, prior_dispatch: bool = False) -> str:
 def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     """Return the payload and error text a tool call should expose to the model."""
     progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else {}
-    failure = progress.get("failure") or {}
+    # The result carries detailed input impact. The recovery summary omits it.
+    metadata = data.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})
+    failure = metadata.get("failure") or progress.get("failure") or {}
     prior_dispatch = _prior_dispatch(progress)
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""

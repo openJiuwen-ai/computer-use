@@ -131,11 +131,13 @@ final class NativeLocalClickGeometryTests: XCTestCase {
         var parents = ["target": "tree", "hit": "tree", "first": "tree", "fresh": "tree",
                        "neighbor": "tree", "overlay": "tree"]
         func matches(_ siblings: [String] = ["first", "neighbor"], fresh: String = "fresh") -> Bool {
-            NativeRecreatedChildHit.matches(
+            func childAtIndex(_ owner: String, _ index: Int) -> String? {
+                owner == "tree" && index == 0 ? fresh : nil
+            }
+            return NativeRecreatedChildHit.matches(
                 "target", hit: "hit", at: CGPoint(x: rowFrame.midX, y: rowFrame.midY), same: ==,
                 control: { controls[$0] }, parent: { parents[$0] }, children: { _ in siblings },
-                childAtIndex: { owner, index in owner == "tree" && index == 0 ? fresh : nil },
-                frame: { controls[$0]?.frame })
+                childAtIndex: childAtIndex, frame: { controls[$0]?.frame })
         }
         XCTAssertTrue(matches(), "The same live row can be returned under newly created AX references")
         XCTAssertFalse(matches(["first", "neighbor", "overlay"]), "Overlapping sibling controls remain ambiguous")
