@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Recovery rules drawn from runs that passed, but barely.
@@ -50,6 +49,13 @@ def test_a_private_endpoint_is_not_a_route():
     for value in ("app's own HTTP API", "bearer token",
                   "driving it with curl", "the state that is scored"):
         assert value in INSTRUCTIONS
+
+
+def test_named_window_and_write_verification_use_the_evidence_already_available():
+    assert "computer.list_windows(app_name=display_name)" in INSTRUCTIONS
+    assert "result.observation" in INSTRUCTIONS
+    assert "same target" in INSTRUCTIONS
+    assert "explicit refresh" in INSTRUCTIONS
 
 
 def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():
