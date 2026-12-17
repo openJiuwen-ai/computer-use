@@ -5,6 +5,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.InteropServices;
 
 namespace ComputerUse.Windows
 {
@@ -23,7 +24,14 @@ namespace ComputerUse.Windows
     {
         internal struct POINT { internal int X, Y; }
         internal static void InitializeDpiAwareness() { throw new PlatformNotSupportedException(); }
-        internal static uint PID(IntPtr handle) { throw new PlatformNotSupportedException(); }
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
+        internal static uint PID(IntPtr handle)
+        {
+            uint pid;
+            GetWindowThreadProcessId(handle, out pid);
+            return pid;
+        }
         internal static bool IsWindow(IntPtr handle) { throw new PlatformNotSupportedException(); }
         internal static bool IsIconic(IntPtr handle) { throw new PlatformNotSupportedException(); }
         internal static string Title(IntPtr handle) { throw new PlatformNotSupportedException(); }

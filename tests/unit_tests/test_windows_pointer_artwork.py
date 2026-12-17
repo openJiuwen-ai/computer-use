@@ -84,7 +84,15 @@ def build_and_run(tmp_path, sources, *args, resources=()):
         ]
     )
     for command in (compile_probe, [*runner, executable, *args]):
-        result = subprocess.run(command, capture_output=True, text=True, timeout=30, creationflags=flags, check=False)
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            encoding="locale",
+            errors="replace",
+            timeout=30,
+            creationflags=flags,
+            check=False,
+        )
         assert result.returncode == 0, result.stdout + result.stderr
 
 

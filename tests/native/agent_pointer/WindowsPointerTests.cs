@@ -2,11 +2,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Pipes;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace ComputerUse.Windows
@@ -23,12 +25,12 @@ namespace ComputerUse.Windows
             var ready = new ManualResetEvent(false);
             var resume = new ManualResetEvent(false);
             var closed = new ManualResetEvent(false);
-            int count = 0;
+            var received = new List<int>();
             var queue = AgentPointerReader.Start<int>(items =>
             {
                 ready.Set();
                 resume.WaitOne();
-                foreach (int item in items) count++;
+                received.AddRange(items);
                 closed.Set();
             });
             Require(ready.WaitOne(2000), "reader not running");
@@ -43,9 +45,21 @@ namespace ComputerUse.Windows
                 Require(writer.Join(2000), "a stalled UI blocked publication or close");
             }
             finally { resume.Set(); }
-            Require(closed.WaitOne(2000) && count == 32, "queue is not bounded");
+            Require(closed.WaitOne(2000) && received.SequenceEqual(Enumerable.Range(0, 32)),
+                    "a saturated mailbox must preserve the first 32 notifications");
             using (var failed = AgentPointerReader.Start<int>(items => { throw new IOException("no renderer"); }))
                 failed.Post(1);
+        }
+
+        static void MailboxRecoversAfterSaturation()
+        {
+            var queue = new NativeMailbox<int>();
+            for (int i = 0; i <= 32; i++) queue.Post(i);
+            Require(queue.Read().First() == 0, "oldest notification lost");
+            queue.Post(33);
+            queue.Dispose();
+            Require(queue.Read().SequenceEqual(Enumerable.Range(1, 31).Concat(new[] { 33 })),
+                    "a free slot must accept the next notification");
         }
 
         static void CheckWorkerPipe()
@@ -248,13 +262,31 @@ namespace ComputerUse.Windows
             }
         }
 
+        delegate bool WindowCallback(IntPtr handle, IntPtr data);
+        [DllImport("user32.dll")]
+        static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+
+        static void CheckNoRendererWindows()
+        {
+            // Include hidden helpers: a stalled GDI+ window delays RawView, too.
+            using (var self = Process.GetCurrentProcess())
+            {
+                bool complete = EnumWindows((handle, data) => Native.PID(handle) != self.Id, IntPtr.Zero);
+                Require(complete, "renderer exposed a top-level HWND to desktop UI Automation");
+            }
+        }
+
         static void Main()
         {
+            bool windows = Environment.OSVersion.Platform == PlatformID.Win32NT;
+            if (windows) Require(AgentPointerRenderer.Initialize(), "renderer helpers not isolated");
             StallConsumer();
+            MailboxRecoversAfterSaturation();
             CheckWorkerPipe();
             CheckProjection();
             CheckIsolation();
             CheckGraphics();
+            if (windows) CheckNoRendererWindows();
             Console.WriteLine("Pointer mailbox, projected text/roles and 120 rendered symbols passed.");
         }
     }

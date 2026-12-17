@@ -14,7 +14,7 @@ using System.Windows.Forms;
 
 namespace ComputerUse.Windows
 {
-    // Only the private --agent-pointer process constructs a decoration.
+    // The private renderer draws into a decoration owned by the UI message pump.
     // End-of-file on the driver's stdin pipe exits even with a stuck UI thread.
     internal sealed class AgentPointerDisplay
     {
@@ -36,8 +36,11 @@ namespace ComputerUse.Windows
             try
             {
                 Native.InitializeDpiAwareness();
+                long handle;
+                if (!long.TryParse(Console.ReadLine(), out handle) || handle == 0) return 0;
+                if (!AgentPointerRenderer.Initialize()) return 0;
                 var display = new AgentPointerDisplay();
-                var thread = new Thread(display.RenderLoop) { IsBackground = true };
+                var thread = new Thread(() => display.RenderLoop(new IntPtr(handle))) { IsBackground = true };
                 thread.SetApartmentState(ApartmentState.STA);
                 thread.Start();
                 new Thread(() => display.WorkerFrames(name)) { IsBackground = true }.Start();
@@ -257,13 +260,12 @@ namespace ComputerUse.Windows
             }
         }
 
-        void RenderLoop()
+        void RenderLoop(IntPtr handle)
         {
             try
             {
                 using (cursor)
-                using (var window = new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle))
-                using (var timer = new System.Windows.Forms.Timer { Interval = 16 })
+                using (var window = new DesktopDecorationWindow(handle))
                 {
                     // Earlier builds treat WDA_EXCLUDEFROMCAPTURE as WDA_MONITOR.
                     // Suppress this decoration rather than replacing the target with a black box.
@@ -271,7 +273,9 @@ namespace ComputerUse.Windows
                     if (FileVersionInfo.GetVersionInfo(Path.Combine(Environment.SystemDirectory, "user32.dll")).FileBuildPart < 19041)
                         return;
                     bool reduced = DesktopDecorationWindow.ReducedMotion();
-                    timer.Tick += (sender, args) =>
+                    // A WinForms timer or message loop would create windows in the
+                    // renderer and put it back on the desktop enumeration path.
+                    while (true)
                     {
                         try
                         {
@@ -284,9 +288,8 @@ namespace ComputerUse.Windows
                             else Draw(window, reduced, now);
                         }
                         catch (Exception) { window.Hide(); }
-                    };
-                    timer.Start();
-                    Application.Run();
+                        Thread.Sleep(16);
+                    }
                 }
             }
             catch (Exception) { }

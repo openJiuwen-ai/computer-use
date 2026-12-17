@@ -21,6 +21,8 @@ namespace ComputerUse.Windows
         const string Property = "ComputerUse.AgentPointer.decoration.v1";
         static readonly IntPtr magic = new IntPtr(0x435541);
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+        const string Renderer = "ComputerUse.AgentPointer.renderer.v1";
+        readonly IntPtr surface, renderer;
         readonly bool captureExcluded;
         internal bool CaptureExcluded { get { return captureExcluded; } }
         bool visible;
@@ -28,12 +30,31 @@ namespace ComputerUse.Windows
         internal DesktopDecorationWindow(string title)
         {
             CreateHandle(new CreateParams { Caption = title, Style = unchecked((int)0x88000000), ExStyle = 0x080800a0, Width = 1, Height = 1 }); // POPUP|DISABLED; NOACTIVATE|LAYERED|TRANSPARENT|TOOLWINDOW
+            surface = Handle;
             SetProp(Handle, Property, magic);
             // WDA_EXCLUDEFROMCAPTURE. No capture request waits for any decoration HWND.
             uint affinity;
             captureExcluded = SetWindowDisplayAffinity(Handle, 0x11)
                 && GetWindowDisplayAffinity(Handle, out affinity) && affinity == 0x11;
         }
+
+        internal bool BindRenderer(int pid)
+        {
+            return SetProp(Handle, Renderer, new IntPtr(pid));
+        }
+
+        // Only the designated child may draw into a borrowed pointer surface.
+        // Ownership, message dispatch and destruction stay on the UI host.
+        internal DesktopDecorationWindow(IntPtr handle)
+        {
+            surface = handle;
+            renderer = new IntPtr(Process.GetCurrentProcess().Id);
+            uint affinity;
+            captureExcluded = Attached && IsDecoration(handle) && Native.Title(handle) == PointerTitle
+                && GetWindowDisplayAffinity(handle, out affinity) && affinity == 0x11;
+        }
+
+        bool Attached { get { return renderer == IntPtr.Zero || GetProp(surface, Renderer) == renderer; } }
 
         internal static bool IsDecoration(IntPtr handle)
         {
@@ -78,14 +99,14 @@ namespace ComputerUse.Windows
 
         internal void Hide()
         {
-            if (visible)
-                Native.ShowWindow(Handle, 0);
+            if (visible && Attached)
+                Native.ShowWindow(surface, 0);
             visible = false;
         }
 
         internal bool Present(Bitmap bitmap, Point position, byte opacity, IntPtr target)
         {
-            if (stopped)
+            if (stopped || !Attached)
             {
                 Hide();
                 return false;
@@ -113,38 +134,38 @@ namespace ComputerUse.Windows
                     Alpha = opacity,
                     Format = 1
                 };
-                if (!UpdateLayeredWindow(Handle, screen, ref destination, ref size, dc, ref origin, 0, ref blend, 2))
+                if (!UpdateLayeredWindow(surface, screen, ref destination, ref size, dc, ref origin, 0, ref blend, 2))
                 {
                     Hide();
                     return false;
                 }
 
                 if (target == IntPtr.Zero)
-                    SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13); // Desktop decoration, no activation.
+                    SetWindowPos(surface, new IntPtr(-1), 0, 0, 0, 0, 0x13); // Desktop decoration, no activation.
                 else
                 {
                     bool topmost = (GetWindowLongPtr(target, -20).ToInt64() & 8) != 0;
-                    bool ownTopmost = (GetWindowLongPtr(Handle, -20).ToInt64() & 8) != 0;
+                    bool ownTopmost = (GetWindowLongPtr(surface, -20).ToInt64() & 8) != 0;
                     if (topmost != ownTopmost)
-                        SetWindowPos(Handle, new IntPtr(topmost ? -1 : -2), 0, 0, 0, 0, 0x13);
+                        SetWindowPos(surface, new IntPtr(topmost ? -1 : -2), 0, 0, 0, 0, 0x13);
                     IntPtr above = Native.GetWindow(target, 3);
-                    if (above != Handle)
+                    if (above != surface)
                     {
                         var seen = new HashSet<IntPtr>();
                         while (above != IntPtr.Zero && IsDecoration(above) && seen.Add(above))
                             above = Native.GetWindow(above, 3);
-                        SetWindowPos(Handle, above == IntPtr.Zero && topmost ? new IntPtr(-1) : above, 0, 0, 0, 0, 0x13);
+                        SetWindowPos(surface, above == IntPtr.Zero && topmost ? new IntPtr(-1) : above, 0, 0, 0, 0, 0x13);
                     }
                 }
 
-                if (stopped)
+                if (stopped || !Attached)
                 {
                     Hide();
                     return false;
                 }
 
                 if (!visible)
-                    Native.ShowWindow(Handle, 4); // SW_SHOWNOACTIVATE, never Form.Show/Activate.
+                    Native.ShowWindow(surface, 4); // SW_SHOWNOACTIVATE, never Form.Show/Activate.
                 visible = true;
                 return true;
             }
@@ -195,6 +216,7 @@ namespace ComputerUse.Windows
             Shutdown();
             if (Handle != IntPtr.Zero)
             {
+                RemoveProp(Handle, Renderer);
                 RemoveProp(Handle, Property);
                 DestroyHandle();
             }

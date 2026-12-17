@@ -78,6 +78,19 @@ def test_windows_does_not_present_pointer_if_capture_exclusion_failed():
     )
 
 
+def test_windows_renderer_does_not_own_the_desktop_message_loop():
+    # A UIA desktop snapshot can synchronously query even a click-through HWND.
+    # Freezing its owner used to cost the full directory budget on every capture.
+    ui = WINDOWS / "AgentPointer"
+    renderer = (ui / "AgentPointerDisplay.cs").read_text(encoding="utf-8")
+    assert "new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle)" not in renderer
+    assert "Application.Run(" not in renderer and "Windows.Forms.Timer" not in renderer
+    host = (ui / "AgentPointerHost.cs").read_text(encoding="utf-8")
+    assert "new DesktopDecorationWindow(DesktopDecorationWindow.PointerTitle)" in host
+    assert "Application.Run(" in host
+    assert "child.Send(" not in host and "WaitForExit(" not in host
+
+
 def test_disconnect_owns_held_release_even_if_the_ui_never_exits():
     runtime = (WINDOWS / "Runtime/NativeIsolatedRuntime.cs").read_text(encoding="utf-8")
     assert "StopDisplay(" not in runtime

@@ -37,6 +37,9 @@ namespace ComputerUse.Windows
                     if (stream.Current.Kind == "cancel" || stream.Current.Kind == "end") continue;
                     using (var child = new NativeChildProcess("--agent-pointer " + AgentPointerFrame.Tag(session)))
                     {
+                        long handle = AgentPointerHost.Start(child.ProcessId);
+                        if (handle == 0) return;
+                        child.Send(handle);
                         do { child.Send(stream.Current); } while (stream.MoveNext());
                     }
                     return;

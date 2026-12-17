@@ -15,7 +15,10 @@ namespace ComputerUse.Windows
 
         internal void Post(T item)
         {
-            try { if (!items.IsAddingCompleted) items.TryAdd(item, 0); }
+            // On .NET Framework even a zero-timeout TryAdd can spin when full.
+            // Drop optional updates early. TryAdd still handles concurrent writers.
+            if (items.IsAddingCompleted || items.Count >= items.BoundedCapacity) return;
+            try { items.TryAdd(item, 0); }
             catch (InvalidOperationException) { } // Concurrent retirement loses the notification.
         }
 
