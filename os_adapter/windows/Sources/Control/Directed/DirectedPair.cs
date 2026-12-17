@@ -28,7 +28,7 @@ namespace ComputerUse.Windows
         readonly Native.POINT start;
         Window capture;
         NativeDesktopEvents.CaptureToken captureToken;
-        readonly DirectedActivation activation;
+        readonly DirectedActivation activation, pointerFocus;
         internal readonly DirectedMenu Menu;
         DirectedQueueState state;
         DirectedDragHandoff handoff;
@@ -104,7 +104,7 @@ namespace ComputerUse.Windows
                 down = command.ContainsKey("horizontal") && Wire.Bool(command, "horizontal") ? 0x020eu : 0x020au;
                 value = (int)Wire.Num(command, "delta", -360, 360, true);
                 start = Point(command);
-                localEntry = down == 0x020a && NativeClientPoint.NeedsCapturedEntry(original.Handle);
+                localEntry = NativeClientPoint.NeedsCapturedEntry(original.Handle);
                 if (value == 0) throw new Failure("invalid_request", "wheel delta must be nonzero");
             }
             else
@@ -123,6 +123,11 @@ namespace ComputerUse.Windows
                     throw new Failure("invalid_request", "invalid directed gesture");
                 start = Point(command);
                 localEntry = NativeClientPoint.NeedsCapturedEntry(original.Handle);
+                if (original.Handle == root.Handle && Native.BackgroundDocumentSource(root.Handle))
+                {
+                    var focus = new DirectedActivation(root, thread);
+                    if (focus.TrackIdle()) pointerFocus = focus;
+                }
             }
             // Native controls can establish their own capture as soon as
             // DOWN enters the application. Waiting to observe capture after
@@ -147,7 +152,8 @@ namespace ComputerUse.Windows
 
         internal bool Document { get { return activation != null && Menu == null; } }
         internal bool Ended { get { return closed && !Document; } }
-        internal bool CleanupRunning { get { return handoff != null && handoff.Running || activation != null && activation.Releasing; } }
+        internal bool CleanupRunning { get { return handoff != null && handoff.Running || activation != null && activation.Releasing ||
+                                                   pointerFocus != null && pointerFocus.Releasing; } }
         internal bool Single { get { return wheel; } }
         internal bool LocalEntry { get { return localEntry; } }
         internal bool TakenOver { get { return handoff != null && handoff.Requested || !owner() || Menu != null && Menu.UserPoint; } }
@@ -426,7 +432,11 @@ namespace ComputerUse.Windows
                 if (Menu != null) Menu.Cancel();
                 else if (!Document || key) RecoverPair(entered, acknowledged, releasing, borrowed);
             }
-            finally { if (activating && activation != null) activation.End(true); }
+            finally
+            {
+                if (activating && activation != null) activation.End(true);
+                if (entered && pointerFocus != null && !TakenOver) pointerFocus.End();
+            }
         }
 
         // Recovery copies never dispatch a pointer event. They can release
@@ -709,7 +719,12 @@ namespace ComputerUse.Windows
                     finally
                     {
                         try { if (handoff != null) handoff.Dispose(); }
-                        finally { if (activation != null) activation.End(); }
+                        finally
+                        {
+                            if (activation != null) activation.End();
+                            if (pointerFocus != null && (pressed || closed || captureSampled) && !TakenOver)
+                                pointerFocus.End();
+                        }
                     }
                 }
             }

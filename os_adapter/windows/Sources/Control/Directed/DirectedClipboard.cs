@@ -24,6 +24,8 @@ namespace ComputerUse.Windows
         EventWaitHandle restored;
         bool backupRecovery;
         Window consumer;
+        bool documentPaste;
+        double publishedAt;
 
         static string CompletionName(string id)
         {
@@ -44,7 +46,7 @@ namespace ComputerUse.Windows
             if (protect == null || window == null) throw new Failure("input_unavailable", "clipboard backup unavailable");
             consumer = window.ClipboardReceiver;
             string session = window.ClipboardSession;
-            requireEmpty = session != null;
+            documentPaste = session != null;
             protectionId = session ?? Guid.NewGuid().ToString("N");
             var reply = Wire.Object(ProtectCommand("protectClipboard", 0, request));
             Wire.Keys(reply, "window,sequence");
@@ -57,9 +59,9 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal object Backup(string id, IntPtr publisher, Window receiver, Request request, bool emptyOnly)
+        internal object Backup(string id, IntPtr publisher, Window receiver, Request request, bool document)
         {
-            requireEmpty = emptyOnly;
+            documentPaste = document;
             double until = Math.Min(request.Deadline, Wire.Now + 400);
             while (!actor.Invoke(() => {
                 if (!OpenClipboard(actor.Handle)) return false;
@@ -85,6 +87,7 @@ namespace ComputerUse.Windows
                 changed || GetClipboardOwner() != protectedOwner || GetClipboardSequenceNumber() != sequence)
                 throw new Failure("input_unavailable", "the temporary clipboard changed before confirmation");
             publicationSequence = sequence;
+            publishedAt = Wire.Now;
             temporary = changed = true;
         }
 
@@ -100,6 +103,12 @@ namespace ComputerUse.Windows
             // before it can respond. It might pump nested messages or hang.
             UIntPtr ignored;
             Native.SendMessageTimeoutRaw(consumer.Handle, 0, IntPtr.Zero, IntPtr.Zero, 1 | 2 | 32, 1000, out ignored);
+            // A document frame can acknowledge WM_NULL before its renderer
+            // reads the payload. On interrupted observation or worker exit,
+            // preserve the existing bounded wait even on an early reply.
+            // No wait can prove that a future read will not occur.
+            if (documentPaste && saved.Count != 0)
+                while (Wire.Now < publishedAt + 1000 && OwnsPublication()) Thread.Sleep(10);
         }
 
         internal void FinishBackup()

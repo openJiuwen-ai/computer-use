@@ -24,16 +24,22 @@ namespace ComputerUse.Windows
                 string runtime = NativeReadStore.Runtime(original);
                 if (String.IsNullOrEmpty(runtime)) return null;
                 return request => {
-                    var current = FindCommand(window, accelerator, request);
-                    object raw;
-                    if (current == null || NativeReadStore.Runtime(current) != runtime ||
-                        UiaClient.Call(() => UiaClient.Current.CompareElements(original.Native, current.Native)) == 0 ||
-                        !current.TryGetCurrentPattern(InvokePattern.Pattern, out raw))
-                        throw new Failure("input_unavailable", "the original window's command binding changed");
-                    var invoke = (UIA.IUIAutomationInvokePattern)raw;
-                    NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, request), request);
-                    request.Check();
-                    return () => { invoke.Invoke(); Native.NoteVisualInput(); };
+                    try
+                    {
+                        var current = FindCommand(window, accelerator, request);
+                        object raw;
+                        if (current == null || NativeReadStore.Runtime(current) != runtime ||
+                            UiaClient.Call(() => UiaClient.Current.CompareElements(original.Native, current.Native)) == 0 ||
+                            !current.TryGetCurrentPattern(InvokePattern.Pattern, out raw))
+                            throw new Failure("input_unavailable", "the original window's command binding changed");
+                        var invoke = (UIA.IUIAutomationInvokePattern)raw;
+                        NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, request), request);
+                        request.Check();
+                        return () => { invoke.Invoke(); Native.NoteVisualInput(); };
+                    }
+                    catch (ElementNotAvailableException) { request.Check(); }
+                    catch (COMException) { request.Check(); }
+                    throw new Failure("input_unavailable", "the accelerator is no longer available");
                 };
             }
             catch (ElementNotAvailableException) { r.Check(); return null; }

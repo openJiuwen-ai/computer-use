@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Drawing;
 using System.Linq;
 using System.Threading;
 
@@ -16,9 +15,13 @@ namespace ComputerUse.Windows
         readonly List<int> values = new List<int>();
         NativeWindowKey reserved;
         public bool WindowOnly { get; private set; }
-        bool missingAccelerator;
+        bool missingAccelerator, disappearingAccelerator, missingEditorCommand, failedInvoke;
         public Func<Request, Action> Command(Dictionary<string, object> target, string[] within, string chord, Request request)
         {
+            if (failedInvoke)
+                return _ => () => { throw new Failure("input_unavailable", "the command may already have run"); };
+            if (disappearingAccelerator)
+                return _ => { throw new Failure("input_unavailable", "the optional menu closed"); };
             if (missingAccelerator) throw new Failure("input_unavailable", "no accessible accelerator");
             return null;
         }
@@ -36,7 +39,6 @@ namespace ComputerUse.Windows
         CancellationTokenSource cancel;
         KeyboardSession session;
         int changeDocumentAfter = -1;
-        int tabs, selectedTab;
         int switchDuringValidation = -1;
         bool switched;
         bool inspected;
@@ -215,8 +217,14 @@ namespace ComputerUse.Windows
             probe.probeAfter = -1;
             probe.silent = true;
             var unobserved = probe.Dispatch("insert", "XYZ");
+            probe.Expect(0x102, 0x102, 0x102);
+            AssertProgress(unobserved, "utf16", 3, 3, false, null);
+            probe.transfer = true;
+            var silentSwitch = probe.Dispatch("insert", "XYZ");
             probe.Expect(0x102);
-            AssertProgress(unobserved, "utf16", 3, 1, false, "observation");
+            AssertProgress(silentSwitch, "utf16", 3, 1, false, "recipientChanged");
+            probe.available = true;
+            probe.transfer = false;
             probe.silent = false;
             probe.revokeAfter = 1;
             var interrupted = probe.Dispatch("insert", "a\u0301B");
@@ -454,23 +462,8 @@ namespace ComputerUse.Windows
 
         static void SharedDocument()
         {
-            var view = Rectangle.FromLTRB(100, 200, 820, 500);
-            Check(ScintillaTabs.CoversView(Rectangle.FromLTRB(98, 152, 822, 502), view));
-            Check(ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 167, 827, 200), view));
-            Check(!ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 167, 370, 200), view));
-            Check(!ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 120, 820, 145), view));
-            Check(!ScintillaTabs.CoversView(Rectangle.Empty, view));
-            var evidence = new NativeCharacterClassEvidence { NativeClass = "Custom", RealClass = "Custom" };
-            Check(!ScintillaTabs.Matches(evidence));
-            evidence.StandardClassIndex = 65536 + 15;
-            Check(ScintillaTabs.Matches(evidence));
-            evidence.NativeClass = evidence.RealClass = "SysTabControl32";
-            evidence.StandardClassIndex = 0;
-            Check(ScintillaTabs.Matches(evidence));
-            evidence.StandardClassIndex = 65536 + 4;
-            Check(!ScintillaTabs.Matches(evidence));
-            ScintillaTabs.Check(m => m == 0x1304 ? 2u : UInt64.MaxValue);
-            ScintillaTabs.Check(m => { Check(m == 0x1304); return 1; });
+            // A host can add tabs and reuse a single view. Only a real
+            // document switch invalidates the original receiver.
             var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
             var request = new Request(CancellationToken.None, 5000, true);
             foreach (string node in new[] { "edit", null })
@@ -479,24 +472,13 @@ namespace ComputerUse.Windows
                 target["node"] = node;
                 var parameters = kind == "insert" ? Wire.Obj("text", "UV") : Wire.Obj("key", "shift+Left");
                 var intent = Wire.Obj("kind", kind, "parameters", parameters);
-                var probe = new WindowKeyboardTests { selectionCommands = true, tabs = 2, selectedTab = 1 };
+                var probe = new WindowKeyboardTests { selectionCommands = true, changeDocumentAfter = Int32.MaxValue };
                 var op = new NativeWriteOperation(target, intent, virtualInput: true);
                 var facts = Wire.Object(NativeWindowKeyboard.Inspect(probe, op, target, new string[0], request));
-                if (Wire.Array(facts["primitives"]).Length != 0 || op.Contracts.Count != 0)
-                    throw new Exception("a shared editor exposed input without a document-bound destination");
-                probe.tabs = 1;
-                probe.selectedTab = 0;
-                var single = new NativeWriteOperation(target, intent, virtualInput: true);
-                facts = Wire.Object(NativeWindowKeyboard.Inspect(probe, single, target, new string[0], request));
                 Check(Wire.Array(facts["primitives"]).Length == 1 && !request.Effect);
-                probe.tabs = 2;
-                try
-                {
-                    NativeWindowKeyboard.Execute(single, single.Contracts.Values.Single(), request, Wire.Obj(), new List<string>());
-                    throw new Exception("a newly shared view accepted an old single-page offer");
-                }
-                catch (Failure failure) { Check(failure.Code == "input_unavailable"); }
-                Check(!request.Effect && !single.Dispatched && probe.messages.Count == 0);
+                NativeWindowKeyboard.Execute(op, op.Contracts.Values.Single(), request, Wire.Obj(), new List<string>());
+                Check(op.Dispatched && probe.messages.Count == (kind == "insert" ? 2 : 1));
+                request = new Request(CancellationToken.None, 5000, true);
             }
         }
 
@@ -580,6 +562,16 @@ namespace ComputerUse.Windows
 
         static void UnboundChords()
         {
+            // A dead key can leave a spacing accent in the buffer even
+            // though no standalone character should be sent.
+            var accent = new System.Text.StringBuilder("^");
+            Check(NativeWindowKey.Translation(accent, -1) == "");
+            Check(NativeWindowKey.Translation(accent, 0) == "");
+            Check(NativeWindowKey.Translation(accent, 1) == "^");
+            var dead = new WindowKeyboardTests();
+            dead.Dispatch("key", "shift+'");
+            dead.Expect(0x100, 0x101);
+            Check(dead.reserved.Modifiers == 1 && dead.reserved.Code == 0xde);
             // No menu binding and no editor-specific command. The receiver
             // owns the meaning of the chord. Never send a literal N or WM_CHAR.
             foreach (bool app in new[] { true, false })
@@ -595,9 +587,34 @@ namespace ComputerUse.Windows
             var noMenu = new WindowKeyboardTests { missingAccelerator = true };
             noMenu.Dispatch("key", "ctrl+n", true);
             noMenu.Expect(0x100, 0x101);
+            var closedMenu = new WindowKeyboardTests { disappearingAccelerator = true };
+            closedMenu.Dispatch("key", "ctrl+n", true);
+            closedMenu.Expect(0x100, 0x101);
+            var invoked = new WindowKeyboardTests { failedInvoke = true };
+            var uncertain = invoked.Dispatch("key", "ctrl+n", true);
+            Check(Equals(uncertain["dispatch"], "unknown") && invoked.messages.Count == 0);
+            var noEdit = new WindowKeyboardTests { missingEditorCommand = true };
+            noEdit.Dispatch("key", "ctrl+z");
+            noEdit.Expect(0x100, 0x101);
+            Check(noEdit.reserved.Modifiers == 2 && noEdit.reserved.Code == 'Z');
             var cold = new WindowKeyboardTests { WindowOnly = true };
             cold.Dispatch("key", "ctrl+n", true);
             cold.Expect(0x100, 0x101);
+            cold.Dispatch("key", "F2", true);
+            cold.Expect(0x100, 0x101);
+            var target = Wire.Obj("node", null, "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Return")),
+                                              virtualInput: true);
+            var offer = new KeyboardOffer {
+                WindowShortcut = cold,
+                Restore = (r, entering, acknowledged) => {
+                    entering();
+                    acknowledged();
+                    throw new Failure("input_unavailable", "the focused control has no text pattern");
+                }
+            };
+            offer.Prepare(op, new Request(CancellationToken.None, 5000, true), Wire.Obj(), new List<string>());
+            Check(op.Keyboard.Prepared == cold && !op.InputTerminated);
             foreach (var chord in new[] { "ctrl+shift+p", "alt+Left", "super+e", "ctrl+alt+Right", "shift+F2",
                                           "super+alt+ctrl+shift+F12", "ctrl+/", "ctrl+Tab", "shift+alt+F1" })
             {
@@ -653,7 +670,7 @@ namespace ComputerUse.Windows
                 Check(cancel != null && error.Code == "cancelled" ||
                       (changeDocumentAfter >= 0 || switched) && error.Code == "stale_target" ||
                       probeAfter >= 0 && error is InputProbeUnavailable ||
-                      silent && error is InputObservationUnavailable ||
+                      failedInvoke && op.Dispatched && error.Code == "input_unavailable" ||
                       (revokeAfter >= 0 || changedOwner) && error is InputTakenOver ||
                       transfer && op.Dispatched && !available && error.Code == "input_unavailable" ||
                       (activation == "prepare" || activation == "cleanup" || failOn != 0) && error.Code == "execution_unknown" ||
@@ -672,8 +689,6 @@ namespace ComputerUse.Windows
         public void CheckRecipient(Request r, bool continuingElement = false)
         {
             r.Check();
-            if (!continuingElement && tabs > 0)
-                ScintillaTabs.Check(m => m == 0x1304 ? (ulong)tabs : (ulong)selectedTab);
             if (!available) throw new Failure("input_unavailable", "the original edit was lost");
             if (switchDuringValidation >= 0)
                 session.Document.Observe(switched ? 0x200000011UL : 0x100000011UL);
@@ -686,8 +701,8 @@ namespace ComputerUse.Windows
         {
             return () => {
                 r.Check();
-                if (silent) throw new InputObservationUnavailable("test: no fresh edit evidence");
                 if (transfer) available = false;
+                if (silent) throw new InputObservationUnavailable("test: no fresh edit evidence");
                 if (progress != null) progress = progress.Concat(new[] { values.Count }).ToArray();
             };
         }
@@ -695,6 +710,7 @@ namespace ComputerUse.Windows
         { if (!fullSelection) throw new Failure("input_unavailable", "the range was not selected"); }
         public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
         {
+            if (missingEditorCommand) throw new InputProbeUnavailable();
             if (selectionCommands && virtualInput)
                 return ScintillaInput.Resolve(key, m => m == 2570 ? 1u : 0u);
             if (!key.Control || key.Shift) return null;

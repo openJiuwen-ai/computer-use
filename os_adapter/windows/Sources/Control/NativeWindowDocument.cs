@@ -130,6 +130,14 @@ namespace ComputerUse.Windows
             return null;
         }
 
+        UiaElement FocusedPeer(Request r)
+        {
+            var condition = UiaClient.Call(() => UiaClient.Current.CreatePropertyCondition(
+                AutomationElement.HasKeyboardFocusProperty.Id, true));
+            var current = UiaClient.Wrap(UiaClient.Call(() => document.Native.FindFirst((UIA.TreeScope)4, condition)));
+            return current != null && store.NativeHandle(current, r) == provider.Handle ? current : null;
+        }
+
         // An App insert establishes its receiver on activation. Keep that
         // first peer for the whole string, even if a page changes its DOM
         // focus without ever changing the shared native focus HWND.
@@ -137,10 +145,8 @@ namespace ComputerUse.Windows
         {
             if (edit == null)
             {
-                var condition = UiaClient.Call(() => UiaClient.Current.CreatePropertyCondition(
-                    AutomationElement.HasKeyboardFocusProperty.Id, true));
-                var current = UiaClient.Wrap(UiaClient.Call(() => document.Native.FindFirst((UIA.TreeScope)4, condition)));
-                if (current == null || store.NativeHandle(current, r) != provider.Handle) return false;
+                var current = FocusedPeer(r);
+                if (current == null) return false;
                 var candidate = Legacy(current);
                 if (!Editor(current, candidate, r) || !MatchesFocus(current, candidate, focus, writing)) return false;
                 editIdentity = NativeReadStore.Runtime(current);
@@ -351,7 +357,7 @@ namespace ComputerUse.Windows
 
         internal Action ObserveEdit(Request r)
         {
-            if (edit == null) return null;
+            if (selection == null) return null;
             int? before = Length();
             bool replacing = before > 0 && Selected() == true;
             return () => {
@@ -363,7 +369,7 @@ namespace ComputerUse.Windows
                 // Look for renewed provider activity in that case. Time
                 // alone cannot establish that the editor is still current.
                 double start = Wire.Now;
-                double until = Math.Min(r.Deadline, start + 2000);
+                double until = Math.Min(r.Deadline, start + 2500);
                 NativeDocumentRefresh refresh = null;
                 do
                 {
@@ -384,7 +390,7 @@ namespace ComputerUse.Windows
                 } while (Wire.Now < until);
                 Check(false, r);
                 throw new InputObservationUnavailable("the editor did not report progress after the last character" +
-                    " and the provider did not refresh. Remaining text was withheld without retrying.");
+                    " and the provider did not refresh.");
             };
         }
 
@@ -397,7 +403,7 @@ namespace ComputerUse.Windows
             // active branch is not an editor. Ctrl+V only carries an SDK
             // payload for paste(text). Keep Element identity checks below.
             if (key != null && key.TemporaryPaste) writing = true;
-            if (!addressed && !writing && key != null && key.Modifiers != 0) return;
+            if (!addressed && !writing) return;
             if (addressed)
             {
                 // Act only on the retained peer. This preparation moves
@@ -407,9 +413,48 @@ namespace ComputerUse.Windows
                 selection.Select(1); // SELFLAG_TAKEFOCUS, no text selection
                 Check(true, r);
             }
+            try
+            {
+                if (EstablishEditor(writing, r)) return;
+            }
+            catch (COMException) { if (addressed || edit != null) throw; }
+            catch (ElementNotAvailableException) { if (addressed || edit != null) throw; }
+            catch (Failure error)
+            {
+                if (addressed || edit != null || error.Code != "input_unavailable") throw;
+            }
+            if (addressed || edit != null)
+                throw new Failure("input_unavailable", "the original document editor did not retain local focus; no keyboard input was sent");
+
+            // A custom App receiver can consume characters without exposing
+            // an MSAA text peer. Retain a UIA focus identity if available,
+            // without inventing a selection or claiming an observed edit.
+            Check(true, r);
+            try
+            {
+                var current = FocusedPeer(r);
+                if (current == null) return;
+                bool field = current.Native.CurrentControlType == ControlType.Edit.Id;
+                var legacy = field ? Legacy(current) : null;
+                if (current.Native.CurrentIsEnabled == 0 || field &&
+                    (NativeUiaKeyboard.ReadOnly(current, ValuePattern.Pattern, r) == true ||
+                     NativeUiaKeyboard.ReadOnly(current, TextPattern.Pattern, r) == true ||
+                     legacy != null && (legacy.CurrentState & 0x40) != 0))
+                    throw new Failure("input_unavailable", "the focused document receiver is disabled or read-only");
+                editIdentity = NativeReadStore.Runtime(current);
+                if (String.IsNullOrEmpty(editIdentity)) return;
+                edit = current;
+                established = true;
+            }
+            catch (COMException) { r.Check(); }
+            catch (ElementNotAvailableException) { r.Check(); }
+        }
+
+        bool EstablishEditor(bool writing, Request r)
+        {
             // An App click can have changed the active editor while
             // the provider still reports the previous DOM focus.
-            if (writing || addressed) RequestUpdate(r);
+            RequestUpdate(r);
             // A remembered frame alone will acknowledge undelivered
             // characters. Ask the frame which branch is actually active.
             // This is never evidence of a particular Element's identity.
@@ -419,12 +464,11 @@ namespace ComputerUse.Windows
             while (client != null)
             {
                 Check(false, r);
-                if (writing || addressed) RequestUpdate(r);
+                RequestUpdate(r);
                 bool matched = false;
                 var branch = client.accFocus as UIA.IAccessible;
                 if (branch != null && Equals(branch.get_accRole(0), 0x0f)) // ROLE_SYSTEM_DOCUMENT
                 {
-                    if (!writing && edit == null) return;
                     var editor = branch.accFocus as UIA.IAccessible;
                     if (editor != null && PinFocusedEdit(editor, writing, r))
                     {
@@ -432,7 +476,7 @@ namespace ComputerUse.Windows
                         {
                             if (selection.CurrentRole == 0x14) liveRegion = editor;
                             established = true;
-                            return;
+                            return true;
                         }
                         matched = true;
                     }
@@ -441,9 +485,7 @@ namespace ComputerUse.Windows
                 if (Wire.Now + 10 >= until) break;
                 r.Wait(10);
             }
-            throw new Failure("input_unavailable", !addressed
-                ? "the original frame did not establish a local document receiver"
-                : "the original document editor did not retain local focus; no keyboard input was sent");
+            return false;
         }
     }
 }

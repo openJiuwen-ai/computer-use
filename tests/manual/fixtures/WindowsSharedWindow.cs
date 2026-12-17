@@ -60,7 +60,14 @@ internal static class WindowsSharedWindow
         primary.Command = ApplicationCommands.Find;
         primary.CommandTarget = host;
         secondary.Click += (s, e) => adjacent++;
-        int presses = 0, releases = 0, wheel = 0, adjacentWheel = 0;
+        int presses = 0, releases = 0, wheel = 0, adjacentWheel = 0, horizontal = 0;
+        host.SourceInitialized += (s, e) => {
+            var source = HwndSource.FromHwnd(new WindowInteropHelper(host).Handle);
+            source.AddHook((IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) => {
+                if (msg == 0x020e) horizontal += (short)(wParam.ToInt64() >> 16);
+                return IntPtr.Zero;
+            });
+        };
         primary.PreviewMouseWheel += (s, e) => { wheel += e.Delta; e.Handled = true; };
         secondary.PreviewMouseWheel += (s, e) => { adjacentWheel += e.Delta; e.Handled = true; };
         // Model work done by the receiver inside the original mouse event.
@@ -169,7 +176,7 @@ internal static class WindowsSharedWindow
                 selection = new[] { editor.SelectionStart, editor.SelectionLength }, editor.CanUndo, editor.CanRedo, redoEnabled = redo.IsEnabled,
                 neighborSelection = new[] { neighbor.SelectionStart, neighbor.SelectionLength },
                 recipient = recipient(Keyboard.FocusedElement), rightDown, rightUp, downMask, upMask,
-                downReceiver, upReceiver, newDown, newUp, redoDown, redoUp,
+                downReceiver, upReceiver, newDown, newUp, redoDown, redoUp, horizontal,
                 siblingText = other.Text, inner = view.VerticalOffset, outer = outer.VerticalOffset,
                 searchFocus = editor.IsFocused, keyboardFocus = editor.IsKeyboardFocused
             });

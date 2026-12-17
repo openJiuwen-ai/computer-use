@@ -215,7 +215,6 @@ namespace ComputerUse.Windows
             readonly NativeCharacterClassEvidence classes;
             readonly bool writing, shared, directEditor, wpf;
             readonly KeyboardSession session;
-            Dictionary<IntPtr, long> tabStrips;
             bool restoredView;
             UiaElement pinnedEditor;
             internal UiaElement PinnedEditor { get { return pinnedEditor; } }
@@ -262,7 +261,7 @@ namespace ComputerUse.Windows
                 string identity = NativeReadStore.Runtime(editor);
                 if (String.IsNullOrEmpty(identity) || owner.store.NativeHandle(editor, r) != recipient.Handle ||
                     pinnedEditor != null && pinnedRuntime != identity ||
-                    writing && ReadOnly(editor, ValuePattern.Pattern, r) != false)
+                    writing && ReadOnly(editor, ValuePattern.Pattern, r) == true)
                     throw new Failure("input_unavailable", "the local editor cannot accept the requested input");
                 pinnedEditor = editor;
                 pinnedRuntime = identity;
@@ -291,14 +290,14 @@ namespace ComputerUse.Windows
                     {
                         var state = new NativeKeyboardState();
                         ReadTextCapability(node.Element, state, r, false);
-                        if (state.TextWritable == false || !Edit && state.TextWritable != true &&
-                            !directEditor)
+                        // No Value/Text pattern is normal for custom WM_CHAR receivers.
+                        // The original HWND or focused peer is checked independently.
+                        if (state.TextWritable == false)
                             throw new Failure("input_unavailable", "the selected control reports that it is read-only");
                     }
                 }
                 NativeInputAccess.RequireWindow(recipient.Handle);
                 if (document != null) document.Check(true, r);
-                if (directEditor) tabStrips = NativeEditorQuery.TabStrips(root.Handle, recipient.Handle, r);
                 CheckRecipient(r);
             }
 
@@ -344,7 +343,8 @@ namespace ComputerUse.Windows
                 if (directEditor)
                 {
                     bool readOnly = writing && !continuingElement && QueryEdit(2140, r, 250) != 0;
-                    if (!continuingElement) NativeEditorQuery.CheckTabs(tabStrips, recipient.Handle, r);
+                    // A sibling tab count says nothing about the selected
+                    // document. Use the editor's opaque document identity.
                     // Pin during inspection, compare again at execution and
                     // before every unit. Ordinary caret and text changes in
                     // the same document are independent of this identity.
@@ -364,9 +364,6 @@ namespace ComputerUse.Windows
             public NativeWindowKey PasteKey(Request request)
             {
                 if (document == null) return null;
-                // Asynchronous readers can consume a *restored* value.
-                // Avoid changing local focus if this route is already ineligible.
-                NativeClipboardWin32.RequireEmptyForDocument();
                 IntPtr layout;
                 int data = KeyData('V', out layout);
                 request.Check();
@@ -667,9 +664,7 @@ namespace ComputerUse.Windows
                     var output = new StringBuilder(8);
                     // The non-mutating translation flag preserves the user's pending dead-key state.
                     int count = ToUnicodeEx(code, (uint)(data >> 16) & 255, state, output, output.Capacity, 4, layout);
-                    if (count <= 0)
-                        throw new Failure("input_unavailable", "the target layout needs a composed key sequence");
-                    chars = output.ToString(0, count);
+                    chars = NativeWindowKey.Translation(output, count);
                 }
                 r.Check();
                 return new NativeWindowKey { Code = code, Data = data, Characters = chars, Modifiers = modifiers };

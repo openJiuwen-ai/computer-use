@@ -16,7 +16,7 @@ namespace ComputerUse.Windows
         }
 
         readonly List<SavedFormat> saved = new List<SavedFormat>();
-        bool temporary, requireEmpty;
+        bool temporary;
         IntPtr originalOwner;
         uint originalSequence, publicationSequence;
 
@@ -24,6 +24,7 @@ namespace ComputerUse.Windows
         {
             temporary = true;
             Publish(text, request);
+            publishedAt = Wire.Now;
             if (protectedSequence.HasValue)
             {
                 Validate(request);
@@ -48,21 +49,10 @@ namespace ComputerUse.Windows
                    (!temporary || publicationSequence != 0 && GetClipboardSequenceNumber() == publicationSequence);
         }
 
-        // Runs with the clipboard locked on the owner thread. Materialize delayed
-        // formats before clearing anything. A renderer can change the sequence, in
-        // which case the next bounded attempt starts with a fresh format list.
-        internal static void RequireEmptyForDocument()
-        {
-            if (CountClipboardFormats() != 0)
-                throw new Failure("input_unavailable", "the document can read after clipboard restoration; " +
-                    "a temporary document paste requires an empty clipboard");
-        }
-
+        // Both owners snapshot every restorable format under the clipboard
+        // lock. The publication lease covers the asynchronous document read.
         bool CaptureSnapshot(Request request)
         {
-            // Also check under the lock for BOTH snapshots. A copy between
-            // inspection and publication must remain entirely untouched.
-            if (requireEmpty) RequireEmptyForDocument();
             DiscardSnapshot();
             originalOwner = GetClipboardOwner();
             originalSequence = GetClipboardSequenceNumber();

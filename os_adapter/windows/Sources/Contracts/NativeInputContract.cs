@@ -20,7 +20,7 @@ namespace ComputerUse.Windows
         internal NativeWindowDrag WindowDrag;
         internal Action<Request> CheckScrollViewport;
         internal INativeWindowKeyboardReceiver WindowKeyboard;
-        internal uint EditorCommand;
+        internal INativeWindowKeyboardProvider CommandFallback;
         internal Func<Request, Action> WindowCommand;
         internal KeyboardOffer VirtualKeyboard;
         internal string ContainingViewport;

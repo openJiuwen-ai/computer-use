@@ -87,6 +87,13 @@ namespace ComputerUse.Windows
         internal uint DownMessage { get { return QueueModifiers.SystemKey(Modifiers) ? 0x104u : 0x100u; } }
         internal uint UpMessage { get { return DownMessage + 1; } }
 
+        internal static string Translation(System.Text.StringBuilder output, int count)
+        {
+            // ToUnicodeEx can leave a spacing accent for a dead key.
+            // Deliver the physical key pair without a spurious WM_CHAR.
+            return count > 0 ? output.ToString(0, count) : "";
+        }
+
         internal static NativeWindowKey EditShortcut(ushort modifier, ushort code, int data)
         {
             // The Unicode Edit procedure consumes these control characters.
@@ -153,7 +160,7 @@ namespace ComputerUse.Windows
                 if (command == null && pair != null && pair.WindowOnly)
                     windowShortcut = receiver;
                 else
-                    units.Add(Declare(op, target, within, receiver, command, null, shortcut));
+                    units.Add(Declare(op, target, within, receiver, command, null, shortcut, provider));
             }
             catch (Failure error)
             {
@@ -174,7 +181,8 @@ namespace ComputerUse.Windows
                     var offer = extension.InspectVirtual(target, within, kind, key, op.Keyboard, r);
                     if (offer != null && (prepared == null || offer.Document != null && offer.Restore == null))
                     {
-                        units.Add(Declare(op, target, within, null, offer.Document, offer));
+                        offer.WindowShortcut = windowShortcut;
+                        units.Add(Declare(op, target, within, null, offer.Document, offer, provider: provider));
                         reason = null;
                     }
                 }
@@ -205,14 +213,14 @@ namespace ComputerUse.Windows
 
         static object Declare(NativeWriteOperation op, Dictionary<string, object> target, string[] within,
                               INativeWindowKeyboardReceiver receiver, Func<Request, Action> command, KeyboardOffer offer,
-                              NativeWindowKey shortcut = null)
+                              NativeWindowKey shortcut = null, INativeWindowKeyboardProvider provider = null)
         {
             string kind = (string)op.Intent["kind"];
             var contract = new NativeInputContract {
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = kind == "paste" ? "clipboard_paste" : "key_sequence",
                 Supported = true, Target = new Dictionary<string, object>(target), Within = (string[])within.Clone(),
                 WindowKeyboard = receiver, WindowCommand = command, VirtualKeyboard = offer,
-                EditorCommand = shortcut == null ? 0 : shortcut.EditCommand,
+                CommandFallback = command == null ? null : provider,
                 Text = kind != "key", Replacement = kind == "replace"
             };
             op.Contracts.Add(contract.Id, contract);
@@ -240,13 +248,23 @@ namespace ComputerUse.Windows
             var pair = receiver as INativeWindowKeyboardPair;
             if (pair != null && pair.WindowOnly)
             {
-                if (key == null || key.Plain || op.Original["node"] != null)
+                if (op.Original["node"] != null)
                     throw new Failure("input_unavailable", "the window has no local keyboard receiver for the requested key");
             }
             else if (shortcuts != null && key != null && key.EditorModifiers)
             {
-                var command = shortcuts.Shortcut(key, op.VirtualKeyboard, r);
-                if (command != null) return command;
+                try
+                {
+                    var command = shortcuts.Shortcut(key, op.VirtualKeyboard, r);
+                    if (command != null) return command;
+                }
+                catch (InputProbeUnavailable)
+                {
+                    // No input has entered the optional editor command.
+                    // Required lifetime and document queries still apply.
+                    r.Check();
+                    receiver.Validate(r);
+                }
             }
             // A missing editor command says nothing about the application's
             // own bindings. Reserve one synchronous DOWN/UP with the whole
@@ -265,9 +283,25 @@ namespace ComputerUse.Windows
                                      Dictionary<string, object> result, List<string> preparation,
                                      NativePaste.Directed paste = null)
         {
+            var receiver = contract.WindowKeyboard;
+            Action invoke = null;
             if (contract.WindowCommand != null)
             {
-                var invoke = contract.WindowCommand(r);
+                // Only the read-only lookup may fall through. Once Invoke
+                // starts the command could already have run.
+                try { invoke = contract.WindowCommand(r); }
+                catch (Failure error)
+                {
+                    if (error.Code != "input_unavailable" || !op.VirtualKeyboard || op.InputTerminated ||
+                        contract.CommandFallback == null) throw;
+                    r.Check();
+                    op.CheckOwnership();
+                    receiver = op.Keyboard.Prepared ?? contract.CommandFallback.ResolveKeyboard(
+                        contract.Target, contract.Within, "key", op.Keyboard, r);
+                }
+            }
+            if (invoke != null)
+            {
                 if (op.VirtualKeyboard && op.Keyboard.Prepared != null) op.Keyboard.Prepared.Validate(r);
                 bool document = contract.VirtualKeyboard != null;
                 var effect = Wire.Obj("stage", "input", "device", "element", "transport", "accessibility",
@@ -303,7 +337,6 @@ namespace ComputerUse.Windows
                 InputProgress.Record(op, result, "command", 1, 1, false, null);
                 return;
             }
-            var receiver = contract.WindowKeyboard;
             receiver.Validate(r);
             var activation = op.VirtualKeyboard || paste != null ? receiver as INativeWindowActivation : null;
             var range = contract.Replacement ? receiver as INativeWindowRangeReplacement : null;
@@ -430,22 +463,33 @@ namespace ComputerUse.Windows
                             op.CheckOwnership();
                         }
                         Action progress = null;
+                        var next = starts != null && scalarEnd < text.Length && !starts[scalarEnd] ? continuationCheck : r;
                         if (continuation != null && scalarEnd < text.Length)
-                            progress = continuation.ObserveEdit(starts != null && !starts[scalarEnd] ? continuationCheck : r);
+                            progress = continuation.ObserveEdit(next);
                         while (i < scalarEnd)
                         {
                             send(0x0102, text[i++], 1);
                             continuingElement = op.VirtualKeyboard;
                         }
-                        if (progress != null) progress();
+                        if (progress != null)
+                        {
+                            try { progress(); }
+                            catch (InputObservationUnavailable)
+                            {
+                                // A filtered character need not change the value.
+                                // Refresh the original recipient before continuing,
+                                // without replaying the accepted prefix.
+                                next.Check();
+                                op.CheckOwnership();
+                                receiver.Validate(next);
+                            }
+                        }
                     }
                     if (!attempted) result["confirmation"] = "confirmed";
                 }
                 else
                 {
                     key = clearRange ? receiver.ResolveKey(0x2e, r) : paste == null ? Key(receiver, op, r) : paste.Key;
-                    if (key.EditCommand != contract.EditorCommand)
-                        throw new Failure("input_unavailable", "the original editor shortcut changed before delivery");
                     if (key.EditCommand != 0)
                     {
                         planned = 1;

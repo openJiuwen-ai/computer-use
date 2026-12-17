@@ -274,6 +274,17 @@ def run(output, keyboard=False, scenario=None, repeat=1):
                     assert keyboard_results["windowChord"] == ["256", "257"]
                     assert len((output / "chords").read_text().splitlines()) == len(expected)
                 assert (contents(current), contents(other)) == ("abcXYZ", "other")
+                check("unknownWritable", lambda: app.element("Custom input").type_text("a搜"))
+                assert (output / "custom-input").read_text(encoding="utf-8") == "a搜"
+                assert user.SendMessageW(other, 0xCF, 1, 0)  # EM_SETREADONLY on the owned Edit.
+                try:
+                    field.type_text("wrong")
+                except ComputerUseError as error:
+                    assert error.code == "input_unavailable" and error.effect == "none", error
+                    keyboard_results["readOnly"] = {"code": error.code, "effect": error.effect}
+                else:
+                    raise AssertionError("Explicitly read-only Edit accepted text")
+                assert contents(other) == "other"
             elif scenario == "editing":
                 multi, rich, _ = map(int, (output / "more-editors").read_text().split())
                 long_text = "ab搜索😀" * 256

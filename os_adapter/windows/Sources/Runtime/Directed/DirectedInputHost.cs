@@ -66,7 +66,7 @@ namespace ComputerUse.Windows
                     throw new Failure("stale_target", "local paste must retain its document receiver");
                 var backup = new NativeClipboardWin32();
                 object reservation;
-                try { reservation = backup.Backup(id, handle, consumer, request, active != null); }
+                try { reservation = backup.Backup(id, handle, consumer, request, document: active != null); }
                 catch { backup.Dispose(); throw; }
                 clipboardId = id;
                 clipboardUntil = NativeDragSession.Uptime + remaining + 1000;

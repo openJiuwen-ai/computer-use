@@ -25,6 +25,7 @@ namespace ComputerUse.Windows
     internal sealed class KeyboardOffer
     {
         internal Func<Request, Action> Document;
+        internal INativeWindowKeyboardReceiver WindowShortcut;
         internal Func<Request, Action, Action, INativeWindowKeyboardReceiver> Restore;
 
         internal void Prepare(NativeWriteOperation op, Request r, Dictionary<string, object> result,
@@ -39,18 +40,30 @@ namespace ComputerUse.Windows
                                         "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
             try
             {
-                var pinned = Restore(r, () => {
-                    r.Check();
-                    op.CheckOwnership();
-                    r.Effect = true;
-                    // A lost acknowledgement cannot start another restoration.
-                    op.InputRevoked = true;
-                    preparation.Add("local keyboard receiver");
-                    effect["state"] = "possible";
-                }, () => {
-                    effect["state"] = "invoked";
-                    op.CheckOwnership();
-                });
+                INativeWindowKeyboardReceiver pinned;
+                try
+                {
+                    pinned = Restore(r, () => {
+                        r.Check();
+                        op.CheckOwnership();
+                        r.Effect = true;
+                        // A lost acknowledgement cannot start another restoration.
+                        op.InputRevoked = true;
+                        preparation.Add("local keyboard receiver");
+                        effect["state"] = "possible";
+                    }, () => {
+                        effect["state"] = "invoked";
+                        op.CheckOwnership();
+                    });
+                }
+                catch (Failure error)
+                {
+                    // A locally acknowledged restoration may find a button
+                    // or another non-editor. Keep the original App HWND.
+                    if (error.Code != "input_unavailable" || WindowShortcut == null ||
+                        !Equals(effect["state"], "invoked")) throw;
+                    pinned = WindowShortcut;
+                }
                 if (pinned == null || !op.InputRevoked || !Equals(effect["state"], "invoked"))
                     throw new Failure("input_unavailable", "the window did not establish a local keyboard receiver");
                 pinned.Validate(r);

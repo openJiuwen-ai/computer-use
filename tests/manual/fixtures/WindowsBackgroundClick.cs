@@ -190,6 +190,12 @@ internal sealed class WindowsBackgroundClick : Form
                 Controls.Add(multi);
                 Controls.Add(rich);
                 Controls.Add(combo);
+                // A custom drawing surface consumes WM_CHAR. The MSAA
+                // text role would make the UIA proxy synthesize ValuePattern.
+                var custom = new Control { AccessibleName = "Custom input", AccessibleRole = AccessibleRole.Graphic,
+                                           Bounds = new Rectangle(213, 290, 155, 28) };
+                custom.KeyPress += (s, e) => File.AppendAllText(Path.Combine(folder, "custom-input"), e.KeyChar.ToString());
+                Controls.Add(custom);
                 multi.TextChanged += (s, e) => Record("multi-change");
                 combo.TextChanged += (s, e) => Record("combo-change");
                 rich.TextChanged += (s, e) => Record("rich-change");

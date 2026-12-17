@@ -94,25 +94,33 @@ namespace ComputerUse.Windows
                             // level and keep the original receiving HWND.
                             var box = source.ElementBounds(node, r);
                             var alternatives = NativeElementHit.Alternatives(point, new[] { box });
-                            if (!wheel && owner != null && Native.BackgroundDocumentSource(hit.Handle) &&
-                                NativeWindowDocument.EditorRole(node.Element))
+                            bool embedded = owner != null && Native.BackgroundDocumentSource(hit.Handle);
+                            bool sameSurface = false;
+                            if (embedded)
                             {
                                 var provider = source.windows.NativeHandle(node.Element, r);
-                                if (provider != IntPtr.Zero && provider != hit.Handle && Native.PID(provider) == hit.Pid)
-                                    owner = DocumentAt(owner, provider, point, r) ?? owner;
+                                sameSurface = provider == hit.Handle;
+                                if (provider != IntPtr.Zero && !sameSurface && Native.PID(provider) == hit.Pid)
+                                {
+                                    var branch = DocumentAt(owner, provider, point, r);
+                                    if (branch != null) { owner = branch; sameSurface = true; }
+                                }
                             }
-                            if (!LocalElementHit(node.Element, node.Runtime, owner, ref point, alternatives, r,
-                                                 editorSurface: !wheel))
+                            var local = LocalElementHit(node.Element, node.Runtime, owner, ref point, alternatives, r,
+                                                        editorSurface: !wheel);
+                            if (!local.HasValue && !embedded)
+                                sameSurface = source.windows.NativeHandle(node.Element, r) == hit.Handle;
+                            bool moved = screen.X != point.X || screen.Y != point.Y;
+                            if (!moved && !desktop.AllowsLocalPoint(local, sameSurface && box != null &&
+                                    NativePointerCapture.Contains(box, point)))
                                 throw new Failure("input_unavailable", "no client point belongs to the selected UIA element");
-                            if (screen.X != point.X || screen.Y != point.Y)
+                            if (moved)
                             {
                                 screen = new Native.POINT { X = point.X, Y = point.Y };
                                 var current = NativeClientPoint.Receiver(window, screen, r);
                                 if (current.Handle != hit.Handle || current.Generation != hit.Generation)
                                     throw new Failure("input_unavailable", "the alternative point belongs to another control");
                             }
-                            else if (desktop.Kind == NativeElementHitKind.OtherControl)
-                                throw new Failure("input_unavailable", "another control consumes the selected client point");
                         }
                     }
                 }
@@ -142,22 +150,25 @@ namespace ComputerUse.Windows
                 Native.POINT cursor, current;
                 uint pid;
                 var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
-                if (!Native.GetGUIThreadInfo(Native.GetWindowThreadProcessId(receiver.Handle, out pid), ref gui) ||
-                    gui.Capture != IntPtr.Zero || !Native.GetCursorPos(out cursor) ||
-                    Native.WindowFromPoint(cursor) != receiver.Handle ||
-                    Native.WindowFromPoint(requested) != receiver.Handle) return false;
+                if (Native.GetGUIThreadInfo(Native.GetWindowThreadProcessId(receiver.Handle, out pid), ref gui) &&
+                    gui.Capture != IntPtr.Zero) return gui.Capture == receiver.Handle;
+                if (!Native.GetCursorPos(out cursor)) return true;
+                var hoveredWindow = Native.WindowFromPoint(cursor);
+                var requestedWindow = Native.WindowFromPoint(requested);
+                if (hoveredWindow != IntPtr.Zero && hoveredWindow != receiver.Handle ||
+                    requestedWindow != IntPtr.Zero && requestedWindow != receiver.Handle) return false;
                 if (cursor.X == requested.X && cursor.Y == requested.Y) return true;
                 try
                 {
                     var intended = UiaElement.FromPoint(location);
                     var hovered = UiaElement.FromPoint(new NativePointerPoint(cursor.X, cursor.Y));
-                    return intended != null && hovered != null &&
-                        UiaClient.Call(() => UiaClient.Current.CompareElements(intended.Native, hovered.Native)) != 0 &&
-                        Native.GetCursorPos(out current) && cursor.X == current.X && cursor.Y == current.Y &&
-                        Native.WindowFromPoint(current) == receiver.Handle;
+                    if (intended != null && hovered != null &&
+                        UiaClient.Call(() => UiaClient.Current.CompareElements(intended.Native, hovered.Native)) == 0)
+                        return false;
                 }
-                catch (ElementNotAvailableException) { return false; }
-                catch (COMException) { return false; }
+                catch (ElementNotAvailableException) { /* No positive hit conflict. */ }
+                catch (COMException) { /* Optional hit data unavailable. */ }
+                return !Native.GetCursorPos(out current) || cursor.X == current.X && cursor.Y == current.Y;
             }
 
             public NativeCapturedAction DefaultClick(Request r)
@@ -192,9 +203,9 @@ namespace ComputerUse.Windows
             public void Send(uint message, int buttons, int timeout, Action entering)
             {
                 if (!wheel && buttons != 0) NativeClientPoint.RequirePressSource(receiver.Handle);
-                bool localWheel = wheel && message == 0x020a && NativeClientPoint.NeedsCapturedEntry(receiver.Handle);
+                bool localWheel = wheel && NativeClientPoint.NeedsCapturedEntry(receiver.Handle);
                 if (wheel && !localWheel && Native.WpfSource(receiver.Handle) && !WpfWheelTarget())
-                    throw new Failure("input_unavailable", "WPF would route the wheel through another or unconfirmed mouse target");
+                    throw new Failure("input_unavailable", "the current mouse target conflicts with the requested wheel target");
                 root.Validate();
                 receiver.Validate();
                 if (!Native.Inside(root.Handle, receiver.Handle))

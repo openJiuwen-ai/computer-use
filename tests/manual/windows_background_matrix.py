@@ -304,6 +304,17 @@ def wpf(matrix):
     app.read(view="tree")
     with matrix.cover(initial["hwnd"], initial["sibling"]):
         image = matrix.call("read", lambda: app.read(view="both"), read=True).screenshot
+        if matrix.report["scenario"] == "wpf-return":
+            matrix.call("cold-return", lambda: app.press_key("Return"))
+            matrix.report["state"] = read_json(path, lambda s: s["neighborKeys"] == 1 and not s["submissions"])
+            return
+        if matrix.report["scenario"] == "wpf-horizontal":
+            start = app.point(marker(image, (226, 113, 27)))
+            matrix.call("horizontal", lambda: app.scroll("right", at=start, pages=1))
+            state = read_json(path, lambda s: s["horizontal"] == 360)
+            assert state["wheel"] == state["adjacentWheel"] == 0
+            matrix.report["state"] = state
+            return
         if matrix.report["scenario"] == "wpf-chords":
             # The host has no Ctrl+N command. Its own preview handlers
             # still need both edges, including on the first inactive call.
@@ -314,8 +325,6 @@ def wpf(matrix):
                 assert (state["text"], state["neighbor"]) == ("one two", "neighbor")
                 matrix.report["cases"][-1]["after"] = state
             return
-        # A command with side effects has no inactive preparation contract.
-        matrix.call("inactive-key", lambda: app.press_key("Return"), refusal=True)
         if matrix.report["quiet"]:
             with foreground_modifier(matrix, 0x10):
                 matrix.call("inactive-shift-tab-conflict", lambda: app.press_key("Tab"), refusal=True)
@@ -1134,7 +1143,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
             assert any(e["mechanism"] == "TextRange.Select" for e in attempt["actual"]["effects"])
         return
     if variant == "paste-cancel":
-        assert user.CountClipboardFormats() == 0
+        formats = user.CountClipboardFormats()
         field = app.element("Search field")
         try:
             result = field.paste("粘贴🐟")
@@ -1143,24 +1152,33 @@ def browser_hit(matrix, app, hwnd, token, variant):
         else:
             matrix.report["cancelledPaste"] = {"status": result.status}
         returned()
-        assert user.CountClipboardFormats() == 0
+        assert user.CountClipboardFormats() == formats
         wait_until(lambda: observe() == [1, 0, 0, 1, 1, 1, 0, 0])
         receipt = matrix.report["cancelledPaste"]
         assert receipt.get("code") == "execution_unknown" and receipt.get("effect") != "none", receipt
+        return
+    if variant == "occupied":
+        # Never seed over a user's copy. An already populated desktop is
+        # itself a valid test. The page only reports matches to test data.
+        front = matrix.report["baseline"][0]
+        seeded = not user.CountClipboardFormats()
+        with ClipboardFixture(front, matrix.folder) if seeded else nullcontext() as clip:
+            field = app.element("Search field")
+            for n, receiver in enumerate((field, app), 1):
+                result = matrix.call(f"occupied-{n}", lambda target=receiver: target.paste("粘贴🐟"))
+                returned()
+                actual = result.impact["attempts"][-1]["actual"]
+                assert actual["clipboard_restoration"] == "restored"
+                if clip:
+                    clip.verify()
+                assert user.CountClipboardFormats() > 0
+                wait_until(lambda count=n: observe() == [count, count, count, 1, 1, 1, 0, 0])
+                matrix.report["cases"][-1].update(after=observe(), seeded=seeded)
         return
     if variant == "paste":
         assert observe() == [0, 0, 0, 1, 1, 0, 0, 0]
         field = app.element("Search field")
         front = matrix.report["baseline"][0]
-        with ClipboardFixture(front, matrix.folder) as clip:
-            # Restoring these formats before a late reader runs can
-            # accidentally insert the user's old clipboard into the page.
-            sequence = user.GetClipboardSequenceNumber()
-            matrix.call("occupied", lambda: field.paste("粘贴🐟"), refusal=True)
-            returned()
-            clip.verify()
-            assert user.GetClipboardSequenceNumber() == sequence
-            assert observe() == [0, 0, 0, 1, 1, 0, 0, 0]
         for n, receiver in enumerate((field, app), start=1):
             assert user.CountClipboardFormats() == 0
             result = matrix.call(f"paste-{n}", lambda target=receiver: target.paste("粘贴🐟"))
@@ -1187,7 +1205,6 @@ def browser_hit(matrix, app, hwnd, token, variant):
         field = app.element("Search field")
         initial = [0, 1, 0, 0, 0, 0, 0, 0]
         assert observe() == initial
-        matrix.call("forced", lambda: app.click(at=at, force_pointer=True), refusal=True)
         matrix.call("point", lambda: app.click(at=at), lambda: wait_until(lambda: observe() == [1, *initial[1:-1], 1]))
         returned()
         matrix.call("element", field.click, lambda: wait_until(lambda: observe() == [1, *initial[1:-1], 2]))
@@ -1196,10 +1213,11 @@ def browser_hit(matrix, app, hwnd, token, variant):
         returned()
         expected = [1, 1, 0, 6, 6, 0, 1, 2]
         wait_until(lambda: observe() == expected)
-        # A nonempty region has multiple caret destinations. A default
-        # action cannot honor an arbitrary image point in its contents.
-        matrix.call("nonempty", lambda: app.click(at=at), refusal=True)
-        assert observe() == expected
+        # The default action cannot place a caret in a nonempty region.
+        # The raw click route can still deliver the requested position.
+        matrix.call("nonempty", lambda: app.click(at=at))
+        returned()
+        wait_until(lambda: observe() == [*expected[:-1], 3])
         return
     if variant in ("rich", "rich-switch"):
         # These controls both expose a focusable Group. Only one
@@ -1333,8 +1351,11 @@ def browser_hit(matrix, app, hwnd, token, variant):
         returned()
         wait_until(lambda: observe() == [*typed, 1, 1, 1, 1])
         return
-    matrix.call("forced", lambda: app.click(at=at, force_pointer=True), refusal=True)
-    assert observe() == [0, 0, 1, 0, *blank]
+    if variant == "raw":
+        matrix.call("forced", lambda: app.click(at=at, force_pointer=True))
+        wait_until(lambda: observe() == [1, 1, 1, 0, *blank])
+        returned()
+        return
     matrix.call("point", lambda: app.click(at=at), lambda: wait_until(lambda: observe() == [1, 1, 1, 0, *blank]))
     matrix.call(
         "element", app.element("Search field").click, lambda: wait_until(lambda: observe() == [2, 1, 1, 0, *blank])
@@ -1362,7 +1383,7 @@ def browser(matrix):
     )
     repeat = matrix.report["repeat"]
     cold = variant in ("cold", "cold-image", "cold-key")
-    query = {"tab": "hit", "app-switch": "slow-switch"}.get(variant, variant)
+    query = {"tab": "hit", "raw": "hit", "occupied": "paste", "app-switch": "slow-switch"}.get(variant, variant)
     page = FORM.resolve().as_uri() + ("?" + query if query else "?repeat" if repeat > 1 else "")
     token = matrix.title.replace(" ", "")
     if variant == "chord":
@@ -1383,9 +1404,37 @@ def browser(matrix):
         )
         page = fixture.resolve().as_uri()
     profile = matrix.folder / "browser-profile"
-    tab = cold or variant.endswith("-replace") or variant in (
-        "tab", "rich", "rich-switch", "rich-click", "paste", "paste-cancel", "progress", "slow-switch"
-    )
+    if variant == "custom":
+        fixture = matrix.folder / "custom.html"
+        fixture.write_text(
+            """<!doctype html><div role="application" tabindex="0" autofocus>Custom receiver</div><script>
+            document.title = location.hash.slice(1) + '|';
+            addEventListener('keypress', e => {
+                e.preventDefault();
+                document.title += e.key;
+            });
+            </script>""",
+            encoding="utf-8",
+        )
+        page = fixture.resolve().as_uri()
+    if variant == "silent":
+        fixture = matrix.folder / "silent.html"
+        fixture.write_text(
+            """<!doctype html><style>textarea { position:fixed; inset:0; width:100%; height:100%; }</style>
+            <textarea autofocus aria-label="Silent editor"></textarea><script>
+            const token = location.hash.slice(1);
+            document.title = token + '|';
+            const field = document.querySelector('textarea');
+            field.addEventListener('beforeinput', e => {
+                if (e.data === '!') e.preventDefault();
+            });
+            field.addEventListener('input', () => document.title = token + '|' + field.value + '|');
+            </script>""",
+            encoding="utf-8",
+        )
+        page = fixture.resolve().as_uri()
+    tab_cases = ("tab", "rich", "rich-switch", "rich-click", "paste", "occupied", "paste-cancel", "progress", "slow-switch")
+    tab = cold or variant.endswith("-replace") or variant in tab_cases
     process = matrix.start(
         exe,
         "--user-data-dir=" + str(profile),
@@ -1430,6 +1479,16 @@ def browser(matrix):
     app = matrix.computer.app(window_title=initial)
     app.read(view="image")
     with matrix.cover(hwnd):
+        if variant == "custom":
+            matrix.call("custom-receiver", lambda: app.type_text("xy"))
+            wait_until(lambda: token + "|xy" in caption(hwnd))
+            matrix.report["customText"] = "xy"
+            return
+        if variant == "silent":
+            matrix.call("filtered-prefix", lambda: app.element("Silent editor").type_text("!xy"))
+            wait_until(lambda: token + "|xy|" in caption(hwnd))
+            matrix.report["inserted"] = "xy"
+            return
         if variant == "chord":
             matrix.call("ctrl+v", lambda: app.press_key("ctrl+v"))
             wait_until(lambda: token + "|keydown|keyup|" in caption(hwnd))
@@ -1567,6 +1626,8 @@ SCENARIOS = {
     "menu-traverse": win32,
     "wpf": wpf,
     "wpf-chords": wpf,
+    "wpf-horizontal": wpf,
+    "wpf-return": wpf,
     "wpf-handoff": wpf_handoff,
     "wpf-slow-down": wpf_drag_response,
     "wpf-slow-up": wpf_drag_response,
@@ -1591,6 +1652,11 @@ SCENARIOS = {
     "chrome-keys": browser,
     "edge-keys": browser,
     "edge-chord": browser,
+    "edge-occupied": browser,
+    "edge-raw": browser,
+    "chrome-raw": browser,
+    "edge-silent": browser,
+    "edge-custom": browser,
     "chrome-chord": browser,
     "chrome-field": browser,
     "edge-field": browser,

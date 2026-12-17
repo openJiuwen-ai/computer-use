@@ -37,6 +37,13 @@ namespace ComputerUse.Windows
             Error = error;
         }
 
+        // The desktop hit can name the covering window. At a verified
+        // client point, only a competing control in this surface conflicts.
+        internal bool AllowsLocalPoint(bool? local, bool sameSurface)
+        {
+            return Kind != NativeElementHitKind.OtherControl && (local ?? sameSurface);
+        }
+
         internal bool Confirmed
         {
             get

@@ -80,10 +80,10 @@ stateDiagram-v2
 | --- | --- | --- |
 | 截图点、元素点击 | 普通左键可使用等价的控件主动作。指针路线从原窗口客户区确定接收者，保留指定按钮及次数 | 右键、双击和 `force_pointer=True` 不会改成单次控件调用。框架可自行忽略消息 |
 | 拖动与捕获变更 | 每次移动和松开前用 [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo) 读取目标线程的实际捕获，在同一根窗口、进程和接收线程内重新换算坐标。未观察到捕获时保持定向拖动的原接收者。观察到捕获且随后释放时，只在原窗口内重新命中 | 跨线程或弹窗转移没有可验证的原绑定时停止。已有菜单、移动调整或捕获不能被新按下覆盖 |
-| 滚动 | 先使用可核实的视口能力。窗口消息的滚轮坐标采用屏幕坐标，长滚动分段检查接管 | 需要捕获的共享表面仅验证了纵向滚轮。控件可能忽略滚轮或改变实际滚动距离 |
+| 滚动 | 先使用可核实的视口能力。窗口消息的滚轮坐标采用屏幕坐标，长滚动分段检查接管 | 共享表面可用局部捕获投递横向和纵向滚轮。控件可能忽略滚轮或改变实际滚动距离 |
 | 文字、按键与修饰键 | 复核窗口局部焦点、真实编辑器及文档。单键按下和松开由同一所有者处理。组合键可在原窗口的独立后台队列中投递，带有 Shift、Ctrl、Alt 和 Win 的同步状态 | 排队消息的处理时刻由应用决定。不能用短暂的同步键态模拟所有组合键。输入法合成、系统快捷键和应用自定义绑定不能一概保证 |
 | 整段替换 | 原生 Edit 使用自己的选区协议。文档编辑器可选中自己的文字范围，验证后输入，清空时发送一对 Delete | 编辑器必须保留完整选区。准备可能移动插入点，已发生的输入不会重放 |
-| 粘贴 | 原生编辑器定向接收 `WM_PASTE`。异步文档可在剪贴板为空时接收定向 Ctrl+V | 剪贴板仍为系统共享。其他读者可能看到临时内容，用户的新复制优先 |
+| 粘贴 | 原生编辑器定向接收 `WM_PASTE`。异步文档可在原内容可备份时接收定向 Ctrl+V | 剪贴板仍为系统共享。其他读者可能看到临时内容，用户的新复制优先 |
 | 菜单 | 检查原窗口的菜单、路径与当前展开层级，向原队列发送菜单导航 | 避开会生成桌面按键的代理。系统弹出窗口在调整层级前可能短暂遮挡前台 |
 
 [DirectedQueueState](../os_adapter/windows/Sources/Control/Directed/DirectedQueueState.cs) 在 SDK 自己的无窗口线程上短时关联非前台输入队列。先检查活跃窗口、线程、捕获、物理按键和冲突，成功后再读当前键表。只调整本次操作涉及的高位。[同步状态投影](../os_adapter/windows/Sources/Control/VirtualInput/QueueModifiers.cs)按本次操作设置 Shift、Ctrl、Alt 和 Win，清除不需要的修饰位。前三种修饰键同时置通用位和左键位，Win 使用左键位。清掉对应右键高位，保留切换位和无关键位。无修饰点击、移动和滚轮需要中性修饰状态。不会释放用户在前台按住的键。松开前先清主键，完成后再清借用的修饰位并解除关联。不会恢复一份过期的整表快照。原生编辑框已有非空选区时，设置鼠标高位可能导致按下等待真实拖动，因此该路径只使用定向消息携带的按钮掩码。
@@ -101,6 +101,10 @@ stateDiagram-v2
 ### 应用自定义组合键
 
 `press_key` 使用 SDK 现有键名。窗口公开的唯一快捷键绑定和编辑器命令可以提供快捷路径。未发现匹配、命令不可用或菜单尚未展开时，[键盘驱动](../os_adapter/windows/Sources/Control/Keyboard/NativeWindowKeyboard.cs)仍可同步投递组合键。App 优先使用原窗口的局部接收者，缺少子控件焦点记录时也可交给原窗口处理。Element 不会被改投到父窗口。
+
+菜单在派发前消失、只读的命令查询未获答复时，驱动仍可重新核实原接收者并发送按键。若已经开始调用命令，即使返回错误，也不会补发。窗口在准备中确认接收局部焦点通知后，无须再提供标准文本框才能接收 App 按键。键盘布局没有翻译出独立字符时，仍发送按下与释放，省略字符消息。
+
+同一 Scintilla 视图可由多个标签共享。标签数量不能代表文档发生改变。驱动在检查、执行和逐次投递前核对编辑器报告的文档标识，发现改变时停止。控件可写属性缺失时可沿已验证的字符路线投递。明确只读、已禁用或已换目标仍会阻止相应的文本操作。
 
 驱动把主键按下和释放发往同一接收者，保持修饰状态直到主键释放。含 Alt 且不含 Ctrl 的组合使用 [WM_SYSKEYDOWN](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeydown) 和 [WM_SYSKEYUP](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup)。`Ctrl+N` 不追加字母 n。应用仍可忽略按键或自行处理，调用方可在收到 `dispatched` 后读取窗口确认。无法隔离修饰状态时，驱动不会只发主键，也不会自动调用全局输入。
 
@@ -156,11 +160,11 @@ stateDiagram-v2
 
 ### 共享窗口表面的处理
 
-[元素命中](../os_adapter/windows/Sources/Control/NativeWindowElementHit.cs)在桌面点落入遮挡窗口时，沿保留的 UIA 身份回到当前接收窗口。选中标签页可以在自动化树中包含正文，标签头矩形只表示标题区域。此时按原目标、同级控件和其余祖先确定候选点。编辑框内部不独立接收输入的布局面板可承载正文，仍须排除其独立子控件。滚轮单独判断滚动区域。原窗口收到输入后自行决定内部命中与事件路由。
+[元素命中](../os_adapter/windows/Sources/Control/NativeWindowElementHit.cs)在桌面点落入遮挡窗口时，沿保留的 UIA 身份回到当前接收窗口。选中标签页可以在自动化树中包含正文，标签头矩形只表示标题区域。此时按原目标、同级控件和其余祖先确定候选点。编辑框内部不独立接收输入的布局面板可承载正文，仍须排除其独立子控件。滚轮单独判断滚动区域。原窗口收到输入后自行决定内部命中与事件路由。 同窗口内已知的竞争控件会排除相应位置。查询不完整时，若原控件的实时矩形、接收窗口和客户区位置仍相符，可向该点派发。滚轮同样区分明确冲突和无可用读数。
 
 在部分非前台 WPF 窗口，先取得局部捕获，分别从关联线程和目标线程验证捕获拥有者，再从同一接收窗口的相邻像素发一次无按键移动，最后在请求点按下或滚动。这个移动会改变悬停，回执用 `localMouseEntry` 记录准备。控件由应用命中，SDK 不调用 WPF 控件的事件分发函数。[SetCapture 文档](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcapture) 的保证范围是当前线程的窗口，关联队列下的跨线程行为只在通过实测和本次双向检查时使用。[WPF 的鼠标输入处理](https://github.com/dotnet/wpf/blob/v8.0.34/src/Microsoft.DotNet.Wpf/src/PresentationCore/System/Windows/InterOp/HwndMouseInputProvider.cs#L1170-L1254) 可帮助理解捕获与坐标的影响，不代表所有目标使用同一版本。
 
-部分 Chromium 表面会在原始鼠标按下后自行激活窗口。后台优先使用已核实的主动作。可见按钮须与目标点和控件身份一致。空编辑框在排除密码框、复核空值、[命中对象](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-acchittest)和身份后可使用 [MSAA 默认动作](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-accdodefaultaction)。已有文字时点击位置会影响插入点，不能用任意默认动作代替。强制指针动作在这些失活表面会被拒绝。网页控件收到点击仍可能缺少当前文档焦点。只能确认历史框架窗口时，不向它发送可能被静默丢弃的文字。
+部分 Chromium 表面会在原始鼠标按下后自行激活窗口。后台优先使用已核实的主动作。可见按钮须与目标点和控件身份一致。空编辑框在排除密码框、复核空值、[命中对象](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-acchittest)和身份后可使用 [MSAA 默认动作](https://learn.microsoft.com/en-us/windows/win32/api/oleacc/nf-oleacc-iaccessible-accdodefaultaction)。已有文字时点击位置会影响插入点，不能用任意默认动作代替。要求原始指针或无法使用等价主动作时，按当前客户区和接收窗口派发。若原先失活的文档队列在点击中建立了局部焦点，驱动在确认仍归本次操作后交还。应用仍可能自行置前或忽略消息，需检查回执和实际结果。
 
 ### 文档内的输入和替换
 
@@ -168,10 +172,10 @@ stateDiagram-v2
 
 **第一次读取时窗口已被完全遮住。** [Chromium 的遮挡处理](https://github.com/chromium/chromium/blob/main/content/browser/renderer_host/render_widget_host_view_aura.cc#L816-L865)可能将网页的提供程序窗口转到隐藏父窗口。枚举顶层窗口的子 HWND 因此会遗漏当前网页。[驱动](../os_adapter/windows/Sources/Objects/NativeAccessibleReference.cs)先在原框架内查询 UIA 文档。仅在文档内容尚未出现时才对原框架客户区发起只读 MSAA 命中查询，并在原预算内短暂等待提供程序发布结构。查询本身即使报告 COM 错误，后续结构仍可能更新。查询结果不绑定目标，也不触发点击。最终输入仍要逐项核实文档、接收者和动作。已有文档不重复请求中心点，避免替换提供程序刚计算的命中结果。单独的不可用网页不会阻止读取外框、工具栏或窗口图像。
 
-1. 在非前台且没有本地活跃窗口、焦点或捕获的目标队列上建立短暂的局部接收状态。App 绑定当前文档的实际编辑器，Element 在保留的对象上请求局部焦点。驱动连续核对文档分支、UIA 焦点和 MSAA 接收者。准备后的控件名称或值可以变化。只读属性和不确定的普通容器不能自行证明可编辑。
-2. 在可能改写文字的每个 Unicode 标量之间复核接收者。目标的窗口过程可能先于网页处理程序返回。[Chromium 的命中查询](https://github.com/chromium/chromium/blob/main/ui/accessibility/platform/browser_accessibility_manager.cc#L1914-L1959)可以先返回缓存对象，再异步计算命中结果。驱动请求提供程序更新，观察长度或选区变化。过滤字符等静默编辑可以利用[同一文档内的只读查询](../os_adapter/windows/Sources/Control/NativeDocumentRefresh.cs)观察提供程序是否继续处理请求。查询点不参与选定输入目标，不向应用发送附加鼠标事件。这项观察有实现依赖，不能证明网页业务逻辑已经完成。
+1. 在非前台且没有本地活跃窗口、焦点或捕获的目标队列上建立短暂的局部接收状态。Element 在保留的对象上请求焦点并核对文档分支、UIA 焦点和 MSAA 接收者。App 优先绑定当前编辑器。自定义编辑器可能没有标准文本角色，此时保留可取得的焦点对象和原窗口局部焦点，仍向原窗口发送字符。明确只读、失焦或失效的控件不能继续接收正文。
+2. 在可能改写文字的每个 Unicode 标量之间复核接收者。目标的窗口过程可能先于网页处理程序返回。[Chromium 的命中查询](https://github.com/chromium/chromium/blob/main/ui/accessibility/platform/browser_accessibility_manager.cc#L1914-L1959)可以先返回缓存对象，再异步计算命中结果。驱动请求提供程序更新，观察长度或选区变化。过滤字符等静默编辑可以利用[同一文档内的只读查询](../os_adapter/windows/Sources/Control/NativeDocumentRefresh.cs)观察提供程序是否继续处理请求。查询点不参与选定输入目标，不向应用发送附加鼠标事件。这项观察有实现依赖，不能证明网页业务逻辑已经完成。 若在有界等待后仍未观察到进度，重新核对原接收者及操作归属，继续投递余下文字。若已切换到另一输入框，保留已发进度并停止。
 3. 对有独立可写范围的编辑器，整段替换只选择该编辑器的 [DocumentRange](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextpattern-get_documentrange)，复核焦点、选区和当前端点。页面可能先公布完整选区，再在 `selectionchange` 回调内切换编辑器。驱动须观察提供程序继续处理查询，重新确认同一完整选区后才发送首字符或 Delete。实测选区末端可能越过同一文字节点的空边界。[CompareEndpoints](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-compareendpoints) 的返回值只表示顺序。仅在额外范围仍属于原编辑器，且确认没有文字和嵌入对象时允许这个尾部。禁止凭长度相等断定全选。清空使用已配对的 Delete，回执可包含两个 `keyEvent`。原生 Edit 的 `WM_CLEAR` 仍以一个命令记录。
-4. 对已经派发的前缀，回执区分接收者改变、用户接管、消息回执丢失和后续观察不足。最后一种情况通过 `input_progress.stop_reason = "observation"` 表达。先检查目标的实际结果，再决定下一步。驱动不会根据沉默推断应重试。
+4. 已经派发的前缀不会重发。接收者改变、用户接管、消息回执丢失等中断原因分别记录。字符数未变本身不会中断输入。发送成功仅表示完成派发，应用可能过滤、替换或忽略字符。
 5. 完成或中断后仅清理能确认属于这次调用的局部接收状态。用户接管后的焦点优先。不能恢复已经改变的网页内部选区、撤销栈或业务数据。
 
 ### 原生窗口菜单
@@ -186,9 +190,9 @@ stateDiagram-v2
 
 1. 仅在窗口定向粘贴时启用备份。驱动把本次粘贴的原窗口、接收者和工作进程的消息窗口绑定到同一请求。备份进程为本次粘贴新建一个消息窗口，工作进程以它的名义打开并清空剪贴板。[EmptyClipboard](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-emptyclipboard) 将所有权赋给打开时指定的窗口。原版本变化后停止发布。发布完成后复核发布窗口与 [剪贴板序列号](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber)，在投递前向独立进程确认这一版本。
 2. [OpenClipboard](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openclipboard) 可因其他读者占用而失败。投递前短暂观察可用性，接收者查询可能调用应用代码，查询后再试取一次锁。若其他读者抢先取得锁，仅在准备阶段有界等待并复核接收者。实际投递前必须释放锁，控件仍需自己取得锁。对原生编辑器只投递一次 `WM_PASTE`。对普通编辑框，驱动结合选区与长度区分正常替换、只删除了选区以及原本为空且仍为空。后两种情形中，非空粘贴请求缺少实际插入的证据，报告 `execution_unknown` 并保留已经派发的事实。
-3. 收到早期回复、派发超时或工作进程退出时，接收者可能仍在读取。没有观察到进度时，存活的进程先复核接收者身份，再从独立队列向它发送一次有超时的 [WM_NULL](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-null)，给原消息处理程序最多一秒的完成时间。等待期间不占剪贴板锁。嵌套消息循环、延迟异步读取或持续卡死时，响应不能证明已经消费。
+3. 收到早期回复、派发超时或工作进程退出时，接收者可能仍在读取。没有观察到进度时，存活的进程先复核接收者身份，再从独立队列向它发送一次有超时的 [WM_NULL](https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-null)，给原消息处理程序最多一秒的完成时间。文档的原剪贴板非空时，若未确认消费，即使窗口早退也给渲染端保留自发布起一秒的读取机会。等待期间不占剪贴板锁，所有权变化会终止额外等待。嵌套消息循环、延迟异步读取或持续卡死时，响应不能证明已经消费。
 4. 正常结束时由工作进程恢复，最后一个格式交给系统后，在解锁前设置完成信号。工作进程或驱动退出时，独立进程取得剪贴板锁，同时检查完成信号和[当前所有者](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardowner)。仅当恢复未完成且仍为本次专用窗口所有，才从独立快照恢复。这也能处理清空后尚未发布，以及仅恢复部分格式时的中断。若独立进程先退出，工作进程仍有原快照。已销毁的发布窗口须与临时序列号同时核对。用户新复制的内容拥有优先权。显式 `Computer.paste` 继续保留其全局发布的文本。
-5. 网页编辑器的 Ctrl+V 可能在窗口过程返回后才读取。临时文档粘贴在准备前及快照锁内检查剪贴板为空，避免晚到的读取把用户原有内容粘入网页。原剪贴板非空时该路线不可用。显式 `press_key("ctrl+v")` 使用现有剪贴板，不发布新内容。网页可能主动取消粘贴，原本为空的普通输入框仍为空时保留派发事实并报告 `execution_unknown`。等长替换和无可用读数时不能通过长度判断粘贴结果。
+5. 网页编辑器的 Ctrl+V 可能在窗口过程返回后才读取。临时文档粘贴允许原剪贴板非空。两个进程都必须能保存同一版本的全部格式。工作进程在原预算内最多观察两秒，读取长度变化只是进度线索。恢复后才取数的程序仍可能读到恢复后的内容。显式 `press_key("ctrl+v")` 使用现有剪贴板，不发布新内容。网页可能主动取消粘贴，原本为空的普通输入框仍为空时保留派发事实并报告 `execution_unknown`。等长替换和无可用读数时不能通过长度判断粘贴结果。
 6. 系统剪贴板是共享资源。发布、目标读取和恢复之间仍有时间差，其他应用可能读取临时内容，用户同时复制也可能改变目标实际读取的数据。两个持有快照的进程同时退出、锁长期被占用、格式无法物化或返回数据失败时，不能承诺无损恢复。
 
 ## 接管和崩溃
@@ -317,6 +321,8 @@ uv run python tests/manual/windows_background_matrix.py results/chrome-aria-repl
 `--navigation` 只适合无人操作的专用交互桌面。独立编辑框完全覆盖后台窗口，每次输入先按下、松开 End，再输入一个测试字符。测试同时检查 48 次定向点击、每个字符之前的按键完整性、最终文本、焦点和鼠标位置。回执只保存计数、校验结果和测试窗口标识。
 
 `wpf-move-app` 和 `wpf-move-element` 分别用 App 和 Element 在失活后执行导航。后者在真实插入点距末尾一个字符时点击被遮挡的编辑框，检查仅一次按下和松开、插入点移到末尾、相邻控件不变。`wpf-move-tab` 对选中标签页中的同一编辑框重跑。使用 `--quiet` 时额外检查前台按住 Shift 不会把后台导航变成扩选。
+
+可用同一脚本分别运行 `wpf-return`、`wpf-horizontal`、`edge-raw`、`chrome-raw`、`edge-custom`、`edge-silent`、`edge-occupied`。检查焦点与键入记录，同时核对目标的按键计数、页面内容或粘贴次数。使用 `edge-app-switch` 和 `edge-slow-switch` 检查接收者切换后的中止边界。
 
 `wpf-entry-press` 在后台取得局部捕获后、准备移动前暂停测试发送者，等前台编辑器收到按下并捕获。检查原按钮只点击一次，相邻按钮不响应，前台仍持有自己的捕获。`--press-gap` 暂停按钮状态已就绪的测试发送者，等前台编辑器确认松开后再继续普通点击或拖动，检查两类操作的同步按键和配对释放。正常构建还验证在消息处理期间或两次派发之间松开、按住前台按钮时中断后台发送、用户接管时继续按住 Ctrl 等情况。测试只在测试窗口上制造全局输入负载，需独占测试桌面。
 

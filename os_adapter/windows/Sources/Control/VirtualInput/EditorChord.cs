@@ -1,7 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
-using System.Drawing;
 
 namespace ComputerUse.Windows
 {
@@ -71,38 +70,6 @@ namespace ComputerUse.Windows
             if (original != 0 && current != original)
                 throw new Failure("stale_target", "the original editor changed its document");
             original = current;
-        }
-    }
-
-    // A window-addressed edit has no atomic "if this document" operation.
-    // A sibling tab control surrounding the view, or a strip flush with it,
-    // can switch the document between SCI_GETDOCPOINTER and WM_CHAR. A tab
-    // in another pane or a tab owning distinct child views is not evidence.
-    internal static class ScintillaTabs
-    {
-        internal static bool Matches(NativeCharacterClassEvidence evidence)
-        {
-            return evidence.StandardClassIndex == 65536 + 15 || evidence.StandardClassIndex == 0 &&
-                String.Equals(evidence.NativeClass, "SysTabControl32", StringComparison.OrdinalIgnoreCase) &&
-                String.Equals(evidence.RealClass, "SysTabControl32", StringComparison.OrdinalIgnoreCase);
-        }
-
-        internal static bool CoversView(Rectangle tabs, Rectangle view)
-        {
-            if (view.Width <= 0 || view.Height <= 0 || tabs.Height <= 0 || tabs.Width <= 0) return false;
-            return tabs.Contains(view) ||
-                tabs.Left <= view.Left && tabs.Right >= view.Right &&
-                    (tabs.Bottom == view.Top || tabs.Top == view.Bottom) ||
-                tabs.Top <= view.Top && tabs.Bottom >= view.Bottom &&
-                    (tabs.Right == view.Left || tabs.Left == view.Right);
-        }
-
-        internal static void Check(Func<uint, ulong> query)
-        {
-            ulong count = query(0x1304); // TCM_GETITEMCOUNT
-            if (count >= 2 && count <= Int32.MaxValue && query(0x130B) < count) // TCM_GETCURSEL
-                throw new Failure("input_unavailable",
-                    "this editor can switch documents on one window and cannot address an individual page");
         }
     }
 

@@ -45,20 +45,32 @@ namespace ComputerUse.Windows
 
         // Do not clear a different window, a new capture, a menu or the
         // user's own focus. The original queue was idle before this call.
-        bool OriginalQueue(out Native.GUI q)
+        bool OriginalQueue(out Native.GUI q, bool optional = false)
         {
             root.Validate();
             q = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
             uint pid;
             if (Native.GetWindowThreadProcessId(root.Handle, out pid) != thread || pid != root.Pid ||
                 !Native.GetGUIThreadInfo(thread, ref q))
+            {
+                if (optional) return false;
                 throw new Failure("execution_unknown", "cannot verify the original document input queue");
+            }
             var front = Native.GetForegroundWindow();
             return front != IntPtr.Zero && front != root.Handle &&
                    Native.GetWindowThreadProcessId(front, out pid) != thread && q.Active != front &&
                    q.MenuOwner == IntPtr.Zero && q.MoveSize == IntPtr.Zero && q.Capture == IntPtr.Zero &&
                    (q.Active == IntPtr.Zero || q.Active == root.Handle) &&
                    LocalFocus(root, thread, q);
+        }
+
+        // An addressed mouse press can itself give an inactive frame local
+        // focus. Only balance that transition if this queue started empty.
+        internal bool TrackIdle()
+        {
+            Native.GUI q;
+            entered = OriginalQueue(out q, optional: true) && q.Active == IntPtr.Zero && q.Focus == IntPtr.Zero;
+            return entered;
         }
 
         internal void Begin(int timeout, Action entering)

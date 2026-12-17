@@ -46,7 +46,6 @@ namespace ComputerUse.Windows
                 {
                     ulong document = ScintillaInput.InactiveDocument(key, message => Scalar(h, message, r, 100));
                     if (document == 0) continue;
-                    CheckTabs(TabStrips(root.Handle, h, r), h, r);
                     InactiveView initial;
                     if (original != null && (!original.TryGetValue(h, out initial) ||
                         initial.View.Generation != view.Generation || initial.Document != document)) continue;
@@ -59,45 +58,6 @@ namespace ComputerUse.Windows
                 }
             }
             return result;
-        }
-
-        internal static Dictionary<IntPtr, long> TabStrips(IntPtr root, IntPtr view, Request r)
-        {
-            var result = new Dictionary<IntPtr, long>();
-            uint pid;
-            var thread = Native.GetWindowThreadProcessId(view, out pid);
-            if (thread == 0 || root == view) return result;
-            foreach (var h in Children(root))
-            {
-                r.Check();
-                uint process;
-                if (h == view || Native.GetWindowThreadProcessId(h, out process) != thread || process != pid ||
-                    Native.Inside(h, view) || !SameRegion(h, view)) continue;
-                var generation = Native.Generation(h);
-                if (ScintillaTabs.Matches(NativeCharacterWin32.ClassEvidence(h, r))) result[h] = generation;
-            }
-            return result;
-        }
-
-        static bool SameRegion(IntPtr h, IntPtr view)
-        {
-            var parent = Native.GetAncestor(h, 1);
-            Native.RECT tabs, editor;
-            return parent != IntPtr.Zero && Native.Inside(parent, view) && Native.IsWindowVisible(h) &&
-                Native.GetWindowRect(h, out tabs) && Native.GetWindowRect(view, out editor) &&
-                ScintillaTabs.CoversView(tabs.Box, editor.Box);
-        }
-
-        internal static void CheckTabs(Dictionary<IntPtr, long> strips, IntPtr view, Request r)
-        {
-            if (strips == null) return;
-            foreach (var strip in strips)
-            {
-                var h = strip.Key;
-                if (Native.Generation(h) != strip.Value || !SameRegion(h, view)) continue;
-                try { ScintillaTabs.Check(message => Scalar(h, message, r, 80)); }
-                catch (InputProbeUnavailable) { r.Check(); } // No evidence about this optional sibling.
-            }
         }
 
         internal static ulong Document(IntPtr handle, Request request)

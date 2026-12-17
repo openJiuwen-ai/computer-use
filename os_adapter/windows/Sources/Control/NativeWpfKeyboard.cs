@@ -78,14 +78,9 @@ namespace ComputerUse.Windows
                         return RangeOffer(window, target, within, editor, node == null, key, r);
                 }
 
-                // On an inactive source Tab can start again at the first
-                // field, and plain caret keys have no queue receiver. Restore
-                // the logical editor before asking WPF to handle the key.
-                var chord = key == null ? null : EditorChord.From(NativeKeys.Chord(key));
-                // Restore the same keyboard receiver for unbound chords too.
-                // The window, not its published command list, routes the key.
-                bool localKey = key == "Tab" || chord != null;
-                if (kind == "key" && !localKey && !select || !InactiveThread(handle, false) ||
+                // Give the source a chance to restore its logical receiver
+                // for any key, including plain Return and function keys.
+                if (!InactiveThread(handle, false) ||
                     node == null && LocalTextBox(window, false, r) == null) return null;
                 if (key == "Tab") RequirePlainQueueKey();
                 return new KeyboardOffer { Restore = (request, entering, acknowledged) => {

@@ -181,20 +181,23 @@ namespace ComputerUse.Windows
         // No caption, application name or cached element ordinal participates.
         internal static bool LocalElementHit(UiaElement element, string identity, UiaElement owner, NativePointerPoint point, Request r)
         {
-            return LocalElementHit(element, identity, owner, ref point, null, r, editorSurface: false);
+            return LocalElementHit(element, identity, owner, ref point, null, r, editorSurface: false) == true;
         }
 
-        static bool LocalElementHit(UiaElement element, string identity, UiaElement owner,
-                                    ref NativePointerPoint point, IEnumerable<NativePointerPoint> alternatives, Request r,
+        static bool? LocalElementHit(UiaElement element, string identity, UiaElement owner,
+                                     ref NativePointerPoint point, IEnumerable<NativePointerPoint> alternatives, Request r,
                                     bool editorSurface)
         {
-            if (owner == null || String.IsNullOrEmpty(identity)) return false;
-            var candidates = new List<NativePointerPoint> { point };
+            if (owner == null || String.IsNullOrEmpty(identity)) return null;
+            var primary = point;
+            var candidates = new List<NativePointerPoint> { primary };
+            // Keep a conflict even if a later optional tree read fails.
+            Func<bool?> incomplete = () => candidates.Contains(primary) ? (bool?)null : false;
             if (alternatives != null) candidates.AddRange(alternatives);
             try
             {
                 string host = NativeReadStore.Runtime(owner);
-                if (String.IsNullOrEmpty(host)) return false;
+                if (String.IsNullOrEmpty(host)) return incomplete();
                 string branch = identity;
                 var child = element;
                 var seen = new HashSet<string>();
@@ -207,7 +210,7 @@ namespace ComputerUse.Windows
                 {
                     r.Check();
                     var parent = UiaClient.Parent(child);
-                    if (parent == null) return false;
+                    if (parent == null) return incomplete();
                     var siblings = parent.Snapshot(cache).CachedChildren;
                     UiaElement found = null;
                     bool tabContent = false;
@@ -232,7 +235,7 @@ namespace ComputerUse.Windows
                         else if (CompetingControl(sibling))
                             candidates.RemoveAll(p => Covers(sibling, p));
                     }
-                    if (found == null) return false;
+                    if (found == null) return incomplete();
                     if (!tabContent) candidates.RemoveAll(p => !Covers(found, p));
                     if (candidates.Count == 0) return false;
                     if (depth == 0 && editorSurface)
@@ -265,14 +268,14 @@ namespace ComputerUse.Windows
                         point = candidates[0];
                         return true;
                     }
-                    if (String.IsNullOrEmpty(branch)) return false;
+                    if (String.IsNullOrEmpty(branch)) return incomplete();
                     child = parent;
                 }
-                return false;
+                return incomplete();
             }
-            catch (COMException) { r.Check(); return false; }
-            catch (ElementNotAvailableException) { r.Check(); return false; }
-            catch (InvalidOperationException) { r.Check(); return false; }
+            catch (COMException) { r.Check(); return incomplete(); }
+            catch (ElementNotAvailableException) { r.Check(); return incomplete(); }
+            catch (InvalidOperationException) { r.Check(); return incomplete(); }
         }
 
         static bool EditorLayoutPane(UiaElement item)
