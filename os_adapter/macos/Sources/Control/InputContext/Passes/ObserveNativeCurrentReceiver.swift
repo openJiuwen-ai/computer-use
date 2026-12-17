@@ -15,7 +15,7 @@ import ApplicationServices
         }
         // Resolve the original target outside the optional observation catch.
         // Its true identity failures still terminate this operation.
-        let unit = try access.units.keyboardUnit(binding.wire, actuator: nil, receiver: nil)
+        let unit = try access.units.keyboardUnit(binding.unit, actuator: nil, receiver: nil)
         guard let scope = unit.element else {
             throw DriverError("current receiver discovery requires an element scope", code: .invalidRequest)
         }

@@ -24,6 +24,8 @@ import Foundation
     private(set) var nonRepeatablePreparation = false
     private(set) var cleanup = "complete"
     private var clipboard: String?
+    private(set) var clipboardOwnershipLost = false
+    private(set) var pasteEditObserved = false
     private let onEffect: () -> Void
     var click: NativeClickEvidence?
 
@@ -55,15 +57,49 @@ import Foundation
     func recordAccepted() { acceptedCount += 1 }
     func recordCleanupUnknown() { cleanup = "unknown" }
 
-    func recordClipboardRestore(_ outcome: PasteboardTransaction.RestoreResult) {
+    func recordClipboardRestore(
+        _ outcome: PasteboardTransaction.RestoreResult, observed edit: NativeTextPasteObservation.Evidence? = nil, mainKeyPosted: Bool
+    ) {
         NativeInputActivity.current?.recordClipboardRestoration(outcome)
+        pasteEditObserved = mainKeyPosted && edit != nil
+        let observed: String
+        switch mainKeyPosted ? edit : nil {
+        case .wholeValue: observed = " The original editor showed the expected edit and caret."
+        case .editedRange:
+            observed = " The pasted text, surrounding characters and caret matched in the original editor."
+        case nil: observed = ""
+        }
         switch outcome {
         case .notUsed: break
-        case .restored: clipboard = "Original clipboard contents restored."
-        case .ownershipLost: clipboard = "A later or unconfirmed clipboard owner was preserved."
+        case .unchanged, .restored:
+            let result = outcome == .restored
+                ? "Original clipboard contents restored." : "The matching clipboard was left unchanged."
+            if edit == .wholeValue && mainKeyPosted {
+                clipboard = "The original editor contains the expected edit and caret. " + result
+                confirmation = "confirmed"
+            } else if edit == .editedRange && mainKeyPosted {
+                // A bounded read is enough for handback, but gives no
+                // authority to confirm unobserved parts of a large buffer.
+                clipboard = result + observed
+            } else {
+                clipboard = result + (mainKeyPosted ? " Target consumption was not confirmed." : "")
+            }
+        case .ownershipLost:
+            clipboardOwnershipLost = true
+            if mainKeyPosted {
+                clipboard = "Clipboard ownership changed. The target may have read different content." + observed
+            } else {
+                clipboard = "A later or unconfirmed clipboard owner was preserved."
+            }
         case .failed:
-            clipboard = "Clipboard restoration failed."
+            clipboard = "Clipboard restoration failed." + observed
+            // The SDK preserves a native failure detail only with its error
+            // code. A separate input failure still owns the primary cause.
+            if acceptedCount > 0, errorCode == nil { errorCode = .executionUnknown }
             if cleanup == "complete" { cleanup = "failed" }
+        }
+        if acceptedCount > 0, !mainKeyPosted, let clipboard {
+            self.clipboard = "Only the modifier was posted. The paste command was not sent. " + clipboard
         }
     }
 
@@ -81,7 +117,15 @@ import Foundation
         confirmation = "notRequested"
         // A later restoration/cleanup failure cannot undo completed input.
         // An interrupted sequence still retains its accepted prefix.
-        if acceptedCount > 0, dispatch != "dispatched" { dispatch = "partial" }
+        if acceptedCount > 0, dispatch != "dispatched" {
+            dispatch = "partial"
+            switch NativeInputActivity.current?.shortcutMain {
+            case .notPosted: detail += "\nModifier input was posted. The main key was not posted."
+            case .possible: detail += "\nModifier input was posted. The main key may have been posted."
+            case .posted: detail += "\nThe main key was posted."
+            case nil: break
+            }
+        }
     }
 
     var succeeded: Bool { errorCode == nil && cleanup == "complete" }

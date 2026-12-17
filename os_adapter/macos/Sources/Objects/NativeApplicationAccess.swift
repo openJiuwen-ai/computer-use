@@ -24,6 +24,23 @@ import ApplicationServices
 
     func retainNode(_ ref: String) -> (() -> Void)? { registry.retain(ref) }
 
+    /// Only an existing window boundary may constrain a movement. A sheet,
+    /// a web document, or a now-readable attribute cannot create one.
+    func observedWindowDocument(_ ref: String, matching window: AXUIElement) -> String? {
+        guard let target = registry.target(ref) else { return nil }
+        return Self.windowDocument(of: target, matching: window)
+    }
+
+    static func windowDocument(of target: ApplicationElements.Target, matching window: AXUIElement) -> String? {
+        if target.role == kAXWindowRole, CFEqual(target.element, window) {
+            return target.identity.attributes[kAXDocumentAttribute]
+        }
+        return target.context.last {
+            $0.identity.attributes[kAXRoleAttribute] == kAXWindowRole
+                && $0.native.element.map { CFEqual($0, window) } == true
+        }?.identity.attributes[kAXDocumentAttribute]
+    }
+
     /// Consume a directory's positive end-of-lifetime evidence, never a missing
     /// node in a partial content observation or a cache capacity decision.
     func retireScope(owner: NSRunningApplication, scope: String) {
@@ -70,11 +87,16 @@ import ApplicationServices
         preserveWindowReadRefresh: Bool = false, resultRows: NativeResultRowSettling? = nil,
         observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
     ) async throws -> NativeCollectedObservation {
+        var prepared: NativeFactCollector.ReadStart?
+        if fullWindowRead, childrenPage == nil, relationPage == nil {
+            prepared = try await facts.startWindowRead(
+                ref, updates: chromiumWindowReads, preserveRefresh: preserveWindowReadRefresh)
+        }
         let collection = try facts.collect(
             ref, session: session, fields: fields, maxNodes: maxNodes, maxDepth: maxDepth, childrenPage: childrenPage,
             relationPage: relationPage, advertisedFields: advertisedFields, followRelations: followRelations,
             textContent: textContent, actionDetail: actionDetail, focusedElement: focusedElement,
-            windowRead: fullWindowRead ? chromiumWindowReads : nil, preserveWindowReadRefresh: preserveWindowReadRefresh,
+            windowRead: fullWindowRead ? chromiumWindowReads : nil, prepared: prepared,
             resultRows: resultRows, observedInputWindows: observedInputWindows)
         if let resultRows { return try await resultRows.settle(original: collection) }
         return collection

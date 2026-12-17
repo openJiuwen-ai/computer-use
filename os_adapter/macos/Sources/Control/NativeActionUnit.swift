@@ -49,6 +49,12 @@ extension NativeElementControl {
             if case .windowClose(let value) = documentEvidence { return value }
             return nil
         }
+        // close_window already has a dedicated press for the original standard
+        // window's close control. Keep mouse delivery eligible without ranking
+        // it above that offer. Clicking the same control remains an ordinary click.
+        func isOrdinaryButton(for request: NativeIntent) -> Bool {
+            role == kAXButtonRole && (!request.windowCloseControl || windowCloseOwner == nil)
+        }
         var document: (any NativeActionDocumentInput)? {
             if case .standard(let value) = documentEvidence { return value }
             return nil
@@ -58,6 +64,8 @@ extension NativeElementControl {
         /// Current native leaf membership, separate from the observed owner.
         var popupElementWindowID: UInt32? = nil
         var qtComboChoice: NativeQtComboChoice? = nil
+        var choiceAncestors = [AXUIElement]()
+        var buttonMenu: (@MainActor () -> WindowGeometry.WindowMapping?)?
         var qtPopupOpener: NativeQtPopupOpener? = nil
 
         func permitsAction(_ name: String) -> Bool {
@@ -70,6 +78,28 @@ extension NativeElementControl {
 
         func enabledForAction(_ name: String) -> Bool? {
             permitsAction(name) ? enabled.map { _ in true } : false
+        }
+
+        @MainActor mutating func observeDocument(
+            _ window: AXUIElement?, application: NSRunningApplication, comboDisclosure: () -> Bool
+        ) {
+            hasObservedDocumentSurface = window != nil
+            // Ordinary document targets have no retained interaction surface.
+            // Resolve the control's own disclosure before the live window
+            // fallback can turn its press into a document command.
+            if role == kAXButtonRole, actions?.contains(where: { $0.name == kAXPressAction }) == true,
+                comboDisclosure()
+            {
+                documentEvidence = .other
+                return
+            }
+            guard let window, let subrole = AXAccess.read(window, kAXSubroleAttribute).value as? String,
+                !subrole.isEmpty else { return }
+            if subrole == kAXStandardWindowSubrole {
+                documentEvidence = .standard(NativeDocumentContext(application: application, window: window))
+            } else {
+                documentEvidence = .other
+            }
         }
 
         /// Ordinary physical windows are now resolved from the stable scope,
@@ -185,19 +215,27 @@ extension NativeElementControl {
                 facts.windowCloseCandidate = target.element
             }
         }
-        let observedWindow = target.observedInteractionSurface
-        facts.hasObservedDocumentSurface = observedWindow != nil
-        if let window = observedWindow,
-            let subrole = inspection.attribute(window, kAXSubroleAttribute) as? String, !subrole.isEmpty
-        {
-            if subrole == kAXStandardWindowSubrole {
-                facts.documentEvidence = .standard(
-                    NativeDocumentContext(application: target.application, window: window))
-            } else {
-                facts.documentEvidence = .other
+        facts.observeDocument(target.observedInteractionSurface, application: target.application) {
+            guard let parent = target.ancestors.last else { return false }
+            if let last = target.context.last, let node = last.native.element, CFEqual(node, parent),
+                let known = last.identity.attributes[kAXRoleAttribute], known != kAXComboBoxRole { return false }
+            return NativeComboListChoice.isDisclosure(
+                target.element, parent: parent, same: CFEqual,
+                role: { inspection.attribute($0, kAXRoleAttribute) as? String },
+                expanded: { inspection.attribute($0, kAXExpandedAttribute) as? Bool },
+                owner: { AXAccess.element($0, kAXParentAttribute) },
+                children: { AXAccess.elements($0, kAXChildrenAttribute, limit: 16) })
+        }
+        if role == kAXMenuItemRole {
+            let path = target.ancestors, pid = target.application.processIdentifier
+            facts.buttonMenu = {
+                NativePopupClickPolicy.buttonMenu(
+                    path, role: { AXAccess.read($0, kAXRoleAttribute).value as? String },
+                    popup: { NativeMenuSurfaces.mapping($0, pid: pid) })
             }
         }
         if explicitRequest != nil { return facts }
+        if role == kAXTextFieldRole { facts.choiceAncestors = target.ancestors }
         facts.clippedTextPress = NativeClippedTextPress.sample(target.element, role: role, actions: actions)
         facts.focusWritable = AXAccess.writable(target.element, kAXFocusedAttribute).value == true
         // Qt owns its two-path popup proof. A nil generic nested surface is

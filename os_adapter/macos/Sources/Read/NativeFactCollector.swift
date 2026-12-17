@@ -33,7 +33,8 @@ import ApplicationServices
     private let clock: @Sendable () -> TimeInterval
     private let nativeResources = AXNativeValueResources()
     private struct Acquisition {
-        let catalogue: (status: AXError, names: CFArray?)?
+        let catalogue: AXFactEncoding.AttributeCatalogue?
+        let unavailable: [String: [String: Any]]
         let sampleFields: Set<String>
         let batch: AXAttributeReader.Result
         let prefetched: [AXAttributeReader.Field]
@@ -293,7 +294,48 @@ import ApplicationServices
     }
 
     private func stamp(_ began: Int64) -> NativeCollectedObservation.Stamp {
-        .init(id: UUID().uuidString, startedAt: began, completedAt: Int64(Date().timeIntervalSince1970 * 1000))
+        .init(id: UUID().uuidString, startedAt: began, completedAt: Int64(CaptureClock.now()))
+    }
+
+    struct ReadStart {
+        let target: Target
+        let began: Int64
+        let at: TimeInterval
+        let budget: ObservationBudget
+    }
+
+    private func start(_ ref: String, anchoredRoot: Target? = nil, retryBudget: ObservationBudget? = nil) throws -> ReadStart {
+        let target = try anchoredRoot ?? readTarget(ref)
+        let began = Int64(CaptureClock.now())
+        let at = clock()
+        // Encoding and final checks share the request's one proportional reserve.
+        let budget = retryBudget ?? RequestDiagnostics.observationBudget ?? ObservationBudget(
+            deadline: min(RequestDiagnostics.deadline ?? .infinity, at + 5), startedAt: at, clock: clock)
+        return ReadStart(target: target, began: began, at: at, budget: budget)
+    }
+
+    func startWindowRead(
+        _ ref: String, updates: NativeChromiumWindowRead, preserveRefresh: Bool
+    ) async throws -> ReadStart {
+        let start = try start(ref)
+        let root = start.target
+        guard root.role == kAXWindowRole else { return start }
+        let deadline = start.budget.collectionDeadline
+        func refresh(_ input: NativeChromiumWindowRead.Input) -> NativeChromiumWindowRead.Outcome {
+            NativeChromiumWindowRead.refresh(input, root: root, deadline: deadline, clock: clock)
+        }
+        let pending = updates.observe(root.scope, preserveRefresh: preserveRefresh, target: {
+            guard let id = BackgroundEvents.nativeWindowID(root.element),
+                let process = NativeProcessIdentity.read(root.application.processIdentifier) else { return nil }
+            return .init(process: process, window: id)
+        }, sample: refresh)
+        if let input = pending, let edit = input.replacement, try await edit.settle(
+            until: deadline, clock: clock, selection: { try edit.selection(until: deadline) },
+            refresh: { refresh(input) }
+        ) {
+            try validateRetainedTarget(root)
+        }
+        return start
     }
 
     func collect(
@@ -301,31 +343,18 @@ import ApplicationServices
         childrenPage: NativeInspectQuery.ChildrenPage? = nil, relationPage: NativeInspectQuery.RelationPage? = nil,
         advertisedFields: [String] = [], followRelations: [String] = [], textContent: Bool = false,
         actionDetail: NativeActionDetail = .full, focusedElement: Bool = false,
-        windowRead: NativeChromiumWindowRead? = nil, preserveWindowReadRefresh: Bool = false,
+        windowRead: NativeChromiumWindowRead? = nil, prepared: ReadStart? = nil,
         retryBudget: ObservationBudget? = nil, anchoredRoot: Target? = nil,
         resultRows: NativeResultRowSettling? = nil, observedInputWindows: [AXUIElement: ApplicationElements.InputWindowWitness] = [:]
     ) throws -> NativeCollectedObservation {
-        var root = try anchoredRoot ?? readTarget(ref)
+        let readStart = try prepared ?? start(ref, anchoredRoot: anchoredRoot, retryBudget: retryBudget)
+        var root = readStart.target
         // Only the path traversed in this collection is complete. Historical
         // ancestors on a subtree root do not prove omitted owners disappeared.
         root.contextComplete = anchoredRoot != nil || root.role == kAXWindowRole
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
-        let startedAt = clock()
-        // The request already owns its absolute deadline. Preserve its local
-        // encoding/final-check reserve once, proportionally to time actually
-        // left; a fixed 200ms reserve used to discard every short observation.
-        let budget = retryBudget ?? RequestDiagnostics.observationBudget ?? ObservationBudget(
-            deadline: min(RequestDiagnostics.deadline ?? .infinity, startedAt + 5), startedAt: startedAt, clock: clock)
+        let began = readStart.began, startedAt = readStart.at
+        let budget = readStart.budget
         let deadline = budget.collectionDeadline
-        if childrenPage == nil, relationPage == nil, root.role == kAXWindowRole {
-            windowRead?.observe(root.scope, preserveRefresh: preserveWindowReadRefresh, target: {
-                guard let id = BackgroundEvents.nativeWindowID(root.element),
-                    let process = NativeProcessIdentity.read(root.application.processIdentifier) else { return nil }
-                return .init(process: process, window: id)
-            }) { input in
-                NativeChromiumWindowRead.refresh(input, root: root, deadline: deadline, clock: clock)
-            }
-        }
         // Settable is a distinct native query, not an AX attribute name. Keep
         // its false/unsupported/error results separate from value reads.
         var queue: [(Target, String, Int)] = [(root, ref, 0)]
@@ -407,11 +436,8 @@ import ApplicationServices
         } else {
             subtree = nil
         }
-        let batchableRelations = subtree == nil ? ["AXParent", "AXWindow"] : ["AXParent", "AXTitleUIElement", "AXWindow"]
-        let batchedRelations = batchableRelations.filter {
-            !followed.contains($0)
-        }
-        var liveRelations = [String: [String: AXUIElement]]()
+        let batchedRelations = ["AXParent", "AXTitleUIElement", "AXWindow"].filter { !followed.contains($0) }
+        var liveRelations = [String: [String: AXRead<AXUIElement>]]()
         func key(_ element: AXUIElement) -> Identity {
             Identity(
                 pid: root.application.processIdentifier, launched: root.launched, element: element, scope: root.scope)
@@ -470,17 +496,15 @@ import ApplicationServices
         ) throws -> Acquisition {
             if withinBudget == nil { AXMessaging.configure(element) }
             let canRead = withinBudget ?? { try reading(element) }
-            let catalogue: (status: AXError, names: CFArray?)?
+            let catalogue: AXFactEncoding.AttributeCatalogue?
             if (includeIdentity || needsCatalogue), try canRead() {
                 let metric = RequestDiagnostics.metrics?.start(.readCatalogue)
                 var names: CFArray?
                 let status = AXUIElementCopyAttributeNames(element, &names)
                 metric?.end()
-                catalogue = (status, names)
+                catalogue = .init(status: status, raw: names)
             } else { catalogue = nil }
-            let unavailable = catalogue.map {
-                AXFactEncoding.advertisedFieldFailures(advertisedNames, status: $0.status, names: $0.names)
-            } ?? [:]
+            let unavailable = catalogue?.failures(advertisedNames) ?? [:]
             let sampleFields = unavailable.isEmpty ? readableFields : readableFields.filter {
                 unavailable[$0]?["state"] as? String != "unsupported"
             }
@@ -489,13 +513,11 @@ import ApplicationServices
             // The default tree visits passive descendants. An exact property
             // query or the independently resolved focused object keeps its range.
             let deferStaticTextRange = textContent && includeIdentity
-            if deferStaticTextRange, catalogue?.status == .success,
-                let names = catalogue?.names as? [String], !names.contains(kAXSelectedTextRangeAttribute)
-            {
+            if deferStaticTextRange, catalogue?.declared?.contains(kAXSelectedTextRangeAttribute) == false {
                 fields.removeAll { $0 == kAXSelectedTextRangeAttribute }
             }
             let identityFields = includeIdentity ? catalogue.map {
-                AXIdentity.positionRequest(ElementIdentity.keys, status: $0.status, names: $0.names)
+                AXIdentity.positionRequest(ElementIdentity.keys, declared: $0.declared)
             } : nil
             if let identity = identityFields {
                 fields += identity.keys.filter { !fields.contains($0) }
@@ -556,7 +578,7 @@ import ApplicationServices
             if let identityFields, let catalogue {
                 identity = AXIdentity.fromObservationBatch(
                     status: batch.status, raw: batch.raw, fields: batch.batchFields,
-                    catalogueStatus: catalogue.status, catalogue: catalogue.names)
+                    catalogueStatus: catalogue.status, requested: identityFields)
                 if identity == nil {
                     let sampled = Self.sampledIdentity(
                         batch, keys: Set(identityFields.keys), absent: identityFields.absent)
@@ -572,8 +594,8 @@ import ApplicationServices
                 }
             }
             return Acquisition(
-                catalogue: catalogue, sampleFields: sampleSet, batch: batch, prefetched: prefetched, identity: identity,
-                identityConflict: identityConflict)
+                catalogue: catalogue, unavailable: unavailable, sampleFields: sampleSet, batch: batch,
+                prefetched: prefetched, identity: identity, identityConflict: identityConflict)
         }
         func sample(
             _ target: Target, nodeID: String, acquisition: Acquisition, withinBudget: (() throws -> Bool)? = nil
@@ -586,9 +608,8 @@ import ApplicationServices
             var nativeReads = [String: NativeCollectedObservation.AttributeRead]()
             var textCountDeclared = false
             if needsCatalogue, let catalogue = acquisition.catalogue {
-                let status = catalogue.status, attributes = catalogue.names
-                textCountDeclared =
-                    status == .success && (attributes as? [String])?.contains("AXNumberOfCharacters") == true
+                let status = catalogue.status, attributes = catalogue.raw
+                textCountDeclared = catalogue.declared?.contains("AXNumberOfCharacters") == true
                 // Preserve the actual catalogue already obtained for profile
                 // validation. It is a method result, not a fabricated AX field.
                 if status == .success, let attributes {
@@ -605,10 +626,8 @@ import ApplicationServices
                 }
                 // Writable probes use a different API, but their underlying
                 // attribute declaration is still the provider's native name.
-                let unavailable = AXFactEncoding.advertisedFieldFailures(
-                    advertisedNames, status: status, names: attributes)
                 for (name, nativeName) in advertised {
-                    if let failure = unavailable[nativeName] {
+                    if let failure = acquisition.unavailable[nativeName] {
                         if failure["state"] as? String == "unsupported" {
                             missing[name] = failure
                         } else {
@@ -616,8 +635,7 @@ import ApplicationServices
                         }
                     }
                 }
-                relationFailures = AXFactEncoding.advertisedFieldFailures(
-                    followRelations, status: status, names: attributes)
+                relationFailures = catalogue.failures(followRelations)
             }
             let batch = acquisition.batch
             let keys = batch.batchFields
@@ -630,8 +648,7 @@ import ApplicationServices
             if withinBudget == nil, batch.fields.contains(where: { $0.timedOut }) {
                 reasons.insert("collection time budget")
             }
-            let attributes = raw as? [Any]
-            if let raw, attributes?.count != keys.count {
+            if let raw, CFArrayGetCount(raw) != keys.count {
                 // A malformed batch cannot be zipped to requested names.
                 // Retain its actual shape separately from per-field failures.
                 nativeProperties.append(.raw([
@@ -650,9 +667,9 @@ import ApplicationServices
                 ]))
             }
             if withinBudget == nil, !batchedRelations.isEmpty {
-                let links = batch.fields.compactMap { field -> (String, AXUIElement)? in
-                    guard batchedRelations.contains(field.name), let element = field.batchedElement else { return nil }
-                    return (field.name, element)
+                let links = batch.fields.compactMap { field -> (String, AXRead<AXUIElement>)? in
+                    guard batchedRelations.contains(field.name), let result = field.batchedRelation else { return nil }
+                    return (field.name, result)
                 }
                 if !links.isEmpty {
                     liveRelations[nodeID] = Dictionary(uniqueKeysWithValues: links)
@@ -1021,7 +1038,7 @@ import ApplicationServices
                         // child. Only a known descendant of the read scope can
                         // narrow its original dispatch window.
                         let windowWitness = property == kAXChildrenAttribute && !observedInputWindows.isEmpty
-                            ? acquisition.batch.fields.first { $0.name == kAXWindowAttribute }?.batchedElement
+                            ? acquisition.batch.fields.first { $0.name == kAXWindowAttribute }?.batchedRelation?.value
                                 .flatMap { observedInputWindows[$0] } : nil
                         guard
                             let (life, child) = try related(
@@ -1431,7 +1448,7 @@ import ApplicationServices
     ) throws -> NativeCollectedObservation {
         var root = try readTarget(ref)
         root.contextComplete = root.role == kAXWindowRole
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(CaptureClock.now())
         let startedAt = clock()
         let budget = ObservationBudget(
             deadline: min(RequestDiagnostics.deadline ?? .infinity, startedAt + 5), startedAt: startedAt, clock: clock)

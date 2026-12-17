@@ -52,6 +52,9 @@ pub(crate) struct ComparisonTree {
     pub reading_predecessors: HashMap<String, Option<String>>,
     pub model_notes: Arc<Vec<(String, String)>>,
     pub visible_lines: Option<Vec<String>>,
+    pub shared: Vec<visible::SharedRecord>,
+    /// Inline item status owners. Shared sources are already indexed above.
+    pub local_status: Vec<String>,
     pub failed: bool,
 }
 
@@ -262,6 +265,9 @@ pub(crate) struct TreeDelta {
     changes: Vec<(String, Change)>,
     by_ref: HashMap<String, Change>,
     pub hunks: Option<Vec<visible::Hunk>>,
+    pub shared_context: Vec<usize>,
+    pub unchanged_control_groups: HashSet<String>,
+    pub unreported_status: Vec<String>,
     pub renumbered: Vec<(String, String)>,
     pub missing: Vec<String>,
     pub context: HashSet<String>,
@@ -271,8 +277,9 @@ pub(crate) struct TreeDelta {
     pub viewport_columns_changed: Vec<(String, Option<String>)>,
     pub viewport_notes: HashMap<String, Vec<ViewportChange>>,
     pub reading_changed: HashSet<String>,
-    pub note_changes: Vec<String>,
+    pub note_changes: NoteChanges,
     pub action_catalogue_completed: HashSet<String>,
+    pub action_tail_changed: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -410,6 +417,9 @@ struct WorkingDelta<'a> {
     new: NodeIndex<'a>,
     changes: OrderedChanges<'a>,
     hunks: Option<Vec<visible::Hunk>>,
+    shared_context: Vec<usize>,
+    unchanged_control_groups: HashSet<String>,
+    unreported_status: Vec<String>,
     renumbered: Vec<(String, String)>,
     missing: Vec<&'a str>,
     context: HashSet<&'a str>,
@@ -419,8 +429,9 @@ struct WorkingDelta<'a> {
     viewport_columns_changed: Vec<(String, Option<String>)>,
     viewport_notes: HashMap<String, Vec<ViewportChange>>,
     reading_changed: HashSet<String>,
-    note_changes: Vec<String>,
+    note_changes: NoteChanges,
     action_catalogue_completed: HashSet<&'a str>,
+    action_tail_changed: HashSet<&'a str>,
 }
 
 impl WorkingDelta<'_> {
@@ -438,6 +449,9 @@ impl WorkingDelta<'_> {
         );
         delta.coverage_changed = self.coverage_changed.into_iter().map(str::to_owned).collect();
         delta.hunks = self.hunks;
+        delta.shared_context = self.shared_context;
+        delta.unchanged_control_groups = self.unchanged_control_groups;
+        delta.unreported_status = self.unreported_status;
         delta.renumbered = self.renumbered;
         delta.layout_changed = self.layout_changed;
         delta.viewport_columns_changed = self.viewport_columns_changed;
@@ -445,6 +459,7 @@ impl WorkingDelta<'_> {
         delta.note_changes = self.note_changes;
         delta.reading_changed = self.reading_changed;
         delta.action_catalogue_completed = self.action_catalogue_completed.into_iter().map(str::to_owned).collect();
+        delta.action_tail_changed = self.action_tail_changed.into_iter().map(str::to_owned).collect();
         delta
     }
 }
@@ -453,20 +468,37 @@ impl WorkingDelta<'_> {
 #[path = "diff/tests.rs"]
 mod tests;
 
-fn compare_model_notes(before: &[(String, String)], display: &CurrentTree) -> Vec<String> {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NoteChanges {
+    pub current: Vec<String>,
+    pub withdrawal: Option<String>,
+}
+
+impl NoteChanges {
+    pub fn len(&self) -> usize { self.current.len() + usize::from(self.withdrawal.is_some()) }
+    fn is_empty(&self) -> bool { self.len() == 0 }
+}
+
+fn compare_model_notes(before: &[(String, String)], display: &CurrentTree) -> NoteChanges {
     let after = display.comparison.model_notes.as_slice();
-    if before == after { return Vec::new(); }
+    if before == after { return NoteChanges::default(); }
     let previous: HashMap<_, _> = before.iter().map(|(key, text)| (key, text)).collect();
     let current: HashSet<_> = after.iter().map(|(key, _)| key).collect();
     let changed = after.iter()
         .filter(|(key, text)| previous.get(key) != Some(&text))
-        .map(|(_, text)| text.clone());
-    let removed = before.iter()
+        .map(|(_, text)| text.clone()).collect();
+    // A withdrawn note is evidence about the previous reply. It is not
+    // recoverable from current captured details, so do not put it in a slot
+    // needed by a new note. Never infer withdrawal from a hidden current key.
+    let removed: Vec<_> = before.iter()
         .filter(|(key, _)| {
             key != crate::render::OVERFLOW_NOTE && !current.contains(key) && !display.hidden_notes.contains(key)
         })
-        .map(|(key, _)| format!("{key}: no longer reported."));
-    changed.chain(removed).collect()
+        .map(|(key, _)| key.as_str()).collect();
+    NoteChanges {
+        current: changed,
+        withdrawal: (!removed.is_empty()).then(|| format!("{}: no longer reported.", removed.join(", "))),
+    }
 }
 
 fn compare_viewport_notes(
@@ -614,8 +646,9 @@ fn compare<'a>(
     }
     WorkingDelta {
         display, new, changes, missing, context, expanded, coverage_changed, layout_changed,
-        hunks: None, renumbered: Vec::new(),
-        viewport_columns_changed, viewport_notes, action_catalogue_completed,
+        unchanged_control_groups: HashSet::new(),
+        hunks: None, shared_context: Vec::new(), unreported_status: Vec::new(), renumbered: Vec::new(),
+        viewport_columns_changed, viewport_notes, action_catalogue_completed, action_tail_changed: Default::default(),
         reading_changed: before.reading_predecessors.keys().chain(after.reading_predecessors.keys())
             .filter(|id| before.reading_predecessors.get(*id) != after.reading_predecessors.get(*id))
             .cloned().collect(),
@@ -643,31 +676,48 @@ fn compare_visible<'a>(
     let mut changes = OrderedChanges::new();
     let mut coverage_changed = HashSet::new();
     let mut action_catalogue_completed = HashSet::new();
+    let mut action_tail_changed = HashSet::new();
+    let mut unchanged_control_groups = HashSet::new();
     let (previous_refs, current_refs) = refs;
     // A display alias belongs to a native binding for the session. Match only
     // unique bindings in this scope, including after restoring a detached baseline.
     let mut originals = None;
     let mut renumbered = Vec::new();
     let mut paired = HashSet::new();
-    for node in &after.nodes {
-        let id = node.reference.as_str();
-        if let Some(index) = old.get(id) {
+    let mut context = HashSet::new();
+    let folded = visible::declaration_only(&before.shared, &old);
+    let members = visible::declaration_only(&after.shared, &new);
+    let displayed = after.nodes.iter().map(|node| (node.reference.as_str(), Some(node)));
+    for (id, node) in displayed.chain(members.into_iter().map(|id| (id, None))) {
+        if let (Some(index), Some(node)) = (old.get(id), node) {
             let prior = &before.nodes[*index];
+            // A rebound alias has already forced a fresh scope. Only a
+            // matching visible digest proves this group can be left out.
+            if !node.content.is_empty() && prior.content == node.content {
+                unchanged_control_groups.insert(id.to_owned());
+            }
             if prior.coverage != node.coverage {
                 changes.insert(id, Change::Modified);
                 coverage_changed.insert(id);
+            }
+            if !prior.signature.is_empty() && !node.signature.is_empty() && prior.signature != node.signature
+                && previous_refs.get(id).is_some_and(|binding| Some(binding) == current_refs.get(id))
+            {
+                changes.insert(id, Change::Modified);
+                action_tail_changed.insert(id);
             }
             if prior.action_catalogue_complete == Some(false) && node.action_catalogue_complete == Some(true) {
                 changes.insert(id, Change::Modified);
                 action_catalogue_completed.insert(id);
             }
         } else if !previous_refs.contains_key(id) {
-            let (prior, current) = originals.get_or_insert_with(|| {
-                (unique_binding_owners(previous_refs), unique_binding_owners(current_refs))
+            let Some(target) = current_refs.get(id).map(String::as_str) else { continue; };
+            let (prior, current, extra) = originals.get_or_insert_with(|| {
+                (unique_binding_owners(previous_refs), unique_binding_owners(current_refs),
+                    folded.iter().copied().collect::<HashSet<_>>())
             });
-            let target = current_refs[id].as_str();
             if let Some(Some(previous)) = prior.get(target) {
-                if current.get(target) == Some(&Some(id)) && old.contains_key(previous)
+                if current.get(target) == Some(&Some(id)) && (old.contains_key(previous) || extra.contains(previous))
                     && !current_refs.contains_key(*previous)
                 {
                     paired.insert(*previous);
@@ -676,9 +726,20 @@ fn compare_visible<'a>(
             }
         }
     }
-    let missing: Vec<_> = before.nodes.iter().map(|n| n.reference.as_str())
+    let mut missing: Vec<_> = before.nodes.iter().map(|n| n.reference.as_str())
         .filter(|id| !new.contains_key(id) && !paired.contains(id)).collect();
-    let mut context = HashSet::new();
+    let mut hunks = visible::between(lines.0, lines.1);
+    // A new or retired command legend is explanatory text. Keep the original
+    // physical row numbers when describing changes to the controls below it.
+    if !hunks.is_empty() {
+        let hint = visible::key(crate::render::atoms::MENU_HINT);
+        hunks.retain_mut(|hunk| {
+            if lines.0[hunk.previous.clone()].first() == Some(&hint) { hunk.previous.start += 1; }
+            if lines.1[hunk.current.clone()].first() == Some(&hint) { hunk.current.start += 1; }
+            !hunk.previous.is_empty() || !hunk.current.is_empty()
+        });
+    }
+    let shared_context = visible::declaration_changes(&mut hunks, before, &after.shared, refs);
     for id in &missing {
         let mut parent = before.nodes[old[id]].parent.as_deref();
         while let Some(p) = parent {
@@ -686,10 +747,18 @@ fn compare_visible<'a>(
             parent = before.nodes[old[p]].parent.as_deref();
         }
     }
+    missing.extend(folded.into_iter().filter(|id| {
+        previous_refs.contains_key(*id) && !current_refs.contains_key(*id) && !paired.contains(id)
+    }));
     WorkingDelta {
         display, viewport_notes: compare_viewport_notes(before, after, &new), new, changes, missing,
-        context, expanded: Default::default(), coverage_changed, action_catalogue_completed,
-        hunks: Some(visible::between(lines.0, lines.1)), renumbered, reading_changed: Default::default(),
+        context, expanded: Default::default(), coverage_changed, action_catalogue_completed, action_tail_changed,
+        unreported_status: if hunks.is_empty() {
+            Vec::new()
+        } else {
+            visible::unreported_status(before, after, current_refs)
+        },
+        hunks: Some(hunks), shared_context, unchanged_control_groups, renumbered, reading_changed: Default::default(),
         note_changes: compare_model_notes(&before.model_notes, display),
         layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
     }
@@ -837,8 +906,9 @@ pub(crate) fn plan_document_diff_trees(
             deltas.push(None);
             continue;
         };
-        if previous.keys().any(|reference| current.contains_key(reference)
-            && previous_refs.get(*reference) != current_refs.get(*reference))
+        let rebound = |id: &str| previous_refs.get(id).zip(current_refs.get(id)).is_some_and(|(a, b)| a != b);
+        if previous.keys().any(|id| current.contains_key(id) && rebound(id))
+            || old.shared.iter().chain(&comparison.shared).flat_map(|record| &record.field.members).any(|id| rebound(id))
         {
             deltas.push(None);
             continue;

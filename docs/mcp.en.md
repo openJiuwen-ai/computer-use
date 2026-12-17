@@ -117,6 +117,65 @@ Distinct popups and explicit reads remain separate. Object writes can include re
 `result.observation`, with `observation_status` and `observation_error`. An observation error leaves the action
 receipt available. Request screenshots explicitly and use the UI to judge the application outcome.
 
+### Multiple actions and delayed results
+
+Use one synchronous script for known steps. You can bind controls in advance or call
+`app.element(21, window=win).click()` inside the block. Looking up a retained number
+in the same window can keep a read pending when the SDK already knows its membership.
+Name and path lookups, other windows and explicit reads first complete the pending observation.
+This example assumes that editing the destination cannot change the express option and that
+the user wants express delivery and one submission. `first` is the observation that supplied the numbers.
+
+```python
+dest, express, save = (app.element(i, window=win) for i in (12, 17, 21))
+toggle = express.state_in(first).toggle
+if toggle in ("on", "off"):
+    with app.batch() as group:
+        dest.type_text("Lake", replace=True)
+        if toggle == "off":
+            express.click()
+        save.click()
+    result = group.last_result
+    print(result.status, result.observation_status)
+else:
+    print("Check the express option before editing")
+```
+
+`state_in` uses the original captured object. It makes no live query. An unreported or
+contradictory field is `None`. A mixed checkbox has `toggle="mixed"`. Selecting a different
+window or using a stale control cannot substitute another object's state. If an earlier step
+may affect the decision, use a fresh `express.read()` at that point.
+
+Each action runs immediately. Eligible text edits and single left clicks can share a final
+automatic observation. Reading `group.last_result` inside the block completes a pending read.
+A later error leaves earlier inputs in place. Menus, dialogs and decisions still require
+the relevant observations. Check the last result before reading again.
+
+`app.type_text(text, window=win)` finishes any pending read before selecting the receiver.
+When typing targets that exact root window, a following independent edit or click on a bound element can provide the shared read.
+Typing without a window or into a child window still gets its own read.
+
+For a delayed status, compare the previous value with a unique new fact. A stable status
+element can wait for a case-sensitive literal with
+`status.read(until_text=expected, timeout_ms=1800)`. A wait shares one budget across
+samples (default 2000 ms, valid range 1 to 30000 ms). Omit the cursor. Only the last
+observation is published. It can still show the old value. Check the returned text,
+including the source and meaning of the match. For example, `Saved #1` also matches
+an old `Saved #19`. If the status always ends with a period, include it in `Saved #1.`
+and verify that the match belongs to the current order's status. A failed read or
+cancellation can still raise. Keep the original receipt and avoid repeating an uncertain submission.
+Long text may appear as excerpts. To check a missing match, inspect the captured facts with
+`observation.read_details(element=ref)`. To read current text, start with `element.read_text()`
+and continue with `element.read_text(cursor=page.next)` when the page has a next cursor.
+While waiting, the SDK tries to keep an excerpt containing the literal in the requested subtree.
+Separate related branches may appear in the observation without ending the wait. Verify the control
+number, field and complete message. Generated roles, labels and excerpt markers also appear in
+displayed text and cannot prove task completion on their own. Uncollected text remains unknown.
+If the app replaces the message on every save, bind the stable status region that
+contains it and read that subtree. If the region itself disappears, recheck the
+original window. A previous reference still identifies the original object.
+See [execution progress](design/execution-progress.md) for recovery after an interruption.
+
 ### Python SDK
 
 Save this example as `list_apps.py` and run it with `uv run --python 3.12 --no-sync python list_apps.py`.
@@ -139,7 +198,9 @@ Existing Elements and image points retain their bindings. Name and path lookups 
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
 On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
-same-name instances. Select a row from `catalogue.windows` and call `computer.app(row.app_id).read(window=row.window_ref)`.
+same-name instances. If a display name has no match, an exact bundle name can identify a single running app, such as
+`TextEdit` when its display name is localized. Select a row from `catalogue.windows` and call
+`computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.
 On macOS and Windows, `app.close_window(ref)` requests normal window closure. The caller handles save prompts.
 
@@ -154,6 +215,21 @@ app.click(at=p)
 p = computer.point((120, 80))         # From a desktop screenshot already received.
 computer.click(target=p)
 ```
+
+To aim a screenshot click, preview the point in one tool call.
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+MCP returns a 3x magnified crop around the selected point. The crosshair marks the point, and the rulers
+give coordinates on the screenshot used to create it.
+To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
+Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
+the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
+If a later read delivers a new window image, existing points keep their original mapping and new points use the new image.
 
 A single left App coordinate click on macOS can use a selectable item's Press action when it hits an open menu item.
 Use `app.click(at=p, force_pointer=True)` when the mouse event is required.
@@ -241,10 +317,14 @@ An observation without an image returns `observation_error`; check what already 
 Older drivers without the state capability fail explicitly instead of synthesizing state from a local timer.
 Ordinary `begin_drag()`, `status()` and `release()` calls do not add screenshots; release receipts are delivered as usual.
 
-`app.drag(start, end, window=ref)` remains a window-directed, one-shot drag. On macOS, controls that poll the system's
-pressed-button state may receive directed drag events while still reading the left button as up, even in a foreground window.
-`App.begin_drag()` has the same compatibility boundary. Verify the control's actual position or value, and choose global input
-explicitly when the task permits it; App dragging never switches routes automatically.
+When both points are known in the same window image, prefer one call to `app.drag(start, end, window=ref)`.
+Use a segmented drag when you need to observe the interface before choosing the next point. On macOS, an
+application may finish a drop during movement, even when the SDK still reports `holding`. Finish the paired
+release and check what reached the destination before attempting another drag.
+
+For either kind of window-directed drag, controls that poll the system's button state may receive directed events
+while reading the left button as up, even in a foreground window. Verify the control's actual position or value.
+App dragging never switches to global input automatically.
 
 See the [SDK API](../computer_use_engine/__init__.pyi) for full signatures. To install only the SDK, use `uv sync --no-dev`.
 For development packages, see [packaging](../PACKAGING.md).

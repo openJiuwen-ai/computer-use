@@ -24,7 +24,7 @@ import ApplicationServices
                         ? (mode == "read"
                             ? try access.scopes.readScope(initial).wire : try access.scopes.inputScope(initial).wire)
                         : mode == "read"
-                            ? try access.scopes.observationTarget(initial).wire : try access.scopes.target(initial).wire
+                            ? try access.scopes.observationTarget(initial).wire : try access.scopes.target(initial).scope.wire
 
     }
 }

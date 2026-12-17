@@ -4,7 +4,13 @@ import pytest
 from openjiuwen.core.foundation.llm import ToolMessage
 
 from computer_use_agent.history import compact_observations, remember_observations, trim_tool_text
-from computer_use_agent.outcome import LAST_STEP_UNSENT_MARKER, MARKER, SCOPE_MARKER, UNSENT_MARKER
+from computer_use_agent.outcome import (
+    INPUT_UNSENT_MARKER,
+    LAST_STEP_UNSENT_MARKER,
+    MARKER,
+    SCOPE_MARKER,
+    UNSENT_MARKER,
+)
 
 
 def _result(*texts):
@@ -18,7 +24,7 @@ def _message(result, prefix="", suffix=""):
     )
 
 
-@pytest.mark.parametrize("marker", [MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER])
+@pytest.mark.parametrize("marker", [MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER, INPUT_UNSENT_MARKER])
 def test_known_outcome_markers_do_not_disable_exact_tree_deduplication(marker):
     tree = 'Window 0, App: "Notes".\nTree: full\n1 text field: Original title'
     error = "ComputerUseError: original failure\nEffect: possible"
@@ -155,3 +161,28 @@ def test_mapped_mcp_reply_without_trees_keeps_evidence_under_text_budget():
 
     assert not trim_tool_text(messages, budget=100, head=80)
     assert messages[0].content == first.content
+
+
+def test_earlier_post_survives_exact_tree_compaction_and_final_refusal():
+    from computer_use_agent.outcome import annotate_result
+
+    tree = 'Window 0, App: "Notes".\nTree: full\n1 text field: Original title'
+    refusal = "ComputerUseError: current click unavailable\nEffect: none"
+    result = _result(tree, refusal)
+    step = {
+        "number": 1, "completion": "finished", "failure": {"effect": "possible"},
+        "nativeRequest": {"inputEventPosted": True},
+    }
+    progress = {"completion": "finished", "isError": True, "steps": [step]}
+    result["_meta"] = {"computer-use": {"progress": progress, "failure": {"inputRefusal": "outsideViewport"}}}
+    data, _ = annotate_result(
+        {"mcp_result": result, "execution_progress": progress, "content": tree + "\n\n" + refusal}, refusal
+    )
+    messages = [ToolMessage(content=data["content"], tool_call_id=str(i)) for i in range(2)]
+    for message in messages:
+        remember_observations(message, result)
+    assert compact_observations(messages)
+    assert "Original title" not in messages[0].content and tree in messages[1].content
+    for message in messages:
+        assert message.content.startswith(LAST_STEP_UNSENT_MARKER)
+        assert message.content.count("input event was posted") == 1 and refusal in message.content

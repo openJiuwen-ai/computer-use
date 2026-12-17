@@ -13,6 +13,23 @@ final class KeyboardLayoutTests: XCTestCase {
         return try Input.chord(key, layout: { source })
     }
 
+    @MainActor func testShortcutStillMatchesAfterTheLastReceiverQuery() throws {
+        let original = try chord("super+a", layout: "US")
+        let changed = try chord("super+a", layout: "French")
+        for index in 0...1 {
+            var current = original
+            XCTAssertThrowsError(try original.validateDown(at: index, receiver: { current = changed }) { current }) {
+                XCTAssertEqual(($0 as? DriverError)?.code, .inputUnavailable)
+            }
+            XCTAssertNoThrow(try original.validateDown(at: index, receiver: { current = original }) { current })
+        }
+        let named = try Input.chord("shift+Right")
+        try named.validateDown(at: 1, receiver: {}) {
+            XCTFail("a named key has no typing layout dependency")
+            return named
+        }
+    }
+
     @MainActor func testFrenchSelectAllUsesTheKeyThatProducesA() throws {
         let binding = try chord("super+a", layout: "French")
         XCTAssertEqual(binding.code, 12)

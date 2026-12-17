@@ -69,7 +69,7 @@ def test_marking_is_idempotent():
 def test_marker_forbids_the_retry_that_duplicates_a_record():
     lowered = MARKER.lower()
     assert "may already have been delivered" in lowered
-    assert "not the same as" in lowered
+    assert "unconfirmed by the receipt alone" in lowered
     assert "never repeat this action" in lowered
 
 
@@ -239,3 +239,108 @@ def test_later_unsent_step_keeps_earlier_dispatch(status):
     assert data["content"].startswith(LAST_STEP_UNSENT_MARKER)
     assert "Action [dispatched]" in data["content"]
     assert error.startswith(LAST_STEP_UNSENT_MARKER)
+
+
+@pytest.mark.parametrize("counter", ["dispatchCount", "verifiedCount"])
+def test_later_unsent_step_keeps_prior_dispatch_outside_the_retained_receipt_tail(counter):
+    progress = {"receiptCount": 9, counter: 1, "receipts": [{"status": "failed"}] * 8}
+    data, error = annotate_result({"content": UNSENT_CLICK, "execution_progress": progress}, UNSENT_CLICK)
+    assert data["content"].startswith(LAST_STEP_UNSENT_MARKER)
+    assert error.startswith(LAST_STEP_UNSENT_MARKER)
+
+
+@pytest.mark.parametrize("body", [
+    "No requested click sent", "outside the selected window's captured scope", "Action [dispatched]: #1 click",
+    "Effect: possible", "dispatched", OUT_OF_SCOPE, UNSENT_CLICK,
+])
+def test_read_or_stdout_cannot_supply_its_own_input_result(body):
+    progress = {"executionId": 4, "completion": "finished", "dispatchCount": 0, "receipts": [], "receiptCount": 0}
+    raw = {
+        "isError": False,
+        "content": [{"type": "text", "text": body}],
+        "_meta": {"computer-use": {"progress": progress, "receipts": []}},
+    }
+    data, error = annotate_result({"content": body, "execution_progress": progress, "mcp_result": raw}, None)
+    assert data["content"] == body and error is None
+
+
+@pytest.mark.parametrize("previous", [
+    {"interrupted_progress": {"dispatchCount": 1}},
+    {"earlier_interrupted_progress": [{"verifiedCount": 1}]},
+    {"omitted_interruptions": {"count": 1, "dispatchCount": 1}},
+    {"omitted_interruptions": {"count": 1, "mouseReleasePosted": True}},
+    {"omitted_interruptions": {"count": 1, "requestDispatched": True}},
+    {"interrupted_progress": {"steps": [{"completion": "unknown", "nativeRequest": {"inputEventPosted": True}}]}},
+    {"earlier_interrupted_progress": [
+        {"steps": [{"completion": "unknown", "nativeRequest": {"dispatch": "partial"}}]},
+    ]},
+])
+def test_last_refusal_never_denies_an_interrupted_dispatch(previous):
+    data, error = annotate_result({"content": UNSENT_CLICK, **previous}, UNSENT_CLICK)
+    assert data["content"].startswith(LAST_STEP_UNSENT_MARKER)
+    assert error.startswith(LAST_STEP_UNSENT_MARKER)
+
+
+def test_a_lost_reply_target_is_not_a_diagnostic_for_the_current_call():
+    body = "probe"
+    notice = "\n\nExecution #1 completion unknown. Last: no requested input sent [dispatched]. Do not replay."
+    raw = {"content": [{"type": "text", "text": body}], "isError": False}
+    data, error = annotate_result({"content": body + notice, "mcp_result": raw}, None)
+    assert data["content"] == body + notice and error is None
+
+
+def test_conflicting_dispatch_evidence_prevents_a_refusal_hint():
+    from computer_use.errors import ComputerUseError
+    from computer_use_mcp.receipts import failure_evidence
+
+    failure = ComputerUseError({
+        "code": "input_unavailable", "target": "Save", "effect": "possible",
+        "detail": "the original element made viewport progress but is still outside the bounded preparation; "
+                  "no requested click sent",
+    })
+    failure.action_receipt = {"target": "Save", "status": "dispatched", "detail": "Sent"}
+    evidence = failure_evidence(failure)
+    progress = {"executionId": 1, "dispatchCount": 1, "receiptCount": 1, "failure": evidence}
+    raw = {
+        "isError": True, "content": [{"type": "text", "text": UNSENT_CLICK}],
+        "_meta": {"computer-use": {"progress": progress, "failure": evidence}},
+    }
+    data, error = annotate_result(
+        {"content": UNSENT_CLICK, "mcp_result": raw, "execution_progress": progress}, UNSENT_CLICK
+    )
+    assert data["content"].startswith(MARKER) and error.startswith(MARKER)
+
+
+def test_receipt_notice_uses_delivered_evidence_before_another_read():
+    assert "by the receipt alone" in MARKER
+    assert "returned observation first" in MARKER
+    assert "only if" in MARKER and "never repeat this action" in MARKER.lower()
+
+
+@pytest.mark.parametrize("detail", [
+    "editor selection restoration failed; no requested input sent",
+    "observed Web keyboard ownership is unavailable; no requested text was sent",
+])
+def test_an_unsent_keyboard_input_never_suggests_a_pointer_action(detail):
+    text = f"ComputerUseError: type_text [Subject]: {detail}\nEffect: possible"
+    marked = annotate(text)
+    assert "requested input was not dispatched" in marked
+    assert "scroll" not in marked.lower() and "click" not in marked.lower()
+    assert annotate(marked) == marked
+
+
+@pytest.mark.parametrize("body,marker", [(UNSENT_CLICK, UNSENT_MARKER), (OUT_OF_SCOPE, SCOPE_MARKER)])
+def test_legacy_mcp_only_trusts_the_terminal_error_block(body, marker):
+    blocks = [{"type": "text", "text": body}]
+    old = {"isError": True, "content": blocks}
+    data, error = annotate_result({"content": body, "mcp_result": old}, body)
+    assert data["content"].startswith(marker) and error.startswith(marker)
+    for raw in ({"isError": False, "content": blocks},
+                {"isError": True, "content": [*blocks, {"type": "text", "text": "Unrelated error"}]}):
+        data, _ = annotate_result({"content": body, "mcp_result": raw}, body)
+        assert data["content"] == body
+
+
+def test_stopped_earlier_interruption_suppresses_suggestions_to_act_again():
+    data = {"content": UNSENT_CLICK, "earlier_interrupted_progress": [{"stopReason": "user_stopped"}]}
+    assert annotate_result(data, UNSENT_CLICK) == (data, UNSENT_CLICK)

@@ -11,6 +11,7 @@ import Carbon
     var qualifiedLocalEditor: AXUIElement?
     var layoutText: Input.LayoutText?
     var unicodeClient: UnicodeClient?
+    var permitsBackgroundRange: Bool { layoutText != nil || unicodeClient == .localEditingHost }
     var requiresForegroundTextClient: Bool { unicodeClient == .foreground }
     var layoutRefusal: String?
     var permitsQualifiedLocalInsertion: Bool { qualifiedLocalEditor != nil }
@@ -18,11 +19,41 @@ import Carbon
     var unavailable: Bool { interpreter.kind == .observedWebOwnershipUnknown }
 
     static func isElectronEditingHost(_ editor: AXUIElement, _ area: AXUIElement, _ pid: pid_t) -> Bool {
+        isChromiumEditingHost(editor, area, pid, allowPlainEditor: false)
+    }
+
+    static func distinctChromiumNodes(_ editor: AXUIElement, _ area: AXUIElement) -> Bool {
         guard let fieldID = NativeProviderTextValueEvidence.nodeID(AXAccess.read(editor, "ChromeAXNodeId").value as? String),
-            let areaID = NativeProviderTextValueEvidence.nodeID(AXAccess.read(area, "ChromeAXNodeId").value as? String),
-            fieldID != areaID, BackgroundEvents.accessibilityProcessID(editor) == pid,
+            let areaID = NativeProviderTextValueEvidence.nodeID(AXAccess.read(area, "ChromeAXNodeId").value as? String)
+        else { return false }
+        return fieldID != areaID
+    }
+
+    static func plainRendererField(_ field: NativeKeyboardTextEntry?, protected: @autoclosure () -> Bool) -> Bool {
+        guard let field, field.isPlainTextControl, field.subrole == nil else { return false }
+        return !protected()
+    }
+
+    static func supportsChromiumHost(
+        allowPlainEditor: Bool, field: @autoclosure () -> NativeKeyboardTextEntry?,
+        protected: @autoclosure () -> Bool, electron: @autoclosure () -> Bool
+    ) -> Bool {
+        // A command still requires its mapped host. Plain text input gets
+        // a separate ownership check at the addressed renderer below.
+        if allowPlainEditor, plainRendererField(field(), protected: protected()) { return true }
+        return electron()
+    }
+
+    static func isChromiumEditingHost(
+        _ editor: AXUIElement, _ area: AXUIElement, _ pid: pid_t, allowPlainEditor: Bool
+    ) -> Bool {
+        guard distinctChromiumNodes(editor, area), BackgroundEvents.accessibilityProcessID(editor) == pid,
             BackgroundEvents.accessibilityProcessID(area) == pid,
-            let process = NativeProcessIdentity.read(pid), NativeMappedInputProvider.electron.isLoaded(in: process)
+            let process = NativeProcessIdentity.read(pid),
+            supportsChromiumHost(
+                allowPlainEditor: allowPlainEditor, field: NativeKeyboardTextEntry.read(editor),
+                protected: AXAccess.read(editor, "AXProtectedContent").value as? Bool == true,
+                electron: NativeMappedInputProvider.electron.isLoaded(in: process))
         else { return false }
         return NativeChromiumRangeReplacement.ownsEditor(editor)
     }
@@ -102,12 +133,12 @@ import Carbon
                 if !CFEqual(parent, window), !CFEqual(parent, area) {
                     guard let role = AXAccess.read(parent, kAXRoleAttribute).value as? String else { return nil }
                     if [kAXApplicationRole, kAXWindowRole, kAXSheetRole, "AXPopover", "AXWebArea"].contains(role) {
-                        return []
+                        return ([], true)
                     }
                 }
-                let children = AXAccess.read(parent, kAXChildrenAttribute).value as? [AXUIElement]
+                let children = AXAccess.read(parent, kAXChildrenAttribute).value
                 try RequestDiagnostics.checkCancellation()
-                return children
+                return AXAccess.typedElements(children)
             }, check: RequestDiagnostics.checkCancellation) == .confirmed
     }
 
@@ -172,9 +203,19 @@ import Carbon
         return false
     }
 
-    func followingLocalReceiver(_ current: NativeKeyboardRecipient.DispatchFocus) -> Self {
+    func promptDrain(typingText: Bool, borrowingWindow: Bool) -> Bool {
+        guard let recipient = processRecipient else { return false }
+        // Only the actual text pairs use a qualified local layout plan.
+        // A preceding Select All can carry the same recipient. Keep its
+        // normal timing and preserve the minimum interval in either case.
+        return borrowingWindow || typingText && recipient.layoutText != nil
+    }
+
+    func followingLocalReceiver(_ current: NativeKeyboardRecipient.DispatchFocus, allowsAutocomplete: Bool = false)
+        -> Self
+    {
         guard case .process(var recipient) = self, recipient.localKeyboardWindow != nil,
-            recipient.expectedLocalFocus == nil else { return self }
+            recipient.expectedLocalFocus == nil || allowsAutocomplete else { return self }
         recipient.dispatchFocus = current
         return .process(recipient)
     }
@@ -186,15 +227,35 @@ import Carbon
         }
     }
 
-    func post(_ event: CGEvent) {
+    func post(_ event: CGEvent, checking check: () throws -> Void) rethrows {
         switch self {
-        case .process(let recipient): BackgroundEvents.postKey(event, to: recipient)
+        case .process(let recipient):
+            BackgroundEvents.addressKey(event, to: recipient)
+            try submitKey(event, checking: check) { event.postToPid(recipient.pid) }
         case .desktop:
-            let activity = NativeInputActivity.begin(
-                device: .keyboard, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
-            event.post(tap: .cghidEventTap)
-            activity?.returned()
+            try submitKey(event, checking: check) { event.post(tap: .cghidEventTap) }
         }
+    }
+
+    func submitKey(_ event: CGEvent, checking check: () throws -> Void, post: () -> Void) rethrows {
+        let activity: NativeInputActivity.Effect?
+        switch self {
+        case .process(let recipient):
+            activity = NativeInputActivity.begin(
+                device: .keyboard, transport: .process, mechanism: "CGEvent.postToPid", pid: recipient.pid,
+                window: recipient.window, event: event, presenterPID: recipient.presenter)
+        case .desktop:
+            activity = NativeInputActivity.begin(
+                device: .keyboard, transport: .globalHID, mechanism: "CGEvent.post.cghidEventTap", event: event)
+        }
+        // Activity sampling may call into the OS. Run the route's own
+        // final check afterwards, right before posting the down.
+        do { try check() } catch {
+            activity?.returned(nativeInvoked: false)
+            throw error
+        }
+        post()
+        activity?.returned()
     }
 
     /// Release remains the captured process or session; no current-PID retarget.
@@ -203,5 +264,62 @@ import Carbon
         case .process(let recipient): return NativeProcessIdentity.read(recipient.pid) == expectedProcess
         case .desktop: return true
         }
+    }
+}
+
+/// Layout input can open a completion popup and let a later literal key
+/// accept its selection. A local editor with its own text client can accept
+/// a literal in one paired Unicode input, including the commit character.
+@MainActor struct NativeCompletionText {
+    struct Unavailable: Error {}
+    let events: Input.AtomicTextEvents
+    let delivery: NativeKeyboardDelivery
+
+    static func prepare(
+        _ text: String, editor: AXUIElement, delivery: NativeKeyboardDelivery,
+        host: @MainActor (AXUIElement, AXUIElement, pid_t) -> Bool = {
+            guard let field = NativeKeyboardTextEntry.read($0), field.role == kAXTextAreaRole,
+                field.subrole == nil, AXAccess.read($0, "AXProtectedContent").value as? Bool != true,
+                let mode = AXAccess.read($0, "AXAutocompleteValue").value as? String,
+                mode == "list" || mode == "both" else { return false }
+            return NativeKeyboardDeliveryProposal.isElectronEditingHost($0, $1, $2)
+        },
+        ready: @escaping @MainActor (AXUIElement, AXUIElement, pid_t) throws -> Bool = {
+            let root = AXUIElementCreateApplication($2)
+            return try NativeChromiumRangeReplacement.ownsFocusedSelection(element: $0, window: $1, root: root)
+                && AXAccess.read($0, kAXFocusedAttribute).value as? Bool == true
+                && AXAccess.read(root, kAXFrontmostAttribute).value as? Bool == true
+        },
+        encode: @MainActor (String) throws -> Input.AtomicTextEvents? = {
+            try Input.prepareAtomicText($0, foreground: false)
+        }
+    ) throws -> NativeCompletionText? {
+        // The 20-unit split used for fields that advance between fragments
+        // reintroduces the completion race here. Bound this optimization to
+        // the tested payload size. The existing layout route remains available.
+        guard (2...4_096).contains(text.utf8.count), text.utf8.allSatisfy({ (32...126).contains($0) }),
+            case .process(var recipient) = delivery, recipient.layoutText != nil,
+            recipient.pid == recipient.presenter, recipient.remoteElement == nil, recipient.remoteRoute == nil,
+            !recipient.requiresForegroundTextClient, recipient.presentedMenu == nil,
+            let local = recipient.expectedLocalFocus, let area = local.webArea, local.relation == nil,
+            CFEqual(local.element, editor),
+            host(editor, area, recipient.pid), try ready(editor, local.window, recipient.pid)
+        else { return nil }
+        let events: Input.AtomicTextEvents
+        do {
+            guard let encoded = try encode(text) else { return nil }
+            events = encoded
+        } catch let error as DriverError where error.code == .executionFailed && error.effect == nil {
+            try RequestDiagnostics.checkCancellation()
+            return nil
+        }
+        let previous = recipient.editingHostReady, pid = recipient.pid
+        recipient.layoutText = nil
+        recipient.editingHostReady = {
+            guard try previous?() != false else { return false }
+            guard try ready(editor, local.window, pid) else { throw Unavailable() }
+            return true
+        }
+        return Self(events: events, delivery: .process(recipient))
     }
 }

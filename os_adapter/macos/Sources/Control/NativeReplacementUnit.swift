@@ -7,15 +7,33 @@ import ApplicationServices
 /// receiver are owned by the surrounding operation; no editor lookup occurs.
 @MainActor struct NativeReplacementUnit {
     enum Selection: Equatable {
-        case range, shortcut, structuredScalarShortcut, markers, selectAll, protectedShortcut
+        case range, shortcut, structuredScalarShortcut, markers, selectAll, selectedArea, protectedShortcut
         case keyboardSelectAll(NativeKeyboardTextEntry, contextualValue: Bool = false)
+
+        func usingSelectedArea(
+            _ field: NativeKeyboardTextEntry?, writable: () -> Bool = { false },
+            read: (NativeKeyboardTextEntry) -> NativeTextSelection?
+        ) -> Self {
+            guard self == .selectAll, let range = NativeReplacementUnit.selectedAreaRange(field, read: read),
+                range.full || writable() else { return self }
+            return .selectedArea
+        }
 
         var keyboardEntry: NativeKeyboardTextEntry? {
             if case .keyboardSelectAll(let entry, _) = self { return entry }
             return nil
         }
 
-        var axContract: Selection { self == .structuredScalarShortcut ? .shortcut : self }
+        var axContract: Selection {
+            switch self {
+            case .structuredScalarShortcut: return .shortcut
+            case .selectedArea: return .selectAll
+            default: return self
+            }
+        }
+        // The original marker contract still owns eligibility. Only a
+        // qualified native text area uses its own verified numeric range.
+        var selectionAction: Selection { self == .selectedArea ? .range : axContract }
         var usesWindowCommand: Bool { axContract == .shortcut || self == .selectAll || self == .protectedShortcut || keyboardEntry != nil }
     }
     let element: AXUIElement
@@ -110,7 +128,20 @@ import ApplicationServices
         }
     }
 
+    // The original field checks its contiguous numeric selection against
+    // the current UTF-16 value. Content dispatch still needs a full range.
+    nonisolated static func selectedAreaRange(
+        _ field: NativeKeyboardTextEntry?, read: (NativeKeyboardTextEntry) -> NativeTextSelection?
+    ) -> NativeTextSelection? {
+        guard let field, field.role == kAXTextAreaRole, field.subrole == nil else { return nil }
+        return read(field)
+    }
+
     func snapshot(_ selection: Selection) -> Snapshot? {
+        if selection == .selectedArea {
+            let field = NativeKeyboardTextEntry.read(element)
+            return Self.selectedAreaRange(field) { $0.selection(element) }.map(Snapshot.numeric)
+        }
         if let entry = selection.keyboardEntry { return entry.selection(element).map(Snapshot.numeric) }
         if selection != .markers { return snapshot().map(Snapshot.numeric) }
         func parameter(_ name: String, _ value: CFTypeRef) -> AXRead<CFTypeRef> {
@@ -213,7 +244,7 @@ import ApplicationServices
     }
 
     func selectRange(
-        count: Int, check: @MainActor () throws -> Void, onDispatch: @MainActor () throws -> Void,
+        count: Int, check: @escaping @MainActor () throws -> Void, onDispatch: NativeUnitBoundary.Dispatch,
         onPosted: @MainActor () -> Void
     ) throws {
         var all = CFRange(location: 0, length: count)
@@ -225,12 +256,11 @@ import ApplicationServices
     }
 
     private func select(
-        _ value: CFTypeRef, attribute: String, check: @MainActor () throws -> Void,
-        onDispatch: @MainActor () throws -> Void, onPosted: @MainActor () -> Void
+        _ value: CFTypeRef, attribute: String, check: @escaping @MainActor () throws -> Void,
+        onDispatch: NativeUnitBoundary.Dispatch, onPosted: @MainActor () -> Void
     ) throws {
-        try check()
-        try onDispatch()
-        let status = AXMessaging.setAttributeValue(element, attribute as CFString, value)
+        let status = try NativeSelectionSetter.set(
+            element, attribute: attribute, value: value, check: check, onDispatch: onDispatch)
         guard status == .success else {
             throw DriverError(
                 "replacement selection returned AX error \(status.rawValue); effect unknown, not retried",
@@ -272,19 +302,69 @@ import ApplicationServices
             extent: (AXAccess.read(element, kAXNumberOfCharactersAttribute).value as? NSNumber)?.intValue)
     }
 
+    /// Probe the live receiver before the full boundary on every invocation.
+    /// A blocked target still owns the primary failure. Numeric selection
+    /// invokes this inside the setter after its selection dependencies.
+    static func replacementCheck(
+        sample: @escaping @MainActor () throws -> Void, check: @escaping @MainActor () throws -> Void,
+        contract: @escaping @MainActor () throws -> Void
+    ) -> @MainActor () throws -> Void {
+        {
+            try RequestDiagnostics.checkCancellation()
+            let receiver = Result { try sample() }
+            if case .failure(let error) = receiver { try RequestDiagnostics.rethrowCancellation(error) }
+            try check()
+            try receiver.get()
+            try contract()
+        }
+    }
+
+    // A covered Chromium renderer can apply the selection while keeping its
+    // old AX range. Ask its process to publish, ignore the hit object, then
+    // let the next original-field sample verify the range and receiver.
+    private func refreshRendererSelection(_ receiver: NativeKeyboardRecipient?, pid: pid_t) -> Bool {
+        guard let receiver, receiver.pid == pid, receiver.presenter == pid,
+            let focus = receiver.expectedLocalFocus, let area = focus.webArea, CFEqual(focus.element, element),
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != pid,
+            !Task.isCancelled, NativeKeyboardDeliveryProposal.distinctChromiumNodes(element, area) else { return false }
+        return NativeChromiumWindowRead.refreshEditorSelection(element, pid: pid)
+    }
+
+    private static let selectionChecks = 12
+
+    static func observeFullSelection(
+        remaining: inout Int, validate: () async throws -> Void, selected: () -> Bool, refresh: () -> Bool,
+        pause: () async throws -> Void = { try await Task.sleep(for: .milliseconds(25)) },
+        pauseAfterRefresh: () async throws -> Void = { try await NativeDirectedInputDelay.wait(25) }
+    ) async throws -> Bool {
+        while remaining > 0 {
+            remaining -= 1
+            try await validate()
+            if selected() { return true }
+            // Keep the original 25 ms interval. Only a requested renderer
+            // publication needs a precise first wake. Every retry samples
+            // the live receiver before it reads the original range again.
+            if remaining == selectionChecks - 1, refresh() {
+                try await pauseAfterRefresh()
+            } else if remaining > 0 {
+                try await pause()
+            }
+        }
+        return false
+    }
+
     /// Returns true only for an already-empty target replaced with empty text.
     /// Selection mutation and content delivery share one dispatch barrier. Any
     /// uncertain selection result stops here; there is no second recipe.
     func deliver(
         text: String, selection: Selection, delivery: NativeKeyboardDelivery, applicationPID: pid_t,
         check: @escaping @MainActor () throws -> Void,
-        validateReceiver: @escaping @MainActor () async throws -> Void,
+        sampleReceiver: @escaping @MainActor () throws -> Void,
         onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onCleanupUnknown: @escaping () -> Void, windowReceiver: NativeReplacementWindowReceiver? = nil,
-        webKitBodyWindow: AXUIElement? = nil
+        addressedWindow: AXUIElement?, background: Bool, onContentPosted: (@MainActor () -> Void)?
     ) async throws -> Bool {
-        func validateImmediate() throws {
-            try check()
+        func validateContract() throws {
             let valid = if let entry = selection.keyboardEntry {
                 NativeKeyboardTextEntry.read(element) == entry
             } else { contract() == selection.axContract }
@@ -292,13 +372,13 @@ import ApplicationServices
                 throw DriverError("replacement editing/selection contract changed", code: .inputUnavailable)
             }
         }
-        let validate: @MainActor () async throws -> Void = {
-            try await validateReceiver()
-            try validateImmediate()
+        func validateImmediate() throws {
+            try check()
+            try validateContract()
         }
+        let validate = Self.replacementCheck(sample: sampleReceiver, check: check, contract: validateContract)
         let beforeSelectionMutation: @MainActor () throws -> Void = { try validateImmediate() }
-        let markSelection: @MainActor () throws -> Void = { try onDispatch {} }
-        try await validate()
+        try validate()
         guard let before = snapshot(selection) else {
             throw DriverError("target text extent is unavailable; no replacement sent", code: .inputUnavailable)
         }
@@ -309,7 +389,7 @@ import ApplicationServices
             }
             var started = false
             let requireEmpty: @MainActor () async throws -> Void = {
-                try await validate()
+                try validate()
                 if !started, !protectedFieldCleared() {
                     throw DriverError("the protected editor did not confirm clearing its prior text",
                                       code: .executionUnknown, effect: .possible)
@@ -317,7 +397,7 @@ import ApplicationServices
             }
             let until = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.25)
             while !protectedFieldCleared(), ProcessInfo.processInfo.systemUptime < until {
-                try await validate()
+                try validate()
                 try await Task.sleep(for: .milliseconds(15))
             }
             try await requireEmpty()
@@ -370,26 +450,27 @@ import ApplicationServices
         let textFragments =
             atomicText == nil && !text.isEmpty && !usesLayoutKeys
             ? try Input.prepareTextFragments(text, foreground: delivery.isGlobal) : nil
-        let webKitSelection: NativeWebKitRangeInsertion.Selection? = if selection == .selectAll, let webKitBodyWindow {
+        let webKitSelection: NativeWebKitRangeInsertion.Selection? = if selection == .selectAll, let addressedWindow {
             try NativeWebKitRangeInsertion.sampleKeyboardSelection(
-                element: element, window: webKitBodyWindow, presenter: applicationPID)
+                element: element, window: addressedWindow, presenter: applicationPID)
         } else { nil }
         if let webKitSelection {
             try selectRange(count: webKitSelection.range.length, check: beforeSelectionMutation,
-                            onDispatch: markSelection, onPosted: onPosted)
+                            onDispatch: onDispatch, onPosted: onPosted)
         } else if selection.usesWindowCommand || !before.full {
             // An existing full AX range can have been set without the editor's
             // Select All command. Establish keyboard editing even in that case.
-            switch (selection.axContract, before) {
+            switch (selection.selectionAction, before) {
             case (.range, .numeric(let numeric)):
-                try await validate()
-                try selectRange(
-                    count: numeric.count, check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
+                if selection == .selectedArea, AXAccess.writable(element, kAXSelectedTextRangeAttribute).value != true {
+                    throw NativeRouteUnavailable(description: "the text area cannot establish a complete numeric selection")
+                }
+                try selectRange(count: numeric.count, check: validate, onDispatch: onDispatch, onPosted: onPosted)
             case (.markers, .markers(let markers)):
-                try await validate()
+                try validate()
                 try select(
                     markers.range, attribute: NativeTextMarkerSelection.selectedAttribute,
-                    check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
+                    check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
             case (.shortcut, .numeric), (.selectAll, .numeric), (.keyboardSelectAll, .numeric):
                 try await Input.preparedKey(
                     "super+a", delivery: delivery, validate: validate, onDispatch: onDispatch, onPosted: onPosted,
@@ -401,9 +482,9 @@ import ApplicationServices
             guard case .numeric(let numeric) = before else {
                 throw DriverError("structured editor text extent changed", code: .inputUnavailable)
             }
-            try await validate()
+            try validate()
             try selectRange(
-                count: numeric.count, check: beforeSelectionMutation, onDispatch: markSelection, onPosted: onPosted)
+                count: numeric.count, check: beforeSelectionMutation, onDispatch: onDispatch, onPosted: onPosted)
         }
         var fullOriginalRangeObserved = false
         func selected() -> Bool {
@@ -428,15 +509,14 @@ import ApplicationServices
         }
         // Both initial verification and possible recovery consume the same
         // observation allowance and remain inside the original operation.
-        var observationsRemaining = 12
+        var observationsRemaining = Self.selectionChecks
         func observeFullSelection() async throws -> Bool {
-            while observationsRemaining > 0 {
-                observationsRemaining -= 1
-                try await validate()
-                if selected() { return true }
-                if observationsRemaining > 0 { try await Task.sleep(for: .milliseconds(25)) }
-            }
-            return false
+            try await Self.observeFullSelection(
+                remaining: &observationsRemaining, validate: validate, selected: selected,
+                refresh: {
+                    guard selection.selectionAction == .range, !before.full, usesLayoutKeys else { return false }
+                    return refreshRendererSelection(delivery.processRecipient, pid: applicationPID)
+                })
         }
         _ = try await observeFullSelection()
         var rangeRecoveryAttempted = false
@@ -444,7 +524,7 @@ import ApplicationServices
         var contentStarted = false
         func validateBeforeContent() async throws -> Bool {
             do {
-                try await validate()
+                try validate()
                 return false
             } catch let failure as DriverError where failure.code == .inputUnavailable {
                 guard let windowReceiver, let recoveryLiteral, fullOriginalRangeObserved,
@@ -462,7 +542,7 @@ import ApplicationServices
                 while observationsRemaining > 0 {
                     observationsRemaining -= 1
                     do {
-                        try await validate()
+                        try validate()
                         return true
                     } catch let pending as DriverError where pending.code == .inputUnavailable {
                         guard observationsRemaining > 0, try windowReceiver.windowOnly() else { throw pending }
@@ -483,7 +563,7 @@ import ApplicationServices
                     restore: { count in
                         try selectRange(
                             count: count, check: beforeSelectionMutation,
-                            onDispatch: markSelection, onPosted: onPosted)
+                            onDispatch: onDispatch, onPosted: onPosted)
                     }), try await observeFullSelection()
                 {
                     return
@@ -497,7 +577,7 @@ import ApplicationServices
         }
         let beforeContent: @MainActor () async throws -> Void = {
             if contentStarted {
-                try await validate()
+                try validate()
                 return
             }
             _ = try await validateBeforeContent()
@@ -506,7 +586,7 @@ import ApplicationServices
             // range is not authority to use a receiver sampled before them.
             if try await validateBeforeContent() {
                 try await requireFullSelection()
-                try await validate()
+                try validate()
             }
             if (rangeRecoveryAttempted || receiverRecoveryAttempted), let recoveryLiteral {
                 guard boundedLiteral() == recoveryLiteral, liveRecoveryRange(recoveryLiteral.count)?.full == true else {
@@ -514,7 +594,7 @@ import ApplicationServices
                         "the restored selection changed before replacement dispatch", code: .inputUnavailable)
                 }
                 if receiverRecoveryAttempted {
-                    try await validate()
+                    try validate()
                     guard windowReceiver?.desktopUnchanged() == true else {
                         throw DriverError("desktop input changed during receiver recovery", code: .inputUnavailable)
                     }
@@ -523,6 +603,7 @@ import ApplicationServices
         }
         let posted: @MainActor () -> Void = {
             contentStarted = true
+            onContentPosted?()
             onPosted()
         }
         if text.isEmpty {
@@ -542,7 +623,9 @@ import ApplicationServices
         } else {
             try await Input.preparedText(
                 text, delivery: delivery, applicationPID: applicationPID, validate: beforeContent,
-                onDispatch: onDispatch, onPosted: posted, onCleanupUnknown: onCleanupUnknown)
+                onDispatch: onDispatch, onPosted: posted, onCleanupUnknown: onCleanupUnknown,
+                completionEditor: background && addressedWindow != nil
+                    && (selection == .selectAll || selection.keyboardEntry?.role == kAXTextAreaRole) ? element : nil)
         }
         return false
     }

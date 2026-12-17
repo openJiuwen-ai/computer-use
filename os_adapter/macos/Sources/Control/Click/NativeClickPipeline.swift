@@ -126,7 +126,7 @@ import ApplicationServices
                             resolveWindow: { try access.scopes.fixedInputWindow(command.target) },
                             preparation: preparation,
                             clickRead: (command.target["surface"] as? String).flatMap { scope in
-                                access.windowReads.map { (scope, $0) }
+                                access.windowReads.map { .init(scope: scope, updates: $0, operation: operation) }
                             },
                             retainedWindowReadInput: access.scopes.retainedWindowReadInput,
                             resolveCapture: { try access.captures.input(command.target) })

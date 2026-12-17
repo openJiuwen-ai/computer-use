@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.membership import interaction_contains
 from computer_use.interaction.query.instances.scope import allowed
-from computer_use.interaction.read.acquisition.loading import window_content_unexposed
+from computer_use.interaction.read.acquisition.loading import needs_visual_feedback, window_content_unexposed
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.native.query.directory import select_surface
 from computer_use.session.interfaces import WindowIdentity
@@ -205,6 +205,8 @@ class CollectionPlan:
             if identity not in self.attempted and len(self.attempted) >= self.limit:
                 continue
             missing = self.requested[identity] - attempted
+            if identity in self.reused_images:
+                missing -= {"image"}
             changed = self.changed_components.pop(identity, frozenset())
             missing |= changed
             if identity in self.pending_upgrades and "tree" in self.requested[identity]:
@@ -241,8 +243,11 @@ class CollectionPlan:
                 self.refreshed_menu_hosts.add(identity)
                 self.changed(identity, self.changed_components.get(identity, frozenset()) | {"tree"})
 
-    def reuse_attached_content(self, parts, members) -> None:
-        """Avoid rereading a menu that is fully present in the same host capture."""
+    def reuse_attached_content(self, directory, parts, members) -> None:
+        """Reuse complete menu content and confirmed host pixels independently."""
+        # A host satisfies the pixel request only while the directory confirms
+        # the relationship. Never consume the child's independent image attempt.
+        self.reused_images.clear()
         for identity in self.order:
             item = members.get(identity.window)
             content = item.get("content", {}) if item is not None else {}
@@ -257,12 +262,16 @@ class CollectionPlan:
                     break
             else:
                 source = None
-            if source is None or source.source is not None and not source.source.scope_confirmed:
+            if source is None:
                 continue
-            if content.get("evidence") == "nativeWindowID" and source.image is not None:
+            if (
+                content.get("evidence") == "nativeWindowID" and source.image is not None
+                and source.confirms_image(directory)
+            ):
                 self.reused_images[identity] = {"window": host, "surface": source.target.surface}
-                self.attempted[identity] = self.attempted.get(identity, frozenset()) | {"image"}
-                self.captured_components[identity] = self.captured_components.get(identity, frozenset()) | {"image"}
+                self.attempted.setdefault(identity, frozenset())
+            if source.source is not None and not source.source.scope_confirmed:
+                continue
             if node is None or identity in self.reused_content or source.tree is None:
                 continue
             if not complete_content(source.tree, node):
@@ -307,13 +316,20 @@ class CollectionPlan:
         captured = frozenset(name for name in ("tree", "image") if getattr(part, name) is not None)
         self.attempted[identity] = self.attempted.get(identity, frozenset()) | captured
         self.captured_components[identity] = self.captured_components.get(identity, frozenset()) | captured
-        can_add_image = self.view != "tree" and self.related is not None and "tree" in self.attempted[identity]
-        can_check_content = can_add_image and identity not in self.capture_status
-        if can_check_content and (part.tree is None or window_content_unexposed(part.tree)):
-            # A fresh automatic tree can lose its body after a key or click.
-            # Add the missing visual component within this same collection;
-            # a prior rich tree must not suppress observation of a new canvas.
-            self.requested[identity] = self.requested.get(identity, frozenset()) | {"image"}
+        if self.related is not None and identity not in self.capture_status and "tree" in self.attempted[identity]:
+            # A fresh tree can lose its body after a key or a gesture. For a
+            # text follow-up, supplement only the previously delivered canvas.
+            if self.view != "tree":
+                add_image = part.tree is None or window_content_unexposed(part.tree)
+            else:
+                attempted_image = part.image is not None or any(gap.component == "image" for gap in part.gaps)
+                add_image = self.related.visual_target == identity and (
+                    attempted_image or needs_visual_feedback(part.tree)
+                )
+                if add_image and attempted_image:
+                    self.attempted[identity] |= {"image"}
+            if add_image:
+                self.requested[identity] = self.requested.get(identity, frozenset()) | {"image"}
         if "tree" in captured:
             self.pending_upgrades.discard(identity)
 
@@ -328,6 +344,9 @@ class CollectionPlan:
             if reused is not None and "tree" not in captured:
                 captured = ("tree", *captured)
             shared_image = self.reused_images.get(identity)
+            attempted = self.attempted.get(identity, frozenset())
+            if shared_image is not None:
+                attempted |= {"image"}
             if shared_image is not None and "image" not in captured:
                 captured = (*captured, "image")
             lifecycle = window_lifecycle(identity, directory)
@@ -347,7 +366,7 @@ class CollectionPlan:
                     "surface": identity.surface,
                     "instance": identity.instance,
                     "requested": tuple(sorted(requested)),
-                    "attempted": tuple(sorted(self.attempted.get(identity, ()))),
+                    "attempted": tuple(sorted(attempted)),
                     "captured": captured,
                     "included": included,
                     "delivered": (),

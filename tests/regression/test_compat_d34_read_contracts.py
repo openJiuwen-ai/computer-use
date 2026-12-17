@@ -256,7 +256,8 @@ def test_window_reads_and_related_diffs_publish_the_confirmed_ax_focus(monkeypat
 
 
 @pytest.mark.parametrize("focused", ["Sheet", "Other", None])
-def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, native_read):
+@pytest.mark.parametrize("keystroke", ["Tab", "super+shift+g"])
+def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, native_read, keystroke):
     from computer_use.interaction.read.model import AppObservation
     from computer_use.interaction.read.presentation.document import DisplayDocument
     from computer_use.pipeline.core import Control
@@ -290,7 +291,7 @@ def test_delivered_exact_member_supplies_app_key_context(monkeypatch, focused, n
         assert state.refs[tree.aliases[target.node]]["window_identity"] == WindowIdentity.of(sheet)
         assert state.input_context is None
         observation_delivered(result)
-        key = controller.interfaces.keyboard(app, "press_key", {"key": "super+shift+g"}, Control())
+        key = controller.interfaces.keyboard(app, "press_key", {"key": keystroke}, Control())
         if focused == "Sheet":
             asyncio.run(key)
             assert state.input_context == WindowIdentity.of(sheet)

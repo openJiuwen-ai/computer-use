@@ -139,11 +139,7 @@ async def request_scope(controller, app, ref, *, discover_title=False):
         # existing window never launches a second application or reads a tree.
         # pylint: disable-next=protected-access
         selector = app._instance.selector
-        applications = (
-            await controller.reader.directory.applications(selector=selector)
-            if selector.startswith("/")
-            else await controller.reader.directory.applications()
-        )
+        applications = await controller.reader.directory.applications(selector=selector)
         application = select_application(applications, selector)
         if not application["isRunning"]:
             raise local_failure("the selected window's application is no longer running", "stale_target")

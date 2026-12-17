@@ -119,7 +119,7 @@ class CallLifecycle:
             self.port.connection.close()
 
     @contextmanager
-    def limit(self, timeout_ms: int) -> Iterator[None]:
+    def limit(self, timeout_ms: int) -> Iterator[Callable[[], int]]:
         """Bound successive claims in an optional observation without cancelling admission.
 
         Each native request receives the remaining deadline through its normal
@@ -138,9 +138,16 @@ class CallLifecycle:
             deadline = min(deadline, budget.deadline)
         if previous is not None:
             deadline = min(deadline, previous[1])
+        def available() -> int:
+            # Repeated samples and membership refresh share the exact claim
+            # deadline. End a local wait at zero, preserving the last sample.
+            if budget is not None:
+                budget.available_ms()
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
         self._limit = (owner, deadline)
         try:
-            yield
+            yield available
         finally:
             self._limit = previous
 
@@ -241,9 +248,12 @@ class CallLifecycle:
     @asynccontextmanager
     async def open(
         self, target: OperationTarget | None, timeout_ms: int, *, window_visibility: bool = False,
+        window_capture_catalogue: bool = False,
     ) -> AsyncIterator[OperationLease[Any]]:
         with self.claim(timeout_ms) as remaining:
-            async with self.operation(target, remaining, window_visibility=window_visibility) as read:
+            async with self.operation(
+                target, remaining, window_visibility=window_visibility, window_capture_catalogue=window_capture_catalogue,
+            ) as read:
                 yield read
 
     @asynccontextmanager
@@ -254,6 +264,7 @@ class CallLifecycle:
         *,
         intent: Intent | None = None,
         window_visibility: bool = False,
+        window_capture_catalogue: bool = False,
     ) -> AsyncIterator[OperationLease[Any]]:
         """Open and finish a native stage within the active call claim.
 
@@ -261,7 +272,8 @@ class CallLifecycle:
             target: Observed scope, or None to connect before opening a read.
             remaining: Budget callback yielded by this task's active claim.
             intent: Requested write intent; None opens a read operation.
-            window_visibility: Internal preparation for an explicitly requested window image.
+            window_visibility: Internal preparation for an explicitly requested window read.
+            window_capture_catalogue: Request window metadata for this operation's later capture.
 
         Yields:
             The admitted target, native operation token, and shared budget.
@@ -269,8 +281,8 @@ class CallLifecycle:
         self.validate_claim(remaining)
         if intent is not None and target is None:
             raise ValueError("A write operation needs an observed target")
-        if window_visibility and (intent is not None or target is None):
-            raise ValueError("Window visibility preparation requires an exact read target")
+        if (window_visibility or window_capture_catalogue) and (intent is not None or target is None):
+            raise ValueError("Window preparation requires an exact read target")
         self._active = True
         operation = None
         primary_error = None
@@ -291,6 +303,7 @@ class CallLifecycle:
                     if intent is not None
                     else await self.port.begin_read(
                         target, budget, **({"window_visibility": True} if window_visibility else {}),
+                        **({"window_capture_catalogue": True} if window_capture_catalogue else {}),
                     )
                 )
                 operation = opened.token

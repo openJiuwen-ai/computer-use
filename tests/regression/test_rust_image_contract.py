@@ -14,7 +14,7 @@ import pytest
 
 from computer_use.errors import ComputerUseError
 from computer_use.protocol.captures import capture_metadata, decode_capture
-from computer_use.protocol.png import PNG, decode_png, png_size
+from computer_use.protocol.png import PNG, decode_png, png_size, validate_png
 from computer_use.session.desktop_store import DesktopStore
 from computer_use.session.image_coordinates import ImageCoordinates
 from computer_use.session.images import image_metadata, register_image
@@ -158,6 +158,111 @@ def test_png_preserves_failed_inflater_context(compressed):
     assert isinstance(caught.value.__context__, zlib.error)
     assert str(caught.value.__context__) == str(failed.value)
     assert caught.value.__cause__ is None and not caught.value.__suppress_context__
+
+
+def _raster_png(compressed, trailer=b""):
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1023, 1024, 8, 0, 0, 0, 0))
+    parts = (compressed[:3], b"", compressed[3:-1], compressed[-1:], trailer)
+    return b"\x89PNG\r\n\x1a\n" + header + b"".join(chunk(b"IDAT", part) for part in parts) + chunk(b"IEND")
+
+
+def test_png_validation_does_not_rebuild_the_whole_image_or_compressed_stream(monkeypatch):
+    inflater = zlib.decompressobj()
+    packets = []
+
+    class RecordBlocks:
+        def __getattr__(self, name):
+            return getattr(inflater, name)
+
+        def decompress(self, packed, limit):
+            raw = inflater.decompress(packed, limit)
+            packets.append((len(packed), len(raw)))
+            return raw
+
+    raster_bytes = 1024 * 1024
+    compressed = zlib.compress(bytes(raster_bytes), level=0)
+    png = _raster_png(compressed)
+    monkeypatch.setattr(zlib, "decompressobj", RecordBlocks)
+    assert validate_png(png) == (1023, 1024)
+    assert max(size for packet in packets for size in packet) < raster_bytes
+
+
+@pytest.mark.parametrize("failure", ["filter", "short", "long", "missing_end", "bad_crc", None])
+def test_png_checks_filters_length_and_crc_across_blocks(failure):
+    raster = bytearray(1024 * 1024)
+    if failure == "filter":
+        raster[512 * 1024] = 5
+    if failure == "short":
+        raster.pop()
+    if failure == "long":
+        raster.append(0)
+    compressed = zlib.compress(raster)
+    if failure == "missing_end":
+        compressed = compressed[:-1]
+    png = _raster_png(compressed, b"" if failure == "missing_end" else b"unused after the zlib stream")
+    if failure == "bad_crc":
+        # The unused final IDAT must still pass its own CRC.
+        png = png[:-13] + bytes([png[-13] ^ 1]) + png[-12:]
+    if failure is None:
+        assert validate_png(png) == (1023, 1024)
+    else:
+        with pytest.raises(ValueError, match="corrupt PNG data"):
+            validate_png(png)
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_png_reports_the_original_inflater_error_if_only_the_checksum_is_outstanding(extra):
+    # Five bytes fit the existing four-byte RGB row plus the overflow sentinel.
+    compressor = zlib.compressobj()
+    first = compressor.compress(bytes(5)) + compressor.flush(zlib.Z_SYNC_FLUSH)
+    final = compressor.compress(bytes(extra)) + compressor.flush()
+    final = final[:-1] + bytes([final[-1] ^ 1])
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    png = b"\x89PNG\r\n\x1a\n" + header + chunk(b"IDAT", first) + chunk(b"IDAT", final) + chunk(b"IEND")
+    with pytest.raises(ValueError, match="corrupt PNG data") as error:
+        validate_png(png)
+    if extra:
+        assert error.value.__context__ is None
+    else:
+        assert isinstance(error.value.__context__, zlib.error)
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2])
+def test_png_base64_never_reencodes_full_frames_and_checks_unused_bits(scanlines, extra, monkeypatch):
+    body = image(scanlines)
+    data = body[:-12] + chunk(b"tEXt", b"id\0" + b"a" * extra) + body[-12:]
+    value = encoded(data)
+    encode = base64.b64encode
+    sizes = []
+
+    def note(raw):
+        sizes.append(len(raw))
+        return encode(raw)
+
+    monkeypatch.setattr(base64, "b64encode", note)
+    assert decode_png(value) == data
+    padding = len(value) - len(value.rstrip("="))
+    if padding:
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        last = len(value) - padding - 1
+        altered = value[:last] + alphabet[alphabet.index(value[last]) ^ 1] + value[last + 1:]
+        assert base64.b64decode(altered, validate=True) == data
+        with pytest.raises(ValueError, match="corrupt PNG data"):
+            decode_png(altered)
+    with pytest.raises(ValueError, match="corrupt PNG data"):
+        decode_png(value + "====")
+    assert max(sizes, default=0) <= 2
+
+
+def test_png_subclass_cannot_supply_different_bytes_with_the_same_tail(scanlines):
+    correct = encoded(image(scanlines))
+
+    class DifferentEncoding(str):
+        def encode(self, encoding):
+            return correct.encode(encoding)
+
+    with pytest.raises(ValueError, match="corrupt PNG data"):
+        decode_png(DifferentEncoding("A" + correct[1:]))
 
 
 def test_png_preserves_subclass_encoding_exception_chain():

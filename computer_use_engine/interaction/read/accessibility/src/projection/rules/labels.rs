@@ -29,8 +29,19 @@ impl Projection {
                 }
             }
             if let Some(title) = node.field("titleRef").and_then(Value::as_str) {
-                if self.by_reference(title).is_some_and(|title| !title.fields.is_empty() && role(title) == "staticText") {
+                let Some(label) = self.by_reference(title).filter(|label| !label.fields.is_empty()) else { continue };
+                if role(label) == "staticText" {
                     add(&mut targets, title, &node.reference);
+                } else if role(label) == "group" && label.id != id && label.scope == node.scope {
+                    // A reported label may wrap its own control. Show that link on
+                    // the group without making its contents eligible for text adoption.
+                    let target = Value::Text(node.reference.clone());
+                    let fields = &mut self.node_mut(label.id)?.fields;
+                    if let Some((_, Value::Seq(items))) = fields.iter_mut().find(|(key, _)| key == "labelTargets") {
+                        if !items.contains(&target) { items.push(target); }
+                    } else {
+                        put(fields, "labelTargets", Value::Seq(vec![target]));
+                    }
                 }
             }
         }

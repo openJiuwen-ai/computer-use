@@ -7,13 +7,19 @@ import Foundation
 /// own their local cleanup; the lease cannot be released while a unit is live.
 @MainActor final class NativeOperation {
     lazy var coldWindowCommand = NativeChromiumColdCommand()
+    var keyboardPause: NativeKeyboardWindowHandoff.PauseBudget?
     var preparedPasteEditor: AXUIElement?
+    /// Only a successful focus write to this operation's original layout editor is retained.
+    var preparedReplacementEditor: (node: String, editor: AXUIElement)?
+    var preparedWebEditor: NativePreparedWebEditor?
     var wheelPointHandoff: NativeElementPointerUnit.WheelPointHandoff?
     /// Only this operation can retain the popup witnessed before document selection.
     var conflictingKeyMenu: NativePresentedMenu.Proof?
     enum State: String { case active, observingClick, returningForeground, stopping, closed }
+    private static let deadlineStop = "deadline_exceeded"
     private static let sharingStop = "sharing_stopped"
     let token = UUID().uuidString
+    let openedAt: TimeInterval
     let deadline: TimeInterval
     let writable: Bool
     let request: NativeIntent
@@ -50,6 +56,8 @@ import Foundation
     private(set) var geckoTextProvider: NativeGeckoTextProvider.Proof?
     private var chromiumTextRecovery: NativeProviderTextValueEvidence.Proof?
     private(set) var addressedRangeEditRefused = false
+    /// Shared across refreshed receiver declarations in this one paste.
+    var clipboardInterrupted = false
     /// The operation owns original document evidence independently of the
     /// currently declared AX capability list.
     let actionDocuments = NativeActionDocumentContexts()
@@ -80,7 +88,8 @@ import Foundation
         cancelActive: @escaping () -> Void, transferDesktop: (() -> DesktopLease?)? = nil
     ) {
         self.now = now
-        self.deadline = now() + Double(timeoutMs) / 1000
+        self.openedAt = now()
+        self.deadline = openedAt + Double(timeoutMs) / 1000
         self.writable = writable
         self.request = intent
         self.target = target
@@ -96,7 +105,7 @@ import Foundation
         self.cancelActive = cancelActive
         timer = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(timeoutMs)) } catch { return }
-            self?.stop("deadline_exceeded")
+            self?.stop(Self.deadlineStop)
         }
     }
 
@@ -119,8 +128,12 @@ import Foundation
     }
 
     func check(write: Bool = false) throws {
-        if now() >= deadline { stop("deadline_exceeded") }
+        if now() >= deadline { stop(Self.deadlineStop) }
         guard state == .active || state == .returningForeground && busy else {
+            // A directory recheck can finish after its read lease expires.
+            // Preserve the recognized deadline so the SDK keeps collected
+            // pixels and facts without treating a failed recheck as current.
+            if !writable && stopReason == Self.deadlineStop { throw RequestDeadlineExceeded() }
             if stopReason == Self.sharingStop {
                 try RequestDiagnostics.checkCancellation()
                 throw WindowSharing.userStopFailure
@@ -152,7 +165,13 @@ import Foundation
     /// One public operation may prepare its receiver in several units, but may
     /// cross the requested-input barrier only once. A compound unit (drag, text
     /// sequence) owns all its events and releases inside that one dispatch.
-    func recordInputDispatch() {
+    func recordInputDispatch() { recordInputDispatch(checking: {}) }
+
+    func recordInputDispatch(checking finalCheck: () throws -> Void) rethrows {
+        // The optional order sample calls WindowServer. A new receiver or user
+        // clipboard value during that read must be visible to the final check.
+        if !inputStarted { foregroundResponsibility?.commandOrder?.observeBeforeInput() }
+        try finalCheck()
         if !inputStarted, let armed = appChangeBaseline, let current = sampleAppChange(),
             current.session == armed.session, current.application == armed.application,
             current.incarnation == armed.incarnation {
@@ -473,6 +492,7 @@ import Foundation
         }
     }
 
+    var windowCatalogue: WindowCataloguePreparation?
     var observationVisibility: PasteVisibilityLease?
 
     func finishObservationVisibility() async -> Bool {
@@ -494,7 +514,11 @@ import Foundation
     private func close() {
         guard !busy, state != .closed else { return }
         state = .closed
+        keyboardPause?.stop()
+        keyboardPause = nil
         clickForegroundScope = nil
+        windowCatalogue?.cancel()
+        windowCatalogue = nil
         observationVisibility?.release()
         observationVisibility = nil
         if let order = foregroundResponsibility?.commandOrder {

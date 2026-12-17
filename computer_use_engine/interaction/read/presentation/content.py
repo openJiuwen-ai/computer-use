@@ -37,6 +37,7 @@ class DisplayText:
         "details_hint",
         "desktop",
         "interface_header",
+        "tree_heading",
         "member_heading",
         "image_header",
         "captured_metadata",
@@ -52,6 +53,21 @@ def text(value: str) -> DisplayText:
 def template(pattern: str, *values: object) -> DisplayText:
     """Retain a format template and its original input values."""
     return DisplayText("template", (pattern, *(freeze(value) for value in values)))
+
+
+def tree_heading(note: str = "", *, partial: bool = False) -> DisplayText:
+    """Reserve a generated mode line without interpreting captured application text."""
+    return DisplayText("tree_heading", (note, partial))
+
+
+def render_tree_heading(heading: DisplayText, mode: str | None = None) -> str:
+    """Keep scope and incomplete coverage even when selecting a delta."""
+    note, partial = heading.values
+    if mode is None:
+        mode = "partial" if partial else "full"
+    elif partial:
+        note = f"partial, {note}" if note else "partial"
+    return f"Tree: {mode}" + (f" ({note})" if note else "")
 
 
 def quoted(value: str) -> DisplayText:
@@ -114,6 +130,8 @@ def render_text(value: DisplayText | str, *, snapshots: Mapping[int, RenderedTre
     kind, args = value.kind, value.values
     if kind == "literal":
         return args[0]
+    if kind == "tree_heading":
+        return render_tree_heading(value)
     if kind == "template":
         return args[0].format(
             *(render_text(item, snapshots=snapshots) if isinstance(item, DisplayText) else item for item in args[1:])

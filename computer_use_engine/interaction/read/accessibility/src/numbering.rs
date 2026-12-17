@@ -44,6 +44,10 @@ impl SessionAliases {
     pub(super) fn scoped(&mut self, surface: Option<String>, scope_kind: Option<String>, token: String) -> usize {
         self.reference(ReferenceKey::Scoped { surface, scope_kind, token })
     }
+
+    pub(super) fn existing(&self, surface: Option<String>, scope_kind: Option<String>, token: String) -> Option<usize> {
+        self.known.get(&ReferenceKey::Scoped { surface, scope_kind, token }).copied()
+    }
 }
 
 pub(crate) struct Part<'a> {

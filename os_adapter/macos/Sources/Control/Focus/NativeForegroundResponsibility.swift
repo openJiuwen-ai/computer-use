@@ -182,10 +182,7 @@ import ApplicationServices
 
     /// The requested-input barrier remains purely local, with no desktop or
     /// provider query and no change to dispatch/confirmation authority.
-    func recordRequestedInput() {
-        if !inputStarted { commandOrder?.observeBeforeInput() }
-        inputStarted = true
-    }
+    func recordRequestedInput() { inputStarted = true }
 
     func finishCommandWindowOrder(keepForKey: Bool, deadline: TimeInterval, receipt: NativeExecutionReceipt) async {
         guard let commandOrder else { return }

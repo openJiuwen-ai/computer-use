@@ -28,6 +28,7 @@ import ApplicationServices
     var actionDocument: NativeActionDocumentContract? = nil
     var documentScope: NativeActionDocumentContexts.Scope? = nil
     var actionContext: (any NativeApplicationContextInput)? = nil
+    var buttonMenu: (@MainActor () -> WindowGeometry.WindowMapping?)? = nil
     var qtPopupOpener: NativeQtPopupOpener? = nil
 }
 
@@ -35,8 +36,13 @@ import ApplicationServices
     let pointer: NativePointerUnit
     let point: CGPoint
     let needed: Bool
+    var backgroundButtonPress = false
     var kind: NativePointerIntent.Kind = .click
     var elementGeometry: NativeElementPointerUnit.Geometry? = nil
     var preparedClick: NativePointerRecipient.PreparedClick?
     var preparePointerContext: (@MainActor () async throws -> Void)?
+
+    // Application activity runs before positioning. Only a prepared receiver
+    // binds the subsequent press to the point used during preparation.
+    var hasFixedPressPoint: Bool { preparedClick != nil }
 }

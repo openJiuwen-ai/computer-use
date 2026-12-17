@@ -9,6 +9,77 @@ import Darwin
 enum ForegroundActivation {
     static let argument = "--internal-foreground-activation-v1"
 
+    /// AppKit can accept an activation request without the original document ever
+    /// coming forward. An intervening activation, even one followed by a return
+    /// to the previous app, ends this optional preparation for the original receiver.
+    @MainActor final class Recovery {
+        private let center: NotificationCenter
+        private let unchanged: () -> Bool
+        private var observation: NSObjectProtocol?
+
+        init(center: NotificationCenter, unchanged: @escaping () -> Bool) {
+            self.center = center
+            self.unchanged = unchanged
+            observation = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                             object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.stop() }
+            }
+        }
+
+        /// Observe the original foreground before requesting an activation.
+        /// A late refusal by the OS is recoverable only while this owner remains.
+        static func watchingPrevious(
+            for application: NSRunningApplication, unchanged: @escaping () -> Bool = { true }
+        ) -> Recovery? {
+            guard let previous = NSWorkspace.shared.frontmostApplication, !previous.isEqual(application) else { return nil }
+            return Recovery(center: NSWorkspace.shared.notificationCenter) {
+                NSWorkspace.shared.frontmostApplication?.isEqual(previous) == true && unchanged()
+            }
+        }
+
+        @discardableResult func prepareForeground(
+            started: TimeInterval, deadline: TimeInterval, application: AXUIElement, window: CGWindowID?,
+            validate: () throws -> Void, record: () -> Void
+        ) throws -> Bool {
+            try prepare(started: started, deadline: deadline, writable: { until in
+                try AXMessaging.read(application, until: until) {
+                    AXAccess.writable(application, kAXFrontmostAttribute).value
+                } == true
+            }, validate: validate, request: { timeout in
+                NativeInputActivity.$stage.withValue(.preparation) {
+                    _ = AXMessaging.setAttributeValue(
+                        application, kAXFrontmostAttribute as CFString, kCFBooleanTrue, window: window,
+                        timeout: timeout
+                    ) { record() }
+                }
+            })
+        }
+
+        func stop() {
+            if let observation { center.removeObserver(observation) }
+            observation = nil
+        }
+
+        func prepare(
+            started: TimeInterval, deadline: TimeInterval,
+            now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+            writable: (TimeInterval) throws -> Bool, validate: () throws -> Void, request: (Float) throws -> Void
+        ) rethrows -> Bool {
+            guard observation != nil else { return false }
+            guard unchanged() else { stop(); return false }
+            let current = now()
+            guard current - started >= 0.12 else { return false }
+            defer { stop() }
+            guard current < deadline, try writable(min(current + 0.1, deadline)),
+                observation != nil, unchanged(), now() < deadline else { return false }
+            try validate()
+            let remaining = deadline - now()
+            guard remaining >= 0.001, observation != nil, unchanged() else { return false }
+            try request(Float(min(remaining, 0.1)))
+            return true
+        }
+    }
+
     struct Request: Codable {
         let version: Int
         let pid: pid_t

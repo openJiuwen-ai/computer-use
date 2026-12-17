@@ -73,13 +73,17 @@ async def complete_return(owner, outcome, primary):
         }, cause=fault)
     if receipt is not None:
         receipt["impact"] = impact
+        if fault is not None:
+            receipt["scope_cleanup"] = "unknown"
         if failure is not None:
             failure.action_receipt = freeze_result(receipt)
         # Only the pending operation deferred its ordinary action event. Its
         # host gets this one receipt even if observation was cancelled.
         if owner.receipt is not None:
+            # A batch can retain this exact receipt. Publishing a copy would
+            # identify the same write as an earlier action when printed.
             try:
-                action_completed(receipt if fault is None else {**receipt, "scope_cleanup": "unknown"})
+                action_completed(receipt)
             except Exception as display_error:
                 if failure is None:
                     raise

@@ -44,9 +44,15 @@ enum AXMessaging {
 
 @MainActor final class NativeOperation {
     enum State: String { case active, observingClick, returningForeground, stopping, closed }
+    static let deadlineStop = "deadline_exceeded"
     static let sharingStop = "sharing_stopped"
     final class Workspace { func checkWrite(_ use: String, inputStarted: Bool) throws {} }
+    final class Catalogue {
+        private(set) var cancellations = 0
+        func cancel() { cancellations += 1 }
+    }
     final class Visibility { func release() {} }
+    final class KeyboardPause { func stop() {} }
     final class Documents { func clear() {} }
     final class Order { var hasOutstandingCrossing = false; let window = 0 }
     final class Foreground { var commandOrder: Order?; func stop() {} }
@@ -61,6 +67,8 @@ enum AXMessaging {
     var inputWorkspace: Workspace?
     var activityUse: String?
     var clickForegroundScope: Any?
+    var keyboardPause: KeyboardPause?
+    var windowCatalogue: Catalogue?
     var observationVisibility: Visibility?
     var foregroundResponsibility: Foreground?
     var onForegroundClose: ((Foreground, Bool) -> Bool)?
@@ -101,6 +109,8 @@ enum AXMessaging {
                 source: CGEventSource(stateID: .privateState)!, takeDesktop: { {} }, check: {}, onDispatch: {},
                 post: events.post, postRelease: { events.post($0) }, onPosted: {})
             let operation = NativeOperation()
+            let catalogue = NativeOperation.Catalogue()
+            operation.windowCatalogue = catalogue
             var closedSuccessfully: Bool?
             operation.onClose = { success in
                 closedSuccessfully = success
@@ -119,13 +129,15 @@ enum AXMessaging {
                 }))
                 preconditionFailure("soft exhaustion returned late classification evidence")
             } catch let error as DriverError {
-                precondition(error.code == .observationIncomplete && error.effect == .none,
+                precondition(error.code == .observationIncomplete && error.effect == nil,
                              "soft exhaustion must be a no-effect local observation gap")
             }
             precondition(operation.state == .active && events.ups == 0)
             precondition(RequestDiagnostics.observationBudget == nil && AXMessaging.configured == 2)
             precondition(operation.finish() == "complete" && closedSuccessfully == true && events.ups == 0,
                          "optional observation cleanup ended a separately held drag")
+            precondition(catalogue.cancellations == 1 && operation.windowCatalogue == nil,
+                         "read completion must retire its own pending window catalogue")
             try await drag.move(parameters: ["gestureId": gesture, "x": 35, "y": 20],
                                 check: {}, onDispatch: {}, onPosted: {})
             _ = try await drag.end(parameters: ["gestureId": gesture], onDispatch: {}, onPosted: {})
@@ -150,7 +162,9 @@ enum AXMessaging {
                     return .fields([:])
                 }))
             preconditionFailure("a truly expired operation must close")
-        } catch let error as DriverError { precondition(error.code == .executionFailed) }
+        } catch is RequestDeadlineExceeded {
+            precondition(shortOperation.stopReason == NativeOperation.deadlineStop)
+        }
         precondition(shortOperation.state == .closed && oldEvents.ups == 1,
                      "old hard-budget route no longer reproduces its held-input cleanup")
         await oldDrag.finish()

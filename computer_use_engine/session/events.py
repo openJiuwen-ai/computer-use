@@ -6,9 +6,10 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from computer_use.identity import WeakIdentityMap
+from computer_use.identity import FrozenRecord, WeakIdentityMap
 
 _observation_deliveries = WeakIdentityMap()
+_after_receipt = ContextVar("computer_use_after_receipt", default=None)
 _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
 
@@ -82,12 +83,14 @@ def action_completed(receipt):
 
 def publish_cancelled_action(error, receipt):
     """Deliver the accepted step when cancellation interrupted native scope cleanup."""
+    if receipt.get("scope_cleanup") != "unknown":
+        receipt = FrozenRecord({**receipt, "scope_cleanup": "unknown"})
     error.action_receipt = receipt
     error.scope_cleanup = "unknown"
     error.add_note(f"Action already {receipt['status']}: {receipt['detail']}")
     error.add_note("Scope cleanup: unknown.")
     try:
-        action_completed({**receipt, "scope_cleanup": "unknown"})
+        action_completed(receipt)
     except BaseException:  # noqa: BLE001 - a host callback must preserve the original cancellation
         error.add_note("Action receipt could not be published.")
 
@@ -127,8 +130,21 @@ def set_observation_handler(handler):
     _observation_handler = handler
 
 
+@contextmanager
+def observation_after_receipt(receipt):
+    """Carry the exact original action identity across a deferred read boundary."""
+    token = _after_receipt.set(receipt)
+    try:
+        yield
+    finally:
+        _after_receipt.reset(token)
+
+
 def observation_completed(observation):
     if _observation_handler:
+        receipt = _after_receipt.get()
+        if receipt is not None and not observation.get("explicitRead"):
+            observation = dict(observation, afterReceipt=receipt)
         _observation_handler(dict(kind="observed", observation=observation))
     else:
         observation_delivered(observation["state"])
@@ -160,6 +176,12 @@ def action_observation_completed(result):
                 detail="The original action outcome and related observation error remain available to the caller.",
             )
         )
+
+
+def retired_read(state):
+    """Retain text from a failed read without announcing a usable observation."""
+    if _observation_handler:
+        _observation_handler({"kind": "retired-read", "state": state})
 
 
 def observations_invalidated(source):

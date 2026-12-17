@@ -32,66 +32,72 @@ impl AtomDetailPolicy {
     }
 }
 
-struct Source<'a> {
-    snapshot: &'a FactSnapshot,
-    projection: &'a Projection,
-    refs: HashMap<&'a str, &'a str>,
-    counts: HashMap<&'a str, usize>,
-    native: NodeRows<'a>,
-    facts: NodeRows<'a>,
-    fields: HashMap<(&'a str, &'a str), &'a Value>,
+#[cfg(test)]
+thread_local! {
+    pub(crate) static POLICY_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl<'a> Source<'a> {
-    fn new(snapshot: &'a FactSnapshot, semantic: &'a Value, projection: &'a Projection) -> Result<Self> {
-        let refs = semantic
-            .get("refs")
-            .and_then(Value::as_map)
-            .ok_or(TextError::Invalid("atom policy refs"))?;
-        let refs: HashMap<_, _> = refs
-            .iter()
-            .filter_map(|(reference, token)| Some((reference.as_str(), token.as_str()?)))
-            .collect();
-        let mut counts = HashMap::new();
-        for token in refs.values() {
-            *counts.entry(*token).or_insert(0) += 1;
-        }
-        let native = snapshot
-            .observation
-            .get("nodes")
-            .and_then(Value::as_map)
-            .ok_or(TextError::Invalid("atom policy native nodes"))?
-            .iter()
-            .map(|(token, node)| (token.as_str(), node))
-            .collect();
-        let facts = snapshot
-            .facts
-            .seq("nodes")
-            .iter()
-            .filter_map(|node| Some((node.text("node")?, node)))
-            .collect();
-        let fields = semantic
-            .seq("fields")
-            .iter()
-            .filter_map(|row| Some(((row.text("ref")?, row.text("key")?), row.get("value")?)))
-            .collect();
-        Ok(Self {
-            snapshot,
-            projection,
-            refs,
-            counts,
-            native,
-            facts,
-            fields,
+type FieldRows<'a> = HashMap<(&'a str, &'a str), &'a Value>;
+
+/// All projected roots refer to the same native observation. The caller
+/// already validated a one-to-one alias map and indexed its captured facts.
+pub(crate) struct Captured<'a> {
+    snapshot: &'a FactSnapshot,
+    semantic: &'a Value,
+    refs: &'a HashMap<&'a str, &'a str>,
+    facts: &'a NodeRows<'a>,
+    native: std::cell::OnceCell<NodeRows<'a>>,
+    fields: std::cell::OnceCell<FieldRows<'a>>,
+}
+
+impl<'a> Captured<'a> {
+    pub(crate) fn new(
+        snapshot: &'a FactSnapshot,
+        semantic: &'a Value,
+        refs: &'a HashMap<&'a str, &'a str>,
+        facts: &'a NodeRows<'a>,
+    ) -> Self {
+        Self { snapshot, semantic, refs, facts, native: Default::default(), fields: Default::default() }
+    }
+
+    fn fields(&self) -> &FieldRows<'a> {
+        self.fields.get_or_init(|| {
+            let rows = self.semantic.seq("fields");
+            let mut fields = HashMap::with_capacity(rows.len());
+            fields.extend(rows.iter().filter_map(|row| {
+                Some(((row.text("ref")?, row.text("key")?), row.get("value")?))
+            }));
+            fields
         })
+    }
+}
+
+struct Source<'s, 'a> {
+    snapshot: &'a FactSnapshot,
+    projection: &'s Projection,
+    captured: &'s Captured<'a>,
+    native: &'s NodeRows<'a>,
+}
+
+impl<'s, 'a> Source<'s, 'a> {
+    fn new(captured: &'s Captured<'a>, projection: &'s Projection) -> Result<Self> {
+        // Keep these validity checks local to public, compact presentation.
+        captured.semantic.get("refs").and_then(Value::as_map)
+            .ok_or(TextError::Invalid("atom policy refs"))?;
+        let snapshot = captured.snapshot;
+        let nodes = snapshot.observation.get("nodes").and_then(Value::as_map)
+            .ok_or(TextError::Invalid("atom policy native nodes"))?;
+        let native = captured.native.get_or_init(|| {
+            #[cfg(test)]
+            POLICY_INDEX_BUILDS.set(POLICY_INDEX_BUILDS.get() + 1);
+            nodes.iter().map(|(token, node)| (token.as_str(), node)).collect()
+        });
+        Ok(Self { snapshot, projection, captured, native })
     }
 
     fn original(&self, reference: &str) -> Option<(&'a str, &'a Value, &'a Value)> {
-        let token = *self.refs.get(reference)?;
-        if self.counts.get(token) != Some(&1) {
-            return None;
-        }
-        Some((token, *self.native.get(token)?, *self.facts.get(token)?))
+        let token = *self.captured.refs.get(reference)?;
+        Some((token, *self.native.get(token)?, *self.captured.facts.get(token)?))
     }
 
     fn exact_field(
@@ -104,7 +110,7 @@ impl<'a> Source<'a> {
         representation: &str,
         normalized: Option<&str>,
     ) -> bool {
-        self.fields.get(&(reference, property)).is_some_and(|row| {
+        self.captured.fields().get(&(reference, property)).is_some_and(|row| {
             row.text("representation") == Some(representation)
                 && row.text("node") == Some(token)
                 && row.text("field") == attribute
@@ -210,7 +216,7 @@ fn common_label(role: &str, detail: Option<&str>, description: &str) -> Option<&
     })
 }
 
-fn role_aliases(source: &Source<'_>, result: &mut AtomDetailPolicy) -> Result<()> {
+fn role_aliases(source: &Source<'_, '_>, result: &mut AtomDetailPolicy) -> Result<()> {
     if source.snapshot.observation.text("backend") != Some("macos") {
         return Ok(());
     }
@@ -331,7 +337,7 @@ fn has_status(facts: &Value, property: &str) -> bool {
     })
 }
 
-fn diagnostic_fields(source: &Source<'_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
+fn diagnostic_fields(source: &Source<'_, '_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
     let mut issues = HashMap::<_, Vec<_>>::new();
     for issue in source.snapshot.observation.seq("issues") {
         let path = issue.seq("path");
@@ -438,8 +444,7 @@ fn diagnostic_fields(source: &Source<'_>, evidence: &CompressionEvidence, result
 }
 
 pub(crate) fn plan(
-    snapshot: &FactSnapshot,
-    semantic: &Value,
+    captured: &Captured<'_>,
     projection: &Projection,
     evidence: &CompressionEvidence,
     summarized: &HashSet<NodeId>,
@@ -448,7 +453,7 @@ pub(crate) fn plan(
     if !projection.options.compact || !projection.options.public_api {
         return Ok(result);
     }
-    let source = Source::new(snapshot, semantic, projection)?;
+    let source = Source::new(captured, projection)?;
     role_aliases(&source, &mut result)?;
     if !projection.options.share_descriptions || projection.options.subtree.is_some() {
         return Ok(result);
@@ -495,7 +500,7 @@ fn ordinary_caption(node: &impl Fields) -> Option<(&'static str, &str)> {
     None
 }
 
-fn code_descriptions(source: &Source<'_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
+fn code_descriptions(source: &Source<'_, '_>, evidence: &CompressionEvidence, result: &mut AtomDetailPolicy) -> Result<()> {
     if source.snapshot.observation.seq("issues").iter().any(|issue| {
         let path = issue.seq("path");
         path.is_empty() || path_matches(path, &["nodes"]) && issue.text("state") != Some("partial")
@@ -504,7 +509,7 @@ fn code_descriptions(source: &Source<'_>, evidence: &CompressionEvidence, result
     }
     let projection = source.projection;
     let mut errors = HashSet::new();
-    for (token, native) in &source.native {
+    for (token, native) in source.native {
         if let Some(relations) = native.get("relations").and_then(Value::as_map) {
             for (_, relation) in relations
                 .iter()
@@ -619,7 +624,7 @@ fn inactive_default_selection(native: &Value, facts: &Value, text: &Value, start
 }
 
 fn empty_selected_text(
-    source: &Source<'_>, evidence: &CompressionEvidence, selected: &HashSet<NodeId>, result: &mut AtomDetailPolicy,
+    source: &Source<'_, '_>, evidence: &CompressionEvidence, selected: &HashSet<NodeId>, result: &mut AtomDetailPolicy,
 ) -> Result<()> {
     let mut blocked = HashSet::new();
     let mut absent_ranges = HashSet::new();

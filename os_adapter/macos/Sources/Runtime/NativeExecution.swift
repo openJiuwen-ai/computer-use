@@ -99,7 +99,9 @@ import ApplicationServices
             scopes: scopes, units: scopes, captures: captures, desktop: { [state] in state.desktop },
             objects: state.applications, accessibilityActivation: state.accessibilityActivation,
             sharing: state.sharing, contracts: self, drags: drags, recordEffect: state.recordEffect,
-            windowReads: state.applications.chromiumWindowReads)
+            windowReads: state.applications.chromiumWindowReads,
+            observeField: state.appObserver.observeField,
+            waitAfterLatestChange: state.appObserver.waitAfterLatestChange)
     }
     var launchAccess: NativeLaunchAccess {
         NativeLaunchAccess(

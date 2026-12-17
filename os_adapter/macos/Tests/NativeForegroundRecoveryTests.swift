@@ -14,6 +14,54 @@ import XCTest
         XCTAssertEqual(scope.restorationDetail, "return original foreground after requested input")
     }
 
+    func testEOFAfterLocalSelectionReturnsOnlyAnIdleUndispatchedLoan() async throws {
+        let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let previous = NativeForegroundWindow(element: AXUIElementCreateApplication(101), id: 1)
+        let selected = NativeForegroundWindow(element: AXUIElementCreateApplication(102), id: 2)
+        let third = NativeForegroundWindow(element: AXUIElementCreateApplication(103), id: 3)
+        for mode in ["idle", "unconfirmed", "cancel", "unknown", "posted", "other", "activity", "lateActivity", "lateWindow"] {
+            let lifetime = RequestLifetime()
+            var focused = previous
+            var activity: UInt32 = 0
+            var interrupted = false
+            let owner = NativeForegroundResponsibility(
+                snapshot: { .init(foregroundPID: app.pid, activity: [activity]) },
+                process: { $0 == app.pid ? app : nil }, window: { _ in focused },
+                check: { if interrupted { throw CancellationError() } }, watchActivation: false)
+            defer { owner.stop() }
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let scope = NativeForegroundRestorationScope(
+                    target: app, onPreparation: { _ in }, onCleanupUnknown: { XCTFail() }, afterInput: true,
+                    inputState: { mode == "unknown" ? .uncertain : mode == "posted" ? .completed : .notDispatched },
+                    presentation: { .absent })
+                try scope.claimLocalWindowSelection(previous: previous, selected: selected)
+                scope.record(.init(kind: .windowSelection, phase: .willSend, detail: "loan", window: selected.id))
+                if mode != "unconfirmed" {
+                    scope.record(.init(kind: .windowSelection, phase: .returned, detail: "loan", window: selected.id))
+                }
+                focused = mode == "other" ? third : selected
+                if mode == "activity" { activity += 1 }
+                interrupted = true
+                if mode != "cancel" { lifetime.inputClosed {} }
+                var calls = 0
+                let returned = try await RequestDiagnostics.$lifetime.withValue(lifetime) {
+                    try await scope.finish { original, owns, invoked in
+                        if mode == "lateActivity" { activity += 1 }
+                        if mode == "lateWindow" { focused = third }
+                        guard owns() else { return .cannotComplete }
+                        XCTAssertTrue(original.matches(previous))
+                        invoked()
+                        calls += 1
+                        focused = original
+                        return .success
+                    }
+                }
+                XCTAssertEqual(calls, mode == "idle" ? 1 : 0, mode)
+                XCTAssertEqual(returned, mode == "idle", mode)
+            }
+        }
+    }
+
     func testLocalWindowSelectionChecksAndReturnsOnlyItsOwnWindow() async throws {
         let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
         let windows = [1, 2, 3].map { NativeForegroundWindow(element: AXUIElementCreateApplication(pid_t($0)), id: UInt32($0)) }
@@ -32,6 +80,150 @@ import XCTest
             XCTAssertThrowsError(try scope.validateLocalWindowSelection())
             let restored = try await scope.finish()
             XCTAssertFalse(restored)
+        }
+    }
+
+    func testReleasedModifierAfterClipboardConflictCanReturnOnlyItsOwnIdleDocument() async throws {
+        let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let previous = NativeForegroundWindow(element: AXUIElementCreateApplication(101), id: 1)
+        let selected = NativeForegroundWindow(element: AXUIElementCreateApplication(102), id: 2)
+        for mode in ["released", "posted", "unknownRelease", "menu", "unknown", "active", "pending", "other", "same"] {
+            var focused = previous
+            let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: app.pid, activity: [0]) },
+                process: { $0 == app.pid ? app : nil }, window: { _ in focused }, watchActivation: false)
+            defer { owner.stop() }
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let scope = NativeForegroundRestorationScope(target: app, onPreparation: { _ in XCTFail() },
+                    onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .uncertain }, presentation: { .absent })
+                if mode != "other" {
+                    try scope.claimLocalWindowSelection(previous: previous, selected: selected)
+                    focused = selected
+                    try scope.validateLocalWindowSelection(requireSelected: true)
+                }
+                let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+                receipt.dispatch = "unknown"
+                receipt.recordAccepted()
+                let mainKeyPosted = mode == "posted"
+                if mainKeyPosted { receipt.recordAccepted() }
+                let restoration: PasteboardTransaction.RestoreResult = mode == "same" ? .restored : .ownershipLost
+                receipt.recordClipboardRestore(restoration, mainKeyPosted: mainKeyPosted)
+                scope.observeLocalPaste(receipt, restoration: restoration, mainKeyPosted: mainKeyPosted)
+                if mode == "unknownRelease" { receipt.recordCleanupUnknown() }
+                var returns = 0
+                let result = await NativeForegroundRestorationScope.finishPhase(
+                    input: scope.restorationInput,
+                    activity: mode == "active" ? .userActivity : mode == "pending" ? .ownInputPending : .settled,
+                    inspect: { mode == "menu" ? .transientResult : mode == "unknown" ? .unknownResult : .noTransientResult },
+                    restore: { returns += 1; return true }, retain: { _ in })
+                XCTAssertEqual(result, mode == "released", mode)
+                XCTAssertEqual(returns, mode == "released" ? 1 : 0, mode)
+                receipt.recordFailure(DriverError("paste interrupted", code: .inputUnavailable))
+                XCTAssertEqual(receipt.dispatch, "partial")
+                XCTAssertNil(receipt.retryReason)
+            }
+        }
+    }
+
+    func testDisconnectedPasteReturnsOnlyAReleasedModifierOrAnObservedEditToItsOriginalWindow() async throws {
+        let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let previous = NativeForegroundWindow(element: AXUIElementCreateApplication(101), id: 1)
+        let selected = NativeForegroundWindow(element: AXUIElementCreateApplication(102), id: 2)
+        let other = NativeForegroundWindow(element: AXUIElementCreateApplication(103), id: 3)
+        let observed = ["observed", "observedRange", "partialObserved", "observedLateMenu", "observedActive",
+                        "observedOther", "observedUnknownRelease", "observedLost", "observedLateActivity"]
+        for mode in observed + ["released", "lostClipboard", "active", "other", "unknownRelease", "posted", "unconfirmed",
+                     "menu", "missing", "unknown", "lateActivity", "lateMenu", "noPaste", "failed", "regular"] {
+            let expected = ["released", "lostClipboard", "observed", "observedRange", "partialObserved"].contains(mode)
+            let posted = mode == "posted" || observed.contains(mode)
+            let completed = posted && mode != "partialObserved"
+            var focused = previous
+            var activity: UInt32 = 0
+            var stopped = false
+            var windows: Set<CGWindowID> = [1, 2]
+            let lifetime = RequestLifetime()
+            let owner = NativeForegroundResponsibility(
+                snapshot: { .init(foregroundPID: app.pid, activity: [activity]) },
+                process: { $0 == app.pid ? app : nil }, window: { _ in focused },
+                check: { if stopped { throw CancellationError() } }, watchActivation: false)
+            defer { owner.stop() }
+            try await NativeForegroundResponsibility.$current.withValue(owner) {
+                let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+                let scope = NativeForegroundRestorationScope(target: app, onPreparation: { _ in },
+                    onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { completed ? .completed : .uncertain },
+                    presentation: { .absent }, visibleWindows: { _, _ in
+                        if mode == "missing" || (mode == "unknown" && stopped) { return nil }
+                        return windows
+                    })
+                try scope.claimLocalWindowSelection(previous: previous, selected: selected)
+                scope.record(.init(kind: .windowSelection, phase: .willSend, detail: "loan", window: selected.id))
+                if mode != "unconfirmed" {
+                    scope.record(.init(kind: .windowSelection, phase: .returned, detail: "loan", window: selected.id))
+                }
+                focused = selected
+                scope.willDispatchInput()
+                receipt.dispatch = completed ? "dispatched" : "unknown"
+                receipt.recordAccepted()
+                if posted { receipt.recordAccepted() }
+                let result: PasteboardTransaction.RestoreResult = mode == "lostClipboard" || mode == "observedLost" ? .ownershipLost
+                    : mode == "noPaste" ? .notUsed : mode == "failed" ? .failed : .restored
+                let evidence: NativeTextPasteObservation.Evidence? = !observed.contains(mode) ? nil
+                    : mode == "observedRange" ? .editedRange : .wholeValue
+                receipt.recordClipboardRestore(result, observed: evidence, mainKeyPosted: posted)
+                scope.observeLocalPaste(receipt, restoration: result, mainKeyPosted: posted)
+                if mode == "unknownRelease" || mode == "observedUnknownRelease" { receipt.recordCleanupUnknown() }
+                stopped = true
+                if mode != "regular" { lifetime.inputClosed {} }
+                if mode == "active" || mode == "observedActive" { activity += 1 }
+                if mode == "other" || mode == "observedOther" { focused = other }
+                if mode == "menu" { windows.insert(3) }
+                var calls = 0
+                let returned = try await RequestDiagnostics.$lifetime.withValue(lifetime) {
+                    try await scope.finish { original, owns, invoked in
+                        if mode == "lateActivity" || mode == "observedLateActivity" { activity += 1 }
+                        if mode == "lateMenu" || mode == "observedLateMenu" { windows.insert(3) }
+                        guard owns() else { return .cannotComplete }
+                        XCTAssertTrue(original.matches(previous))
+                        invoked()
+                        calls += 1
+                        focused = previous
+                        return .success
+                    }
+                }
+                XCTAssertEqual(calls, expected ? 1 : 0, mode)
+                XCTAssertEqual(returned, expected, mode)
+                receipt.recordFailure(CancellationError())
+                XCTAssertEqual(receipt.dispatch, completed ? "dispatched" : "partial", mode)
+                XCTAssertNil(receipt.retryReason)
+            }
+        }
+    }
+
+    func testAUserKeystrokeWhileBorrowingAWindowCannotBecomeANewPasteReceiver() throws {
+        let app = NativeProcessIdentity(pid: 100, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture")
+        let previous = NativeForegroundWindow(element: AXUIElementCreateApplication(101), id: 1)
+        let selected = NativeForegroundWindow(element: AXUIElementCreateApplication(102), id: 2)
+        var focused = previous
+        var activity: UInt32 = 0
+        let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: app.pid, activity: [activity]) },
+            process: { $0 == app.pid ? app : nil }, window: { _ in focused }, watchActivation: false)
+        defer { owner.stop() }
+        try NativeForegroundResponsibility.$current.withValue(owner) {
+            let scope = NativeForegroundRestorationScope(target: app, onPreparation: { _ in XCTFail() },
+                onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .notDispatched }, presentation: { .absent })
+            try scope.claimLocalWindowSelection(previous: previous, selected: selected)
+            focused = selected
+            activity += 1
+            let paste = try NativeIntent(["kind": "paste", "parameters": ["text": "payload"]], mode: "write")
+            let op = NativeOperation(timeoutMs: 1500, writable: true, intent: paste, target: [:], release: {}, cancelActive: {})
+            defer { _ = op.finish() }
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+            XCTAssertThrowsError(try scope.validateLocalWindowSelection(requireSelected: true)) { error in
+                BuildNativeFailureReceiptPass.run(
+                    error, kind: "clipboard_paste", foreground: false, id: "paste", op: op, receipt: receipt)
+            }
+            XCTAssertEqual(receipt.errorCode, .inputUnavailable)
+            XCTAssertNil(receipt.retryReason)
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
         }
     }
 
@@ -294,7 +486,7 @@ import XCTest
         supported: Bool = true, readiness: NativeReadiness
     ) throws -> NativePrimitiveContract {
         let query = NativeInputQueryScope(
-            binding: (wire: [:], blocked: [], node: node),
+            binding: .init(wire: [:], blocked: [], node: node),
             selection: NativeSelectionBasis(access: NativeApplicationAccess()), scope: "window")
         let declarations = NativePrimitiveDeclarations(
             previous: previous, op: op, query: query, within: ["original"], actuator: nil, receiver: nil, basis: [])
@@ -348,6 +540,32 @@ import XCTest
             } else {
                 XCTAssertNil(receipt.retryReason)
             }
+        }
+    }
+
+    func testUnavailableDocumentLoanLeavesAFreshChoiceBeforeAnyInput() async throws {
+        for command in ["key", "paste"] {
+            let params = command == "key" ? ["key": "super+s"] : ["text": "Parcel"]
+            let intent = try NativeIntent(["kind": command, "parameters": params], mode: "write")
+            let op = NativeOperation(timeoutMs: 3000, writable: true, intent: intent, target: [:],
+                                     release: {}, cancelActive: {})
+            defer { _ = op.finish() }
+            let receipt = NativeExecutionReceipt(target: [:], onEffect: { XCTFail("No lease or input expected") })
+            do {
+                try await NativeKeyboardWindowHandoff.waitForTypingPause(
+                    deadline: 10.28, check: {}, activity: { nil },
+                    now: { 10 }, idle: { 4 }, wait: { _ in XCTFail("Observation cannot fit") })
+                XCTFail("A new observer cannot prove earlier silence")
+            } catch {
+                BuildNativeFailureReceiptPass.run(
+                    error, kind: command == "key" ? "key_sequence" : "clipboard_paste",
+                    foreground: false, id: command, op: op, receipt: receipt)
+            }
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            XCTAssertEqual(receipt.cleanup, "complete")
+            XCTAssertEqual(receipt.retryReason, "preconditionChanged")
+            XCTAssertFalse(op.inputStarted)
+            XCTAssertFalse(op.clipboardInterrupted)
         }
     }
 }

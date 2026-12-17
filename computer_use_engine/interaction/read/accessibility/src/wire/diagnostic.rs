@@ -2,11 +2,12 @@
 
 //! The worker's compact JSONL diagnostic spelling for admitted ordinary results.
 
-use std::{collections::TryReserveError, fmt::Write, iter::Enumerate, slice};
+use std::{borrow::Cow, collections::TryReserveError, fmt::Write, iter::Enumerate, slice};
 
 use crate::{
     render::text::{float, write_quoted, JsonFormat},
     value::Value,
+    wire::JsonlEdit,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,6 +53,44 @@ fn quoted(output: &mut String, text: &str) -> Result<(), Error> {
         write_quoted(output, text, JsonFormat::Plain);
     }
     Ok(())
+}
+
+/// Every span outside these parser-identified tokens is already in compact
+/// spelling. Do not search the original bytes for slash escapes: a literal
+/// backslash followed by a slash must survive unchanged.
+pub(super) fn from_wire<'a>(raw: &'a [u8], edits: &[JsonlEdit]) -> Result<Cow<'a, [u8]>, Error> {
+    let mut output = Vec::new();
+    let mut cursor = 0;
+    for edit in edits {
+        let number;
+        let (start, end, spelling) = match edit {
+            JsonlEdit::Slash(start) => (*start, start + 2, "/"),
+            JsonlEdit::Float(range, value) if value.is_finite() => {
+                number = float(*value, JsonFormat::Plain);
+                (range.start, range.end, number.as_str())
+            }
+            JsonlEdit::Float(_, _) => return Err(Error::Nonfinite),
+        };
+        if &raw[start..end] == spelling.as_bytes() {
+            continue;
+        }
+        if cursor == 0 {
+            // Include room for exponents that grow when written in decimal.
+            // Avoid repeated reallocations near the end of a large result.
+            const FLOAT_BYTES: usize = "-1.7976931348623157e+308".len();
+            output.try_reserve_exact(raw.len() + FLOAT_BYTES * edits.len())?;
+        }
+        output.try_reserve_exact(start - cursor + spelling.len())?;
+        output.extend_from_slice(&raw[cursor..start]);
+        output.extend_from_slice(spelling.as_bytes());
+        cursor = end;
+    }
+    if cursor == 0 {
+        return Ok(Cow::Borrowed(raw));
+    }
+    output.try_reserve_exact(raw.len() - cursor)?;
+    output.extend_from_slice(&raw[cursor..]);
+    Ok(Cow::Owned(output))
 }
 
 /// The wire parser has already resolved duplicate keys in first-insertion
@@ -129,7 +168,51 @@ pub(super) fn compact(value: &Value, capacity: usize) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::decode_json;
+    use crate::wire::{decode_envelope, decode_json, EnvelopeBody, WireFrame};
+
+    fn observation(body: &str) -> WireFrame {
+        let line = format!("{{\"version\": 6, \"session\": \"a\\/b\", \"result\": {body} , \"id\": 1}}\n");
+        let EnvelopeBody::Observation(frame) = decode_envelope(line.as_bytes()).unwrap().unwrap().body else {
+            panic!("observation expected")
+        };
+        assert_eq!(frame.diagnostic, body.as_bytes());
+        frame
+    }
+
+    #[test]
+    fn reuses_compact_result_without_visiting_the_graph_again() {
+        let frame = observation(r#"{"s":"雪🧪\b\f\n\r\t\"\\/","n":[true,null,-123,9223372036854775808,1.25]}"#);
+        assert_eq!(compact(&frame.value, 0).unwrap().as_bytes(), frame.diagnostic);
+        let edits = frame.jsonl_edits.as_ref().expect("compact spelling");
+        assert!(matches!(from_wire(&frame.diagnostic, edits).unwrap(), Cow::Borrowed(raw) if raw == frame.diagnostic));
+    }
+
+    #[test]
+    fn repairs_only_escaped_slashes_and_floats_in_compact_result() {
+        let frame = observation(r#"{"\/":"\\\/雪\\/\/","a":[1E15,1.5,-0.0,5e-324,{"b":1.02e+8}]}"#);
+        let edits = frame.jsonl_edits.as_ref().expect("spelling recorded");
+        assert_eq!(edits.len(), 8);
+        let expected = compact(&frame.value, 0).unwrap();
+        assert_eq!(from_wire(&frame.diagnostic, edits).unwrap().as_ref(), expected.as_bytes());
+        let invalid = observation(r#"{"n":1e9999}"#);
+        assert_eq!(from_wire(&invalid.diagnostic, &invalid.jsonl_edits.unwrap()), Err(Error::Nonfinite));
+    }
+
+    #[test]
+    fn unproved_spelling_still_uses_the_admitted_graph() {
+        for body in [
+            r#"{"a":{"key":0,"key":1}}"#,
+            r#"{"nodes":[{"id":"a","id":"b"}]}"#,
+            r#"{"text":"\u96ea"}"#,
+            r#"{"a":-0}"#,
+            r#"{"a": [1,2]}"#,
+            r#"{"a":[1, 2]}"#,
+        ] {
+            assert!(observation(body).jsonl_edits.is_none(), "{body}");
+        }
+        let many = format!(r#"{{"x":"{}"}}"#, r#"\/"#.repeat(4096));
+        assert!(observation(&many).jsonl_edits.is_none());
+    }
 
     #[test]
     fn compacts_only_json_whitespace_and_keeps_cpython_scalar_spelling() {

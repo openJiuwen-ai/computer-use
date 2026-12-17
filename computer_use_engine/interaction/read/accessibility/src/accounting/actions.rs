@@ -30,7 +30,9 @@ fn secondaries(fields: &[(String, Value)]) -> HashSet<(&str, &str)> {
         let name = field(action, "name")?;
         let kind = field(action, "kind").unwrap_or(name);
         let primary = match kind {
-            "invoke" if !selectable => if capabilities.is_some() { click } else { ordinary || menu },
+            "invoke" if !selectable && !crate::facts::provider::separate_invoke(action, actions) => {
+                if capabilities.is_some() { click } else { ordinary || menu }
+            }
             "select" if !selectable => capabilities.is_none() && menu,
             "show_menu" if !selectable && pressable && matches!(role, "popUpButton" | "menuButton" | "comboBox") =>
                 (capabilities.is_none() || click) && !invoke,

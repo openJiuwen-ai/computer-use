@@ -15,7 +15,7 @@ import ApplicationServices
             }
             try BackgroundEvents.requireWindowOwner(request.window)
         }
-        try checkOriginalScope()
+        // The unit invokes checkOriginalScope at entry, before querying AX.
         var context = NativeApplicationContextUnit(application: request.target.application)
         if request.preparesWindowCommand {
             context.commandWindow = request.window.id
@@ -53,7 +53,7 @@ import ApplicationServices
         guard let window = request.element, let first = sibling(), BackgroundEvents.nativeWindowID(window) == id else { return false }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.1)
-        guard let others = AXAccess.read(root, kAXWindowsAttribute).value as? [AXUIElement],
+        guard let others = AXAccess.forwardMembers(AXAccess.read(root, kAXWindowsAttribute).value),
             let peer = others.first(where: { BackgroundEvents.nativeWindowID($0) == first }) else { return false }
         AXUIElementSetMessagingTimeout(peer, 0.1)
         guard [window, peer].allSatisfy({

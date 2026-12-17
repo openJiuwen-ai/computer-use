@@ -233,6 +233,39 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
         self.assertEqual(connection.requests[0][1]["intent"]["parameters"]["x"], -200)
 
+    async def test_point_preview_reaches_the_model_before_the_retained_click(self):
+        for platform in ("macos", "windows", "linux"):
+            with self.subTest(platform=platform), TemporaryDirectory() as directory_name:
+                connection = PrimitiveConnection(
+                    Path(directory_name) / "wire.jsonl", platform=platform,
+                    extra_capabilities=("nativeGlobalInputIntentsV1", "nativeGlobalInput:click"),
+                )
+                self.addAsyncCleanup(connection.aclose)
+                with execution_scope(self.runtime.executor):
+                    controller = session_controller(ConnectionPort(connection, HostPolicy()))
+                    self.runtime.task_namespace["computer"] = computer_for_controller(controller)
+                self.store = controller.desktop
+                self.capture()
+                self.assert_delivery(await self.execute("obs = read()"))
+
+                result = await self.execute(
+                    "p = computer.point((515, 125))\npreview_png = p.preview()\ncomputer.click(target=p)"
+                )
+                images = [b for b in result["content"] if b["type"] == "image"]
+                self.assertEqual(len(images), 1, [b.get("text") for b in result["content"]])
+                self.assertIn("3x magnified crop", images[0]["_meta"]["computer-use"]["caption"])
+                self.assertEqual(png_size(base64.b64decode(images[0]["data"])), {"width": 634, "height": 337})
+                self.assertEqual(base64.b64decode(images[0]["data"]), self.runtime.task_namespace["preview_png"])
+                self.assertIn("Click not sent", result["content"][-1]["text"])
+                self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
+                self.assertEqual(connection.requests, [])
+
+                result = await self.execute("computer.click(target=p)")
+                self.assertFalse(result.get("isError"), result)
+                methods = [method for method, _ in connection.requests]
+                self.assertEqual(methods, ["locatePoint", "begin", "execute", "finish"])
+                self.assertEqual(connection.requests[0][1]["point"], {"x": 1030, "y": 250})
+
     async def test_windows_window_image_failure_delivers_a_desktop_point(self):
         member = window("A")
         catalog = {**directory(member), "platform": "windows"}
@@ -560,3 +593,168 @@ class DeliveryProjectionTests(unittest.TestCase):
         coordinates = prepare_image(encoded_image((2301, 933))).coordinates
         with self.assertRaisesRegex(ValueError, "does not belong"):
             project_document(document, coordinates)
+
+
+def test_uncompressed_image_that_fits_after_lossless_encoding_keeps_all_pixels():
+    buffer = BytesIO()
+    with Image.new("RGB", (1536, 1536), "orange") as image:
+        image.save(buffer, format="PNG", compress_level=0)
+    png = PNG(buffer.getvalue())
+
+    delivery = prepare_image(png)
+
+    assert delivery.source is png
+    assert delivery.coordinates.delivered_size == (1536, 1536)
+    assert len(base64.b64encode(delivery.png)) < 8 * 1024 * 1024 - 256 * 1024
+    with Image.open(BytesIO(delivery.png)) as fitted:
+        assert fitted.getpixel((120, 373))[:3] == (255, 165, 0)
+
+
+def test_incompressible_image_fits_base64_budget_and_keeps_actual_inverse():
+    from random import Random
+
+    size = (1536, 1536)
+    buffer = BytesIO()
+    with Image.frombytes("RGBA", size, Random(3).randbytes(4 * size[0] * size[1])) as image:
+        image.save(buffer, format="PNG", compress_level=0)
+    png = PNG(buffer.getvalue())
+
+    delivery = prepare_image(png)
+
+    assert delivery.source is png
+    assert len(base64.b64encode(delivery.png)) < 8 * 1024 * 1024 - 256 * 1024
+    with Image.open(BytesIO(delivery.png)) as fitted:
+        assert delivery.coordinates.delivered_size == fitted.size
+        assert fitted.width == fitted.height < size[0]
+        assert delivery.coordinates.delivered_point((768, 768)) == (fitted.width / 2, fitted.height / 2)
+
+
+def test_raw_image_delivery_validates_crc_without_roundtripping_through_base64():
+    png = encoded_image((12, 8))
+    with patch("base64.b64encode", side_effect=AssertionError("PNG validation must not encode wire data")):
+        assert prepare_image(png).png == png
+        png[-1] ^= 1
+        with unittest.TestCase().assertRaisesRegex(ValueError, "corrupt PNG"):
+            prepare_image(png)
+
+
+def test_opaque_overlay_keeps_the_raw_pixel_grid_when_dropping_unused_alpha_suffices():
+    from random import Random
+
+    from computer_use.visual.model import VisualElement, VisualIndex
+    from computer_use.visual.render import render_marks
+    from computer_use_mcp import image_delivery
+
+    size = (256, 256)
+    buffer = BytesIO()
+    with Image.frombytes("RGB", size, Random(3).randbytes(3 * size[0] * size[1])) as image:
+        image.save(buffer, format="PNG")
+    png = PNG(buffer.getvalue())
+    item = VisualElement(ref=1, label="Cargo", rect=(50, 100, 70, 12), frame_id="window")
+    index = VisualIndex(frame_id="window", elements=(item,))
+    marked = render_marks(png, index)
+    limit = 201000
+    assert len(png) < limit < len(marked)
+
+    with patch.object(image_delivery, "_MAX_PNG_BYTES", limit):
+        delivery = prepare_image(png, marked=marked, visual=index)
+        plain = prepare_image(png)
+
+    assert delivery.coordinates == plain.coordinates
+    assert len(delivery.png) <= limit
+    with Image.open(BytesIO(delivery.png)) as result, Image.open(BytesIO(marked)) as original:
+        assert result.convert("RGBA").tobytes() == original.convert("RGBA").tobytes()
+
+
+def test_resized_numbered_view_cannot_exceed_delivery_budget_with_a_large_profile():
+    from random import Random
+
+    from computer_use.visual.model import VisualElement, VisualIndex
+    from computer_use.visual.render import render_marks
+    from computer_use_mcp import image_delivery
+
+    size = (256, 256)
+    output = BytesIO()
+    with Image.frombytes("RGBA", size, Random(6).randbytes(4 * size[0] * size[1])) as image:
+        image.save(output, format="PNG", icc_profile=Random(16).randbytes(65000))
+    png = PNG(output.getvalue())
+    item = VisualElement(ref=1, label="Cargo", rect=(50, 100, 70, 12), frame_id="window")
+    index = VisualIndex(frame_id="window", elements=(item,))
+    marked = render_marks(png, index)
+    with patch.object(image_delivery, "_MAX_PNG_BYTES", 201000):
+        delivery = prepare_image(png, marked=marked, visual=index)
+
+    assert len(delivery.png) <= 201000
+    with Image.open(BytesIO(delivery.png)) as result:
+        assert result.size == delivery.coordinates.delivered_size
+        assert result.mode == "RGBA"
+        assert result.getextrema()[3][0] < 255
+
+
+def test_numbered_image_preserves_a_nearby_label_already_named_by_accessibility():
+    from computer_use.protocol.captures import decode_capture
+    from computer_use.visual.index import build_visual_index
+    from computer_use.visual.render import render_marks
+
+    source = decode_capture(
+        {
+            "id": "window", "kind": "window", "scope": "surface", "width": 240, "height": 180,
+            "startedAt": 1, "completedAt": 2, "png": base64.b64encode(encoded_image((240, 180))).decode("ascii"),
+            "visualText": {
+                "source": "macOSVision", "status": "complete", "truncated": False, "language": "en",
+                "lines": [
+                    {"text": "Tools", "rect": {"x": 80, "y": 54, "width": 70, "height": 24}},
+                    {"text": "Export", "rect": {"x": 80, "y": 90, "width": 70, "height": 22}},
+                ],
+            },
+        },
+        "window", "surface",
+    )
+    index = build_visual_index(source, tree_text='1 button "Tools"')
+    assert [item.label for item in index.elements] == ["Export"]
+    marked = render_marks(source, index)
+    fitted = prepare_image(source, max_dimension=120, marked=marked, visual=index)
+    assert fitted.annotations == ("Export",)
+    assert fitted.coordinates.delivered_size == (120, 90)
+    for png, scale in ((marked, 1), (fitted.png, 2)):
+        with Image.open(BytesIO(png)) as image:
+            body = image.crop((80 // scale, 54 // scale, 150 // scale, 78 // scale)).convert("RGB")
+            assert body.getextrema() == ((255, 255),) * 3
+            assert image.getpixel((80 // scale, 90 // scale))[:3] == (255, 47, 179)
+
+
+def test_resampling_does_not_hold_the_decoded_rgb_source_and_its_rgba_copy():
+    import weakref
+
+    from computer_use.visual.model import VisualElement, VisualIndex
+    from computer_use.visual.render import render_marks
+
+    source = encoded_image((240, 180))
+    item = VisualElement(ref=1, label="Export", rect=(80, 90, 70, 22), frame_id="window")
+    index = VisualIndex(frame_id="window", elements=(item,))
+    original_open, original_resize = Image.open, Image.Image.resize
+    decoded, duplicated = [], []
+
+    def observe_open(*args, **kwargs):
+        opened = original_open(*args, **kwargs)
+        decoded.append(weakref.ref(opened))
+        return opened
+
+    def observe_resize(image, *args, **kwargs):
+        if decoded and image.size == (240, 180) and image.mode == "RGBA":
+            original = decoded[-1]()
+            if original is not None and original is not image:
+                try:
+                    original.getpixel((0, 0))
+                except ValueError:  # The decoded image was already closed.
+                    pass
+                else:
+                    duplicated.append(original.mode)
+        return original_resize(image, *args, **kwargs)
+
+    with patch.object(Image, "open", new=observe_open), patch.object(Image.Image, "resize", new=observe_resize):
+        fitted = prepare_image(source, max_dimension=120)
+        marked = render_marks(source, index, coordinates=fitted.coordinates)
+
+    assert png_size(marked) == png_size(fitted.png) == {"width": 120, "height": 90}
+    assert duplicated == []

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -19,6 +20,7 @@ from computer_use.interaction.read.acquisition.content import prefer_earlier_bud
 from computer_use.interaction.read.acquisition.directory.service import select_surface
 from computer_use.interaction.read.acquisition.helpers import window_binding
 from computer_use.interaction.read.acquisition.model import (
+    AttachedTree,
     CollectedAttempt,
     Components,
     ReadPlan,
@@ -89,11 +91,44 @@ class _CollectComponents(Node["ReadRunState", "CollectedAttempt"]):
                 dict(state.plan.limits),
                 include_image=not self.refresh and state.plan.limits.get("view", "both") != "tree",
                 include_tree=state.plan.limits.get("view", "both") != "image",
+                image_if_sparse=(
+                    not self.refresh and state.plan.feedback_window is not None
+                    and window_binding(state.target) == state.plan.feedback_window
+                ),
             ),
             control,
         )
         if not self.refresh:
-            return CollectedAttempt(state, Components(state.directory, parts.tree, parts.image, gaps=parts.gaps))
+            components = Components(state.directory, parts.tree, parts.image, gaps=parts.gaps)
+            child = state.plan.feedback_child
+            if (
+                child is not None and parts.image is not None and not parts.image.scope_changed
+                and state.attempt == 0 and state.plan.scope_managed
+            ):
+                # Reserve the observed cost of this directory for the final
+                # reconciliation. Never shorten the primary acquisition.
+                stamp = state.directory["observed"]
+                reserve = max(0, stamp["completedAt"] - stamp["startedAt"])
+                try:
+                    budget = min(2000, cast("Callable[[], int]", control.remaining)() - reserve)
+                except TimeoutError:
+                    budget = 0
+                if budget > 0:
+                    attached = await self.component_pipeline.arun(
+                        ComponentRequest(
+                            child,
+                            {
+                                "fields": None, "max_depth": None, "max_nodes": 200,
+                                "query_deadline": time.monotonic() + budget / 1000,
+                            },
+                            include_image=False,
+                        ),
+                        control,
+                    )
+                    components = replace(
+                        components, attached_tree=AttachedTree(child, attached.tree, attached.gaps, state.directory)
+                    )
+            return CollectedAttempt(state, components)
         components, gaps = state.components, parts.gaps
         retained = components.gaps
         tree = parts.tree

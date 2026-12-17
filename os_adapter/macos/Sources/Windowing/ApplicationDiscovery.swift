@@ -29,7 +29,9 @@ import AppKit
         return instances.id(for: app)
     }
 
-    func nativeApplications(path: URL? = nil, windowSummary: Bool = false, continuing: () -> Bool) -> [[String: Any]] {
+    func nativeApplications(
+        path: URL? = nil, windowSummary: Bool = false, runningHint: String? = nil, continuing: () -> Bool
+    ) -> [[String: Any]] {
         let runningApps = running
         var summaries: [NSRunningApplication: [NativeWindows.Window]]?
         if windowSummary, let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
@@ -49,12 +51,13 @@ import AppKit
                 id: id, url: app.bundleURL, identifier: app.bundleIdentifier, name: app.localizedName,
                 regularUI: app.activationPolicy == .regular)
         }
-        return ApplicationCatalog.list(roots: applicationRoots, running: active, path: path, continuing: continuing)
-            .map { entry in
-                var row = entry.nativeJSON
-                row["windowSummary"] = byID[entry.id]
-                return row
-            }
+        return ApplicationCatalog.list(
+            roots: applicationRoots, running: active, path: path, runningHint: runningHint, continuing: continuing
+        ).map { entry in
+            var row = entry.nativeJSON
+            row["windowSummary"] = byID[entry.id]
+            return row
+        }
     }
 
     func nativeEntry(for app: NSRunningApplication) -> [String: Any]? {

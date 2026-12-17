@@ -17,6 +17,7 @@ from uuid import uuid4
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
+from computer_use.interaction.agent.batch import action_batch
 from computer_use.interaction.agent.requests import (
     ActOnElement,
     CloseWindow,
@@ -32,24 +33,27 @@ from computer_use.interaction.agent.requests import (
     UIKeyboard,
     UIPointer,
 )
+from computer_use.interaction.read.presentation.element_details import captured_state
 from computer_use.interaction.requests import ComputerInput
 from computer_use.native.contracts import Intent
-from computer_use.protocol.captures import discard_visual_text
+from computer_use.protocol.captures import capture_metadata, discard_visual_text
 from computer_use.protocol.primitives import nonempty
 from computer_use.protocol.validation import normalize_key, validate_paste_text, validate_text
-from computer_use.session.capture_options import visual_text_scope
+from computer_use.session.capture_options import visual_overflow, visual_text_scope
 from computer_use.session.events import drag_result_completed
+from computer_use.session.observation import LazyObservation, observation_document
 from computer_use.session.operations import operation
 from computer_use.skills import compile_skill_directory
 from computer_use.types import DragFeedback
 
 from ..visual.index import build_visual_index, visual_frame_id
 from ..visual.model import VisualIndex, VisualRef
-from ..visual.render import render_marks
+from ..visual.render import MarkedCopy, render_marks, visual_reference_hint
 from . import parameters
 from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
+from .images import window_mapping_unavailable
 from .targets import Target, as_target, image_target, retained_window_ref, target_request
 from .visual import VisualElement
 
@@ -203,7 +207,7 @@ class Computer:
 
     @synchronous
     def list_windows(self, *, app_name):
-        """Return visible macOS window metadata for an exact application display name."""
+        """Return visible macOS windows for a display name or unique exact running-app alias."""
         try:
             nonempty(app_name, "app_name")
         except ValueError as error:
@@ -230,6 +234,8 @@ class Computer:
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
+        if isinstance(point, Target):
+            point._check_previewed_click()
         return self._global_input("click", parameters.click(options), (point,))
 
     @synchronous
@@ -532,6 +538,20 @@ class App:
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
 
+    def batch(self):
+        """Share a final observation for independent edits and clicks in one window.
+
+        Use existing elements or their numbers. A direct lookup of a retained
+        number in the same window can keep the previous read pending.
+        After typing in an explicit window, a bound edit or click can provide the shared read.
+        Each input runs immediately. Read batch.last_result for the latest action
+        on this App or its elements, including actions with their own automatic read.
+        It returns None until the first receipt and finishes any pending read.
+        """
+        if self._bound_app is not None:
+            return self._bound_app.batch()
+        return action_batch(self._controller, self, self._executor)
+
     @_app_operation
     def reopen(self):
         """Ask this running macOS app to open a window in the background."""
@@ -621,7 +641,8 @@ class App:
         if len(matches) > 1:
             hints = ", ".join(f"v{item.ref} {item.label!r}" for item in matches[:8])
             raise local_failure(
-                f"the name matches several visual references: {hints}; use app.element(VisualRef(n))",
+                f"The name matches several visual references ({hints}). Choose the intended number.\n"
+                f"{visual_reference_hint(window)}",
                 "ambiguous_target",
             )
         return VisualElement(self._controller, self, matches[0], window=window, _internal=True)
@@ -635,9 +656,10 @@ class App:
         ``view="tree"`` returns accessibility text only and ignores ``visual``:
         OCR is never requested. OCR applies only to ``view="image"`` or
         ``view="both"``: ``visual="never"`` keeps the image without OCR;
-        ``visual="auto"`` on ``both`` probes the tree first, then performs one
-        both-capture with or without OCR so MCP publishes a single image.
-        Image-only ``auto`` stays off-like (no tree was requested).
+        ``visual="auto"`` on ``both`` checks the tree for gaps before OCR.
+        On macOS and Windows each captured window uses its own tree from this observation.
+        Other platforms may probe the tree separately.
+        Image-only ``auto`` skips OCR because no tree was requested.
         ``visual="always"`` forces OCR.
         Attached references are numbered on a display-only image copy; the
         retained source screenshot stays unmarked for input mapping.
@@ -658,99 +680,128 @@ class App:
         if self._window_title is not None and menu_path is not None:
             raise local_failure("menu_path can expand beyond the exact titled window")
         supported = self._visual_text_supported()
-        # OCR is opt-in on image/both only; tree reads never promote or capture it.
-        image_view = view in ("image", "both")
-        # auto must not be slower than never when the tree is already enough.
-        capture_ocr = image_view and visual == "always" and supported
         # A failed or successful new read invalidates references from the prior frame.
         self._visual = None
         self._visual_frame = None
         self._visual_window = None
 
-        async def observe(*, ocr):
-            with visual_text_scope(ocr and supported):
-                return await operation(
-                    lambda: self._controller.run(ObserveUI(self, view, full, menu_path, allow_foreground, window))
-                )
-
-        if visual == "auto" and view == "both" and supported:
-            # Probe with tree only so the eventual both-capture is published once.
-            # Escalating after a both-without-OCR image lets MCP coalesce the second
-            # (pixel-identical) bitmap and keep the first caption without OCR text.
-            tree_probe = await operation(
-                lambda: self._controller.run(
-                    ObserveUI(self, "tree", full, menu_path, allow_foreground, window)
-                )
+        async def observe(requested):
+            return await operation(
+                lambda: self._controller.run(ObserveUI(self, requested, full, menu_path, allow_foreground, window))
             )
-            need_ocr = self._tree_needs_visual(getattr(tree_probe, "text", "") or "")
-            result = await observe(ocr=need_ocr)
-        else:
-            result = await observe(ocr=capture_ocr)
-            if not image_view or visual == "never":
-                return result
-            if visual == "auto":
-                # image+auto stays off-like (no tree was requested).
-                if not supported or not self._tree_needs_visual(getattr(result, "text", "") or ""):
-                    return result
-                self._visual = None
-                self._visual_frame = None
-                self._visual_window = None
-                result = await observe(ocr=True)
+
+        if view == "tree" or visual == "never" or (visual == "auto" and not supported):
+            with visual_text_scope(False):
+                return await observe(view)
+
+        transport = getattr(self._controller, "transport", None)
+        platform = getattr(transport, "platform", None)
+        mac = platform == "macos" or (not platform and sys.platform == "darwin")
+        windows = platform == "windows" or (not platform and sys.platform == "win32")
+        automatic = visual == "auto" and view == "both"
+        # A readable document cannot establish coverage for a different
+        # window. Use this observation's own evidence for each native member.
+        # A direct controller without a native transport cannot defer OCR
+        # to the collection of each individual window.
+        per_window = automatic and (mac or windows) and transport is not None
+        collect = supported and visual == "always"
+        if automatic and not per_window:
+            with visual_text_scope(False):
+                probe = await observe("tree")
+            collect = self._tree_needs_visual(getattr(probe, "text", "") or "")
+
+        prepared = None
+
+        def prepare(state):
+            nonlocal prepared
+            prepared = self._visual_observation(
+                state, visual=visual, supported=supported, per_window=per_window, window=window
+            )
+            return prepared
+
+        # Only "both" can defer recognition to the associated tree. An explicit
+        # image-only auto read never takes a second photograph to look for AX.
+        with visual_text_scope(None if per_window else collect, prepare=prepare):
+            result = await observe(view)
+            if result is not prepared:
+                # A controller can supply a direct observation without a host event.
+                result = prepare(result)
+        if (index := getattr(result, "visual", None)) is not None:
+            self._visual = index
+            self._visual_frame = index.frame_id
+            self._visual_window = window
+        return result
+
+    def _visual_observation(self, result, *, visual, supported, per_window, window):
+        if not hasattr(result, "with_visual"):
+            return result
         if not supported:
-            # No capture was added for a feature this driver cannot supply.
-            if visual == "auto" or not hasattr(result, "with_visual"):
-                return result
             index = VisualIndex(
                 frame_id="",
                 elements=(),
-                detail="Visual references require a driver that supplies OCR capture metadata (currently Windows).",
+                source="unavailable",
+                detail="Visual references require an OCR provider (currently Windows OCR or macOS Vision).",
             )
-            self._visual = index
-            self._visual_frame = ""
-            self._visual_window = window
-            return result.with_visual(index, None)
-        # MCP may bind a resized presentation image; only the retained source
-        # PNG carries capture metadata for OCR evidence and coordinate mapping.
-        screenshot = getattr(result, "source_screenshot", None) or result.screenshot
+            return result.with_visual(index, None, window=window)
+        screenshot = result.source_screenshot
         if screenshot is None:
             return result
-        index = build_visual_index(screenshot, frame_id=visual_frame_id(screenshot), tree_text=result.text)
+        facts = (capture_metadata(screenshot) or {}).get("visualText") or {}
+        # Historical pixels are useful evidence. Their OCR stays with the
+        # screenshot, but the App cannot target coordinates in this frame.
+        if facts.get("lines") and window_mapping_unavailable(screenshot):
+            if visual == "auto":
+                return result
+            index = VisualIndex(
+                frame_id=visual_frame_id(screenshot), elements=(), source=facts["source"],
+                truncated=bool(facts["truncated"]) or facts["status"] == "partial",
+                detail="Recognition retained. No current window coordinates for this image.",
+            )
+            return result.with_visual(index, None, window=window)
+        # Do not force full tree layout on reads for which no OCR was needed.
+        # The source image alone owns the capture ID, score and pixel geometry.
+        index = build_visual_index(
+            screenshot, frame_id=visual_frame_id(screenshot), document=observation_document(result),
+            overflow=visual_overflow(screenshot),
+        )
         if index is None:
             if visual == "auto":
-                # The tree already names every recognized line: auto adds nothing,
-                # so neither the references nor the raw OCR text reach the caller.
-                discard_visual_text(screenshot)
+                if facts.get("status") != "unavailable":
+                    discard_visual_text(screenshot)
                 return result
-            if sys.platform == "win32":
-                ocr_hint = "Check the installed Windows OCR language pack."
-            elif sys.platform == "darwin":
-                ocr_hint = "Check that macOS Vision supports the visible text."
+            status = facts.get("status")
+            if status == "unavailable":
+                detail = facts.get("reason") or "Recognition unavailable. The screenshot can still be used."
+            elif facts.get("lines"):
+                detail = "Recognition returned no additional visual references for this view."
+            elif status in {"complete", "partial"}:
+                detail = "Recognition returned no text."
             else:
-                ocr_hint = "Visual references require Windows OCR or macOS Vision capture metadata."
+                detail = "No OCR evidence was supplied. The screenshot can still be used."
             index = VisualIndex(
                 frame_id=visual_frame_id(screenshot),
                 elements=(),
-                detail=f"OCR returned no usable text. {ocr_hint}",
+                source=facts.get("source", "unavailable"),
+                truncated=bool(facts.get("truncated")) or status == "partial",
+                detail=detail,
             )
-        elif visual == "auto" and not self._auto_visual(result, index):
-            # Auto declined this surface as already named; keep the image but do
-            # not deliver OCR lines the caller did not ask to use.
+        elif visual == "auto" and not per_window and not self._auto_visual(result, index):
             discard_visual_text(screenshot)
             return result
-        if not hasattr(result, "with_visual"):
-            return result
-        self._visual = index
-        self._visual_frame = index.frame_id
-        self._visual_window = window
-        coordinates = None
-        state = getattr(self._controller, "state", None)
-        if state is not None:
-            try:
-                coordinates = state(self).delivered_coordinates
-            except Exception:  # noqa: BLE001 - a display mapping is optional presentation evidence
-                coordinates = None
-        marked = render_marks(screenshot, index, coordinates=coordinates) if index.elements else None
-        return result.with_visual(index, marked)
+        if not index.elements:
+            return result.with_visual(index, None, window=window)
+        from computer_use.session.visual_continuation import script_visual_coordinates
+
+        coordinates = script_visual_coordinates(screenshot)
+        recipe = MarkedCopy.recipe(screenshot, index, coordinates)
+        prior = getattr(self, "_last_marks", None)
+        marked = prior.copy(recipe) if prior is not None else None
+        if marked is None:
+            marked = render_marks(screenshot, index, coordinates=coordinates)
+        shown = result.with_visual(index, marked, window=window)
+        if recipe is not None and marked is not None and isinstance(shown, LazyObservation):
+            self._last_marks = MarkedCopy(recipe, marked, shown)
+        return shown
 
     def _visual_text_supported(self):
         """Whether captures on this connection can attach OCR evidence.
@@ -861,6 +912,7 @@ class App:
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
+            at._check_previewed_click()
             return self._point_action(at, "click", click, window=window)
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))
@@ -898,9 +950,15 @@ class App:
         return operation(lambda: self._controller.run(UIKeyboard(self, "paste", dict(text=text), window)))
 
     @_app_operation
-    def press_key(self, key, *, window=None):
+    def press_key(self, key, *, window=None, at=None):
+        """Send a key, optionally positioning inside a delivered image for a hover-sensitive canvas."""
         _window(window)
         key = _key(key, self._controller)
+        if at is not None:
+            if isinstance(at, Target):
+                return self._point_action(at, "key", {"key": key}, window=window)
+            point = parameters.point(at)
+            return operation(lambda: self._controller.run(UIPointer(self, "key", (point,), {"key": key}, window)))
         return operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
 
     @_app_operation
@@ -979,6 +1037,14 @@ class Element:
         self._executor = executor_for_controller(controller)
         handle_created(self, dict(kind="Element", controller=controller, owner=owner, snapshot=snapshot, query=None))
 
+    def state_in(self, observation):
+        """Return this control's reported state in one specific capture, without a new UI read.
+
+        Fields with missing or conflicting evidence are None. An observation
+        of a different control cannot be substituted by matching its name.
+        """
+        return captured_state(observation_document(observation), self._snapshot["binding"])
+
     def _act(self, intent, args=None):
         return operation(lambda: self._controller.run(ActOnElement(self._owner, self._snapshot, intent, args or {})))
 
@@ -997,9 +1063,25 @@ class Element:
         )
 
     @synchronous
-    def read(self, *, cursor=None):
+    def read(self, *, cursor=None, until_text=None, timeout_ms=None):
+        """Read this subtree, optionally waiting for a literal in its displayed text.
+
+        A wait samples the same element and publishes only the final observation.
+        The caller checks the returned evidence. A timeout can leave the previous
+        value visible. Continuations belong to a different, already captured page.
+        """
         parameters.cursor(cursor)
-        return operation(lambda: self._controller.run(ObserveElement(self._owner, self._snapshot, cursor)))
+        if until_text is not None:
+            if not isinstance(until_text, str) or not until_text.strip():
+                raise local_failure("until_text must be a nonempty string")
+            if cursor is not None:
+                raise local_failure("until_text requires a fresh element read without a cursor")
+            if timeout_ms is None:
+                timeout_ms = 2000
+        if timeout_ms is not None and (type(timeout_ms) is not int or not 1 <= timeout_ms <= 30000):
+            raise local_failure("timeout_ms must be an integer in 1-30000")
+        request = ObserveElement(self._owner, self._snapshot, cursor, until_text, timeout_ms)
+        return operation(lambda: self._controller.run(request))
 
     @synchronous
     def read_text(self, *, cursor=None, length=4096):

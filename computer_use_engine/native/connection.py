@@ -915,10 +915,26 @@ class Connection:
             )
         except Exception as error:
             self.close(error)
+        child = self._child
+        drain_input = method == "execute" and "nativeCancelledExecuteReply" in self.capabilities
         try:
-            return await future
+            return await asyncio.shield(future) if drain_input else await future
         except asyncio.CancelledError:
-            self.close(RuntimeError("host cancelled the request"))
+            try:
+                if drain_input and self._pending is pending:
+                    # Closing stdin now lets the reader interrupt a synchronous
+                    # native check. Keep stdout just long enough for this same
+                    # execute's terminal evidence. No follow-on request is legal.
+                    self._cancel_pending(pending)
+                    child.stdin.close()
+                    await asyncio.wait((future,), timeout=requestCleanupGraceMs / 1000)
+            finally:
+                if self._child is child and child is not None:
+                    self.close(RuntimeError("host cancelled the request"))
+                if drain_input and future.done() and not future.cancelled():
+                    # Diagnostics have recorded the result. The caller still
+                    # receives its original cancellation, even on driver error.
+                    future.exception()
             raise
 
     def _receive(self, data: bytes) -> None:

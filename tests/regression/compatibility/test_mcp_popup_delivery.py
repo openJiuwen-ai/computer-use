@@ -308,6 +308,17 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
         result, text = await call(f"port.trace.clear()\nclicked = app.element({match[1]}).click()")
         assert text.count("Action [dispatched]") == 1, text
         assert "ADD_DISPATCHED_ONCE" in text
+        meta = result.meta["computer-use"]
+        step, = meta["progress"]["steps"]
+        receipt, = meta["progress"]["receipts"]
+        assert receipt["step"] == step["number"] and receipt["target"] == f"Window 0 / Element {match[1]}"
+        assert step["outcome"] == "dispatched" and step["observationStatus"] == "partial"
+        assert any(
+            item.get("capturedAfterAction") == receipt["number"]
+            and item["index"] in receipt["deliveredBlocks"]
+            and "Open application" in result.content[item["index"]].text
+            for item in meta["observationBlocks"]
+        )
         assert "Open application" in text
         assert "Unchanged parent control" not in text  # The parent retains its delivered diff baseline.
         assert "unrelated AXError -25202" in text
@@ -346,7 +357,7 @@ async def test_one_public_click_delivers_late_popup_without_model_reread(tmp_pat
 
 
 def test_scope_managed_read_defers_display_without_duplicate_parent_projection(monkeypatch):
-    """Keep numbering's preview, but defer final display work until popup acquisition."""
+    """Preview the new popup, then prepare both current trees after acquisition."""
     from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
     from computer_use.interaction.read.accessibility.snapshot import NativeSnapshot
 
@@ -372,15 +383,20 @@ def test_scope_managed_read_defers_display_without_duplicate_parent_projection(m
     assert "Search applications" in clicked.observation.text
     assert "Unchanged parent control" in clicked.observation.text
     trace = fixture.port.trace
-    # Rust numbering has its own preview path. Each window still needs just
-    # one numbering preview and one final, public projection.
+    # The parent has no new objects. The popup still needs visible-first
+    # allocation, and both current captures need their own public projection.
+    assert ("preview", "node:A") not in trace, trace
+    assert trace.count(("preview", "node:Sheet")) == 1, trace
     for root in ("node:A", "node:Sheet"):
-        assert trace.count(("preview", root)) == 1, trace
         assert trace.count(("prepare", root, True)) == 1, trace
         assert ("prepare", root, False) not in trace, trace
     last_capture = max(index for index, entry in enumerate(trace) if entry[0] in ("tree", "image"))
     first_projection = next(index for index, entry in enumerate(trace) if entry[0] == "prepare" and entry[2])
     assert first_projection > last_capture, trace
+    popup_ref = re.search(r"(\d+) [^\n]*Search applications", clicked.observation.text)
+    assert popup_ref is not None
+    search = fixture.app.element(int(popup_ref[1]))
+    assert (search._snapshot["binding"].root_window, search._snapshot["binding"].node) == ("Sheet", "search")
 
 
 @pytest.mark.anyio

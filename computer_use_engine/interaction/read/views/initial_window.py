@@ -11,6 +11,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.query.instances.scope import (
     adopt,
     display_selection,
+    member_target,
     retain_fixed_failure,
 )
 from computer_use.interaction.read.model import (
@@ -19,9 +20,10 @@ from computer_use.interaction.read.model import (
 )
 from computer_use.interaction.records import instance_state
 from computer_use.native.contracts import Binding
-from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed
+from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.session.interfaces import WindowIdentity
 
+from .capture_companions import sharing_control_context
 from .collection import observation_members, scoped_members
 from .related import window_lifecycle
 from .window_parts import WindowPart
@@ -39,6 +41,40 @@ def _matches_observed_member(source, directory: NativeDirectory, item: SurfaceIn
     return source.matches_anchored_modal(directory, item, target)
 
 
+def _attached_feedback_member(instance, plan, directory, permitted, principal):
+    if directory["platform"] != "macos" or len(plan.order) != 2 or plan.menu_origin is not None:
+        return None
+    host, child = plan.order
+    if host != plan.related.visual_target or host.window != principal or len(plan.attempted) >= plan.limit:
+        return None
+    if child in plan.attempted or plan.requested.get(child) != {"tree"}:
+        return None
+    item = permitted.get(child.window)
+    if (
+        item is not None and item["kind"] == "dialog" and item["modal"] is False and item["parentState"] == "known"
+        and item["parent"] == principal and item.get("node") and directory.get("focusedWindow") != child.window
+    ):
+        return member_target(instance, item)
+    return None
+
+
+def attached_child(instance, parent, directory, item, principal):
+    """Reuse the collected member only if the directory still describes the same request."""
+    observation = parent.source
+    if observation is None or observation.directory is not directory or observation.attached_tree is None:
+        return None
+    child = observation.attached_tree
+    origin = child.directory
+    if child.target != member_target(instance, item):
+        return None
+    original = next((row for row in origin["surfaces"] if row["window"] == item["window"]), None)
+    if original != item or principal != parent.identity.window:
+        return None
+    if sharing_control_context(original, origin, principal) != sharing_control_context(item, directory, principal):
+        return None
+    return child
+
+
 async def read_initial_window(controller, ui, plan, directory, member_view, first, parts, source, retain):
     """Retire only the failed fixed selector; keep the App free to choose its new primary."""
     instance, related, anchor = instance_state(ui), plan.related, plan.anchor
@@ -47,12 +83,18 @@ async def read_initial_window(controller, ui, plan, directory, member_view, firs
     selected = controller.reader.select_working_window(
         instance.anchor.application, instance.anchor.name, directory, anchor
     )
+    feedback = member_view == "tree" and not plan.capture_access_unavailable and (
+        related is not None and related.visual_target is not None
+    )
+    child = _attached_feedback_member(instance, plan, directory, permitted, principal) if feedback else None
     try:
         observed = (
             first if isinstance(first, AppObservation)
             else await controller.reader.read(
                 selected, view=member_view, overview=False, source_directory=directory,
                 scope_managed=True, include_menus=related is None,
+                feedback_window=window_binding(related.original) if feedback else None,
+                feedback_child=child,
             )
         )
     except WindowSelectionRequired as error:

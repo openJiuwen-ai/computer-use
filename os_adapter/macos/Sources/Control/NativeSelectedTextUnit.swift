@@ -32,13 +32,13 @@ import ApplicationServices
         catch is NativeRouteUnavailable { return nil }
     }
 
-    func webKitRangeContract(replace: Bool = false) throws -> Contract? {
+    func webKitRangeContract(replace: Bool = false, currentMark: Bool = false) throws -> Contract? {
         guard receiverRelation == nil, cellEditor == nil,
-            let provider = NativeSelectedTextProviderQualification.sampleSystemWebContent(
+            let provider = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
                 element: element, presenterPID: application.processIdentifier),
             let (sample, _) = try NativeWebKitRangeInsertion.sample(
                 element: element, window: window, presenter: application.processIdentifier, provider: provider,
-                replace: replace)
+                replace: replace, currentMark: currentMark)
         else { return nil }
         return Contract(
             role: sample.role, replace: replace, geckoProvider: nil, pinnedInsertionSelection: nil,
@@ -96,7 +96,7 @@ import ApplicationServices
             throw NativeRouteUnavailable(
                 description: "the original Chromium Web provider does not handle AXSelectedText content edits")
         }
-        if let excluded = NativeSelectedTextProviderQualification.sampleSystemWebContent(
+        if let excluded = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
             element: element, presenterPID: application.processIdentifier)
         {
             diagnose(excluded.diagnostic)
@@ -176,36 +176,53 @@ import ApplicationServices
 
     func deliverWebKitRange(
         _ expected: NativeWebKitRangeInsertion.Contract, text: String, check: () throws -> Void,
-        onDispatch: () throws -> Void, onPosted: () -> Void
+        onDispatch: NativeUnitBoundary.Dispatch, onPosted: () -> Void
     ) throws -> NativeElementControl.ActionResult {
         try validateText(text)
         try check()
         try BackgroundTarget(application).validate(input: true)
         let configured = AXMessaging.configure(element)
         guard configured == .success else {
-            if configured == .invalidUIElement {
+            if configured == .invalidUIElement, expected.markedField == nil {
                 throw DriverError("the addressed WebKit field expired", code: .staleTarget)
             }
             throw NativeRouteUnavailable(description: "the addressed WebKit range edit's AX timeout could not be configured")
         }
-        guard let provider = NativeSelectedTextProviderQualification.sampleSystemWebContent(
-            element: element, presenterPID: application.processIdentifier), provider == expected.provider,
-            let (current, selection) = try NativeWebKitRangeInsertion.sample(
-                element: element, window: window, presenter: application.processIdentifier, provider: provider,
-                replace: expected.replace),
-            current == expected
-        else { throw NativeRouteUnavailable(description: "the original WebKit field or its exact text range is unavailable") }
+        func sample() throws -> NativeWebKitRangeInsertion.Selection {
+            if let editor = expected.markedField {
+                let state = try NativeReceiverSnapshot.read(application: application, window: window)
+                guard let focus = NativeWebKitRangeInsertion.currentEditor(state, in: window, discover: {
+                    NativeHostedKeyboardFocus.localTextFocus(editor, in: window) ? editor : nil
+                }), CFEqual(focus, editor)
+                else { throw NativeRouteUnavailable(description: "the marked WebKit editor is no longer current") }
+            }
+            guard let provider = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
+                element: element, presenterPID: application.processIdentifier), provider == expected.provider,
+                let (current, selection) = try NativeWebKitRangeInsertion.sample(
+                    element: element, window: window, presenter: application.processIdentifier, provider: provider,
+                    replace: expected.replace, currentMark: expected.markedField != nil),
+                current == expected
+            else {
+                throw NativeRouteUnavailable(description: "the original WebKit field or its exact text range is unavailable")
+            }
+            return selection
+        }
+        // Impact sampling can query the desktop. Keep it before the last
+        // receiver check and account for a refusal without claiming invocation.
+        let attribute = NativeWebKitRangeInsertion.attribute
+        var effect = NativeInputActivity.beginAccessibility(
+            element, mechanism: attribute, focus: false, window: expected.window)
+        defer { effect?.returned(nativeInvoked: false) }
         return try NativeWebKitRangeInsertion.deliver(
-            selection, text: text, onDispatch: onDispatch, onPosted: onPosted, invoke: { parameters in
+            sample: sample, text: text, onDispatch: onDispatch, onPosted: onPosted, invoke: { parameters in
                 var reply: CFTypeRef?
-                let attribute = NativeWebKitRangeInsertion.attribute
-                let status = NativeInputActivity.accessibility(element, mechanism: attribute, focus: false) {
-                    AXUIElementCopyParameterizedAttributeValue(element, attribute as CFString, parameters, &reply)
-                }
+                let status = AXUIElementCopyParameterizedAttributeValue(element, attribute as CFString, parameters, &reply)
+                effect?.returned(status: Int(status.rawValue))
+                effect = nil
                 return (status, reply)
             }, observe: {
                 guard (try? RequestDiagnostics.checkCancellation()) != nil,
-                    BackgroundEvents.accessibilityProcessID(element) == provider.process.pid
+                    BackgroundEvents.accessibilityProcessID(element) == expected.provider.process.pid
                 else { return nil }
                 return AXAccess.read(element, kAXValueAttribute).value as? String
             })
@@ -215,7 +232,7 @@ import ApplicationServices
     /// uncertain setter result is not permission to send the text via keys.
     func deliver(
         _ expected: Contract, text: String, check: @escaping @MainActor () throws -> Void,
-        onDispatch: @escaping @MainActor () throws -> Void, onPosted: @escaping @MainActor () -> Void
+        onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void
     ) async throws -> Bool {
         try validateText(text)
         let ready: @MainActor () throws -> Void = {
@@ -244,22 +261,30 @@ import ApplicationServices
                 if attempt < 11 { try await Task.sleep(for: .milliseconds(25)) }
             }
         }
-        try ready()
-        if expected.replace {
-            guard NativeReplacementUnit(element: element).snapshot()?.full == true else {
-                throw DriverError(
-                    "the editor does not have a confirmed full-text selection; no replacement text sent",
-                    code: .inputUnavailable)
-            }
-        }
-        try onDispatch()
-        let status = AXMessaging.setAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString)
+        try Self.write(
+            text, into: element, check: {
+                try ready()
+                if expected.replace, NativeReplacementUnit(element: element).snapshot()?.full != true {
+                    throw DriverError(
+                        "the editor does not have a confirmed full-text selection; no replacement text sent",
+                        code: .inputUnavailable)
+                }
+            }, onDispatch: onDispatch, onPosted: onPosted)
+        return false
+    }
+
+    /// The caller proves its receiver or addressed document and live selection.
+    static func write(
+        _ text: String, into element: AXUIElement, check: @escaping @MainActor () throws -> Void,
+        onDispatch: NativeUnitBoundary.Dispatch, onPosted: () -> Void
+    ) throws {
+        let status = try NativeSelectionSetter.set(
+            element, attribute: kAXSelectedTextAttribute, value: text as CFString, check: check, onDispatch: onDispatch)
         guard status == .success else {
             throw DriverError(
                 "native selected-text edit returned AX error \(status.rawValue); effect unknown, not retried",
                 code: .executionUnknown, effect: .possible)
         }
         onPosted()
-        return false
     }
 }

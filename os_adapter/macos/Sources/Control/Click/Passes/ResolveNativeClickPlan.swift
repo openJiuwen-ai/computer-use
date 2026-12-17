@@ -25,12 +25,13 @@ import ApplicationServices
                 throw DriverError("the selected native action does not implement the requested click", code: .invalidRequest)
             }
         }
-        if op.requiresRevealedLeafHit(command.target, within: contract.within) {
+        let continuesReveal = op.requiresRevealedLeafHit(command.target, within: contract.within)
+        if continuesReveal {
             guard case .pointer(.click) = contract.unit, resolved.binding.node != nil,
                 contract.actuator == nil, contract.receiver == nil, !command.foreground,
                 NativeClickClippedLeaf.permitsContinuation(offer)
             else {
-                throw DriverError("the revealed element requires a ready exact click", code: .inputUnavailable)
+                throw DriverError("the revealed element requires a confirmed original control hit", code: .inputUnavailable)
             }
         }
         let target: NativeClickTarget, pointer: NativePointerIntent?
@@ -102,7 +103,8 @@ import ApplicationServices
                     throw DriverError("captured point requirement needs window-directed delivery", code: .invalidRequest)
                 }
                 var unit = NativePointerUnit(
-                    capture: try access.captures.input(command.target), pointerRequirement: offer.pointerRequirement)
+                    capture: try resolved.binding.unit.resolveCapture(access.captures.input),
+                    pointerRequirement: offer.pointerRequirement)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 try unit.validateParameters(request)
                 target = .captured(unit)
@@ -110,14 +112,16 @@ import ApplicationServices
                 guard offer.permitsElementPointer(hasActuator: contract.actuator != nil) else {
                     throw DriverError("original element point requirement needs its window-directed route", code: .invalidRequest)
                 }
-                var unit = try access.units.elementPointerUnit(command.target, actuator: contract.actuator)
+                var unit = try access.units.elementPointerUnit(resolved.binding.unit, actuator: contract.actuator)
                     .requiring(
                         offer.pointerRequirement, foregroundGeometry: offer.requiresForegroundGeometry,
                         exactElementHit: offer.requiresExactElementHit)
                 unit.readsSystemCursor = offer.readsSystemCursor
                 unit.singleLeftClick = op.request.isPlainAddressedClick
+                if offer.clippedLeaf != nil || continuesReveal { unit = unit.requiringRevealedControlHit() }
                 unit.requiresPassiveCellMember = offer.requiresPassiveCellMember
                 unit.textGroupPoint = offer.textGroupPoint
+                unit.comboList = offer.comboList
                 unit.interiorCandidate = offer.interiorCandidate
                 unit.exposedButtonCandidate = offer.exposedButtonCandidate
                 if let original = offer.qtComboChoice {
@@ -142,6 +146,7 @@ import ApplicationServices
             }
             plan.qtPopupOpener = facts.qtPopupOpener.flatMap { $0.applies(action: name) ? $0 : nil }
             if name == kAXPressAction {
+                plan.buttonMenu = facts.buttonMenu
                 let documentScope = NativeActionDocumentContexts.Scope(
                     node: node, surface: try string(resolved.binding.wire["surface"], label: "surface"),
                     within: contract.within, actuator: contract.actuator, receiver: contract.receiver)

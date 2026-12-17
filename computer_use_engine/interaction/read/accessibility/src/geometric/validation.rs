@@ -292,17 +292,29 @@ fn recover(plan: &mut GeometricPlan, context: &GeometricContext<'_>, issues: &[(
         .collect();
     let subtrees = subtrees(plan);
     let mut selected = Vec::<(BlockId, Vec<&str>, Vec<NodeId>)>::new();
+    let grid_owners: HashSet<_> = plan.geometric_patterns.iter()
+        .filter(|pattern| pattern.kind == "grid").map(|pattern| pattern.owner).collect();
     for &(mut key, reason) in issues {
+        // Replacing one generated row would strand its typed columns and
+        // source inventory. Restore the grid's original collection as a unit,
+        // retaining unrelated siblings and other independent collections.
+        let mut cursor = key;
+        while let Some(&parent) = parents.get(&cursor) {
+            if grid_owners.contains(&parent) && plan.block(cursor).is_some_and(|b| b.layout == "visual-grid") {
+                key = parent;
+            }
+            cursor = parent;
+        }
         loop {
+            if let Some((_, reasons, _)) = selected.iter_mut().find(|(id, _, _)| *id == key) {
+                reasons.push(reason);
+                break;
+            }
             let primary = plan.block(key).ok_or(GeometryError::MissingBlock(key))?.primary_ref;
             if let Some(roots) = source_forest(plan, context, &subtrees[&key].refs)?
                 .filter(|roots| primary.is_none_or(|primary| roots == &[primary]))
             {
-                if let Some((_, reasons, _)) = selected.iter_mut().find(|(id, _, _)| *id == key) {
-                    reasons.push(reason);
-                } else {
-                    selected.push((key, vec![reason], roots));
-                }
+                selected.push((key, vec![reason], roots));
                 break;
             }
             key = *parents.get(&key).ok_or(GeometryError::Invalid(

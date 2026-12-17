@@ -9,7 +9,7 @@ import ApplicationServices
     @TaskLocal static var current: NativeForegroundRestorationScope?
 
     enum Outcome: String { case notNeeded, restored, ownershipLost, retained, unavailable, failed, unknown }
-    enum InputState { case notDispatched, completed, uncertain }
+    enum InputState { case notDispatched, completed, releasedPasteModifier, uncertain }
     struct State {
         var foregroundPID: pid_t?
         var originalCurrent: Bool
@@ -29,12 +29,15 @@ import ApplicationServices
     private var finished = false
     private var restored = false
     private var activationUnsettled = false
+    private var recoverOriginalActivation = false
     private let afterInput: Bool
     private let inputState: @MainActor () -> InputState
     private let presentation: @MainActor () throws -> NativeForegroundResult.Presentation
     private var beforeInputWindows: Set<CGWindowID>?
     private var servicePID: pid_t?
     private var selectedLocalWindow: NativeForegroundWindow?
+    private var selectionReturned = false
+    var borrowingLocalWindow: Bool { selectedLocalWindow != nil && !finished }
     private let visibleWindows: @MainActor (pid_t, pid_t?) -> Set<CGWindowID>?
     private let onPreparation: @MainActor (String) -> Void
     private let onCleanupUnknown: @MainActor () -> Void
@@ -60,6 +63,10 @@ import ApplicationServices
     }
 
     func record(_ effect: NativePreparationEffect) {
+        if effect.kind == .windowSelection, effect.phase == .returned,
+            let selectedLocalWindow, selectedLocalWindow.id == effect.window {
+            selectionReturned = true
+        }
         if effect.phase == .willSend {
             touched = true
             responsibility.recordPotentialForegroundEffect(target: target)
@@ -67,8 +74,9 @@ import ApplicationServices
         }
     }
 
-    func willActivate() {
+    func willActivate(recoverOriginal: Bool = false) {
         guard !finished else { return }
+        if recoverOriginal { recoverOriginalActivation = true }
         touched = true
         responsibility.recordPotentialForegroundEffect(target: target, foreground: true)
     }
@@ -87,11 +95,41 @@ import ApplicationServices
         try validateLocalWindowSelection()
     }
 
+    // The same editor can confirm consumption even if the connection closes
+    // during release. Neither a posted V nor a complete release alone suffices.
+    private weak var localPaste: NativeExecutionReceipt?
+
+    func observeLocalPaste(
+        _ receipt: NativeExecutionReceipt, restoration: PasteboardTransaction.RestoreResult, mainKeyPosted: Bool
+    ) {
+        guard selectedLocalWindow != nil, restoration != .notUsed else { return }
+        if mainKeyPosted {
+            guard receipt.pasteEditObserved, restoration == .unchanged || restoration == .restored else { return }
+        }
+        localPaste = receipt
+    }
+
+    var restorationInput: InputState {
+        let current = inputState()
+        guard current == .uncertain, let receipt = localPaste, !receipt.pasteEditObserved,
+            receipt.clipboardOwnershipLost || RequestDiagnostics.lifetime?.disconnected == true,
+            receipt.acceptedCount == 1, receipt.cleanup == "complete"
+        else { return current }
+        return .releasedPasteModifier
+    }
+
     func validateLocalWindowSelection(requireSelected: Bool = false) throws {
         try responsibility.checkRestoration()
         let current = state()
+        let activity = responsibility.activityState(current.activity)
+        if activity == .userActivity, selectedLocalWindow?.matches(current.focusedWindow) == true {
+            // Reinspection would now see the window we borrowed as an
+            // ordinary ready receiver and send a second, unowned attempt.
+            throw NativeReceiverContinuity.Lost(
+                description: "user input interrupted the temporary keyboard handoff", code: .inputUnavailable)
+        }
         guard current.originalCurrent, current.targetCurrent, !current.externalActivation,
-            current.foregroundPID == target?.pid, responsibility.activityState(current.activity) == .settled,
+            current.foregroundPID == target?.pid, activity == .settled,
             !requireSelected || selectedLocalWindow?.matches(current.focusedWindow) == true
         else { throw NativePreparationUnavailable(description: "local window selection lost the keyboard context") }
     }
@@ -169,6 +207,13 @@ import ApplicationServices
         return try await restoreOwnedForeground(original, target)
     }
 
+    /// The pre-input catalogue remains relevant only while this borrower is still in front.
+    func windowsWhileBorrowed() -> Set<CGWindowID>? {
+        guard !finished, let target, let beforeInputWindows,
+            responsibility.foregroundAfterLocalPost() == target.pid else { return nil }
+        return beforeInputWindows
+    }
+
     static func visibleWindows(_ pid: pid_t, servicePID: pid_t?) -> Set<CGWindowID>? {
         guard let rows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else { return nil }
         return Set(rows.compactMap { row in
@@ -207,7 +252,7 @@ import ApplicationServices
             guard !added.isEmpty else { return .noTransientResult }
             let root = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(root, 0.1)
-            guard let windows = AXAccess.read(root, kAXWindowsAttribute).value as? [AXUIElement] else {
+            guard let windows = AXAccess.forwardMembers(AXAccess.read(root, kAXWindowsAttribute).value) else {
                 return unknown("applicationWindows", added: added)
             }
             var facts = [NativeForegroundResult.Window]()
@@ -236,6 +281,10 @@ import ApplicationServices
         if input == .uncertain { retain("inputProgressUnconfirmed"); return false }
         if activity == .userActivity { retain("userTakeover"); return false }
         if activity == .ownInputPending { retain("ownHIDCounterPending"); return false }
+        if input == .releasedPasteModifier, inspect() != .noTransientResult {
+            retain("interruptedPastePresentation")
+            return false
+        }
         if input == .completed {
             // A native menu action can return while its closing animation is
             // still presented. Only an interaction retained before this input
@@ -285,7 +334,12 @@ import ApplicationServices
         return current
     }
 
-    @discardableResult func finish() async throws -> Bool {
+    @discardableResult func finish(
+        raiseOnDisconnect: (NativeForegroundWindow, () -> Bool, () -> Void) -> AXError = { original, owns, invoked in
+            AXMessaging.performAction(allowCall: owns, original.element, kAXRaiseAction as CFString,
+                                       window: original.id, timeout: 0.05, onCall: invoked)
+        }
+    ) async throws -> Bool {
         if finished {
             try requireSettledActivation()
             return restored
@@ -320,8 +374,44 @@ import ApplicationServices
                 recordOutcome(.notNeeded)
                 return false
             }
+            // On EOF there is no authority for further application activation.
+            // We may return this same-app loan after a released Command prefix
+            // or a locally observed edit. Preserve any newer user interaction
+            // or presentation, including one arriving at the AX boundary.
+            let progress = restorationInput
+            let observedPaste = localPaste?.pasteEditObserved == true && localPaste?.acceptedCount == 2
+                && localPaste?.cleanup == "complete"
+            if selectionReturned, let selectedLocalWindow, original == target, let previous = responsibility.originalWindow,
+                progress == .notDispatched || progress == .releasedPasteModifier || observedPaste,
+                responsibility.retainedPresentation == nil, RequestDiagnostics.lifetime?.disconnected == true {
+                func ownsLoan() -> Bool {
+                    if progress == .releasedPasteModifier || observedPaste {
+                        guard let beforeInputWindows, let visible = visibleWindows(target.pid, servicePID),
+                            visible.isSubset(of: beforeInputWindows) else { return false }
+                    }
+                    let sample = self.state()
+                    return selectedLocalWindow.matches(sample.focusedWindow)
+                        && Self.ownsForeground(sample, targetPID: target.pid, initialActivity: self.initialActivity)
+                }
+                guard ownsLoan() else { recordOutcome(.ownershipLost); return false }
+                var invoked = false
+                let status = NativeInputActivity.$stage.withValue(.cleanup) {
+                    raiseOnDisconnect(previous, ownsLoan) {
+                        invoked = true
+                        self.onPreparation("return original foreground window")
+                    }
+                }
+                let now = state()
+                guard Self.ownsForeground(now, targetPID: target.pid, initialActivity: initialActivity) else {
+                    recordOutcome(.ownershipLost)
+                    return false
+                }
+                restored = invoked && status == .success && now.originalWindowCurrent
+                recordOutcome(restored ? .restored : .unknown)
+                return restored
+            }
             return try await Self.finishPhase(
-                input: inputState(), activity: responsibility.activityState(current.activity),
+                input: progress, activity: responsibility.activityState(current.activity),
                 inspect: { self.resultDecision(target.pid) }, restore: { try await self.restoreOwnedForeground(original, target) },
                 retain: { reason in
                     self.recordOutcome(.retained)
@@ -341,6 +431,23 @@ import ApplicationServices
     var restorationDetail: String {
         afterInput && inputState() != .notDispatched
             ? "return original foreground after requested input" : "return original foreground before background input"
+    }
+
+    static func awaitOriginal(
+        foreground: () -> Bool, active: () -> Bool, check: () throws -> Void,
+        recover: () throws -> Void, wait: () async throws -> Void
+    ) async throws {
+        for _ in 0..<24 {
+            try check()
+            if foreground() {
+                if active() { break }
+            } else { try recover() }
+            try await wait()
+        }
+        guard foreground() else {
+            throw DriverError("original foreground activation is still pending", code: .executionUnknown,
+                              effect: .possible)
+        }
     }
 
     private func restoreOwnedForeground(_ original: NativeProcessIdentity, _ target: NativeProcessIdentity) async throws -> Bool {
@@ -367,22 +474,57 @@ import ApplicationServices
                             !current.externalActivation, current.activity == self.initialActivity
                         else { throw DriverError("foreground preparation ownership ended", code: .inputUnavailable) }
                     }
+                // Some regular applications acknowledge the request but stay behind.
+                // Stop at an intervening activation, including a switch back to this app.
+                var recovery: ForegroundActivation.Recovery?
+                if recoverOriginalActivation, application.activationPolicy == .regular,
+                    original != target, responsibility.originalWindow != nil {
+                    recovery = ForegroundActivation.Recovery(center: NSWorkspace.shared.notificationCenter) {
+                        Self.ownsForeground(self.state(), targetPID: target.pid, initialActivity: self.initialActivity)
+                    }
+                }
+                defer { recovery?.stop() }
                 let receipt = self.state().foregroundPID != original.pid ? try await ForegroundActivation.request(
                     background, check: check, onCleanupUnknown: onCleanupUnknown) : nil
                 // The activation adapter owns actual invoked/unknown evidence.
                 // A scope-level willSend before its ownership checks would
                 // leave a false pending click effect when the user takes over.
                 if receipt?.invoked == true { onPreparation(detail) }
-                if receipt?.invoked == true, responsibility.originalWindow != nil {
-                    for _ in 0..<24 {
-                        try check()
-                        if self.state().foregroundPID == original.pid && application.isActive { break }
-                        try await Task.sleep(for: .milliseconds(25))
-                    }
-                    guard self.state().foregroundPID == original.pid else {
-                        throw DriverError("original foreground activation is still pending", code: .executionUnknown,
-                                          effect: .possible)
-                    }
+                if receipt?.invoked == true, let originalWindow = responsibility.originalWindow {
+                    let started = ProcessInfo.processInfo.systemUptime
+                    let deadline = min(RequestDiagnostics.deadline ?? .infinity, started + 0.6)
+                    lazy var root = AXUIElementCreateApplication(original.pid)
+                    try await Self.awaitOriginal(
+                        foreground: { self.state().foregroundPID == original.pid }, active: { application.isActive },
+                        check: check, recover: {
+                            guard receipt?.accepted == true else { return }
+                            _ = try recovery?.prepare(started: started, deadline: deadline, writable: { until in
+                                try AXMessaging.read(root, until: until) {
+                                    AXAccess.writable(root, kAXFrontmostAttribute).value
+                                } == true
+                            }, validate: {
+                                try check()
+                                try background.validate(input: true)
+                                var owner: pid_t = 0
+                                guard AXUIElementGetPid(originalWindow.element, &owner) == .success, owner == original.pid,
+                                    AXAccess.read(originalWindow.element, kAXRoleAttribute).value != nil else {
+                                    throw DriverError("original window ended before foreground return", code: .staleTarget)
+                                }
+                            }, request: { timeout in
+                                try NativeInputActivity.$stage.withValue(.cleanup) {
+                                    _ = try AXMessaging.setAttributeValue(
+                                        root, kAXFrontmostAttribute as CFString, kCFBooleanTrue, window: originalWindow.id,
+                                        timeout: timeout
+                                    ) {
+                                        try check()
+                                        guard self.state().foregroundPID == target.pid else {
+                                            throw NativePreparationUnavailable(description: "foreground changed during return")
+                                        }
+                                        onPreparation("return original foreground through accessibility")
+                                    }
+                                }
+                            })
+                        }, wait: { try await Task.sleep(for: .milliseconds(25)) })
                 }
                 let windowInvoked = try responsibility.originalWindow?.restore(
                     application, check: check, onPreparation: onPreparation) ?? false

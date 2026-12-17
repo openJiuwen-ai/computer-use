@@ -81,3 +81,21 @@ def test_rule_opens_the_line_carrying_its_cases(rule):
     # these opens the line that carries its cases.
     lines = INSTRUCTIONS.splitlines()
     assert any(line.startswith(rule) for line in lines)
+
+
+def test_an_unchanged_view_cannot_decide_a_pending_submission():
+    """A save can take another 850 ms even when two reads of the region agree."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "Two observations that read the same mean the screen did not move" not in text
+    assert "is the form refusing it" not in text
+    assert "until_text" in text and "new receipt" in text and "still pending" in text
+    assert "if the text is still there, select all, delete it" not in text
+
+
+def test_known_steps_reuse_evidence_and_pending_steps_do_not_replay():
+    """The reference client should apply the same delivery contract as the tool."""
+    text = " ".join(INSTRUCTIONS.split())
+    assert "one script" in text and "app.batch()" in text
+    assert "result.observation" in text and "state_in" in text
+    assert "unconfirmed means the frame is stale" not in text
+    assert "replace=True" in text

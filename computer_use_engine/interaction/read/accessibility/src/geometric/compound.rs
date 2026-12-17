@@ -96,15 +96,6 @@ fn close_wrapper(wrapper: &Box, target: &Box) -> bool {
         && wrapper.height.max(target.height) / wrapper.height.min(target.height) <= 1.5
 }
 
-fn contained_caption(caption: &Box, target: &Box) -> bool {
-    let padding = 0.1 * target.width.min(target.height);
-    caption.comparable(target)
-        && caption.x >= target.x - padding
-        && caption.y >= target.y - padding
-        && caption.right() <= target.right() + padding
-        && caption.bottom() <= target.bottom() + padding
-}
-
 fn one_window(plan: &GeometricPlan, context: &GeometricContext<'_>, refs: &[NodeId]) -> bool {
     if !plan.same_scope(refs, context) {
         return false;
@@ -141,7 +132,7 @@ fn compare_bounds(context: &GeometricContext<'_>, refs: &[NodeId], at: usize) ->
         context
             .geometry
             .get(id)
-            .is_some_and(|bounds| contained_caption(bounds, target))
+            .is_some_and(|bounds| target.contains_caption(bounds))
     })
 }
 

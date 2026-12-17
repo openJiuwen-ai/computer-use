@@ -348,6 +348,45 @@ fn note_only_edits_and_disappearances_change_the_delivery_mode() {
         Arc::make_mut(&mut after.comparison).model_notes = Arc::new(notes);
         let delta = plan(std::slice::from_ref(&before), &[after]);
         assert_eq!(delta.mode, Mode::Diff);
-        assert_eq!(delta.trees[0].as_ref().unwrap().note_changes, [expected]);
+        let notes = &delta.trees[0].as_ref().unwrap().note_changes;
+        assert_eq!(notes.current.iter().chain(&notes.withdrawal).collect::<Vec<_>>(), [expected]);
     }
+}
+
+#[test]
+fn displayed_shared_members_keep_their_binding_even_without_a_standalone_row() {
+    let frame = |line: &str, members: &[&str]| {
+        let mut display = tree("keys", vec![node("1", None, 0)]);
+        let snapshot = Arc::make_mut(&mut display.comparison);
+        snapshot.visible_lines = Some(vec!["row".into(), line.to_owned()]);
+        snapshot.shared = vec![visible::SharedRecord {
+            line: 1,
+            field: crate::render::SharedField {
+                label: "Help".into(), members: members.iter().map(|id| (*id).to_owned()).collect(),
+            },
+            signature: "digest".into(),
+        }];
+        display
+    };
+    let old = [frame("group", &["1", "2", "3", "4", "5"])];
+    let current = [frame("new group", &["1", "40"])];
+    let ids: Bindings = (1..=5).map(|i| (i.to_string(), format!("source-{i}"))).collect();
+    let mut updated = ids.clone();
+    updated.remove("3");
+    updated.remove("5");
+    updated.insert("40".into(), updated["4"].clone());
+    updated.remove("4");
+    let compare = |after: &[CurrentTree], bindings: &Bindings| {
+        plan_document_diff(Some(&baseline(&old)), Some(after), &ids, bindings, &strings(&["5"])).unwrap()
+    };
+    let plan = compare(&current, &updated);
+    let delta = plan.trees[0].as_ref().unwrap();
+    assert_eq!(delta.missing, ["3", "5"]);
+    assert_eq!(delta.renumbered, [("4".into(), "40".into())]);
+    assert_eq!(delta.hunks.as_ref().unwrap()[0].withdrawn[0].members, ["2"]);
+    assert!(plan.not_observed.contains("5") && plan.retained.contains("2"));
+    let mut rebound = ids.clone();
+    rebound.insert("2".into(), "another-target".into());
+    assert_eq!(compare(&old, &rebound).mode, Mode::Full);
+    assert_eq!(compare(&old, &ids).mode, Mode::Unchanged);
 }

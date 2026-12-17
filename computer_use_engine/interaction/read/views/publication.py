@@ -28,9 +28,10 @@ from computer_use.interaction.read.presentation.document import DisplayDocument,
 from computer_use.interaction.read.presentation.element_details import CapturedElementDetails
 from computer_use.interaction.read.presentation.headers import InterfaceHeader, MemberHeading
 from computer_use.protocol.primitives import frozen
-from computer_use.session.events import observation_completed, register_observation_delivery
+from computer_use.session.capture_options import prepare_visual_observation
+from computer_use.session.events import observation_completed, register_observation_delivery, retired_read
 from computer_use.session.interfaces import ApplicationEntry, LookupContext, WindowIdentity, WindowLifetime
-from computer_use.session.observation import lazy_observation
+from computer_use.session.observation import CapturedTextDocument, lazy_observation, observation_document
 from computer_use.session.observation_data import component_delivered, retain_observation_data
 from computer_use.session.surface_content import content_host, content_kind, transient_content
 
@@ -115,8 +116,9 @@ def window_focus_summary(
     if collection is None or collection.surface != target.surface or snapshot.scope_kind != "window":
         return None
     token = collection.focused_element
-    node = captured_node(snapshot, token, "states")
-    if node is None or field(field(node, "states"), "focused") is False:
+    # A partial or disputed local flag cannot contradict the separately sampled focus target.
+    states = collection.control_states(token) if token is not None else None
+    if states is None or field(states, "focused") is False:
         return None
     ref = next((ref for ref in prepared.refs if snapshot.refs.get(ref) == token), None)
     if ref is None:
@@ -155,18 +157,17 @@ def tree_document(
     document = DisplayDocument.tree(prepared, details=details).scoped(
         (target.session, target.instance, target.root_window, target.surface, target.node)
     )
+    if snapshot.capture.web_body_unobserved():
+        document = DisplayDocument.join(("No web area in AX. Check the window image for page content.", document))
     if not details:
         roots = snapshot.roots
         root = next((ref for ref, node in snapshot.refs.items() if node in roots), None)
         if root is not None:
             document = DisplayDocument.join((document, DisplayText("details_hint", (prepared, root))), separator="")
     if {"nativeRelationPages", "nativeNodePages"} & set(controller.transport.capabilities):
-        concise = (
-            not details
-            and prepared.request.compact
-            and prepared.request.public_api
-            and prepared.request.share_descriptions
-        )
+        # A subtree keeps local field descriptions inline. That choice
+        # does not change the public read(cursor=...) call on later pages.
+        concise = not details and prepared.request.compact and prepared.request.public_api
         document = DisplayDocument.join(
             (
                 document,
@@ -227,21 +228,62 @@ def _collection_note(tree: DisplayTree, detail: str, view: str) -> DisplayText:
     return template("\n{0}{1} tree partial: {2}", "\t" * tree.indent, subject, detail)
 
 
+def _expired_tree_lines(trees):
+    for tree in trees:
+        for token in tree.capture.source_tokens:
+            fields = tree.capture.node_view(token, (
+                "role", "role_detail", "states", "name", "description", "control_value", "value",
+            )) or {}
+            # A protected source may also mirror its value in its name or description.
+            if (
+                field(fields.get("states"), "protected") or fields.get("role_detail") == "password"
+                or fields.get("role") == "password"
+            ):
+                yield "Protected field"
+                continue
+            visible = (
+                fields.get("role"), fields.get("name"), field(fields.get("control_value"), "value"),
+                fields.get("value"), fields.get("description"),
+            )
+            values = [str(value) for value in visible if isinstance(value, (str, int, float)) and value != ""]
+            if values:
+                yield " ".join(dict.fromkeys(values))
+
+
+def retain_retired_read(error, tree):
+    """Keep only inert AX text. The original error still terminates the explicit read."""
+    text = "\n".join(_expired_tree_lines((tree,)))
+    if not text:
+        return
+    text = "AX text captured before cleanup. Window and element references expired.\n" + text
+    error.add_note(text if len(text) <= 16384 else text[:16384] + "\n[Historical text truncated.]")
+    retired_read(lazy_observation(CapturedTextDocument(text)))
+
+
 def publish_expired_trees(controller, error, trees, on_observation):
     """Deliver only previously collected text. No old element or image can become a public target."""
     detail = error.detail if isinstance(error, ComputerUseError) else str(error)
     lines = [f"Image unavailable: {detail}", "Earlier AX text (window and element references expired):"]
     if getattr(error, "scope_cleanup", None) == "unknown":
         lines.insert(1, "Native scope cleanup unconfirmed.")
-    for tree in trees:
-        for token in tree.capture.source_tokens:
-            fields = tree.capture.node_view(token, ("role", "name", "value", "description")) or {}
-            values = [str(value) for value in fields.values() if isinstance(value, (str, int, float)) and value != ""]
-            if values:
-                lines.append(" ".join(dict.fromkeys(values)))
+    lines.extend(_expired_tree_lines(trees))
     gap = ObservationGap("image", getattr(error, "code", "observation_incomplete"), detail)
     return publish(controller, None, "\n".join(lines), view="window", scope="expired window", full=True,
                    partial=True, gaps=(gap,), on_observation=on_observation)
+
+
+def _application_heading(
+    part: DisplayText | DisplayTree, directory: DirectoryFacts, ref: int
+) -> DisplayText | DisplayTree:
+    """Offer the same short handle as list_windows only for this exact recorded lifetime."""
+    if not isinstance(part, DisplayText) or part.kind != "interface_header":
+        return part
+    header = part.values[0]
+    if not isinstance(header, InterfaceHeader) or header.directory.get("strictWindow"):
+        return part
+    if any(header.directory.get(key) != directory[key] for key in ("session", "application")):
+        return part
+    return replace(part, values=(replace(header, application_ref=ref),))
 
 
 def publish(
@@ -388,6 +430,7 @@ def publish(
     if document is not None and owner is not None and identity is not None:
         document = replace(
             document,
+            parts=tuple(_application_heading(part, state.directory, instance) for part in document.parts),
             context=(
                 state.directory["session"],
                 state.directory["application"],
@@ -418,6 +461,11 @@ def publish(
         element_details=CapturedElementDetails.from_document(document),
         preparation=frozen(preparation) if preparation is not None else None,
     )
+    if screenshot is not None:
+        enhanced = prepare_visual_observation(result)
+        if enhanced is not result:
+            result = enhanced
+            document = observation_document(result)
     retain_observation_data(
         result,
         roots,
@@ -557,15 +605,21 @@ def publish(
         )
     )
     if owner is not None:
-        # The host accepted this result for its running script. Make only its
-        # semantic query scope available locally; actual delivery below/after
-        # host buffering remains the sole diff/image/input commitment.
+        # The script can use the named controls and exact visual references it
+        # received. Raw coordinates and model baselines still require delivery.
         from computer_use.session.lookup_continuation import retain_lookup_continuation
 
         retain_lookup_continuation(
             instance_state, captured_lookup, captured_query_windows, generation, native_session,
             sources=captured_name_sources,
         )
+        if (
+            captured_image is not None and result.visual is not None and result.visual.elements
+            and controller.adapters.image_delivery_required()
+        ):
+            from computer_use.session.visual_continuation import retain_visual_frame
+
+            retain_visual_frame(instance_state, result, captured_image, controller.adapters.image_delivery_epoch())
     return cast("Observation", result)
 
 

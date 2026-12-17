@@ -6,15 +6,15 @@ import Foundation
 /// Each application uses the selected profile within the same operation deadline.
 @MainActor enum NativeSurfaceBatchPipeline {
     static func collect(_ request: NativeReadRequest, applications: [String],
-                        profile: NativeInspectQuery.SurfaceProfile, access: NativeQueryAccess) throws
+                        profile: NativeInspectQuery.SurfaceProfile, access: NativeQueryAccess) async throws
         -> [String: Any]
     {
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(CaptureClock.now())
         var entries = [[String: Any]]()
         for application in applications {
             try request.operation.check()
             do {
-                let result = try CollectNativeSurfacesPass.run(
+                let result = try await CollectNativeSurfacesPass.run(
                     request, application: application, profile: profile, access: access)
                 entries.append(["application": application, "result": result])
             } catch let error as DriverError where error.effect == nil || error.effect == FailureEffect.none {
@@ -30,7 +30,7 @@ import Foundation
         return [
             "kind": "surfaceBatch", "session": access.session, "platform": "macos", "entries": entries,
             "observed": ["id": UUID().uuidString, "startedAt": began,
-                         "completedAt": Int64(Date().timeIntervalSince1970 * 1000)],
+                         "completedAt": Int64(CaptureClock.now())],
             "stopReasons": [],
         ]
     }

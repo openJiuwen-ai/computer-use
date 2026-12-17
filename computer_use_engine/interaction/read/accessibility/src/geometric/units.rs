@@ -112,8 +112,9 @@ pub(super) fn frontier_wrapper(plan: &GeometricPlan, context: &GeometricContext<
     outer.zip(context.geometry.get(child)).is_none_or(|(a, b)| same_extent(a, b))
 }
 
-pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
-    if !plan.enabled { return Ok(()); }
+pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<Vec<BlockId>> {
+    let mut expanded = Vec::new();
+    if !plan.enabled { return Ok(expanded); }
     let mut protected = HashSet::new();
     let mut pending: Vec<_> = plan.active_ids().filter(|id| plan.block(*id).is_some_and(|block| block.visual_unit)).collect();
     while let Some(key) = pending.pop() {
@@ -159,11 +160,63 @@ pub(super) fn expand_transparent_frontier(plan: &mut GeometricPlan, context: &Ge
         }
         pending.extend(children.iter().rev().copied());
         if !retained.is_empty() {
+            expanded.push(key);
             children.extend(retained);
             plan.block_mut(key).expect("inspected frontier parent").children = children;
         }
     }
-    Ok(())
+    Ok(expanded)
+}
+
+/// A frontier lets geometry see through a wrapper when joining peers. When an
+/// entire branch still stands on its own, printing its wrappers at the end of
+/// the window separates headings from their contents and shifts every line of
+/// the branch whenever one wrapper gains provider evidence. Restore only
+/// complete single-child paths, in the position of the intact subtree.
+pub(super) fn restore_tree_branches(
+    plan: &mut GeometricPlan, context: &GeometricContext<'_>, expanded: Vec<BlockId>,
+) {
+    for owner in expanded {
+        let Some(block) = plan.block(owner).filter(|b| b.origin == "native" && b.layout == "tree") else { continue };
+        let Some(root) = block.primary_ref else { continue };
+        let mut links = HashMap::new();
+        for (index, &key) in block.children.iter().enumerate() {
+            let Some(wrapper) = plan.block(key).filter(|b| b.layout == "source-only") else { continue };
+            let Some(node) = wrapper.primary_ref.and_then(|id| context.projection.node(id)) else { continue };
+            // The projection may already have folded an empty intermediate group.
+            if let ([_], [child]) = (node.native_children.as_slice(), node.children.as_slice()) {
+                links.insert(*child, (node.id, key, index));
+            }
+        }
+        if links.is_empty() { continue; }
+        let mut children: Vec<_> = block.children.iter().copied().map(Some).collect();
+        let mut path = Vec::new();
+        for slot in 0..children.len() {
+            let Some(mut key) = children[slot] else { continue };
+            let Some(branch) = plan.block(key).filter(|b| {
+                b.origin == "native" && b.kind == "tree" && b.layout == "tree"
+                    && !b.children.is_empty() && !b.visual_unit && b.position.is_none()
+            }) else { continue };
+            let Some(mut child) = branch.primary_ref else { continue };
+            path.clear();
+            while let Some((id, wrapper, index)) = links.remove(&child) {
+                path.push((wrapper, index));
+                child = id;
+            }
+            if path.is_empty() || plan.projected_parents.get(&child) != Some(&root) { continue; }
+            for &(wrapper, position) in &path {
+                let group = plan.block_mut(wrapper).expect("retained group");
+                group.layout = "tree";
+                group.children.push(key);
+                children[position] = None;
+                key = wrapper;
+            }
+            children[slot] = Some(key);
+        }
+        if children.contains(&None) {
+            plan.block_mut(owner).expect("expanded frontier").children = children.into_iter().flatten().collect();
+        }
+    }
 }
 
 fn native_record<'a>(context: &GeometricContext<'a>, reference: NodeId) -> Option<(&'a str, &'a Value)> {

@@ -16,15 +16,29 @@ import ApplicationServices
         let receipt = context.receipt
         let checkBoundary = context.boundary.checkConditions
         let checkSelection = context.boundary.checkSelection
-        let markDispatch = context.boundary.markDispatchInFlight
+        let markDispatch = context.boundary.markDispatchCheckingReceiver
 
         let request = try NativeObjectIntent(
             unit: "native_text_edit", kind: intentKind, parameters: op.request.parameters)
         guard ["prepare_receiver", "native_text_edit"].contains(kind), let text = request.value,
             editContract.replace == (intentKind == "replace")
         else { throw DriverError("native selected-text contract mismatch", code: .invalidRequest) }
-        let unit = try context.access.units.selectedTextUnit(
-            bound, actuator: contract.actuator, receiver: contract.receiver)
+        let unit: NativeSelectedTextUnit
+        if let editor = editContract.webKitRange?.markedField {
+            guard kind == "native_text_edit", intentKind == "insert", context.resolved.binding.node == nil,
+                contract.actuator == nil, contract.receiver == nil, editContract.chromiumRange == nil,
+                op.target["node"] is NSNull, !(bound["capture"] is String)
+            else { throw DriverError("marked WebKit editor contract mismatch", code: .invalidRequest) }
+            let keyboard = try context.access.units.keyboardUnit(
+                context.resolved.binding.unit, actuator: nil, receiver: nil)
+            guard keyboard.windowCommandScope, keyboard.element == nil else {
+                throw NativeRouteUnavailable(description: "the original keyboard window is unavailable")
+            }
+            unit = NativeSelectedTextUnit(application: keyboard.application, window: keyboard.window, element: editor)
+        } else {
+            unit = try context.access.units.selectedTextUnit(
+                context.resolved.binding.unit, actuator: contract.actuator, receiver: contract.receiver)
+        }
         if let range = editContract.chromiumRange {
             guard kind == "native_text_edit", intentKind == "replace",
                 contract.actuator == nil, contract.receiver == nil,
@@ -49,14 +63,16 @@ import ApplicationServices
             }
         }
         if let range = editContract.webKitRange {
+            let node = context.resolved.binding.node
             guard kind == "native_text_edit", intentKind == (range.replace ? "replace" : "insert"), !text.isEmpty,
                 contract.actuator == nil, contract.receiver == nil,
-                let node = context.resolved.binding.node, node == op.target["node"] as? String
+                range.markedField != nil || node != nil && node == op.target["node"] as? String
             else { throw DriverError("addressed WebKit range edit contract mismatch", code: .invalidRequest) }
             return .dispatch {
                 do {
                     let edited = try unit.deliverWebKitRange(
-                        range, text: text, check: checkBoundary, onDispatch: markDispatch, onPosted: receipt.recordAccepted)
+                        range, text: text, check: checkBoundary,
+                        onDispatch: context.boundary.markDispatchCheckingReceiver, onPosted: receipt.recordAccepted)
                     receipt.detail = edited.detail
                     receipt.confirmation = edited.verified ? "confirmed" : "unavailable"
                     return false
@@ -84,9 +100,9 @@ import ApplicationServices
                 // control before the separate content setter.
                 // Recheck the chosen semantics at both writes,
                 // even after the operation has recorded effects.
-                onDispatch: {
+                onDispatch: { final in
                     if receipt.dispatch != "notDispatched" { try checkSelection() }
-                    try markDispatch()
+                    try markDispatch(final)
                 }, onPosted: receipt.recordAccepted)
             receipt.detail =
                 alreadySatisfied

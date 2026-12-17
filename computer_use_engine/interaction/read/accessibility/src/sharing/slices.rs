@@ -17,7 +17,9 @@ pub(crate) struct TextSliceField {
     pub scope: NodeId,
     pub capture: [String; 3],
     pub value: String,
-    pub atom_slot: Slot,
+    bare: bool,
+    input: bool,
+    multiline: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +44,7 @@ pub(crate) struct TextSlicePlan {
     pub estimated_saved_bytes: usize,
     pub mode: TextSliceMode,
     pub fragments: Vec<SliceFragment>,
+    contested: bool,
 }
 
 impl TextSlicePlan {
@@ -52,7 +55,11 @@ impl TextSlicePlan {
             return format!("same text as {anchor}");
         }
         let fragments = self.fragments.iter().map(|fragment| quoted(&fragment.text)).collect::<Vec<_>>();
-        format!("excerpt {} [part of {anchor}; captured details: element {}]", fragments.join(" … "), self.source.reference)
+        let range = if self.contested {
+            format!(", UTF-16 [{}, {})", self.start_utf16, self.end_utf16)
+        } else { String::new() };
+        format!("excerpt {} [part of {anchor}{range}; captured details: element {}]",
+            fragments.join(" … "), self.source.reference)
     }
 
     pub(crate) fn destination(&self) -> Value {
@@ -71,7 +78,7 @@ impl TextSlicePlan {
             ("start", Value::Int(self.start_utf16 as i64)), ("end", Value::Int(self.end_utf16 as i64)),
             ("unit", text("utf16_code_unit")),
             ("scope", Value::Seq(self.source.capture.iter().map(|part| text(part)).collect())),
-            ("bare", Value::Bool(self.source.atom_slot.label.is_none())),
+            ("bare", Value::Bool(self.source.bare)),
             ("mode", text(if self.mode == TextSliceMode::Same { "same" } else { "excerpt" })),
             ("fragments", Value::Seq(fragments)), ("statement", Value::Text(self.statement())),
         ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
@@ -80,6 +87,11 @@ impl TextSlicePlan {
 
 #[derive(Default)]
 pub(crate) struct TextSliceDocument {
+    // These literal matches may fit on one line even when a separate
+    // cross-reference would cost more than printing both strings.
+    pub parent_matches: HashMap<NodeId, (NodeId, &'static str)>,
+    pub placeholder_matches: HashSet<NodeId>,
+    pub selected_values: HashSet<String>,
     pub plans: HashMap<SlotKey, TextSlicePlan>,
     pub anchors: HashSet<SlotKey>,
     pub order: Vec<SlotKey>,
@@ -237,7 +249,9 @@ fn primary_control(request: &TextSliceRequest<'_>, atom: &Atom, native: &Value) 
     }))
 }
 
-fn capture_fields(request: &TextSliceRequest<'_>, sources: &Sources<'_>) -> Vec<TextSliceField> {
+fn capture_fields(
+    request: &TextSliceRequest<'_>, sources: &Sources<'_>, document: &mut TextSliceDocument,
+) -> Vec<TextSliceField> {
     let mut fields = Vec::new();
     for &id in &request.atoms.order {
         if request.excluded_sources.contains(&id) {
@@ -257,9 +271,28 @@ fn capture_fields(request: &TextSliceRequest<'_>, sources: &Sources<'_>) -> Vec<
             };
             let Some(value) = value.and_then(Value::as_str).filter(|value| !value.is_empty()) else { continue };
             let Some(slot) = atom.slots.iter().find(|slot| slot.key == key) else { continue };
+            if key == "name" && atom.slots.iter().any(|slot| slot.key == "placeholder")
+                && native.get("placeholder").and_then(Value::as_str) == Some(value)
+                && slot.value.as_str() == Some(value)
+                && complete(sources.issues.get(token.as_str()), &["name"])
+                && complete(sources.issues.get(token.as_str()), &["placeholder"])
+            {
+                document.placeholder_matches.insert(id);
+            }
+            // A text input is always literal. Its complete value can still explain
+            // the same value on a direct display child. Paragraph boundaries are
+            // meaningful here, so never infer a range from rendered lines.
+            let input = slot.protection == Some("input");
+            let multiline = value.contains(['\r', '\n', '\u{2028}', '\u{2029}']);
+            let selected = input && slot.label == Some("Value")
+                && atom.slots.iter().any(|s| s.key == "selectedText" && s.value.as_str() == Some(value))
+                && request.excluded_slots.contains(&(id, "selectedText".to_owned()));
             if !complete(sources.issues.get(token.as_str()), path)
                 || slot.value.as_str() != Some(value) || slot.has_preview() || slot.format != Format::Text
-                || slot.protection.is_some() || value.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+                || !matches!(slot.protection, None | Some("input"))
+                || (input || multiline) && key != "value" || input && source.children.is_empty() && !selected
+                || key == "value" && (source.field("protected") == Some(&Value::Bool(true))
+                    || native.get("text").is_some_and(|text| !crate::disclosure::covers_character_count(text, value)))
                 || request.excluded_slots.contains(&(id, key.to_owned()))
                 || request.disclosure.is_some_and(|plan| plan.get(id, key).is_some()) || slot.facts.is_empty()
                 || slot.facts.iter().any(|fact| {
@@ -268,11 +301,17 @@ fn capture_fields(request: &TextSliceRequest<'_>, sources: &Sources<'_>) -> Vec<
             {
                 continue;
             }
+            // A declaration may cite its own editor's complete, literal Value.
+            // The shared slot was independently checked against selected_text.
+            if selected {
+                document.selected_values.insert(atom.reference.clone());
+                if source.children.is_empty() { continue; }
+            }
             fields.push(TextSliceField {
                 id, reference: atom.reference.clone(), slot: key.to_owned(), native_token: token.clone(),
                 native_path: path.to_vec(), scope: source.scope,
                 capture: [sources.session.to_owned(), sources.capture.to_owned(), scope.reference.clone()],
-                value: value.to_owned(), atom_slot: slot.clone(),
+                value: value.to_owned(), bare: slot.label.is_none(), input, multiline,
             });
         }
     }
@@ -282,7 +321,7 @@ fn capture_fields(request: &TextSliceRequest<'_>, sources: &Sources<'_>) -> Vec<
 fn quoted_bytes(value: &str) -> usize {
     2 + value.chars().map(|character| match character {
         '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => 6,
+        '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' => 6,
         _ => character.len_utf8(),
     }).sum::<usize>()
 }
@@ -292,7 +331,8 @@ pub(super) fn scalar_bytes(value: &str) -> usize {
         || value.contains([',', '"', '>', '\\', '|', ';', '{', '}'])
         || value.starts_with(['<', '+', '~', '|'])
         || value.contains("(partial:") || value.contains("(showing ")
-        || value.chars().any(|character| matches!(character, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}'));
+        || value.starts_with("same text as element ")
+        || value.chars().any(|character| matches!(character, '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}'));
     if quote { quoted_bytes(value) } else { value.len() }
 }
 
@@ -302,12 +342,9 @@ fn replacement_saving(plan: &TextSlicePlan, new_anchor: bool) -> usize {
     let reference = if plan.mode == TextSliceMode::Same {
         "same text as element .".len() + anchor.reference.len() + anchor.slot.len()
     } else {
-        "excerpt  [part of element .; full: state.read_details(element=)]".len()
-            + anchor.reference.len() + anchor.slot.len() + source.reference.len()
-            + plan.fragments.iter().map(|fragment| quoted_bytes(&fragment.text)).sum::<usize>()
-            + " … ".len() * plan.fragments.len().saturating_sub(1)
+        plan.statement().len()
     };
-    let label = if source.atom_slot.label.is_none() { "Text: ".len() } else { 0 };
+    let label = if source.bare { "Text: ".len() } else { 0 };
     let anchor_label = if new_anchor && anchor.slot == "name" { "Name: ".len() } else { 0 };
     scalar_bytes(&source.value).saturating_sub(reference + label + anchor_label)
 }
@@ -346,6 +383,56 @@ fn edge_ranges(value: &str) -> Vec<(usize, usize)> {
     vec![(0, head), (length - tail, length)]
 }
 
+fn difference_range(position: usize, length: usize) -> (usize, usize) {
+    (position.saturating_sub(12), length.min(position + 24))
+}
+
+fn matching_excerpt<'a>(text: &'a str, parts: &[SliceFragment]) -> Option<&'a str> {
+    let (first, others) = parts.split_first()?;
+    let candidate = &text[text.find(&first.text)?..];
+    let mut remaining = &candidate[first.text.len()..];
+    for part in others {
+        remaining = remaining.split_once(&part.text)?.1;
+    }
+    Some(candidate)
+}
+
+// The complete child can occur exactly once while its visible excerpts also
+// describe a different record in the same anchor, even with only one child.
+fn excerpt(value: &str, anchor: &str, start: usize) -> Option<(Vec<SliceFragment>, bool)> {
+    let mut ranges = edge_ranges(value);
+    let mut parts = fragments(value, ranges.clone());
+    if parts.len() < 2 { return None; }
+    let end = start + value.len();
+    let outside = [&anchor[..start], &anchor[end..]];
+    // Match original UTF-8 edges, including alternatives that overlap the
+    // current span. An overlapping or nested candidate has no separate
+    // record to compare against on that side. Keep the literal instead.
+    let first = &parts[0].text;
+    let last = &parts.last()?.text;
+    let earlier = anchor[..start + first.len()].find(first) != Some(start);
+    let later = anchor[end - last.len()..].rfind(last) != Some(0);
+    for (other, contested) in outside.into_iter().zip([earlier, later]) {
+        if !contested { continue; }
+        let candidate = matching_excerpt(other, &parts)?;
+        let length = value.chars().count();
+        let prefix = value.chars().zip(candidate.chars()).take_while(|(a, b)| a == b).count();
+        let ending = &candidate[..candidate.rfind(last)? + last.len()];
+        let suffix = value.chars().rev().zip(ending.chars().rev()).take_while(|(a, b)| a == b).count();
+        ranges.push(difference_range(prefix, length));
+        ranges.push(difference_range(length.saturating_sub(suffix + 1), length));
+    }
+    if ranges.len() > 2 {
+        parts = fragments(value, ranges);
+        if parts.len() < 2 || outside.iter().any(|other| matching_excerpt(other, &parts).is_some()) {
+            return None;
+        }
+    }
+    // The visible differences from a separate record may still coincide
+    // for two nested spans. The validated anchor interval distinguishes them.
+    Some((parts, earlier || later))
+}
+
 fn fragment_signature(plan: &TextSlicePlan) -> Vec<String> {
     plan.fragments.iter().map(|fragment| fragment.text.clone()).collect()
 }
@@ -377,7 +464,7 @@ fn distinguish(plans: &mut [TextSlicePlan]) -> HashSet<usize> {
                 let difference = first.chars().zip(second.chars()).take_while(|(left, right)| left == right).count();
                 for index in [left, right] {
                     let length = plans[index].source.value.chars().count();
-                    ranges.get_mut(&index).unwrap().push((difference.saturating_sub(12), length.min(difference + 24)));
+                    ranges.get_mut(&index).unwrap().push(difference_range(difference, length));
                 }
             }
         }
@@ -404,17 +491,20 @@ fn unique_start(anchor: &str, child: &str) -> Option<usize> {
     (!anchor[next..].contains(child)).then_some(start)
 }
 
-fn choose(fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Projection) -> TextSliceDocument {
+fn choose(
+    fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Projection, result: &mut TextSliceDocument,
+) {
     let lookup: HashMap<_, _> = fields.iter().map(|field| (key(field), field)).collect();
     let mut selected = Vec::new();
     let mut used = HashSet::new();
     let mut anchors = HashSet::new();
     for source in &fields {
         let source_key = key(source);
-        if source.slot != "value" || anchors.contains(&source_key) {
+        if source.slot != "value" || source.input || anchors.contains(&source_key) {
             continue;
         }
-        let mut current = sources.parents.get(&source.id).copied();
+        let direct = sources.parents.get(&source.id).copied();
+        let mut current = direct;
         let mut seen = HashSet::from([source.id]);
         while let Some(parent) = current.filter(|id| seen.insert(*id)) {
             if !projection.node(parent).is_some_and(|node| node.scope == source.scope) {
@@ -424,18 +514,28 @@ fn choose(fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Proje
             for slot in ["value", "name"] {
                 let anchor_key = (parent, slot.to_owned());
                 let Some(anchor) = lookup.get(&anchor_key) else { continue };
-                if used.contains(&anchor_key) || slot == "value" && anchor.atom_slot.label.is_none() {
+                if used.contains(&anchor_key) || slot == "value" && anchor.bare {
                     continue;
                 }
-                let Some(position) = unique_start(&anchor.value, &source.value) else { continue };
-                let start_utf16 = anchor.value[..position].encode_utf16().count();
+                let whole = anchor.input || anchor.multiline || source.multiline;
+                if whole && (slot != "value" || sources.parents.get(&source.id) != Some(&parent)) {
+                    continue;
+                }
+                let (mode, start_utf16, fragments, contested) = if source.value == anchor.value {
+                    if direct == Some(parent) {
+                        result.parent_matches.entry(source.id).or_insert((parent, slot));
+                    }
+                    (TextSliceMode::Same, 0, Vec::new(), false)
+                } else {
+                    if whole { continue; }
+                    let Some(position) = unique_start(&anchor.value, &source.value) else { continue };
+                    let Some((parts, contested)) = excerpt(&source.value, &anchor.value, position) else { continue };
+                    (TextSliceMode::Excerpt, anchor.value[..position].encode_utf16().count(), parts, contested)
+                };
                 let end_utf16 = start_utf16 + source.value.encode_utf16().count();
-                let mode = if source.value == anchor.value { TextSliceMode::Same } else { TextSliceMode::Excerpt };
-                let fragments = if mode == TextSliceMode::Same { Vec::new() }
-                    else { fragments(&source.value, edge_ranges(&source.value)) };
                 let mut plan = TextSlicePlan {
                     source: source.clone(), anchor: (**anchor).clone(), start_utf16, end_utf16,
-                    estimated_saved_bytes: 0, mode, fragments,
+                    estimated_saved_bytes: 0, mode, fragments, contested,
                 };
                 let saving = replacement_saving(&plan, !anchors.contains(&anchor_key));
                 if saving < 64 {
@@ -453,7 +553,6 @@ fn choose(fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Proje
         }
     }
     let rejected = distinguish(&mut selected);
-    let mut result = TextSliceDocument::default();
     for (index, mut plan) in selected.into_iter().enumerate() {
         if rejected.contains(&index) {
             continue;
@@ -468,7 +567,6 @@ fn choose(fields: Vec<TextSliceField>, sources: &Sources<'_>, projection: &Proje
             result.plans.insert(source, plan);
         }
     }
-    result
 }
 
 fn validate(document: &TextSliceDocument, sources: &Sources<'_>) -> Result<()> {
@@ -488,18 +586,22 @@ fn validate(document: &TextSliceDocument, sources: &Sources<'_>) -> Result<()> {
         if current != Some(plan.anchor.id) {
             return Err(SharingError("text slice anchor is outside the original source path"));
         }
-        let raw: Vec<_> = plan.anchor.value.encode_utf16().collect();
-        if plan.start_utf16 >= plan.end_utf16
-            || raw.get(plan.start_utf16..plan.end_utf16).and_then(|range| String::from_utf16(range).ok()).as_deref()
-                != Some(plan.source.value.as_str())
-        {
-            return Err(SharingError("text slice range does not restore the original scalar"));
-        }
         if plan.mode == TextSliceMode::Same {
-            if plan.source.value != plan.anchor.value || !plan.fragments.is_empty() {
+            // Avoid materializing and decoding a second full document merely
+            // to prove that the range covers the already equal original.
+            if plan.source.value != plan.anchor.value || !plan.fragments.is_empty()
+                || plan.start_utf16 != 0 || plan.end_utf16 != plan.anchor.value.encode_utf16().count()
+            {
                 return Err(SharingError("same text reuse requires equal complete values"));
             }
         } else {
+            let raw: Vec<_> = plan.anchor.value.encode_utf16().collect();
+            if plan.start_utf16 >= plan.end_utf16
+                || raw.get(plan.start_utf16..plan.end_utf16).and_then(|range| String::from_utf16(range).ok()).as_deref()
+                    != Some(plan.source.value.as_str())
+            {
+                return Err(SharingError("text slice range does not restore the original scalar"));
+            }
             let mut previous = None;
             let bytes = plan.source.value.char_indices().map(|(index, _)| index)
                 .chain([plan.source.value.len()]).collect::<Vec<_>>();
@@ -531,8 +633,9 @@ fn validate(document: &TextSliceDocument, sources: &Sources<'_>) -> Result<()> {
 
 pub(crate) fn plan_text_slices(request: TextSliceRequest<'_>) -> Result<TextSliceDocument> {
     let Some(sources) = capture_sources(&request)? else { return Ok(TextSliceDocument::default()) };
-    let fields = capture_fields(&request, &sources);
-    let document = choose(fields, &sources, request.projection);
+    let mut document = TextSliceDocument::default();
+    let fields = capture_fields(&request, &sources, &mut document);
+    choose(fields, &sources, request.projection, &mut document);
     validate(&document, &sources)?;
     Ok(document)
 }

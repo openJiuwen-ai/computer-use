@@ -15,6 +15,8 @@ pub(super) mod lines;
 pub(super) mod text;
 pub(super) use text::TextError;
 
+pub(super) type OmittedActionKeys = Option<Box<[u8; 32]>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RenderedNode {
     pub(super) reference: String,
@@ -26,10 +28,90 @@ pub(super) struct RenderedNode {
     pub(super) related: Vec<String>,
     pub(super) partial: bool,
     pub(super) layout: Vec<(String, String)>,
+    pub(super) omitted_action_keys: OmittedActionKeys,
+    pub(super) enablement: lines::Enablement,
+}
+
+// Generated field names and display aliases only. The previous value of a
+// shared declaration must never be replayed as current information.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedField {
+    pub label: String,
+    pub members: Vec<String>,
+}
+
+const SHARED_WITHDRAWAL: &str = "no longer shared in this read.";
+
+// Keep the field immediately beside its reported value. Naming the subjects
+// first makes the scope explicit when a single member becomes an exception.
+// Withdrawal and missing-evidence notices are not positive declarations.
+pub(super) fn shared_declaration(label: &str, refs: &str, value: &str) -> String {
+    if matches!(label, "Help" | "Item status") {
+        format!("Elements {refs} all have {label}: {value}")
+    } else if value == SHARED_WITHDRAWAL {
+        format!("{label} [elements {refs}]: {}", quoted(value))
+    } else {
+        format!("{label} [elements {refs}]: {value}")
+    }
+}
+
+// Physical line numbers are local to a section until the snapshot is assembled.
+pub(crate) type SharedFields = Vec<(usize, SharedField)>;
+
+// Local to the current render. The detached comparison stores only the
+// visible line's digest. A delta without its anchor needs the full literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectionLiteral {
+    pub(super) line: usize,
+    pub(super) anchor: usize,
+    pub(super) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CellCaption {
+    child: usize,
+    text: String,
+}
+
+// Byte ranges exclude indentation. Keep one fingerprint per pair of
+// adjacent independent controls to bound the cost of long toolbars.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ControlRow {
+    pub(super) cells: Vec<(String, std::ops::Range<usize>)>,
+}
+
+impl ControlRow {
+    pub(super) fn groups(&self) -> impl DoubleEndedIterator<Item = (&str, std::ops::Range<usize>)> {
+        // The first alias indexes the pair in the detached baseline.
+        self.cells.chunks(2).map(|group| {
+            let (id, first) = &group[0];
+            (id.as_str(), first.start..group[group.len() - 1].1.end)
+        })
+    }
+}
+
+// Additional context only for the current render. A record can own
+// adjacent fields or have a short label nested under its first cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordContext {
+    Controls(ControlRow),
+    Fields(usize),
+    FirstCell(CellCaption),
+    // Line offsets relative to the row header, after the first cell and its children.
+    Columns { caption: CellCaption, remaining: std::ops::Range<usize> },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RenderedSection {
+    pub(super) shared: SharedFields,
+    pub(super) selection_literals: Vec<SelectionLiteral>,
+    // Only renderer-added column padding is absent from the comparison
+    // key. The delivered row itself and all source whitespace are retained.
+    pub(super) alignment_keys: std::collections::HashMap<String, String>,
+    pub(super) record_fields: Vec<(String, RecordContext)>,
+    // Current, locally reported sources, including folded captions. Only used
+    // to distinguish a withdrawn status from a change in its presentation.
+    pub(super) local_status: Vec<String>,
     pub(super) text: String,
     pub(super) nodes: Vec<RenderedNode>,
     pub(super) prefix: String,
@@ -143,20 +225,6 @@ impl RenderedSnapshot {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum DocumentPart {
-    Text {
-        text: String,
-        full_heading: Option<String>,
-        detail_hint: bool,
-    },
-    Tree {
-        snapshot: usize,
-        indent: usize,
-        details: bool,
-    },
-}
-
 fn python_line_separator(value: char) -> bool {
     matches!(
         value,
@@ -234,6 +302,8 @@ pub(super) fn field(text: &str) -> String {
         })
         || text.contains("(partial:")
         || text.contains("(showing ")
+        || text.contains("+menu")
+        || text.starts_with("same text as element ")
         || text.contains(|value| {
             matches!(value, ',' | '"' | '>' | '\\' | '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}')
         })
@@ -244,25 +314,27 @@ pub(super) fn field(text: &str) -> String {
     }
 }
 
-fn header(mut text: String, mode: &str) -> String {
-    let title = format!("Tree: {mode}");
-    let mut start = 0;
-    for line in text.split('\n') {
-        if line.starts_with("Tree: ") {
-            text.replace_range(start..start + line.len(), &title);
-            return text;
+fn append_missing(lines: &mut Vec<String>, delta: &TreeDelta, plan: &DeltaPlan) {
+    if delta.missing.is_empty() { return; }
+    let (mut folded, mut removed, mut unseen) = (Vec::new(), Vec::new(), Vec::new());
+    for id in &delta.missing {
+        if plan.retained.contains(id) {
+            folded.push(id.as_str());
+        } else if plan.not_observed.contains(id) {
+            unseen.push(id.as_str());
+        } else {
+            removed.push(id.as_str());
         }
-        start += line.len() + 1;
     }
-    if let Some(first_newline) = text.find('\n') {
-        text.insert_str(first_newline + 1, &format!("{title}\n"));
-    } else if text.is_empty() {
-        text.push_str(&title);
-    } else {
-        text.push('\n');
-        text.push_str(&title);
+    for (label, ids) in [
+        ("No longer individually displayed", folded),
+        ("Removed element IDs", removed),
+        ("Not observed in this read", unseen),
+    ] {
+        if !ids.is_empty() {
+            lines.push(format!("{label}: {}", crate::line_layout::ordered_reference_set(&ids)));
+        }
     }
-    text
 }
 
 fn section_delta(
@@ -273,20 +345,12 @@ fn section_delta(
     depth: usize,
     budget: &mut NoteBudget,
 ) -> String {
-    let missing = if report_scope { delta.missing.as_slice() } else { &[] };
-    let (unobserved, removed): (Vec<_>, Vec<_>) = missing
-        .iter()
-        .map(String::as_str)
-        .partition(|reference| plan.not_observed.contains(*reference) || plan.retained.contains(*reference));
     let mut lines = Vec::new();
     if !section.prefix.is_empty() {
         lines.push(indent(&section.prefix, depth));
     }
-    if !removed.is_empty() {
-        lines.push(format!("Removed element IDs: {}", removed.join(", ")));
-    }
-    if !unobserved.is_empty() {
-        lines.push(format!("Not observed in this read: {}", unobserved.join(", ")));
+    if report_scope {
+        append_missing(&mut lines, delta, plan);
     }
     if !delta.reading_changed.is_empty() {
         let mut anchor = None;
@@ -350,7 +414,7 @@ fn section_delta(
             lines.push(format!("{marker}{}", indent(&node.text, depth)));
             if delta.action_catalogue_completed.contains(&node.reference) {
                 let padding = "\t".repeat(node.depth + depth + 1);
-                lines.push(format!("{padding}Element {}: Secondary Actions catalogue is now complete.", node.reference));
+                lines.push(format!("{padding}Element {}: Action list complete.", node.reference));
             }
             if delta.coverage_changed.contains(&node.reference) {
                 let padding = "\t".repeat(node.depth + depth + 1);
@@ -451,82 +515,12 @@ pub(super) fn tree_part_with_budget(
                     }
                 }
             }
-            for note in &delta.note_changes { budget.append(&mut body, note, depth); }
+            for note in delta.note_changes.current.iter().chain(&delta.note_changes.withdrawal) {
+                budget.append(&mut body, note, depth);
+            }
             (body, refreshed)
         }
     }
-}
-
-pub(super) fn document(
-    parts: &[DocumentPart],
-    snapshots: &[RenderedSnapshot],
-    plan: Option<&DeltaPlan>,
-) -> Option<String> {
-    let incremental = plan.filter(|plan| plan.mode != Mode::Full);
-    let mut body = String::new();
-    let mut detail_hint = false;
-    let mut refreshed = false;
-    let mut tree_index = 0;
-    let mut note_budget = NoteBudget::default();
-    let mut seen = vec![false; snapshots.len()];
-    let mut directories = Vec::new();
-    let mut payloads = Vec::new();
-    for part in parts {
-        match part {
-            DocumentPart::Text {
-                text,
-                full_heading,
-                detail_hint: hint,
-            } => {
-                body.push_str(if incremental.is_none() {
-                    full_heading.as_deref().unwrap_or(text)
-                } else {
-                    text
-                });
-                detail_hint |= hint;
-            }
-            DocumentPart::Tree {
-                snapshot,
-                indent: depth,
-                details,
-            } => {
-                let index = *snapshot;
-                let snapshot = snapshots.get(index)?;
-                if incremental.is_none() && *details && !seen[index] {
-                    seen[index] = true;
-                    if let Some((directory, payload)) = &snapshot.content_directory {
-                        if !directory.is_empty() {
-                            directories.push(directory.as_str());
-                            payloads.push(payload.as_str());
-                        }
-                    }
-                }
-                let (text, part_refreshed) = tree_part_with_budget(snapshot, *depth, *details, incremental, tree_index, &mut note_budget);
-                body.push_str(&text);
-                refreshed |= part_refreshed;
-                tree_index += 1;
-            }
-        }
-    }
-    if detail_hint {
-        body.push_str("\nCaptured details available.");
-    }
-    if let Some(plan) = incremental {
-        return Some(header(
-            body,
-            if refreshed || plan.mode == Mode::Diff {
-                "diff"
-            } else {
-                "unchanged"
-            },
-        ));
-    }
-    if !directories.is_empty() {
-        directories.extend(payloads);
-        directories.push(&body);
-        return Some(directories.join("\n\n"));
-    }
-    Some(body)
 }
 
 #[cfg(test)]

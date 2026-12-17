@@ -27,8 +27,7 @@ struct NativeUnitBoundary {
             try op.check(write: true)
             let blocked = try sample()
             guard blocked.isEmpty else {
-                throw DriverError(
-                    "target became blocked by modal \(blocked.joined(separator: ", "))", code: .blockedByModal)
+                throw DriverError("A modal dialog now blocks the requested target.", code: .blockedByModal)
             }
             try access.scopes.checkContainment(bound, within: contract.within, op: op)
             try access.scopes.checkActuator(bound, actuator: contract.actuator, op: op)
@@ -51,14 +50,13 @@ struct NativeUnitBoundary {
         ) {
             sampleScope = pointerScope
         } else {
-            let addressedAction: Bool
-            if case .action = contract.unit { addressedAction = true } else { addressedAction = false }
-            sampleScope = { try access.scopes.inputBinding(bound, input: true, addressedAction: addressedAction).blocked }
-            if op.clickContract != nil, case .pointer(.click) = contract.unit, bound["capture"] is String {
-                // Resolution just sampled this exact image scope on the same
-                // actor. Preparation and packet delivery still sample it live.
-                checkInitialConditions = { try checkBoundaryScope { resolved.binding.blocked } }
+            sampleScope = {
+                try access.scopes.inputBinding(bound, input: true, addressedAction: contract.addressedAction).blocked
             }
+            // ResolveNativeTargetPass just checked this exact binding including
+            // membership. Nothing from admission authorizes a later preparation
+            // or dispatch. Those boundaries always invoke sampleScope again.
+            checkInitialConditions = { try checkBoundaryScope { resolved.binding.blocked } }
         }
         let checkBoundary: @MainActor () throws -> Void = { try checkBoundaryScope(sampleScope) }
         let checkSelection: @MainActor () throws -> Void = {
@@ -71,10 +69,11 @@ struct NativeUnitBoundary {
             if receipt.dispatch == "notDispatched" { try checkSelection() }
             // Selection dependencies may call into the target. A keyboard route
             // checks its live endpoint after those reads and before recording a down.
-            try finalReceiverCheck()
-            try RequestDiagnostics.checkCancellation()
+            try op.recordInputDispatch {
+                try finalReceiverCheck()
+                try RequestDiagnostics.checkCancellation()
+            }
             receipt.dispatch = "unknown"
-            op.recordInputDispatch()
             receipt.appChangeInputBaseline = op.appChangeInputBaseline
             access.recordEffect()
         }

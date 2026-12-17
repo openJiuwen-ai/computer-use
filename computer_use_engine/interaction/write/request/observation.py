@@ -7,10 +7,12 @@ from __future__ import annotations
 import asyncio
 import weakref
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
+from computer_use.interaction.agent.batch import current_batch
 from computer_use.interaction.query.instances.scope import require_identity
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.interaction.read.views.changes import PostwriteChanges
@@ -21,7 +23,7 @@ from computer_use.interaction.write.request.foreground_return import complete_re
 from computer_use.interaction.write.request.menu_observation import observed_menu_window
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
-from computer_use.native.foreground_return import foreground_return_scope
+from computer_use.native.foreground_return import current_return, foreground_return_scope
 from computer_use.native.queries import write_result_observation
 from computer_use.native.scopes import FixedWindowInvalidated, FixedWindowUnconfirmed, window_binding
 from computer_use.pipeline import Contract, Effect
@@ -99,6 +101,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     await complete_return(owner, outcome, primary)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
+        batch = current_batch(self.controller)
         session_identity = self.controller.transport.session_identity
         instance = getattr(request.owner, "_instance", None)
         prior = getattr(instance, "directory", None)
@@ -131,6 +134,21 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         source = self.controller.state(source_owner) if source_owner is not None else None
         before_tree = source.query_snapshot if source is not None else None
         before_target = source.query_target if source is not None else None
+        visual_target = None
+        if (
+            prior is not None and prior["platform"] == "macos" and not request.intent.global_input
+            and isinstance(request.target, Binding) and request.target.node is None
+            and (request.intent.kind == "key" or request.target.capture is not None)
+            and prior["session"] == request.target.session
+        ):
+            # Remember the delivered scope, never the old pixels. Hidden
+            # sampling and a peer's image cannot opt this window into capture.
+            image = getattr(instance, "window_images", {}).get(identity)
+            if (
+                image is not None and not image.expired
+                and image.delivered == self.controller.adapters.image_delivery_epoch()
+            ):
+                visual_target = identity
         related = (
             RelatedRead(
                 request.target,
@@ -142,6 +160,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     if before_tree is not None else None
                 ),
                 window_family_application=prior["application"] if window_family_only else None,
+                visual_target=visual_target,
             )
             if prior is not None
             else None
@@ -180,6 +199,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             # pylint: disable-next=protected-access
             if menu_origin is not None and error._invoked_menu_target == request.target:
                 related = replace(related, menu_origin=menu_origin)
+            if batch is not None and batch.includes(request):
+                batch.supersede()
             outcome = await self.observe(
                 request,
                 ObservedAction(None),
@@ -189,6 +210,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             )
             for field in ("observation", "observation_status", "observation_error", "window_lifecycle", "choices"):
                 setattr(error, field, getattr(outcome, field))
+            if batch is not None and error.action_receipt is not None:
+                batch.observed(replace(outcome, receipt=error.action_receipt))
             # Internal dispatch evidence preserves the invoked menu target for failure observation.
             # pylint: disable-next=protected-access
             invoked_menu = request.intent.kind == "openMenu" and error._invoked_menu_target == request.target
@@ -232,13 +255,25 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 selection_target=selection_target(request, before_tree, before_target),
                 seek_editor=request.intent.kind == "key" and request.intent.parameters.get("key") == "Return",
             )
-        return await self.observe(
-            request,
-            ObservedAction(receipt),
-            f"Action already {receipt['status']}: {receipt['detail']}",
-            session_identity,
-            related,
-        )
+        outcome = ObservedAction(receipt)
+        progress = f"Action already {receipt['status']}: {receipt['detail']}"
+        if batch is not None and batch.includes(request):
+            owner = current_return.get()
+            if (
+                receipt["status"] == "dispatched" and related is not None
+                and related.selection_target is None
+                and (owner is None or owner.operation is None)
+            ):
+                # Only the read is postponed. Keep the exact session, window family,
+                # progress and original receipt even if the next requested input fails.
+                observe = partial(self.observe, request, outcome, progress, session_identity, related)
+                batch.defer(request.target, receipt, observe)
+                return replace(outcome, observation_status="not_requested")
+        observed = await self.observe(request, outcome, progress, session_identity, related)
+        if batch is not None:
+            # A foreground return may still fail after the observation was delivered.
+            batch.observed(observed)
+        return observed
 
     async def observe(
         self,

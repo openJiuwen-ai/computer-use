@@ -63,7 +63,7 @@ fn incremental_viewport_notes_follow_their_rendered_root_and_keep_other_suffixes
 
 #[test]
 fn preserves_full_and_incremental_rendering_boundaries() {
-    let snapshots = [RenderedSnapshot {
+    let snapshot = RenderedSnapshot {
         parts: vec![
             RenderedPart::Section(RenderedSection {
                 text: "Window\n0 pane\n1 first\n2 second\n3 third".to_owned(),
@@ -97,33 +97,12 @@ fn preserves_full_and_incremental_rendering_boundaries() {
         details: "entire detail".to_owned(),
         detail_supplement: Some("detail supplement".to_owned()),
         content_directory: Some(("Directory".to_owned(), "Payload".to_owned())),
-    }];
-    let parts = [
-        DocumentPart::Text {
-            text: "App: A\nTree: full\n".to_owned(),
-            full_heading: Some("App: B\nTree: full\n".to_owned()),
-            detail_hint: false,
-        },
-        DocumentPart::Tree {
-            snapshot: 0,
-            indent: 0,
-            details: false,
-        },
-        DocumentPart::Text {
-            text: "\n".to_owned(),
-            full_heading: None,
-            detail_hint: true,
-        },
-        DocumentPart::Tree {
-            snapshot: 0,
-            indent: 1,
-            details: true,
-        },
-    ];
+    };
     assert_eq!(
-        document(&parts, &snapshots, None).unwrap(),
-        "Directory\n\nPayload\n\nApp: B\nTree: full\nWindow\n0 pane\n1 first\n2 second\n3 third\n\nObservation note\n\tdetail supplement\nCaptured details available."
+        tree_part(&snapshot, 0, false, None, 0).0,
+        "Window\n0 pane\n1 first\n2 second\n3 third\n\nObservation note"
     );
+    assert_eq!(tree_part(&snapshot, 1, true, None, 1).0, "\tdetail supplement");
 
     let delta = TreeDelta::new(
         vec![("1".to_owned(), Change::Modified), ("2".to_owned(), Change::Added)],
@@ -139,9 +118,13 @@ fn preserves_full_and_incremental_rendering_boundaries() {
         reason: Reason::ComparedNativeScopes,
     };
     assert_eq!(
-        document(&parts, &snapshots, Some(&plan)).unwrap(),
-        "App: A\nTree: diff\nWindow\nRemoved element IDs: 7\nNot observed in this read: 8, 9\n 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nObservation note\nFull tree for this scope:\n\tdetail supplement\nCaptured details available."
+        tree_part(&snapshot, 0, false, Some(&plan), 0).0,
+        concat!(
+            "Window\nNo longer individually displayed: 9\nRemoved element IDs: 7\nNot observed in this read: 8\n",
+            " 0 pane\nElement 0: Omitted: 9 chars\nGroup\n~1 first\n+2 second\n\nObservation note",
+        )
     );
+    assert_eq!(tree_part(&snapshot, 1, true, Some(&plan), 1).0, "Full tree for this scope:\n\tdetail supplement");
 }
 
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/render.rs"));
@@ -169,7 +152,9 @@ fn captured_element_retains_uncollected_targets_and_issue_ordinals() {
                 ("node", v("original")),
                 ("values", map(&[("name", v("名称")), ("role", v("button"))])),
                 ("fieldStatus", map(&[("name", v("retained"))])),
-                ("requestedFields", Value::Seq(vec![v("name"), v("role")])),
+                ("fieldPaths", map(&[
+                    ("name", Value::Seq(vec![v("name")])), ("role", Value::Seq(vec![v("role")])),
+                ])),
                 ("actions", Value::Seq(Vec::new())),
                 ("observed", Value::Bool(false)),
             ])]),
@@ -311,7 +296,7 @@ fn projected_lines_preserve_value_paragraphs_focus_and_action_uncertainty() {
             "Window: \"Demo\", App: Test.\n",
             "Tree: full (current UI only)\n",
             "0 window Demo\n",
-            "\t1 text field (text-input, focused) 名称, Focus flag: false, Selection: 0:1\n",
+            "\t1 text field (text-input, focused) 名称, Focus flag: false, Selection: 0:1, Enabled: ?\n",
             "\t\tValue:\n",
             "\t\t| a\n",
             "\t\t| b\n",
@@ -321,7 +306,7 @@ fn projected_lines_preserve_value_paragraphs_focus_and_action_uncertainty() {
     );
     assert_eq!(
         render.section.nodes[1].content,
-        "\t1 text field 名称, Focus flag: false, Selection: 0:1"
+        "\t1 text field 名称, Focus flag: false, Selection: 0:1, Enabled: ?"
     );
 }
 
@@ -393,9 +378,9 @@ fn geometric_row_preserves_independent_target_and_region_context() {
     let rendered = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
     assert_eq!(
         rendered.text,
-        "0 window Demo\n\tToolbar: 1 toolbar Tools\n\t\t2 button Open | 3 button 保存"
+        "0 window Demo\n\tToolbar: 1 toolbar Tools\n\t\t2 button Open, Enabled: ? | 3 button 保存, Enabled: ?"
     );
-    assert_eq!(rendered.nodes[3].text, "\t\t3 button 保存");
+    assert_eq!(rendered.nodes[3].text, "\t\t3 button 保存, Enabled: ?");
     assert_eq!(rendered.nodes[3].parent.as_deref(), Some("1"));
     assert_eq!(
         rendered.nodes[3].layout,
@@ -442,7 +427,7 @@ fn geometric_writer_compacts_offscreen_indexed_leaves_with_no_other_payload() {
     options.outside_viewport = Some(&outside);
     let rendered = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
     let text = &rendered.text;
-    assert!(text.lines().any(|line| line.contains("2–4; Indices (0-based) 4–6") && line.contains("Secondary Actions: <unavailable>")), "{text}");
+    assert!(text.lines().any(|line| line.contains("2–4; Indices (0-based) 4–6") && line.contains("Action list: incomplete")), "{text}");
     assert!(text.lines().any(|line| line.contains("6–10; Indices (0-based) 8–12") && line.ends_with("Scroll into view reported")), "{text}");
     assert!(text.lines().any(|line| line.trim_start().starts_with("5 ") && line.contains("Loaded card")), "{text}");
     assert!(text.lines().any(|line| line.trim_start().starts_with("11 ") && line.contains("Index (0-based): 13")), "{text}");
@@ -479,11 +464,11 @@ fn geometric_writer_shares_unavailable_actions_without_changing_individual_facts
     let options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
     let section = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
 
-    assert!(section.text.contains("Secondary Actions [elements 1–3, 5]: <unavailable>"), "{}", section.text);
-    assert!(!section.text.contains("Secondary Actions: <unavailable>"));
+    assert!(section.text.contains("Action list [elements 1–3, 5]: incomplete"), "{}", section.text);
+    assert!(!section.text.contains("Action list: incomplete"));
     assert_eq!(section.nodes.len(), 6);
     for node in section.nodes.iter().filter(|node| node.reference != "0") {
-        assert_eq!(node.content.contains("Secondary Actions: <unavailable>"), node.reference != "4");
+        assert_eq!(node.content.contains("Action list: incomplete"), node.reference != "4");
     }
 }
 
@@ -748,9 +733,10 @@ fn common_role_alias_requires_exact_same_capture_evidence() {
                 ])]),
             ));
         }
+        let tokens = ["token".to_owned()];
+        let model = crate::accounting::ModelSources::new(&snapshot, &semantic, &tokens).unwrap();
         let detail = policy::plan(
-            &snapshot,
-            &semantic,
+            &model.atom_sources(),
             &projection,
             &CompressionEvidence::default(),
             &HashSet::new(),
@@ -861,7 +847,7 @@ fn visual_grid_shares_prefix_and_unavailable_actions_but_keeps_individual_facts(
         body.text
     );
     assert_eq!(
-        body.text.matches("<unavailable>").count(),
+        body.text.matches("]: incomplete").count(),
         1,
         "{}",
         body.text
@@ -870,7 +856,7 @@ fn visual_grid_shares_prefix_and_unavailable_actions_but_keeps_individual_facts(
         .nodes
         .iter()
         .filter(|n| n.reference != "0")
-        .all(|n| n.content.contains("<unavailable>")));
+        .all(|n| n.content.contains("Action list: incomplete")));
 }
 
 #[test]
@@ -904,4 +890,109 @@ fn comparison_uses_the_printed_note_excerpt_and_remaining_document_slots() {
     let full = after.compact_text(1, &mut NoteBudget(2));
     assert_eq!(visible.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), full.lines().collect::<Vec<_>>());
     assert!(after.comparison_notes(1, 4).0.is_empty());
+}
+
+#[test]
+fn missing_references_preserve_evidence_classes_and_original_order() {
+    let missing = ["80", "10", "11", "12", "8", "9", "13", "14", "15", "17", "18", "19"];
+    let delta = TreeDelta::new(
+        Vec::new(), missing.map(str::to_owned).to_vec(), HashSet::new(), HashSet::new(),
+    );
+    let plan = DeltaPlan {
+        mode: Mode::Diff, trees: vec![],
+        not_observed: ["13", "14", "15"].map(str::to_owned).into_iter().collect(),
+        retained: ["17", "18", "19"].map(str::to_owned).into_iter().collect(),
+        reason: Reason::ComparedNativeScopes,
+    };
+    let expected = [
+        "No longer individually displayed: 17–19",
+        "Removed element IDs: 80, 10–12, 8, 9",
+        "Not observed in this read: 13–15",
+    ].join("\n");
+    assert_eq!(
+        visible_delta::render(&RenderedSnapshot::default(), &delta, &plan, 0, &mut NoteBudget(0)),
+        expected,
+    );
+    assert_eq!(section_delta(&RenderedSection::default(), &delta, true, &plan, 0, &mut NoteBudget(0)), expected);
+    assert!(section_delta(&RenderedSection::default(), &delta, false, &plan, 0, &mut NoteBudget(0)).is_empty());
+    assert_eq!(delta.missing, missing);
+}
+
+fn visible_change(before: &str, section: RenderedSection) -> String {
+    let old: Vec<_> = before.lines().map(str::to_owned).collect();
+    let new: Vec<_> = section.text.lines().map(str::to_owned).collect();
+    let mut delta = TreeDelta::default();
+    delta.hunks = Some(crate::diff::visible::between(&old, &new));
+    let plan = DeltaPlan {
+        mode: Mode::Diff, trees: Vec::new(), not_observed: HashSet::new(),
+        retained: HashSet::new(), reason: Reason::ComparedNativeScopes,
+    };
+    let snapshot = RenderedSnapshot { parts: vec![RenderedPart::Section(section)], ..Default::default() };
+    visible_delta::render(&snapshot, &delta, &plan, 0, &mut NoteBudget(0))
+}
+
+#[test]
+fn repeated_table_headings_keep_their_own_container_and_cell_context() {
+    let heading = "\tRecords: Name | Amount";
+    let text = [
+        "1 table Orders", heading, "\t\t2 Maple | 3 31",
+        "4 table Returns", heading, "\t\t5 Cedar | 6 23", "\t\t\t6 (focused)",
+    ].join("\n");
+    let before = text.replace("(focused)", "(disabled)");
+    let nodes = [("3", "1"), ("6", "4")].map(|(id, table)| RenderedNode {
+        reference: id.to_owned(), layout: vec![(format!("table:{table}"), heading.to_owned())], ..Default::default()
+    });
+    let actual = visible_change(&before, RenderedSection { text, nodes: nodes.to_vec(), ..Default::default() });
+    assert_eq!(actual.matches(heading).count(), 1, "{actual}");
+    assert!(actual.contains("4 table Returns") && actual.contains("5 Cedar | 6 23"), "{actual}");
+    assert!(actual.contains("~\t\t\t6 (focused)") && !actual.contains("Maple"), "{actual}");
+}
+
+#[test]
+fn dense_changes_publish_exact_current_rows_and_previous_extent_only_when_smaller() {
+    let rows = |label: &str, count: usize| (1..=count).map(|i| format!("{i} button {label} {i}"))
+        .collect::<Vec<_>>().join("\n");
+    let before = rows("Old", 80);
+    let current = rows("New", 48);
+    let section = || RenderedSection { text: current.clone(), ..Default::default() };
+    let changed = visible_change(&before, section());
+    assert_eq!(changed, format!("Current lines 1–48 replace 1–80:\n{current}"));
+    assert!(changed.len() < current.len() + 48);
+    let added = visible_change("", section());
+    assert_eq!(added, format!("Added lines 1–48:\n{current}"));
+    let same_size = visible_change(&rows("Old", 48), section());
+    assert_eq!(same_size, format!("Changed lines 1–48:\n{current}"));
+    let sparse = visible_change(&current.replace("button New 9", "button Old 9"), section());
+    assert_eq!(sparse, "~9 button New 9");
+    let mixed = visible_change(&rows("Old", 47), section());
+    assert!(mixed.contains("~47 button New 47\n+48 button New 48"));
+    let moved = visible_change(&format!("{before}\n{current}"), RenderedSection {
+        text: format!("{current}\n{before}"), ..Default::default()
+    });
+    assert!(moved.contains("Reading order:") && moved.contains("~1 button New 1"), "{moved}");
+}
+
+#[test]
+fn a_short_body_cannot_replace_capability_details_it_does_not_contain() {
+    let action = "9 button Commands, Secondary Actions: RevealCommand, ShowMenu";
+    let mut delta = TreeDelta::default();
+    delta.action_catalogue_completed.insert("9".into());
+    delta.hunks = Some(Vec::new());
+    let plan = DeltaPlan {
+        mode: Mode::Diff, trees: Vec::new(), not_observed: HashSet::new(),
+        retained: HashSet::new(), reason: Reason::ComparedNativeScopes,
+    };
+    for (text, record) in [
+        ("0 window Panel", action.to_owned()),
+        (action, format!("{action}\n\tHelp: Press this button to display all commands in this group")),
+    ] {
+        let section = RenderedSection {
+            text: text.to_owned(), nodes: vec![RenderedNode {
+                reference: "9".into(), text: record.clone(), ..Default::default()
+            }], ..Default::default()
+        };
+        let snapshot = RenderedSnapshot { parts: vec![RenderedPart::Section(section)], ..Default::default() };
+        let actual = visible_delta::render(&snapshot, &delta, &plan, 0, &mut NoteBudget(0));
+        assert!(actual.contains(&record), "{actual}");
+    }
 }

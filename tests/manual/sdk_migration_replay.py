@@ -18,6 +18,7 @@ import sys
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -136,7 +137,29 @@ def environment(source, out):
     }
 
 
-def canonical_result(result, out):
+def canonical_progress(metadata, session_id, events):
+    """Normalize fresh identities only after matching the connection and its write journal."""
+    if "progress" not in metadata:
+        assert session_id is None  # Older baselines have no progress records.
+        return
+    progress = metadata["progress"]
+    execution = metadata["executionId"]
+    assert progress["executionId"] == execution
+    session = progress["sessionId"]
+    assert UUID(session).hex == session and (session_id is None or session == session_id)
+    writes = [
+        event for event in events if event["kind"] == "write_start" and event["executionId"] == execution
+    ]
+    assert progress.get("stepCount", 0) == len(writes)
+    for step, write in zip(progress.get("steps", ()), writes, strict=True):
+        assert step["number"] == write["step"] and step["sourceId"] == write["sourceId"]
+        operation = step["operationId"]
+        assert UUID(operation).hex == operation == write["operationId"]
+        step["operationId"] = f"<operation-{execution}-{write['step']}>"
+    progress["sessionId"] = "<mcp-session>"
+
+
+def canonical_result(result, out, session_id):
     value = result.model_dump(mode="json", by_alias=True, exclude_none=True)
     metadata = value["_meta"]["computer-use"]
     journal = Path(metadata["logPath"]).resolve(strict=True)
@@ -144,6 +167,7 @@ def canonical_result(result, out):
     elapsed = metadata["durationMs"]
     assert type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0, elapsed
     metadata.update(logPath="<tool-journal>", durationMs="<elapsed-ms>")
+    canonical_progress(metadata, session_id, lines(journal))
     return value, journal
 
 
@@ -187,9 +211,10 @@ async def mcp_transcript(source, out, tape):
             )
             assert not setup.isError, setup.content
             save(out / "loaded.json", json.loads(setup.content[0].text))
+            session_id = setup.meta["computer-use"].get("progress", {}).get("sessionId")
             for name, code in STEPS.items():
                 result = await client.call_tool("computer_use", {"title": name, "code": code})
-                value, journal = canonical_result(result, out)
+                value, journal = canonical_result(result, out, session_id)
                 outputs.append({"step": name, "value": value})
                 assert not result.isError, (name, result.content)
     save(out / "outputs.json", outputs)
@@ -271,6 +296,9 @@ def cancel_transcript(source, out, layer):
         )
     assert completed.returncode == 0, error_path.read_text(encoding="utf-8")
     proof = load(out / "proof.json")
+    if layer == "mcp":
+        # Recovery only lists applications on a separate fresh MCP connection.
+        canonical_progress(proof["recovered"]["result"]["_meta"]["computer-use"], None, ())
     proof["wire"] = {
         path.name: [{key: value for key, value in item.items() if key != "timeoutMs"} for item in lines(path)]
         for path in sorted(out.glob("*.wire.jsonl"))

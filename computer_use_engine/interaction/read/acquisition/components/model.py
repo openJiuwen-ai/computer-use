@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
+from computer_use.interaction.read.acquisition.loading import needs_visual_feedback
 from computer_use.pipeline import Effect
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class ComponentRequest:
     limits: Record
     include_image: bool = True
     include_tree: bool = True
+    image_if_sparse: bool = False
 
 
 @dataclass(frozen=True)
@@ -65,3 +67,9 @@ class ComponentLease:
     request: ComponentRequest
     read: OperationLease[Binding] | None
     parts: ComponentParts = ComponentParts()
+
+    def wants_image(self) -> bool:
+        """Decide once the current tree is available, before the joint scope recheck."""
+        return self.request.include_image or (
+            self.request.image_if_sparse and needs_visual_feedback(self.parts.tree)
+        )

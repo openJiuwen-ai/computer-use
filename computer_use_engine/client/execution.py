@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
+from computer_use.interaction.agent.batch import batch_scope, finish_batches
 from computer_use.session.operations import cancellation_scope, operation
 
 _executor = ContextVar("computer_use_executor", default=None)
@@ -78,7 +79,10 @@ def execution_scope(executor, cancellation=None):
     owner = _executor.set(executor)
     cancel = _cancellation.set(cancellation)
     try:
-        with cancellation_scope(cancellation.cancelled.is_set if cancellation is not None else None):
+        with (
+            cancellation_scope(cancellation.cancelled.is_set if cancellation is not None else None),
+            batch_scope(),
+        ):
             yield
     finally:
         _cancellation.reset(cancel)
@@ -405,9 +409,12 @@ class SessionExecutor:
                 await self._close_resource(controller, retain_host_use=self._external)
 
         try:
-            self.run(release)
+            finish_batches(controller, closing=True)
         finally:
-            self.close_if_owned()
+            try:
+                self.run(release)
+            finally:
+                self.close_if_owned()
 
     def close_if_owned(self):
         if not self._external:
@@ -438,8 +445,10 @@ def synchronous(function):
                 raise RuntimeError("Computer session is closed")
             return await function(self, *args, **kwargs)
 
-        # Dispatch the decorated handle through its bound executor.
-        # pylint: disable-next=protected-access
+        # An earlier Computer may own a separate executor. Flush on its
+        # owning loop before dispatching the next public call from this thread.
+        # pylint: disable=protected-access
+        finish_batches(self._controller)
         return self._executor.run(invoke_method)
 
     return invoke

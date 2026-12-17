@@ -24,10 +24,19 @@ import ApplicationServices
         let batchIndex: Int?
         let timedOut: Bool
 
-        var batchedElement: AXUIElement? {
-            guard batchIndex != nil, status == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        var batchedRelation: AXRead<AXUIElement>? {
+            guard batchIndex != nil, status == .success, let value else { return nil }
+            let type = CFGetTypeID(value)
+            if type == AXUIElementGetTypeID() { return .value(unsafeDowncast(value, to: AXUIElement.self)) }
+            // Live, single-object title slots may report a precise AXError.
+            // CFNull and transient errors still require the independent read.
+            guard name == kAXTitleUIElementAttribute, type == AXValueGetTypeID() else { return nil }
+            let slot = unsafeDowncast(value, to: AXValue.self)
+            var error = AXError.failure
+            guard AXValueGetType(slot) == .axError, AXValueGetValue(slot, .axError, &error),
+                [.noValue, .attributeUnsupported].contains(error)
             else { return nil }
-            return unsafeDowncast(value, to: AXUIElement.self)
+            return .result(error, nil)
         }
     }
     struct Result {
@@ -54,18 +63,22 @@ import ApplicationServices
         let (status, raw) =
             fields.isEmpty
             ? (AXError.success, nil as CFArray?) : queried ? api.batch(element, fields) : (.cannotComplete, nil)
-        let values = raw as? [Any]
-        let validBatch = status == .success && values?.count == fields.count
+        // Validate the shape before bridging slots. Keep the original array
+        // for diagnostics even when the individual getters must take over.
+        let values: [AnyObject]? =
+            if status == .success, let raw, CFArrayGetCount(raw) == fields.count { raw as [AnyObject] }
+            else { nil }
         let fallback =
-            queried && !validBatch
+            queried && values == nil
             && (status == .success || status == .notImplemented || status == .cannotComplete || status == .failure
                 || !extras.isEmpty && status == .attributeUnsupported)
         var result = [Field]()
+        result.reserveCapacity(fields.count + (deferredRange ? 1 : 0))
         for (index, name) in fields.enumerated() {
-            if validBatch {
+            if let values {
                 result.append(
                     Field(
-                        name: name, value: values![index] as CFTypeRef, status: .success, batchIndex: index,
+                        name: name, value: values[index], status: .success, batchIndex: index,
                         timedOut: false))
             } else if index >= firstFields.count {
                 result.append(

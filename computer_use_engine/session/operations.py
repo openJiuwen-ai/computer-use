@@ -126,6 +126,12 @@ def current_operation_budget():
     return _budget.get()
 
 
+def host_cancelled():
+    """Check the host signal between calls without opening a new operation."""
+    cancelled = _cancellation_source.get()
+    return cancelled is not None and cancelled()
+
+
 _BUDGET_REMAINING = OperationBudget.remaining
 _BUDGET_AVAILABLE = OperationBudget.available_ms
 

@@ -1,0 +1,293 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+//! Keep a retained unary container with its own visible text. The visual
+//! frontier may have moved that container to the end of the same block.
+use crate::geometric::ParentReport;
+
+use super::super::atoms::{inline_menu, slot_value, Placement};
+use super::{
+    atom_lines, coverage_lines, width, Atom, Block, BlockId, Fields, HashMap, HashSet,
+    LayoutContext, NodeId, Result, Writer,
+};
+
+struct TextPath {
+    ids: Vec<NodeId>,
+    line: Option<String>,
+    disabled_parent: bool,
+}
+
+impl<'a> Writer<'a> {
+    fn path_atom(&self, id: NodeId) -> Option<&'a Atom> {
+        let key = self.plan.source_block(id)?;
+        let block = self.plan.block(key)?;
+        let evidence = self.plan.evidence.get(&id)?;
+        let atom = self.atoms.atoms.get(&id)?;
+        let style = self.style(id);
+        if !matches!(block.kind, "tree" | "content") || block.visual_unit
+            || block.primary_ref != Some(id) || block.source_refs != [id]
+            || evidence.boundary || evidence.incomplete || evidence.hidden
+            || self.group_parents.contains(&key)
+            || self.options.notes_only.contains(&id) || self.options.declarations.contains_key(&key)
+            || !atom.declarations.is_empty() || atom.coverage.unexpanded_menu || !coverage_lines(atom).is_empty()
+            || style.glyph.is_some() || style.outside_window || !style.visual_row.is_empty()
+            || self.reading_endpoints.contains(&id)
+        {
+            return None;
+        }
+        Some(atom)
+    }
+
+    fn text_path(&self, owner: NodeId, key: BlockId, retained: &HashSet<BlockId>) -> Option<TextPath> {
+        let head = self.plan.block(key)?;
+        if head.layout != "tree" { return None; }
+        let leaf = match head.children.as_slice() {
+            [] if !retained.is_empty() => key,
+            [child] if head.kind == "tree" => *child,
+            _ => return None,
+        };
+        let text = self.ordered_leaf(leaf)?;
+        let node = self.projection.node(text.id)?;
+        if node.text("role") != Some("staticText") || !node.native_children.is_empty() { return None; }
+        let mut fields = text.slots.iter().filter(|s| matches!(s.key.as_str(), "value" | "name" | "description"));
+        let slot = fields.next()?;
+        let marker = matches!(slot.key.as_str(), "name" | "value")
+            && slot.placement != Placement::Block && slot.value.as_str() == Some("\u{200b}");
+        if fields.next().is_some() || !marker && text.slots.len() != 1
+            || !self.full_item_text(text.id, slot) || self.path_atom(text.id).is_none()
+        {
+            return None;
+        }
+        // Walk only confirmed, complete direct links. Never reach across a
+        // different row or region to retrieve a detached ancestor.
+        let mut child = text.id;
+        let mut groups = Vec::new();
+        loop {
+            let ParentReport::Confirmed(parent) = *self.plan.parent_reports.get(&child)? else { return None };
+            if self.plan.projected_parents.get(&child) != Some(&parent) { return None; }
+            if parent == owner { break; }
+            let source = self.plan.source_block(parent)?;
+            if source != key && !retained.contains(&source) { return None; }
+            let group = self.projection.node(parent)?;
+            let atom = self.path_atom(parent)?;
+            if group.text("role") != Some("group") || group.native_children != [child] || group.children != [child]
+                || group.scope != node.scope || !marker && !atom.slots.is_empty()
+            {
+                return None;
+            }
+            groups.push(atom);
+            child = parent;
+        }
+        let detached = key == leaf;
+        if groups.is_empty() || !detached && head.primary_ref != Some(groups[0].id) { return None; }
+        let disabled_parent = detached && groups.len() == 1 && groups[0].slots.is_empty() && text.slots.len() == 1
+            && self.disabled_text_source(groups[0]) && inline_menu(text, &self.style(text.id), self.atoms).is_none();
+        let line = self.inline_path(&groups, text, marker, disabled_parent)
+            .filter(|s| width::width(s) <= width::RECORD_COLUMNS);
+        // A long menu label or a command exception still belongs under its
+        // own menu parent. Leave unrelated ordered runs intact.
+        if line.is_none() && !disabled_parent && (groups.len() != 1 || !detached || marker
+            || [groups[0], text].iter().all(|a| inline_menu(a, &self.style(a.id), self.atoms).is_none()))
+        {
+            return None;
+        }
+        let ids = groups.iter().rev().map(|a| a.id).chain([text.id]).collect();
+        Some(TextPath { ids, line, disabled_parent })
+    }
+
+    fn disabled_text_source(&self, atom: &Atom) -> bool {
+        // Like indexed leaves, allow the routine scroll command deferred
+        // to details. Never infer an empty catalogue from a compact atom.
+        atom.states == ["disabled"] && atom.actions.is_empty() && !atom.actions_unavailable
+            && self.projection.node(atom.id).and_then(|node| node.native_fields.value("actions")?.as_seq())
+                .is_some_and(|actions| actions.iter().all(|action| action.text("kind") == Some("scroll_into_view")))
+    }
+
+    fn inline_path(&self, groups: &[&Atom], text: &Atom, marker: bool, disabled_parent: bool) -> Option<String> {
+        if let [group] = groups {
+            // Both roles remain visible. Share only the same command and
+            // state, never a neighbouring label or an extra field.
+            let bare = group.slots.is_empty() && text.slots.len() == 1;
+            let mut style = self.style(text.id);
+            let menu = inline_menu(group, &self.style(group.id), self.atoms).filter(|&(mark, collapsed)| {
+                bare && inline_menu(text, &style, self.atoms) == Some((mark, collapsed))
+                    && group.states == text.states && (collapsed || text.states.is_empty())
+            });
+            let paired = menu.map(|(mark, _)| mark).or_else(|| {
+                (disabled_parent && self.disabled_text_source(text)).then_some("disabled")
+            });
+            let (mut line, lines) = if paired.is_some() {
+                if menu.is_some() { style.omit_actions = std::slice::from_ref(&text.actions[0].catalogue_index); }
+                style.omit_states = true;
+                (format!("{} {}", group.reference, group.rendered_role()), atom_lines(text, &style, self.atoms, None).ok()?)
+            } else if marker {
+                let lines = self.atom_lines(group.id, false, true, None).ok()?;
+                let [parent] = lines.as_slice() else { return None };
+                (parent.clone(), self.atom_lines(text.id, false, true, None).ok()?)
+            } else {
+                return None;
+            };
+            let [value] = lines.as_slice() else { return None };
+            if marker {
+                // Keep the existing bracketed marker on its real parent. A
+                // literal "U+200B" stays ordinary text after the > separator.
+                line.push_str(&format!(" [{}]", Self::visible_marker(value)?));
+            } else {
+                line.push_str(&format!(" > {value}"));
+            }
+            if let Some(mark) = paired { line.push_str(&format!(", both {mark}")); }
+            Some(line)
+        } else {
+            if marker { return None; }
+            let first = groups.first()?;
+            if groups.iter().any(|atom| atom.role != first.role || atom.source_description != first.source_description
+                || !self.disabled_text_source(atom))
+            {
+                return None;
+            }
+            let refs = groups.iter().rev().map(|group| group.reference.as_str()).collect::<Vec<_>>();
+            let lines = self.atom_lines(text.id, false, true, None).ok()?;
+            let [value] = lines.as_slice() else { return None };
+            Some(format!("{} {} (all disabled) > {value}", refs.join(" > "), first.rendered_role()))
+        }
+    }
+
+    fn text_paths(&self, block: &Block) -> HashMap<BlockId, Option<TextPath>> {
+        let mut paths = HashMap::new();
+        let Some(owner) = block.primary_ref else { return paths };
+        let children = block.children.as_slice();
+        if !self.projection.options.compact || block.layout != "tree" || children.is_empty() { return paths; }
+        let detached = |key| self.plan.block(key).is_some_and(|b| b.layout == "source-only");
+        let tail = children.iter().rev().take_while(|&&key| detached(key)).count();
+        // A sole menu pair has the same spelling whether the frontier
+        // retained its parent separately or the text stayed nested.
+        if tail == 0 && !self.atoms.compact_menu { return paths; }
+        let (heads, sources) = children.split_at(children.len() - tail);
+        let retained = sources.iter().copied().collect();
+        // An exception stays under its own parent next to an inline pair.
+        // One such pair must not break role sharing throughout a long block.
+        let paired = |path: &Option<TextPath>| path.as_ref().is_some_and(|p| p.disabled_parent && p.line.is_some());
+        let mut candidates = heads.iter().map(|&head| (head, self.text_path(owner, head, &retained))).peekable();
+        let mut previous = false;
+        while let Some((head, path)) = candidates.next() {
+            let follows_pair = previous;
+            previous = paired(&path);
+            let Some(path) = path else { continue };
+            if path.disabled_parent && path.line.is_none() && !follows_pair
+                && !candidates.peek().is_some_and(|(_, next)| paired(next))
+            {
+                continue;
+            }
+            for id in &path.ids {
+                let key = self.plan.source_block(*id).expect("known native text path");
+                if retained.contains(&key) { paths.insert(key, None); }
+            }
+            paths.insert(head, Some(path));
+        }
+        paths
+    }
+
+    // Only a verified, single display child can reuse the literal on its
+    // parent. A nearby control with an equal name is not a labelling relation.
+    fn same_text_child(&self, block: &Block, depth: usize, line: usize) -> Option<(NodeId, String)> {
+        let [key] = block.children.as_slice() else { return None };
+        if !self.projection.options.compact || !self.atoms.compact_menu || block.layout != "tree"
+            || block.visual_unit || self.lines.len() != line + 1
+        {
+            return None;
+        }
+        let owner = block.primary_ref?;
+        let inner = self.ordered_leaf(*key)?;
+        let &(anchor, field_key) = self.options.slices?.parent_matches.get(&inner.id)?;
+        let parent = self.projection.node(owner)?;
+        let child = self.projection.node(inner.id)?;
+        let [value] = inner.slots.as_slice() else { return None };
+        if anchor != owner || block.source_refs != [owner]
+            || !matches!(self.plan.parent_reports.get(&inner.id), Some(ParentReport::Confirmed(id)) if *id == owner)
+            || self.plan.projected_parents.get(&inner.id) != Some(&owner)
+            || parent.native_children != [inner.id] || parent.children != [inner.id]
+            || child.text("role") != Some("staticText") || !child.native_children.is_empty()
+            || self.path_atom(inner.id).is_none() || self.reading_endpoints.contains(&owner)
+            || value.key != "value" || value.label != Some("Value") || value.placement != Placement::Inline
+            || value.value.as_str() == Some("\u{200b}") || !self.full_item_text(inner.id, value)
+        {
+            return None;
+        }
+        let (mark, collapsed) = inline_menu(inner, &self.style(inner.id), self.atoms)?;
+        if !collapsed && !inner.states.is_empty() { return None; }
+        let outer = self.atoms.atoms.get(&owner)?;
+        let literal = outer.slots.iter().find(|slot| slot.key == field_key)?;
+        if literal.value != value.value || !self.displays_full_text(owner, literal) { return None; }
+        let (together, separate) = match field_key {
+            "value" if literal.label == Some("Value") => ("same Value", "same Value"),
+            "name" if literal.placement == Placement::Caption => ("Name and child Value", "Value matches parent name"),
+            _ => return None,
+        };
+        let original = &self.lines[line];
+        let text = self.atom_lines(inner.id, false, true, None).ok()?;
+        let [shown] = text.as_slice() else { return None };
+        let joined = if outer.slots.len() == 1 && outer.states == inner.states && self.path_atom(owner).is_some()
+            && inline_menu(outer, &self.style(owner), self.atoms) == Some((mark, collapsed))
+        {
+            format!("{}{} {} > {} {} (both {mark}), {together}: {}", "\t".repeat(depth - 1), outer.reference,
+                outer.rendered_role(), inner.reference, inner.rendered_role(), slot_value(literal).ok()?)
+        } else {
+            // Preserve every field of an input or a control with an extra command.
+            format!("{original} > {} {} ({separate}) {mark}", inner.reference, inner.rendered_role())
+        };
+        (joined.len() < original.len() + 1 + depth + shown.len()
+            && width::width(joined.trim_start_matches('\t')) <= width::RECORD_COLUMNS)
+            .then_some((inner.id, joined))
+    }
+
+    pub(super) fn schedule_text_paths(
+        &mut self, block: &'a Block, depth: usize, context: &LayoutContext, owner_line: Option<usize>,
+    ) -> Result<()> {
+        if let Some(line) = owner_line {
+            if let Some((child, joined)) = self.same_text_child(block, depth, line) {
+                self.remember(child, depth, context, None)?;
+                self.flow.edit(line..line + 1, 1);
+                self.lines[line] = joined;
+                return Ok(());
+            }
+        }
+        let mut paths = self.text_paths(block);
+        let mut children = block.children.as_slice();
+        if let Some(line) = owner_line {
+            while let Some((&first, rest)) = children.split_first() {
+                if paths.contains_key(&first) || !self.inline_marker(first, depth, context, line)? { break; }
+                children = rest;
+            }
+        }
+        if paths.is_empty() {
+            self.write_ordered_children(children, depth, context);
+            return Ok(());
+        }
+        // Unrelated siblings keep the ordinary ordered, indexed and outline paths.
+        let mut stop = children.len();
+        for (i, key) in children.iter().enumerate().rev() {
+            let Some(entry) = paths.remove(key) else { continue };
+            if stop > i + 1 {
+                self.write_ordered_children(&children[i + 1..stop], depth, context);
+            }
+            stop = i;
+            if let Some(path) = entry {
+                let context = context.clone();
+                self.defer(move |writer| {
+                    for (level, id) in path.ids.into_iter().enumerate() {
+                        if path.line.is_some() {
+                            writer.remember(id, depth + level, &context, None)?;
+                        } else {
+                            writer.write_atom(id, depth + level, &context, false)?;
+                        }
+                    }
+                    if let Some(line) = path.line {
+                        writer.lines.push(format!("{}{line}", "\t".repeat(depth)));
+                    }
+                    Ok(())
+                });
+            }
+        }
+        if stop > 0 { self.write_ordered_children(&children[..stop], depth, context); }
+        Ok(())
+    }
+}

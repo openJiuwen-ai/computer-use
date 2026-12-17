@@ -392,7 +392,7 @@ mod tests {
         let prepared = capture.prepare(&aliases, ProjectionOptions {
             compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
         }).unwrap();
-        CompactSnapshot::prepare(prepared, None, 0).unwrap()
+        CompactSnapshot::prepare(prepared, None, 0, None).unwrap()
     }
 
     #[test]
@@ -519,7 +519,7 @@ mod tests {
         let prepared = capture.prepare(&aliases, ProjectionOptions {
             compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
         }).unwrap();
-        let mut compact = CompactSnapshot::prepare(prepared, None, 0).unwrap();
+        let mut compact = CompactSnapshot::prepare(prepared, None, 0, None).unwrap();
         let root = compact.roots[0].projected().unwrap();
         let geometry = capture.geometry();
         let context = GeometricContext {

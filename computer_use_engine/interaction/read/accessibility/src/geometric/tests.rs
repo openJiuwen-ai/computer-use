@@ -609,6 +609,35 @@ fn region_runs_check_all_ancestors_and_ignore_unassigned_sources() {
 }
 
 #[test]
+fn scope_caption_index_skips_empty_reports_but_keeps_one_way_links() {
+    let projection = projection(
+        r#"{"ref":"0","role":"window","children":[
+            {"ref":"1","role":"staticText","value":"Caption","children":[]},
+            {"ref":"2","role":"button","name":"Open","children":[]}
+        ]}"#, 3,
+    );
+    let boxes = geometry(&[
+        (0, 0.0, 0.0, 250.0, 100.0), (1, 10.0, 10.0, 80.0, 30.0), (2, 110.0, 10.0, 80.0, 30.0),
+    ]);
+    let context = GeometricContext { projection: &projection, geometry: &boxes, facts: None, atoms: None };
+    let mut plan = GeometricPlan::seed(&context, true).unwrap();
+    let root = plan.roots[0];
+    let owners = scopes::owners(&plan, &plan.block(root).unwrap().children);
+    let report = |targets, complete| Relation {
+        source: NodeId(2), property: "labelled_by".into(), kind: "labelled_by".into(),
+        targets, complete, confirmed: true,
+    };
+    for complete in [false, true] {
+        plan.set_relations(vec![report(vec![], true), report(vec![], false), report(vec![NodeId(1)], complete)]);
+        assert_eq!(plan.relations.len(), 3);
+        assert!(scopes::linked_members(&owners, &plan, &context));
+        let scope = scopes::scope_plan(&plan, &context, root, None).unwrap();
+        assert_eq!(scope.keep_together.len(), usize::from(complete));
+        assert_eq!(plan.caption_relations().count(), 1);
+    }
+}
+
+#[test]
 fn uncertain_order_relation_preserves_independent_layout_segments() {
     let projection = projection(
         r#"{"ref":"0","role":"window","children":[
@@ -782,7 +811,7 @@ fn lone_zero_width_text_keeps_its_reference_and_mixed_content_stays_literal() {
     let styles = readable::plan(&p, &plan, &atoms, &SharingPlan::default()).unwrap();
     let options = WriterOptions::from_plans(&plan, &atoms, None, None, Some(&styles), None).unwrap();
     let rendered = render_geometric(&plan, &p, &atoms, &options, &mut Default::default()).unwrap().section;
-    assert!(rendered.text.lines().any(|l| l.contains("Folder") && l.contains("[2 static text U+200B]")), "{}", rendered.text);
+    assert!(rendered.text.lines().any(|l| l.contains("Folder") && l.contains("[2 static text Value: U+200B]")), "{}", rendered.text);
     assert!(rendered.text.contains("a\u{200b}b"));
     assert!(rendered.nodes.iter().find(|n| n.reference == "2").unwrap().content.contains('\u{200b}'));
 }

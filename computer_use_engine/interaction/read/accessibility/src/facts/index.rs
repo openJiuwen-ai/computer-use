@@ -1,8 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::{append, array, field_name, integer, map, path, required, set, text, truthy, Path, Result, Value, NODE_FIELDS};
+use super::{append, array, field_name, integer, map, path, required, set, take, text, truthy, Path, Result, Value};
 
 fn data(value: &Value) -> Value {
     match value {
@@ -15,17 +16,19 @@ fn data(value: &Value) -> Value {
     }
 }
 
+#[derive(Default)]
 struct Fields {
-    values: Value,
-    paths: Value,
+    values: Vec<(String, Value)>,
+    paths: Vec<(String, Value)>,
 }
 
 impl Fields {
     fn new(node: &Value) -> Self {
-        let mut fields = Self { values: Value::Map(Vec::new()), paths: Value::Map(Vec::new()) };
-        for name in NODE_FIELDS {
-            let Some(value) = node.get(name).filter(|item| !matches!(item, Value::Null)) else { continue };
-            match *name {
+        let mut fields = Self::default();
+        // Normalization has already ordered and filtered the node fields.
+        for (name, value) in node.as_map().into_iter().flatten() {
+            if matches!(value, Value::Null) { continue; }
+            match name.as_str() {
                 "actions" | "relations" => (),
                 "supplements" => {
                     for (index, item) in value.as_seq().into_iter().flatten().enumerate() {
@@ -54,8 +57,10 @@ impl Fields {
 
     fn add(&mut self, path: Path, value: &Value) {
         let name = field_name(&path);
-        set(&mut self.values, &name, data(value));
-        set(&mut self.paths, &name, Value::Seq(path));
+        // The normalized schema visits each field, group member and
+        // supplement index once. Keep their entries in the same order.
+        self.values.push((name.clone(), data(value)));
+        self.paths.push((name, Value::Seq(path)));
     }
 }
 
@@ -70,18 +75,21 @@ fn issue_path(issue: &Value) -> &[Value] { issue.get("path").and_then(Value::as_
 
 fn state(issue: &Value) -> &str { issue.get("state").and_then(Value::as_str).unwrap_or_default() }
 
-fn status(issues: &[&Value]) -> Option<Value> {
-    let mut primary = *issues.first()?;
-    for issue in &issues[1..] {
-        if priority(state(issue)) > priority(state(primary)) { primary = issue; }
+fn status(issues: &[Attached<'_>], indexed: bool) -> Option<Value> {
+    let mut primary = issues.first()?.issue;
+    for entry in &issues[1..] {
+        if priority(state(entry.issue)) > priority(state(primary)) { primary = entry.issue; }
     }
-    let mut result = map([
-        ("state", text(state(primary))), ("issues", Value::Seq(issues.iter().map(|issue| data(issue)).collect())),
-    ]);
+    let records = if indexed {
+        ("issueIndices", Value::Seq(issues.iter().map(|entry| Value::Int(entry.index as i64)).collect()))
+    } else {
+        ("issues", Value::Seq(issues.iter().map(|entry| data(entry.issue)).collect()))
+    };
+    let mut result = map([("state", text(state(primary))), records]);
     if let Some(detail) = primary.get("detail").filter(|detail| truthy(detail)) {
         set(&mut result, "detail", detail.clone());
     }
-    if let Some(continuation) = issues.iter().rev().filter_map(|issue| issue.get("continuation")).find(|item|
+    if let Some(continuation) = issues.iter().rev().filter_map(|entry| entry.issue.get("continuation")).find(|item|
         item.get("kind").and_then(Value::as_str) == Some("text")
         && item.get("consistency").and_then(Value::as_str) == Some("captured"))
     {
@@ -92,42 +100,62 @@ fn status(issues: &[&Value]) -> Option<Value> {
     Some(result)
 }
 
+// Field status is read on every projection, but only the detailed rendering
+// needs the full original issue records. Expand them at their original key
+// position to preserve source order, alternatives and literal formatting.
+pub(crate) fn field_status_details<'a>(status: &'a Value, issues: &[Value]) -> Option<Cow<'a, Value>> {
+    let Some(indices) = status.get("issueIndices") else { return Some(Cow::Borrowed(status)); };
+    let records = indices.as_seq()?.iter().map(|index| {
+        let index = usize::try_from(index.as_i64()?).ok()?;
+        issues.get(index).map(data)
+    }).collect::<Option<Vec<_>>>()?;
+    let mut fields = status.as_map()?.to_vec();
+    *fields.iter_mut().find(|(key, _)| key == "issueIndices")? = ("issues".into(), Value::Seq(records));
+    Some(Cow::Owned(Value::Map(fields)))
+}
+
+#[derive(Clone, Copy)]
+struct Attached<'a> {
+    index: usize,
+    issue: &'a Value,
+    path: &'a [Value],
+}
+
 struct Issues<'a> {
-    attached: HashMap<&'a str, Vec<&'a Value>>,
+    attached: HashMap<&'a str, Vec<Attached<'a>>>,
 }
 
 impl<'a> Issues<'a> {
     fn new(issues: &'a [Value]) -> Self {
         let mut attached: HashMap<_, Vec<_>> = HashMap::new();
-        for issue in issues {
+        for (index, issue) in issues.iter().enumerate() {
             let path = issue_path(issue);
             if path.first().and_then(Value::as_str) == Some("nodes") {
                 if let Some(token) = path.get(1).and_then(Value::as_str) {
-                    attached.entry(token).or_default().push(issue);
+                    attached.entry(token).or_default().push(Attached { index, issue, path: &path[2..] });
                 }
             }
         }
         Self { attached }
     }
 
-    fn node(&self, token: &str) -> &[&'a Value] {
+    fn node(&self, token: &str) -> &[Attached<'a>] {
         self.attached.get(token).map_or(&[], Vec::as_slice)
     }
 }
 
-fn matching<'a>(attached: &[&'a Value], path: &[Value], overlaps: bool, out: &mut Vec<&'a Value>) {
+fn matching<'a>(attached: &[Attached<'a>], path: &[Value], overlaps: bool, out: &mut Vec<Attached<'a>>) {
     out.clear();
-    out.extend(attached.iter().copied().filter(|issue| {
-        let own = &issue_path(issue)[2..];
-        path.starts_with(own) || overlaps && own.starts_with(path)
+    out.extend(attached.iter().filter_map(|entry| {
+        (path.starts_with(entry.path) || overlaps && entry.path.starts_with(path)).then_some(*entry)
     }));
 }
 
-fn relation(token: &str, key: &str, relation: &Value, issues: &[&Value]) -> Value {
-    let selected = status(issues);
+fn relation(token: &str, key: &str, relation: &Value, issues: &[Attached<'_>]) -> Value {
+    let selected = status(issues, false);
     let mut relation_state = selected.as_ref().map_or("complete", state);
-    if matches!(relation_state, "absent" | "unsupported") && !issues.iter().any(|issue|
-        issue_path(issue).len() <= 4 && matches!(state(issue), "absent" | "unsupported"))
+    if matches!(relation_state, "absent" | "unsupported") && !issues.iter().any(|entry|
+        issue_path(entry.issue).len() <= 4 && matches!(state(entry.issue), "absent" | "unsupported"))
     {
         relation_state = "partial";
     }
@@ -160,10 +188,10 @@ fn relation(token: &str, key: &str, relation: &Value, issues: &[&Value]) -> Valu
         set(&mut result, "inspectedCount", count.clone());
         set(&mut result, "unavailablePositions", relation.get("unavailable_positions").cloned().unwrap_or(Value::Seq(Vec::new())));
     }
-    if let Some(status) = selected {
-        if let Some(value) = status.get("issues") { set(&mut result, "issues", value.clone()); }
-        if let Some(value) = status.get("detail").filter(|value| truthy(value)) { set(&mut result, "detail", value.clone()); }
-        if let Some(continuation) = issues.iter().rev().find_map(|issue| issue.get("continuation")) {
+    if let Some(mut status) = selected {
+        if let Some(value) = take(&mut status, "issues") { set(&mut result, "issues", value); }
+        if let Some(value) = take(&mut status, "detail").filter(truthy) { set(&mut result, "detail", value); }
+        if let Some(continuation) = issues.iter().rev().find_map(|entry| entry.issue.get("continuation")) {
             if let Some(token) = continuation.get("token") { set(&mut result, "cursor", token.clone()); }
             if let Some(consistency) = continuation.get("consistency") { set(&mut result, "consistency", consistency.clone()); }
         }
@@ -181,16 +209,16 @@ pub(super) fn build(observation: &Value, observed_at: &Value) -> Result<Value> {
     for (token, node) in required(observation, "nodes")?.as_map().into_iter().flatten() {
         let mut fields = Fields::new(node);
         let attached = indexed.node(token);
-        let mut statuses = Value::Map(Vec::new());
+        let mut statuses = Vec::new();
         if !attached.is_empty() {
-            for (name, path) in fields.paths.as_map().into_iter().flatten() {
+            for (name, path) in &fields.paths {
                 matching(attached, path.as_seq().unwrap_or_default(), false, &mut matching_issues);
-                if let Some(status) = status(&matching_issues) { set(&mut statuses, name, status); }
+                if let Some(status) = status(&matching_issues, true) { statuses.push((name.clone(), status)); }
             }
         }
         let mut constrained_relations = HashSet::new();
-        for issue in attached {
-            let path = &issue_path(issue)[2..];
+        for entry in attached {
+            let path = entry.path;
             if path.first().and_then(Value::as_str) == Some("relations") {
                 if path.len() > 2 {
                     if let Some(key) = path.get(1).and_then(Value::as_str) { constrained_relations.insert(key); }
@@ -198,32 +226,36 @@ pub(super) fn build(observation: &Value, observed_at: &Value) -> Result<Value> {
                 continue;
             }
             let name = if path.is_empty() { "node".to_owned() } else { field_name(path) };
-            if fields.paths.get(&name).is_none() { set(&mut fields.paths, &name, Value::Seq(path.to_vec())); }
-            if statuses.get(&name).is_none() {
-                matching(attached, path, false, &mut matching_issues);
-                if let Some(status) = status(&matching_issues) { set(&mut statuses, &name, status); }
+            if statuses.iter().any(|(key, _)| *key == name) { continue; }
+            matching(attached, path, false, &mut matching_issues);
+            if let Some(status) = status(&matching_issues, true) {
+                statuses.push((name.clone(), status));
+                // Prior status-only paths already have a status above.
+                if !fields.values.iter().any(|(key, _)| *key == name) {
+                    fields.paths.push((name, Value::Seq(path.to_vec())));
+                }
             }
         }
         matching(attached, &path(&["actions"]), false, &mut matching_issues);
-        let action_status = status(&matching_issues);
+        let mut action_status = status(&matching_issues, false);
         let action_items = node.get("actions");
         let action_state = action_status.as_ref().map_or(
             if action_items.is_none() { "not_read" } else { "complete" }, state);
         let mut actions = map([
             ("state", text(action_state)), ("items", action_items.map_or_else(|| Value::Seq(Vec::new()), data)),
         ]);
-        if let Some(issues) = action_status.as_ref().and_then(|status| status.get("issues")) {
-            set(&mut actions, "issues", issues.clone());
+        if let Some(issues) = action_status.as_mut().and_then(|status| take(status, "issues")) {
+            set(&mut actions, "issues", issues);
         }
         let relations = node.get("relations").and_then(Value::as_map).unwrap_or_default();
-        let observed = fields.values.as_map().is_some_and(|values| !values.is_empty()) || action_items.is_some() || !relations.is_empty();
+        let observed = !fields.values.is_empty() || action_items.is_some() || !relations.is_empty();
         if !observed { unread.push(text(token)); }
-        let mut seen = HashSet::new();
-        let requested = fields.values.as_map().into_iter().flatten().chain(statuses.as_map().into_iter().flatten())
-            .filter_map(|(name, _)| seen.insert(name).then(|| text(name))).collect();
+        // The ordered paths are also the field list for details and
+        // disclosure. Include the first occurrence of each status-only field.
         rows.push(map([
-            ("node", text(token)), ("values", fields.values), ("fieldPaths", fields.paths), ("fieldStatus", statuses),
-            ("requestedFields", Value::Seq(requested)), ("actions", actions), ("observed", Value::Bool(observed)),
+            ("node", text(token)), ("values", Value::Map(fields.values)), ("fieldPaths", Value::Map(fields.paths)),
+            ("fieldStatus", Value::Map(statuses)),
+            ("actions", actions), ("observed", Value::Bool(observed)),
         ]));
         for (key, record) in relations {
             let path = path(&["relations", key]);
@@ -237,12 +269,13 @@ pub(super) fn build(observation: &Value, observed_at: &Value) -> Result<Value> {
         let state = issue.get("detail").and_then(Value::as_str).filter(|detail| !detail.is_empty()).unwrap_or_else(|| state(issue));
         Some(if path.is_empty() { text(state) } else { text(format!("{}: {state}", field_name(path))) })
     }).collect();
+    // The native observation owns the issues referenced by each field.
+    // Action and relation records keep their independent diagnostic data.
     Ok(map([
         ("kind", text("nodes")), ("session", required(observation, "session")?.clone()),
         ("platform", required(observation, "backend")?.clone()), ("observed", observed_at.clone()),
         ("roots", required(observation, "roots")?.clone()), ("nodes", Value::Seq(rows)),
         ("relations", Value::Seq(edges)), ("unread", Value::Seq(unread)), ("stopReasons", Value::Seq(stop_reasons)),
         ("coordinateSpaces", data(required(observation, "coordinate_spaces")?)),
-        ("issues", Value::Seq(issues.iter().map(data).collect())),
     ]))
 }

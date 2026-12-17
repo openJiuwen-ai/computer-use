@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from string import ascii_lowercase
 from time import monotonic
@@ -20,11 +21,16 @@ from computer_use.interaction.query.instances.scope import (
     allowed,
     display_selection,
     member_target,
+    reconcile_lookup_source,
     refresh,
     retain_fixed_failure,
     validate_session,
 )
-from computer_use.interaction.read.acquisition.components.support import expired_image_tree_scope, expired_image_trees
+from computer_use.interaction.read.acquisition.components.support import (
+    expired_image_tree_scope,
+    expired_image_trees,
+    require_observation_session,
+)
 from computer_use.interaction.read.presentation.content import DisplayText, template
 from computer_use.interaction.read.presentation.document import DisplayDocument
 from computer_use.interaction.read.views.pipeline import InterfaceReadPipeline
@@ -45,7 +51,7 @@ from computer_use.pipeline import Contract, Effect
 from computer_use.pipeline.core import Node
 from computer_use.protocol.element_path import element_path
 from computer_use.session.cursors import TextCursors
-from computer_use.session.events import explicit_observation_completed
+from computer_use.session.events import explicit_observation_completed, observation_completed
 from computer_use.session.interfaces import (
     ApplicationEntry,
     ApplicationReferences,
@@ -136,14 +142,15 @@ class AgentInterfacePipeline:
         return await self.discovery.run()
 
     async def list_windows(self, app_name: str) -> WindowCatalogue:
-        catalogue = await self.controller.reader.directory.window_catalogue(app_name)
+        catalogue = await self._window_catalogue(app_name)
         items = catalogue["windows"]
-        refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=app_name)
+        display_name = catalogue["appName"]
+        refs = self._publish_window_catalogue(items, catalogue["observed"], app_name=display_name)
         windows = []
         for index, item in enumerate(items):
             ref = refs.get(str(index))
             if ref is not None:
-                app_entry = ApplicationEntry(catalogue["session"], item["selector"], app_name, True)
+                app_entry = ApplicationEntry(catalogue["session"], item["selector"], display_name, True)
                 app_id = self.references.publish(app_entry)
                 title = item["window"]["title"] or None
                 foreground = item["appIsForeground"]
@@ -157,6 +164,41 @@ class AgentInterfacePipeline:
             reasons += ("Some matching windows no longer have a usable reference.",)
         rows = [str(window) for window in windows] or [f"No visible windows observed for {app_name!r}."]
         return FrozenRecord({"windows": tuple(windows), "stop_reasons": reasons}, display="\n".join((*rows, *reasons)))
+
+    async def _window_catalogue(self, app_name: str):
+        directory = self.controller.reader.directory
+        exact = await directory.window_catalogue(app_name)
+        if exact["windows"] or exact["stopReasons"]:
+            return exact
+
+        try:
+            applications = await directory.applications()
+            if applications["session"] != exact["session"]:
+                return exact
+            # macOS collects running instances before applying the budget to the installed scan.
+            reasons = [
+                reason for reason in applications["stopReasons"]
+                if reason != "application catalogue time budget; installed entries may be missing"
+            ]
+            if reasons:
+                return {**exact, "stopReasons": reasons}
+            running = [item for item in applications["applications"] if item["isRunning"]]
+            if any(item["displayName"] == app_name for item in running):
+                return exact
+            matches = [item for item in running if app_name in item.get("aliases", ())]
+            if len(matches) != 1:
+                return exact
+            match = matches[0]
+            catalogue = await directory.window_catalogue(match["displayName"])
+        except ComputerUseError as error:
+            # An inconclusive optional alias lookup cannot invalidate the exact result.
+            if error.code == "observation_incomplete" and error.effect == "none" and error.scope_cleanup is None:
+                return exact
+            raise
+        if catalogue["session"] != applications["session"]:
+            return exact
+        rows = [item for item in catalogue["windows"] if item["selector"] == match["id"]]
+        return {**catalogue, "windows": rows}
 
     def _publish_window_catalogue(self, items, observed, *, app_name=None):
         # Both desktop pixels and metadata-only discovery publish the same
@@ -210,11 +252,20 @@ class AgentInterfacePipeline:
         explicit_read: bool = False,
         explicit_window: bool = False,
     ) -> Observation:
+        # A failed optional refresh can leave the previous window catalogue intact.
+        # Keep it from becoming a new observation after the driver has changed.
+        session = instance_state(ui).session
+        generation = self.controller.transport.session_identity if session is not None else None
+
+        def deliver(observation):
+            require_observation_session(self.controller.port, session or instance_state(ui).session, generation)
+            (explicit_observation_completed if explicit_read else observation_completed)(observation)
+
         with expired_image_tree_scope(enabled=explicit_read and view == "both"):
             try:
                 return await self.read_pipeline.run(
                     ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
-                    on_observation=explicit_observation_completed if explicit_read else None,
+                    on_observation=deliver,
                     explicit_read=explicit_read, explicit_window=explicit_window,
                 )
             except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
@@ -551,10 +602,10 @@ class AgentInterfacePipeline:
             # pylint: disable-next=protected-access
             if content_owner is not None and ui._anchor is None:
                 owners.append(content_owner)
-            return owners, incomplete
+            return owners, incomplete, context
 
         lookup_remaining()
-        owners, incomplete = lookup_sources()
+        owners, incomplete, context = lookup_sources()
         if not fresh and owners and not incomplete:
             from computer_use.session.observed_lookup import resolve_observed
 
@@ -584,45 +635,26 @@ class AgentInterfacePipeline:
                     snapshot = await self.lookup.arun(
                         FindElement(owner, path, 0, False, strict_window=getattr(ui, "_strict_window", False)), control
                     )
-                except QueryRootUnavailable as error:
-                    failed = self.controller.state(owner).query_target
-                    # pylint: disable-next=protected-access
-                    if reconciled or ui._anchor is not None or menu_only:
-                        raise
-                    failed_binding = error.binding
-                    if failed != failed_binding or instance.owners.get(failed_binding.root_window) is not owner:
-                        raise
-                    if failed_binding.session != instance.session:
-                        raise
-                    recovery = owner, error
-                    break
                 except ComputerUseError as error:
                     if error.code == "element_not_found":
                         continue
                     if isinstance(error, UnavailableRelationSlots):
                         describe_published_name_candidates(instance, error)
+                    if not reconciled and not menu_only and (
+                        isinstance(error, QueryRootUnavailable) or error.code == "stale_target"
+                    ):
+                        lookup_remaining()
+                        if await reconcile_lookup_source(self.controller, ui, owner, context, error, lookup_windows):
+                            recovery = error
+                            break
                     raise
                 binding = snapshot["binding"]
                 matched[(binding.session, binding.surface, binding.node)] = snapshot
             if recovery is not None:
                 reconciled = True
-                owner, error = recovery
-                # Disprove only this AX proxy, not its physical Window. The
-                # pure lookup has dispatched no input; reuse the original
-                # budget for one current App catalogue and exact-root retry.
-                self.controller.state(owner).query_target = None
-                lookup_remaining()
-                await refresh(self.controller, ui, accessibility=True)
-                current = instance.members.get(error.binding.root_window)
-                if current is not None and current.get("node") is not None and current["node"] != error.binding.node:
-                    same_surface = (current["instance"], current["surface"]) == (
-                        error.binding.instance, error.binding.surface,
-                    )
-                    if same_surface and WindowIdentity.of(current) in lookup_windows:
-                        self.controller.state(owner).query_target = member_target(instance, current)
-                owners, incomplete = lookup_sources()
+                owners, incomplete, context = lookup_sources()
                 if not owners or incomplete:
-                    raise error
+                    raise recovery
                 continue
             stop_search = bool(matched or incomplete) or not owners
             if stop_search or monotonic() >= end:
@@ -749,22 +781,54 @@ class AgentInterfacePipeline:
             return None
         return replace(target, node=None)
 
+    def _bound_window_key(self, ui: UIHandle, target: Binding, identity: WindowIdentity, key: object) -> bool:
+        """A delivered root needs no child selection. Native input still proves the live boundary."""
+        transport = self.controller.transport
+        if (
+            not isinstance(key, str) or "+" in key
+            or target != getattr(ui, "_window_identity", None)
+            # pylint: disable-next=protected-access
+            or ui._input_context != identity
+            or not {"nativeWindowScope", "nativeKeyboardIntents"}.issubset(transport.capabilities)
+            or transport.platform != "macos"
+        ):
+            return False
+        # pylint: disable-next=protected-access
+        instance = ui._instance
+        root = instance.members.get(identity.window)
+        evidence = instance.evidence.get(identity)
+        if root is None or evidence is None or evidence.membership is not Knowledge.YES:
+            return False
+        # A visual-only first read may still need the directory's provider opt-in.
+        status = ((instance.directory or {}).get("provider") or {}).get("status")
+        prepared = status in {"alreadyEnabled", "alreadyAttempted", "requestReturned", "unsupported"}
+        if not prepared and not (status == "notRequested" and "nativeWindowKeyProviderV1" in transport.capabilities):
+            return False
+        content = root.get("content")
+        return (
+            root["nativeWindow"] and root["kind"] == "window" and root["parentState"] == "none"
+            and (root["accessibility"] or (content is not None and content["evidence"] == "AXRole"))
+        )
+
     @staticmethod
     def _refreshed_key_root(ui: UIHandle, selected: WindowIdentity, directory: DirectoryFacts) -> Binding | None:
-        """Use positive root focus when a delivered child no longer has a current window entry."""
+        """Retain the caller's fixed root when the implicit receiver has ended."""
         fixed = getattr(ui, "_window_identity", None)
-        if directory["platform"] != "macos" or fixed is None:
+        if directory["platform"] != "macos" or fixed is None or fixed.root_window == selected.window:
             return None
-        if fixed.root_window == selected.window or directory.get("focusedWindow") != fixed.root_window:
+        if any(item["window"] == selected.window for item in directory["surfaces"]):
             return None
         # pylint: disable-next=protected-access
         evidence = ui._instance.evidence.get(selected)
+        # Match keyboard_context when this refresh first confirms closure.
+        # The original root still needs current membership and native resolution.
+        if evidence is not None and evidence.lifetime is WindowLifetime.RETIRED:
+            return fixed
         if (
-            evidence is None or evidence.lifetime is not WindowLifetime.RETAINED
+            directory.get("focusedWindow") != fixed.root_window
+            or evidence is None or evidence.lifetime is not WindowLifetime.RETAINED
             or evidence.membership is not Knowledge.UNKNOWN
         ):
-            return None
-        if any(item["window"] == selected.window for item in directory["surfaces"]):
             return None
         # pylint: disable-next=protected-access
         root = ui._instance.members.get(fixed.root_window)
@@ -793,8 +857,9 @@ class AgentInterfacePipeline:
         # pylint: disable-next=protected-access
         target = target or self.keyboard_context(ui, require_observed=ui._anchor is None)
         identity = WindowIdentity(target.root_window, target.surface, target.instance)
-        directory = await refresh(self.controller, ui)
-        if select_key_context:
+        bound_key = select_key_context and self._bound_window_key(ui, target, identity, parameters.get("key"))
+        directory = None if bound_key else await refresh(self.controller, ui)
+        if select_key_context and directory is not None:
             root = self._refreshed_key_root(ui, identity, directory)
             if root is not None:
                 target = root
@@ -845,6 +910,11 @@ class AgentInterfacePipeline:
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None,
     ) -> ActionResult:
+        if intent == "key" and (
+            global_input or self.controller.transport.platform != "macos"
+            or "nativeWindowPointKeyV1" not in self.controller.transport.capabilities
+        ):
+            raise local_failure("the backend cannot position a window key at an image point", "unsupported_operation")
         if intent == "click" and "pointerOnly" in options and self.controller.transport.platform != "macos":
             # Other adapters already use pointer delivery for coordinates. Keep
             # their existing strict wire schemas unchanged by this macOS option.
@@ -853,14 +923,21 @@ class AgentInterfacePipeline:
             ui, intent, points, options, control, global_input=global_input, image=image
         )
 
-    async def read_element(self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None) -> Observation:
+    async def read_element(
+        self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None, *,
+        until_text: str | None = None, timeout_ms: int | None = None,
+    ) -> Observation:
         from computer_use.interaction.read.element.agent import AgentElementReadPipeline
 
         self.validate_snapshot(ui, snapshot, allow_unknown=True)
         follow_window_preview(self.controller.transport, snapshot["binding"].surface)
-        if self._snapshot_needs_refresh(ui, snapshot):
-            await refresh(self.controller, ui)
-        return await AgentElementReadPipeline(self.controller).run(ui, snapshot, cursor)
+        original = snapshot.copy()
+        with self.controller.port.calls.limit(timeout_ms) if timeout_ms is not None else nullcontext() as available:
+            if self._snapshot_needs_refresh(ui, original):
+                await refresh(self.controller, ui)
+            return await AgentElementReadPipeline(self.controller).run(
+                ui, original, cursor, until_text=until_text, available=available
+            )
 
     async def read_text(self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None, length: int) -> TextPage:
         from computer_use.interaction.read.text.agent import AgentTextReadPipeline
@@ -931,7 +1008,9 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
             timeout = min(2000, remaining) if remaining is not None else 2000
             return await api.controller.port.drag_state(request.gesture_id, timeout_ms=timeout)
         if isinstance(request, ObserveElement):
-            return await api.read_element(owner, request.snapshot, request.cursor)
+            return await api.read_element(
+                owner, request.snapshot, request.cursor, until_text=request.until_text, timeout_ms=request.timeout_ms
+            )
         if isinstance(request, ObserveText):
             return await api.read_text(owner, request.snapshot, request.cursor, request.length)
         if isinstance(request, DiscoverApps):

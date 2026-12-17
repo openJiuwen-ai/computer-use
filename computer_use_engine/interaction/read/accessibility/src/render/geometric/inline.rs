@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use super::{compact_grid, Block, BlockId, LayoutContext, Result, TextError, Writer};
+use super::{compact_grid, Block, BlockId, Fields, LayoutContext, Result, TextError, Writer};
 
 struct Grid<'a> {
     block: &'a Block,
@@ -19,7 +19,7 @@ struct Grid<'a> {
     numbered_rows: Option<usize>,
     short: HashSet<BlockId>,
     matrix: Vec<Vec<String>>,
-    irregular: HashMap<BlockId, String>,
+    formatted: HashMap<BlockId, String>,
     annotations: HashMap<BlockId, Vec<String>>,
 }
 
@@ -55,15 +55,53 @@ fn numbered_row(
 }
 
 impl<'a> Grid<'a> {
+    // The role is already shared above this grid. Keep the field on each
+    // physical row so a diff can stand on its own. An exceptional cell only
+    // affects its row. Reading-order fragments keep the original local form.
+    fn value_row(&self, row: &GridRow, writer: &Writer) -> Option<String> {
+        if !writer.projection.options.compact || row.cells.len() < 3 || row.cells.len() != row.placed.len()
+            || !row.trailing.is_empty() || !row.block.column_spans.is_empty()
+        {
+            return None;
+        }
+        let mut line = String::from("Values: ");
+        for (i, (&key, (slot, cell))) in row.block.children.iter().zip(&row.placed).enumerate() {
+            if *slot != Some(i) || !self.short.contains(&key) {
+                return None;
+            }
+            let atom = writer.ordered_leaf(key)?;
+            let [value] = atom.slots.as_slice() else { return None };
+            if writer.projection.node(atom.id)?.text("role") != Some("staticText")
+                || value.key != "value" || value.label != Some("Value")
+                || !writer.full_item_text(atom.id, value)
+            {
+                return None;
+            }
+            // Removing only an existing label saves space even for escaped
+            // separators. Never interpret a caption, state or action as data.
+            let literal = cell.strip_prefix(&atom.reference)?.strip_prefix(" Value: ")?;
+            if !literal.starts_with('"') || literal != super::super::quoted(value.value.as_str()?) {
+                return None;
+            }
+            if i != 0 { line.push_str(" | "); }
+            line.push_str(&atom.reference);
+            line.push(' ');
+            line.push_str(literal);
+        }
+        Some(line)
+    }
+
     fn save_row(&mut self, row: GridRow<'a>, writer: &Writer) {
         if writer.flow.enabled { self.row_ends.push(writer.order.len()); }
-        self.annotations.insert(row.id, row.trailing);
         if let Some(number) = &mut self.numbered_rows {
             let line = numbered_row(&row.placed, !row.block.column_spans.is_empty(), number);
-            self.irregular.insert(row.id, line);
+            self.formatted.insert(row.id, line);
+        } else if let Some(line) = self.value_row(&row, writer) {
+            self.formatted.insert(row.id, line);
         } else {
             self.matrix.push(row.cells);
         }
+        self.annotations.insert(row.id, row.trailing);
     }
 
     fn rows(mut self, writer: &mut Writer<'a>) -> Result<()> {
@@ -85,12 +123,14 @@ impl<'a> Grid<'a> {
             }
             self.save_row(row, writer);
         }
-        let mut ordinary = compact_grid(&self.matrix, &self.block.column_alignments)?.into_iter();
         let indent = "\t".repeat(self.depth);
+        let mut ordinary = compact_grid(
+            &self.matrix, &self.block.column_alignments, &indent, &mut writer.alignment_keys,
+        )?.into_iter();
         for (i, id) in self.block.children.iter().enumerate() {
             let start = writer.lines.len();
             let row = self
-                .irregular
+                .formatted
                 .remove(id)
                 .or_else(|| ordinary.next())
                 .ok_or(TextError::Invalid("geometric grid row"))?;
@@ -161,18 +201,44 @@ impl<'a> Grid<'a> {
 }
 
 impl<'a> Writer<'a> {
+    fn independent_controls(&self, block: &Block, cells: &[String]) -> Option<super::RecordContext> {
+        if !self.projection.options.compact || block.layout != "visual-row" || cells.len() < 8
+            || block.children.len() != cells.len()
+        {
+            return None;
+        }
+        // Offsets come from joining generated fields. A literal separator
+        // inside a caption never creates an extra cell.
+        let mut spans = Vec::with_capacity(cells.len());
+        let mut start = 0;
+        for (&key, cell) in block.children.iter().zip(cells) {
+            let item = self.ordered_leaf(key)?;
+            if !self.local_control_role(item.id) { return None; }
+            let end = start + cell.len();
+            spans.push((item.reference.clone(), start..end));
+            start = end + " | ".len();
+        }
+        Some(super::RecordContext::Controls(super::super::ControlRow { cells: spans }))
+    }
+
     pub(super) fn write_visual_row(
         &mut self,
-        children: &'a [BlockId],
+        block: &'a Block,
         depth: usize,
         context: LayoutContext,
         mut cells: Vec<String>,
         mut trailing: Vec<String>,
     ) -> Result<()> {
-        let Some((&child, children)) = children.split_first() else {
+        let Some(&child) = block.children.get(cells.len()) else {
+            cells.retain(|cell| !cell.is_empty());
             if !cells.is_empty() {
-                self.lines
-                    .push(format!("{}{}", "\t".repeat(depth), cells.join(" | ")));
+                let row = cells.join(" | ");
+                if trailing.is_empty() {
+                    if let Some(controls) = self.independent_controls(block, &cells) {
+                        self.record_fields.push((row.clone(), controls));
+                    }
+                }
+                self.lines.push(format!("{}{row}", "\t".repeat(depth)));
             }
             self.lines.extend(trailing);
             return Ok(());
@@ -184,14 +250,43 @@ impl<'a> Writer<'a> {
             &capture_context,
             false,
             move |writer, main, rest| {
-                if !main.is_empty() {
-                    cells.push(main);
-                }
+                cells.push(main);
                 trailing.extend(rest);
-                writer.write_visual_row(children, depth, context, cells, trailing)
+                writer.write_visual_row(block, depth, context, cells, trailing)
             },
         );
         Ok(())
+    }
+
+    // A visible grid header travels with each changed row. Scope the
+    // capability to exact controls, keeping their role and other state local.
+    fn grid_heading(&mut self, members: &[BlockId], columns: usize) -> Result<String> {
+        let title = format!("Visual grid ({columns} columns):");
+        if !self.atoms.captured_details { return Ok(title); }
+        let fields: Vec<_> = members.iter().filter_map(|&key| {
+            let atom = self.ordered_leaf(key)?;
+            let state = atom.states.iter().position(|label| label == "text-input")?;
+            let field = self.projection.node(atom.id)?;
+            let parent = self.projection.node(atom.parent?)?;
+            if field.text("role") != Some("textField") || parent.text("role") != Some("table")
+                || parent.scope != field.scope || atom.reference.parse::<u64>().is_err()
+            {
+                return None;
+            }
+            Some((atom.id, state))
+        }).collect();
+        if fields.len() < 3 { return Ok(title); }
+        let ids = fields.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        let header = super::Declaration::new(self.atoms, &ids, "text-input", |refs| {
+            format!("Visual grid ({columns} columns, text-input [elements {refs}]):")
+        })?;
+        if header.text.len() >= title.len() + fields.len() * "text-input".len() {
+            return Ok(title);
+        }
+        self.grid_input_states.extend(fields);
+        let line = header.text.clone();
+        self.local_declarations.push(header);
+        Ok(line)
     }
 
     pub(super) fn write_grid(
@@ -201,12 +296,6 @@ impl<'a> Writer<'a> {
         mut depth: usize,
         mut context: LayoutContext,
     ) -> Result<()> {
-        if let Some(columns) = self.options.grid_columns.get(&id) {
-            let heading = format!("{}Visual grid ({columns} columns):", "\t".repeat(depth));
-            self.lines.push(heading.clone());
-            context = super::nested(&context, &block.key, &heading).into();
-            depth += 1;
-        }
         // Share presentation facts across certified cells just as for
         // ordinary siblings. Each element's individual diff stays complete.
         let members: Vec<_> = block
@@ -215,7 +304,13 @@ impl<'a> Writer<'a> {
             .filter_map(|row| self.plan.block(*row))
             .flat_map(|row| row.children.iter().copied())
             .collect();
-        self.share_unavailable_actions(&members, depth);
+        if let Some(&columns) = self.options.grid_columns.get(&id) {
+            let heading = format!("{}{}", "\t".repeat(depth), self.grid_heading(&members, columns)?);
+            self.lines.push(heading.clone());
+            context = super::nested(&context, &block.key, &heading).into();
+            depth += 1;
+        }
+        self.declare_sibling_reports(&members, depth);
         let mut groups = Vec::<Vec<(BlockId, &str)>>::new();
         let mut index = HashMap::new();
         for &key in &members {
@@ -267,7 +362,7 @@ impl<'a> Writer<'a> {
             row_ends: Vec::new(),
             numbered_rows: irregular_columns.then_some(0),
             matrix: Vec::new(),
-            irregular: HashMap::new(),
+            formatted: HashMap::new(),
             annotations: HashMap::new(),
         }
         .rows(self)

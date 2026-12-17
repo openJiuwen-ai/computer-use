@@ -39,7 +39,7 @@ import ApplicationServices
 
     private static let minimumWriteBudget: TimeInterval = 0.15
     private static let keyboardQuietPeriod: TimeInterval = 0.15
-    private static var keyboardIdle: TimeInterval {
+    static var keyboardIdle: TimeInterval {
         min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
             CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyUp))
     }
@@ -52,7 +52,8 @@ import ApplicationServices
     /// An independently addressed write can proceed when optional local activity
     /// is unavailable. The selected mechanism still checks its original receiver.
     @discardableResult static func prepareObjectWrite(
-        _ unit: (any NativeApplicationContextInput)?, op: NativeOperation, receipt: NativeExecutionReceipt
+        _ unit: (any NativeApplicationContextInput)?, op: NativeOperation, receipt: NativeExecutionReceipt,
+        requirement: Requirement = .objectWrite
     ) async throws -> Outcome? {
         let remaining = min(op.deadline, RequestDiagnostics.deadline ?? .infinity) - ProcessInfo.processInfo.systemUptime
         guard let unit, remaining > minimumWriteBudget,
@@ -63,7 +64,7 @@ import ApplicationServices
         }
         do {
             let outcome = try await unit.prepare(
-                requirement: .objectWrite, check: check, onPreparation: receipt.recordPreparation,
+                requirement: requirement, check: check, onPreparation: receipt.recordPreparation,
                 onCleanupUnknown: receipt.recordCleanupUnknown, onNativePreparation: receipt.recordOptionalActivity)
             receipt.click?.observeActionContext(outcome)
             return outcome
@@ -187,7 +188,7 @@ import ApplicationServices
                 try check()
                 try target.validate(input: true)
             },
-            pollCheck: {
+            checkObservation: {
                 try RequestDiagnostics.checkCancellation()
                 guard NativeProcessIdentity.read(application.processIdentifier) == process else {
                     throw DriverError(
@@ -221,7 +222,7 @@ import ApplicationServices
         waitForKeyboardGap: () async throws -> Void = {}, allowObjectPost: () throws -> Bool = { true },
         make: () -> CGEvent?,
         post: (CGEvent) -> Void, captureOrder: (() -> (() -> Void)?)? = nil,
-        check: () throws -> Void, pollCheck: () throws -> Void = {},
+        check: () throws -> Void, checkObservation: (() throws -> Void)? = nil,
         onPreparation: (String) -> Void, onNativePreparation: (NativePreparationEffect) -> Void,
         uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         wait: () async throws -> Void
@@ -230,9 +231,17 @@ import ApplicationServices
             try check()
             return outcome
         }
-        try check()
+        // The instance adapter has already checked this scope at entry. Its
+        // optional read needs only a live process and cancellation check here.
+        // Both the first possible effect and every exit still use the full check.
+        if requirement == .optional, let checkObservation { try checkObservation() }
+        else { try check() }
         let initial = try sample()
-        try check()
+        // Optional activity synchronously skips, constructs an event or
+        // reports unavailability. Each exit and the actual post have a live
+        // scope check below. Avoid collecting all windows twice in between.
+        if requirement == .optional { try RequestDiagnostics.checkCancellation() }
+        else { try check() }
         switch requirement {
         case .activeWhenKnownInactive:
             if initial.reportedActive == true { return try finish(.activityObserved) }
@@ -294,11 +303,11 @@ import ApplicationServices
             // under the original request deadline and process fence.
             let deadline = min(uptime() + 0.12, RequestDiagnostics.deadline ?? .infinity)
             while true {
-                try pollCheck()
+                try checkObservation?()
                 let remaining = deadline - uptime()
                 guard remaining > 0 else { break }
                 let current = try sampleWindowActivity?(remaining) ?? sample()
-                try pollCheck()
+                try checkObservation?()
                 guard uptime() <= deadline else { break }
                 if current.reportedActive == true { return try finish(.activityObserved) }
                 guard current.reportedActive == false || current.activityPending, deadline - uptime() >= 0.005 else { break }
@@ -310,9 +319,9 @@ import ApplicationServices
         // context never becomes a readiness gate; a proven inactive Qt opener
         // separately consumes the observed outcome before dispatch.
         for attempt in 0..<3 {
-            try pollCheck()
+            try checkObservation?()
             let current = try sample()
-            try pollCheck()
+            try checkObservation?()
             if current.reportedActive == true { return try finish(.activityObserved) }
             // A missing provider report cannot turn optional context into a gate.
             if current.reportedActive == nil || requirement == .optional && current.foregroundPID == pid {

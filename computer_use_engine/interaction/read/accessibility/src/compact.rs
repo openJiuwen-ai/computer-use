@@ -5,7 +5,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use super::{
-    accounting::{self, deferred_actions, selection_summary_refs, AccountingPart, AccountingRequest},
+    accounting::{self, AccountingPart, AccountingRequest, ModelSources},
     capture::{FailedPreparation, PreparedCapture},
     collections::{self, CollectionDocument, CollectionError},
     content::{self, readable::ReadablePlan, ContentError, FieldContentPlan},
@@ -160,16 +160,15 @@ fn viewport_note(
 
 impl CompactRoot {
     pub(crate) fn prepare(
-        capture: &PreparedCapture, root: usize, window: Option<&WindowContext>, recovery_prefix: usize,
+        capture: &PreparedCapture, model: &ModelSources<'_>, atom_sources: &policy::Captured<'_>, root: usize,
+        window: Option<&WindowContext>, recovery_prefix: usize, until_text: Option<&str>,
     ) -> Result<Self, CompactError> {
         let branch = capture.branches.get(root).ok_or(CompactError::MissingRoot)?;
         let projection = branch.projection.as_ref().map_err(|_| CompactError::MissingRoot)?;
         let snapshot = &capture.capture.snapshot;
-        let summarized = selection_summary_refs(snapshot, &capture.semantic, projection, capture.capture.tokens())
-            .map_err(CompactError::Render)?;
-        let actions = deferred_actions(snapshot, &capture.semantic, projection, capture.capture.tokens())
-            .map_err(CompactError::Render)?;
-        let detail_policy = policy::plan(snapshot, &capture.semantic, projection, &capture.evidence, &summarized)
+        let summarized = model.selection_summary_refs(projection);
+        let actions = model.deferred_actions(projection).map_err(CompactError::Render)?;
+        let detail_policy = policy::plan(atom_sources, projection, &capture.evidence, &summarized)
             .map_err(CompactError::Render)?;
         let options = AtomOptions {
             compact: true, captured_details: true, focused: projection.options.focused,
@@ -190,7 +189,7 @@ impl CompactRoot {
         let mut interface = GeometricPlan::build(&context, true).map_err(CompactError::Geometry)?;
         content::record::bind_entries(&mut interface, &context);
         let disclosure = disclosure::plan(
-            snapshot, projection, &capture.semantic, capture.capture.tokens(), true, DisclosurePolicy::default(),
+            snapshot, projection, &capture.semantic, capture.capture.tokens(), until_text, DisclosurePolicy::default(),
         ).map_err(CompactError::Disclosure)?;
         finalize_atoms(&mut atoms, projection, &AtomFinalizeOptions {
             compact: projection.options.compact, public_api: projection.options.public_api,
@@ -266,6 +265,16 @@ impl CompactRoot {
         Ok(Self { projection: Arc::clone(projection), interface, flow_render: Default::default(), atoms, disclosure, collections, fields, groups, sharing, coverage, folded_outline_members, outside_window_fields, viewport_notes, outside_viewport, intersects_viewport, slices, readable, deferred_native_fields })
     }
 
+    pub(crate) fn outside_visible_bounds(&self, id: NodeId) -> bool {
+        self.outside_window_fields.contains(&id) || self.outside_viewport.contains(&id)
+    }
+
+    /// A folded reference or a clipped row cannot explain visible OCR text.
+    pub(crate) fn fully_visible_target(&self, id: NodeId) -> bool {
+        self.interface.target_refs.contains(&id) && !self.represented_by_outline_row(id)
+            && !self.outside_visible_bounds(id) && !self.intersects_viewport.contains(&id)
+    }
+
     pub(crate) fn represented_by_outline_row(&self, id: NodeId) -> bool {
         self.folded_outline_members.contains(&id)
     }
@@ -281,14 +290,15 @@ impl CompactRoot {
     pub(crate) fn render(&self, backend: &str, budget: &mut DeliveryBudget<'_>) -> Result<GeometricRendered, CompactError> {
         let mut options = WriterOptions::from_plans(
             &self.interface, &self.atoms, Some(&self.disclosure), Some(&self.fields), Some(&self.readable), Some(&self.coverage),
-        ).map_err(CompactError::Render)?.with_sharing(&self.atoms, Some(&self.sharing), Some(&self.slices))
+        ).map_err(CompactError::Render)?;
+        options.collections = Some(&self.collections);
+        options = options.with_sharing(&self.interface, &self.atoms, Some(&self.sharing), Some(&self.slices))
             .map_err(CompactError::Render)?;
         // The geometry is also part of comparison evidence on other platforms.
         if backend == "macos" {
             options = options.with_outside_window(&self.outside_window_fields);
         }
         options.groups = Some(&self.groups);
-        options.collections = Some(&self.collections);
         options.outside_viewport = Some(&self.outside_viewport);
         options.intersects_viewport = Some(&self.intersects_viewport);
         let mut rendered = render_geometric(&self.interface, &self.projection, &self.atoms, &options, budget)
@@ -350,15 +360,21 @@ impl CompactSnapshot {
     }
 
     pub(crate) fn prepare(
-        capture: PreparedCapture, window: Option<&WindowContext>, mut recovery_prefix: usize,
+        capture: PreparedCapture, window: Option<&WindowContext>, mut recovery_prefix: usize, until_text: Option<&str>,
     ) -> Result<Self, CompactError> {
+        let model = ModelSources::new(&capture.capture.snapshot, &capture.semantic, capture.capture.tokens())
+            .map_err(CompactError::Render)?;
+        let atom_sources = model.atom_sources();
         let mut roots = Vec::with_capacity(capture.branches.len());
         for (index, branch) in capture.branches.iter().enumerate() {
             if let Err(failure) = &branch.projection {
                 roots.push(CompactBranch::Uncompressed(failure.clone()));
                 continue;
             }
-            match CompactRoot::prepare(&capture, index, window, recovery_prefix) {
+            // An element read has one requested root. Other semantic roots
+            // are references or unplaced captures outside its subtree.
+            let literal = if index == 0 { until_text } else { None };
+            match CompactRoot::prepare(&capture, &model, &atom_sources, index, window, recovery_prefix, literal) {
                 Ok(root) => {
                     recovery_prefix = root.groups.groups.iter().map(|group| group.recovery_units)
                         .max().unwrap_or(recovery_prefix);
@@ -371,8 +387,7 @@ impl CompactSnapshot {
                 }
             }
         }
-        let model_notes = accounting::model_notes(&capture.capture.snapshot, &capture.semantic, capture.capture.tokens())
-            .map_err(CompactError::Render)?;
+        let model_notes = model.model_notes().map_err(CompactError::Render)?;
         Ok(Self { capture, roots, model_notes: Arc::new(model_notes) })
     }
 
@@ -587,6 +602,32 @@ mod tests {
     }
 
     #[test]
+    fn selection_actions_and_notes_index_a_multi_root_capture_once() {
+        let raw = viewport_capture([
+            (0, "AXWindow", "Parcel", None, vec![1]),
+            (1, "AXButton", "Confirm", None, vec![]),
+            (2, "AXWindow", "Inspector", None, vec![3]),
+            (3, "AXButton", "Close", None, vec![]),
+        ]).replace(r#""roots":["n0"]"#, r#""roots":["n0","n2"]"#);
+        let capture = ReadCapture::from_wire_value(&decode_json(raw.as_bytes()).unwrap(),
+            Some("window".to_owned()), Vec::new()).unwrap();
+        let aliases = capture.initial_aliases(&mut SessionAliases::new("driver".to_owned())).unwrap();
+        for _ in 0..2 {
+            let prepared = capture.prepare(&aliases, ProjectionOptions {
+                compact: true, public_api: true, share_descriptions: true, ..Default::default()
+            }).unwrap();
+            let before = accounting::SOURCE_INDEX_BUILDS.get();
+            let policy_before = policy::POLICY_INDEX_BUILDS.get();
+            let snapshot = CompactSnapshot::prepare(prepared, None, 0, None).unwrap();
+            assert_eq!(snapshot.projected_roots().count(), 2);
+            let body = snapshot.render(&mut Default::default()).unwrap().body.text();
+            assert!(body.contains("Confirm") && body.contains("Close"), "{body}");
+            assert_eq!(accounting::SOURCE_INDEX_BUILDS.get() - before, 1);
+            assert_eq!(policy::POLICY_INDEX_BUILDS.get() - policy_before, 1);
+        }
+    }
+
+    #[test]
     fn page_viewport_identifies_only_fully_visible_source_text() {
         let capture_page = |y: i32, second: Option<[i32; 4]>, page_role| {
             let raw = viewport_capture([
@@ -603,7 +644,7 @@ mod tests {
             let aliases = capture.initial_aliases(&mut SessionAliases::new("driver".to_owned())).unwrap();
             let prepared = capture.prepare(&aliases, ProjectionOptions { compact: true, public_api: true,
                 defer_visual_composition: true, ..Default::default() }).unwrap();
-            CompactSnapshot::prepare(prepared, None, 0).unwrap()
+            CompactSnapshot::prepare(prepared, None, 0, None).unwrap()
         };
         let render = |y, second, role| capture_page(y, second, role).render(&mut Default::default()).unwrap().body.text();
         let first = render(10, Some([30, 430, 100, 20]), "AXPage");
@@ -656,7 +697,7 @@ mod tests {
             let prepared = capture.prepare(&aliases, ProjectionOptions {
                 compact: true, public_api: true, defer_visual_composition: true, ..Default::default()
             }).unwrap();
-            CompactSnapshot::prepare(prepared, None, 0).unwrap()
+            CompactSnapshot::prepare(prepared, None, 0, None).unwrap()
         };
         let snapshot = prepare(&raw);
         let text = snapshot.render(&mut Default::default()).unwrap().body.text();

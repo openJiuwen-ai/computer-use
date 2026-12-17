@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Mapping
+from itertools import chain
 from typing import Any
 
-from computer_use.protocol.captures import MAX_VISUAL_LINES, capture_metadata
+from computer_use.protocol.captures import MAX_VISUAL_LINES, MAX_VISUAL_UTF16, capture_metadata
 from computer_use.protocol.png import png_size
 
 from .model import VisualElement, VisualIndex
@@ -27,17 +29,21 @@ def build_visual_index(
     *,
     frame_id: str | None = None,
     tree_text: str = "",
+    document=None,
     metadata: Mapping[str, Any] | None = None,
     max_lines: int = DEFAULT_MAX_LINES,
+    overflow: tuple = (),
 ) -> VisualIndex | None:
     """Turn captured OCR lines into visual-only references.
 
     Args:
         png: Delivered PNG whose ``visualText`` metadata supplies the regions.
         frame_id: Capture identity; derived from registered metadata when omitted.
-        tree_text: Already formatted accessibility text used for exact-name deduplication.
+        tree_text: Plain AX declarations when no structured document is available.
+        document: Optional captured presentation. Compare exposed names without formatting full trees.
         metadata: Optional capture metadata for tests or callers that already hold it.
         max_lines: Maximum OCR lines considered for this index.
+        overflow: Still-visible tail of an oversized composite, held until its AX coverage is known.
 
     Returns:
         A visual index, or None when the image has no usable OCR evidence.
@@ -55,21 +61,19 @@ def build_visual_index(
     width, height = float(size["width"]), float(size["height"])
     identity = frame_id if frame_id is not None else str(evidence.get("id") or "")
     lines = visual.get("lines") or ()
-    elements: list[VisualElement] = []
+    regions = []
     seen: set[tuple[str, float, float]] = set()
-
-    # AX help continuations describe another element, and document prose may
-    # mention controls that the tree does not expose separately.
-    tree_rows = [
-        row.partition("Document text:")[0]
-        for row in tree_text.splitlines()
-        if not row.lstrip().startswith(("Help: ", "Children Help: "))
-    ]
-    for line in lines[:max_lines]:
+    candidates = lines[:max_lines]
+    if overflow:
+        candidates = chain(candidates, (
+            {"text": text, "rect": {"x": x, "y": y, "width": w, "height": h}, "confidence": confidence}
+            for text, (x, y, w, h), confidence in overflow
+        ))
+    for line in candidates:
         if not isinstance(line, Mapping):
             continue
         label = _normalize_label(str(line.get("text") or ""))
-        if not label or _covered_by_tree(label, tree_rows):
+        if not label:
             continue
         rect = line.get("rect") or {}
         try:
@@ -91,12 +95,24 @@ def build_visual_index(
         if key in seen:
             continue
         seen.add(key)
+        regions.append((label, (x, y, item_width, item_height), line.get("confidence")))
+    covered = _covered_labels(regions, document, tree_text, evidence)
+    elements = []
+    remaining = MAX_VISUAL_UTF16
+    for label, rect, confidence in regions:
+        if label in covered:
+            continue
+        if overflow:
+            remaining -= len(label.encode("utf-16-le")) // 2
+            if len(elements) == max_lines or remaining < 0:
+                break
         elements.append(
             VisualElement(
                 ref=len(elements) + 1,
                 label=label,
-                rect=(x, y, item_width, item_height),
+                rect=rect,
                 source=visual.get("source", "windowsOCR"),
+                confidence=confidence,
                 frame_id=identity,
             )
         )
@@ -106,7 +122,7 @@ def build_visual_index(
     return VisualIndex(
         frame_id=identity,
         elements=tuple(elements),
-        truncated=bool(visual.get("truncated")) or len(lines) > max_lines,
+        truncated=visual.get("status") == "partial" or bool(visual.get("truncated")) or len(lines) > max_lines,
         source=visual.get("source", "windowsOCR"),
     )
 
@@ -119,20 +135,128 @@ def _normalize_label(text: str) -> str:
     return _CJK_GAP.sub("", " ".join(text.split()))
 
 
-def _covered_by_tree(label: str, rows: list[str]) -> bool:
-    """Skip text already named by an addressable accessibility row.
+def _line_layout(member, regions, occurrences):
+    """Compare a member's visible OCR to AX in its own native screen space."""
+    coordinates = member["coordinates"]
+    sx, b, c, sy, x0, y0 = coordinates["toNative"]
+    if b or c or sx <= 0 or sy <= 0:
+        return None
+    return coordinates["nativeSpace"], [
+        (
+            label if occurrences[label] == 1 else "",
+            x0 + (x + w / 2) * sx, y0 + (y + h / 2) * sy, w * sx, h * sy,
+        )
+        for label, (x, y, w, h), _ in regions
+    ]
 
-    Only the row declaration counts; captured document prose does not. Windows
-    trees often render names without quotes, so exact quoted matching is
-    insufficient. Require a token boundary for multi-character labels while
-    keeping one-character OCR digits available for image-only controls.
-    """
-    if not rows:
-        return False
-    if any(f'"{label}"' in row or f"'{label}'" in row for row in rows):
-        return True
-    if len(label) < 2:
-        return False
-    boundary = r"[A-Za-z0-9_㐀-䶿一-鿿豈-﫿]"
-    pattern = rf"(?<!{boundary}){re.escape(label)}(?!{boundary})"
-    return any(re.search(pattern, row) is not None for row in rows)
+
+def _structured_coverage(regions, document, evidence, occurrences):
+    from computer_use.interaction.read.presentation.document import DisplayTree
+
+    scope = evidence.get("scope")
+    remaining = occurrences.copy()
+    first = min(regions, key=lambda region: region[1][1])
+    # A title can be the only OCR line. A body action can also share the
+    # window name, so only match a first row near the top in its own text scale.
+    top_row = first[1][1] <= 2 * first[1][3]
+    origins = {}
+    layouts = {}
+    for part in document.parts:
+        if isinstance(part, DisplayTree):
+            continue
+        if part.kind == "interface_header" and scope and top_row:
+            # An image-only read still has a verified window heading. Never
+            # match an arbitrary app name or a same-named region in the body.
+            for member in part.values[0].scoped:
+                if not member.expanded or member.scope_confirmed is False or not member.target:
+                    continue
+                if member.target.get("surface") == scope and member.title:
+                    title = _normalize_label(member.title)
+                    if first[0] == title and occurrences[title] == 1:
+                        remaining.pop(title, None)
+        if part.kind == "image_header":
+            summary = part.values[0]
+            if not summary.mapping_available or (summary.canvas or {}).get("id") != evidence.get("id"):
+                continue
+            pieces = Counter(window for window, _ in summary.pieces)
+            for member in summary.captures:
+                if not member["displayed"] or not member["scopeConfirmed"]:
+                    continue
+                surface = member["target"]["surface"]
+                source = member["capture"]
+                if surface == scope and source["id"] == evidence.get("id"):
+                    layouts[surface] = (member, regions)
+                elif summary.kind != "single":
+                    # Use the original rectangles. Inverting rounded canvas pixels
+                    # can turn a touching edge into a false intersection.
+                    local = []
+                    for line in source.get("visualText", {}).get("lines", ()):
+                        label = _normalize_label(line["text"])
+                        if label in occurrences:
+                            origins.setdefault(label, []).append(surface)
+                            rect = line["rect"]
+                            box = (rect["x"], rect["y"], rect["width"], rect["height"])
+                            local.append((label, box, line.get("confidence")))
+                    if pieces[member["window"]] == 1:
+                        layouts[surface] = (member, local)
+
+    # Group a composite once. Repeating the same test for every occurrence
+    # on every window is costly on grids of identical controls.
+    local_names = {}
+    if origins:
+        for label, count in occurrences.items():
+            sources = origins.get(label)
+            # An occluded duplicate or a label in a different window leaves
+            # the visible origin ambiguous. Keep these references.
+            if sources and sources[0] in layouts and sources == [sources[0]] * count:
+                local_names.setdefault(sources[0], []).append(label)
+
+    for part in document.parts:
+        if not isinstance(part, DisplayTree):
+            continue
+        surface = part.prepared.snapshot.surface
+        if not scope or surface == scope:
+            labels = list(remaining.elements())
+        else:
+            labels = [name for name in local_names.get(surface, ()) for _ in range(remaining[name])]
+        if labels:
+            layout = None
+            if surface in layouts:
+                member, local = layouts[surface]
+                layout = _line_layout(member, local, occurrences)
+            remaining -= Counter(part.prepared.handle.visual_names(labels, layout))
+    return occurrences.keys() - remaining.keys()
+
+
+def _covered_labels(regions, document, tree_text, evidence):
+    # A single name does not identify which of two separate "Save" controls
+    # appears in the tree. Keep both regions available for disambiguation.
+    occurrences = Counter(label for label, _, _ in regions)
+    if not occurrences:
+        return set()
+    if document is not None:
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        if isinstance(document, DisplayDocument):
+            return _structured_coverage(regions, document, evidence, occurrences)
+        tree_text = document.text
+    candidates = {label for label, count in occurrences.items() if count == 1}
+    # Text-only callers can provide a simple row declaration. Production
+    # snapshots above never depend on role translations or header formatting.
+    matches = set()
+    for row in tree_text.splitlines():
+        declaration = _ROW.fullmatch(row.partition("Document text:")[0].strip())
+        if not declaration:
+            continue
+        number, role, name = declaration.groups()
+        if role.casefold() in {"app", "application", "window", "sheet", "axwindow", "axapplication"}:
+            continue
+        if not number and not (name.startswith('"') and name.endswith('"')):
+            continue
+        label = _normalize_label(name.strip('"'))
+        if label in candidates:
+            matches.add(label)
+    return matches
+
+
+_ROW = re.compile(r"(?:(\d+)\s+)?([^\s:]+)(?:\s+\([^)]*\))?\s+(.+)")

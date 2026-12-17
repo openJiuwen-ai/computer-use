@@ -3,6 +3,33 @@
 import AppKit
 import ApplicationServices
 
+/// Retain the scope of one completed WebKit focus preparation only within
+/// its text operation. No application-wide keyboard receipt is installed.
+@MainActor struct NativePreparedWebEditor {
+    let editor: AXUIElement
+    let window: AXUIElement
+    let provider: NativeProcessIdentity
+
+    static func commandWindow(
+        kind: NativeKeyboardIntent.Kind, replacement: NativeReplacementUnit.Selection?,
+        local: CGWindowID?, web: CGWindowID?
+    ) -> CGWindowID? {
+        if let local { return local }
+        return kind == .replace && replacement == .selectAll ? web : nil
+    }
+
+    /// A live active presenter and the same focused window leave no window
+    /// preparation to perform. The actual receiver and delivery are still
+    /// checked separately on each down, including when AX focus is absent.
+    func confirmsWindow(
+        for currentEditor: AXUIElement, in currentWindow: AXUIElement, focusedWindow: AXUIElement?,
+        active: Bool?, awaitingTitle: Bool, currentProvider: @autoclosure () -> NativeProcessIdentity?
+    ) -> Bool {
+        active == true && !awaitingTitle && CFEqual(editor, currentEditor) && CFEqual(window, currentWindow)
+            && focusedWindow.map { CFEqual(window, $0) } == true && currentProvider() == provider
+    }
+}
+
 /// One fixed scope and one typed keyboard delivery. This unit follows only
 /// proved native text continuations within that scope.
 /// Python selects preparation; every dispatch samples the receiver again.
@@ -24,6 +51,7 @@ import ApplicationServices
     var windowRead: (scope: String, updates: NativeChromiumWindowRead)?
     var coldCommand: NativeChromiumColdCommand?
     var preparedPasteEditor: AXUIElement? = nil
+    var preparedWebEditor: NativePreparedWebEditor? = nil
     var preparePasteVisibility: (
         @MainActor ((PasteVisibilityLease) -> Void) async throws -> PasteVisibilityLease?
     )? = nil
@@ -39,6 +67,16 @@ import ApplicationServices
         // Only a snapshot taken after async receiver preparation belongs to
         // this ownership attempt. Install still rechecks its exact contents.
         return try PasteboardTransaction(pasteboard)
+    }
+
+    static func finishScopedPasteboard(
+        _ transaction: PasteboardTransaction?, handoff: PasteboardTransaction.Handoff,
+        observeEdit: (() -> Bool)? = nil, report: (PasteboardTransaction.RestoreResult, Bool, Bool) -> Void
+    ) async {
+        let restored = await transaction?.finish(handoff, observeEdit: observeEdit)
+        // An interrupted release does not erase an edit seen during V.
+        // The command's partial status still belongs to the caller.
+        report(restored ?? .notUsed, transaction?.editObserved == true, handoff.mainKeyPosted)
     }
 
     typealias State = NativeReceiverSnapshot
@@ -61,7 +99,10 @@ import ApplicationServices
                 try proof.association(context).map { owned in element.map { CFEqual($0, owned.editor) } == true }
                     == true
             } ?? true
+        lazy var active = context.foreground ? true
+            : AXAccess.read(AXUIElementCreateApplication(application.processIdentifier), kAXFrontmostAttribute).value as? Bool
         var localReceiverWindowID: CGWindowID?
+        var preparedWebWindowID: CGWindowID?
         let deliveryReady = try NativeReadiness.probeRoute(check: RequestDiagnostics.checkCancellation) {
             let mapping = try NativeWindowUnit(application: application, window: context.window ?? window).mapping()
             if let expected = dispatchExpectedNativeID, mapping.id != expected {
@@ -81,7 +122,17 @@ import ApplicationServices
                 actualPID: context.focus.flatMap(BackgroundEvents.accessibilityProcessID),
                 presenterPID: application.processIdentifier, nativeWindowKnown: mapping.id != 0))
             if confirmed { localReceiverWindowID = mapping.id }
-            return confirmed || BackgroundEvents.keyboardPreparationIsCurrent(background, window: mapping)
+            if confirmed || BackgroundEvents.keyboardPreparationIsCurrent(background, window: mapping) { return true }
+            guard let preparedWebEditor, originalAddressedElement, receiverRelation == nil, cellEditor == nil,
+                let element, context.windowRoute == "yes", context.scopeRoute == "yes", mapping.id != 0,
+                CFEqual(window, keyboardWindow)
+            else { return false }
+            let confirmedWebWindow = preparedWebEditor.confirmsWindow(
+                for: element, in: keyboardWindow, focusedWindow: focusedWindow, active: active,
+                awaitingTitle: SyntheticFocusCoordinator.shared.isAwaitingTitleActivation(background, window: mapping.id),
+                currentProvider: BackgroundEvents.accessibilityProcessID(element).flatMap(NativeProcessIdentity.read))
+            if confirmedWebWindow { preparedWebWindowID = mapping.id }
+            return confirmedWebWindow
         }
         return State(
             windowRoute: context.windowRoute == "yes" && !deliveryReady ? "no" : context.windowRoute,
@@ -96,8 +147,26 @@ import ApplicationServices
             focusedWindowRead: context.focusedWindowRead, focusedWindowStatus: context.focusedWindowStatus,
             rawFocus: context.rawFocus, rawFocusOwner: context.rawFocusOwner, rawLocalFocus: context.rawLocalFocus,
             localReceiverWindowID: localReceiverWindowID,
-            localApplicationActive: context.foreground ? true
-                : AXAccess.read(AXUIElementCreateApplication(application.processIdentifier), kAXFrontmostAttribute).value as? Bool)
+            localApplicationActive: active, preparedWebWindowID: preparedWebWindowID)
+    }
+
+    /// An inactive document can interpret Option-arrow as viewport movement
+    /// even when its local responder is correct. A window-only notification
+    /// can leave the page commands disabled. Refresh the receiver after the
+    /// process notice, before selecting a delivery or recording any key.
+    static func documentNavigationState(
+        key: String?, windowScope: Bool, sample: () throws -> State,
+        subrole: (AXUIElement) -> String? = { AXAccess.read($0, kAXSubroleAttribute).value as? String },
+        prepare: (CGWindowID) async throws -> Bool
+    ) async throws -> State {
+        let state = try sample()
+        guard windowScope, key == "alt+Down" || key == "alt+Up",
+              !state.foreground, state.localApplicationActive == false,
+              let window = state.localReceiverWindowID, let focus = state.rawFocus,
+              state.focus.map({ CFEqual($0, focus) }) == true,
+              subrole(focus) == "AXSharedDocumentContainer",
+              try await prepare(window) else { return state }
+        return try sample()
     }
 
     func textProposal(
@@ -106,8 +175,8 @@ import ApplicationServices
         localScope: (@MainActor (AXUIElement, AXUIElement, AXUIElement) throws
             -> NativeKeyboardInterpreterEvidence.LocalScopeFacts?)? = nil,
         textEditor: @MainActor (AXUIElement) -> Bool = { NativeKeyboardTextEntry.read($0)?.isPlainTextControl == true },
-        backgroundEditingHost: @MainActor (AXUIElement, AXUIElement, pid_t) -> Bool =
-            NativeKeyboardDeliveryProposal.isElectronEditingHost,
+        backgroundEditingHost: @MainActor (AXUIElement, AXUIElement, pid_t, Bool) -> Bool =
+            NativeKeyboardDeliveryProposal.isChromiumEditingHost,
         layoutPlan: @MainActor (String) -> Input.LayoutText? = { Input.LayoutText.plan($0) },
         read: @MainActor (AXUIElement?, AXUIElement, pid_t, NativeKeyboardInterpreterEvidence.Policy) throws
             -> NativeKeyboardDeliveryProposal = NativeKeyboardDeliveryProposal.read
@@ -171,10 +240,13 @@ import ApplicationServices
                 state.focus.map({ CFEqual($0, editor) }) == true {
                 return .init(interpreter: interpreter, qualifiedLocalEditor: editor)
             }
-            // Keep the insertion bound to the renderer's own focused editing host.
+            // Replacement already has a separate selection contract. Its text phase can
+            // use the same renderer client as insertion, only for the original editor.
             // Preparation can establish focus; delivery checks the live caret before every down.
-            if kind == .insert, !state.foreground, receiverRelation == nil, cellEditor == nil,
-                let area = interpreter.area, backgroundEditingHost(editor, area, application.processIdentifier) {
+            let addressedReplacement = kind == .replace && originalAddressedElement
+                && element.map { CFEqual($0, editor) } == true
+            if kind == .insert || addressedReplacement, !state.foreground, receiverRelation == nil, cellEditor == nil,
+                let area = interpreter.area, backgroundEditingHost(editor, area, application.processIdentifier, true) {
                 return .init(interpreter: interpreter, qualifiedLocalEditor: editor, unicodeClient: .localEditingHost)
             }
             // Other Unicode interpreters can route through the system's active
@@ -318,7 +390,8 @@ import ApplicationServices
             else { throw NativeRouteUnavailable(description: "qualified local text receiver has a different event endpoint") }
             recipient.expectedLocalFocus = .init(
                 element: editor, window: state.window ?? window, relation: receiverRelation,
-                literalInsertion: request.kind == .insert && proposal?.layoutText != nil)
+                literalInsertion: request.kind == .insert && proposal?.layoutText != nil,
+                webArea: proposal?.interpreter.area)
             if proposal?.requiresForegroundTextClient == true {
                 guard state.foreground else {
                     throw NativeRouteUnavailable(description: "the addressed Unicode text client needs foreground preparation")
@@ -551,7 +624,9 @@ import ApplicationServices
         let awaitingTitle = titleActivationPending ?? {
             SyntheticFocusCoordinator.shared.isAwaitingTitleActivation(background, window: $0)
         }
-        let warmCommand = state.localApplicationActive != false && state.localReceiverWindowID.map {
+        let commandWindow = NativePreparedWebEditor.commandWindow(
+            kind: kind, replacement: replacement, local: state.localReceiverWindowID, web: state.preparedWebWindowID)
+        let warmCommand = state.localApplicationActive != false && commandWindow.map {
             !awaitingTitle($0)
         } == true
         let pendingColdList = try coldListKeyPending?()
@@ -674,15 +749,39 @@ import ApplicationServices
         return (process, area)
     }
 
+    /// An explicit focus request already selects its document in receiver
+    /// preparation. Borrowing it first would restore the sibling in between.
+    static func needsTemporaryKeyWindow(
+        _ kind: NativeKeyboardIntent.Kind, addressed: Bool, foreground: Bool, active: Bool?,
+        otherMainDocument: () -> Bool
+    ) -> Bool {
+        !(kind == .focus && addressed && foreground && active == true && otherMainDocument())
+    }
+
+    func canDiscoverReceiverFirst(
+        _ request: NativeKeyboardIntent, replacement: NativeReplacementUnit.Selection?, windowKey: Bool
+    ) -> Bool {
+        if windowKey { return true }
+        // A directly addressed numeric editor only queries cell activation
+        // and its keyboard window before the full boundary below. No initial
+        // receiver sample, handoff or preparation runs in between.
+        guard request.kind == .replace, replacement?.selectionAction == .range,
+            originalAddressedElement, receiverRelation == nil, cellEditor == nil, let element
+        else { return false }
+        return !CFEqual(element, window)
+    }
+
     func prepare(
         _ request: NativeKeyboardIntent, replacement: NativeReplacementUnit.Selection? = nil,
         textPolicy: NativeKeyboardInterpreterEvidence.Policy, check boundary: @escaping @MainActor () throws -> Void,
         onPreparation: @escaping @MainActor (String) -> Void, onCleanupUnknown: @escaping @MainActor () -> Void,
-        onNonRepeatablePreparation: @escaping @MainActor (String) -> Void
+        onNonRepeatablePreparation: @escaping @MainActor (String) -> Void,
+        onReplacementFocus: @escaping @MainActor (AXUIElement) -> Void
     ) async throws {
         let windowScope = windowCommandScope && element == nil && receiverRelation == nil
         let ordinaryWindowKey = request.kind == .key && windowScope
-        if ordinaryWindowKey {
+        let receiverFirst = canDiscoverReceiverFirst(request, replacement: replacement, windowKey: ordinaryWindowKey)
+        if receiverFirst {
             // Read-only receiver discovery precedes the check below. No
             // preparation or input intervenes between these initial queries.
             try RequestDiagnostics.checkCancellation()
@@ -826,11 +925,24 @@ import ApplicationServices
                         && start.focusReportAbsent && proposal.map {
                             focusedRemoteWebEditor($0.interpreter, state: start, mapping: mapping) != nil
                         } == true
+                    let temporaryKeyWindow = Self.needsTemporaryKeyWindow(
+                        request.kind, addressed: addressedTitleTarget != nil, foreground: foreground,
+                        active: start.localApplicationActive
+                    ) {
+                        guard let current = start.reportedFocusWindowID, current != mapping.id else { return false }
+                        return AXAccess.read(keyboardWindow, kAXSubroleAttribute).value as? String == kAXStandardWindowSubrole
+                            && AXAccess.writable(keyboardWindow, kAXMainAttribute).value == true
+                            && AXAccess.writable(keyboardWindow, kAXFocusedAttribute).value == false
+                    }
+                    let planFromContext = !attached && receiverFirst && (ordinaryWindowKey
+                        ? request.key?.contains("+") == false : addressedTitleTarget != nil && !activateCell)
                     try await NativeFocusPipeline.prepare(
-                        background, window: mapping, nativeWindow: keyboardWindow, onPreparation: onPreparation,
+                        background, window: mapping, nativeWindow: keyboardWindow, needsKeyWindow: temporaryKeyWindow,
+                        onPreparation: onPreparation,
                         onCleanupUnknown: onCleanupUnknown, beforeAction: check,
                         preparesApplicationActivity: !localWebFocus,
-                        preparesWindowCommand: ordinaryWindowKey && backgroundWindowCommand, coldCommand: coldCommand)
+                        preparesWindowCommand: ordinaryWindowKey && backgroundWindowCommand, coldCommand: coldCommand,
+                        planUsingApplicationState: planFromContext)
                 }
             } catch let error as DriverError where error.code == .inputUnavailable {
                 // An unavailable boundary, disabled control,
@@ -840,7 +952,9 @@ import ApplicationServices
                 throw NativePreparationUnavailable(description: error.description)
             }
         }
-        try check()
+        let preparingRange = request.kind == .replace && originalAddressedElement && !start.foreground
+            && proposal?.permitsBackgroundRange == true && (replacement == .range || replacement == .selectedArea)
+        // Receiver preparation starts with this check and the enabled check.
         let receiver = NativeReceiverPreparation(
             application: application, window: window, element: element, receiverRelation: receiverRelation,
             cellEditor: cellEditor)
@@ -859,7 +973,7 @@ import ApplicationServices
                     kind: request.kind, key: request.key, text: request.value, replacement: replacement, prepared: true,
                     textPolicy: textPolicy
                 ).ready
-            }, onPreparation: onPreparation)
+            }, onPreparation: onPreparation, onElementFocused: preparingRange ? onReplacementFocus : nil)
         if activateCell, let element, let cellEditorState {
             try await NativeCellEditorPreparationPipeline.run(
                 element: element, application: application, window: window, state: cellEditorState,
@@ -869,21 +983,23 @@ import ApplicationServices
 
     func deliver(
         _ request: NativeKeyboardIntent, delivery selected: NativeKeyboardDelivery,
+        dispatchFocus: NativeKeyboardRecipient.DispatchFocus,
         replacement: NativeReplacementUnit.Selection? = nil, prepared: Bool = false,
         check: @escaping @MainActor () throws -> Void,
         onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onPreparation: @escaping @MainActor (String) -> Void,
-        onClipboardRestore: (PasteboardTransaction.RestoreResult) -> Void,
+        onClipboardRestore: (PasteboardTransaction.RestoreResult, NativeTextPasteObservation.Evidence?, Bool) -> Void,
         onCleanupUnknown: @escaping @MainActor () -> Void,
         earlierMenu: NativePresentedMenu.Proof? = nil, allowsAttachedEditorHandoff: Bool = false,
         onMenuDuringInsertion: (@MainActor (NativePresentedMenu.Proof) async -> Void)? = nil,
         checkSavePanelPath: (@MainActor (NativeSavePanelPathContinuation.Proof) throws -> Void)? = nil,
-        pasteObserverBaseline: (@MainActor () -> NativeAppObserver.Stamp?)? = nil
+        pasteObserverBaseline: (@MainActor () -> NativeAppObserver.Stamp?)? = nil,
+        waitForPasteEdit: (@MainActor (Int) async -> Bool)? = nil
     ) async throws -> Bool {
-        try check()
         try checkEnabled()
-        let dispatchFocus = NativeKeyboardRecipient.DispatchFocus()
-        let delivery = selected.followingLocalReceiver(dispatchFocus)
+        let canCheckAutocomplete = request.kind == .insert && !originalAddressedElement && receiverRelation == nil
+            && selected.processRecipient?.layoutText != nil
+        let delivery = selected.followingLocalReceiver(dispatchFocus, allowsAutocomplete: canCheckAutocomplete)
         try delivery.requireAdmission()
         let initial = try sample()
         let rowSelection = try initial.receiver(element) == "yes"
@@ -915,7 +1031,9 @@ import ApplicationServices
         let process = target.capturedProcessIdentity
         let serviceCommand = windowCommandScope && request.kind == .key && request.usesWindowCommand()
             && NativeKeyboardCommandContext.isViewService(recipient)
-        @MainActor func validateState(_ current: inout State, afterPasteVisibility: Bool = false) throws {
+        @MainActor func validateState(
+            _ current: inout State, afterPasteVisibility: Bool = false, continuingLayoutInsertion: Bool = false
+        ) throws {
             try coldCommand?.validate(keyboardWindow, pid: application.processIdentifier)
             if let preparedPasteEditor, !current.receivesPreparedPasteEditor(preparedPasteEditor) {
                 throw DriverError("the original prepared paste editor changed", code: .staleTarget)
@@ -933,27 +1051,36 @@ import ApplicationServices
             // This copy belongs only to this final validation. The explicit
             // proof, not an observation hint, authorizes the retained owner.
             if let ownedEditor { current.relatedEditor = ownedEditor.owner }
+            var autocompleteEditor: AXUIElement?
             do {
                 try continuity?.validate(current, ownedEditor: ownedEditor,
                                          literalInsertion: request.kind == .insert && recipient?.layoutText != nil)
             } catch let error as NativeReceiverContinuity.Lost {
-                if afterPasteVisibility && WindowGeometry.inputDiagnosticsEnabled {
-                    continuity?.diagnosePasteVisibilityLoss(
-                        current, pid: application.processIdentifier, windowCommandScope: windowCommandScope,
-                        hasElement: element != nil, originalAddressedElement: originalAddressedElement,
-                        code: error.code)
-                }
-                guard afterPasteVisibility, error.code == .staleTarget, windowCommandScope,
-                    element == nil, !originalAddressedElement, receiverRelation == nil, self.cellEditor == nil,
-                    ownedEditor == nil, preparedPasteEditor == nil, !initial.foreground,
-                    CFEqual(window, keyboardWindow), let recipient, let mapping = recipient.localKeyboardWindow,
-                    recipient.pid == application.processIdentifier, recipient.presenter == recipient.pid,
-                    recipient.window == mapping.id, mapping.pid == recipient.pid, recipient.remoteElement == nil,
-                    recipient.remoteRoute == nil, recipient.endpoint == nil, recipient.expectedLocalFocus == nil,
-                    continuity?.resolveSharedPasteFocus(current, mapping: mapping) == true
-                else { throw error }
-                if WindowGeometry.inputDiagnosticsEnabled {
-                    diagnose(["kind": "paste_visibility_receiver_resolved", "pid": mapping.pid, "window": mapping.id])
+                if continuingLayoutInsertion, error.code == .staleTarget, let editor = initial.focus,
+                    let suggestion = current.focus,
+                    try NativeReceiverRelation.matchesAutocompleteCaret(
+                        editor: editor, focused: suggestion, window: keyboardWindow, pid: application.processIdentifier)
+                {
+                    autocompleteEditor = editor
+                } else {
+                    if afterPasteVisibility && WindowGeometry.inputDiagnosticsEnabled {
+                        continuity?.diagnosePasteVisibilityLoss(
+                            current, pid: application.processIdentifier, windowCommandScope: windowCommandScope,
+                            hasElement: element != nil, originalAddressedElement: originalAddressedElement,
+                            code: error.code)
+                    }
+                    guard afterPasteVisibility, error.code == .staleTarget, windowCommandScope,
+                        element == nil, !originalAddressedElement, receiverRelation == nil, self.cellEditor == nil,
+                        ownedEditor == nil, preparedPasteEditor == nil, !initial.foreground,
+                        CFEqual(window, keyboardWindow), let recipient, let mapping = recipient.localKeyboardWindow,
+                        recipient.pid == application.processIdentifier, recipient.presenter == recipient.pid,
+                        recipient.window == mapping.id, mapping.pid == recipient.pid, recipient.remoteElement == nil,
+                        recipient.remoteRoute == nil, recipient.endpoint == nil, recipient.expectedLocalFocus == nil,
+                        continuity?.resolveSharedPasteFocus(current, mapping: mapping) == true
+                    else { throw error }
+                    if WindowGeometry.inputDiagnosticsEnabled {
+                        diagnose(["kind": "paste_visibility_receiver_resolved", "pid": mapping.pid, "window": mapping.id])
+                    }
                 }
             }
             if let rowSelection,
@@ -973,15 +1100,23 @@ import ApplicationServices
                 throw DriverError(
                     "keyboard unit readiness changed; remaining key events were not sent", code: .inputUnavailable)
             }
-            dispatchFocus.update(current, addressed: element, relation: receiverRelation, continuity: continuity)
+            if let autocompleteEditor {
+                dispatchFocus.updateAutocomplete(editor: autocompleteEditor, window: keyboardWindow)
+                diagnose(["kind": "keyboard_autocomplete_continuation", "window": recipient?.window as Any? ?? NSNull()])
+            } else {
+                dispatchFocus.update(current, addressed: element, relation: receiverRelation, continuity: continuity)
+            }
+        }
+        @MainActor func sampleReceiverState(afterPasteVisibility: Bool = false) throws -> State {
+            var current = try self.sample()
+            try validateState(&current, afterPasteVisibility: afterPasteVisibility)
+            return current
         }
         @discardableResult
         @MainActor func validateReceiverState(afterPasteVisibility: Bool = false) throws -> State {
             try check()
             try self.checkEnabled()
-            var current = try self.sample()
-            try validateState(&current, afterPasteVisibility: afterPasteVisibility)
-            return current
+            return try sampleReceiverState(afterPasteVisibility: afterPasteVisibility)
         }
         let validateReceiver: @MainActor () async throws -> Void = {
             try validateReceiverState()
@@ -1047,6 +1182,8 @@ import ApplicationServices
                       "externalActivation": after.externalActivation, "requestedKeyDownAttempted": false,
                       "replayedKeyEvents": 0])
         }
+        var noChange = false
+        var replacementPosts: ClosedRange<TimeInterval>?
         switch request.kind {
         case .focus: throw DriverError("focus is preparation, not keyboard delivery", code: .invalidRequest)
         case .key:
@@ -1065,7 +1202,12 @@ import ApplicationServices
                 onPosted: onPosted, onCleanupUnknown: onCleanupUnknown,
                 beforeFirstKeyDown: handoffBeforeFirstKeyDown)
         case .insert:
+            let inputText = request.value!
             var started = false
+            let mayContinueLayoutInsertion =
+                canCheckAutocomplete && continuity?.hasConcreteReceiver == true
+                && cellEditor == nil && recipient?.remoteRoute == nil
+                && recipient?.remoteElement == nil && recipient?.pid == application.processIdentifier
             var continuationState: State?
             func validateInsertionSelection() throws {
                 guard let keyboardInsertion, let element,
@@ -1091,7 +1233,7 @@ import ApplicationServices
                     return try existing ?? self.sample()
                 }
                 var state = try checkedSample(continuationState)
-                do { try validateState(&state) }
+                do { try validateState(&state, continuingLayoutInsertion: started && mayContinueLayoutInsertion) }
                 catch let failure as NativeReceiverContinuity.Lost {
                     guard started, let cellEditor else { throw failure }
                     try await cellEditor.settleMovingEditor(state, failure: failure, resample: { try checkedSample() },
@@ -1107,7 +1249,7 @@ import ApplicationServices
             let resolveSavePanelPath: (@MainActor (String) throws -> NativeSavePanelPathContinuation.Proof?)?
             if let checkSavePanelPath, cellEditor == nil, receiverRelation == nil,
                 let path = try NativeSavePanelPathContinuation.capture(
-                    window: keyboardWindow, element: element, text: request.value!, state: initial, delivery: delivery)
+                    window: keyboardWindow, element: element, text: inputText, state: initial, delivery: delivery)
             {
                 resolveSavePanelPath = { posted in
                     guard !posted.isEmpty else { return nil }
@@ -1142,7 +1284,7 @@ import ApplicationServices
                 }
             } else { resolveAttachedEditor = nil }
             try await Input.preparedText(
-                request.value!, delivery: delivery, applicationPID: application.processIdentifier,
+                inputText, delivery: delivery, applicationPID: application.processIdentifier,
                 validate: {
                     let continuation:
                         (@MainActor (NativePresentedMenu.Proof) throws -> (@MainActor () async throws -> Void)?)?
@@ -1167,7 +1309,12 @@ import ApplicationServices
                     onPosted()
                 },
                 onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: handoffBeforeFirstKeyDown,
-                savePanelPath: resolveSavePanelPath, attachedEditor: resolveAttachedEditor)
+                savePanelPath: resolveSavePanelPath, attachedEditor: resolveAttachedEditor,
+                preserveCharacters: resolveSavePanelPath == nil && resolveAttachedEditor == nil && earlierMenu == nil
+                    && cellEditor == nil && receiverRelation == nil && recipient?.presentedMenu == nil
+                    && recipient?.permitsComposedCharacters(inputText, owner: application.processIdentifier) == true,
+                completionEditor: originalAddressedElement && !initial.foreground && earlierMenu == nil
+                    && receiverRelation == nil && cellEditor == nil ? element : nil)
         case .replace:
             guard let element, let replacement else {
                 throw DriverError("replacement requires an addressed editing/selection contract", code: .invalidRequest)
@@ -1216,21 +1363,29 @@ import ApplicationServices
                         }
                     }, desktopUnchanged: desktopUnchanged)
             } else { windowReceiver = nil }
-            return try await NativeReplacementUnit(element: element).deliver(
+            let trackContent = windowRead != nil && recipient?.layoutText != nil && replacement.selectionAction == .range
+            let recordPost: @MainActor () -> Void = {
+                let now = ProcessInfo.processInfo.systemUptime
+                replacementPosts = (replacementPosts?.lowerBound ?? now)...now
+            }
+            noChange = try await NativeReplacementUnit(element: element).deliver(
                 text: request.value!, selection: replacement, delivery: delivery,
                 applicationPID: application.processIdentifier,
                 check: {
                     try check()
                     try self.checkEnabled()
-                }, validateReceiver: validateReceiver, onDispatch: onDispatch, onPosted: onPosted,
+                }, sampleReceiver: { _ = try sampleReceiverState() }, onDispatch: onDispatch, onPosted: onPosted,
                 onCleanupUnknown: onCleanupUnknown, windowReceiver: windowReceiver,
-                webKitBodyWindow: originalAddressedElement && cellEditor == nil ? window : nil)
+                addressedWindow: originalAddressedElement && cellEditor == nil ? window : nil,
+                background: !initial.foreground,
+                onContentPosted: trackContent ? recordPost : nil)
         case .paste:
             var transaction: PasteboardTransaction?
             var visibility: PasteVisibilityLease?
-            var sent = false
+            var handoff: PasteboardTransaction.Handoff = .unposted
             var checkedReceiver: AXUIElement?
             var releasedAt: TimeInterval?
+            var observeEdit: (() -> Bool)?
             let receiptWindow: CGWindowID?
             if let process, let recipient, recipient.pid == process.pid, recipient.presenter == process.pid,
                 recipient.remoteElement == nil, recipient.remoteRoute == nil, recipient.presentedMenu == nil,
@@ -1238,6 +1393,21 @@ import ApplicationServices
             {
                 receiptWindow = recipient.window
             } else { receiptWindow = nil }
+            let pasteObservation: NativeTextPasteObservation?
+            if let receiptWindow, initial.localReceiverWindowID == receiptWindow, let editor = initial.focus,
+                let text = request.value
+            {
+                pasteObservation = try NativeTextPasteObservation.capture(self, receiver: editor, text: text)
+            } else { pasteObservation = nil }
+            func report(_ result: PasteboardTransaction.RestoreResult, observed: Bool, posted: Bool) {
+                let matched = NativeTextPasteObservation.observedBeforeReturn(
+                    alreadyObserved: observed, mainKeyPosted: posted, restoration: result,
+                    borrowed: NativeForegroundRestorationScope.current?.borrowingLocalWindow == true
+                ) {
+                    pasteObservation?.matchesEdit(in: checkedReceiver) == true
+                }
+                onClipboardRestore(result, matched ? pasteObservation?.change.evidence : nil, posted)
+            }
             func finishVisibility() async {
                 if let visibility, !(await visibility.stop()) { onCleanupUnknown() }
             }
@@ -1255,8 +1425,6 @@ import ApplicationServices
                     }
                 }
                 transaction = preparedTransaction
-                onPreparation("temporary clipboard payload")
-                try preparedTransaction.install(request.value!)
                 try await Input.preparedKey(
                     "super+v", delivery: delivery,
                     validate: {
@@ -1264,24 +1432,50 @@ import ApplicationServices
                         checkedReceiver = receiptWindow.flatMap { id in
                             current.localReceiverWindowID == id ? current.focus : nil
                         }
-                        try preparedTransaction.validateOwnership()
                     }, onDispatch: { checkEndpoint in
-                        try onDispatch(checkEndpoint)
-                        if !sent, let windowRead, let process, let receiptWindow {
+                        // Selection and the endpoint check can call into the
+                        // target. Verify clipboard ownership after both reads.
+                        try onDispatch {
+                            try checkEndpoint()
+                            try preparedTransaction.validateOwnership()
+                        }
+                        if handoff == .unposted, let windowRead, let process, let receiptWindow {
                             windowRead.updates.recentPaste.discard(
                                 scope: windowRead.scope, process: process, window: receiptWindow)
                         }
                     },
                     onPosted: {
-                        sent = true
+                        handoff = .modifierOnly
                         onPosted()
-                    }, onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: handoffBeforeFirstKeyDown,
-                    onReleased: { focus in
-                        releasedAt = ProcessInfo.processInfo.systemUptime
-                        // Keep the hint only when the final transport check
-                        // saw the same concrete receiver as the window check.
+                    }, onCleanupUnknown: onCleanupUnknown,
+                    beforeFirstKeyDown: {
+                        try await preparedTransaction.publishAfterHandoff(
+                            request.value!, handoff: handoffBeforeFirstKeyDown,
+                            didMutate: { onPreparation("temporary clipboard payload") })
+                    },
+                    preciseRelease: pasteObservation != nil, onMainKeyPosted: { focus in
+                        handoff = .chordStarted
+                        // The final transport check belongs to V. Record its
+                        // agreement now even if release is cancelled later.
                         if let checked = checkedReceiver, focus.map({ CFEqual($0, checked) }) != true {
                             checkedReceiver = nil
+                        }
+                    }, duringHold: { cutoff in
+                        guard let pasteObservation, let checkedReceiver,
+                            CFEqual(pasteObservation.editor, checkedReceiver) else { return }
+                        preparedTransaction.finishDuringHold(by: cutoff) {
+                            pasteObservation.observed(in: checkedReceiver)
+                        }
+                    },
+                    onReleased: {
+                        handoff = .scopedChordCompleted
+                        releasedAt = ProcessInfo.processInfo.systemUptime
+                        if let pasteObservation, let checkedReceiver, CFEqual(pasteObservation.editor, checkedReceiver)
+                        {
+                            let inspect = { pasteObservation.observed(in: checkedReceiver) }
+                            observeEdit = inspect
+                            preparedTransaction.waitForEditHint = waitForPasteEdit
+                            preparedTransaction.finishAtRelease(inspect)
                         }
                     })
                 if let windowRead, let process, let receiptWindow, let checkedReceiver, let releasedAt {
@@ -1290,18 +1484,29 @@ import ApplicationServices
                         scope: windowRead.scope, process: process, window: receiptWindow)
                 }
             } catch {
-                onClipboardRestore(await transaction?.finish(sent ? .chordStarted : .unposted) ?? .notUsed)
+                await Self.finishScopedPasteboard(transaction, handoff: handoff, report: report)
                 await finishVisibility()
                 throw error
             }
-            onClipboardRestore(await transaction?.finish(sent ? .scopedChordCompleted : .unposted) ?? .notUsed)
+            await Self.finishScopedPasteboard(
+                transaction, handoff: handoff, observeEdit: observeEdit, report: report)
             await finishVisibility()
         }
-        if request.kind == .key || request.kind == .paste, let windowRead, let recipient = delivery.processRecipient,
+        if let windowRead, let recipient,
+            NativeChromiumWindowRead.afterKeyboard(
+                request.kind, localWebEditor: recipient.expectedLocalFocus?.webArea != nil,
+                foreground: initial.foreground, noChange: noChange),
             recipient.pid == application.processIdentifier, let id = recipient.window,
             let process = target.capturedProcessIdentity, process.pid == recipient.pid {
-            windowRead.updates.record(.init(process: process, window: id), scope: windowRead.scope)
+            var input = NativeChromiumWindowRead.Input(process: process, window: id)
+            if let posted = replacementPosts,
+                let focus = recipient.expectedLocalFocus, let element, CFEqual(element, focus.element),
+                let text = request.value, !text.isEmpty
+            {
+                input.replacement = .init(editor: element, length: text.utf16.count, posted: posted)
+            }
+            windowRead.updates.record(input, scope: windowRead.scope)
         }
-        return false
+        return noChange
     }
 }

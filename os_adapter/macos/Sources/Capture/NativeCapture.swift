@@ -17,6 +17,17 @@ import ApplicationServices
         // requirement is added to pixel capture or its public result.
         let windowAttributes: [String: AXRead<CFTypeRef>]
     }
+    /// Source sampled in one binding query. Only the unit constructed from
+    /// this query borrows it. Delivery checks resolve a new scope each time.
+    struct InputScope {
+        let entry: Entry
+        let blocked: [String]
+
+        @MainActor func input() throws -> Input {
+            let mapping = try entry.screen.inputMapping(entry.mapping)
+            return Input(entry: entry, mapping: mapping, blocked: blocked)
+        }
+    }
     struct Input {
         let entry: Entry
         let mapping: WindowGeometry.WindowMapping
@@ -24,6 +35,7 @@ import ApplicationServices
     }
     private let directory: NativeDirectory
     private let sharing: WindowSharing
+    private let ocr = CaptureOCR.Reader()
     private var entries = [String: Entry]()
     private var order = [String]()
     private var retainedReferences = Set<String>()
@@ -43,6 +55,20 @@ import ApplicationServices
         self.sharing = sharing
     }
 
+    /// Install the identity and its retention pins together at publication.
+    func register(_ entry: Entry, id: String, retainedCaptures: Set<String>?) {
+        entries[id] = entry
+        order.append(id)
+        if let retainedCaptures {
+            // Only already-issued native references can hold mappings alive.
+            // An empty current delivery set explicitly releases earlier pins.
+            retainedReferences = retainedCaptures.intersection(entries.keys)
+        }
+        let retired = Self.retirements(order, retaining: retainedReferences)
+        order.removeAll { retired.contains($0) }
+        for id in retired { entries.removeValue(forKey: id) }
+    }
+
     func retained(_ id: String) throws -> Entry {
         guard let entry = entries[id] else {
             throw DriverError("image coordinate mapping expired; capture this window again", code: .snapshotExpired)
@@ -50,7 +76,7 @@ import ApplicationServices
         return entry
     }
 
-    private func bindingScope(_ binding: [String: Any]) throws -> (entry: Entry, blocked: [String]) {
+    private func bindingScope(_ binding: [String: Any]) throws -> InputScope {
         let entry = try retained(string(binding["capture"], label: "capture"))
         guard NSDictionary(dictionary: entry.binding).isEqual(to: binding) else {
             throw DriverError("capture belongs to another input binding", code: .staleTarget)
@@ -60,26 +86,25 @@ import ApplicationServices
             root: string(binding["rootWindow"], label: "rootWindow"),
             surface: string(binding["surface"], label: "surface"))
         try directory.validateWindow(entry.surface)
-        return (entry, current.blocked)
+        return InputScope(entry: entry, blocked: current.blocked)
     }
 
     /// Scope checks do not adopt new geometry for an already-started gesture.
-    func inputScope(_ binding: [String: Any], continuingDrag: Bool = false) throws -> (entry: Entry, blocked: [String]) {
+    func inputScope(_ binding: [String: Any], continuingDrag: Bool = false) throws -> InputScope {
         let current = try bindingScope(binding)
         try current.entry.screen.validateInputScope(continuingDrag: continuingDrag)
         return current
     }
 
     func input(_ binding: [String: Any]) throws -> Input {
-        let current = try bindingScope(binding)
-        let mapping = try current.entry.screen.inputMapping(current.entry.mapping)
-        return Input(entry: current.entry, mapping: mapping, blocked: current.blocked)
+        try bindingScope(binding).input()
     }
 
     func capture(
         binding: [String: Any], maxDimension: Int, retainedCaptures: Set<String>? = nil,
-        visualText: Bool = false,
-        confirmRetainedWindow: Bool = false, checkDelivery: @MainActor () throws -> Void
+        visualText: Bool = false, visualTextConfidence: Bool = false,
+        confirmRetainedWindow: Bool = false, catalogue: WindowCataloguePreparation? = nil,
+        checkDelivery: @MainActor () throws -> Void
     ) async throws -> [String: Any] {
         let instance = try string(binding["instance"], label: "instance")
         let root = try string(binding["rootWindow"], label: "rootWindow")
@@ -91,7 +116,9 @@ import ApplicationServices
         let screen = WindowCapture(sharing: sharing)
         let native = selected.native
         let mapping: WindowGeometry.WindowMapping?
+        var prepared: MediaWindow?
         if let native {
+            let earlier = try await catalogue?.take(process: native.process, window: native.mapping.id)
             // Refresh geometry for this new image only. Earlier captures keep
             // their own mapping, and are never repaired by this observation.
             guard let info = WindowServerInfo.window(native.mapping.id),
@@ -103,6 +130,15 @@ import ApplicationServices
                 id: native.mapping.id, pid: native.process.pid, frame: frame,
                 title: info[kCGWindowName as String] as? String, width: Int(frame.width.rounded(.up)),
                 height: Int(frame.height.rounded(.up)))
+            if let earlier, earlier.matchesCurrentWindow(info, owner: native.process.pid, frame: frame) {
+                prepared = earlier
+            }
+            if catalogue != nil, RequestDiagnostics.metrics != nil {
+                diagnose([
+                    "kind": "window_catalogue_preparation", "received": earlier != nil,
+                    "used": prepared != nil, "window": native.mapping.id,
+                ])
+            }
         } else {
             mapping = nil
         }
@@ -116,7 +152,7 @@ import ApplicationServices
         let declaredWindowID = confirmRetainedWindow ? nil : selected.declaredCaptureWindowID
         let captured = try await screen.captureWindow(
             native?.application ?? selected.owner, target: selected.element, nativeTarget: mapping,
-            maxDimension: maxDimension, declaredWindowID: declaredWindowID,
+            maxDimension: maxDimension, declaredWindowID: declaredWindowID, preparedWindow: prepared,
             validateWindowScope: validateWindowScope,
             validateDelivery: { window, validateOriginalWindow in
                 // Validate the exact window and operation while the sharing
@@ -134,27 +170,19 @@ import ApplicationServices
             })
         var imageBinding = binding
         imageBinding["capture"] = captured.image.id
-        entries[captured.image.id] = Entry(
-            binding: imageBinding, surface: selected, screen: screen, mapping: captured.window,
-            windowAttributes: attributes)
+        let entry = Entry(binding: imageBinding, surface: selected, screen: screen, mapping: captured.window,
+                          windowAttributes: attributes)
+        register(entry, id: captured.image.id, retainedCaptures: retainedCaptures)
         // Start observing this addressed document when its image is bound. A
         // natural crossing between observation and the first gesture can then
         // qualify the drag without an earlier SDK click.
         NativeWindowTrackingRegion.shared.observeDocument(native?.application ?? selected.owner, window: captured.window)
-        order.append(captured.image.id)
-        if let retainedCaptures {
-            // Only already-issued native references can hold mappings alive.
-            // An empty current delivery set explicitly releases earlier pins.
-            retainedReferences = retainedCaptures.intersection(entries.keys)
-        }
-        let retired = Self.retirements(order, retaining: retainedReferences)
-        order.removeAll { retired.contains($0) }
-        for id in retired { entries.removeValue(forKey: id) }
         var image = captured.image.protocolValue(kind: .window, scope: scope)
         if visualText {
-            image["visualText"] = await CaptureOCR.read(
-                base64: captured.image.png, width: captured.image.width, height: captured.image.height)
-            try RequestDiagnostics.checkCancellation()
+            image["visualText"] = try await ocr.read(
+                instance: instance, root: root, scope: scope, windowID: captured.window.id, frame: captured.window.frame,
+                base64: captured.image.png, width: captured.image.width, height: captured.image.height,
+                includeConfidence: visualTextConfidence)
         }
         let frame = captured.window.frame
         var result: [String: Any] = [

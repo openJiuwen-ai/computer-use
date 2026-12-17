@@ -67,12 +67,15 @@ extension SCStream: WindowSharingStream {}
         var picker: PickerStream?
     }
     private var windows: [CGWindowID: Entry] = [:]
+    private let starts = ScreenCaptureReply.Starts()
+    var windowCleanupConfirmed: Bool { starts.isEmpty && windows.isEmpty }
     private var pendingMediaClaims = [String: CaptureClaim]()
     var startedWindowIDs: Set<CGWindowID> {
         if CaptureServiceChannel.isAvailable { return CaptureServiceChannel.shared.startedWindowIDs }
         return Set(windows.compactMap { $0.value.started ? $0.key : nil })
     }
     private var pasteVisibility: PasteVisibilityLease?
+    private(set) var recentVisibility = RecentVisibility()
     private let queue = DispatchQueue(label: "computer-use.sharing-frames")
     private var stoppedByUser = false
     private var closing = false
@@ -421,11 +424,46 @@ extension SCStream: WindowSharingStream {}
         try await start(stream, in: window.windowID, owner: owner)
     }
 
-    /// Optional preparation for an already selected local paste receiver.
+    /// A renderer can defer occlusion for a second after a target-only
+    /// stream ends. The transition hint covers that delay and the notification
+    /// lag. It is never evidence of current visibility or input ownership.
+    struct RecentVisibility {
+        private let lifetime = Duration.seconds(2)
+        private var ends = [CGWindowID: (owner: NativeProcessIdentity, at: ContinuousClock.Instant)]()
+
+        mutating func stopped(
+            _ window: CGWindowID, owner: NativeProcessIdentity, at now: ContinuousClock.Instant = .now
+        ) {
+            ends = ends.filter { $0.value.at.duration(to: now) < lifetime }
+            ends[window] = (owner, now)
+        }
+
+        func owner(_ window: CGWindowID, at now: ContinuousClock.Instant = .now) -> NativeProcessIdentity? {
+            guard let last = ends[window], last.at <= now, last.at.duration(to: now) < lifetime else { return nil }
+            return last.owner
+        }
+    }
+
+    enum VisibilityPurpose {
+        case paste, read(String), editor(String), wheel(String), drag(String)
+
+        var diagnostic: (prefix: String, operation: String)? {
+            switch self {
+            case .paste: return nil
+            case .read(let operation): return ("read", operation)
+            case .editor(let operation): return ("editor", operation)
+            case .wheel(let operation): return ("wheel", operation)
+            case .drag(let operation): return ("drag", operation)
+            }
+        }
+    }
+
+    /// One short lease for an already selected, fully covered original window.
     /// Picker grants deliberately permit only their originally selected filter.
-    func preparePasteVisibility(
-        _ mapping: WindowGeometry.WindowMapping, owner: NSRunningApplication, readOperation: String? = nil,
-        requiresVisibility: (TimeInterval) throws -> Bool = { _ in true }, onUnconfirmedStop: (PasteVisibilityLease) -> Void
+    func prepareWindowVisibility(
+        _ mapping: WindowGeometry.WindowMapping, owner: NSRunningApplication, purpose: VisibilityPurpose,
+        requiresVisibility: (TimeInterval) throws -> Bool = { _ in true },
+        onStart: @escaping @MainActor () -> Void = {}, onUnconfirmedStop: (PasteVisibilityLease) -> Void
     ) async throws -> PasteVisibilityLease? {
         try RequestDiagnostics.checkCancellation()
         guard !pickerOnly, !closing, !stoppedByUser, pasteVisibility == nil,
@@ -440,9 +478,9 @@ extension SCStream: WindowSharingStream {}
         let report: @MainActor (String, NSError?) -> Void = { kind, error in
             var fields: [String: Any] = ["kind": kind, "window": mapping.id, "pid": identity.pid,
                                          "monotonicNs": clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)]
-            if let readOperation {
-                fields["kind"] = "read" + kind.dropFirst("paste".count)
-                fields["operation"] = readOperation
+            if let diagnostic = purpose.diagnostic {
+                fields["kind"] = diagnostic.prefix + kind.dropFirst("paste".count)
+                fields["operation"] = diagnostic.operation
             }
             if let error {
                 fields["domain"] = error.domain
@@ -451,7 +489,9 @@ extension SCStream: WindowSharingStream {}
             diagnose(fields)
         }
         let lease = PasteVisibilityLease(onEvent: report) { [weak self] ended in
-            if self?.pasteVisibility === ended { self?.pasteVisibility = nil }
+            guard let self, self.pasteVisibility === ended else { return }
+            self.pasteVisibility = nil
+            if ended.didStart { self.recentVisibility.stopped(mapping.id, owner: identity) }
         }
         pasteVisibility = lease
         let stopped: @MainActor @Sendable (Error) async -> Void = { [weak self, weak lease] error in
@@ -459,11 +499,16 @@ extension SCStream: WindowSharingStream {}
             lease.streamEnded(error)
             if Self.isUserStop(error as NSError) { await self.suspendForUserStop() }
         }
-        lease.begin { [queue] in
+        let onChange: @MainActor @Sendable () -> Void = { [weak lease] in lease?.stateChanged() }
+        lease.begin(onStart: onStart, stopped: stopped) { [queue] in
             if CaptureServiceChannel.isAvailable {
-                return try await RemotePasteVisibilityStream.source(mapping, owner: identity, deadline: deadline, stopped: stopped)
+                return try await RemotePasteVisibilityStream.source(
+                    mapping, owner: identity, deadline: deadline, onChange: onChange, stopped: stopped)
             }
-            return try await PasteVisibilityCapture.source(mapping, owner: identity, deadline: deadline, queue: queue) { error in
+            return try await PasteVisibilityCapture.source(
+                mapping, owner: identity, deadline: deadline, queue: queue,
+                onReady: { Task { @MainActor in onChange() } }
+            ) { error in
                 Task { await stopped(error) }
             }
         }
@@ -522,7 +567,9 @@ extension SCStream: WindowSharingStream {}
         do {
             let metric = RequestDiagnostics.metrics?.start(.sharingStreamStart)
             defer { metric?.end() }
-            try await ScreenCaptureReply.start(stream)
+            try await starts.start(stream, onLateFailure: { [weak self] failure in
+                if Self.isUserStop(failure) { await self?.suspendForUserStop() }
+            })
         } catch {
             let recoverable = WindowCaptureRetry.permits(error, originalWindowKnown: true)
             if windows[id]?.stream === stream {
@@ -580,6 +627,7 @@ extension SCStream: WindowSharingStream {}
         for claim in pendingMediaClaims.values { claim.expiry?.cancel() }
         pendingMediaClaims.removeAll()
         await drain(from: .host)
+        _ = await starts.finish()
         if CaptureServiceChannel.isAvailable { await CaptureServiceChannel.shared.closeSession() }
     }
 
@@ -686,7 +734,11 @@ extension SCStream: WindowSharingStream {}
     }
 
     func streamStopped(_ stream: any WindowSharingStream, with error: Error) async {
-        guard let (id, entry) = windows.first(where: { $0.value.stream === stream }) else { return }
+        let owned = starts.ended(stream)
+        guard let (id, entry) = windows.first(where: { $0.value.stream === stream }) else {
+            if owned, Self.isUserStop(error as NSError) { await suspendForUserStop() }
+            return
+        }
         removeWindow(id)
         let nsError = error as NSError
         let userStopped = Self.isUserStop(nsError)

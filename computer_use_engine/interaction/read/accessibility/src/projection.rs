@@ -159,10 +159,13 @@ pub(crate) struct CompressionEvidence {
     pub(crate) provider_wrappers: HashSet<NodeId>,
     pub(crate) unlabelled_groups: HashSet<NodeId>,
     pub(crate) complete_children: HashMap<NodeId, Vec<NodeId>>,
+    pub(crate) selection_containers: HashMap<NodeId, NodeId>,
     pub(crate) incomplete_children: HashSet<NodeId>,
     pub(crate) concrete_inputs: HashSet<NodeId>,
     pub(crate) semantic_regions: HashSet<NodeId>,
     pub(crate) contested_sources: HashSet<NodeId>,
+    pub(crate) unobserved_parents: HashSet<NodeId>,
+    pub(crate) static_titles: HashSet<NodeId>,
     pub(crate) incomplete_content: HashSet<NodeId>,
     pub(crate) splice_conflicts: HashSet<NodeId>,
     pub(crate) control_value_lines: HashSet<NodeId>,
@@ -427,7 +430,7 @@ impl Projection {
         self.run_rule("deduplicate_row_captions", |projection| projection.deduplicate_row_captions(evidence))?;
         self.run_rule("deduplicate_derived_container_captions", |projection| projection.deduplicate_derived_captions(evidence))?;
         self.run_rule("fold_native_caption_components", |projection| projection.fold_native_caption_components(evidence))?;
-        self.run_rule("merge_owned_passive_content", |projection| projection.merge_owned_passive_content(evidence))?;
+        self.run_rule("merge_owned_passive_content", |projection| projection.merge_owned_passive_content(evidence, geometry))?;
         self.run_rule("finalize_sources", Self::finalize_sources)?;
         self.lifecycle_scope("validate_projection", |projection| projection.validate())
     }

@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use crate::geometry::Geometry;
+
 use super::{
     field, rules, truthy, value_lines::covered_value_lines, CompressionEvidence, NodeId, Projection,
     ProjectionError, ProjectionNode, Result, TextSource, Value,
@@ -13,7 +15,28 @@ fn text_part(part: &TextSource) -> &str {
     part.text.as_str().expect("validated caption part")
 }
 
+fn record_owner(node: &ProjectionNode) -> bool {
+    let role = rules::role(node);
+    matches!(role, "headerItem" | "cell")
+        || role == "row" && matches!(node.field("subrole").and_then(Value::as_str), Some("tree_item" | "list_item"))
+        || ["rowRange", "columnRange"].iter().all(|key| {
+            node.field(key).and_then(|range| range.get("length")).and_then(Value::as_i64) == Some(1)
+        })
+}
+
 impl Projection {
+    /// For a record only its own, fully repeated static title can fold.
+    /// Never infer an entire row's contents from its children.
+    fn record_title(
+        &self, owner: &ProjectionNode, label: &ProjectionNode, evidence: &CompressionEvidence, geometry: &Geometry,
+    ) -> bool {
+        evidence.static_titles.contains(&label.id) && label.parent == Some(owner.id)
+            && evidence.complete_children.get(&label.id).is_some_and(Vec::is_empty)
+            && geometry.get(&owner.id).zip(geometry.get(&label.id)).is_some_and(|(outer, inner)| outer.contains_caption(inner))
+            && self.complete_caption(label, "name", evidence)
+                .is_some_and(|name| self.complete_caption(owner, "name", evidence) == Some(name))
+    }
+
     fn original_path(
         &self, owner: &ProjectionNode, root: NodeId, evidence: &CompressionEvidence,
     ) -> Result<bool> {
@@ -100,6 +123,7 @@ impl Projection {
                         || self.keep(root)
                         || rules::display_boundaries(node, evidence, self.options.focused, false)? != 0
                         || !rules::same_blocking(node, owner) || !self.original_path(owner, root, evidence)?
+                        || node.field("itemStatus").is_some_and(|status| owner.field("itemStatus") != Some(status))
                         || rules::incomplete(node)?
                         || rules::truth(node, "valueIsNumber") || rules::truth(node, "incompleteLabelRelation")
                         || node.field("labelTargets").and_then(Value::as_seq).is_some_and(|targets| {
@@ -144,7 +168,9 @@ impl Projection {
         (whole, represented)
     }
 
-    pub(crate) fn merge_owned_passive_content(&mut self, evidence: &CompressionEvidence) -> Result<()> {
+    pub(crate) fn merge_owned_passive_content(
+        &mut self, evidence: &CompressionEvidence, geometry: &Geometry,
+    ) -> Result<()> {
         if !self.options.compact || !self.options.native_facts || self.options.subtree.is_some() {
             return Ok(());
         }
@@ -155,8 +181,10 @@ impl Projection {
         while let Some(id) = pending.pop() {
             let owner = self.display_node(id)?;
             pending.extend(owner.children.iter().rev().copied());
-            if self.folded_into.iter().any(|(source, _)| *source == id) || !rules::ordinary_control(owner)
-                || owner.children.is_empty() || matches!(rules::role(owner), "row" | "cell")
+            if owner.children.is_empty() { continue; }
+            let record = record_owner(owner);
+            if !record && (!rules::ordinary_control(owner) || rules::role(owner) == "row")
+                || self.folded_into.iter().any(|(source, _)| *source == id)
                 || rules::incomplete(owner)? || evidence.incomplete_content.contains(&id)
             {
                 continue;
@@ -165,6 +193,14 @@ impl Projection {
             let mut ordered = Vec::new();
             let mut seen = HashSet::new();
             for &child in &owner.children {
+                let member = self.display_node(child)?;
+                let status_title = owner.field("itemStatus").is_some() && rules::role(member) == "staticText";
+                if (record || status_title) && (member.field("itemStatus") != owner.field("itemStatus")
+                    || !self.record_title(owner, member, evidence, geometry))
+                {
+                    candidates.push((child, None));
+                    continue;
+                }
                 let mut nodes = Vec::new();
                 let branch = self.branch_caption(owner, child, evidence, &visual_labels, &mut nodes)?;
                 if let Some(parts) = branch {

@@ -139,7 +139,7 @@ def test_agent_keeps_distinct_tree_baselines_and_diffs(model_server, tmp_path):
     after_new_tree, after_duplicate = (json.dumps(request["messages"]) for request in server.requests[3:5])
     assert "Initial title" in after_new_tree and "Other baseline title" in after_new_tree
     assert after_duplicate.count("Initial title") == 1
-    assert "An identical full tree is retained" in after_duplicate
+    assert "An identical full tree appeared" in after_duplicate
     for evidence in ("Other baseline title", "Edited title", "Other window title", "Printed evidence", "Action #1"):
         assert evidence in after_duplicate
     assert next(data for kind, data in events if kind == "tool_result")["result"]["content"][0]["text"] == original

@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #[test]
-fn whole_document_deduplicates_detail_payloads_and_keeps_scope_local_refresh() {
+fn rendered_parts_keep_details_and_scope_local_refresh() {
     let detail = RenderedSnapshot {
         detail_supplement: Some("Details\r\nRaw 東京 😀".to_owned()),
         details: "Complete details".to_owned(),
@@ -16,17 +16,6 @@ fn whole_document_deduplicates_detail_payloads_and_keeps_scope_local_refresh() {
         parts: vec![RenderedPart::Text("Changed\u{2028}line".to_owned())],
         ..Default::default()
     };
-    let parts = [
-        DocumentPart::Text { text: "Heading\nTree: unchanged\n".to_owned(), full_heading: None, detail_hint: false },
-        DocumentPart::Tree { snapshot: 0, indent: 1, details: true },
-        DocumentPart::Text { text: "\n".to_owned(), full_heading: None, detail_hint: false },
-        DocumentPart::Tree { snapshot: 0, indent: 0, details: true },
-        DocumentPart::Text { text: "\n".to_owned(), full_heading: None, detail_hint: false },
-        DocumentPart::Tree { snapshot: 1, indent: 0, details: false },
-        DocumentPart::Text { text: "\n".to_owned(), full_heading: None, detail_hint: false },
-        DocumentPart::Tree { snapshot: 2, indent: 1, details: false },
-    ];
-    let snapshots = [detail, fresh, changed];
     let delta = || TreeDelta::new(Vec::new(), Vec::new(), HashSet::new(), HashSet::new());
     let plan = DeltaPlan {
         mode: Mode::Unchanged,
@@ -35,24 +24,20 @@ fn whole_document_deduplicates_detail_payloads_and_keeps_scope_local_refresh() {
         retained: HashSet::new(),
         reason: Reason::ComparedNativeScopes,
     };
-    assert_eq!(
-        document(&parts, &snapshots, None).unwrap(),
-        concat!(
-            "Directory\n\nPayload\n\nHeading\nTree: unchanged\n",
-            "\tDetails\n\tRaw 東京 😀\nDetails\r\nRaw 東京 😀\nFresh\n\tChanged\n\tline",
-        )
-    );
-    assert_eq!(
-        document(&parts, &snapshots, Some(&plan)).unwrap(),
-        concat!(
-            "Heading\nTree: diff\n\tDetails\n\tRaw 東京 😀\nDetails\r\nRaw 東京 😀\n",
-            "Full tree for this scope:\nFresh\nPresentation refresh for this scope:\n\tChanged\n\tline",
-        )
-    );
+    for mode in [None, Some(&plan)] {
+        assert_eq!(tree_part(&detail, 1, true, mode, 0).0, "\tDetails\n\tRaw 東京 😀");
+        assert_eq!(tree_part(&detail, 0, true, mode, 1).0, "Details\r\nRaw 東京 😀");
+    }
+    assert_eq!(tree_part(&fresh, 0, false, None, 2).0, "Fresh");
+    assert_eq!(tree_part(&changed, 1, false, None, 3).0, "\tChanged\n\tline");
+    assert_eq!(tree_part(&fresh, 0, false, Some(&plan), 2).0, "Full tree for this scope:\nFresh");
+    let (body, refreshed) = tree_part(&changed, 1, false, Some(&plan), 3);
+    assert!(refreshed);
+    assert_eq!(body, "Presentation refresh for this scope:\n\tChanged\n\tline");
 }
 
 #[test]
-fn whole_document_diff_keeps_section_layout_context_hints_and_refresh() {
+fn tree_diff_keeps_section_layout_context_hints_and_refresh() {
     let layout = |subgroup: &str| vec![("group".to_owned(), "Group 東京".to_owned()), ("subgroup".to_owned(), subgroup.to_owned())];
     let nodes = vec![
         RenderedNode {
@@ -88,7 +73,6 @@ fn whole_document_diff_keeps_section_layout_context_hints_and_refresh() {
             }),
         ], ..Default::default()
     };
-    let parts = [DocumentPart::Tree { snapshot: 0, indent: 0, details: false }];
     let delta = TreeDelta::new(
         vec![("1".to_owned(), Change::Added)],
         ["x", "b", "y", "a", "b"].into_iter().map(str::to_owned).collect(),
@@ -100,10 +84,13 @@ fn whole_document_diff_keeps_section_layout_context_hints_and_refresh() {
         not_observed: HashSet::from(["b".to_owned()]), retained: HashSet::from(["a".to_owned()]),
         reason: Reason::ComparedNativeScopes,
     };
+    let (body, refreshed) = tree_part(&snapshot, 0, false, Some(&plan), 0);
+    assert!(refreshed);
     assert_eq!(
-        document(&parts, &[snapshot], Some(&plan)).unwrap(),
+        body,
         concat!(
-            "Header 文\nTree: diff\nprefix\nRemoved element IDs: x, y\nNot observed in this read: b, a, b\n",
+            "Header 文\nprefix\nNo longer individually displayed: a\n",
+            "Removed element IDs: x, y\nNot observed in this read: b, b\n",
             "Group 東京\nFirst\n+One\nchanged payload\nSecond\n Two\nElement 2: Omitted: captured 😀\n",
             " Three\nexpanded context payload\ncontinuation\u{2028}text\nsuffix\n~Five",
         )
@@ -142,7 +129,12 @@ fn nested_modal_windows_and_value_labels_retain_their_own_scope() {
 fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
     let scope = Value::Seq(vec![Value::Seq(vec![v("1"), v("related")])]);
     let original = RenderedSection {
-            frame_hint: None,
+        shared: Vec::new(),
+        selection_literals: Vec::new(),
+        alignment_keys: Default::default(),
+        record_fields: Vec::new(),
+        local_status: Vec::new(),
+        frame_hint: None,
         text: "Body\n".to_owned(),
         nodes: vec![RenderedNode {
             reference: "2".to_owned(),
@@ -154,6 +146,8 @@ fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
             related: vec!["1".to_owned()],
             partial: true,
             layout: vec![("heading".to_owned(), "Group\rleaf".to_owned())],
+            omitted_action_keys: None,
+            enablement: Default::default(),
         }],
         prefix: "Prefix\r".to_owned(),
         suffix: "Suffix".to_owned(),
@@ -212,6 +206,6 @@ fn named_actions_keep_field_and_availability_on_their_owner() {
     let ids = [("0".to_owned(), NodeId(0))].into_iter().collect();
     let projection = Projection::prepare(raw, &ids, Default::default()).unwrap();
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, captured_details: true, ..Default::default() }).unwrap();
-    let lines = atom_lines(&atoms.atoms[&NodeId(0)], &AtomStyle::default(), &atoms).unwrap();
+    let lines = atom_lines(&atoms.atoms[&NodeId(0)], &AtomStyle::default(), &atoms, None).unwrap();
     assert!(lines[0].contains("Apply (name), Apply (unavailable) (value)"), "{lines:?}");
 }

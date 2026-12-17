@@ -12,7 +12,7 @@ import XCTest
         let intent = try NativeIntent(["kind": "click", "parameters": [:]], mode: "write")
         let operation = NativeOperation(timeoutMs: 1000, writable: true, intent: intent, target: target,
                                         clickContract: "v3", actionIntentOffers: true, release: {}, cancelActive: {})
-        let scope = NativeInputQueryScope(binding: (target, [], "button"),
+        let scope = NativeInputQueryScope(binding: .init(wire: target, blocked: [], node: "button"),
                                           selection: NativeSelectionBasis(access: NativeApplicationAccess()), scope: "document")
         let declarations = NativePrimitiveDeclarations(previous: [], op: operation, query: scope,
                                                         within: [], actuator: nil, receiver: nil, basis: [])
@@ -129,7 +129,7 @@ import XCTest
                 try $0()
             }, beforeDispatch: {}, checkHeldCapturedDrag: {})
             let ctx = NativeRouteContext(command: command, operation: op,
-                                         resolved: .init(contract: contract, binding: (target, [], "button")),
+                                         resolved: .init(contract: contract, binding: .init(wire: target, blocked: [], node: "button")),
                                          boundary: boundary, receipt: receipt, access: access)
             do {
                 guard case .dispatch(let dispatch) = try NativeObjectActionPipeline.select(ctx, name: action, description: nil)
@@ -243,7 +243,7 @@ import XCTest
                     plan, boundary: .init(checkConditions: {}, checkSelection: {}, markDispatchCheckingReceiver: { try $0() },
                                           beforeDispatch: {}, checkHeldCapturedDrag: {}),
                     receipt: NativeExecutionReceipt(target: target, onEffect: {}), evidence: .init(target: target),
-                    objects: objects, clickRead: (scope: "document", updates: updates),
+                    objects: objects, clickRead: .init(scope: "document", updates: updates),
                     retainedWindowReadInput: { surface in
                         XCTAssertEqual(surface, "document")
                         return scenario.retained ? input : nil
@@ -274,6 +274,7 @@ import XCTest
             (kAXPressAction, false, false, true, true),
             (kAXPressAction, true, false, false, false),
             (kAXShowMenuAction, true, false, true, false),
+            (kAXShowMenuAction, false, false, true, false),
         ]
         for scenario in scenarios {
             let scope = Scope(input: scenario.retained ? original : nil)
@@ -290,6 +291,15 @@ import XCTest
                 renderer = "dialog"
                 XCTAssertEqual(fullRead("document", window: 6819), "base")
             }
+            var presentationProbes = 0
+            if !scenario.standard {
+                objects.role = kAXMenuItemRole
+                objects.buttonMenu = {
+                    XCTAssertEqual(renderer, "base")
+                    presentationProbes += 1
+                    return nil
+                }
+            }
             let access = NativeControlAccess(
                 scopes: scope, units: base.units, captures: base.captures, desktop: base.desktop,
                 objects: objects, accessibilityActivation: base.accessibilityActivation,
@@ -305,7 +315,7 @@ import XCTest
             let contract = NativePrimitiveContract(id: "action", node: "button", within: [], actuator: nil,
                                                    receiver: nil, basis: [], unit: .action(scenario.action, nil))
             let context = NativeRouteContext(command: command, operation: operation,
-                resolved: .init(contract: contract, binding: (target, [], "button")),
+                resolved: .init(contract: contract, binding: .init(wire: target, blocked: [], node: "button")),
                 boundary: .init(checkConditions: {}, checkSelection: {}, markDispatchCheckingReceiver: { try $0() },
                                 beforeDispatch: {}, checkHeldCapturedDrag: {}),
                 receipt: NativeExecutionReceipt(target: target, onEffect: {}), access: access)
@@ -320,6 +330,7 @@ import XCTest
                 XCTAssertTrue(scenario.fails)
             }
             XCTAssertEqual(objects.calls, 1)
+            XCTAssertEqual(presentationProbes, !scenario.standard && scenario.action == kAXPressAction ? 1 : 0)
             XCTAssertEqual(fullRead("sibling", window: 6819), "base")
             XCTAssertEqual(fullRead("document", window: 6820), "base")
             XCTAssertEqual(fullRead("document", window: 6819), scenario.publishes ? "dialog" : "base")
@@ -415,27 +426,82 @@ import XCTest
             if samples > 1 { throw DriverError("original popup was replaced", code: .staleTarget) }
             return []
         }
-        let sample = try XCTUnwrap(offer.popupScope(command, resolved: .init(contract: contract,
-            binding: (binding, [], "choice")), intent: intent, scopes: scopes))
+        let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
+                                      cancelForSharingStop: {})
+        let base = runtime.controlAccess
+        scopes.original = binding
+        let objects = Objects(action: kAXPressAction, standard: false, fails: false) {}
+        objects.retainReferences = true
+        let access = NativeControlAccess(scopes: scopes, units: base.units, captures: base.captures,
+            desktop: base.desktop, objects: objects, accessibilityActivation: base.accessibilityActivation,
+            sharing: base.sharing, contracts: OfferedClick(contract), drags: base.drags, recordEffect: {})
+        let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: binding,
+                                 clickContract: "v3", release: {}, cancelActive: {})
+        defer { _ = op.finish() }
+        let resolved = try ResolveNativeTargetPass.run(command, op: op, access: access)
+        let receipt = NativeExecutionReceipt(target: binding, onEffect: {})
+        let boundary = try NativeUnitBoundary.make(command, op: op, resolved: resolved, receipt: receipt, access: access)
         XCTAssertEqual(samples, 0)
-        XCTAssertTrue(try sample().isEmpty)
-        XCTAssertThrowsError(try sample()) { XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget) }
+        try CheckNativeWriteBoundaryPass.run(boundary)
+        XCTAssertEqual(samples, 1)
+        XCTAssertThrowsError(try boundary.beforeDispatch()) {
+            XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
+        }
+        XCTAssertEqual(scopes.membershipReads, [false])
+        XCTAssertEqual(receipt.dispatch, "notDispatched")
         contract = NativePrimitiveContract(id: "action", node: "choice", within: [], actuator: nil, receiver: nil,
                                            basis: [], unit: .action(kAXPressAction, nil))
         XCTAssertThrowsError(try offer.popupScope(command, resolved: .init(contract: contract,
-            binding: (binding, [], "choice")), intent: intent, scopes: scopes))
+            binding: .init(wire: binding, blocked: [], node: "choice")), intent: intent, scopes: scopes))
         XCTAssertEqual(samples, 2)
+    }
+
+    func testHeldDragQueriesOnlyTheOriginalElementOrImageScope() async throws {
+        let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
+                                      cancelForSharingStop: {})
+        let base = runtime.controlAccess
+        for image in [true, false] {
+            let target = try NativeTarget([
+                "session": "session", "instance": "app", "rootWindow": "window", "surface": "document",
+                "node": image ? NSNull() as Any : "element", "capture": image ? "expired" : NSNull() as Any
+            ]).wire
+            var parameters: [String: Any] = ["gestureId": UUID().uuidString, "timeoutMs": 5000]
+            if image { parameters["x"] = 15; parameters["y"] = 22 }
+            let intent = try NativeIntent(["kind": "drag_begin", "parameters": parameters], mode: "write")
+            let op = NativeOperation(timeoutMs: 1000, writable: true, intent: intent, target: target,
+                                     release: {}, cancelActive: {})
+            let scopes = Scope(input: nil)
+            scopes.original = target
+            scopes.blockedWindows = image ? [] : ["modal"]
+            let access = NativeControlAccess(
+                scopes: scopes, units: base.units, captures: base.captures, desktop: base.desktop, objects: base.objects,
+                accessibilityActivation: base.accessibilityActivation, sharing: base.sharing, contracts: base.contracts,
+                drags: base.drags, recordEffect: { XCTFail("unavailable source must not send a press") })
+            let receipt = NativeExecutionReceipt(target: target, onEffect: {})
+            do {
+                try await NativeAppDragUnit.run(op, target: target, receipt: receipt, access: access)
+                XCTFail("expected the missing image or the blocked element to fail")
+            } catch {
+                XCTAssertEqual((error as? DriverError)?.code, image ? .snapshotExpired : .blockedByModal)
+            }
+            XCTAssertEqual(scopes.inputBindingReads, image ? 0 : 1)
+            XCTAssertEqual(scopes.membershipReads, image ? [] : [true])
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+        }
     }
 
     private enum Failure: Error { case perform }
 
     private final class Scope: NativeScopeAccess {
+        func heldDragBoundary(_ scope: NativeDragSession.Scope) -> (@MainActor () throws -> Void)? { nil }
         func globalClickTarget(_ raw: Any) throws -> NativeGlobalClickTarget { throw DriverError("unexpected global click") }
         let input: NativeChromiumWindowRead.Input?
         var original: [String: Any]?
         var activity: (any NativeApplicationContextInput)?
         var blockedWindows: [String] = []
         private(set) var inputBindingReads = 0
+        private(set) var membershipReads = [Bool]()
+        private(set) var addressedReads = [Bool]()
         private(set) var foregroundScopeReads = 0
         func retainedForegroundSource(_ binding: [String: Any]) -> (application: NSRunningApplication, element: AXUIElement?)? {
             foregroundScopeReads += 1
@@ -459,13 +525,20 @@ import XCTest
             return input
         }
 
+        var keyboardWindow: AXUIElement?
         func inputBinding(_ raw: Any?, input: Bool, addressedAction: Bool) throws
-            -> (wire: [String: Any], blocked: [String], node: String?)
+            -> NativeInputBinding
         {
             guard let original, let target = raw as? [String: Any], NSDictionary(dictionary: original).isEqual(to: target)
             else { throw Failure.perform }
             inputBindingReads += 1
-            return (original, blockedWindows, original["node"] as? String)
+            membershipReads.append(input)
+            addressedReads.append(addressedAction)
+            if let keyboardWindow {
+                return .init(.init(wire: original, application: .current, window: keyboardWindow, menuRoot: nil,
+                                   blocked: blockedWindows))
+            }
+            return .init(wire: original, blocked: blockedWindows, node: original["node"] as? String)
         }
         func checkContainment(_ binding: [String: Any], within: [String], op: NativeOperation) throws {}
         func checkActuator(_ binding: [String: Any], actuator: NativeInspectQuery.Actuator?, op: NativeOperation) throws {}
@@ -483,6 +556,11 @@ import XCTest
     }
 
     private final class Objects: NativeControlObjectAccess {
+        func observedWindowDocument(_ ref: String, matching window: AXUIElement) -> String? {
+            XCTFail("unexpected drag destination query")
+            return nil
+        }
+
         let action: String
         let standard: Bool
         let fails: Bool
@@ -492,6 +570,7 @@ import XCTest
         var retainReferences = false
         var receiveSelection: ((String) -> Void)?
         var role = kAXButtonRole
+        var buttonMenu: (@MainActor () -> WindowGeometry.WindowMapping?)?
         var frontWindow = false
 
         init(action: String, standard: Bool, fails: Bool, performed: @escaping () -> Void) {
@@ -515,6 +594,7 @@ import XCTest
                           sameFocusedObject: true, windows: [.init(id: 52, pid: 71, frame: .init(x: 0, y: 0, width: 50, height: 50))])
                 }
             }
+            facts.buttonMenu = buttonMenu
             facts.windowCloseCandidate = closeButton
             facts.documentEvidence = standard ? .standard(Document()) : .other
             return facts
@@ -562,6 +642,205 @@ import XCTest
 }
 
 extension NativeExplicitPressWindowReadTests {
+    func testElementAdmissionUsesOneQualifiedBindingAndDispatchChecksAgain() throws {
+        let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
+                                      cancelForSharingStop: {})
+        let base = runtime.controlAccess
+        let target = try NativeTarget(["session": "session", "instance": "host", "rootWindow": "51",
+                                       "surface": "document", "node": "button", "capture": NSNull()]).wire
+        for action in [true, false] {
+            let scopes = Scope(input: nil)
+            scopes.original = target
+            let objects = Objects(action: kAXPressAction, standard: false, fails: false) {}
+            objects.retainReferences = true
+            let contract = NativePrimitiveContract(id: "unit", node: "button", within: [], actuator: nil,
+                receiver: nil, basis: [], unit: action ? .action(kAXPressAction, nil) : .keyboard(.key))
+            let access = NativeControlAccess(scopes: scopes, units: base.units, captures: base.captures,
+                desktop: base.desktop, objects: objects, accessibilityActivation: base.accessibilityActivation,
+                sharing: base.sharing, contracts: OfferedClick(contract), drags: base.drags, recordEffect: {})
+            let command = try NativeUnitCommand(["kind": action ? "native_action" : "key_sequence",
+                "primitiveId": contract.id, "target": target, "foreground": false])
+            let intent = try NativeIntent(["kind": action ? "action" : "key",
+                "parameters": action ? ["action": kAXPressAction] : ["key": "a"]], mode: "write")
+            let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: target,
+                                     release: {}, cancelActive: {})
+            defer { _ = op.finish() }
+            let resolved = try ResolveNativeTargetPass.run(command, op: op, access: access)
+            let receipt = NativeExecutionReceipt(target: target, onEffect: {})
+            let boundary = try NativeUnitBoundary.make(
+                command, op: op, resolved: resolved, receipt: receipt, access: access)
+            try CheckNativeWriteBoundaryPass.run(boundary)
+            XCTAssertEqual(scopes.membershipReads, [true])
+            XCTAssertEqual(scopes.addressedReads, [action])
+            scopes.blockedWindows = ["new-sheet"]
+            XCTAssertThrowsError(try boundary.beforeDispatch()) {
+                XCTAssertEqual(($0 as? DriverError)?.code, .blockedByModal)
+            }
+            XCTAssertEqual(scopes.membershipReads, [true, true])
+            XCTAssertEqual(scopes.addressedReads, [action, action])
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            XCTAssertFalse(op.inputStarted)
+        }
+    }
+
+    func testImageRootProviderPreparationPrecedesTheLiveKeyBoundaryWithoutReplacingIt() throws {
+        for scenario in ["plain", "helper", "noAX", "noCG", "untrusted", "shortcut", "replaced"] {
+            var stages: [String] = []
+            var query = NativeWindowQueryAPI(attribute: { _, _ in nil })
+            query.trusted = { stages.append("collect"); return false }
+            let owner = NSRunningApplication.current
+            // A confirmed in-bundle helper may own the physical window.
+            // Provider preparation still belongs to the registered application.
+            let pid = scenario == "helper" ? owner.processIdentifier + 1 : owner.processIdentifier
+            let process = NativeProcessIdentity(pid: pid, parent: scenario == "helper" ? owner.processIdentifier : 0,
+                                                seconds: 1, microseconds: 0, executable: "/owned-fixture")
+            let mapping = WindowGeometry.WindowMapping(
+                id: 710, pid: process.pid, frame: CGRect(x: 20, y: 30, width: 80, height: 90),
+                title: "Document", width: 80, height: 90)
+            let native = NativeWindows.Window(application: owner, process: process, mapping: mapping, onScreen: true)
+            let state = NativeDesktopState(applications: NativeApplicationAccess(windowQuery: query),
+                                           appSelections: AppSelections(validateOwner: { _ in }))
+            let runtime = NativeExecution(state: state, session: "session", cancelActive: {}, cancelForSharingStop: {})
+            runtime.directory = NativeDirectory(state: state, session: "session", windowServices: .init(
+                trusted: { scenario != "untrusted" },
+                activate: { app in
+                    XCTAssertTrue(app.isEqual(owner))
+                    stages.append("provider")
+                    return .init(kind: .requestReturned, attribute: .manual, writeStatus: .success)
+                },
+                list: { _ in stages.append("list"); return [] }, owner: { _ in },
+                process: { _ in scenario == "replaced" ? nil : process }, presence: { _ in .absent }))
+            let access = runtime.resourceAccess
+            let instance = state.appSelections.get(owner: owner, root: "first")
+            access.directory.remember(.init(
+                owner: owner, window: "first", scope: "surface", parent: nil,
+                element: scenario == "noAX" ? nil : AXUIElementCreateApplication(1101),
+                native: scenario == "noCG" ? nil : native))
+            let begin = try NativeBeginRequest([
+                "mode": "write",
+                "intent": ["kind": "key", "parameters": ["key": scenario == "shortcut" ? "super+a" : "Tab"],
+                           "globalInput": false],
+                "target": ["session": "session", "instance": instance.id, "rootWindow": "first",
+                           "surface": "surface", "node": NSNull(), "capture": NSNull()]
+            ])
+            let retained = try ResolveNativeResourceTargetPass.run(begin, access: access)
+            XCTAssertTrue(stages.isEmpty)
+            // No AX catalogue contains the claimed window. Even a successful
+            // provider setter cannot authorize a stale target or trigger a key.
+            XCTAssertThrowsError(try NativeResourceScope.prepareAndCheck(begin, resolved: retained, access: access))
+            let requiresProvider = scenario == "plain" || scenario == "helper"
+            XCTAssertEqual(stages, requiresProvider ? ["provider", "list", "collect"] : ["list", "collect"], scenario)
+            XCTAssertFalse(state.effectPossible)
+        }
+    }
+
+    func testPlainWindowKeyResolvesTheRegisteredRootLiveOnlyAfterTheLease() throws {
+        var catalogues = 0, collections = 0
+        var query = NativeWindowQueryAPI(attribute: { _, _ in nil })
+        query.trusted = { collections += 1; return false }
+        let owner = NSRunningApplication.current
+        let state = NativeDesktopState(applications: NativeApplicationAccess(windowQuery: query),
+                                       appSelections: AppSelections(validateOwner: { _ in }))
+        let runtime = NativeExecution(state: state, session: "session", cancelActive: {}, cancelForSharingStop: {})
+        runtime.directory = NativeDirectory(state: state, session: "session", windowServices: .init(
+            list: { _ in catalogues += 1; return [] }))
+        let access = runtime.resourceAccess
+        let instance = state.appSelections.get(owner: owner, root: "first")
+        let sibling = state.appSelections.get(owner: owner, root: "second")
+        access.directory.remember(.init(owner: owner, window: "first", scope: "surface", parent: nil,
+                                        element: AXUIElementCreateApplication(1101), native: nil))
+        func request(_ id: String, _ root: String, session: String = "session") throws -> NativeBeginRequest {
+            try NativeBeginRequest([
+                "mode": "write", "intent": ["kind": "key", "parameters": ["key": "Tab"], "globalInput": false],
+                "target": ["session": session, "instance": id, "rootWindow": root, "surface": "surface",
+                           "node": NSNull(), "capture": NSNull()]
+            ])
+        }
+
+        for wrong in [try request("unknown", "first"), try request(sibling.id, "first"),
+                      try request(instance.id, "second"),
+                      try request(instance.id, "first", session: "other")] {
+            XCTAssertThrowsError(try ResolveNativeResourceTargetPass.run(wrong, access: access)) {
+                XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
+            }
+        }
+        let begin = try request(instance.id, "first")
+        let retained = try ResolveNativeResourceTargetPass.run(begin, access: access)
+        XCTAssertEqual(catalogues, 0)
+        XCTAssertEqual(collections, 0)
+        let original = try XCTUnwrap(begin.value["target"] as? [String: Any])
+        XCTAssertTrue(NSDictionary(dictionary: retained.initial).isEqual(to: original))
+        // The original root is absent from the current AX catalogue. Its registration cannot admit the write.
+        XCTAssertThrowsError(try CheckNativeResourceBoundaryPass.run(retained, mode: "write", access: access)) {
+            XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
+        }
+        XCTAssertEqual(catalogues, 1)
+        XCTAssertEqual(collections, 1)
+        XCTAssertFalse(state.effectPossible)
+    }
+
+    func testPlainWindowKeyUsesOneAdmissionScopeAndKeepsLaterChecksLive() throws {
+        let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
+                                      cancelForSharingStop: {})
+        let base = runtime.controlAccess
+        let target = try NativeTarget(["session": "session", "instance": "host", "rootWindow": "51",
+                                       "surface": "document", "node": NSNull(), "capture": NSNull()]).wire
+        for kind in ["prepare_receiver", "key_sequence"] {
+            let scopes = Scope(input: nil)
+            scopes.original = target
+            scopes.keyboardWindow = AXUIElementCreateApplication(1101)
+            let contract = NativePrimitiveContract(
+                id: "key", node: nil, within: [], actuator: nil, receiver: nil, basis: [], unit: .keyboard(.key),
+                preparationOptions: [.background])
+            // Only the scope port owns this window. Resolving it a second time
+            // through the units registry would lose the original binding.
+            let access = NativeControlAccess(
+                scopes: scopes, units: base.units, captures: base.captures, desktop: base.desktop, objects: base.objects,
+                accessibilityActivation: base.accessibilityActivation, sharing: base.sharing, contracts: OfferedClick(contract),
+                drags: base.drags, recordEffect: { XCTFail("selection must not post input") }, windowReads: base.windowReads)
+            let command = try NativeUnitCommand(["kind": kind, "primitiveId": contract.id, "target": target,
+                                                 "foreground": false])
+            let intent = try NativeIntent(["kind": "key", "parameters": ["key": "a"]], mode: "write")
+            let op = NativeOperation(timeoutMs: 2000, writable: true, intent: intent, target: target,
+                                     release: {}, cancelActive: {})
+            defer { _ = op.finish() }
+            let resolved = try ResolveNativeTargetPass.run(command, op: op, access: access)
+            let receipt = NativeExecutionReceipt(target: target, onEffect: {})
+            let boundary = try NativeUnitBoundary.make(command, op: op, resolved: resolved, receipt: receipt, access: access)
+            try CheckNativeWriteBoundaryPass.run(boundary)
+            XCTAssertNoThrow(try NativeRoutePipeline.select(
+                command, op: op, resolved: resolved, boundary: boundary, receipt: receipt, access: access))
+            let unit = try base.units.keyboardUnit(resolved.binding.unit, actuator: nil, receiver: nil)
+            XCTAssertEqual(unit.window, scopes.keyboardWindow)
+            XCTAssertEqual(unit.windowRead?.scope, "document")
+            XCTAssertTrue(unit.windowRead?.updates === base.windowReads)
+            XCTAssertTrue(unit.windowCommandScope)
+            XCTAssertFalse(unit.boundaryCoverageComplete)
+            XCTAssertEqual(scopes.inputBindingReads, 1)
+            // Surface IDs in this native sample are not the public window
+            // references allocated by the following application observation.
+            scopes.blockedWindows = ["4", "new-sheet"]
+            func checkRefusal(_ error: Error) {
+                XCTAssertEqual((error as? DriverError)?.code, .blockedByModal)
+                let refusal = NativeExecutionReceipt(target: target, onEffect: { XCTFail("refusal posted input") })
+                refusal.recordFailure(error)
+                XCTAssertEqual(refusal.dispatch, "notDispatched")
+                XCTAssertEqual(refusal.errorCode, .blockedByModal)
+                XCTAssertTrue(NSDictionary(dictionary: refusal.target).isEqual(to: target))
+                XCTAssertTrue(refusal.detail.contains("modal"))
+                for identity in scopes.blockedWindows {
+                    XCTAssertFalse(refusal.detail.contains(identity), refusal.detail)
+                }
+            }
+            XCTAssertThrowsError(try boundary.checkConditions()) { checkRefusal($0) }
+            XCTAssertEqual(scopes.membershipReads, [true, true])
+            XCTAssertThrowsError(try ResolveNativeTargetPass.run(command, op: op, access: access)) { checkRefusal($0) }
+            XCTAssertEqual(scopes.inputBindingReads, 3)
+            XCTAssertEqual(receipt.dispatch, "notDispatched")
+            XCTAssertFalse(op.inputStarted)
+        }
+    }
+
     func testCapturedClickAdmissionUsesItsResolvedScopeAndLiveCheckSeesANewModal() throws {
         let runtime = NativeExecution(state: NativeDesktopState(), session: "session", cancelActive: {},
                                       cancelForSharingStop: {})

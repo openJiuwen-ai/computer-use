@@ -17,23 +17,28 @@ import ApplicationServices
         guard let contract = access.contracts.primitiveContracts(op.token).first(where: { $0.id == id }) else {
             throw DriverError("unknown native primitive", code: .invalidRequest)
         }
-        let binding: (wire: [String: Any], blocked: [String], node: String?)
+        let binding: NativeInputBinding
         if let popup = op.presentedPopupPress {
             guard contract.click == .presentedPopupPress, case .action(kAXPressAction, nil) = contract.unit,
                 command.kind == "native_action", !command.foreground, contract.within.isEmpty,
                 contract.actuator == nil, contract.receiver == nil, contract.basis.isEmpty
             else { throw DriverError("the original popup Press contract changed", code: .invalidRequest) }
             try popup.requireCurrent(bound)
-            binding = (popup.binding, [], popup.binding["node"] as? String)
+            binding = .init(wire: popup.binding, blocked: [], node: popup.binding["node"] as? String)
+        } else if contract.click?.usesPopupScope == true {
+            // A popup's point and owner are qualified by popupScope, not by
+            // ordinary element membership.
+            binding = try access.scopes.inputBinding(bound)
         } else {
-            binding = try access.scopes.inputBinding(command.value["target"])
+            // This synchronous admission also supplies the first boundary.
+            // Only local reference retention and the preview intervene.
+            binding = try access.scopes.inputBinding(bound, input: true, addressedAction: contract.addressedAction)
         }
         guard contract.node == binding.node else {
             throw DriverError("native primitive belongs to a different target", code: .staleTarget)
         }
         guard binding.blocked.isEmpty else {
-            throw DriverError(
-                "target blocked by modal \(binding.blocked.joined(separator: ", "))", code: .blockedByModal)
+            throw DriverError("A modal dialog blocks the requested target.", code: .blockedByModal)
         }
         if command.kind == "prepare_receiver", contract.click == nil {
             guard contract.preparationOptions.contains(.background) else {

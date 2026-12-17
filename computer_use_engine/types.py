@@ -22,6 +22,16 @@ class ClickOption:
     count: Literal[1, 2] = 1
 
 
+@dataclass(frozen=True, kw_only=True)
+class ElementState:
+    toggle: Literal["on", "off", "mixed"] | None
+    selected: bool | None
+    enabled: bool | None
+    focused: bool | None
+    busy: bool | None
+    expansion: Literal["expanded", "collapsed", "partial", "leaf"] | None
+
+
 class ElementMatch(TypedDict, total=False):
     role: str
     name: str
@@ -36,7 +46,6 @@ class Observation(Protocol):
     @property
     def preparation(self) -> Mapping[str, object] | None:
         """Explicit foreground preparation evidence; None for an ordinary read."""
-        pass
 
     def read_details(
         self, *, element: int | None = None, cursor: str | None = None, length: int = 4096
@@ -52,9 +61,12 @@ class Observation(Protocol):
         pass
 
     @property
+    def source_screenshot(self) -> bytearray | None:
+        """Original capture before display scaling or annotations, when available."""
+
+    @property
     def visual(self) -> VisualIndex | None:
         """Frame-scoped visual references attached to this capture, if any."""
-        pass
 
 
 class AppInfo(Protocol):

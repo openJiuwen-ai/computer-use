@@ -9,7 +9,7 @@ import time
 
 from rich.console import Console
 
-from ..outcome import effect_of
+from ..outcome import unconfirmed_input
 
 _CONTROL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -73,8 +73,7 @@ class Terminal:
         elif kind == "tool_result":
             result = data["result"]
             failed = result.get("isError", False) or result.get("success") is False
-            text = content_text(result)
-            uncertain = failed and effect_of(text) == "unconfirmed"
+            uncertain = failed and unconfirmed_input(result)
             label = "执行返回未确认" if uncertain else ("执行返回错误" if failed else "执行返回")
             self.line(
                 f"  {label} · {time.monotonic() - self.started:.1f}s",

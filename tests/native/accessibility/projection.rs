@@ -21,7 +21,7 @@ fn owned_multiline_value_preserves_a_published_caption_and_its_source() {
         let root = node("0", "window", vec![editor], &[]);
         let options = ProjectionOptions { compact: true, public_api: true, ..Default::default() };
         let mut projection = Projection::prepare(&root, &references, options).unwrap();
-        projection.merge_owned_passive_content(&evidence).unwrap();
+        projection.merge_owned_passive_content(&evidence, &Default::default()).unwrap();
         let editor = projection.node(NodeId(1)).unwrap();
         assert_eq!(editor.field("value"), Some(&body));
         assert_eq!(editor.native_children, [NodeId(2)]);

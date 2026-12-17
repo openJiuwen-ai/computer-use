@@ -17,20 +17,10 @@ import ApplicationServices
             try popup.requireCurrent(p["target"])
             let scope = try string(popup.binding["surface"], label: "surface")
             return NativeInputQueryScope(
-                binding: (popup.binding, [], popup.binding["node"] as? String),
+                binding: .init(wire: popup.binding, blocked: [], node: popup.binding["node"] as? String),
                 selection: access.contracts.selectionBasis(op.token), scope: scope)
         }
-        let windowKeyboardScope: NativeInputScope?
-        if op.intent == "key", within.isEmpty, actuator == nil, receiver == nil, basis.isEmpty,
-            let target = p["target"] as? [String: Any], target["rootWindow"] is String,
-            target["node"] is NSNull, target["capture"] is NSNull
-        {
-            windowKeyboardScope = try access.scopes.windowKeyboardQueryScope(target)
-        } else {
-            windowKeyboardScope = nil
-        }
-        let binding = try windowKeyboardScope.map { (wire: $0.wire, blocked: $0.blocked, node: nil as String?) }
-            ?? access.scopes.inputBinding(p["target"])
+        let binding = try access.scopes.inputBinding(p["target"])
         guard !within.contains(binding.node ?? "") else {
             throw DriverError("within must contain proper ancestors", code: .invalidRequest)
         }
@@ -86,8 +76,7 @@ import ApplicationServices
         }
         return NativeInputQueryScope(
             binding: binding, selection: selection, scope: scope, pageRouteUnavailable: pageRouteUnavailable,
-            optionalFocusRowUnavailable: optionalFocusRowUnavailable,
-            windowKeyboardScope: windowKeyboardScope)
+            optionalFocusRowUnavailable: optionalFocusRowUnavailable)
 
     }
 }

@@ -10,7 +10,7 @@ use crate::{
     geometric::truth,
     line_layout::{
         capture_row_collections, capture_table_grids, ActionCatalogue, IdentifierSource,
-        NativeFieldSource, NativeRoleSource, NativeTableGrid, TableEvidence, TableNodeEvidence,
+        NativeFieldSource, NativeRoleSource, NativeTableGrid, TableEvidence, SourceIssues, TableNodeEvidence,
         TextSliceSource,
     },
     projection::{Projection, ProjectionNode},
@@ -42,50 +42,6 @@ fn seq(value: Option<&Value>) -> &[Value] {
 
 fn entries(value: Option<&Value>) -> &[(String, Value)] {
     value.and_then(Value::as_map).unwrap_or_default()
-}
-
-#[derive(Default)]
-struct SourceIssues<'a> {
-    root: bool,
-    nodes: bool,
-    local: HashMap<&'a str, Vec<&'a [Value]>>,
-}
-
-impl<'a> SourceIssues<'a> {
-    fn collect(observation: &'a Value) -> Self {
-        let mut result = Self::default();
-        for issue in seq(observation.get("issues")) {
-            let path = seq(issue.get("path"));
-            match path {
-                [] => result.root = true,
-                [group]
-                    if group.as_str() == Some("nodes")
-                        && text(issue, "state") != Some("partial") =>
-                {
-                    result.nodes = true;
-                }
-                [group, token, local @ ..] if group.as_str() == Some("nodes") => {
-                    if let Some(token) = token.as_str() {
-                        result.local.entry(token).or_default().push(local);
-                    }
-                }
-                _ => {}
-            }
-        }
-        result
-    }
-
-    fn paths(&self, token: &str) -> &[&[Value]] {
-        self.local.get(token).map(Vec::as_slice).unwrap_or_default()
-    }
-
-    fn complete(&self, token: &str, field: &[&str]) -> bool {
-        !self.paths(token).iter().any(|path| {
-            path.iter()
-                .zip(field)
-                .all(|(part, expected)| part.as_str() == Some(*expected))
-        })
-    }
 }
 
 fn native_scope(session: &str, capture: &str, scope: &str) -> [String; 3] {
@@ -142,7 +98,7 @@ fn plain_role_description(value: &str) -> bool {
         })
 }
 
-fn code_subtype(node: &Value, paths: &[&[Value]]) -> bool {
+fn code_subtype<'a>(node: &Value, mut paths: impl Iterator<Item = &'a [Value]>) -> bool {
     if text(node, "role") != Some("group")
         || !matches!(node.get("role_detail"), None | Some(Value::Null))
     {
@@ -157,7 +113,7 @@ fn code_subtype(node: &Value, paths: &[&[Value]]) -> bool {
     };
     text(item, "value") == Some("AXCodeStyleGroup")
         && supplements.next().is_none()
-        && !paths.iter().any(|path| match path {
+        && !paths.any(|path| match path {
             [field] => field.as_str() == Some("supplements"),
             [field, key, ..] if field.as_str() == Some("supplements") => {
                 key.as_i64().and_then(|i| usize::try_from(i).ok()) == Some(index)
@@ -179,7 +135,7 @@ fn text_containment<'a>(
                 continue;
             }
             let targets = seq(relation.get("targets"));
-            let valid = issues.complete(token, &["relations", key])
+            let valid = issues.clean(token, &["relations", key], false)
                 && matches!(text(relation, "evidence"), Some("reported" | "verified"))
                 && text(relation, "enumeration") == Some("enumerated")
                 && matches!(
@@ -232,7 +188,7 @@ fn text_parent<'a>(
         if text(relation, "kind") != Some("parent") {
             continue;
         }
-        if !issues.complete(token, &["relations", key])
+        if !issues.clean(token, &["relations", key], false)
             || !matches!(text(relation, "evidence"), Some("reported" | "verified"))
             || !matches!(seq(relation.get("targets")), [target] if target.as_str() == Some(parent))
         {
@@ -294,6 +250,7 @@ pub(super) fn collect(
             ))
         })
         .collect();
+    let issues = SourceIssues::new(observation);
     let mut result = PackingEvidence {
         table: TableEvidence {
             facts: projection
@@ -304,9 +261,9 @@ pub(super) fn collect(
                     Some((node.reference.clone(), table_node(projection, node)))
                 })
                 .collect(),
-            row_collections: capture_row_collections(observation, &refs),
+            row_collections: capture_row_collections(observation, &refs, &issues),
         },
-        tables: capture_table_grids(observation, &refs, &scopes),
+        tables: capture_table_grids(observation, &refs, &scopes, &issues),
         ..PackingEvidence::default()
     };
     let (Some(session), Some(capture)) = (text(observation, "session"), text(observation, "id"))
@@ -318,7 +275,10 @@ pub(super) fn collect(
         .iter()
         .map(|(token, node)| (token.as_str(), node))
         .collect();
-    let issues = SourceIssues::collect(observation);
+    let root_incomplete = issues.global.iter().any(|issue| seq(issue.get("path")).is_empty());
+    let nodes_incomplete = issues.global.iter().any(|issue| {
+        matches!(seq(issue.get("path")), [_]) && text(issue, "state") != Some("partial")
+    });
     let mut counts = HashMap::<_, usize>::new();
     for token in refs.values() {
         *counts.entry(token.as_str()).or_default() += 1;
@@ -328,7 +288,7 @@ pub(super) fn collect(
         .filter(|(_, token)| counts[token.as_str()] == 1)
         .map(|(reference, token)| (token.as_str(), reference.as_str()))
         .collect();
-    let (parents, unreliable) = if issues.root {
+    let (parents, unreliable) = if root_incomplete {
         (HashMap::new(), HashSet::new())
     } else {
         text_containment(native, &issues)
@@ -346,10 +306,10 @@ pub(super) fn collect(
         let scope = native_scope(session, capture, scope);
         let complete_text = |name| {
             text(node, name)
-                .filter(|_| issues.complete(token, &[name]))
+                .filter(|_| issues.clean(token, &[name], false))
                 .map(str::to_owned)
         };
-        if !issues.root && !issues.nodes {
+        if !root_incomplete && !nodes_incomplete {
             if let Some(value) = complete_text("identifier") {
                 result.identifiers.insert(
                     reference.clone(),
@@ -372,7 +332,7 @@ pub(super) fn collect(
             if let (Some(native_role), Some(display_label)) =
                 (text(node, "role"), complete_text("role_description"))
             {
-                if issues.complete(token, &["role"]) && plain_role_description(&display_label) {
+                if issues.clean(token, &["role"], false) && plain_role_description(&display_label) {
                     result.roles.push((
                         reference.clone(),
                         NativeRoleSource {
@@ -380,14 +340,14 @@ pub(super) fn collect(
                             scope: scope.clone(),
                             native_role: native_role.to_owned(),
                             display_label,
-                            provider_role_detail: code_subtype(node, issues.paths(token))
+                            provider_role_detail: code_subtype(node, issues.paths(token, false))
                                 .then(|| "AXCodeStyleGroup".to_owned()),
                         },
                     ));
                 }
             }
         }
-        if !issues.root {
+        if !root_incomplete {
             let parent = text_parent(token, node, &parents, &unreliable, &issues)
                 .and_then(|parent| inverse.get(parent).copied())
                 .filter(|parent| {
@@ -403,7 +363,7 @@ pub(super) fn collect(
             let value = node
                 .get("control_value")
                 .and_then(|control| text(control, "value"))
-                .filter(|_| primary_control && issues.complete(token, &["control_value", "value"]))
+                .filter(|_| primary_control && issues.clean(token, &["control_value", "value"], false))
                 .map(str::to_owned);
             result.text.insert(
                 reference.clone(),

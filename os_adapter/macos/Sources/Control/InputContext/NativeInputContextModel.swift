@@ -4,13 +4,11 @@ import AppKit
 import ApplicationServices
 
 struct NativeInputQueryScope {
-    let binding: (wire: [String: Any], blocked: [String], node: String?)
+    let binding: NativeInputBinding
     let selection: NativeSelectionBasis
     let scope: String
     var pageRouteUnavailable = false
     var optionalFocusRowUnavailable = false
-    /// Borrowed by unit construction within this synchronous query.
-    var windowKeyboardScope: NativeInputScope? = nil
 }
 
 @MainActor struct NativeInputContextPlan {

@@ -75,6 +75,7 @@ import Foundation
         var element: @MainActor (AXUIElement, String) -> AXUIElement? = AXAccess.element
         var proxy: (AXUIElement) -> AXRead<CFTypeRef> = { AXAccess.read($0, kAXProxyAttribute) }
         var hint: @MainActor (AXUIElement) -> WindowSelection.Hint? = WindowGeometry.hint
+        var frame: @MainActor (AXUIElement) -> CGRect? = AXAccess.frame
         var actions: (AXUIElement) -> [String]? = { element in
             var raw: CFArray?
             guard AXUIElementCopyActionNames(element, &raw) == .success else { return nil }
@@ -120,10 +121,81 @@ import Foundation
             try RequestDiagnostics.checkCancellation()
             return available
         }
-        guard let children = query.children(window) else { return false }
-        let chrome = ([kAXTitleUIElementAttribute] + windowControls.map { $0.0 }).compactMap { query.element(window, $0) }
+        guard let editor = try documentEditor(window, pid: pid, query: query) else { return false }
+        let hasSelection = query.nativeTextSelection(editor)
+        try RequestDiagnostics.checkCancellation()
+        return hasSelection
+    }
+
+    private static func contentRoot(
+        _ window: AXUIElement, pid: pid_t, matching expected: AXUIElement?, query: Query
+    ) throws -> AXUIElement? {
+        if let expected {
+            // The original editor has an identity. Follow its direct owners
+            // without enumerating unrelated controls in a possibly large window.
+            guard let parent = query.element(expected, kAXParentAttribute) else { return nil }
+            if CFEqual(parent, window) { return expected }
+            guard var owner = query.element(parent, kAXParentAttribute) else {
+                return query.children(window)?.contains(where: { CFEqual($0, parent) }) == true ? parent : nil
+            }
+            if CFEqual(owner, window) { return parent }
+
+            // A split view lays out native scroll editors without changing
+            // which document owns the addressed leaf. This never discovers
+            // an editor for a window command by choosing a pane.
+            guard query.string(parent, kAXRoleAttribute) == kAXScrollAreaRole else { return nil }
+            var visited = Set<AXUIElement>()
+            while visited.count < 16 {
+                try RequestDiagnostics.checkCancellation()
+                guard visited.insert(owner).inserted, query.string(owner, kAXRoleAttribute) == kAXSplitGroupRole,
+                    query.actualPID(owner) == pid,
+                    query.element(owner, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
+                    let next = query.element(owner, kAXParentAttribute)
+                else { return nil }
+                if CFEqual(next, window) { return parent }
+                owner = next
+            }
+            return nil
+        }
+        guard let children = query.children(window) else { return nil }
+        let chrome = ([kAXTitleUIElementAttribute, kAXProxyAttribute] + windowControls.map { $0.0 })
+            .compactMap { query.element(window, $0) }
         let content = children.filter { child in !chrome.contains { CFEqual(child, $0) } }
-        guard content.count == 1, let contentRoot = content.first else { return false }
+        if content.count == 1 { return content.first }
+
+        // Status menus can expose a title either by relation or as a
+        // separate passive label on the title row. Neither its wording nor
+        // the number/order of controls identifies the document.
+        guard query.string(window, kAXDocumentAttribute)?.isEmpty == false else { return nil }
+        let menus = content.filter { query.string($0, kAXRoleAttribute) == kAXMenuButtonRole }
+        let labels = menus.compactMap { query.element($0, kAXTitleUIElementAttribute) }
+            .filter { query.string($0, kAXRoleAttribute) == kAXStaticTextRole }
+        let decorations = menus + labels
+        let body = content.filter { candidate in !decorations.contains { CFEqual($0, candidate) } }
+        guard let root = body.first(where: { query.string($0, kAXRoleAttribute) == kAXScrollAreaRole })
+        else { return nil }
+        if body.count == 1 { return root }
+        guard let title = query.element(window, kAXTitleUIElementAttribute),
+            let titleFrame = query.frame(title), !titleFrame.isEmpty,
+            let textFrame = query.frame(root), !textFrame.isEmpty, titleFrame.maxY <= textFrame.minY
+        else { return nil }
+        for extra in body where !CFEqual(extra, root) {
+            guard query.string(extra, kAXRoleAttribute) == kAXStaticTextRole,
+                query.element(extra, kAXParentAttribute).map({ CFEqual($0, window) }) == true,
+                let label = query.frame(extra), !label.isEmpty, label.maxY <= textFrame.minY,
+                label.midY >= titleFrame.minY, label.midY < titleFrame.maxY
+            else { return nil }
+        }
+        return root
+    }
+
+    /// A keyboard preparation and a direct document edit establish their own
+    /// text and receiver requirements after resolving the original editor.
+    static func documentEditor(
+        _ window: AXUIElement, pid: pid_t, matching expected: AXUIElement? = nil, query: Query = Query()
+    ) throws -> AXUIElement? {
+        try RequestDiagnostics.checkCancellation()
+        guard let contentRoot = try contentRoot(window, pid: pid, matching: expected, query: query) else { return nil }
         let editor: AXUIElement
         if query.string(contentRoot, kAXRoleAttribute) == kAXScrollAreaRole {
             // Standard AppKit scroll views include their scrollers in Children
@@ -133,25 +205,24 @@ import Foundation
                 let contents = query.scrollContents(contentRoot), contents.count == 1, let candidate = contents.first,
                 let children = query.children(contentRoot), children.filter({ CFEqual($0, candidate) }).count == 1,
                 query.element(candidate, kAXParentAttribute).map({ CFEqual($0, contentRoot) }) == true
-            else { return false }
+            else { return nil }
             let bars = [kAXVerticalScrollBarAttribute, kAXHorizontalScrollBarAttribute].compactMap {
                 query.element(contentRoot, $0)
             }
             guard children.allSatisfy({ child in
                 CFEqual(child, candidate) || (bars.contains { CFEqual(child, $0) }
                     && query.string(child, kAXRoleAttribute) == kAXScrollBarRole)
-            }) else { return false }
+            }) else { return nil }
             editor = candidate
         } else {
             editor = contentRoot
         }
-        guard query.actualPID(editor) == pid,
+        guard expected.map({ CFEqual(editor, $0) }) ?? true, query.actualPID(editor) == pid,
             query.element(editor, kAXWindowAttribute).map({ CFEqual($0, window) }) == true,
             query.children(editor)?.isEmpty == true
-        else { return false }
-        let hasSelection = query.nativeTextSelection(editor)
+        else { return nil }
         try RequestDiagnostics.checkCancellation()
-        return hasSelection
+        return editor
     }
 
     static func point(

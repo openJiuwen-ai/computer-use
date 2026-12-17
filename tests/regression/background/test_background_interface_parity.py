@@ -35,7 +35,8 @@ def test_public_sdk_declarations_and_exports(stub):
     exports = next(item for item in stub.body if isinstance(item, ast.Assign) and item.targets[0].id == "__all__")
     declared = {item.name for item in stub.body if isinstance(item, ast.ClassDef) and not item.name.startswith("_")}
     listed = set(ast.literal_eval(exports.value))
-    assert set(sdk.__all__) == listed | declared
+    assert declared <= listed
+    assert set(sdk.__all__) == listed
     assert all(hasattr(sdk, name) for name in sdk.__all__)
     scope = {**vars(sdk), "Literal": typing.Literal}
     for item in stub.body:
@@ -103,6 +104,7 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
         "ObservationError",
         "TextPage",
         "ElementMatch",
+        "ElementState",
         "ClickOption",
     ):
         actual_type = getattr(sdk, name)
@@ -150,6 +152,8 @@ def test_mcp_preloaded_namespace():
     scope = Runtime.namespace(host)
     assert {name: value for name, value in scope.items() if not name.startswith("__")} == {
         "computer": handle,
+        "ClickOption": sdk.ClickOption,
+        "ComputerUseError": sdk.ComputerUseError,
         "print": host.print,
         "print_image": host.print_image,
     }
@@ -165,8 +169,8 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
     keyboard = {"type_text", "press_key", "paste"}
     methods_by_handle = {
         "Computer": {"document", "list_apps", "list_windows", "app", "read", "point", "begin_drag"} | pointer | keyboard,
-        "App": {"from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
-        "Element": {"target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
+        "App": {"batch", "from_app", "element", "close_window", "reopen", "read", "point", "begin_drag"} | pointer | keyboard,
+        "Element": {"state_in", "target", "read", "read_text", "click", "scroll", "focus", "open_menu", "perform_action"}
         | keyboard,
         "Observation": {"read_details"},
         "DragGesture": {"move_to", "move_and_observe", "status", "release"},
@@ -174,7 +178,10 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         "VisualElementInfo": {"center"},
         "VisualElement": {"ref", "label", "rect", "confidence", "target", "click", "scroll", "read_text"},
     }
-    record_types = {"AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage", "DragState", "DragFeedback"}
+    record_types = {
+        "AppInfo", "WindowChoice", "WindowCatalogue", "WindowInfo", "TextPage", "DragState", "DragFeedback",
+        "_ActionBatch", "ElementState",
+    }
     assert set(documented) == {
         *methods_by_handle, *record_types, "ClickOption", "ElementMatch", "Target", "ActionResult", "ComputerUseError", "VisualRef",
     }
@@ -183,8 +190,8 @@ def test_tool_reference_preserves_class_documentation_and_matches_sdk(stub):
         expected = next(cls for cls in stub.body if isinstance(cls, ast.ClassDef) and cls.name == name)
         assert ast.unparse(documented[name]) == ast.unparse(expected)
     for name, fields in {
-        "Observation": {"text", "screenshot", "visual"},
-        "ActionResult": {"status", "observation", "window_lifecycle", "choices"},
+        "Observation": {"text", "screenshot", "source_screenshot", "visual"},
+        "ActionResult": {"status", "observation", "observation_status", "window_lifecycle", "choices"},
         "ComputerUseError": {"code", "effect"},
     }.items():
         assert {item.target.id for item in documented[name].body if isinstance(item, ast.AnnAssign)} == fields
@@ -203,6 +210,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     directory.applications = AsyncMock(
         return_value={
             "session": "session",
+            "stopReasons": [],
             "applications": [
                 {"id": "editor", "displayName": "Editor", "isRunning": True},
                 {"id": "other", "displayName": "Other", "isRunning": False},
@@ -220,6 +228,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     directory.window_catalogue = AsyncMock(
         return_value={
             "session": "session",
+            "appName": "Editor",
             "observed": {},
             "windows": [
                 {"selector": "editor", "window": {"title": "Document"}, "appIsForeground": True},
@@ -228,10 +237,12 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
             "stopReasons": ["Listing interrupted."],
         }
     )
-    api = Mock(references=refs)
-    api.controller.reader.directory = directory
-    api._publish_window_catalogue.return_value = {"0": 7, "1": 8}
-    choices = asyncio.run(AgentInterfacePipeline.list_windows(api, "Editor"))
+    controller = Mock()
+    controller.reader.directory = directory
+    api = AgentInterfacePipeline(controller, Mock(), Mock())
+    api.references = refs
+    api._publish_window_catalogue = Mock(return_value={"0": 7, "1": 8})
+    choices = asyncio.run(api.list_windows("Editor"))
     assert str(choices).splitlines() == [
         "app=0 window=7 'Document' (foreground app)",
         "app=0 window=8 <untitled> (app foreground unknown)",
@@ -240,7 +251,7 @@ def test_discovery_displays_selectable_rows_and_retains_the_fields():
     assert [w.window_ref for w in choices.windows] == [7, 8] and choices.stop_reasons == ("Listing interrupted.",)
     directory.window_catalogue.return_value.update(windows=[], stopReasons=[])
     assert (
-        str(asyncio.run(AgentInterfacePipeline.list_windows(api, "Editor")))
+        str(asyncio.run(api.list_windows("Editor")))
         == "No visible windows observed for 'Editor'."
     )
 

@@ -155,7 +155,20 @@ pub(crate) fn capture_sharing_evidence(
         if fact.is_some_and(|fact| complete_help(node, fact, source)) {
             result.complete_fields.insert(FactKey { source: id, attribute: "help".to_owned() });
         }
-        if protected_value(node) {
+        // Semantic decisions emit these fields only for complete reports.
+        // Nonempty status and the current selection always stay on the item.
+        for (attribute, value) in &source.native_fields {
+            let known = match attribute.as_str() {
+                "itemStatus" => value.as_str() == Some(""),
+                "rangeMinimum" | "rangeMaximum" => matches!(value, Value::Int(_) | Value::BigInt(_) | Value::Float(_)),
+                "canSelectMultiple" | "selectionRequired" => value.as_bool().is_some(),
+                _ => false,
+            };
+            if known {
+                result.complete_fields.insert(FactKey { source: id, attribute: attribute.clone() });
+            }
+        }
+        if protected_value(node) || compression.is_some_and(|evidence| evidence.needs_local_value(id, node)) {
             result.protected_values.insert(id);
         }
         if complete_actions(node, fact, issues.get(token.as_str()).unwrap_or(&empty)) {

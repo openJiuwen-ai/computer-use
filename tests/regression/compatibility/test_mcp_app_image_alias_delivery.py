@@ -6,6 +6,8 @@ import base64
 import gc
 import unittest
 import weakref
+from contextlib import nullcontext
+from contextvars import copy_context
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -14,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from computer_use.client.computer import App, computer_for_controller
-from computer_use.client.execution import execution_scope
+from computer_use.client.execution import ExecutionCancellation, execution_scope
 from computer_use.client.factory import session_controller
 from computer_use.client.host import (
     set_action_handler,
@@ -24,7 +26,9 @@ from computer_use.client.host import (
     set_preview_handler,
     set_text_page_handler,
 )
+from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.agent.requests import ResolveElement, UIPointer
 from computer_use.interaction.agent.scope import window_scope
 from computer_use.interaction.query.instances.scope import adopt, display_selection
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
@@ -33,6 +37,7 @@ from computer_use.interaction.read.acquisition.images.composite.pipeline import 
 from computer_use.interaction.read.views.collection import CollectionPlan
 from computer_use.interaction.read.views.publication import publish
 from computer_use.interaction.read.views.window_parts import WindowPart
+from computer_use.interaction.requests import ComputerInput
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
@@ -43,14 +48,15 @@ from computer_use.pipeline.core import Control
 from computer_use.protocol.captures import capture_metadata, decode_capture
 from computer_use.protocol.execution import decode_capture_request
 from computer_use.session import images as images_state
-from computer_use.session.events import action_completed
+from computer_use.session.events import action_completed, explicit_observation_completed
 from computer_use.session.images import register_image_delivery
-from computer_use.session.interfaces import WindowIdentity
+from computer_use.session.interfaces import ApplicationEntry, WindowIdentity
 from computer_use.session.observation_data import observation_data
 from computer_use.session.operations import OperationBudget
 from computer_use.session.state import AppState
 from computer_use.session.windows import WindowReferences
 from computer_use_mcp.image_delivery import prepare_image
+from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
 
@@ -156,16 +162,21 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             setter(None)
         images_state._delivery_required = self.previous_delivery
 
-    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0)):
+    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, visual=None, **facts):
         item = ui._instance.members[key]
         identity = "capture-" + str(len(self.captures))
         buffer = BytesIO()
         with Image.new("RGB", size, color or ("white" if key == "a" else "black")) as pixels:
+            if mark is not None:
+                x, y, fill = mark
+                pixels.paste(fill, (x - 5, y - 5, x + 6, y + 6))
             pixels.save(buffer, format="PNG")
         target = Binding("session", item["instance"], key, item["surface"], capture=identity)
         png = decode_capture(
             {
                 "id": identity,
+                **facts,
+                **({"visualText": visual} if visual else {}),
                 "kind": "window",
                 "scope": target.surface,
                 "startedAt": 1,
@@ -190,21 +201,24 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         text = "Observed " + key + "\n" + "\n".join(gap.detail for gap in gaps)
         return publish(self.controller, ui, text, image.png, presentations=presentations, partial=bool(gaps), gaps=gaps)
 
-    def source_part(self, key, token, color):
+    def source_part(self, key, token, color, *, visual=None, size=(100, 80), opaque=None):
         item = self.app._instance.members[key]
         target = Binding("session", item["instance"], key, item["surface"], capture=token)
         buffer = BytesIO()
-        with Image.new("RGB", (100, 80), color) as pixels:
+        with Image.new("RGBA" if isinstance(color, tuple) else "RGB", size, color) as pixels:
+            if opaque is not None:
+                pixels.paste("white", opaque)
             pixels.save(buffer, format="PNG")
         png = decode_capture(
             {
                 "id": token,
+                **({"visualText": visual} if visual else {}),
                 "kind": "window",
                 "scope": target.surface,
                 "startedAt": 1,
                 "completedAt": 2,
-                "width": 100,
-                "height": 80,
+                "width": size[0],
+                "height": size[1],
                 "png": base64.b64encode(buffer.getvalue()).decode(),
             },
             "window",
@@ -269,6 +283,976 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     def last_target(self):
         return self.write.arun.call_args.args[0].target
+
+    async def visual_pointer(self, request):
+        with patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=request.owner._instance.directory),
+        ):
+            return await self.pointer.run(
+                request.owner, request.intent, request.points, request.options, None,
+                global_input=request.global_input, image=request.image,
+            )
+
+    async def assert_saved_visual_unavailable(self):
+        with patch.object(self.controller, "run", new=self.visual_pointer):
+            result = await self.runtime.execute({"executionId": len(self.events) + 1, "code": "app.click(at=saved)"})
+        self.assertTrue(result.get("isError"))
+        self.assertIn("not been delivered", result["content"][-1]["text"])
+
+    async def visual_publication(
+        self, suffix="", *, size=(100, 80), visual="always", labels=("Freight",), fixed=False, omit_image=False,
+        cancellation=None,
+    ):
+        reads = []
+        run = self.controller.run
+
+        async def read(request):
+            if isinstance(request, ComputerInput):
+                return await run(request)
+            if isinstance(request, ResolveElement):
+                raise local_failure("No named AX control", "element_not_found")
+            if isinstance(request, UIPointer):
+                return await self.visual_pointer(request)
+            reads.append(request.view)
+            if request.view == "tree":
+                return publish(self.controller, self.app, "Tree: unavailable", None)
+            evidence = {
+                "source": "macOSVision",
+                "status": "complete",
+                "truncated": False,
+                "language": "en",
+                "lines": [{
+                    "text": labels[min(len(reads) - 1, len(labels) - 1)],
+                    "rect": {"x": size[0] * 0.3, "y": size[1] * 0.3, "width": size[0] * 0.4, "height": size[1] * 0.4},
+                }],
+            }
+            ui = self.window if request.window is not None else self.app
+            image = self.capture(ui, "a", size=size, visual=evidence)
+            return publish(
+                self.controller, ui, "Tree: unavailable", image.png, on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+        ):
+            scope = ref(self.app, "a") if fixed else None
+            code = f'o = app.read(view="both", visual="{visual}", window={scope})\n' + suffix
+            if omit_image:
+                with patch.object(OutputBuffer, "TEXT_LIMIT", 1):
+                    result = await self.runtime.execute(
+                        {"executionId": len(self.events) + 1, "code": code}, cancellation=cancellation,
+                    )
+            else:
+                result = await self.execute(code)
+        texts = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        images = [base64.b64decode(b["data"]) for b in result["content"] if b["type"] == "image"]
+        return self.runtime.task_namespace["o"], texts, images
+
+    async def test_stored_visual_observation_keeps_marked_image_legend_and_input_map(self):
+        from computer_use.visual import render
+
+        with patch.object(render, "_render_marked", wraps=render._render_marked) as draw:
+            observed, text, images = await self.visual_publication(size=(2500, 1000))
+        self.assertEqual(draw.call_count, 1)
+        self.assertIsNotNone(observation_data(observed))
+        self.assertIn('v1 "Freight"', observed.text)
+        self.assertIs(observed.source_screenshot, self.captures[-1].png)
+        self.assertEqual(text.count('v1 "Freight"'), 1)
+        self.assertEqual(images, [bytes(observed.screenshot)])
+        self.assertNotEqual(images[0], bytes(observed.source_screenshot))
+        with Image.open(BytesIO(images[0])) as image:
+            self.assertEqual(image.size, (2048, 819))
+            self.assertEqual(image.getpixel((614, 400))[:3], (255, 47, 179))
+        await self.execute("click(app, (1024, 409))")
+        self.assertEqual(self.last_target().capture, observed.visual.frame_id)
+
+    async def test_same_marks_reuse_only_pixels_and_deliver_the_latest_frame_and_legend(self):
+        from computer_use.visual import render
+
+        with patch.object(render, "_render_marked", wraps=render._render_marked) as draw:
+            first, _, left = await self.visual_publication(labels=("Previous",), size=(2500, 1000))
+            second, text, right = await self.visual_publication(labels=("Current",), size=(2500, 1000))
+        self.assertEqual(left, right)
+        self.assertIsNot(first.screenshot, second.screenshot)
+        self.assertIsNot(first.source_screenshot, second.source_screenshot)
+        self.assertNotEqual(first.visual.frame_id, second.visual.frame_id)
+        self.assertIn('v1 "Current"', text)
+        self.assertNotIn("Previous", text)
+        await self.execute("click(app, (1024, 409))")
+        self.assertEqual(self.last_target().capture, second.visual.frame_id)
+        self.assertEqual(draw.call_count, 1)
+
+    async def test_reuse_cannot_make_a_display_failure_lose_the_observation(self):
+        from computer_use.visual import render
+
+        # Measuring the layout used to happen only inside render_marks().
+        with patch.object(render, "_unmarked_regions", side_effect=ValueError("cannot place badge")):
+            observed, text, images = await self.visual_publication()
+        self.assertIs(observed.source_screenshot, self.captures[-1].png)
+        self.assertEqual(images, [bytes(observed.source_screenshot)])
+        self.assertIn('v1 "Freight"', text)
+
+    async def test_digest_failure_preserves_the_freshly_drawn_badges(self):
+        from computer_use.visual import render
+
+        digest = render.sha256
+        source = None
+
+        def fail_on_copy(png):
+            if png is not self.captures[-1].png:
+                raise MemoryError
+            return digest(png)
+
+        for failure in [MemoryError, fail_on_copy]:
+            with patch.object(render, "sha256", side_effect=failure):
+                observed, text, images = await self.visual_publication()
+            self.assertIsNot(source, observed.source_screenshot)
+            source = observed.source_screenshot
+            self.assertNotEqual(images, [bytes(source)])
+            self.assertEqual(images, [bytes(observed.screenshot)])
+            self.assertIn('v1 "Freight"', text)
+
+    async def test_edited_badges_or_changed_source_require_fresh_pixels(self):
+        from computer_use.visual import render
+
+        with patch.object(render, "_render_marked", wraps=render._render_marked) as draw:
+            prior, _, expected = await self.visual_publication()
+            prior.screenshot[-1] ^= 1
+            full, _, result = await self.visual_publication()
+            self.assertEqual(result, expected)
+            self.assertEqual(draw.call_count, 2)
+            original = self.capture
+
+            def colored(*args, **kwargs):
+                return original(*args, color="mistyrose", **kwargs)
+
+            with patch.object(self, "capture", new=colored):
+                changed, _, _ = await self.visual_publication()
+            self.assertNotEqual(full.screenshot, changed.screenshot)
+            self.assertEqual(draw.call_count, 3)
+
+    async def test_moved_number_or_unmarked_ocr_text_changes_the_badge_layout(self):
+        from computer_use.visual.index import build_visual_index
+
+        def one_number(*args, **kwargs):
+            index = build_visual_index(*args, **kwargs)
+            return replace(index, elements=index.elements[:1])
+
+        original = self.capture
+
+        def modified(*args, visual, **kwargs):
+            if protected:
+                visual["lines"].append({
+                    "text": "AX", "rect": {"x": 30, "y": 7, "width": 50, "height": 14},
+                })
+            visual["lines"][0]["rect"]["x"] = left
+            return original(*args, visual=visual, **kwargs)
+
+        with patch.object(self, "capture", new=modified), patch(
+            "computer_use.client.computer.build_visual_index", side_effect=one_number
+        ):
+            left, protected = 30, False
+            original_view, _, _ = await self.visual_publication()
+            protected = True
+            protected_view, _, _ = await self.visual_publication()
+            left = 47
+            moved, _, _ = await self.visual_publication()
+        self.assertEqual(original_view.source_screenshot, moved.source_screenshot)
+        self.assertNotEqual(original_view.screenshot, protected_view.screenshot)
+        self.assertNotEqual(protected_view.screenshot, moved.screenshot)
+        self.assertEqual(protected_view.visual.elements[0].rect, original_view.visual.elements[0].rect)
+
+    async def test_resized_output_cannot_replace_a_future_full_grid(self):
+        from computer_use_mcp import image_delivery
+
+        with patch.object(image_delivery, "_MAX_PNG_BYTES", 4096):
+            small, _, _ = await self.visual_publication(size=(2500, 1000))
+        full, _, _ = await self.visual_publication(size=(2500, 1000))
+        self.assertEqual(full.source_screenshot, small.source_screenshot)
+        self.assertNotEqual(full.screenshot, small.screenshot)
+        with Image.open(BytesIO(full.screenshot)) as image:
+            self.assertEqual(image.size, (2048, 819))
+
+    async def test_capped_visual_uses_the_final_grid_for_inline_input(self):
+        from computer_use.visual import render
+        from computer_use_mcp import image_delivery
+
+        with (
+            patch.object(image_delivery, "_MAX_PNG_BYTES", 4096),
+            patch.object(render, "_render_marked", wraps=render._render_marked) as draw,
+        ):
+            observed, _, images = await self.visual_publication(
+                "from computer_use import VisualRef\n"
+                "item = app.element(VisualRef(1))\n"
+                "saved = item.target\n"
+                "item.click()",
+                size=(2500, 1000),
+            )
+        self.assertEqual(draw.call_count, 2)
+        self.assertEqual(images, [bytes(observed.screenshot)])
+        self.assertLessEqual(len(images[0]), 4096)
+        saved = self.runtime.task_namespace["saved"]
+        with Image.open(BytesIO(images[0])) as delivered:
+            self.assertLess(delivered.width, 2048)
+            self.assertEqual(saved._point, (delivered.width / 2, delivered.height / 2))
+        self.assertEqual(saved._image.point_mappings(saved._point)[0], (1250, 500))
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target().capture, observed.visual.frame_id)
+
+    async def test_reprinting_visual_text_and_marked_image_keeps_one_presentation(self):
+        observed, text, images = await self.visual_publication("print(o.text)\nprint_image(o.screenshot)")
+        self.assertEqual(images, [bytes(observed.screenshot)])
+        self.assertNotIn("previously delivered or superseded", text)
+        self.assertEqual(text.count('v1 "Freight"'), 1)
+        self.assertEqual(text.count("Freight"), 1)
+
+    async def test_covered_ocr_keeps_the_original_diagnostics_without_repeating_every_rectangle(self):
+        with patch("computer_use.client.computer.build_visual_index", return_value=None):
+            observed, text, images = await self.visual_publication()
+        self.assertEqual(observed.visual.elements, ())
+        self.assertIn("no additional", text)
+        self.assertNotIn("recognized text and image-pixel rectangles", text)
+        self.assertEqual(images, [bytes(observed.screenshot)])
+        explicit = await self.execute("print_image(o.source_screenshot)")
+        raw = "\n".join(block["text"] for block in explicit["content"] if block["type"] == "text")
+        self.assertIn("Freight", raw)
+        self.assertIn("recognized text and image-pixel rectangles", raw)
+
+    async def test_explicit_original_image_is_distinct_from_marked_delivery(self):
+        observed, text, images = await self.visual_publication("print_image(o.source_screenshot)")
+        self.assertEqual(len(images), 2)
+        self.assertIn(bytes(observed.screenshot), images)
+        self.assertIn(bytes(observed.source_screenshot), images)
+        self.assertEqual(text.count('v1 "Freight"'), 1)
+
+    async def test_identical_pixels_retain_each_observation_legend_and_current_frame(self):
+        observed, text, images = await self.visual_publication(
+            'second = app.read(view="both", visual="always")', labels=("Freight", "Cargo")
+        )
+        self.assertEqual(len(images), 2)
+        second = self.runtime.task_namespace["second"]
+        self.assertNotEqual(observed.visual.frame_id, second.visual.frame_id)
+        self.assertIn('v1 "Freight"', text)
+        self.assertIn('v1 "Cargo"', text)
+        self.assertIs(self.app._visual, second.visual)
+
+    @staticmethod
+    def visual_facts(label):
+        return {
+            "source": "macOSVision", "status": "complete", "truncated": False, "language": "en",
+            "lines": [{"text": label, "rect": {"x": 14, "y": 18, "width": 40, "height": 12}}],
+        }
+
+    async def test_composite_ocr_budget_keeps_a_later_members_only_target(self):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        async def read(request):
+            if isinstance(request, UIPointer):
+                return await self.visual_pointer(request)
+            crowded = self.visual_facts("Sheet")
+            crowded["lines"] = [
+                {"text": f"Cell{i}", "rect": {"x": 11 * (i % 8), "y": 9 * (i // 8), "width": 8, "height": 7}}
+                for i in range(64)
+            ]
+            crowded["lines"][-1] = crowded["lines"][0]
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, [
+                self.source_part("a", "base", "white", visual=crowded),
+                self.source_part("b", "panel", "gray", visual=self.visual_facts("Apply")),
+            ])
+            self.app._image = canvas
+            return publish(
+                self.controller, self.app, DisplayDocument(tuple(notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+        ):
+            result = await self.execute("o = app.read(view='both', visual='always')")
+            visual = self.runtime.task_namespace["o"].visual
+            self.assertTrue(visual.truncated)
+            self.assertEqual(len(visual.elements), 64)
+            self.assertEqual(visual.elements[-1].label, "Apply")
+            self.assertIn('v64 "Apply"', "\n".join(b["text"] for b in result["content"] if b["type"] == "text"))
+            await self.execute("from computer_use import VisualRef\napp.element(VisualRef(64)).click()")
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target().capture, "panel")
+
+    async def test_unconfirmed_single_view_keeps_ocr_text_without_an_unusable_numbered_target(self):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        async def read(_request):
+            source = self.source_part("a", "old", "gray", visual=self.visual_facts("Freight"))
+            source.source = SimpleNamespace(scope_confirmed=False, source_directory=self.app._instance.directory)
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, [source])
+            self.assertFalse(canvas.pieces[0].scope_confirmed)
+            return publish(
+                self.controller, None, DisplayDocument(tuple(notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+        ):
+            result = await self.execute('o = app.read(view="both", visual="always")')
+        observed = self.runtime.task_namespace["o"]
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertIn("current scope unconfirmed", text)
+        self.assertIn("Freight", text)
+        self.assertNotIn('v1 "Freight"', text)
+        self.assertEqual(observed.visual.elements, ())
+        self.assertEqual(observed.screenshot, observed.source_screenshot)
+        self.assertIsNone(self.app._instance.delivered_image)
+
+    async def test_expired_presentation_supplies_raw_ocr_when_the_legend_was_not_published(self):
+        from computer_use.session.operations import OperationDeadlineExceeded
+
+        async def read(_request):
+            image = self.capture(self.app, "a", visual=self.visual_facts("Freight"))
+            return publish(
+                self.controller, self.app, "Tree: unavailable", image.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+            patch.object(self.runtime.presenter, "prepare", side_effect=OperationDeadlineExceeded("test limit")),
+        ):
+            result = await self.runtime.execute({"executionId": 1, "code": 'app.read(view="both", visual="always")'})
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertTrue(result["isError"])
+        self.assertIn("Prepared image: available", text)
+        self.assertNotIn('v1 "Freight"', text)
+        self.assertIn("Freight", text)
+        self.assertIn("Window reference:", text)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+
+    async def test_different_ocr_captions_remain_visible_on_identical_raw_images(self):
+        for number, label in enumerate(("Freight", "Cargo", "Cargo")):
+            image = self.capture(self.app, "a", visual=self.visual_facts(label))
+            self.runtime.task_namespace[f"raw{number}"] = image.png
+        result = await self.execute("print_image(raw0)\nprint_image(raw1)\nprint_image(raw2)")
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertEqual(text.count("Freight"), 1)
+        self.assertEqual(text.count("Cargo"), 1)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 2)
+        self.assertIs(self.app._instance.delivered_image, self.captures[-1])
+
+    async def test_forced_read_without_provider_evidence_keeps_identical_pixels_unmarked(self):
+        previous, _, _ = await self.visual_publication()
+        self.controller.transport.capabilities = ("nativeCapture", "nativeVisualText")
+
+        async def read(_request):
+            image = self.capture(self.app, "a")
+            return publish(
+                self.controller, self.app, "Tree: unavailable", image.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with patch.object(self.controller, "run", new=read):
+            result = await self.execute('o = app.read(view="both", visual="always")')
+        current = self.runtime.task_namespace["o"]
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        images = [base64.b64decode(b["data"]) for b in result["content"] if b["type"] == "image"]
+        self.assertEqual(previous.visual.source, "macOSVision")
+        self.assertEqual(previous.source_screenshot, current.source_screenshot)
+        self.assertEqual(images, [bytes(current.source_screenshot)])
+        self.assertIs(self.app._visual, current.visual)
+        self.assertEqual(current.visual.elements, ())
+        self.assertEqual(current.visual.source, "unavailable")
+        self.assertIn("source=unavailable", text)
+        self.assertNotIn('v1 "Freight"', text)
+
+    async def test_an_identical_plain_image_does_not_hide_a_later_unavailable_ocr_reason(self):
+        failed = dict(self.visual_facts("ignored"), lines=[], status="unavailable", reason="recognition timeout")
+        self.runtime.task_namespace["plain"] = self.capture(self.app, "a").png
+        self.runtime.task_namespace["failed"] = self.capture(self.app, "a", visual=failed).png
+        result = await self.execute("print_image(plain)\nprint_image(failed)")
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertEqual(text.count("recognition timeout"), 1)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+
+    async def check_deferred_ocr(self, visual, evidence):
+        self.runtime.task_namespace["plain"] = self.capture(self.app, "a").png
+        self.runtime.task_namespace["rich"] = self.capture(self.app, "a", visual=visual).png
+        # Leave room for a plain caption and a continuation, but not the extra OCR evidence.
+        code = f'print("x" * {OutputBuffer.TEXT_LIMIT - 500})\nprint_image(plain)\nprint_image(rich)'
+        result = await self.execute(code)
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertNotIn(evidence, text)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+        self.assertIn("print_image(captured_image_1)", text[-180:])
+        self.assertIs(self.app._instance.delivered_image, self.captures[0])
+        result = await self.execute("print_image(captured_image_1)")
+        self.assertIn(evidence, "\n".join(b["text"] for b in result["content"] if b["type"] == "text"))
+        self.assertIs(self.app._instance.delivered_image, self.captures[1])
+        await self.execute("click(alias)")
+        self.assertEqual(self.last_target().capture, self.captures[1].pieces[0].image.target.capture)
+
+    async def test_ocr_upgrade_that_does_not_fit_waits_for_its_own_delivery(self):
+        label = "Freight " + "item " * 36 + "cost"
+        await self.check_deferred_ocr(self.visual_facts(label), label)
+
+    async def test_ocr_failure_that_does_not_fit_is_retrievable(self):
+        reason = "recognition timeout: " + "detail " * 25 + "end"
+        failed = dict(self.visual_facts("ignored"), lines=[], status="unavailable", reason=reason)
+        await self.check_deferred_ocr(failed, reason)
+
+    async def test_visual_table_keeps_its_windows_canvas_when_mark_drawing_fails(self):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+
+        async def read(_request):
+            parts = [
+                self.source_part(key, key, color, visual=dict(self.visual_facts(key), source="windowsOCR"))
+                for key, color in (("a", "red"), ("b", "blue"))
+            ]
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, parts)
+            self.app._image = canvas
+            self.captures.append(canvas)
+            return publish(
+                self.controller, self.app, DisplayDocument(tuple(notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+            patch("computer_use.client.computer.render_marks", return_value=None),
+        ):
+            result = await self.execute('o = app.read(view="both", visual="always")')
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertIn("text only", text)
+        self.assertIn("recognized text and image-pixel rectangles", text)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+        self.assertIs(self.app._instance.delivered_image, self.captures[-1])
+        await self.execute("from computer_use import VisualRef\nitem = app.element(VisualRef(2)).target")
+        self.assertEqual(self.runtime.task_namespace["item"]._binding.capture, "b")
+
+    async def test_bound_visual_view_releases_its_full_size_overlay_and_reprints_once(self):
+        observed, _, images = await self.visual_publication(size=(2500, 1000))
+        self.assertIs(observed.get("marked"), observed.screenshot)
+        encoded = []
+
+        def count(payload):
+            encoded.append(len(payload))
+            return base64.b64encode(payload)
+
+        with (
+            patch("computer_use_mcp.runtime.base64", new=SimpleNamespace(b64encode=count)),
+            patch("computer_use_mcp.runtime.prepare_image", side_effect=AssertionError("unexpected PNG encoding")),
+        ):
+            result = await self.execute("print_image(bytes(o.screenshot))\nprint_image(o.screenshot)")
+        self.assertEqual(encoded, [len(images[0])])
+        self.assertEqual([base64.b64decode(b["data"]) for b in result["content"] if b["type"] == "image"], images)
+
+    def test_retaining_a_public_view_releases_transport_strings_including_nested_windows(self):
+        from computer_use_mcp.image_presentation import PresentationImages
+
+        class Encoded(str):
+            pass
+
+        images = PresentationImages()
+        source = self.capture(self.app, "a").png
+        window = prepare_image(source)
+        parent = replace(window, members=(window,))
+        first = Encoded("member")
+        second = Encoded("canvas")
+        refs = weakref.ref(first), weakref.ref(second)
+        view = images.create((b"fingerprint", parent, second, None, None, ((b"x", window, first, None, None, ()),)))
+        del first, second
+        self.assertIs(images.prepared(view)[1], parent)
+        self.assertTrue(all(ref() is None for ref in refs))
+        alias = bytes(view)
+        weak = weakref.ref(view)
+        del view
+        gc.collect()
+        self.assertIsNone(weak())
+        self.assertIsNone(images.prepared(alias))
+
+    async def test_inline_visual_center_does_not_publish_or_borrow_raw_coordinates(self):
+        window = ref(self.app, "a")
+        scope = f"window={window}"
+        self.runtime.task_namespace["baseline"] = lambda: self.app._instance.delivered_image
+        observed, text, images = await self.visual_publication(
+            "from computer_use import VisualRef, ComputerUseError\n"
+            "chosen = next(entry.ref for entry in o.visual.elements if entry.label == 'Freight')\n"
+            f"item = app.element(VisualRef(chosen), {scope})\n"
+            "saved = item.target\n"
+            "assert baseline() is None\n"
+            "try:\n"
+            f"    app.point((20, 30), {scope})\n"
+            "except ComputerUseError as error:\n"
+            "    assert error.code == 'snapshot_expired'\n"
+            "else:\n"
+            "    raise AssertionError('An unpublished visual region granted arbitrary coordinates')\n"
+            "item.click()",
+            size=(2500, 1000), fixed=True, visual="auto",
+        )
+        self.assertEqual(self.write.arun.await_count, 1)
+        self.assertEqual(self.last_target().capture, observed.visual.frame_id)
+        saved = self.runtime.task_namespace["saved"]
+        self.assertEqual(saved._point, (1024, 409.5))
+        self.assertEqual(saved._image.point_mappings(saved._point)[0], (1250, 500))
+        self.assertIn('v1 "Freight"', text)
+        self.assertEqual(images, [bytes(observed.screenshot)])
+        with patch.object(self.controller, "run", new=self.visual_pointer):
+            await self.execute("app.click(at=saved)")
+        self.assertEqual(self.write.arun.await_count, 2)
+        self.assertEqual(self.last_target().capture, observed.visual.frame_id)
+
+    async def test_inline_visual_uses_the_new_app_frame_over_a_previous_delivery(self):
+        await self.execute("observe(app, 'b')")
+        prior = self.captures[-1]
+        self.runtime.task_namespace["previous"] = lambda: self.app._instance.delivered_image is prior
+        current, _, _ = await self.visual_publication(
+            "from computer_use import VisualRef\n"
+            "item = app.element(VisualRef(1))\n"
+            "assert previous()\n"
+            "item.click()"
+        )
+        self.assertEqual(self.write.arun.await_count, 1)
+        self.assertNotEqual(self.last_target().capture, prior.pieces[0].image.target.capture)
+        self.assertEqual(self.last_target().capture, current.visual.frame_id)
+
+    async def test_inline_visual_has_no_authority_after_scope_exit_without_delivery(self):
+        _, _, images = await self.visual_publication(
+            "from computer_use import VisualRef\n"
+            "item = app.element(VisualRef(1))\n"
+            "saved = item.target\n"
+            "item.click()",
+            omit_image=True,
+        )
+        self.assertEqual(self.write.arun.await_count, 1)
+        self.assertEqual(images, [])
+        self.assertIsNone(self.app._instance.delivered_image)
+        await self.assert_saved_visual_unavailable()
+        result = await self.runtime.execute({"executionId": 2, "code": "item.click()"})
+        self.assertTrue(result.get("isError"))
+        self.assertIn("requires a delivered image", result["content"][-1]["text"])
+        self.assertNotIn("then act in a later call", result["content"][-1]["text"])
+        self.assertEqual(self.write.arun.await_count, 1)
+
+    async def test_global_visual_center_is_script_local_until_delivered(self):
+        connection = self.global_connection()
+        code = "from computer_use import VisualRef\nsaved = app.element(VisualRef(1)).target\n"
+        observed, _, images = await self.visual_publication(
+            code + "computer.click(target=saved)", omit_image=True, size=(2500, 1000),
+        )
+        self.assertEqual(images, [])
+        self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
+        locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
+        self.assertEqual(locator["target"]["capture"], observed.visual.frame_id)
+        self.assertEqual(locator["point"], {"x": 1250, "y": 500})
+
+        async def assert_not_sent(operation):
+            sent = len(connection.requests)
+            result = await self.runtime.execute({"executionId": len(self.events) + 1, "code": operation})
+            self.assertTrue(result.get("isError"))
+            self.assertIn("not been delivered", result["content"][-1]["text"])
+            self.assertEqual(len(connection.requests), sent)
+
+        await assert_not_sent("computer.click(target=saved)")
+        current, _, images = await self.visual_publication(code)
+        self.assertTrue(images)
+        await self.execute("computer.click(target=saved)")
+        locator = connection.requests[-3][1]["intent"]["parameters"]["windowPoint"]
+        self.assertEqual(locator["target"]["capture"], current.visual.frame_id)
+        self.runtime.executor.call(images_state.reset_image_delivery)
+        await assert_not_sent("computer.scroll('down', target=saved)")
+
+    async def test_stopped_image_keeps_its_evidence_and_target_without_recommending_more_input(self):
+        stop = ExecutionCancellation()
+        image = self.capture(self.app, "a", visual=self.visual_facts("Freight"))
+        self.runtime.task_namespace.update(pic=image.png, stop_now=stop.cancel)
+        result = await self.runtime.execute(
+            {"executionId": 1, "code": "print_image(pic)\nstop_now()\nclick(alias)"}, cancellation=stop,
+        )
+        self.assertTrue(result["isError"])
+        self.write.arun.assert_not_awaited()
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        picture, = [b for b in result["content"] if b["type"] == "image"]
+        for caption in (text, picture["_meta"]["computer-use"]["caption"]):
+            self.assertIn("Freight", caption)
+            self.assertIn(f"Window reference: {ref(self.app, 'a')}", caption)
+            self.assertNotIn("Preview this point", caption)
+            self.assertNotIn("click(", caption)
+        self.assertIs(self.app._instance.delivered_image, image)
+        resumed = await self.execute("print_image(pic)\nclick(alias)")
+        self.assertIn("App click:", resumed["content"][0]["text"])
+        self.assertEqual(self.last_target(), image.pieces[0].image.target)
+
+    async def test_cancelled_script_clears_visual_authority_from_copied_contexts(self):
+        from computer_use.session.visual_continuation import (
+            script_visual_coordinates,
+            script_visual_frame,
+            script_visual_target,
+        )
+
+        stop = ExecutionCancellation()
+        self.runtime.task_namespace.update(snapshot=copy_context, cancel_now=stop.cancel)
+        observed, _, images = await self.visual_publication(
+            "from computer_use import VisualRef\n"
+            "item = app.element(VisualRef(1))\n"
+            "saved = item.target\n"
+            "inherited = snapshot()\n"
+            "cancel_now()\n"
+            "item.click()",
+            omit_image=True, cancellation=stop,
+        )
+        self.assertTrue(stop.cancelled.is_set())
+        self.assertEqual(images, [])
+        saved = self.runtime.task_namespace["saved"]
+        inherited = self.runtime.task_namespace["inherited"]
+        self.assertIsNone(inherited.run(script_visual_coordinates, None))
+        self.assertIsNone(inherited.run(script_visual_frame, observed.visual))
+        self.assertFalse(inherited.run(script_visual_target, saved._image, images_state.image_delivery_epoch()))
+        await self.assert_saved_visual_unavailable()
+        self.write.arun.assert_not_awaited()
+
+    async def test_inline_visual_fallback_rejects_an_old_table_and_another_window(self):
+        selected = ref(self.app, "a")
+        observed, _, _ = await self.visual_publication(
+            "from computer_use import VisualRef, ComputerUseError\n"
+            f"old = app.element(VisualRef(1), window={selected})\n"
+            f"fresh = app.read(view='image', window={selected}, visual='always')\n"
+            "try:\n"
+            "    old.click()\n"
+            "except ComputerUseError as error:\n"
+            "    assert error.code == 'stale_frame'\n"
+            "else:\n"
+            "    raise AssertionError('An old visual element followed a new table')\n"
+            "try:\n"
+            f"    app.element(VisualRef(1), window={ref(self.app, 'b')}).click()\n"
+            "except ComputerUseError as error:\n"
+            "    assert error.code == 'stale_target'\n"
+            "else:\n"
+            "    raise AssertionError('A reference crossed window scopes')\n"
+            f"app.element('Cargo', window={selected}, timeout_ms=0).click()",
+            fixed=True, labels=("Freight", "Cargo"),
+        )
+        self.assertEqual(self.write.arun.await_count, 1)
+        self.assertNotEqual(self.last_target().capture, observed.visual.frame_id)
+        self.assertEqual(self.last_target().capture, self.runtime.task_namespace["fresh"].visual.frame_id)
+
+    async def test_identical_prior_pixels_cannot_acknowledge_a_new_unpublished_visual_target(self):
+        first, _, _ = await self.visual_publication()
+        current, _, images = await self.visual_publication(
+            "from computer_use import VisualRef\n"
+            "item = app.element(VisualRef(1))\n"
+            "saved = item.target\n"
+            "item.click()",
+            labels=("Cargo",), omit_image=True,
+        )
+        self.assertEqual(first.source_screenshot, current.source_screenshot)
+        self.assertEqual(images, [])
+        self.assertEqual(self.write.arun.await_count, 1)
+        self.assertEqual(self.last_target().capture, current.visual.frame_id)
+        await self.assert_saved_visual_unavailable()
+        self.write.arun.assert_awaited_once()
+
+    async def test_windows_auto_preserves_the_last_image_slot_for_the_same_window(self):
+        self.controller.transport.platform = "windows"
+        self.controller.transport.capabilities = ("nativeCapture", "nativeVisualText")
+        adopt(self.controller, self.app, {**directory(surface("a")), "platform": "windows"})
+
+        async def read(request):
+            image = self.capture(self.app, "a").png if request.view == "both" else None
+            return publish(
+                self.controller, self.app, "Document text: Open items", image,
+                on_observation=explicit_observation_completed,
+            )
+
+        # Exactly one body, one caption and one image still fit.
+        self.runtime.task_namespace["block"] = lambda: self.runtime.emit({"type": "text", "text": "prior content"})
+        with patch.object(self.controller, "run", new=read):
+            result = await self.execute(
+                f"for _ in range({OutputBuffer.BLOCK_LIMIT - 3}): block()\n"
+                f"o = app.read(view='both', visual='auto', window={ref(self.app, 'a')})"
+            )
+        body, caption, image = result["content"][-3:]
+        self.assertIn("Open items", body["text"])
+        self.assertIn("Image: window", caption["text"])
+        self.assertEqual(image["type"], "image")
+        self.assertEqual(base64.b64decode(image["data"]), self.runtime.task_namespace["o"].screenshot)
+
+    async def test_app_automatic_recognition_uses_each_current_member_once(self):
+        await self.automatic_recognition("macos", "macOSVision")
+
+    async def test_windows_automatic_recognition_delivers_one_member_aware_observation(self):
+        await self.automatic_recognition("windows", "windowsOCR")
+
+    async def automatic_recognition(self, platform, provider):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+        from computer_use.session.capture_options import visual_text_requested, window_visual_text
+
+        # The host exposes its body. A separate panel draws its own button.
+        # A verdict based on the concatenated app tree silently loses the panel.
+        facts = directory(surface("a"), surface("b", parent="a"))
+        adopt(self.controller, self.app, {**facts, "platform": platform})
+        self.controller.transport.platform = platform
+        self.controller.transport.capabilities = ("nativeCapture", "nativeVisualText")
+        observed = []
+        requests = []
+
+        async def read(request):
+            if isinstance(request, UIPointer):
+                return await self.visual_pointer(request)
+            observed.append(request.view)
+            text = "Document text: Already covered"
+            if request.view == "tree":
+                return publish(
+                    self.controller, self.app, "Probe only. " + text, None,
+                    on_observation=explicit_observation_completed,
+                )
+            parts = []
+            for key, name, sparse in (("a", "Body", False), ("b", "Apply", True)):
+                tree = SimpleNamespace(capture=SimpleNamespace(visual_text_needed=lambda value=sparse: value))
+                with window_visual_text(tree):
+                    requests.append((key, visual_text_requested()))
+                    facts = {**self.visual_facts(name), "source": provider} if visual_text_requested() else None
+                    parts.append(self.source_part(key, "capture-" + key, "white", visual=facts))
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, parts)
+            self.app._image = canvas
+            return publish(
+                self.controller, self.app, DisplayDocument.join((text, *notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with patch.object(self.controller, "run", new=read):
+            result = await self.execute("o = app.read(view='both', visual='auto')")
+            blocks = result["content"]
+            text = "\n".join(b["text"] for b in blocks if b["type"] == "text")
+            self.assertNotIn("Probe only", text)
+            self.assertEqual((observed, requests), (["both"], [("a", False), ("b", True)]))
+            self.assertEqual(sum(b["type"] == "image" for b in blocks), 1)
+            self.assertIn('v1 "Apply"', text)
+            self.assertIn(f"source={provider}", text)
+            await self.execute("from computer_use import VisualRef\napp.element(VisualRef(1)).click()")
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target().capture, "capture-b")
+
+    async def test_scaled_visual_center_keeps_the_opaque_child_pixel_after_mark_reuse(self):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+        from computer_use.visual import render
+
+        adopt(self.controller, self.app, directory(surface("a"), surface("b", parent="a")))
+
+        async def read(request):
+            if isinstance(request, UIPointer):
+                return await self.visual_pointer(request)
+            number = len(self.captures)
+            facts = self.visual_facts(("Export", "Share")[number])
+            facts["lines"][0]["rect"]["x"] = 35  # Center x=55. Child is transparent at x=54.
+            # The parent is fitted to 2048 pixels. The child gives the composite a 1:1 grid.
+            parent = self.source_part("a", f"base{number}", "red", size=(2048, 82))
+            parent.image = replace(
+                parent.image, coordinates={"nativeSpace": "screen", "toNative": (2400 / 2048, 0, 0, 96 / 82, 0, 0)},
+            )
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, [
+                parent,
+                self.source_part("b", f"child{number}", (0, 0, 0, 0), visual=facts, opaque=(55, 18, 59, 30)),
+            ])
+            pixels = replace(canvas, delivered_coordinates=None)
+            self.assertEqual(pixels.hit((55, 24))[0].window, "b")
+            self.assertEqual(pixels.hit((54.75, 24))[0].window, "a")
+            self.app._image = canvas
+            self.captures.append(canvas)
+            return publish(
+                self.controller, self.app, DisplayDocument(tuple(notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+            patch.object(render, "_render_marked", wraps=render._render_marked) as draw,
+        ):
+            select = "item = app.element(VisualRef(1))\nsaved = item.target\nitem.click()"
+            await self.execute(
+                "from computer_use import VisualRef\nfirst = app.read(view='both', visual='always')\n" + select
+            )
+            first = self.runtime.task_namespace["saved"]
+            result = await self.execute("second = app.read(view='both', visual='always')")
+            await self.execute(select)
+        self.assertEqual(draw.call_count, 1)
+        second = self.runtime.task_namespace["second"]
+        self.assertTrue(any('v1 "Share"' in part.get("text", "") for part in result["content"]))
+        (received,) = (base64.b64decode(part["data"]) for part in result["content"] if part["type"] == "image")
+        self.assertEqual(received, bytes(second.screenshot))
+        with Image.open(BytesIO(second.source_screenshot)) as source, Image.open(BytesIO(received)) as shown:
+            self.assertEqual((source.size, shown.size), ((2400, 96), (2048, 81)))
+        sent = [call.args[0].target.capture for call in self.write.arun.await_args_list]
+        self.assertEqual(sent, ["child0", "child1"])
+        self.assertEqual(first._binding.capture, "child0")
+        self.assertEqual(self.runtime.task_namespace["saved"]._binding.capture, "child1")
+        # A caller's raw point at x=54.75 in the source remains on the parent.
+        await self.execute("click(app, (46.72, 20.25))")
+        self.assertEqual(self.last_target().capture, "base1")
+
+    async def test_visual_frame_tracks_the_member_drawing_through_a_transparent_child(self):
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        adopt(self.controller, self.app, directory(surface("a"), surface("b", parent="a")))
+
+        async def read(request):
+            if isinstance(request, UIPointer):
+                return await self.visual_pointer(request)
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, [
+                self.source_part("a", "base", "red", visual=self.visual_facts("Export")),
+                self.source_part("b", "transparent", (0, 0, 0, 0)),
+            ])
+            self.assertEqual([p.window for p in canvas.point_mappings((34, 24))[1]], ["b", "a"])
+            self.assertEqual(canvas.hit((34, 24))[0].window, "a")
+            self.app._image = canvas
+            return publish(
+                self.controller, self.app, DisplayDocument(tuple(notes)), canvas.png,
+                on_observation=explicit_observation_completed,
+            )
+
+        with (
+            patch.object(self.controller, "run", new=read),
+            patch.object(App, "_visual_text_supported", return_value=True),
+        ):
+            for key in ("a", "b"):
+                with self.subTest(refreshed=key):
+                    code = (
+                        "from computer_use import VisualRef\n"
+                        "o = app.read(view='both', visual='always')\n"
+                        "item = app.element(VisualRef(1))\n"
+                        f"later = capture(alias, {key!r})\n"
+                        "saved = item.target\n"
+                        "item.click()"
+                    )
+                    result = await self.runtime.execute({"executionId": len(self.events) + 1, "code": code})
+                    if key == "a":
+                        self.write.arun.assert_not_awaited()
+                        self.assertTrue(result.get("isError"))
+                        self.assertIn("superseded image", result["content"][-1]["text"])
+                    else:
+                        self.assertFalse(result.get("isError"))
+                        self.write.arun.assert_awaited_once()
+                        self.assertEqual(self.runtime.task_namespace["saved"]._binding, self.last_target())
+                        self.assertEqual(self.last_target().capture, "base")
+        connection = self.global_connection()
+        await self.execute("computer.click(target=saved)")
+        locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
+        self.assertEqual(locator["target"]["capture"], "base")
+
+    async def test_inline_visual_rechecks_window_aliases_and_the_delivery_epoch(self):
+        code = (
+            "from computer_use import VisualRef, ComputerUseError\n"
+            "item = app.element(VisualRef(1))\n"
+            "saved = item.target\n"
+            "later = capture(alias, 'a')\n"
+            "try:\n"
+            "    item.click()\n"
+            "except ComputerUseError as error:\n"
+            "    assert error.code == 'stale_frame'\n"
+            "else:\n"
+            "    raise AssertionError('The alias changed this frame')\n"
+            "reset_epoch()\n"
+        )
+        self.runtime.task_namespace["reset_epoch"] = lambda: self.runtime.executor.call(images_state.reset_image_delivery)
+        await self.visual_publication(code)
+        await self.assert_saved_visual_unavailable()
+        self.write.arun.assert_not_awaited()
+
+    async def test_visual_action_and_preview_share_the_fixed_windows_projected_frame(self):
+        _, text, _ = await self.visual_publication(size=(2500, 1000), fixed=True, visual="auto")
+        self.assertEqual(len(self.captures), 1)
+        self.assertIn("from computer_use import VisualRef", text)
+        self.assertIn(f"app.element(VisualRef(n), window={ref(self.app, 'a')})", text)
+        await self.execute(
+            "from computer_use import VisualRef\n"
+            f"item = app.element(VisualRef(1), window={ref(self.app, 'a')})\n"
+            "saved = item.target"
+        )
+        saved = self.runtime.task_namespace["saved"]
+        self.assertEqual(saved._point, (1024, 409.5))
+        self.assertEqual(saved._binding, self.captures[-1].pieces[0].image.target)
+        with patch.object(self.controller, "run", new=AsyncMock(return_value="sent")) as run:
+            await self.execute("item.click()")
+        request = run.await_args.args[0]
+        self.assertEqual(request.points, (saved._point,))
+        pixel, (piece,) = request.image.point_mappings(request.points[0])
+        self.assertEqual(pixel, (1250, 500))
+        self.assertEqual(piece.image.target, saved._binding)
+
+    async def test_visual_handle_never_rebinds_to_an_aliases_new_image(self):
+        await self.visual_publication()
+        await self.execute("from computer_use import VisualRef\nitem = app.element(VisualRef(1))")
+        await self.execute("observe(alias, 'a')")
+        with patch.object(self.controller, "run", new=AsyncMock(return_value="sent")) as run:
+            await self.execute(
+                "from computer_use import ComputerUseError\n"
+                "try:\n"
+                "    item.click()\n"
+                "except ComputerUseError as error:\n"
+                "    assert error.code == 'stale_frame' and error.effect == 'none'\n"
+                "else:\n"
+                "    raise AssertionError('old label targeted the new frame')"
+            )
+        run.assert_not_awaited()
+
+    async def test_stopped_or_interrupted_preview_keeps_coordinates_without_suggesting_a_click(self):
+        await self.execute("observe(window, 'a')")
+        stop = ExecutionCancellation()
+        self.runtime.task_namespace["stop_now"] = stop.cancel
+        code = f"p = app.point((20, 30), window={ref(self.app, 'a')})\np.preview()\nstop_now()\nclick(alias)"
+        result = await self.runtime.execute({"executionId": 32, "code": code}, cancellation=stop)
+        self.assertTrue(result["isError"])
+        self.write.arun.assert_not_awaited()
+        streamed = [e["output"] for e in self.events if e.get("executionId") == 32 and "output" in e]
+        for name, blocks in (("stopped", result["content"]), ("interrupted", streamed)):
+            with self.subTest(name=name):
+                text, image = blocks
+                for caption in (text["text"], image["_meta"]["computer-use"]["caption"]):
+                    self.assertIn("Point preview (20, 30) on the 100x80 screenshot", caption)
+                    self.assertIn("rulers", caption)
+                    self.assertNotIn("click the retained point", caption)
+        resumed = await self.execute("p.preview()")
+        self.assertIn("click the retained point", resumed["content"][0]["text"])
+
+    async def test_window_preview_omission_and_correction_only_gate_the_previewed_point(self):
+        await self.execute("observe(window, 'a')")
+        a = ref(self.app, "a")
+        await self.execute(f"p = app.point((20, 30), window={a})")
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 1):
+            omitted = await self.runtime.execute({"executionId": 2, "code": "p.preview()"})
+        self.assertFalse(any(block["type"] == "image" for block in omitted["content"]))
+        blocked = await self.runtime.execute({"executionId": 3, "code": "app.click(at=p)"})
+        self.assertIn("Click not sent", blocked["content"][-1]["text"])
+
+        self.controller.port.calls.public_call = nullcontext
+        self.controller.interfaces.write = self.write
+        with patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=self.app._instance.directory),
+        ):
+            result = await self.execute(f"q = app.point((40, 30), window={a})\napp.click(at=q)")
+            self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+            self.write.arun.assert_awaited_once()
+            result = await self.runtime.execute(
+                {"executionId": 5, "code": "png = p.preview()\nprint_image(png)\npng.clear()\napp.click(at=p)"}
+            )
+            images = [b for b in result["content"] if b["type"] == "image"]
+            self.assertEqual(len(images), 1)
+            self.assertIn("Point preview", images[0]["_meta"]["computer-use"]["caption"])
+            self.assertNotIn("observationScope", images[0]["_meta"]["computer-use"])
+            self.assertIn("Click not sent", result["content"][-1]["text"])
+            self.write.arun.assert_awaited_once()
+            await self.execute("app.click(at=p)")
+        self.assertEqual(self.write.arun.await_count, 2)
+        action = self.write.arun.call_args.args[0]
+        self.assertEqual((action.intent.parameters["x"], action.intent.parameters["y"]), (20, 30))
+        self.assertEqual(action.target.capture, self.captures[0].pieces[0].image.target.capture)
 
     async def test_attached_menu_model_coordinates_keep_host_and_exact_popup_receiver(self):
         item = self.app._instance.members["b"]
@@ -401,7 +1385,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.click(self.app)
         self.assertEqual(self.last_target(), second.pieces[0].image.target)
 
-    async def test_scaled_window_caption_point_is_reusable_for_explicit_global_click(self):
+    def global_connection(self):
         fixture_directory = TemporaryDirectory()
         self.addCleanup(fixture_directory.cleanup)
         connection = PrimitiveConnection(
@@ -409,6 +1393,52 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(connection.aclose)
         self.controller.port = ConnectionPort(connection, HostPolicy())
+        return connection
+
+    async def test_caption_reuses_published_instance_even_at_zero(self):
+        selector = "instance:5FF60D0E-0EDC-487E-9F07-B110BA5DBDB7:0"
+        references = self.controller.interfaces.references
+        entry = ApplicationEntry("session", selector, "Editor", True)
+        self.assertEqual(references.publish(entry), 0)
+        references.publish(replace(entry, selector=selector[:-1] + "1"))
+        references.publish(replace(entry, session="new-session"))
+        computer = self.runtime.task_namespace["computer"]
+        app = self.runtime.executor.call(computer.app, 0)
+        adopt(self.controller, app, directory(surface("peer"), focus="peer", application=selector))
+        window = ref(app, "peer")
+        self.runtime.task_namespace["peer"] = window_scope(self.controller, app, window)
+        result = await self.execute("picture = capture(peer, 'peer', (2301, 933))\nprint_image(picture.png)")
+        image = next(block for block in result["content"] if block["type"] == "image")
+        caption = image["_meta"]["computer-use"]["caption"]
+        self.assertNotIn(selector, caption)
+        self.assertIn(f"Coordinate target=computer.app(0) (window={window})", caption)
+        click = next(line.removeprefix("App click: ") for line in caption.splitlines() if line.startswith("App click: "))
+        self.assertEqual(click, "computer.app(0).click(at=p)")
+        point = next(
+            line.split(": ", 1)[1]
+            for line in caption.splitlines()
+            if line.startswith(f"Image point for window={window}:")
+        )
+        self.assertEqual(point, f"p = computer.app(0).point((x, y), window={window})")
+        await self.execute(point.replace("(x, y)", "(100, 50)"))
+        with patch.object(self.controller, "run", new=self.visual_pointer):
+            await self.execute(click)
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target(), self.captures[0].pieces[0].image.target)
+        sent = self.write.arun.call_args.args[0].intent.parameters
+        self.assertAlmostEqual(sent["x"], 100 * 2301 / 2048)
+        self.assertAlmostEqual(sent["y"], 50 * 933 / 830)
+
+    async def test_unpublished_capture_caption_remains_reusable_when_reference_published_later(self):
+        result = await self.execute("picture = capture(window, 'a')\nprint_image(picture.png)\npublish_text(app)")
+        image = next(block for block in result["content"] if block["type"] == "image")
+        caption = image["_meta"]["computer-use"]["caption"]
+        self.assertIn("Coordinate target=computer.app('editor')", caption)
+        self.assertIn("p = computer.app('editor').point((x, y)", caption)
+        self.assertIn("App click: computer.app('editor').click(at=p)", caption)
+
+    async def test_scaled_window_caption_point_is_reusable_for_explicit_global_click(self):
+        connection = self.global_connection()
         self.runtime.task_namespace["computer"]._apps[("selector", "editor")] = self.app
         result = await self.execute("picture = capture(window, 'a', (2301, 933))\nprint_image(picture.png)")
         image = next(block for block in result["content"] if block["type"] == "image")
@@ -425,6 +1455,13 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.get("isError"), result)
         # Subsequent unrelated observations cannot relabel the retained point.
         await self.execute("observe(alias, 'b')")
+        # A differently sized read of the same window does not change p's preview or its click.
+        await self.execute("observe(window, 'a')")
+        preview = await self.execute("p.preview()")
+        (block,) = [b for b in preview["content"] if b["type"] == "image"]
+        self.assertIn("2048x830", block["_meta"]["computer-use"]["caption"])
+        with Image.open(BytesIO(base64.b64decode(block["data"]))) as png:
+            self.assertEqual(png.size, (634, 337))
         result = await self.execute("computer.click(target=p)")
         self.assertFalse(result.get("isError"), result)
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
@@ -432,6 +1469,77 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(locator["target"]["capture"], "capture-0")
         self.assertAlmostEqual(locator["point"]["x"], 100 * 2301 / 2048)
         self.assertAlmostEqual(locator["point"]["y"], 50 * 933 / 830)
+
+    async def test_window_read_preview_correction_and_click_share_one_pixel_space(self):
+        for platform in ("macos", "windows", "linux"):
+            with self.subTest(platform=platform):
+                self.controller.port.connection.platform = platform
+                self.controller.port.platform = platform
+                facts = {**self.app._instance.directory, "platform": platform}
+                adopt(self.controller, self.app, facts)
+                await self._check_window_preview_coordinates()
+
+    async def _check_window_preview_coordinates(self):
+        start = len(self.captures)
+        fill = "#20d850"
+
+        def delivered_pixels(result):
+            (block,) = [block for block in result["content"] if block["type"] == "image"]
+            with Image.open(BytesIO(base64.b64decode(block["data"]))) as png:
+                return png.convert("RGB")
+
+        def screenshot(origin):
+            return (
+                f"picture = capture(window, 'a', (2301, 933), '#213850', {origin!r}, (1462, 481, {fill!r}))\n"
+                "print_image(picture.png)"
+            )
+
+        async def click(request, _control):
+            nonlocal fill
+            at = request.intent.parameters
+            if abs(at["x"] - 1462) <= 5 and abs(at["y"] - 481) <= 5:
+                fill = "#345bdb"
+            return "dispatched"
+
+        ref_a = ref(self.app, "a")
+        original = delivered_pixels(await self.execute(screenshot((-470, 73))))
+        self.assertEqual(original.size, (2048, 830))
+        # Choose the control using only the PNG bytes the model actually got.
+        left, top, right, bottom = original.getchannel("G").point(lambda g: 255 if g > 190 else 0).getbbox()
+        x, y = (left + right) // 2, (top + bottom) // 2
+        for point_x in (x - 26, x):
+            result = await self.execute(f"p = app.point(({point_x}, {y}), window={ref_a})\np.preview()")
+            marked = delivered_pixels(result)
+            self.assertEqual(marked.size, (634, 337))
+            # Both candidates lie inside the image, at the centre of their respective 192 x 96 crops.
+            cx, cy = 46 + 96 * 3, 25 + 48 * 3
+            self.assertEqual(marked.getpixel((cx, cy)), original.getpixel((point_x, y)))
+            self.assertEqual(marked.getpixel((cx + 7, cy)), (196, 33, 70))
+            self.assertEqual(marked.getpixel((cx + (x - point_x) * 3, cy)), original.getpixel((x, y)))
+
+        # Re-read after the same window moves. Both the retained target and the next read
+        # stay in window-image pixels. Screen origin never participates in these coordinates.
+        moved = delivered_pixels(await self.execute(screenshot((320, -115))))
+        self.assertEqual(moved.size, original.size)
+        self.assertEqual(moved.getpixel((x, y)), original.getpixel((x, y)))
+        self.controller.port.calls.public_call = nullcontext
+        self.controller.interfaces.write = self.write
+        self.write.arun.reset_mock()
+        self.write.arun.side_effect = click
+        with patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=self.app._instance.directory),
+        ):
+            await self.execute("app.click(at=p)")
+            await self.execute(f"q = app.point(({x}, {y}), window={ref_a})\napp.click(at=q)")
+        for call, capture in zip(self.write.arun.await_args_list, self.captures[start:], strict=True):
+            action = call.args[0]
+            self.assertEqual(action.target.capture, capture.pieces[0].image.target.capture)
+            self.assertAlmostEqual(action.intent.parameters["x"], x * 2301 / original.width)
+            self.assertAlmostEqual(action.intent.parameters["y"], y * 933 / original.height)
+        after_click = delivered_pixels(await self.execute(screenshot((320, -115))))
+        self.assertEqual(after_click.size, original.size)
+        self.assertEqual(after_click.getpixel((x, y)), (52, 91, 219))
 
     async def test_pending_sample_does_not_revoke_delivered_image_or_grant_new_coordinates(self):
         await self.execute("old = observe(app, 'a')")
@@ -575,6 +1683,44 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ComputerUseError, "not been delivered"):
             await self.click(self.app)
 
+    async def test_independent_windows_use_the_delivered_local_pixels_and_preserve_capture_order(self):
+        adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+        with patch(
+            "computer_use_mcp.runtime.prepare_image", side_effect=lambda png: prepare_image(png, max_dimension=50)
+        ):
+            result = await self.execute("both = compose(app, ('a', 'b'))")
+        captions = [b["_meta"]["computer-use"]["caption"] for b in result["content"] if b["type"] == "image"]
+        self.assertEqual(len(captions), 2)
+        canvas = self.captures[-1]
+        self.assertEqual(self.app._instance.image_generation, canvas.generation)
+        for key, source, caption in zip(("a", "b"), canvas.pieces, captions):
+            with self.subTest(window=key):
+                number = ref(self.app, key)
+                self.assertIn("Image: window 50x40 px", caption)
+                self.assertIn(f"Window reference: {number}", caption)
+                ui = window_scope(self.controller, self.app, number)
+                view = WindowReferences.delivered_image(self.app._instance, ui)
+                self.assertEqual(view.generation, canvas.generation)
+                await self.click(ui, (10, 15))
+                self.assertEqual(self.last_target(), source.image.target)
+                parameters = self.write.arun.call_args.args[0].intent.parameters
+                self.assertEqual((parameters["x"], parameters["y"]), (20, 30))
+                with self.assertRaises(ComputerUseError):
+                    await self.click(ui, (60, 15))
+        self.assertEqual(self.write.arun.await_count, 2)
+
+    async def test_late_independent_images_do_not_replace_a_more_recent_window(self):
+        adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+        await self.execute("both = compose(app, ('a', 'b'))")
+        old = self.captures[-1]
+        await self.execute("fresh = observe(window, 'a', (), (), 'red')")
+        latest = self.captures[-1]
+        await self.execute("print_image(both.screenshot)")
+        await self.click(self.window, (20, 30))
+        self.assertEqual(self.last_target(), latest.pieces[0].image.target)
+        await self.click(window_scope(self.controller, self.app, ref(self.app, "b")), (20, 30))
+        self.assertEqual(self.last_target(), old.pieces[1].image.target)
+
     async def test_composite_delivery_bootstraps_inline_window_with_whole_canvas_pixels(self):
         await self.execute("old = observe(window, 'a')")
         old = WindowReferences.delivered_image(self.app._instance, self.window)
@@ -690,6 +1836,10 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         captions = [
             block["_meta"]["computer-use"]["caption"] for block in result["content"] if block["type"] == "image"
         ]
+        self.assertTrue(all(
+            m.get("observationScope") and not m.get("superseded")
+            for m in (b["_meta"]["computer-use"] for b in result["content"] if b["type"] == "image")
+        ))
         old, latest = captions
         a, b = ref(self.app, "a"), ref(self.app, "b")
         self.assertNotIn(f"Image point for window={a}:", old)
@@ -705,6 +1855,21 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last_target().root_window, "b")
         await self.click(self.window)
         self.assertEqual(self.last_target().capture, self.captures[-1].pieces[0].image.target.capture)
+
+    async def test_older_reprint_after_live_capture_cannot_replace_the_current_frame_for_comparison(self):
+        first = await self.execute("old = capture(app, 'a', (100, 80), 'red')\nprint_image(old.png)")
+        scope = first["content"][-1]["_meta"]["computer-use"]["observationScope"]
+        result = await self.execute(
+            "current = capture(alias, 'a', (100, 80), 'blue')\nprint_image(current.png)\nprint_image(old.png)"
+        )
+        live, old = [b["_meta"]["computer-use"] for b in result["content"] if b["type"] == "image"]
+        self.assertEqual(live["observationScope"], scope)
+        self.assertIn("superseded", old["caption"])
+        self.assertEqual(old["observationScope"], scope)
+        self.assertTrue(old["superseded"])
+        self.assertNotIn("superseded", live)
+        await self.click(self.window)
+        self.assertEqual(self.last_target().capture, "capture-1")
 
     async def test_coordinate_hints_follow_capture_generation_even_when_printed_in_reverse(self):
         result = await self.execute(
@@ -867,6 +2032,29 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.last_target(), WindowReferences.delivered_image(self.app._instance, self.window).pieces[0].image.target
         )
 
+    async def test_identical_pixels_keep_distinct_sampled_window_states_but_ignore_capture_times(self):
+        for name, time, foreground in (("first", 1, True), ("same", 1.5, True), ("last", 2, False)):
+            state = {"sampledAt": time, "onScreen": True, "ownerForeground": foreground}
+            self.runtime.task_namespace[name] = self.capture(self.app, "a", windowState=state).png
+        result = await self.execute("print_image(first)\nprint_image(same)\nprint_image(last)")
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertEqual(text.count("ownerForeground=true"), 1)
+        self.assertEqual(text.count("ownerForeground=false"), 1)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 2)
+        self.assertIs(self.app._instance.delivered_image, self.captures[-1])
+
+    async def test_distinct_capture_notes_survive_the_budget_without_early_acknowledgement(self):
+        self.runtime.task_namespace["first"] = self.capture(self.app, "a").png
+        self.runtime.task_namespace["last"] = self.capture(self.app, "a", stopReasons=["partial pixels"]).png
+        code = f'print("x" * {OutputBuffer.TEXT_LIMIT - 500})\nprint_image(first)\nprint_image(last)'
+        result = await self.execute(code)
+        text = "\n".join(b["text"] for b in result["content"] if b["type"] == "text")
+        self.assertIn("print_image(captured_image_1)", text[-180:])
+        self.assertIs(self.app._instance.delivered_image, self.captures[0])
+        delivered = await self.execute("print_image(captured_image_1)")
+        self.assertIn("partial pixels", delivered["content"][0]["text"])
+        self.assertIs(self.app._instance.delivered_image, self.captures[1])
+
     async def test_identical_same_window_pixels_acknowledge_new_native_capture_once_each(self):
         result = await self.execute(
             "first = capture(app, 'a')\nprint_image(first.png)\nsecond = capture(alias, 'a')\nprint_image(second.png)"
@@ -881,6 +2069,25 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual([event["coalesced"] for event in outputs], [False, True])
         self.assertEqual(len({event["capture"]["id"] for event in outputs}), 2)
+
+    async def test_each_independent_window_keeps_a_delivery_route_under_caption_pressure(self):
+        adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+        # The first caption fits in isolation, but not alongside a second
+        # image continuation. Preserve a previously assigned script name.
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 402):
+            result = await self.execute("captured_image_1 = 'local'\no = compose(app, ('a', 'b'))")
+        text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        self.assertIn("Composite", text)
+        self.assertIn("print_image(captured_image_2)", text)
+        self.assertIn("print_image(captured_image_3)", text)
+        self.assertEqual(self.runtime.task_namespace["captured_image_1"], "local")
+        for key, index in (("a", 2), ("b", 3)):
+            ui = window_scope(self.controller, self.app, ref(self.app, key))
+            self.assertIsNone(WindowReferences.delivered_image(self.app._instance, ui))
+            reply = await self.execute(f"print_image(captured_image_{index})")
+            self.assertEqual(sum(block["type"] == "image" for block in reply["content"]), 1)
+            await self.click(ui)
+            self.assertEqual(self.last_target().root_window, key)
 
     async def test_identical_pixels_in_independent_windows_keep_separate_coordinate_domains(self):
         result = await self.execute(
@@ -912,8 +2119,123 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event["coalesced"] for event in outputs], [False, True, False])
         self.assertEqual(len({event["capture"]["id"] for event in outputs}), 3)
 
-    async def historical_capture_is_displayed_without_new_input_authority(self, *, ended):
+    async def test_historical_note_is_shared_only_with_the_matching_published_observation(self):
+        from computer_use.interaction.read.presentation.content import render_text, text
+        from computer_use.interaction.read.presentation.document import DisplayDocument
+
+        def show(mode):
+            part = self.source_part("a", "history-" + mode, "red")
+            part.source = SimpleNamespace(scope_confirmed=False, source_directory=self.app._instance.directory)
+            canvas, notes = InterfaceImagePipeline(self.controller).run(self.app, [part])
+            self.captures.append(canvas)
+            if mode == "ui":
+                notes[:-1] = [text(render_text(note)) for note in notes[:-1]]
+            elif mode == "script":
+                self.runtime.print(render_text(notes.pop(0)))
+            elif mode == "different":
+                notes[-1] = replace(notes[-1], values=(replace(notes[-1].values[0]),))
+            elif mode == "deferred":
+                notes.insert(0, text("x" * 5000))
+            return publish(self.controller, self.app, DisplayDocument(tuple(notes)), canvas.png)
+
+        self.runtime.task_namespace["show"] = lambda mode: self.runtime.executor.call(show, mode)
+        instruction = "Read the current window again"
+        for mode in ("paired", "ui", "script", "different", "deferred", "standalone"):
+            with self.subTest(mode=mode), patch.object(OutputBuffer, "TEXT_LIMIT", 2400):
+                command = "print_image(o.screenshot)" if mode == "standalone" else f"o = show('{mode}')"
+                result = await self.execute(command)
+                parts = result["content"]
+                index = next(i for i, block in enumerate(parts) if block["type"] == "image")
+                self.assertEqual(parts[index]["_meta"]["computer-use"]["caption"].count(instruction), 1)
+                self.assertEqual(parts[index - 1]["text"].count(instruction), int(mode != "paired"))
+                body = "\n".join(block["text"] for block in parts[: index - 1] if block["type"] == "text")
+                self.assertEqual(body.count(instruction), int(mode in ("paired", "ui", "script", "different")))
+
+    def unconfirmed_a(self, color="red"):
+        part = self.source_part("a", "history-a", color)
+        part.source = SimpleNamespace(scope_confirmed=False, source_directory=self.app._instance.directory)
+        canvas, _ = InterfaceImagePipeline(self.controller).run(self.app, [part])
+        self.runtime.task_namespace["history"] = canvas
+        return canvas
+
+    async def test_unconfirmed_delivery_cannot_fall_back_to_previous_pixels_for_new_points(self):
+        number = ref(self.app, "a")
+        await self.execute("old = observe(window, 'a')")
+        original = self.window._image.pieces[0].image.target
+        await self.execute(f"saved = app.point((20, 30), window={number})")
+        canvas = self.unconfirmed_a()
+        # Sampling or omitting the image alone cannot displace delivered coordinates.
+        await self.click(self.window)
+        self.assertEqual(self.last_target(), original)
+        result = await self.execute("print_image(history.png)")
+        image = next(block for block in result["content"] if block["type"] == "image")
+        self.assertIsNone(canvas.delivered)
+        for view in (self.app, self.window):
+            with self.subTest(anchor=view._anchor), self.assertRaisesRegex(ComputerUseError, "no current image mapping"):
+                await self.click(view)
+        self.assertIn("Read the current window again", image["_meta"]["computer-use"]["caption"])
+        self.window._image = canvas
+        self.assertIsNone(WindowReferences.delivered_image(self.app._instance, self.window))
+        await self.execute("print_image(old.screenshot)")
+        for scope in ("", f", window={number}"):
+            result = await self.runtime.execute(
+                {"executionId": len(self.events) + 1, "code": f"app.point((20, 30){scope})"}
+            )
+            self.assertTrue(result.get("isError"))
+            self.assertIn("no current image mapping", result["content"][-1]["text"])
+
+        # A previously bound point still names its original pixels and native capture.
+        self.assertIn(original.capture, self.controller.port.capture_references)
+        self.controller.port.calls.public_call = nullcontext
+        self.controller.interfaces.write = self.write
+        with patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=self.app._instance.directory),
+        ):
+            await self.execute("app.click(at=saved)")
+        self.assertEqual(self.last_target(), original)
+        await self.execute("new = observe(alias, 'a')")
+        await self.click(self.window)
+        self.assertEqual(self.last_target(), self.alias._image.pieces[0].image.target)
+
+    async def test_unconfirmed_delivery_does_not_replace_a_newer_or_different_window_map(self):
+        await self.execute("old = observe(window, 'a')\npeer = observe(alias, 'b')")
+        peer = self.alias._image.pieces[0].image.target
+        self.unconfirmed_a()
+        await self.execute("print_image(history.png)")
+        await self.click(self.app)
+        self.assertEqual(self.last_target(), peer)
+        with self.assertRaisesRegex(ComputerUseError, "no current image mapping"):
+            await self.click(self.window)
+        self.unconfirmed_a("blue")
+        await self.execute("pending = capture(alias, 'a')\nprint_image(history.png)")
         state = self.app._instance
+        self.assertIs(state.sampled_window_images[WindowIdentity.of(state.members["a"])], self.alias._image)
+        await self.execute("print_image(pending.png)\nprint_image(history.png)")
+        for view in (self.app, self.window):
+            await self.click(view)
+            self.assertEqual(self.last_target(), self.alias._image.pieces[0].image.target)
+
+    async def test_delayed_composite_cannot_republish_unconfirmed_member_through_app_default(self):
+        a = self.source_part("a", "older-a", "white")
+        b = self.source_part("b", "older-b", "black")
+        b.image = replace(b.image, coordinates={"nativeSpace": "screen", "toNative": (1, 0, 0, 1, 120, 0)})
+        composite, _ = InterfaceImagePipeline(self.controller).run(self.app, [a, b])
+        self.runtime.task_namespace["earlier"] = composite
+        self.unconfirmed_a()
+        await self.execute("print_image(history.png)")
+        result = await self.execute("print_image(earlier.png)")
+        with self.assertRaisesRegex(ComputerUseError, "no current image mapping"):
+            await self.click(self.app)
+        await self.click(window_scope(self.controller, self.app, ref(self.app, "b")), (140, 30))
+        self.assertEqual(self.last_target(), b.target)
+        image = next(block for block in result["content"] if block["type"] == "image")
+        self.assertNotIn("Coordinate target=computer.app(", image["_meta"]["computer-use"]["caption"])
+
+    async def historical_capture_is_displayed_without_new_input_authority(self, *, ended):
+        await self.execute("old = observe(app, 'a')")
+        state = self.app._instance
+        self.assertIsNotNone(state.delivered_image)
         original, original_directory = dict(state.members["a"]), state.directory
         number, identity = ref(self.app, "a"), WindowIdentity.of(original)
         part = self.source_part("a", "historical", "red")
@@ -944,7 +2266,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             [memoryview(part.image.image).tobytes()],
         )
         caption = images[0]["_meta"]["computer-use"]["caption"]
-        self.assertIn(f"Window {number} image: historical capture (1–2 native ns)", caption)
+        self.assertIn(f"Window {number} image: historical capture (1–2 native ms)", caption)
         self.assertIn("current scope unconfirmed", caption)
         self.assertNotIn("Coordinate target=", caption)
         self.assertNotIn("superseded", caption)

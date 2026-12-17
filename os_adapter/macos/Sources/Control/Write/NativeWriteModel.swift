@@ -3,9 +3,18 @@
 import AppKit
 import ApplicationServices
 
+extension NativePrimitiveContract {
+    /// Only an addressed action can use the retained local-menu path for
+    /// membership. Resolution and every later live boundary use the same rule.
+    var addressedAction: Bool {
+        if case .action = unit { return true }
+        return false
+    }
+}
+
 struct ResolvedNativeTarget {
     let contract: NativePrimitiveContract
-    let binding: (wire: [String: Any], blocked: [String], node: String?)
+    let binding: NativeInputBinding
 }
 
 @MainActor struct NativeWriteRequest {

@@ -85,7 +85,7 @@ class DesktopStore:
             self.target(True, current=False)
             state = self._view
         coordinates = delivery["coordinates"] if delivery is not None else None
-        return state, self._check_point(state, coordinates, x, y)
+        return state, self._check_point(state, coordinates, x, y), coordinates
 
     def map_parameters(self, operation, parameters, *, current=True):
         self.target(True, current=current)

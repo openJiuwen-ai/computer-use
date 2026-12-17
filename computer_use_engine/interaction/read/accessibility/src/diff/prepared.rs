@@ -509,7 +509,8 @@ fn compare_rows(
         });
     }
     let comparison = ComparisonTree {
-        visible_lines: None, scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
+        visible_lines: None, shared: Vec::new(), local_status: Vec::new(),
+        scope, nodes, options, root_contexts: root_contexts(semantic)?, versions: evidence.versions,
         layout_orders: evidence.layout_orders,
         viewport_columns: evidence.viewport_columns,
         viewport_notes: evidence.viewport_notes,

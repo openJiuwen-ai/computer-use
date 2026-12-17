@@ -42,6 +42,68 @@ import XCTest
         XCTAssertEqual(queries, 3)
     }
 
+    func testOnlyTheCompletedClickCanRefreshUnderItsOwnLeaseUntilForegroundReturn() async throws {
+        let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString).path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let user = NativeProcessIdentity(pid: 101, parent: 1, seconds: 1, microseconds: 0, executable: "/user")
+        let process = NativeProcessIdentity(pid: 202, parent: 1, seconds: 1, microseconds: 0, executable: "/target")
+        let owner = NativeForegroundResponsibility(snapshot: { .init(foregroundPID: user.pid, activity: [0]) },
+            process: { $0 == user.pid ? user : process }, window: { _ in nil }, watchActivation: false)
+        let lease = try await DesktopLease.acquire(testPath: path)
+        let op = NativeOperation(timeoutMs: 2000, writable: true,
+            intent: try NativeIntent(["kind": "click", "parameters": [:]], mode: "write"), target: [:],
+            foregroundResponsibility: owner, release: { lease.release() }, cancelActive: {})
+        defer { op.stop("test") }
+        let updates = NativeChromiumWindowRead()
+        let click = try NativePointerIntent(unit: "pointer_sequence", kind: "click",
+            parameters: [:], foreground: false, element: true)
+        func delivered() {
+            updates.recordPairedClick(click, input: .init(process: process, window: 6819, pairedClick: op),
+                scope: "A", recipientPID: process.pid, recipientWindow: 6819, remote: false)
+        }
+        var samples = [CGWindowID]()
+        func read(_ id: CGWindowID, budget: TimeInterval = 2) {
+            updates.observe("A", target: { .init(process: process, window: id) }) { change in
+                NativeChromiumWindowRead.whenIdle(remaining: budget, pairedClick: change.pairedClick, acquire: {
+                    DesktopLease.tryAcquireForObservation(testPath: path)
+                }) {
+                    samples.append(change.window)
+                    return .queried
+                }
+            }
+        }
+        try await NativeForegroundResponsibility.$current.withValue(owner) {
+            let scope = NativeForegroundRestorationScope(target: process, onPreparation: { _ in XCTFail() },
+                onCleanupUnknown: { XCTFail() }, afterInput: true, inputState: { .completed },
+                presentation: { .absent }, visibleWindows: { _, _ in [] })
+            scope.willDispatchInput(observeDirectedClick: true)
+            op.clickForegroundScope = scope
+            op.recordInputDispatch()
+            delivered()
+            read(6819)
+            updates.record(.init(process: process, window: 6820), scope: "A")
+            let result = try await NativeResourceScope.finish(["operation": op.token, "afterObservation": true],
+                operation: { _ in op }, onEffect: { XCTFail() })
+            XCTAssertEqual(result["foregroundPending"] as? Bool, true)
+            read(6819, budget: 0.05)
+            read(6820)
+            XCTAssertTrue(samples.isEmpty)
+            read(6819)
+            read(6819)
+            XCTAssertEqual(samples, [6819])
+            XCTAssertNil(DesktopLease.tryAcquireForObservation(testPath: path))
+            op.stop("cancelled")
+        }
+        let next = try XCTUnwrap(DesktopLease.tryAcquireForObservation(testPath: path))
+        delivered()
+        read(6819)
+        XCTAssertEqual(samples, [6819])
+        next.release()
+        read(6820)
+        read(6819)
+        XCTAssertEqual(samples, [6819, 6820, 6819])
+    }
+
     func testSiblingRemoteAndOtherGestureDoNotCreateOriginalWindowRead() throws {
         let process = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
         let input = NativeChromiumWindowRead.Input(process: process, window: 6819)

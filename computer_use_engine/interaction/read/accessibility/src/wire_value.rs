@@ -2,6 +2,7 @@
 
 //! Driver observation admission and NativeValue decoding.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::value::Value;
@@ -61,18 +62,29 @@ fn present(value: Option<&Value>) -> Option<&Value> {
 }
 
 #[derive(Clone)]
-pub(super) struct WireProperty<'a> {
-    pub key_namespace: std::borrow::Cow<'a, str>,
+pub(super) struct WireProperty<'a, Read = Value> {
+    pub key_namespace: Cow<'a, str>,
     pub key: Value,
     pub value: Value,
     pub state: &'static str,
     pub arguments: Vec<Value>,
-    pub read: Value,
+    pub read: Read,
 }
 
-impl WireProperty<'_> {
-    pub(super) fn into_owned(self) -> WireProperty<'static> {
-        WireProperty { key_namespace: self.key_namespace.into_owned().into(), ..self }
+// A property under inspection borrows immutable evidence from this frame.
+// Only retained properties need to carry independent evidence out of it.
+type DecodedProperty<'a> = WireProperty<'a, Cow<'a, Value>>;
+
+impl<'a> DecodedProperty<'a> {
+    fn own_with<R>(self, read: impl FnOnce(Cow<'a, Value>) -> R) -> WireProperty<'static, R> {
+        WireProperty {
+            key_namespace: self.key_namespace.into_owned().into(), key: self.key, value: self.value,
+            state: self.state, arguments: self.arguments, read: read(self.read),
+        }
+    }
+
+    pub(super) fn into_retained(self) -> WireProperty<'static> {
+        self.own_with(Cow::into_owned)
     }
 }
 
@@ -88,6 +100,33 @@ struct MetadataRead {
     omit_batch: bool,
 }
 
+// Repeated fields often report exactly the same failure with a different
+// batch owner and index. The query never retains those two details.
+struct QueryIssue {
+    issue: Value,
+    has_details: bool,
+    read: Value,
+}
+
+// Retain a few small reports per frame. Misses and larger reports follow
+// normal decoding. Read field order is observable and part of the key.
+const QUERY_ISSUE_LIMIT: usize = 8;
+const QUERY_STATUS_BYTES: usize = 4096;
+
+fn reusable_issue<'a>(raw: &Value, issues: &'a [Value]) -> Option<&'a Value> {
+    let [issue] = issues else { return None };
+    let keys = raw.as_map()?.iter().map(|pair| pair.0.as_str());
+    if !(keys.clone().eq(["complete", "issues"]) || keys.eq(["complete", "details", "issues"]))
+        || raw.get("complete") != Some(&Value::Bool(false))
+        || issue.as_map()?.len() != 3
+        || issue.get("reason")?.as_str()?.len() > 512 || issue.get("detail")?.as_str()?.len() > 512
+    {
+        return None;
+    }
+    issue.get("nativeStatus")?.get("metadataValue")?;
+    Some(issue)
+}
+
 pub(super) struct WireValues<'a> {
     pub raw: &'a Value,
     pub platform: &'a str,
@@ -101,7 +140,9 @@ pub(super) struct WireValues<'a> {
     metadata_depth: Option<usize>,
     metadata_values: Vec<MetadataValue>,
     metadata_reads: Vec<MetadataRead>,
-    property_pool: Vec<(WireProperty<'static>, WireProperty<'static>, usize)>,
+    empty_read: Value,
+    query_issues: Vec<QueryIssue>,
+    property_pool: Vec<(DecodedProperty<'static>, DecodedProperty<'static>, usize)>,
     metadata_expansion_remaining: usize,
     attribute_catalogues: HashSet<usize>,
 }
@@ -158,7 +199,9 @@ impl<'a> WireValues<'a> {
             semantic_values,
             metadata_depth: None,
             metadata_values: Vec::new(),
+            query_issues: Vec::new(),
             metadata_reads: Vec::new(),
+            empty_read: map([("details", Value::Map(Vec::new())), ("issues", Value::Seq(Vec::new()))]),
             property_pool: Vec::new(),
             metadata_expansion_remaining: METADATA_EXPANSION_LIMIT,
             attribute_catalogues: HashSet::new(),
@@ -179,7 +222,7 @@ impl<'a> WireValues<'a> {
             for entry in entries {
                 record(entry, &[], READ_FIELDS)?;
                 wire.validate_read_pool_entry(entry)?;
-                let value = wire.inline_read_info(Some(entry), false)?;
+                let value = wire.inline_read_info(Some(entry), false)?.into_owned();
                 let omit_batch = entry.get("details").and_then(Value::as_seq).is_some_and(|pairs| {
                     matches!(pairs, [owner, index]
                         if owner.as_seq().is_some_and(|p| p.len() == 2 && p[0].as_str() == Some("batch_owner"))
@@ -189,7 +232,7 @@ impl<'a> WireValues<'a> {
             }
         }
         // The capture's own interval, completeness and issues remain inline.
-        wire.read = wire.inline_read_info(raw.get("read"), false)?;
+        wire.read = wire.inline_read_info(raw.get("read"), false)?.into_owned();
         let details = wire.read.get("details").unwrap();
         let observation = details.get("observation_id").and_then(Value::as_str);
         if present(wire.read.get("intervalNs")).is_none() || observation.is_none() {
@@ -224,12 +267,16 @@ impl<'a> WireValues<'a> {
 
     pub(super) fn metadata_value(&mut self, raw: &Value, depth: usize) -> WireResult<Value> {
         let Some(index) = self.metadata_reference(raw, depth)? else { return self.value(raw, depth); };
+        Ok(self.charge_metadata_value(index)?.clone())
+    }
+
+    fn charge_metadata_value(&mut self, index: usize) -> WireResult<&Value> {
         let entry = &self.metadata_values[index];
         // Python shares immutable pool entries. Bound copies of retained
         // metadata before allocating them.
         self.metadata_expansion_remaining = self.metadata_expansion_remaining.checked_sub(entry.owned_size)
             .ok_or(WireError::Unsupported("metadata expansion limit"))?;
-        Ok(entry.value.clone())
+        Ok(&entry.value)
     }
 
     fn metadata_reference(&mut self, raw: &Value, depth: usize) -> WireResult<Option<usize>> {
@@ -425,7 +472,8 @@ impl<'a> WireValues<'a> {
         record(raw, &["reason"], &["path", "detail", "nativeStatus", "continuation"])?;
         let reason = raw.get("reason").unwrap();
         text(reason)?;
-        let mut fields = vec![("reason".to_owned(), reason.clone())];
+        let mut fields = Vec::with_capacity(raw.as_map().unwrap().len());
+        fields.push(("reason".to_owned(), reason.clone()));
         if let Some(path) = raw.get("path") {
             if array(path)?.iter().any(|part| !matches!(part, Value::Text(_) | Value::Int(_) | Value::BigInt(_))) {
                 return Err(WireError::Invalid("driver observation: invalid issue path"));
@@ -447,7 +495,7 @@ impl<'a> WireValues<'a> {
         Ok(Value::Map(fields))
     }
 
-    pub(super) fn read_info(&mut self, raw: Option<&Value>, query_only: bool) -> WireResult<Value> {
+    pub(super) fn read_info(&mut self, raw: Option<&Value>, query_only: bool) -> WireResult<Cow<'_, Value>> {
         if let Some(raw) = raw.filter(|raw| raw.get("metadataRead").is_some()) {
             self.debit(0)?;
             record(raw, &["metadataRead"], &[])?;
@@ -458,11 +506,12 @@ impl<'a> WireValues<'a> {
             let entry = &self.metadata_reads[index];
             self.metadata_expansion_remaining = self.metadata_expansion_remaining.checked_sub(entry.owned_size)
                 .ok_or(WireError::Unsupported("metadata expansion limit"))?;
-            let mut result = entry.value.clone();
             if query_only && entry.omit_batch {
+                let mut result = entry.value.clone();
                 *result.get_mut("details").unwrap() = Value::Map(Vec::new());
+                return Ok(Cow::Owned(result));
             }
-            return Ok(result);
+            return Ok(Cow::Borrowed(&entry.value));
         }
         self.inline_read_info(raw, query_only)
     }
@@ -495,9 +544,9 @@ impl<'a> WireValues<'a> {
         Ok(())
     }
 
-    fn inline_read_info(&mut self, raw: Option<&Value>, query_only: bool) -> WireResult<Value> {
+    fn inline_read_info(&mut self, raw: Option<&Value>, query_only: bool) -> WireResult<Cow<'_, Value>> {
         let Some(raw) = present(raw) else {
-            return Ok(map([("details", Value::Map(Vec::new())), ("issues", Value::Seq(Vec::new()))]));
+            return Ok(Cow::Borrowed(&self.empty_read));
         };
         record(raw, &[], READ_FIELDS)?;
         for key in ["api", "producer"] {
@@ -521,17 +570,59 @@ impl<'a> WireValues<'a> {
                 return Err(WireError::Invalid("driver observation: invalid capture interval"));
             }
         }
-        let details = raw.get("details").map(|raw| self.read_details(raw, query_only)).transpose()?.unwrap_or_default();
-        let mut issues = Vec::new();
-        if let Some(raw) = raw.get("issues") {
-            for item in array(raw)? {
-                issues.push(self.issue(item, 0, true)?);
+        let raw_details = raw.get("details");
+        let raw_issues = raw.get("issues");
+        let details = raw_details.map(|raw| self.read_details(raw, query_only)).transpose()?.unwrap_or_default();
+        let items = raw_issues.map(array).transpose()?.unwrap_or_default();
+        let candidate = if query_only && details.is_empty() { reusable_issue(raw, items) } else { None };
+        if let Some(item) = candidate {
+            if let Some(i) = self.query_issues.iter().position(|entry|
+                entry.has_details == raw_details.is_some() && &entry.issue == item
+            ) {
+                // The original issue was validated by issue(). Its only reference
+                // is the status. Charge and check it on every use, including hits.
+                let status = item.get("nativeStatus").unwrap();
+                let slot = self.metadata_reference(status, 1)?.unwrap();
+                self.charge_metadata_value(slot)?;
+                return Ok(Cow::Borrowed(&self.query_issues[i].read));
             }
         }
-        let mut fields = raw.as_map().unwrap().to_vec();
-        put(&mut fields, "details".to_owned(), Value::Map(details));
-        put(&mut fields, "issues".to_owned(), Value::Seq(issues));
-        Ok(Value::Map(fields))
+        let before = self.metadata_expansion_remaining;
+        let mut issues = Vec::with_capacity(usize::from(!items.is_empty()));
+        for item in items {
+            issues.push(self.issue(item, 0, true)?);
+        }
+        // The decoded evidence replaces these fields in their original slots.
+        // Copying the input first would also materialize the entire batch
+        // provenance that the query deliberately omits.
+        let entries = raw.as_map().unwrap();
+        // Only an absent or sole empty details field has the default order.
+        // A leading empty issues field still precedes the appended details.
+        if details.is_empty() && entries.len() == usize::from(raw_details.is_some()) {
+            return Ok(Cow::Borrowed(&self.empty_read));
+        }
+        let missing = usize::from(raw_details.is_none()) + usize::from(raw_issues.is_none());
+        let mut fields = Vec::with_capacity(entries.len() + missing);
+        let mut details = Some(Value::Map(details));
+        let mut issues = Some(Value::Seq(issues));
+        for (key, original) in entries {
+            let replacement = match key.as_str() {
+                "details" => details.take(),
+                "issues" => issues.take(),
+                _ => None,
+            };
+            fields.push((key.clone(), replacement.unwrap_or_else(|| original.clone())));
+        }
+        if let Some(value) = details { fields.push(("details".to_owned(), value)); }
+        if let Some(value) = issues { fields.push(("issues".to_owned(), value)); }
+        let read = Value::Map(fields);
+        if let Some(issue) = candidate.filter(|_| self.query_issues.len() < QUERY_ISSUE_LIMIT
+            && before - self.metadata_expansion_remaining <= QUERY_STATUS_BYTES)
+        {
+            self.query_issues.push(QueryIssue { issue: issue.clone(), has_details: raw_details.is_some(), read });
+            return Ok(Cow::Borrowed(&self.query_issues.last().unwrap().read));
+        }
+        Ok(Cow::Owned(read))
     }
 
     fn read_details(&mut self, raw: &Value, query_only: bool) -> WireResult<Vec<(String, Value)>> {
@@ -553,7 +644,7 @@ impl<'a> WireValues<'a> {
         self.pairs(raw, 0, true)
     }
 
-    fn inline_property(&mut self, raw: &'a Value, query_only: bool) -> WireResult<WireProperty<'a>> {
+    fn inline_property(&mut self, raw: &'a Value, query_only: bool) -> WireResult<DecodedProperty<'_>> {
         record(raw, &["key", "value"], &["state", "arguments", "read"])?;
         let [namespace, key] = array(raw.get("key").unwrap())? else {
             return Err(WireError::Invalid("driver observation: invalid property key"));
@@ -752,7 +843,7 @@ mod tests {
                             {"data":{"bytes":"6Zs="},"metadata":[["string_encoding",{"data":"utf-16le","nativeType":"CFString"}]],"nativeType":"CFData"}]}
         }"#).unwrap();
         let before = wire.remaining;
-        let decoded_read = wire.read_info(Some(&read), true).unwrap();
+        let decoded_read = wire.read_info(Some(&read), true).unwrap().into_owned();
         assert_eq!(wire.remaining, before - 3);
         assert_eq!(decoded_read.get("details"), Some(&Value::Map(Vec::new())));
         assert_eq!(

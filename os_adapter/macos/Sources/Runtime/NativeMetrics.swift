@@ -19,7 +19,7 @@ import Foundation
         case appObserverRegistration, appObserverWait
         case clickPlan, clickPreparation, clickTargetValidation, clickViewportSampling, clickDispatch, clickRelease
         case readPublication, observationLineEncoding, observationFallbackReply
-        case captureJoin
+        case captureJoin, captureOCR, captureOCRPrepare, captureOCRQueue, captureOCRVision
         case capturePermissionPreflight, captureStartupScope, captureTargetResolution, captureDocumentIdentity
         case captureWindowHint, captureRetryScope
         case readCatalogue, readAttributes, readIdentityFallback, readSubtreePrefetch, readRelations, readActions
@@ -29,6 +29,8 @@ import Foundation
         case alreadyForeground, cachedWindowPreparation, nativeWindowSelection, activationNotification
         case observationRetry
         case sharingStreamReuse
+        case ocrRecognition, ocrTimeout, ocrJoined, ocrReuse, ocrBudgetExhausted
+        case ocrInitialRecognition, ocrVisionStarted, ocrQueueTimeout
         case editorForwardOnlyLink, editorHandoff, collectionEditorHandoff, capabilityQuery
         case readPrefetchedRow, readBatchedSingleRelations
         case hostedPointerSearch, hostedPointerRead
@@ -80,9 +82,11 @@ import Foundation
     }
 
     func count(_ counter: Counter) { if !closed { counters[counter, default: 0] += 1 } }
-    private func record(_ phase: Phase, since start: TimeInterval) {
+    /// A worker can return measured uptime bounds without charging the time
+    /// spent waiting for the main actor to accept the diagnostic.
+    func record(_ phase: Phase, since start: TimeInterval, until end: TimeInterval? = nil) {
         guard !closed else { return }
-        let ended = clock()
+        let ended = end ?? clock()
         var value = phases[phase] ?? (0, 0)
         value.count += 1
         value.durationMs += max(0, ended - start) * 1000

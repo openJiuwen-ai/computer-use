@@ -168,16 +168,12 @@ impl<'a> DetailSource<'a> {
     fn record(&self, reference: &str, node: &Value, first_fields: &[&str]) -> Result<String> {
         let mut output = format!("{reference} native element");
         let token = member_text(node, "node")?;
-        let requested = member_seq(node, "requestedFields")?;
-        let mut fields = Vec::new();
-        for name in requested {
-            fields.push(name.as_str().ok_or(TextError::Invalid("requested field"))?);
-        }
+        let paths = node.get("fieldPaths").and_then(Value::as_map).ok_or(TextError::Invalid("fieldPaths"))?;
         let ordered = first_fields
             .iter()
             .copied()
-            .filter(|name| fields.contains(name))
-            .chain(fields.iter().copied().filter(|name| !first_fields.contains(name)));
+            .filter(|name| paths.iter().any(|(key, _)| key == name))
+            .chain(paths.iter().map(|(key, _)| key.as_str()).filter(|name| !first_fields.contains(name)));
         let values = node.get("values").ok_or(TextError::Invalid("values"))?;
         let status = node.get("fieldStatus").ok_or(TextError::Invalid("fieldStatus"))?;
         for name in ordered {
@@ -187,7 +183,9 @@ impl<'a> DetailSource<'a> {
                 let _ = write!(output, "\n\t{name_text}: {value}");
             }
             if let Some(value) = status.get(name) {
-                let value = json(value, JsonFormat::Literal)?;
+                let expanded = crate::facts::field_status_details(value, self.issues)
+                    .ok_or(TextError::Invalid("field issue index"))?;
+                let value = json(&expanded, JsonFormat::Literal)?;
                 let _ = write!(output, "\n\t{name_text} status: {value}");
             }
         }
@@ -294,6 +292,11 @@ impl<'a> DetailSource<'a> {
             });
         }
         Ok(RenderedSection {
+            shared: Vec::new(),
+            selection_literals: Vec::new(),
+            alignment_keys: Default::default(),
+            record_fields: Vec::new(),
+            local_status: Vec::new(),
             text,
             nodes,
             prefix,

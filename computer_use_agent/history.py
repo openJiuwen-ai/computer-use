@@ -6,18 +6,20 @@ import re
 from collections import defaultdict
 from hashlib import sha256
 from itertools import pairwise
+from typing import NamedTuple
 
 from .outcome import strip_annotation
 
 _HISTORY = "computer_use_observations"
-_OMITTED = "[An identical full tree is retained in a later tool reply.]"
+# A later budget pass may drop even the last copy.
+_OMITTED = "[An identical full tree appeared in a later tool reply.]"
 _OMITTED_IMAGE = (
     "[Screenshot dropped from history: only the most recent captures are kept in "
     "context. Capture the surface again if this one matters.]"
 )
 _OMITTED_TEXT = (
     "[... {size} characters of this earlier observation were dropped from the model's "
-    "history. Read the window again if you still need it.]"
+    "history.{hint}]"
 )
 # Accessibility observations are the other unbounded payload.  A text-only run
 # (actual_budget) carried 493,882 tool characters by call 93 -- 158k estimated
@@ -34,41 +36,110 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
-_TREE = re.compile(r"^Tree: ", re.MULTILINE)
-_FULL_TREE = re.compile(r"^Tree: full$", re.MULTILINE)
+_TREE = re.compile(r"^Tree: (.*)$", re.MULTILINE)
 
 
 def _digest(text):
     return sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def remember_observations(message, result):
+def observation_marks(blocks, marks):
+    """Only a unique producer mark on the unmodified block establishes its origin."""
+    positions = {}
+    if isinstance(marks, list):
+        for mark in marks:
+            if isinstance(mark, dict) and type(mark.get("index")) is int:
+                index = mark["index"]
+                positions[index] = mark if index not in positions else None
+    return {
+        index: mark
+        for index, mark in positions.items()
+        if mark and 0 <= index < len(blocks) and blocks[index]["type"] == "text"
+        and mark.get("sha256") == _digest(blocks[index]["text"])
+    }
+
+
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+_WINDOW_LABEL = re.compile(
+    r"\n(?:Window \d+:[^\n]*; window=\d+|"
+    r"AX: (?:collected|unavailable|not requested|included in host tree); "
+    r"Image: (?:collected|unavailable|not requested|included in host image)\.)(?=\n|$)"
+)
+
+
+def observed_text(text):
+    """Separate tool headings from UI text in a producer-identified tree."""
+    heading = _TREE.search(text)
+    mode = heading[1].partition(" ")[0] if heading else ""
+    if mode not in ("full", "diff", "unchanged", "partial", "unavailable", "not"):
+        return (text,), False
+    # Preserve exact quoted application/window names, including member
+    # windows after the mode line. Keep all original text for display.
+    header = text[:heading.start()]
+    parts = _QUOTED.findall(header) if _APP_HEADER.match(header) else [header]
+    offset = heading.end()
+    for label in _WINDOW_LABEL.finditer(text, offset):
+        parts.append(text[offset:label.start()])
+        parts.extend(_QUOTED.findall(label[0]))
+        offset = label.end()
+    parts.append(text[offset:])
+    return parts, mode != "full"
+
+
+def remember_route(message, data):
+    """A routed execution already has bounded output and no standalone UI tree."""
+    if message is None or not isinstance(data, dict) or not isinstance(data.get("route"), dict):
+        return
+    route = data["route"]
+    if not (route.get("outcome") or {}).get("executions") and route.get("routing_status") != "error":
+        return
+    content = data.get("content")
+    if isinstance(content, str) and message.content == content:
+        # Cutting the JSON prefix would drop receipts and any user stop.
+        message.metadata[_HISTORY] = {"digest": _digest(content), "observations": []}
+
+
+def remember_observations(message, result, *, stopped=False):
     # A later operation can fail after a complete observation was delivered.
     # Register its separate tree blocks without discarding errors or receipts.
     if message is None or not isinstance(message.content, str):
         return
+    metadata = (result.get("_meta") or {}).get("computer-use") or {}
+    history = {"digest": _digest(message.content), "observations": [], "stopped": stopped}
+    if stopped or metadata.get("interruptedProgress"):
+        # Empty and image-only replies, or a reset with an expanded recovery
+        # notice, can carry progress without any separable text blocks.
+        message.metadata[_HISTORY] = history
     blocks = result.get("content", ())
     if any(block["type"] not in ("text", "image") for block in blocks):
         return
     text = "\n\n".join(block["text"] for block in blocks if block["type"] == "text")
     content = message.content
     if content != text and not content.startswith(text + "\n\n"):
-        content = strip_annotation(content)
+        content = strip_annotation(content, metadata.get("progress"))
     if not text or (content != text and not content.startswith(text + "\n\n")):
         return
-    observations, offset = [], len(message.content) - len(content)
-    for block in blocks:
+    observations, offset = history["observations"], len(message.content) - len(content)
+    marks = metadata.get("observationBlocks")
+    positions = observation_marks(blocks, marks)
+    for index, block in enumerate(blocks):
         if block["type"] == "text":
             body = block["text"]
             end = offset + len(body)
-            if _APP_HEADER.match(body) and _TREE.search(body):
-                # Diffs can be trimmed for budget, but never deduplicated as a baseline.
-                digest = _digest(body) if _FULL_TREE.search(body) else None
+            identified = _APP_HEADER.match(body)
+            recorded = index in positions if "observationBlocks" in metadata else identified
+            if recorded and (heading := _TREE.search(body)):
+                # Local Element numbers alone do not identify an app/window.
+                # Trim older subtrees for budget, never cross-deduplicate them.
+                # A provider note can itself contain a verbatim "Tree: full".
+                # Multiple possible headings cannot establish a complete view.
+                complete = identified and heading[1] == "full" and not _TREE.search(body, heading.end())
+                digest = _digest(body) if complete else None
                 observations.append((offset, end, digest))
             offset = end + 2
     # A matched MCP reply with no trees still has known evidence boundaries.
     # Its receipts/errors must not fall back to whole-message truncation.
-    message.metadata[_HISTORY] = {"digest": _digest(message.content), "observations": observations}
+    message.metadata[_HISTORY] = history
 
 
 def _observation_history(message):
@@ -82,17 +153,21 @@ def _replace_observations(message, replacements):
     """Replace known tree spans and retain the surrounding evidence boundary."""
     content = message.content
     by_start = {start: replacement for start, _, replacement in replacements}
-    retained, shift = [], 0
+    retained, pieces = [], []
+    shift = cursor = 0
     for start, end, digest in message.metadata[_HISTORY]["observations"]:
         if start in by_start:
+            pieces.extend((content[cursor:start], by_start[start]))
+            cursor = end
             shift += len(by_start[start]) - (end - start)
         else:
             retained.append((start + shift, end + shift, digest))
-    for start, end, replacement in reversed(replacements):
-        content = content[:start] + replacement + content[end:]
+    pieces.append(content[cursor:])
+    content = "".join(pieces)
     # An empty span list still protects receipts/errors after every tree was
     # omitted. Later text-budget passes must not treat them as a raw tree.
-    metadata = {**message.metadata, _HISTORY: {"digest": _digest(content), "observations": retained}}
+    history = {**message.metadata[_HISTORY], "digest": _digest(content), "observations": retained}
+    metadata = {**message.metadata, _HISTORY: history}
     return message.model_copy(update={"content": content, "metadata": metadata})
 
 
@@ -123,6 +198,12 @@ def compact_observations(messages):
     return changed
 
 
+class ScopedImage(NamedTuple):
+    scope: str
+    url: str
+    superseded: bool = False
+
+
 def compact_screenshots(messages, image_scopes):
     """Keep each scope's latest batch at its most recent capture positions.
 
@@ -130,6 +211,8 @@ def compact_screenshots(messages, image_scopes):
     age it out while newer observations still refer to it. Replace old images
     with a standalone omission note; the newest batch owns the actual pixels.
     """
+    if not image_scopes:
+        return {}, trim_screenshots(messages)
     scoped_batches = defaultdict(list)
     for index in range(1, len(messages)):
         message = messages[index]
@@ -144,17 +227,16 @@ def compact_screenshots(messages, image_scopes):
                 continue
             text, image_url = label.get("text"), image.get("image_url")
             capture = image_scopes.get(text) if isinstance(text, str) else None
-            if capture is not None and isinstance(image_url, dict) and image_url.get("url") == capture[1]:
-                by_scope[capture[0]].append((index, position, text, capture[1]))
+            if capture is not None and isinstance(image_url, dict) and image_url.get("url") == capture.url:
+                by_scope[capture.scope].append((index, position, text))
         for scope, batch in by_scope.items():
             scoped_batches[scope].append(batch)
 
-    retained, changes = {}, defaultdict(dict)
-    for scope, batches in scoped_batches.items():
-        for _, _, label, url in batches[-1]:
-            retained[label] = (scope, url)
+    latest, changes = [], defaultdict(dict)
+    for batches in scoped_batches.values():
+        latest.extend(batches[-1])
         for batch in batches[:-1]:
-            for index, block, _, _ in batch:
+            for index, block, _ in batch:
                 changes[index][block] = "[Screenshot omitted from history after a newer capture of the same scope.]"
     for index, replacements in changes.items():
         message = messages[index]
@@ -162,7 +244,12 @@ def compact_screenshots(messages, image_scopes):
         for position, note in replacements.items():
             blocks[position] = {"type": "text", "text": note}
         messages[index] = message.model_copy(update={"content": blocks})
-    return retained, bool(changes)
+    superseded = {(i, p) for i, p, label in latest if image_scopes[label].superseded}
+    trimmed = trim_screenshots(messages, superseded=superseded)
+    retained = {
+        label: image_scopes[label] for i, p, label in latest if messages[i].content[p]["type"] == "image_url"
+    }
+    return retained, trimmed or bool(changes)
 
 
 def _tool_produced_image(messages, index) -> bool:
@@ -181,8 +268,8 @@ def _tool_produced_image(messages, index) -> bool:
     return getattr(messages[index - 1], "role", "") == "tool"
 
 
-def trim_screenshots(messages, keep=MAX_IMAGES):
-    """Keep only the most recent ``keep`` tool-produced screenshots.
+def trim_screenshots(messages, keep=MAX_IMAGES, *, superseded=()):
+    """Keep the most recent tool screenshots, evicting superseded frames first.
 
     Scope matching cannot bound the history on its own: it needs engine scope
     evidence, and even then it only folds repeats of one window.  This walks
@@ -198,69 +285,80 @@ def trim_screenshots(messages, keep=MAX_IMAGES):
                 positions.append((index, position))
     if len(positions) <= keep:
         return False
+    if superseded:
+        positions.sort(key=lambda position: position not in superseded)
     by_message = defaultdict(list)
     for index, position in positions[:-keep] if keep else positions:
         by_message[index].append(position)
     for index, blocks in by_message.items():
         message = messages[index]
         content = list(message.content)
+        origin = _observation_history(messages[index - 1]) if message.role == "user" else None
+        note = "[Screenshot dropped from history.]" if origin and origin.get("stopped") else _OMITTED_IMAGE
         for position in blocks:
             # The "Image <id>" label travels as its own text block right before
             # the image, so it stays readable without repeating it here.
-            content[position] = {"type": "text", "text": _OMITTED_IMAGE}
+            content[position] = {"type": "text", "text": note}
         messages[index] = message.model_copy(update={"content": content})
     return True
 
 
-def _trim_text(content, head):
-    note = _OMITTED_TEXT.format(size=max(0, len(content) - head))
+def _trim_text(content, head, *, stopped=False):
+    # An ordinary reread can return only a diff against the discarded view.
+    if stopped:
+        hint = ""
+    elif _APP_HEADER.match(content) and _TREE.search(content):
+        hint = " For current state, repeat app.read with full=True in the same scope."
+    else:
+        hint = " Read the window again if you still need it."
+    note = _OMITTED_TEXT.format(size=max(0, len(content) - head), hint=hint)
     trimmed = content[:head] + note
     return trimmed if len(content) > head and len(trimmed) < len(content) else content
 
 
 def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
-    """Bound the total characters carried by tool replies.
+    """Spend a soft character budget on tool replies, newest observations first.
 
     Screenshots are capped separately, but a window's accessibility tree is
     also large (often 40–60k characters) and a long run keeps every one of
-    them.  Spending the budget newest-first keeps the observation the model is
-    acting on intact and reduces older tree blocks (full or diff) to their
-    opening lines, where the window/app header still identifies the surface.
-    Other mapped MCP blocks retain the action evidence needed for recovery.
-    The model can always re-read a surface instead of carrying it.
+    them. The latest reply, mapped action evidence and the opening of each
+    older tree stay visible even if they alone exceed the budget. One reply
+    may contain several windows and independent reads.
     """
     indexes = [
         index
         for index, message in enumerate(messages)
         if getattr(message, "role", "") == "tool" and isinstance(getattr(message, "content", None), str)
     ]
-    if not indexes or sum(len(messages[index].content) for index in indexes) <= budget:
+    total = sum(len(messages[index].content) for index in indexes)
+    if total <= budget:
         return False
-    kept = 0
-    latest = indexes[-1]
-    changed = False
-    for index in reversed(indexes):
+    # Reserve everything that must survive, including receipts in older replies.
+    candidates = []
+    for index in indexes[:-1]:
         content = messages[index].content
-        if index == latest or kept + len(content) <= budget:
-            kept += len(content)
-            continue
         history = _observation_history(messages[index])
-        if history is not None:
-            # Only registered observation blocks are eligible for trimming.
-            # Outcome notes, receipts, errors and printed evidence stay intact.
-            replacements = []
-            for start, end, _ in history["observations"]:
-                body = content[start:end]
-                trimmed = _trim_text(body, head)
-                if trimmed != body:
-                    replacements.append((start, end, trimmed))
-            if replacements:
-                messages[index] = _replace_observations(messages[index], replacements)
+        spans = history["observations"] if history is not None else [(0, len(content), None)]
+        for start, end, _ in spans:
+            trimmed = _trim_text(content[start:end], head, stopped=history and history.get("stopped"))
+            if len(trimmed) < end - start:
+                total -= end - start - len(trimmed)
+                candidates.append((index, start, end, trimmed, history is not None))
+
+    # Restore entire blocks while they fit. A large tree should not displace
+    # another view in the same reply that can still be retained intact.
+    replacements = defaultdict(list)
+    changed = False
+    for index, start, end, trimmed, registered in reversed(candidates):
+        cost = end - start - len(trimmed)
+        if total + cost <= budget:
+            total += cost
+            continue
+        if registered:
+            replacements[index].append((start, end, trimmed))
         else:
-            # Preserve the established cap for replies with no separable trees.
-            trimmed = _trim_text(content, head)
-            if trimmed != content:
-                messages[index] = messages[index].model_copy(update={"content": trimmed})
-        kept += len(messages[index].content)
-        changed |= messages[index].content != content
+            messages[index] = messages[index].model_copy(update={"content": trimmed})
+        changed = True
+    for index, edits in replacements.items():
+        messages[index] = _replace_observations(messages[index], edits)
     return changed

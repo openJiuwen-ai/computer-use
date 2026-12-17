@@ -30,6 +30,17 @@ impl Box {
             && self.right() >= other.right() && self.bottom() >= other.bottom()
     }
 
+    /// Presentation only. Native text bounds can extend slightly beyond the
+    /// control that owns the title, especially after provider rounding.
+    pub(crate) fn contains_caption(&self, caption: &Self) -> bool {
+        let padding = 0.1 * self.width.min(self.height);
+        self.comparable(caption)
+            && caption.x >= self.x - padding
+            && caption.y >= self.y - padding
+            && caption.right() <= self.right() + padding
+            && caption.bottom() <= self.bottom() + padding
+    }
+
     pub(crate) fn intersection_area(&self, other: &Self) -> f64 {
         if !self.comparable(other) { return 0.0; }
         (self.right().min(other.right()) - self.x.max(other.x)).max(0.0)

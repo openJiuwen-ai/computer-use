@@ -111,6 +111,17 @@ import ApplicationServices
         return try NativeCapturedPointerPlan.resolve(original: mapping, current: currentMapping(mapping)).mapping
     }
 
+    /// The original hover can move its own window. Keep the ordinary one
+    /// window read when stable. Recheck the document and the new frame only
+    /// for a proven translation, while no press has yet been attempted.
+    func positionedInputMapping(_ mapping: WindowGeometry.WindowMapping) throws -> WindowGeometry.WindowMapping {
+        let live = try currentMapping(mapping)
+        let resolved = try NativeCapturedPointerPlan.resolve(original: mapping, current: live).mapping
+        guard resolved.frame != mapping.frame else { return resolved }
+        try validateObservation()
+        return try validateGeometry(resolved)
+    }
+
     /// The surrounding boundary owns document/scope validation. Before down,
     /// keep the resolved frame; during its held drag, retain identity and return
     /// the current origin solely for window-local event addressing.

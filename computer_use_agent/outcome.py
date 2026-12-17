@@ -2,42 +2,34 @@
 
 """Preserve input effect evidence in the text delivered to the model.
 
-Possible/partial effects and dispatched receipts require observation before a
-retry. Missing focus or modal metadata describes an observation, not whether
-input was delivered: it must not override those effects or turn a read into an
-input failure. Only explicit scope and unsent-input diagnostics establish a
-refusal; earlier receipts in the same call still stand.
+Use the current execution's failures and receipts when available. Text
+extracted from controls, user output, and recovery notices can contain
+the same words as an input diagnostic.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
+
+from computer_use.errors import confirmed_no_requested_input
+from computer_use_mcp.progress import aggregate_posts, post_notice, unconfirmed_posts
+from computer_use_mcp.receipts import input_refusal
 
 _UNCONFIRMED = "unconfirmed"
 _NONE = "none"
 
 _EFFECT = re.compile(r"^Effect:\s*(none|possible|partial|confirmed|complete)\b", re.MULTILINE)
 _RECEIPT = re.compile(r"^Action \[(dispatched|unknown|uncertain)\b", re.MULTILINE)
-_BARE = re.compile(r"^dispatched$", re.MULTILINE)
-_SCOPE = re.compile(
-    r"outside the (?:selected window's captured scope|captured windows|confirmed visible)",
-    re.IGNORECASE,
+_DIAGNOSTIC = re.compile(
+    r"^ComputerUseError: (?:[^\n]*?\[[^\n]*\]: )?([^\n]+)\nEffect: (?:none|possible)\b", re.MULTILINE
 )
-# The native click path gives up when it cannot bring an element into the
-# viewport: the control exists, the preparation moved the document a little, and
-# no input was sent. It still reports ``Effect: possible``, so the model reads a
-# click that may have landed, re-reads, finds nothing, and retries the same stale
-# handle (community_meal sent one Publish element four times, then scrolled for
-# the rest of its budget). Nothing was sent; say so and name the way forward.
-_NOT_SENT = re.compile(r"no requested (?:click|input|key|text) sent", re.IGNORECASE)
 
 MARKER = (
-    "OUTCOME: unconfirmed - the input may already have been delivered; this is not the same as "
-    '"nothing happened". Read the surface, or the list the action writes to, before acting again. '
-    "Never repeat this action to find out whether it landed. A toggle - like, save, star, switch - "
-    "counts once: if the control already reads the state you wanted, stop, because a second "
-    "dispatch undoes the first and the event count is scored with the state.\n\n"
+    "OUTCOME: unconfirmed by the receipt alone. Input may already have been delivered. "
+    "Check the returned observation first. Read the target only if evidence is missing. "
+    "Never repeat this action to test delivery. A toggle counts once. A second click undoes the first.\n\n"
 )
 
 SCOPE_MARKER = (
@@ -47,27 +39,39 @@ SCOPE_MARKER = (
 )
 
 UNSENT_MARKER = (
-    "NOT SENT: nothing was clicked - the control exists but sits outside the area the engine "
-    "could bring into view, so the app is unchanged and there is no effect to verify. Scroll the "
-    "form or its list until the control is on screen, read the window again, and click the "
-    "element that read returns: the handle from an earlier frame is stale and cannot be prepared. "
-    "Scrolling further in the same frame will not give the old handle a viewport.\n\n"
+    "NOT SENT: the requested click could not reach the control. Preparation may have moved the viewport. "
+    "Read the window, scroll the relevant list into view if necessary, and check the current state. "
+    "The old handle may be stale.\n\n"
 )
 
 LAST_STEP_UNSENT_MARKER = (
-    "NOT SENT (last step only): a later action in this call was refused before input left the "
-    "agent. Earlier Action [dispatched]/verified receipts in the same result still stand — "
-    "read those surfaces before repeating them. For the refused step, scroll into view, re-read, "
-    "and click the element from the new frame.\n\n"
+    "NOT SENT (last step only): the requested click could not reach the control. "
+    "Check the effects of earlier steps before repeating them. "
+    "Read the current window and scroll the relevant list into view if necessary.\n\n"
+)
+
+INPUT_UNSENT_MARKER = (
+    "The requested input was not dispatched. Check the reported cause and any preparation effects. "
+    "Earlier action receipts still apply.\n\n"
 )
 
 
-def strip_annotation(text: str) -> str:
-    """Remove one exact agent-owned prefix when matching original tool evidence."""
-    for marker in (MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER):
+def _posted_annotation(progress):
+    # A reset already reports pending steps. A script can catch a lost
+    # native reply and finish normally while the input remains unconfirmed.
+    if progress.get("completion") != "finished":
+        return ""
+    posted = post_notice(unconfirmed_posts(progress), aggregate=True)
+    return f"{posted} Do not replay.\n\n" if posted else ""
+
+
+def strip_annotation(text: str, progress=None) -> str:
+    """Remove only exact agent-owned prefixes when matching original tool evidence."""
+    for marker in (MARKER, SCOPE_MARKER, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER, INPUT_UNSENT_MARKER):
         if text.startswith(marker):
-            return text[len(marker):]
-    return text
+            text = text[len(marker):]
+            break
+    return text.removeprefix(_posted_annotation(progress or {}))
 
 
 def _receipts(progress: Mapping[str, Any] | None) -> tuple[dict, ...]:
@@ -80,73 +84,158 @@ def _receipts(progress: Mapping[str, Any] | None) -> tuple[dict, ...]:
 
 
 def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
+    if progress:
+        for key in ("dispatchCount", "verifiedCount"):
+            count = progress.get(key)
+            if type(count) is int and count > 0:
+                return True
+        if unconfirmed_posts(progress):
+            return True
     return any(str(item.get("status") or "") in ("dispatched", "verified") for item in _receipts(progress))
 
 
+def _legacy_refusal(text):
+    diagnostic = _DIAGNOSTIC.search(text)
+    return input_refusal(diagnostic[1]) if diagnostic else None
+
+
 def effect_of(text: str) -> str | None:
-    """Classify a tool result as ``none``, ``unconfirmed`` or unknown (``None``)."""
+    """Classify an older text-only tool result."""
     if not isinstance(text, str) or not text:
         return None
-    effects = {value for value in _EFFECT.findall(text)}
-    unconfirmed = bool(effects & {"possible", "partial"} or _RECEIPT.search(text) or _BARE.search(text))
-    # "no requested X sent" means nothing left the agent. The native path still
-    # prints Effect: possible on that refusal — ignore that false label. An
-    # Action [dispatched] earlier in the same call still counts as unconfirmed.
-    if _NOT_SENT.search(text):
-        return _UNCONFIRMED if (_RECEIPT.search(text) or _BARE.search(text)) else _NONE
-    if unconfirmed:
+    if _RECEIPT.search(text):
         return _UNCONFIRMED
-    if effects:
-        return _NONE
-    return None
+    effects = set(_EFFECT.findall(text))
+    if effects & {"possible", "partial"} and not _legacy_refusal(text):
+        return _UNCONFIRMED
+    return _NONE if effects else None
 
 
-def outside_scope(text: str) -> bool:
-    """Whether an explicit geometric refusal reports a point outside its scope."""
-    return bool(isinstance(text, str) and _SCOPE.search(text))
+def _refusal_marker(reason, prior_dispatch):
+    if reason == "outsideViewport":
+        return LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
+    if reason == "outsideCapture":
+        return SCOPE_MARKER
+    if reason == "notDispatched":
+        return INPUT_UNSENT_MARKER
+    return ""
 
 
-def unsent_input(text: str) -> bool:
-    """Whether the engine refused before sending anything."""
-    return bool(isinstance(text, str) and _NOT_SENT.search(text))
+def _legacy_marker(text, prior_dispatch):
+    if not isinstance(text, str) or not text:
+        return ""
+    return _refusal_marker(_legacy_refusal(text), prior_dispatch) or (
+        MARKER if effect_of(text) == _UNCONFIRMED else ""
+    )
+
+
+def _prefix(text, marker):
+    return marker + text if isinstance(text, str) and text and not text.startswith(marker) else text
 
 
 def annotate(text: str, *, prior_dispatch: bool = False) -> str:
-    """Prefix an uncertain result with the reading the model must apply to it."""
-    if unsent_input(text):
-        marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
-        if text.startswith((marker, UNSENT_MARKER, LAST_STEP_UNSENT_MARKER)):
-            return text
-        return marker + text
-    if outside_scope(text):
-        return text if text.startswith(SCOPE_MARKER) else SCOPE_MARKER + text
-    if effect_of(text) != _UNCONFIRMED:
-        return text
-    if text.startswith(MARKER):
-        return text
-    return MARKER + text
+    """Annotate the standalone text supplied by an older host."""
+    return _prefix(text, _legacy_marker(text, prior_dispatch))
+
+
+def _mcp_marker(raw, progress, prior_dispatch):
+    metadata = (raw.get("_meta") or {}).get("computer-use") or {}
+    failure = metadata.get("failure") or progress.get("failure") or {}
+    refusal = _refusal_marker(failure.get("inputRefusal"), prior_dispatch or _prior_dispatch(metadata))
+    if refusal:
+        return refusal
+    if failure.get("effect") in ("possible", "partial") or progress.get("dispatchCount"):
+        return MARKER
+    for item in (*_receipts(metadata), *_receipts(progress), failure.get("receipt") or {}):
+        if item.get("status") in ("dispatched", "uncertain", "unknown"):
+            return MARKER
+    if "receiptCount" in progress or "receipts" in metadata or "receipts" in progress:
+        return ""
+    # Older MCP hosts supplied a separate terminal error or numbered Action
+    # block. Never search the concatenated UI, stdout or recovery notices.
+    blocks = [
+        item["text"] for item in (raw.get("content") or ())
+        if isinstance(item, Mapping) and item.get("type") == "text" and isinstance(item.get("text"), str)
+    ]
+    if raw.get("isError") and blocks and blocks[-1].startswith("ComputerUseError: "):
+        return _legacy_marker(blocks[-1], prior_dispatch)
+    if progress and any(re.match(r"Action \[(?:dispatched|uncertain|unknown)\]: #\d+", body) for body in blocks):
+        return MARKER
+    return ""
+
+
+def has_input_receipt(progress, metadata):
+    """A later failure cannot erase a successful action in the same script."""
+    # Final MCP receipts retain impact. Recovery summaries do not.
+    receipts = list(metadata.get("receipts", progress.get("receipts", ())))
+    if progress.get("dispatchCount") or progress.get("verifiedCount", 0) > len(receipts):
+        return True
+    failure = metadata.get("failure") or progress.get("failure") or {}
+    if failure.get("receipt"):
+        receipts.append({**failure["receipt"], "impact": failure.get("impact")})
+    return any(
+        isinstance(receipt, dict)
+        and (
+            receipt.get("status") == "dispatched"
+            or receipt.get("status") == "verified" and not confirmed_no_requested_input(receipt.get("impact"))
+        )
+        for receipt in receipts
+    )
+
+
+def unconfirmed_input(result: Mapping[str, Any]) -> bool:
+    """Use the same receipt evidence for the terminal's status line."""
+    body = result.get("content")
+    if isinstance(body, str):
+        return effect_of(body) == _UNCONFIRMED
+    metadata = (result.get("_meta") or {}).get("computer-use") or {}
+    progress = metadata.get("progress") or {}
+    return bool(progress.get("dispatchCount") or unconfirmed_posts(progress)) or (
+        _mcp_marker(result, progress, False) == MARKER
+    )
+
+
+def _reports(data):
+    return (
+        data.get("execution_progress") or {},
+        data.get("interrupted_progress") or {},
+        *(data.get("earlier_interrupted_progress") or ()),
+    )
+
+
+def user_stopped(data):
+    # The turn rejected the next script before it received any execution ID.
+    metadata = ((data.get("mcp_result") or {}).get("_meta") or {}).get("computer-use") or {}
+    if metadata.get("scriptDispatched") is False and metadata.get("stopReason") == "user_stopped":
+        return True
+    if data.get("previous_turn_stop"):
+        return (data.get("execution_progress") or {}).get("stopReason") == "user_stopped"
+    omitted = data.get("omitted_interruptions") or {}
+    return bool(omitted.get("userStopped")) or any(item.get("stopReason") == "user_stopped" for item in _reports(data))
 
 
 def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
-    """Return the payload and error text a tool call should expose to the model."""
-    progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else None
-    prior_dispatch = _prior_dispatch(progress)
-    content = data.get("content")
-    content_like = content if isinstance(content, str) else ""
-    error_like = error if isinstance(error, str) else ""
-    effect = effect_of(content_like) or effect_of(error_like)
-    scoped = outside_scope(content_like) or outside_scope(error_like)
-    unsent = unsent_input(content_like) or unsent_input(error_like)
-    if effect != _UNCONFIRMED and not scoped and not unsent:
+    """Determine the marker from the current execution before annotating the output."""
+    progress = data.get("execution_progress") or {}
+    omitted = data.get("omitted_interruptions") or {}
+    if user_stopped(data):
         return dict(data), error
-    marked_content = (
-        annotate(content_like, prior_dispatch=prior_dispatch)
-        if content_like
-        else content
+    prior_dispatch = (
+        _prior_dispatch(omitted)
+        or bool(aggregate_posts(omitted))
+        or any(_prior_dispatch(item) for item in _reports(data))
     )
-    marked_error = (
-        annotate(error_like, prior_dispatch=prior_dispatch)
-        if error_like
-        else annotate(content_like, prior_dispatch=prior_dispatch)
-    )
-    return {**data, "content": marked_content}, marked_error
+    content = data.get("content")
+    raw = data.get("mcp_result")
+    if isinstance(raw, Mapping):
+        marker = _mcp_marker(raw, progress, prior_dispatch)
+        if posted := _posted_annotation(progress):
+            marker = posted if marker == MARKER else marker + posted
+    else:
+        marker = _legacy_marker(error, prior_dispatch) or _legacy_marker(content, prior_dispatch)
+    if not marker:
+        return dict(data), error
+    marked = _prefix(content, marker)
+    if error or not raw or raw.get("isError"):
+        error = _prefix(error, marker) if error else marked
+    return {**data, "content": marked}, error

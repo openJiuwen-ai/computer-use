@@ -218,6 +218,13 @@ impl NativeReadReferences {
     fn scoped_batch(&mut self, surface: Option<String>, kind: Option<String>, tokens: Vec<String>) -> Vec<String> {
         tokens.into_iter().map(|token| self.0.scoped(surface.clone(), kind.clone(), token).to_string()).collect()
     }
+
+    #[pyo3(signature = (surface, kind, tokens))]
+    fn existing_batch(&self, surface: Option<String>, kind: Option<String>, tokens: Vec<String>) -> Option<Vec<String>> {
+        tokens.into_iter().map(|token| {
+            self.0.existing(surface.clone(), kind.clone(), token).map(|reference| reference.to_string())
+        }).collect()
+    }
 }
 
 #[pyclass(module = "computer_use.interaction.read.accessibility._ax_read")]
@@ -226,6 +233,7 @@ pub(super) struct NativeReadFrame {
     semantic: Option<Query>,
     diagnostic: Vec<u8>,
     jsonl_result: Option<Value>,
+    jsonl_edits: Option<Vec<wire::JsonlEdit>>,
 }
 
 #[pymethods]
@@ -234,7 +242,7 @@ impl NativeReadFrame {
         if self.query.is_none() {
             let value = self.jsonl_result.as_ref()
                 .ok_or_else(|| PyValueError::new_err("Native read frame has already been captured"))?;
-            let (query, semantic) = py.detach(|| collect_read_queries(value)).map_err(facts_error)?;
+            let (query, semantic) = py.detach(|| collect_read_queries(value, false)).map_err(facts_error)?;
             self.query = Some(query);
             self.semantic = semantic;
         }
@@ -256,7 +264,12 @@ impl NativeReadFrame {
         }
         let result = self.jsonl_result.take();
         let raw = &self.diagnostic;
+        let edits = self.jsonl_edits.as_deref();
         let encoded = py.detach(|| {
+            if let Some(edits) = edits {
+                drop(result);
+                return diagnostic::from_wire(raw, edits);
+            }
             let result = match result {
                 Some(result) => result,
                 // The normal encoded callback consumes the admitted graph once.
@@ -266,7 +279,7 @@ impl NativeReadFrame {
                     _ => diagnostic::Error::UnsupportedValue,
                 })?,
             };
-            diagnostic::compact(&result, raw.len())
+            diagnostic::compact(&result, raw.len()).map(|text| std::borrow::Cow::Owned(text.into_bytes()))
         })
             .map_err(|error| match error {
                 diagnostic::Error::Allocation => PyMemoryError::new_err("cannot allocate JSONL observation diagnostic"),
@@ -274,7 +287,7 @@ impl NativeReadFrame {
                 diagnostic::Error::UnsupportedValue => PyTypeError::new_err("Unsupported JSONL observation diagnostic value"),
             })?;
         PyBytes::new_with(py, encoded.len(), |bytes| {
-            bytes.copy_from_slice(encoded.as_bytes());
+            bytes.copy_from_slice(&encoded);
             Ok(())
         })
     }
@@ -350,9 +363,9 @@ impl NativeReadFrame {
     }
 }
 
-#[pyfunction]
+#[pyfunction(signature = (format, body, max_bytes, *, trace=false))]
 fn open_read_frame(
-    py: Python<'_>, format: &str, body: &Bound<'_, PyBytes>, max_bytes: usize,
+    py: Python<'_>, format: &str, body: &Bound<'_, PyBytes>, max_bytes: usize, trace: bool,
 ) -> PyResult<Option<NativeReadFrame>> {
     let body = body.as_bytes();
     py.detach(|| {
@@ -361,23 +374,23 @@ fn open_read_frame(
             "cud1" => wire::decode_cud1(body, max_bytes),
             "cus2" => wire::decode_cus2(body, max_bytes),
             "json" if body.len() <= max_bytes => wire::decode_json(body)
-                .map(|value| wire::WireFrame { value, diagnostic: body.to_vec() }),
+                .map(|value| wire::WireFrame { value, diagnostic: body.to_vec(), jsonl_edits: None }),
             _ => return Ok(None),
         };
         let wire = wire.map_err(|error| facts_error(error.into()))?;
         if text(&wire.value, "kind") != Some("observation") {
             return Err(PyValueError::new_err("protocol: expected an observation frame result"));
         }
-        let (query, semantic) = collect_read_queries(&wire.value).map_err(facts_error)?;
+        let (query, semantic) = collect_read_queries(&wire.value, trace).map_err(facts_error)?;
         Ok(Some(NativeReadFrame {
-            query: Some(query), semantic, diagnostic: wire.diagnostic, jsonl_result: None,
+            query: Some(query), semantic, diagnostic: wire.diagnostic, jsonl_result: None, jsonl_edits: None,
         }))
     })
 }
 
-fn collect_read_queries(value: &Value) -> Result<(Query, Option<Query>), FactsError> {
-    let query = query::collect_wire(value)?;
-    let semantic = query.has_semantic_urls.then(|| query::collect(value)).transpose()?;
+fn collect_read_queries(value: &Value, trace: bool) -> Result<(Query, Option<Query>), FactsError> {
+    let query = if trace { query::collect_values(value, false, true) } else { query::collect_wire(value) }?;
+    let semantic = query.has_semantic_urls.then(|| query::collect_values(value, true, trace)).transpose()?;
     Ok((query, semantic))
 }
 
@@ -439,7 +452,8 @@ fn open_read_envelope(
     result.set_item("id", value_to_py(py, &envelope.id)?)?;
     match envelope.body {
         wire::EnvelopeBody::Observation(frame) => result.set_item("result", Py::new(py, NativeReadFrame {
-            query: None, semantic: None, diagnostic: frame.diagnostic, jsonl_result: Some(frame.value),
+            query: None, semantic: None, diagnostic: frame.diagnostic,
+            jsonl_result: Some(frame.value), jsonl_edits: frame.jsonl_edits,
         })?)?,
         wire::EnvelopeBody::Failure(error) => result.set_item("error", value_to_py(py, &error)?)?,
     }
@@ -507,20 +521,36 @@ impl NativeReadCapture {
     }
 
     fn busy_nodes(&self) -> Vec<&str> {
-        loading::busy_nodes(&self.capture.snapshot)
+        loading::busy_nodes(&self.capture)
     }
 
     fn refreshable(&self) -> bool {
         loading::refreshable(&self.capture.snapshot)
     }
 
+    fn visual_text_needed(&self) -> bool {
+        loading::visual_text_needed(&self.capture)
+    }
+
+    fn web_body_unobserved(&self) -> bool {
+        loading::web_body_unobserved(&self.capture.snapshot)
+    }
+
     fn window_content_unexposed(&self) -> bool {
         loading::window_content_unexposed(&self.capture.snapshot)
     }
 
+    fn needs_visual_feedback(&self) -> bool {
+        loading::needs_visual_feedback(&self.capture.snapshot)
+    }
+
+    fn control_states(&self, py: Python<'_>, node: &str) -> PyResult<Py<PyAny>> {
+        value_to_py(py, &self.capture.control_states(node).unwrap_or(Value::Null))
+    }
+
     #[pyo3(signature = (node, fields=None))]
     fn node_view(&self, py: Python<'_>, node: &str, fields: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
-        let value = self.capture.snapshot.observation.get("nodes").and_then(|nodes| nodes.get(node));
+        let value = self.capture.observed_node(node);
         match (value, fields) {
             (Some(value), Some(fields)) => {
                 let result = PyDict::new(py);
@@ -588,11 +618,19 @@ impl NativeReadCapture {
     }
 
     fn selected_click_target(&self, node: &str) -> Option<&str> {
-        view::selected_click_target(&self.capture.snapshot, node)
+        view::selected_click_target(&self.capture, node)
+    }
+
+    fn focused_editor(&self, node: &str) -> bool {
+        view::focused_editor(&self.capture, node)
+    }
+
+    fn selected_item_only(&self, node: &str) -> bool {
+        view::selected_item_only(&self.capture, node)
     }
 
     fn selected_copy_target(&self) -> Option<&str> {
-        view::selected_copy_target(&self.capture.snapshot)
+        view::selected_copy_target(&self.capture)
     }
 
     fn menu_presentations(&self) -> Vec<(&str, &str)> {
@@ -758,16 +796,19 @@ impl NumberedReadCapture {
         Ok(visible.into_iter().map(|node| self.capture.capture.tokens()[node.0].as_str()).collect())
     }
 
-    #[pyo3(signature = (window=None, recovery_prefix=0, checkpoint=None, compact=true, public_api=true, share_descriptions=true, trace=false))]
+    #[pyo3(signature = (window=None, recovery_prefix=0, checkpoint=None, compact=true, public_api=true, share_descriptions=true, trace=false, until_text=None))]
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self, py: Python<'_>, window: Option<Window>, recovery_prefix: usize, checkpoint: Option<Py<PyAny>>,
         compact: bool, public_api: bool, share_descriptions: bool, trace: bool,
+        until_text: Option<&Bound<'_, PyString>>,
     ) -> PyResult<NativePrepared> {
         let window = window.map(|(window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed)| {
             WindowContext { window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed }
         });
         let geometric = compact && public_api;
+        // A lone Python surrogate cannot occur in a captured Rust string.
+        let until_text = until_text.and_then(|text| text.to_str().ok());
         let prepared = py.detach(|| {
             let prepared = self.capture.capture.prepare_projected_checked(
                 &self.aliases, Arc::clone(&self.semantic),
@@ -778,7 +819,7 @@ impl NumberedReadCapture {
                 || self::checkpoint(checkpoint.as_ref()),
             ).map_err(|error| error.0)?;
             if geometric {
-                CompactSnapshot::prepare(prepared, window.as_ref(), recovery_prefix)
+                CompactSnapshot::prepare(prepared, window.as_ref(), recovery_prefix, until_text)
                     .map(PreparedRead::Compact).map_err(compact_error)
             } else {
                 Ok(PreparedRead::Legacy(LegacySnapshot::new(prepared)))
@@ -817,6 +858,21 @@ impl NativePrepared {
 
 #[pymethods]
 impl NativePrepared {
+    /// Debug only. Normal publication and comparison never export this data.
+    fn presentation_evidence(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.prepared {
+            PreparedRead::Compact(snapshot) => value_to_py(py, &delivery::evidence::presentation(snapshot)),
+            PreparedRead::Legacy(_) => Ok(py.None()),
+        }
+    }
+
+    fn normalization_evidence(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.prepared {
+            PreparedRead::Compact(snapshot) => value_to_py(py, &delivery::evidence::normalization(snapshot)),
+            PreparedRead::Legacy(_) => Ok(py.None()),
+        }
+    }
+
     fn has_uncompressed_preparation(&self) -> bool {
         match &self.prepared {
             PreparedRead::Compact(compact) => compact.roots.iter().any(|branch| matches!(branch, CompactBranch::Uncompressed(_))),
@@ -828,6 +884,16 @@ impl NativePrepared {
         match &self.prepared {
             PreparedRead::Compact(compact) => compact.visible_refs().map_err(compact_error),
             PreparedRead::Legacy(legacy) => legacy.visible_refs().map_err(|error| capture_error(error.into())),
+        }
+    }
+
+    #[pyo3(signature = (labels, layout = None))]
+    fn visual_names(&self, labels: Vec<String>, layout: Option<view::VisualLayout>) -> Vec<String> {
+        match &self.prepared {
+            PreparedRead::Compact(compact) => view::visual_names(
+                compact.prepared_capture(), labels, Some(compact), layout.as_ref(),
+            ),
+            PreparedRead::Legacy(legacy) => view::visual_names(legacy.prepared_capture(), labels, None, None),
         }
     }
 

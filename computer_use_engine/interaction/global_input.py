@@ -26,6 +26,9 @@ def point_locator(target):
     binding, point = target._binding, target._point
     if point is None and target._snapshot is None:
         raise local_failure("a global pointer target requires an Element or an image point")
+    if target._visual_center is not None:
+        # Its visible member has already been resolved through any transparent child.
+        return binding, target._visual_center
     if target._image is not None:
         piece, point = target._image.hit(point, scope_required=False)
         binding = piece.image.target
@@ -92,6 +95,22 @@ def input_parameters(request, points):
     elif points:
         parameters.update(x=points[0][0], y=points[0][1])
     return parameters
+
+
+def primitive_failure(kind, target, step):
+    """A rejected move can still release the earlier press and finish a drop."""
+    released = kind == "drag_move" and step.impact is not None and any(
+        event.stage == "cleanup" and event.device == "mouse" and event.state in ("invoked", "possible")
+        for event in step.impact.effects
+    )
+    return failure(
+        step.error_code or "execution_unknown",
+        target,
+        step.detail,
+        step.dispatch,
+        step.preparation,
+        minimum_effect="possible" if released else "none",
+    )
 
 
 def global_impact(port, step=None, error=None, *, entered=False, window_click=False):
@@ -170,13 +189,7 @@ class GlobalInput(Node):
                 )
                 input_missing = step.dispatch != Dispatch.DISPATCHED and not confirmed_noop
                 if input_missing or step.error_code is not None or step.cleanup != Cleanup.COMPLETE:
-                    raise failure(
-                        step.error_code or "execution_unknown",
-                        "Computer",
-                        step.detail,
-                        step.dispatch,
-                        step.preparation,
-                    )
+                    raise primitive_failure(intent.kind, "Computer", step)
                 receipt = {
                     "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
                     "detail": step.detail,

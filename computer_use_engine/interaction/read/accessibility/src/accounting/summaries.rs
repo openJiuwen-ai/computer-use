@@ -389,7 +389,7 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
     }
     let mut uncertain_capture = false;
     let mut uncertain_sources = HashSet::new();
-    for issue in seq(facts.get("issues")) {
+    for issue in seq(source.request.snapshot.observation.get("issues")) {
         match seq(issue.get("path")) {
             [] => uncertain_capture = true,
             [Value::Text(scope)] if scope == "nodes" && field(issue, "state") != Some("partial") => uncertain_capture = true,
@@ -400,12 +400,17 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
     let mut result = Vec::new();
     for row in seq(facts.get("nodes")) {
         let Some(values) = row.get("values") else { continue };
-        let Some(spans) = values.get("text.selections").and_then(Value::as_seq) else { continue };
         if values.get("text.source").is_none() { continue; }
-        let token = field(row, "node").ok_or(TextError::Invalid("selection node"))?;
-        let reference = source.alias(token)?;
         let status = row.get("fieldStatus");
         let selection_status = status.and_then(|status| status.get("text.selections"));
+        // Contradictory reports survive as alternatives, without one authoritative list.
+        let spans = match values.get("text.selections").and_then(Value::as_seq) {
+            Some(spans) => spans,
+            None if selection_status.and_then(|status| field(status, "state")) == Some("conflict") => &[],
+            None => continue,
+        };
+        let token = field(row, "node").ok_or(TextError::Invalid("selection node"))?;
+        let reference = source.alias(token)?;
         let has_text = |span: &Value| truthy(span.get("text"));
         if !inputs.contains(reference) && !matches!(field(values, "role"), Some("text_field" | "text_area" | "combo_box" | "document" | "web_area"))
             && !truthy(values.get("states.focused")) && !truthy(values.get("text.selected_text")) && selection_status.is_none()
@@ -432,8 +437,14 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
             };
             details.push(format!("{label} {}: {}{position}", index + 1, range_excerpt(span.get("text"), false)?));
         }
-        let detailed = format!(" ({state}; {count} ranges): {}. Keyboard focus and caret activity are separate facts.",
-            if details.is_empty() { "none".to_owned() } else { details.join("; ") });
+        let (compact, detailed) = if state == "conflict" && spans.is_empty() {
+            let message = " (conflict): positions unknown. See element details.";
+            (message.to_owned(), message.to_owned())
+        } else {
+            let detailed = format!(" ({state}; {count} ranges): {}. Keyboard focus and caret activity are separate facts.",
+                if details.is_empty() { "none".to_owned() } else { details.join("; ") });
+            (selection_suffix(spans, state, total, unit)?, detailed)
+        };
         let coverage_paths: Vec<_> = entries(Some(values)).iter().filter_map(|(key, value)|
             (key.starts_with("supplements[") && field(value, "key") == Some("text.selections.coverage")).then_some(key)).collect();
         let below = |key: &str, base: &str| key == base || key.strip_prefix(base).is_some_and(|suffix| suffix.starts_with('.'));
@@ -468,7 +479,6 @@ pub(super) fn selection_plan(source: &Sources<'_>) -> Result<Vec<Selection>> {
             && !truthy(values.get("text.selected_text")) && spans[0].get("collapsed") == Some(&Value::Bool(true)) && !has_text(&spans[0]);
         let passive_empty = spans.is_empty() && !inputs.contains(reference) && passive_text_facet(row, values);
         let inactive = clean && !uncertain_capture && !uncertain_sources.contains(token) && (inactive_range || passive_empty);
-        let compact = selection_suffix(spans, state, total, unit)?;
         let empty_selection_focus_issue = statuses.iter().any(|(key, status)| {
             focus_issue(key) && !(key == "text.caret" && field(status, "state") == Some("unsupported"))
         });
@@ -648,14 +658,14 @@ fn node_context(values: &Value, reference: &str) -> Vec<String> {
     output
 }
 
-fn unspecified_body(row: &Value, facts: &Value) -> bool {
+fn unspecified_body(row: &Value, observation: &Value) -> bool {
     let body = |path: &[Value]| path.is_empty() || path[0].as_str() == Some("role") || path[0].as_str() == Some("text")
         && (path.len() == 1 || matches!(path.get(1).and_then(Value::as_str), Some("content" | "content_field")));
     for (name, _) in entries(row.get("fieldStatus")) {
         if body(seq(row.get("fieldPaths").and_then(|paths| paths.get(name)))) { return false; }
     }
     let token = field(row, "node");
-    !seq(facts.get("issues")).iter().any(|issue| {
+    !seq(observation.get("issues")).iter().any(|issue| {
         let path = seq(issue.get("path"));
         path.len() < 2 || path[0].as_str() != Some("nodes")
             || path.get(1).and_then(Value::as_str) == token && body(&path[2..])
@@ -710,7 +720,7 @@ pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool
         }
         if matches!(field(values, "role"), Some("document" | "web_area"))
             && !["text.content", "text.content_field"].iter().any(|key| values.get(key).is_some())
-            && !(compact && concise && unspecified_body(row, facts))
+            && !(compact && concise && unspecified_body(row, &source.request.snapshot.observation))
         {
             let state = row.get("fieldStatus").and_then(|status| status.get("text.content")).and_then(|status| field(status, "state"))
                 .unwrap_or("not collected");
@@ -760,10 +770,10 @@ pub(super) fn read(source: &Sources<'_>, selections: &[Selection], compact: bool
 }
 
 /// Facts that can change an agent's next input. Provider accounting stays in captured details.
-pub(super) fn model_notes(source: &Sources<'_>) -> Result<Vec<(String, String)>> {
+pub(super) fn model_notes(source: &Sources<'_>, selections: &[Selection]) -> Result<Vec<(String, String)>> {
     let mut notes = Vec::new();
     let mut other_selections = Vec::new();
-    for selection in selection_plan(source)? {
+    for selection in selections {
         if selection.inactive || selection.empty_unfocused { continue; }
         let reference = &selection.reference;
         let row = source.facts.get(selection.source.as_str()).and_then(|row| row.get("values"));
@@ -932,7 +942,7 @@ mod tests {
         assert!(compact.iter().any(|line| line.starts_with("Description of 3:") && line.contains("Available description")));
         assert!(compact.iter().any(|line| line.contains("Relation described_by [elements 5]") && line.contains("sampled")));
         assert!(relation_summaries(&source, false).unwrap().iter().any(|line| line.starts_with("Description of 1:")));
-        let notes = model_notes(&source).unwrap();
+        let notes = model_notes(&source, &selection_plan(&source).unwrap()).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].0, "Description of 3");
         assert!(notes[0].1.contains("Available description"));

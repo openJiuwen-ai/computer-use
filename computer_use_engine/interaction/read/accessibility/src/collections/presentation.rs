@@ -96,10 +96,19 @@ fn slot<'a>(atom: &'a Atom, key: &str) -> Option<&'a Slot> {
     atom.slots.iter().find(|slot| slot.key == key)
 }
 
+const CELL_PROPERTIES: &[&str] = &["read-only", "focusable"];
+
+impl CollectionPrefixPlan {
+    pub(crate) fn shares_cell_properties(&self) -> bool {
+        self.states.iter().any(|state| CELL_PROPERTIES.contains(&state.as_str()))
+    }
+}
+
 fn shared_prefix(
     atoms: &AtomPlan,
     refs: Vec<NodeId>,
     structural: &[&str],
+    share_state: impl Fn(&str) -> bool,
 ) -> Option<CollectionPrefixPlan> {
     if refs.len() < 2 || refs.iter().collect::<HashSet<_>>().len() != refs.len() {
         return None;
@@ -124,7 +133,7 @@ fn shared_prefix(
     let mut states = Vec::new();
     let mut state_facts = Vec::new();
     for (first_index, label) in first.states.iter().enumerate() {
-        if !crate::render::atoms::shared_state(label) {
+        if !share_state(label) {
             continue;
         }
         let tag = format!("state:{label}");
@@ -217,9 +226,8 @@ pub(super) fn passive_cell_chain(
     }
     let mut previous = reference;
     for &child in descendants {
-        let (Some(atom), Some(node), Some(native), Some(parent)) = (
+        let (Some(atom), Some(native), Some(parent)) = (
             source.atom(child),
-            source.node(child),
             source.native_node(child),
             source.node(previous),
         ) else {
@@ -227,17 +235,8 @@ pub(super) fn passive_cell_chain(
         };
         if parent.children != [child]
             || !matches!(text(native, "role"), Some("static_text" | "image"))
-            || native.get("actions").and_then(Value::as_seq) != Some(&[])
-            || !atom.actions.is_empty()
-            || atom.actions_unavailable
+            || !representation::passive_target(source, child)
             || atom.coverage.partial()
-            || node
-                .field("capabilities")
-                .and_then(Value::as_map)
-                .is_some_and(|caps| {
-                    caps.iter()
-                        .any(|(_, value)| value.as_str() == Some("available"))
-                })
             || atom.slots.iter().any(|slot| {
                 slot.value
                     .as_str()
@@ -259,44 +258,123 @@ pub(super) fn passive_cell_chain(
         .collect()
 }
 
+fn header_column(source: &Source<'_>, token: &str) -> Option<usize> {
+    let header = source.original_node(token)?;
+    let structure = header.get("structure")?;
+    let field = if structure.get("column_index").is_some() {
+        "column_index"
+    } else if text(header, "role") == Some("column") {
+        "index"
+    } else {
+        return None;
+    };
+    if source.overlapping_token(token, &["structure", field], false)
+        || nonnegative(structure.get("column_span")).is_some_and(|span| span != 1)
+    {
+        return None;
+    }
+    nonnegative(structure.get(field))
+}
+
 /// The table identifies possible headers. A column index or a cell's own
 /// header relation establishes which column a header describes.
-fn reported_column_headers<'a>(source: &Source<'a>, plan: &TablePlan) -> HashMap<usize, Option<&'a str>> {
+fn reported_column_headers<'a>(
+    source: &Source<'a>,
+    table: NodeId,
+    cells: impl IntoIterator<Item = (NodeId, usize)>,
+) -> HashMap<usize, Option<&'a str>> {
     let mut headers = HashMap::new();
     let mut record = |column, token| {
         headers.entry(column).and_modify(|prior| {
             if *prior != token { *prior = None; }
         }).or_insert(token);
     };
-    if let Some(targets) = source.relation_targets(plan.reference, "column_headers", false) {
-        for token in targets.iter().filter_map(Value::as_str) {
-            let Some(header) = source.native.get("nodes").and_then(|nodes| nodes.get(token)) else { continue };
-            let Some(structure) = header.get("structure") else { continue };
-            let field = if structure.get("column_index").is_some() {
-                "column_index"
-            } else if text(header, "role") == Some("column") {
-                "index"
-            } else {
-                continue;
-            };
-            let Some(index) = nonnegative(structure.get(field)) else { continue };
-            if !source.overlapping_token(token, &["structure", field], false)
-                && nonnegative(structure.get("column_span")).is_none_or(|span| span == 1)
-            {
-                record(index, Some(token));
+    let membership = source.relation_targets(table, "column_headers", false)
+        .map(|targets| targets.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
+    let mut origins = HashMap::new();
+    let mut origin = |token: &'a str| *origins.entry(token).or_insert_with(|| {
+        let owner = source.aliases.get(token).and_then(|&id| source.table_owner(id, table));
+        (owner != Some(false), header_column(source, token))
+    });
+
+    // Resolve conflicting positions before publishing either claim. A
+    // misplaced header must not displace a different, corroborated heading.
+    let mut disputed = HashSet::new();
+    for (id, column) in cells {
+        if let Some(targets) = source.relation_targets(id, "column_headers", false) {
+            match targets {
+                [] => {}
+                [header] => {
+                    let Some(token) = header.as_str() else {
+                        record(column, None);
+                        continue;
+                    };
+                    let (owned, position) = origin(token);
+                    if !owned || position.is_some_and(|index| index != column) {
+                        disputed.insert(token);
+                        record(column, None);
+                    } else {
+                        let member = membership.as_ref().is_none_or(|members| members.contains(token));
+                        record(column, member.then_some(token));
+                    }
+                }
+                _ => record(column, None),
             }
         }
     }
-    for cell in plan.rows.iter().flat_map(|row| &row.cells).filter(|cell| cell.column_span == 1) {
-        if let Some(targets) = source.relation_targets(cell.reference, "column_headers", false) {
-            match targets {
-                [] => {}
-                [header] => record(cell.column, header.as_str()),
-                _ => record(cell.column, None),
-            }
+    for token in membership.into_iter().flatten() {
+        if let (true, Some(index)) = origin(token) {
+            if !disputed.contains(token) { record(index, Some(token)); }
         }
     }
     headers
+}
+
+/// Only attach a public number when the header is a captured member of the
+/// same table. A label from a different projection remains text only.
+fn captured_header(source: &Source<'_>, table: NodeId, token: &str) -> Option<TableHeading> {
+    let reference = *source.aliases.get(token)?;
+    let scope = source.scope(table)?;
+    source.atom(reference)?;
+    if reference == table || matches!(role(source.node(reference)?), "cell" | "row") { return None; }
+    let mut id = reference;
+    while id != table {
+        if source.scope(id) != Some(scope) { return None; }
+        let parent = source.node(id)?.parent?;
+        if !source.member(id, parent)
+            || parent != table && matches!(role(source.node(parent)?), "row" | "cell" | "table" | "grid" | "outline")
+        {
+            return None;
+        }
+        id = parent;
+    }
+    let (label_source, label) = viewport::header_text(source, reference)?;
+    Some(TableHeading { reference, label_source, label })
+}
+
+pub(super) fn flat_records(
+    source: &Source<'_>,
+    owner: NodeId,
+    records: &crate::geometric::Block,
+) -> Option<FlatRecords> {
+    let mut columns = vec![None; records.columns.len()];
+    let mut cells = Vec::new();
+    for &row in &records.children {
+        let row = source.interface.block(row)?;
+        for (&key, &slot) in row.children.iter().zip(&row.column_slots) {
+            let id = source.interface.block(key)?.primary_ref?;
+            let range = source.node(id)?.field("columnRange")?;
+            let column = nonnegative(range.get("location"))?;
+            *columns.get_mut(slot?)? = Some(column);
+            if number_equal(range.get("length"), 1) { cells.push((id, column)); }
+        }
+    }
+    let declared = reported_column_headers(source, owner, cells);
+    let headings = columns.into_iter().map(|column| {
+        captured_header(source, owner, declared.get(&column?)?.as_ref()?)
+    }).collect();
+    let row_count = source.count(owner, "row_count");
+    Some(FlatRecords { owner, headings, row_count, visible: viewport::reported(source, owner) })
 }
 
 pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
@@ -305,14 +383,33 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
         .iter()
         .flat_map(|row| row.cells.iter().map(|cell| cell.column))
         .collect();
+    // A changing property in a spanning outline belongs to its target.
+    // Moving a common state into the header would leave the exceptional
+    // cell unchanged in a diff and rewrite every unaffected sibling.
+    let share_states = plan.leading_refs.is_empty();
+    let share_row_state = |state: &str| share_states && crate::render::atoms::shared_state(state);
+    let share_column_properties = share_states && plan.layout == "table" && indices.len() > 1;
     let mut prefixes = Vec::new();
-    let declared = reported_column_headers(source, plan);
+    let declared = reported_column_headers(source, plan.reference, plan.rows.iter().flat_map(|row| &row.cells)
+        .filter(|cell| cell.column_span == 1).map(|cell| (cell.reference, cell.column)));
+    if plan.layout == "table" && !declared.is_empty() {
+        let mut headings: Vec<_> = indices.iter().map(|index| {
+            captured_header(source, plan.reference, declared.get(index)?.as_ref()?)
+        }).collect();
+        let consumed: HashSet<_> = plan.consumed_refs.iter().copied().collect();
+        for heading in &mut headings {
+            if heading.as_ref().is_some_and(|h| consumed.contains(&h.reference) || consumed.contains(&h.label_source)) {
+                *heading = None;
+            }
+        }
+        if headings.iter().any(Option::is_some) { plan.headings = headings; }
+    }
     let mut labels = Vec::new();
     for (slot, &index) in indices.iter().enumerate() {
         let cells: Vec<_> = plan
             .rows
             .iter()
-            .filter_map(|row| row.cells.iter().find(|cell| cell.column == index))
+            .filter_map(|row| row.column(index))
             .collect();
         let prefix = if cells.len() == plan.rows.len()
             && cells
@@ -323,6 +420,7 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
                 source.atoms,
                 cells.iter().map(|cell| cell.reference).collect(),
                 &["columnRange"],
+                |state| share_row_state(state) || share_column_properties && CELL_PROPERTIES.contains(&state),
             )
         } else {
             None
@@ -352,7 +450,7 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
                 }
                 token.and_then(|token| {
                     if source.overlapping_token(token, &["name"], false) { return None; }
-                    let name = text(source.native.get("nodes")?.get(token)?, "name")?;
+                    let name = text(source.original_node(token)?, "name")?;
                     (!name.trim().is_empty() && !name.contains(['\n', '\r'])).then(|| name.to_owned())
                 })
             }
@@ -367,6 +465,7 @@ pub(super) fn share_prefixes(plan: &mut TablePlan, source: &Source<'_>) {
         source.atoms,
         plan.rows.iter().map(|row| row.reference).collect(),
         &["disclosureLevel"],
+        share_row_state,
     );
 }
 
@@ -395,10 +494,11 @@ fn detail_field(
 
 pub(super) fn defer_matching_row_extents(plan: &mut TablePlan, atoms: &AtomPlan) {
     for row in &plan.rows {
-        let Some(index) = row.index.filter(|index| {
-            atoms.atoms.get(&row.reference)
-                .and_then(|atom| slot(atom, "index"))
-                .is_some_and(|slot| number_equal(Some(&slot.value), *index))
+        let Some(index) = row.displayed_index().filter(|index| {
+            match atoms.atoms.get(&row.reference).and_then(|atom| slot(atom, "index")) {
+                Some(slot) => row.index.is_some() && number_equal(Some(&slot.value), *index),
+                None => row.index.is_none(),
+            }
         }) else {
             continue;
         };

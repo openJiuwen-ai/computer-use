@@ -88,6 +88,15 @@ def test_documented_visual_types_match_the_public_interface():
     assert visual_shapes(reference) == visual_shapes(public)
 
 
+def test_native_press_and_window_order_are_distinct_from_click_delivery():
+    # A compact button can omit its native press. The full catalogue is still
+    # available from the captured element without another live read.
+    action_help = DESCRIPTION.split("def open_menu(", 1)[1].split("def perform_action(", 1)[0]
+    assert "read_details" in action_help
+    assert "AXPress" in action_help and "click" in action_help
+    assert re.search(r"raise a window.*active app", " ".join(DESCRIPTION.split()))
+
+
 def test_mcp_tool_list_delivers_the_api_reference():
     server = ComputerUseServer()
     handler = server.server.request_handlers[types.ListToolsRequest]

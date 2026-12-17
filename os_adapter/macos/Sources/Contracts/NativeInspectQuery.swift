@@ -127,7 +127,10 @@ enum NativeInspectQuery {
         }
     }
 
-    enum ApplicationScope { case all(includeEnded: Bool, windowSummary: Bool = false), path(String), installation(String) }
+    enum ApplicationScope {
+        case all(includeEnded: Bool, windowSummary: Bool = false)
+        case path(String), installation(String), preferringRunning(String)
+    }
     case applications(ApplicationScope)
     case windowCatalogue(appName: String)
     case surfaceBatch(applications: [String], profile: SurfaceProfile)
@@ -166,6 +169,13 @@ enum NativeInspectQuery {
                     throw DriverError("application path must be absolute", code: .invalidRequest)
                 }
                 self = .applications(.path(path))
+            } else if keys.contains("runningHint") {
+                let p = try object(raw, keys: ["kind", "runningHint"])
+                let hint = try string(p["runningHint"], label: "runningHint")
+                guard !hint.hasPrefix("/") else {
+                    throw DriverError("absolute applications require path discovery", code: .invalidRequest)
+                }
+                self = .applications(.preferringRunning(hint))
             } else if keys.contains("installation") {
                 let p = try object(raw, keys: ["kind", "installation"])
                 self = .applications(.installation(try string(p["installation"], label: "installation")))

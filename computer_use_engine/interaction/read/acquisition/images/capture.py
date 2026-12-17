@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from computer_use.interaction.read.acquisition.helpers import window_binding
 from computer_use.native.contracts import Binding
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.png import PNG
@@ -113,6 +114,15 @@ class WindowImage:
                 break
             window = parent
         return None
+
+    def recheck_member(self, current: Binding, origin: NativeDirectory, directory: NativeDirectory) -> WindowImage:
+        """Confirm this capture's native member and parent chain independently of other AX gaps."""
+        if self.target.capture is None or self.scope_changed or window_binding(self.target) != window_binding(current):
+            return self
+        scope = self.member_scope(directory)
+        if scope is None or scope != self.member_scope(origin):
+            return self
+        return replace(self, rechecked_scope=scope)
 
     def native_upgrade_scope(
         self, source: NativeDirectory, current: NativeDirectory,

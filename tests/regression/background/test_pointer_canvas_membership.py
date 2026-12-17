@@ -516,7 +516,7 @@ def test_windows_read_with_only_desktop_pixels_keeps_original_coordinate_space(m
         assert "Showing the visible desktop" in result.text
         desktop.assert_awaited_once()
         image_delivered(result.screenshot)
-        assert controller.desktop.point(9, 4) == (visible, (9, 4))
+        assert controller.desktop.point(9, 4) == (visible, (9, 4), None)
         if scope == "app":
             assert app._image is None
     write.assert_not_awaited()

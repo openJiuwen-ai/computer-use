@@ -90,23 +90,15 @@ fn identifier(value: &Value) -> bool {
         && matches!(suffix, "title" | "label" | "lable" | "name" | "widget" | "button" | "desc" | "line")
 }
 
-fn glyph(role: &str, value: &Value) -> Option<&'static str> {
-    if !matches!(role, "checkBox" | "switch" | "radioButton") { return None; }
-    if role == "checkBox" && value.as_str() == Some("mixed") { return Some("[-]"); }
-    let enabled = match value {
-        Value::Bool(value) => *value,
-        Value::Int(1) => true,
-        Value::Int(0) => false,
-        Value::Text(value) if matches!(value.as_str(), "on" | "true" | "1") => true,
-        Value::Text(value) if matches!(value.as_str(), "off" | "false" | "0") => false,
-        _ => return None,
-    };
-    Some(match (role, enabled) {
-        ("radioButton", true) => "(*)",
-        ("radioButton", false) => "( )",
-        (_, true) => "[x]",
-        (_, false) => "[ ]",
-    })
+fn glyph(role: &str, state: &str) -> Option<&'static str> {
+    match (role, state) {
+        ("checkBox", "mixed") => Some("[-]"),
+        ("checkBox" | "switch", "on") => Some("[x]"),
+        ("checkBox" | "switch", "off") => Some("[ ]"),
+        ("radioButton", "on") => Some("(*)"),
+        ("radioButton", "off") => Some("( )"),
+        _ => None,
+    }
 }
 
 fn passive(atom: &Atom, node: &ProjectionNode, keys: &[String]) -> bool {
@@ -193,7 +185,9 @@ fn node_styles(projection: &Projection, interface: &GeometricPlan, atoms: &AtomP
         let atom = atom(atoms, *reference)?;
         let node = node(projection, *reference)?;
         let role = role(node);
-        let glyph = atom.slots.iter().find(|slot| slot.key == "value").and_then(|slot| glyph(crate::render::lines::value_role(node), &slot.value));
+        let glyph = crate::render::lines::binary_value(node)
+            .filter(|state| atom.slots.iter().any(|slot| slot.key == "value" && slot.value.as_str() == Some(state)))
+            .and_then(|state| glyph(crate::render::lines::value_role(node), state));
         let mut note_slots: Vec<_> = atom.slots.iter().filter(|slot| form.contains(reference)
             && matches!(slot.key.as_str(), "name" | "value") && matches!(role, "staticText" | "image")
             && identifier(&slot.value)).map(|slot| slot.key.clone()).collect();
@@ -376,9 +370,9 @@ mod tests {
         for value in ["title", "__Title", "A_Label", "你_title", "an ordinary title"] {
             assert!(!identifier(&Value::Text(value.to_owned())));
         }
-        assert_eq!(glyph("checkBox", &Value::Text("mixed".to_owned())), Some("[-]"));
-        assert_eq!(glyph("radioButton", &Value::Bool(true)), Some("(*)"));
-        assert_eq!(glyph("radioButton", &Value::Text("mixed".to_owned())), None);
-        assert_eq!(glyph("checkBox", &Value::Float(1.0)), None);
+        assert_eq!(glyph("checkBox", "mixed"), Some("[-]"));
+        assert_eq!(glyph("radioButton", "on"), Some("(*)"));
+        assert_eq!(glyph("radioButton", "mixed"), None);
+        assert_eq!(glyph("checkBox", "1"), None);
     }
 }

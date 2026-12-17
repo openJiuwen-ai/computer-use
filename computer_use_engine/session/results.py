@@ -12,7 +12,7 @@ _actions = WeakIdentityMap()
 _text_handler = None
 
 
-def action_result(receipt, *, observation=None):
+def action_result(receipt, *, observation=None, notify_gap=True):
     values = dict(
         status=receipt["status"], detail=receipt["detail"], target=receipt["target"], intent=receipt.get("intent")
     )
@@ -27,7 +27,7 @@ def action_result(receipt, *, observation=None):
         )
     result = FrozenRecord(values)
     _actions.set(result, receipt)
-    if observation is not None and observation.observation_error is not None:
+    if notify_gap and observation is not None and observation.observation_error is not None:
         from computer_use.session.events import action_observation_completed
 
         action_observation_completed(result)

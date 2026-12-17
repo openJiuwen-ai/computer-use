@@ -16,6 +16,7 @@ struct IndexedLeaf<'a> {
     reference: u64,
     index: u64,
     scroll_into_view: bool,
+    captioned: bool,
 }
 
 impl IndexedLeaf<'_> {
@@ -27,6 +28,7 @@ impl IndexedLeaf<'_> {
             && self.atom.source_description == after.atom.source_description
             && self.atom.actions_unavailable == after.atom.actions_unavailable
             && self.scroll_into_view == after.scroll_into_view
+            && self.captioned == after.captioned
     }
 }
 
@@ -112,8 +114,16 @@ impl<'a> Writer<'a> {
             return None;
         }
         let atom = self.atoms.atoms.get(&source)?;
-        let [slot] = atom.slots.as_slice() else { return None; };
         let style = self.style(source);
+        let (slot, captioned) = match atom.slots.as_slice() {
+            [index] => (index, false),
+            [caption, index] if caption.key == "name"
+                && caption.placement == super::super::atoms::Placement::Caption
+                && caption.value.as_str().is_some_and(|value| !value.is_empty())
+                && !caption.has_preview() && caption.protection.is_none()
+                && style.omit_slots.is_empty() && style.note_slots.is_empty() => (index, true),
+            _ => return None,
+        };
         if slot.key != "index"
             || atom.states.as_slice() != ["disabled"]
             || !atom.actions.is_empty()
@@ -132,6 +142,7 @@ impl<'a> Writer<'a> {
             reference: atom.reference.parse().ok()?,
             index: u64::try_from(slot.value.as_i128()?).ok()?,
             scroll_into_view,
+            captioned,
         })
     }
 
@@ -140,19 +151,40 @@ impl<'a> Writer<'a> {
         context: &LayoutContext,
     ) {
         let context = Rc::clone(context);
+        if first.captioned && first.atom.actions_unavailable {
+            self.shared_actions_unavailable.extend(run.iter().filter_map(|&key| self.plan.block(key)?.primary_ref));
+        }
         self.defer(move |writer| {
-            for &key in run {
-                let source = writer.block(key)?.primary_ref.expect("indexed leaf source");
-                writer.remember(source, depth, &context, None)?;
-            }
             let role = writer.atom_role(first.atom.id)?;
-            let index_label = if writer.atoms.shared_index_basis { "Indices" } else { "Indices (0-based)" };
-            let actions = if first.atom.actions_unavailable { "; Secondary Actions: <unavailable>" } else { "" };
+            let index_label = if writer.atoms.shared_index_basis && !first.captioned {
+                "Indices"
+            } else { "Indices (0-based)" };
+            let actions = if first.atom.actions_unavailable { "; Action list: incomplete" } else { "" };
             let scroll = if first.scroll_into_view { "; Scroll into view reported" } else { "" };
-            writer.lines.push(format!(
+            let heading = format!(
                 "{}Elements [{role}]: {}–{}; {index_label} {}–{} respectively{actions}{scroll}",
                 "\t".repeat(depth), first.reference, last.reference, first.index, last.index,
-            ));
+            );
+            // A changed caption inherits the exact range, base and state
+            // through the same immediate heading as the initial display.
+            let mut members = first.captioned.then(|| {
+                let prefix = super::CollectionMemberPrefix {
+                    reference: first.atom.id, state_indices: vec![0], slot_keys: vec!["index".into()],
+                };
+                (nested(&context, &format!("indexed:{}", first.reference), &heading), prefix)
+            });
+            writer.lines.push(heading);
+            for &key in run {
+                let source = writer.block(key)?.primary_ref.expect("indexed leaf source");
+                if let Some((members, prefix)) = &mut members {
+                    writer.remember(source, depth + 1, members, None)?;
+                    prefix.reference = source;
+                    let lines = writer.atom_lines_with_prefix(source, false, true, None, Some(prefix))?;
+                    super::append_padded(&mut writer.lines, depth + 1, lines);
+                } else {
+                    writer.remember(source, depth, &context, None)?;
+                }
+            }
             Ok(())
         });
     }
@@ -170,39 +202,77 @@ impl<'a> Writer<'a> {
         self.atoms.atoms.get(&source)
     }
 
-    pub(super) fn share_unavailable_actions(&mut self, children: &[BlockId], depth: usize) {
+    pub(super) fn declare_sibling_reports(&mut self, children: &[BlockId], depth: usize) {
         if children.len() < 3 { return; }
+        #[derive(Clone, Copy, Eq, Hash, PartialEq)]
+        enum Report<'a> {
+            ActionsUnavailable,
+            MissingEnablement,
+            Selection(&'a str),
+        }
         let mut by_parent = std::collections::HashMap::new();
-        let mut groups: Vec<Vec<&Atom>> = Vec::new();
+        let mut groups: Vec<(Report, Vec<_>)> = Vec::new();
         for &key in children {
             let Some(block) = self.plan.block(key) else { continue };
             let Some(source) = block.primary_ref else { continue };
             let Some(atom) = self.atoms.atoms.get(&source) else { continue };
             let Some(evidence) = self.plan.evidence.get(&source) else { continue };
-            if !atom.actions_unavailable || !atom.actions.is_empty() || block.layout != "tree"
-                || block.source_refs != [source] || evidence.boundary || evidence.hidden
-                || self.options.notes_only.contains(&source) || self.indexed_leaf(key).is_some()
+            if block.layout != "tree" || block.source_refs != [source]
+                || evidence.hidden || self.options.notes_only.contains(&source)
             {
                 continue;
             }
-            let index = *by_parent.entry((atom.parent, evidence.scope)).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            groups[index].push(atom);
-        }
-        groups.retain(|members| members.len() >= 3);
-        if !groups.is_empty() {
-            self.shared_actions_unavailable.extend(groups.iter().flatten().map(|atom| atom.id));
-            let indent = "\t".repeat(depth);
-            self.defer(move |writer| {
-                for atoms in groups {
-                    let refs = reference_set(atoms.iter().map(|atom| atom.reference.as_str()))?;
-                    writer.lines.push(format!("{indent}Secondary Actions [elements {refs}]: <unavailable>"));
+            let mut group = |report| {
+                let index = *by_parent.entry((atom.parent, evidence.scope, report)).or_insert_with(|| {
+                    groups.push((report, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[index].1.push(source);
+            };
+            if atom.actions_unavailable && atom.actions.is_empty() && !evidence.boundary
+                && !self.shared_actions_unavailable.contains(&source)
+                && !self.indexed_leaf(key).is_some_and(|leaf| !leaf.captioned)
+            {
+                group(Report::ActionsUnavailable);
+            }
+            if atom.enablement == crate::render::lines::Enablement::Missing && !self.shared_missing_enablement.contains(&source) {
+                group(Report::MissingEnablement);
+            }
+            // Only the explanation is shared. Each row still reports its own
+            // uncertainty, even if its collection reported a definite flag.
+            if self.projection.options.compact && atom.parent.is_some()
+                && !self.shared_selection_evidence.contains(&source)
+            {
+                if let Some(reason) = atom.selection_evidence() {
+                    if self.projection.node(source).and_then(|n| n.field("selectionReport")).is_some_and(|r| r.flag("collection")) {
+                        group(Report::Selection(reason));
+                    }
                 }
-                Ok(())
-            });
+            }
         }
+        groups.retain(|(_, members)| members.len() >= 3);
+        if groups.is_empty() { return; }
+        for (report, members) in &groups {
+            match report {
+                Report::ActionsUnavailable => self.shared_actions_unavailable.extend(members),
+                Report::MissingEnablement => self.shared_missing_enablement.extend(members),
+                Report::Selection(_) => self.shared_selection_evidence.extend(members),
+            }
+        }
+        let indent = "	".repeat(depth);
+        self.defer(move |writer| {
+            for (report, members) in groups {
+                let (label, value) = match report {
+                    Report::ActionsUnavailable => ("Action list", "incomplete"),
+                    Report::MissingEnablement => ("Enabled", "<unknown>"),
+                    Report::Selection(reason) => ("Selection evidence", reason),
+                };
+                let declaration = super::Declaration::field(writer.atoms, &members, label, value)?;
+                writer.lines.push(format!("{indent}{}", declaration.text));
+                writer.local_declarations.push(declaration);
+            }
+            Ok(())
+        });
     }
 
     /// Share a heading when consecutive atomic entries have the same
@@ -301,7 +371,7 @@ impl<'a> Writer<'a> {
             }
             end = start;
         }
-        self.share_unavailable_actions(children, depth);
+        self.declare_sibling_reports(children, depth);
     }
 
     pub(super) fn defer(&mut self, then: impl FnOnce(&mut Self) -> Result<()> + 'a) {
@@ -317,7 +387,10 @@ impl<'a> Writer<'a> {
         then: impl FnOnce(&mut Self, String, Vec<String>) -> Result<()> + 'a,
     ) {
         let start = self.lines.len();
+        let previous = self.captured_member;
+        self.captured_member = self.plan.block(id).and_then(|block| block.primary_ref);
         self.defer(move |writer| {
+            writer.captured_member = previous;
             let (head, trailing) = writer.capture_lines(id, depth, start)?;
             then(writer, head, trailing)
         });

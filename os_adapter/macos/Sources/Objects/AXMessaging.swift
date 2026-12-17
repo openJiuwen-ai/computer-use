@@ -125,8 +125,9 @@ enum AXMessaging {
         let status = configure(element, timeout: timeout)
         guard status == .success else { return status }
         try onCall()
-        let focus = [kAXFocusedAttribute, kAXFocusedWindowAttribute, kAXMainAttribute, kAXMainWindowAttribute].contains(
-            attribute as String)
+        let focus = [
+            kAXFocusedAttribute, kAXFocusedWindowAttribute, kAXMainAttribute, kAXMainWindowAttribute, kAXFrontmostAttribute
+        ].contains(attribute as String)
         return NativeInputActivity.accessibility(element, mechanism: attribute as String, focus: focus, window: window) {
             AXUIElementSetAttributeValue(element, attribute, value)
         }

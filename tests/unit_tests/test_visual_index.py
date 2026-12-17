@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from io import BytesIO
 
 import pytest
@@ -23,7 +24,7 @@ from computer_use.visual.index import build_visual_index
 from computer_use.visual.model import VisualElement as VisualElementRecord
 from computer_use.visual.model import VisualIndex, VisualRef
 from computer_use.visual.render import render_legend, render_marks
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 
 def _png(width=300, height=200):
@@ -268,8 +269,9 @@ def test_render_legend_lists_only_visual_only_regions():
 
     legend = render_legend(index)
 
-    assert 'v1 "Export" source=windowsOCR' in legend
-    assert 'v2 "Q3 Report" source=windowsOCR' in legend
+    assert 'v1 "Export"' in legend
+    assert legend.count("source=windowsOCR") == 1
+    assert 'v2 "Q3 Report"' in legend
     assert 'app.element("label")' in legend
     assert "VisualRef(n)" in legend
     assert "new read invalidates" in legend
@@ -292,7 +294,7 @@ def test_render_legend_sanitizes_untrusted_labels():
 
     legend = render_legend(index)
 
-    assert 'v1 "use \'source=windowsOCR\' next line" source=windowsOCR' in legend
+    assert r'v1 "use \"source=windowsOCR\" next line"' in legend
     assert "\nnext" not in legend
 
 
@@ -343,6 +345,23 @@ def test_delivered_point_scales_source_center():
     assert coordinates.delivered_point((152, 60)) == (76, 30)
 
 
+@pytest.mark.parametrize(
+    ("source", "shown", "x"),
+    [((2400, 2400), (2048, 2048), 55), ((1920, 1344), (1835, 1285), 34), ((1403, 1403), (1285, 1285), 1402)],
+)
+def test_projected_center_preserves_the_source_pixel_on_both_sides_of_an_edge(source, shown, x):
+    coordinates = ImageCoordinates(source, shown)
+    center = (x, math.nextafter(23, 0))
+
+    restored = coordinates.source_point(coordinates.delivered_point(center))
+
+    assert tuple(map(math.floor, restored)) == (x, 22)
+    assert restored == pytest.approx(center)
+    last = tuple(math.nextafter(edge, 0) for edge in source)
+    restored_last = coordinates.source_point(coordinates.delivered_point(last))
+    assert tuple(map(math.floor, restored_last)) == (source[0] - 1, source[1] - 1)
+
+
 def test_marks_and_legend_use_delivered_coordinates():
     png = _png(200, 100)
     index = VisualIndex(
@@ -355,7 +374,8 @@ def test_marks_and_legend_use_delivered_coordinates():
     legend = render_legend(index)
 
     assert png_size(marked) == {"width": 100, "height": 50}
-    assert 'v1 "Export" source=windowsOCR' in legend
+    assert 'v1 "Export"' in legend
+    assert legend.count("source=windowsOCR") == 1
     assert "10, 10, 30, 10" not in legend
 
 
@@ -661,7 +681,8 @@ def test_app_element_visual_fallback_rejects_fresh_lookup(monkeypatch):
     assert raised.value.code == "element_not_found"
 
 
-def test_app_element_visual_fallback_reports_ambiguous_labels(monkeypatch):
+@pytest.mark.parametrize("window", [0, 7, None])
+def test_app_element_visual_fallback_reports_ambiguous_labels(monkeypatch, window):
     index = VisualIndex(
         frame_id="frame-ambiguous",
         elements=(
@@ -669,13 +690,19 @@ def test_app_element_visual_fallback_reports_ambiguous_labels(monkeypatch):
             VisualElementRecord(ref=2, label="添加", rect=(10, 50, 50, 20), frame_id="frame-ambiguous"),
         ),
     )
-    app = _fake_app_with_visual(monkeypatch, index, window=0)
+    app = _fake_app_with_visual(monkeypatch, index, window=window)
 
     with pytest.raises(ComputerUseError) as raised:
-        app.element("添加", window=0)
+        app.element("添加", window=window)
 
     assert raised.value.code == "ambiguous_target"
     assert "v1" in raised.value.detail and "v2" in raised.value.detail
+    owner = f", window={window}" if window is not None else ""
+    call = f"app.element(VisualRef(n){owner})"
+    for text in (raised.value.detail, render_legend(index, window=window)):
+        assert call in text
+        assert "from computer_use import VisualRef" in text
+    assert app.element(VisualRef(2), window=window).rect == (10, 50, 50, 20)
 
 
 def test_app_read_builds_index_from_real_capture_metadata(monkeypatch):
@@ -816,25 +843,33 @@ def test_visual_element_click_uses_delivered_center(monkeypatch):
         def run(self, operation):
             return asyncio.run(operation())
 
-    class State:
+    class Image:
+        png = _png()
         delivered_coordinates = ImageCoordinates(source_size=(200, 100), delivered_size=(100, 50))
+
+    calls = []
 
     class Controller:
         _executor = Executor()
 
-        def state(self, owner):
-            return State()
+        async def run(self, request):
+            calls.append(request)
+            return "receipt"
 
-    calls = []
+    owner = object()
+    monkeypatch.setattr("computer_use.client.targets.input_image", lambda *args, **kwargs: Image())
+    def capture_visual_point(controller, owner, image, point, *, visual, frame):
+        assert visual and frame is None
+        return point
 
-    async def point_action(self, intent, args):
-        calls.append((intent, args, self._center_delivered))
-        return "receipt"
-
-    monkeypatch.setattr(VisualElement, "_point_action", point_action)
+    monkeypatch.setattr("computer_use.client.targets._window_target", capture_visual_point)
+    monkeypatch.setattr(
+        "computer_use.client.targets.target_request",
+        lambda controller, target, intent, args, **kwargs: (intent, args, target),
+    )
     element = VisualElement(
         Controller(),
-        object(),
+        owner,
         VisualElementRecord(ref=1, label="Export", rect=(20, 20, 60, 20)),
         _internal=True,
     )
@@ -980,3 +1015,190 @@ def test_visual_element_refuses_keyboard_input():
         element.type_text("hello")
 
     assert raised.value.code == "input_unavailable"
+
+
+def test_visual_header_attributes_and_title_do_not_hide_badge_labels():
+    metadata = {
+        "id": "frame",
+        "visualText": _visual([
+            _line("Export", 20, 20, 60, 20),
+            _line("Current", 20, 50, 60, 20),
+            _line("Save", 20, 80, 60, 20),
+        ]),
+    }
+    tree = 'App "Export"\nWindow: "Current"\n0 window "Export"\n1 button "Save"'
+    index = build_visual_index(_png(), tree_text=tree, metadata=metadata)
+    assert [item.label for item in index.elements] == ["Export", "Current"]
+
+
+def test_one_ax_name_does_not_erase_multiple_distinct_visual_regions():
+    metadata = {
+        "id": "frame",
+        "visualText": _visual([_line("Save", 20, 20, 60, 20), _line("Save", 20, 70, 60, 20)]),
+    }
+    index = build_visual_index(_png(), tree_text='3 button "Save"', metadata=metadata)
+    assert [(e.ref, e.center) for e in index.elements] == [(1, (50, 30)), (2, (50, 80))]
+
+
+def test_direct_visual_observation_shows_the_numbered_copy_and_identifies_its_window():
+    original = _png()
+    base = lazy_observation(CapturedTextDocument('0 window "Designer"'), screenshot=original)
+    index = VisualIndex(
+        frame_id="frame",
+        elements=(
+            VisualElementRecord(ref=1, label="Export", rect=(20, 20, 60, 20), frame_id="frame"),
+            VisualElementRecord(ref=2, label="Copy", rect=(20, 50, 60, 20), frame_id="frame"),
+        ),
+    )
+    marked = render_marks(original, index)
+    observed = base.with_visual(index, marked, window=0)
+    assert observed.screenshot is marked
+    assert observed.source_screenshot is original
+    assert observed.text.count("windowsOCR") == 1
+    assert "window=0" in observed.text
+    assert 'v2 "Copy"' in observed.text
+    assert "marked on the image" not in base.with_visual(index).text
+
+
+def test_current_top_row_title_filters_only_the_matching_window_frame():
+    from types import SimpleNamespace
+
+    from computer_use.interaction.read.presentation.content import DisplayText
+    from computer_use.interaction.read.presentation.document import DisplayDocument
+
+    window = SimpleNamespace(
+        title="Ink routes", target={"surface": "actual"}, expanded=True, scope_confirmed=True,
+    )
+    header = SimpleNamespace(scoped=(window,))
+    document = DisplayDocument((DisplayText("interface_header", (header,)),))
+    metadata = {
+        "id": "frame",
+        "scope": "actual",
+        "visualText": _visual([_line("Ink routes", 20, 5, 40, 15), _line("Create", 20, 60, 40, 15)]),
+    }
+    index = build_visual_index(_png(), document=document, metadata=metadata)
+    assert [item.label for item in index.elements] == ["Create"]
+    other = build_visual_index(_png(), document=document, metadata={**metadata, "scope": "different"})
+    assert [item.label for item in other.elements] == ["Ink routes", "Create"]
+    metadata["visualText"]["lines"][0]["rect"]["y"] = 120
+    body = build_visual_index(_png(), document=document, metadata=metadata)
+    assert [item.label for item in body.elements] == ["Ink routes", "Create"]
+    # A titleless canvas can show an action with the same label as its window.
+    metadata["visualText"]["lines"].pop()
+    body_only = build_visual_index(_png(), document=document, metadata=metadata)
+    assert [item.label for item in body_only.elements] == ["Ink routes"]
+
+
+def test_internal_overlay_does_not_register_a_public_png_bytes_alias():
+    png = _png()
+    retained = []
+
+    def remember(_source, value):
+        retained.append(value)
+        return value
+
+    png._bytes_copied = remember
+    index = VisualIndex(
+        frame_id="capture-1",
+        elements=(VisualElementRecord(ref=1, label="Export", rect=(20, 20, 60, 20), frame_id="capture-1"),),
+    )
+
+    assert render_marks(png, index) is not None
+    assert not retained
+
+
+def test_visual_legend_preserves_the_exact_label_for_name_resolution():
+    import json
+
+    label = 'Open "A" \\ ' + "x" * 220 + " end"
+    metadata = {"id": "capture", "visualText": _visual([_line(label, 20, 20, 180, 20)])}
+    index = build_visual_index(_png(), metadata=metadata)
+    rendered = render_legend(index).splitlines()[-1]
+    assert rendered.startswith("v1 ")
+    assert json.loads(rendered[3:]) == index.elements[0].label == label
+
+
+def test_mark_badge_at_right_edge_is_not_clipped_after_projection():
+    png = _png(240, 120)
+    coordinates = ImageCoordinates(source_size=(240, 120), delivered_size=(120, 60))
+
+    def badge(x):
+        region = VisualElementRecord(ref=12, label="Go", rect=(x, 68, 8, 28), frame_id="capture")
+        marked = render_marks(png, VisualIndex(frame_id="capture", elements=(region,)), coordinates=coordinates)
+        with Image.open(BytesIO(marked)) as image:
+            row = image.convert("RGB").crop((0, 0, image.width, 34))
+        bounds = ImageChops.difference(row, Image.new("RGB", row.size, "white")).getbbox()
+        assert bounds
+        return row.crop(bounds).tobytes()
+
+    assert badge(232) == badge(64)
+
+
+def test_mark_badges_do_not_overwrite_text_in_adjacent_rows():
+    regions = tuple(
+        VisualElementRecord(ref=n, label="Go", rect=(28, y, 60, 14), frame_id="capture")
+        for n, y in enumerate((34, 52), 1)
+    )
+    marked = render_marks(_png(120, 96), VisualIndex(frame_id="capture", elements=regions))
+    with Image.open(BytesIO(marked)) as image:
+        for y in (34, 52):
+            assert image.crop((31, y + 3, 85, y + 11)).convert("RGB").getextrema() == ((255, 255),) * 3
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+@pytest.mark.parametrize("crowded", [False, True])
+def test_number_avoids_unmarked_pixels_on_the_delivered_grid(scale, crowded):
+    import base64
+
+    from computer_use.protocol.captures import decode_capture
+
+    width, height = 224, 72
+    size = width * scale, height * scale
+    # In one case the floating edges miss each other but hit the same
+    # pixel column. In the other there is a tight gap between two labels.
+    if crowded:
+        boxes = [(4, 22, 216, 24), (0, 0, 223, 5), (0, 48, 223, 23)]
+    else:
+        boxes = [(100.9, 36.2, 72, 14), (40, 13, 60.1, 18)]
+    lines = [_line(str(i), *(value * scale for value in box)) for i, box in enumerate(boxes)]
+    source = decode_capture({
+        "id": "frame", "scope": "window", "kind": "window", "width": size[0], "height": size[1],
+        "startedAt": 1, "completedAt": 2, "png": base64.b64encode(_png(*size)).decode(), "visualText": _visual(lines),
+    }, "window", "window")
+    region = VisualElementRecord(ref=64, label="0", rect=tuple(v * scale for v in boxes[0]), frame_id="frame")
+    index = VisualIndex(frame_id="frame", elements=(region,))
+    coords = ImageCoordinates(source_size=size, delivered_size=(width, height))
+    marked = render_marks(source, index, coordinates=coords)
+    with Image.open(BytesIO(marked)) as image:
+        assert image.size == (width, height)
+        for x, y, w, h in boxes[1:]:
+            crop = image.crop((int(x), int(y), int(x + w) + 1, int(y + h) + 1))
+            assert crop.convert("RGB").getextrema() == ((255, 255),) * 3
+    assert coords.source_point(coords.delivered_point(region.center)) == pytest.approx(region.center)
+
+
+def test_all_visual_numbers_keep_the_complete_font_glyphs_on_the_marked_png():
+    from computer_use.visual.render import MARK_COLOR, _font
+
+    def letters(patch):
+        mask = ImageChops.difference(patch, Image.new("RGB", patch.size, MARK_COLOR))
+        x, y, right, bottom = mask.getbbox()
+        assert x > 0 and y > 0 and right < patch.width and bottom < patch.height
+        return mask.crop((x, y, right, bottom)).tobytes()
+
+    regions = tuple(
+        VisualElementRecord(
+            ref=n + 1, label=str(n), rect=(8 + n % 8 * 52, 24 + n // 8 * 52, 32, 12), frame_id="grid",
+        )
+        for n in range(64)
+    )
+    marked = render_marks(_png(416, 416), VisualIndex(frame_id="grid", elements=regions))
+    font = _font()
+    with Image.open(BytesIO(marked)) as image:
+        for i, region in enumerate(regions):
+            x, y = i % 8 * 52, i // 8 * 52
+            upper = image.crop((x, y, x + 52, y + 24)).convert("RGB")
+            badge = ImageChops.difference(upper, Image.new("RGB", upper.size, "white")).getbbox()
+            expected = Image.new("RGB", upper.size, MARK_COLOR)
+            ImageDraw.Draw(expected).text((8, 2), f"v{region.ref}", font=font, fill="white")
+            assert letters(upper.crop(badge)) == letters(expected)

@@ -34,9 +34,18 @@ impl From<TryReserveError> for WireError {
 
 pub(super) type WireResult<T> = Result<T, WireError>;
 
+// Offsets are relative to the admitted result body. Retain only the tokens
+// that may need rewriting if a worker requests a compact JSONL diagnostic.
+pub(super) enum JsonlEdit {
+    Slash(usize),
+    Float(Range<usize>, f64),
+}
+
 pub(super) struct WireFrame {
     pub value: Value,
     pub diagnostic: Vec<u8>,
+    // None selects the full graph writer. An empty list permits the original bytes.
+    pub jsonl_edits: Option<Vec<JsonlEdit>>,
 }
 
 pub(super) struct WireEnvelope {
@@ -65,7 +74,9 @@ pub(super) fn decode_envelope(source: &[u8]) -> WireResult<Option<WireEnvelope>>
     let body = if let Some(error) = take("error") {
         EnvelopeBody::Failure(error)
     } else if let (Some(value), Some(result)) = (take("result"), result) {
-        EnvelopeBody::Observation(WireFrame { value, diagnostic: source[result].to_vec() })
+        EnvelopeBody::Observation(WireFrame {
+            value, diagnostic: source[result.body].to_vec(), jsonl_edits: result.edits,
+        })
     } else {
         return Ok(None);
     };
@@ -86,7 +97,7 @@ pub(super) fn decode_cus2(body: &[u8], max_bytes: usize) -> WireResult<WireFrame
         return Err(WireError::Unsupported("unproved segmented property slot"));
     };
     let (value, _) = decode_with_result(&diagnostic, None, Some(&bindings), Position::Root)?;
-    Ok(WireFrame { value, diagnostic })
+    Ok(WireFrame { value, diagnostic, jsonl_edits: None })
 }
 
 fn decode_dense_frame(body: &[u8], max_bytes: usize, pooled: bool) -> WireResult<WireFrame> {
@@ -95,7 +106,7 @@ fn decode_dense_frame(body: &[u8], max_bytes: usize, pooled: bool) -> WireResult
         return Err(WireError::Unsupported("unproved dense property slot"));
     };
     let value = decode(&diagnostic, Some(&positions))?;
-    Ok(WireFrame { value, diagnostic })
+    Ok(WireFrame { value, diagnostic, jsonl_edits: None })
 }
 
 pub(super) fn decode_json(source: &[u8]) -> WireResult<Value> {
@@ -106,16 +117,22 @@ fn decode<'a>(source: &'a [u8], packed: Option<&'a [usize]>) -> WireResult<Value
     decode_with_result(source, packed, None, Position::Root).map(|(value, _)| value)
 }
 
+struct ResultText {
+    body: Range<usize>,
+    edits: Option<Vec<JsonlEdit>>,
+}
+
 fn decode_with_result<'a>(
     source: &'a [u8], packed: Option<&'a [usize]>, segmented: Option<&'a [dense::GapBinding]>,
     position: Position,
-) -> WireResult<(Value, Option<Range<usize>>)> {
+) -> WireResult<(Value, Option<ResultText>)> {
     if source.len() > MAX_JSON_BYTES {
         return Err(WireError::Unsupported("JSON byte limit"));
     }
     let source = std::str::from_utf8(source).map_err(|_| WireError::Syntax)?;
     let mut parser = Json {
-        source, offset: 0, remaining: MAX_JSON_VALUES, packed, segmented, root_result: None, value_frames: Vec::new(),
+        source, offset: 0, remaining: MAX_JSON_VALUES, packed, segmented, root_result: None,
+        result_start: 0, compact: false, edits: Vec::new(), value_frames: Vec::new(),
     };
     let value = parser.value(0, position)?;
     parser.whitespace();
@@ -137,7 +154,10 @@ struct Json<'a> {
     remaining: usize,
     packed: Option<&'a [usize]>,
     segmented: Option<&'a [dense::GapBinding]>,
-    root_result: Option<Range<usize>>,
+    root_result: Option<ResultText>,
+    result_start: usize,
+    compact: bool,
+    edits: Vec<JsonlEdit>,
     value_frames: Vec<ValueFrame>,
 }
 
@@ -181,8 +201,18 @@ impl Json<'_> {
         self.consume(byte).then_some(()).ok_or(WireError::Syntax)
     }
 
+    fn record_edit(&mut self, edit: JsonlEdit) {
+        // Dense edits or a failed allocation just select the ordinary graph writer.
+        if self.edits.len() >= 1024 || self.edits.try_reserve(1).is_err() {
+            self.compact = false;
+        } else {
+            self.edits.push(edit);
+        }
+    }
+
     fn whitespace(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.compact = false;
             self.offset += 1;
         }
     }
@@ -289,6 +319,14 @@ impl Json<'_> {
                 } else {
                     None
                 };
+                let result = matches!(field_position, Position::Root);
+                if result {
+                    // Exclude the envelope and whitespace outside the result.
+                    // If the envelope repeats this key, only its last value survives.
+                    self.result_start = start;
+                    self.compact = true;
+                    self.edits.clear();
+                }
                 let value = self.value(depth, field_position)?;
                 if bound_end.is_some_and(|end| {
                     self.source.as_bytes().get(self.offset..end).is_none_or(|tail| {
@@ -297,8 +335,10 @@ impl Json<'_> {
                 }) {
                     return Err(WireError::Unsupported("partial segmented property slot"));
                 }
-                if matches!(position, Position::Envelope) && key == "result" {
-                    self.root_result = Some(start..self.offset);
+                if result {
+                    let edits = self.compact.then(|| std::mem::take(&mut self.edits));
+                    self.root_result = Some(ResultText { body: start..self.offset, edits });
+                    self.compact = false;
                 }
                 self.insert_field(&mut entries, key, value)?;
                 self.whitespace();
@@ -319,18 +359,29 @@ impl Json<'_> {
         Ok(key)
     }
 
-    fn insert_field(&self, entries: &mut Vec<(String, Value)>, key: String, value: Value) -> WireResult<()> {
+    fn insert_field(&mut self, entries: &mut Vec<(String, Value)>, key: String, value: Value) -> WireResult<()> {
         // CPython keeps the first insertion position and the last value.
         if let Some((_, previous)) = entries.iter_mut().find(|(name, _)| *name == key) {
             if self.packed.is_some() || self.segmented.is_some() {
                 return Err(WireError::Unsupported("duplicate compact key"));
             }
+            self.compact = false;
             *previous = value;
         } else {
             if entries.len() == MAX_OBJECT_FIELDS {
                 return Err(WireError::Unsupported("wide JSON object"));
             }
-            entries.try_reserve(1)?;
+            // The closing brace is already visible after the first value.
+            // Most metadata references are single-entry maps.
+            if entries.is_empty() && self.peek() == Some(b'}') {
+                entries.try_reserve_exact(1)?;
+            } else if entries.is_empty() && matches!(key.as_str(), "data" | "nativeType") {
+                // Native values carry these two fields in either order.
+                // This is only a size hint. Other objects still grow normally.
+                entries.try_reserve_exact(2)?;
+            } else {
+                entries.try_reserve(1)?;
+            }
             entries.push((key, value));
         }
         Ok(())
@@ -370,7 +421,13 @@ impl Json<'_> {
                 let Some(frame) = frames.last_mut() else { return Ok(value); };
                 let close = match frame {
                     ValueFrame::Sequence(items) => {
-                        items.try_reserve(1)?;
+                        // A nested array is often a single value or a pair.
+                        // Other lists retain the normal geometric growth.
+                        if items.is_empty() {
+                            items.try_reserve_exact(if self.peek() == Some(b']') { 1 } else { 2 })?;
+                        } else {
+                            items.try_reserve(1)?;
+                        }
                         items.push(value);
                         b']'
                     }
@@ -424,9 +481,17 @@ impl Json<'_> {
         }
         let source = &self.source[start..self.offset];
         if floating {
-            return source.parse().map(Value::Float).map_err(|_| WireError::Syntax);
+            let number = source.parse().map_err(|_| WireError::Syntax)?;
+            if self.compact {
+                let range = start - self.result_start..self.offset - self.result_start;
+                self.record_edit(JsonlEdit::Float(range, number));
+            }
+            return Ok(Value::Float(number));
         }
         if let Ok(number) = source.parse() {
+            if source == "-0" {
+                self.compact = false;
+            }
             return Ok(Value::Int(number));
         }
         if source.trim_start_matches('-').len() > 4300 {
@@ -442,13 +507,17 @@ impl Json<'_> {
         self.expect(b'"')?;
         let mut output = String::new();
         let mut start = self.offset;
-        while let Some(byte) = self.peek() {
+        // Publish the parser offset once per literal span, including in reads
+        // that have no diagnostic callback.
+        let mut cursor = start;
+        let bytes = self.source.as_bytes();
+        while let Some(&byte) = bytes.get(cursor) {
             match byte {
                 b'"' | b'\\' => {
-                    let raw = &self.source[start..self.offset];
+                    let raw = &self.source[start..cursor];
                     output.try_reserve(raw.len())?;
                     output.push_str(raw);
-                    self.offset += 1;
+                    self.offset = cursor + 1;
                     if byte == b'"' {
                         return Ok(output);
                     }
@@ -456,9 +525,10 @@ impl Json<'_> {
                     output.try_reserve(escaped.len_utf8())?;
                     output.push(escaped);
                     start = self.offset;
+                    cursor = start;
                 }
                 0..=31 => return Err(WireError::Syntax),
-                _ => self.offset += 1,
+                _ => cursor += 1,
             }
         }
         Err(WireError::Syntax)
@@ -468,13 +538,22 @@ impl Json<'_> {
         let byte = self.peek().ok_or(WireError::Syntax)?;
         self.offset += 1;
         match byte {
-            b'"' | b'\\' | b'/' => Ok(char::from(byte)),
+            b'"' | b'\\' => Ok(char::from(byte)),
+            b'/' => {
+                if self.compact {
+                    self.record_edit(JsonlEdit::Slash(self.offset - self.result_start - 2));
+                }
+                Ok('/')
+            }
             b'b' => Ok('\u{8}'),
             b'f' => Ok('\u{c}'),
             b'n' => Ok('\n'),
             b'r' => Ok('\r'),
             b't' => Ok('\t'),
-            b'u' => self.unicode_escape(),
+            b'u' => {
+                self.compact = false;
+                self.unicode_escape()
+            }
             _ => Err(WireError::Syntax),
         }
     }
@@ -512,6 +591,37 @@ impl Json<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_references_and_pairs_do_not_reserve_a_full_growth_block() {
+        let parsed = decode_json(br#"{"details":[["batch_index",{"metadataValue":3}]],"ids":[1,2,3,4,5]}"#).unwrap();
+        let Value::Seq(details) = parsed.get("details").unwrap() else { panic!("expected details") };
+        let Value::Seq(pair) = &details[0] else { panic!("expected pair") };
+        let Value::Map(reference) = &pair[1] else { panic!("expected metadata reference") };
+        assert_eq!(reference[0], ("metadataValue".to_owned(), Value::Int(3)));
+        assert_eq!(pair[0].as_str(), Some("batch_index"));
+        assert_eq!(parsed.get("ids").unwrap().as_seq().unwrap().len(), 5);
+        assert_eq!(reference.capacity(), 1);
+        assert_eq!(details.capacity(), 1);
+        assert_eq!(pair.capacity(), 2);
+    }
+
+    #[test]
+    fn native_value_pairs_reserve_two_fields_without_limiting_other_records() {
+        let parsed = decode_json(br#"[
+            {"data":"text","nativeType":"CFString"},
+            {"nativeType":"number","data":3},
+            {"nativeType":"row","a":1,"b":2,"c":3,"a":4}
+        ]"#).unwrap();
+        let rows = parsed.as_seq().unwrap();
+        let Value::Map(wider) = &rows[2] else { panic!("expected record") };
+        assert_eq!(wider.len(), 4);
+        assert_eq!(wider[1], ("a".into(), Value::Int(4)));
+        for value in &rows[..2] {
+            let Value::Map(fields) = value else { panic!("expected native value") };
+            assert_eq!(fields.capacity(), 2);
+        }
+    }
 
     #[test]
     fn decodes_ordered_values_with_cpython_duplicate_key_semantics() {

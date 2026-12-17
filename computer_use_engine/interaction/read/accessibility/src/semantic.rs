@@ -3,7 +3,7 @@
 //! Alias-dependent display roots and source accounting over acquired facts.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::sync::OnceLock;
 
@@ -132,13 +132,23 @@ fn value_kind(name: &str) -> Option<&'static str> {
     })
 }
 
+fn control_field(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "states.selected" => ("selected", "selectionReport"),
+        "states.enabled" => ("enabled", "enabledReport"),
+        "states.checked" => ("toggleState", "toggleReport"),
+        "states.focused" => ("focused", "focusReport"),
+        "states.busy" => ("busy", "busyReport"),
+        _ => return None,
+    })
+}
+
 fn known_field(name: &str) -> Option<(&'static str, bool)> {
     Some(match name {
         "role_description" => ("roleDescription", false),
         "control_value.description" => ("valueDescription", false),
         "numeric_value.description" => ("rangeDescription", false),
         "text.selected_text" => ("selectedText", false),
-        "states.checked" => ("toggleState", false),
         "structure.heading_level" => ("headingLevel", true),
         "structure.landmark" => ("landmarkType", false),
         "structure.landmark_description" => ("localizedLandmarkType", false),
@@ -300,6 +310,14 @@ impl<'a> Source<'a> {
             selected.push((key, value));
         }
         selected
+    }
+
+    fn disclosure(&self, role: Option<&str>) -> Vec<(&'a str, bool)> {
+        if matches!(role, Some("row" | "tree_item")) {
+            self.agreeing_booleans("disclosing", false)
+        } else {
+            Vec::new()
+        }
     }
 
     fn primary(&self) -> Result<Option<String>> {
@@ -521,6 +539,7 @@ struct Document {
 pub(crate) struct ProjectionSources {
     field_sources: Vec<Option<usize>>,
     diagnostic_fields: Vec<Option<usize>>,
+    disputed_states: Vec<Option<usize>>,
     capabilities: Vec<Option<usize>>,
     fields: Vec<OnceLock<NodeSemantics>>,
 }
@@ -539,9 +558,41 @@ impl ProjectionSources {
         Self {
             field_sources: index("field_sources"),
             diagnostic_fields: index("diagnostic_fields"),
+            disputed_states: snapshot.metadata.get("disputed_states")
+                .map(|_| index("disputed_states")).unwrap_or_default(),
             capabilities: index("operation_capabilities"),
             fields: (0..ordinals.len()).map(|_| OnceLock::new()).collect(),
         }
+    }
+
+    /// Query one acquired control without numbering or projecting the view.
+    /// Preserve diagnostic fields in the original node for detailed inspection.
+    pub(crate) fn control_states(&self, snapshot: &FactSnapshot, id: NodeId) -> Option<Value> {
+        let (token, node) = entries(snapshot.observation.get("nodes")).get(id.0)?;
+        let row = seq(snapshot.facts.get("nodes")).get(id.0)?;
+        let source = Source::new(row, node).ok()?;
+        if source.token != token || !flag(row.get("observed")) { return None; }
+        let metadata = self.node(&snapshot.metadata, id);
+        let disclosure = source.disclosure(node.get("role").and_then(Value::as_str));
+        let mut states = Vec::new();
+        for field in ["checked", "selected", "enabled", "focused", "busy", "expanded"] {
+            let key = format!("states.{field}");
+            let value = source.values.get(&key);
+            if field == "expanded" {
+                let open = disclosure.first().map(|(_, open)| *open);
+                if metadata.expansion_issue(&source, value, open).is_some() { continue; }
+                if let Some(open) = open {
+                    states.push((field.to_owned(), text(expansion(open))));
+                    continue;
+                }
+            } else if value.is_some() && metadata.state_issue(&source, &key).is_some() {
+                continue;
+            }
+            if let Some(value) = value {
+                states.push((field.to_owned(), value.clone()));
+            }
+        }
+        Some(Value::Map(states))
     }
 
     fn node<'a>(&'a self, metadata: &'a Value, id: NodeId) -> NodeMetadata<'a> {
@@ -552,6 +603,7 @@ impl ProjectionSources {
         NodeMetadata {
             field_sources: row("field_sources", &self.field_sources),
             diagnostic_fields: row("diagnostic_fields", &self.diagnostic_fields),
+            disputed_states: seq(row("disputed_states", &self.disputed_states)),
             capabilities: row("operation_capabilities", &self.capabilities),
             fields: &self.fields[id.0],
         }
@@ -561,8 +613,44 @@ impl ProjectionSources {
 struct NodeMetadata<'a> {
     field_sources: Option<&'a Value>,
     diagnostic_fields: Option<&'a Value>,
+    disputed_states: &'a [Value],
     capabilities: Option<&'a Value>,
     fields: &'a OnceLock<NodeSemantics>,
+}
+
+fn expansion(open: bool) -> &'static str {
+    if open { "expanded" } else { "collapsed" }
+}
+
+impl NodeMetadata<'_> {
+    fn disputed(&self, key: &str) -> bool {
+        self.disputed_states.iter().any(|v| v.as_str() == Some(key))
+    }
+
+    // The regular state and a row's disclosure report can corroborate one
+    // another. A partial supplemental field cannot overrule a complete flag.
+    fn expansion_issue<'a>(&self, source: &Source<'a>, direct: Option<&Value>, disclosure: Option<bool>) -> Option<&'a str> {
+        if let Some(reason) = direct.and_then(|_| self.state_issue(source, "states.expanded")) {
+            return Some(reason);
+        }
+        let open = disclosure?;
+        (self.disputed("disclosing") || direct.is_some_and(|value| value.as_str() != Some(expansion(open))))
+            .then_some("disagree")
+    }
+
+    // A value can be useful in captured details without establishing the control's current state.
+    fn state_issue<'a>(&self, source: &Source<'a>, key: &str) -> Option<&'a str> {
+        if self.disputed(key) {
+            Some("conflicting")
+        } else if source.paths.get(key).is_some_and(|path| seq(self.diagnostic_fields).contains(path)) {
+            Some("diagnostic")
+        } else if !source.complete(key) {
+            Some(source.statuses.get(key).and_then(|status| status.get("state"))
+                .and_then(Value::as_str).unwrap_or("unconfirmed"))
+        } else {
+            None
+        }
+    }
 }
 
 struct NodeSemantics {
@@ -575,17 +663,41 @@ struct NodeSemantics {
 }
 
 impl NodeSemantics {
+    fn expansion_report(&self, source: &Source, metadata: &NodeMetadata, key: &str, original: &Value) -> Option<Value> {
+        if key != "states.expanded" {
+            if !key.starts_with("supplements[") || original.get("key").and_then(Value::as_str) != Some("disclosing") {
+                return None;
+            }
+            // An incomplete row disclosure cannot substantiate a state by itself.
+            if !self.disclosure.contains_key(key) {
+                if !matches!(source.original.get("role").and_then(Value::as_str), Some("row" | "tree_item"))
+                    || source.values.get("states.expanded").is_some()
+                {
+                    return None;
+                }
+                let open = original.get("value")?.as_bool()?;
+                let status = source.statuses.get(&format!("{key}.value"))?.get("state")?.as_str()?;
+                return Some(map([("reason", text(status)), ("reported", text(expansion(open)))]));
+            }
+        }
+        let direct = if key == "states.expanded" { Some(original) } else { source.values.get("states.expanded") };
+        let open = self.disclosure.values().next().copied();
+        let reason = metadata.expansion_issue(source, direct, open)?;
+        if reason == "diagnostic" { return None; }
+        let disputed = open.is_some() && metadata.disputed("disclosing");
+        Some(map([
+            ("reason", text(reason)), ("reported", direct.cloned().unwrap_or(Value::Null)),
+            ("disclosure", open.filter(|_| !disputed).map_or(Value::Null, |open| text(expansion(open)))),
+            ("disputedDisclosure", Value::Bool(disputed)),
+        ]))
+    }
+
     fn collect(source: &Source, role: Option<&str>, selectors: Option<&Value>) -> Result<Self> {
         let primary = source.primary()?;
         let numeric_aliases = source.numeric_aliases(primary.as_deref(), selectors);
-        let disclosure = if matches!(role, Some("row" | "tree_item")) {
-            source.agreeing_booleans("disclosing", false)
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let disclosure = source.disclosure(role).into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
         let document = source.document()?;
         let states = ["unsaved", "invalid"].into_iter().flat_map(|name| {
             source.agreeing_booleans(name, true).into_iter()
@@ -599,15 +711,17 @@ impl NodeSemantics {
 }
 
 #[derive(Default)]
-struct Ledger {
-    slots: HashMap<(String, String), usize>,
+struct Ledger<'a> {
+    // The index lives only during projection. Its source keys and numbered
+    // aliases outlive it, while the final rows still own their evidence.
+    slots: HashMap<(&'a str, &'a str), usize>,
     rows: Vec<Value>,
 }
 
-impl Ledger {
-    fn put(&mut self, reference: &str, key: &str, value: Value) {
+impl<'a> Ledger<'a> {
+    fn put(&mut self, reference: &'a str, key: &'a str, value: Value) {
         let row = map([("ref", text(reference)), ("key", text(key)), ("value", value)]);
-        match self.slots.entry((reference.to_owned(), key.to_owned())) {
+        match self.slots.entry((reference, key)) {
             std::collections::hash_map::Entry::Occupied(slot) => self.rows[*slot.get()] = row,
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(self.rows.len());
@@ -618,56 +732,57 @@ impl Ledger {
 }
 
 #[derive(Default)]
-struct Groups {
-    active: HashMap<(String, String), usize>,
-    groups: Vec<(String, String, Vec<String>)>,
+struct Groups<'a> {
+    active: HashMap<&'a str, HashMap<String, usize>>,
+    groups: Vec<(&'a str, String, Vec<&'a str>)>,
 }
 
-impl Groups {
-    fn append(&mut self, key: &str, label: &str, reference: &str) {
-        let index = *self
-            .active
-            .entry((key.to_owned(), label.to_owned()))
-            .or_insert_with(|| {
+impl<'a> Groups<'a> {
+    fn append(&mut self, key: &'a str, label: &str, reference: &'a str) {
+        let labels = self.active.entry(key).or_default();
+        let index = match labels.get(label) {
+            Some(index) => *index,
+            None => {
                 let index = self.groups.len();
-                self.groups.push((key.to_owned(), label.to_owned(), Vec::new()));
+                self.groups.push((key, label.to_owned(), Vec::new()));
+                labels.insert(label.to_owned(), index);
                 index
-            });
-        self.groups[index].2.push(reference.to_owned());
+            }
+        };
+        self.groups[index].2.push(reference);
     }
 
     fn remove(&mut self, key: &str, label: &str, reference: &str) -> Result<()> {
-        let identity = (key.to_owned(), label.to_owned());
-        let index = *self
-            .active
-            .get(&identity)
-            .ok_or_else(|| missing("grouped annotation"))?;
+        let labels = self.active.get_mut(key).ok_or_else(|| missing("grouped annotation"))?;
+        let index = *labels.get(label).ok_or_else(|| missing("grouped annotation"))?;
         let references = &mut self.groups[index].2;
         let at = references
             .iter()
-            .position(|value| value == reference)
+            .position(|value| *value == reference)
             .ok_or_else(|| missing("annotation reference"))?;
         references.remove(at);
         if references.is_empty() {
-            self.active.remove(&identity);
+            labels.remove(label);
         }
         Ok(())
     }
 
     fn render(&self, output: &mut Vec<Value>) -> Result<()> {
         let mut indices = HashMap::new();
-        let mut shared = Vec::<(BTreeSet<u128>, &str, Vec<Value>)>::new();
+        let mut shared = Vec::<(Vec<u128>, &str, Vec<Value>)>::new();
         for (name, label, refs) in self.groups.iter().filter(|(_, _, refs)| !refs.is_empty()) {
-            let refs = refs
+            let mut refs = refs
                 .iter()
                 .map(|value| value.parse::<u128>().map_err(|_| missing("numeric display alias")))
-                .collect::<Result<BTreeSet<_>>>()?;
+                .collect::<Result<Vec<_>>>()?;
+            refs.sort_unstable();
+            refs.dedup();
             let index = *indices.entry((refs.clone(), label)).or_insert_with(|| {
                 let index = shared.len();
                 shared.push((refs, label, Vec::new()));
                 index
             });
-            shared[index].2.push(text(name));
+            shared[index].2.push(text(*name));
         }
         for (refs, label, mut fields) in shared {
             let name = if fields.len() == 1 {
@@ -687,14 +802,13 @@ impl Groups {
             } else {
                 "Properties ".to_owned() + &json(&Value::Seq(fields), JsonFormat::Plain).map_err(format_error)?
             };
-            output.push(text(format!("{} {name}: {label}", reference_set(refs))));
+            output.push(text(format!("{} {name}: {label}", reference_set(&refs))));
         }
         Ok(())
     }
 }
 
-fn reference_set(refs: BTreeSet<u128>) -> String {
-    let refs: Vec<_> = refs.into_iter().collect();
+fn reference_set(refs: &[u128]) -> String {
     let mut parts = Vec::new();
     let mut start = 0;
     while start < refs.len() {
@@ -712,21 +826,19 @@ fn reference_set(refs: BTreeSet<u128>) -> String {
     parts.join(", ")
 }
 
-fn field_evidence(
+fn field_evidence<const N: usize>(
     source: &Source,
     key: &str,
     field: Option<&str>,
     representation: &str,
-    extra: Record,
+    extra: [(&str, Value); N],
 ) -> Result<Value> {
-    let mut result = vec![
-        ("node".into(), text(source.token)),
-        ("path".into(), required(source.paths, key)?.clone()),
-        ("field".into(), field.map(text).unwrap_or(Value::Null)),
-        ("representation".into(), text(representation)),
-    ];
-    result.extend(extra);
-    Ok(Value::Map(result))
+    Ok(map([
+        ("node", text(source.token)),
+        ("path", required(source.paths, key)?.clone()),
+        ("field", field.map(text).unwrap_or(Value::Null)),
+        ("representation", text(representation)),
+    ].into_iter().chain(extra)))
 }
 
 fn status_label(status: &Value) -> Result<String> {
@@ -752,12 +864,46 @@ fn alias<'a>(aliases: &'a Aliases<'_>, token: &str) -> Result<&'a str> {
         .ok_or_else(|| missing("display alias"))
 }
 
-fn make_node(
-    source: &Source,
-    reference: &str,
+// A capability and a report about an attribute are independent of current
+// readiness. Preserve their sources when deferring the positive operation
+// claims. Scope restrictions and other prohibitions remain intact.
+fn defer_enabled_operations(
+    node: &mut Record, report: &mut Record, source: &Source<'_>, metadata: &NodeMetadata<'_>,
+) {
+    if let Some((_, Value::Map(caps))) = node.iter_mut().find(|(key, _)| key == "capabilities") {
+        for (operation, support) in caps {
+            if support.as_str() != Some("available") {
+                continue;
+            }
+            *support = text("unknown");
+            // Prefer a direct report. An ambiguous field cannot reappear as
+            // a positive hint through a capability derived from that field.
+            let field = match operation.as_str() {
+                "focus" => Some("states.focusable"),
+                "typeText" | "replaceText" => Some("states.editable"),
+                _ => None,
+            };
+            if field.is_some_and(|key| source.values.get(key).is_some() && metadata.state_issue(source, key).is_some()) {
+                continue;
+            }
+            report.push((operation.clone(), Value::Bool(true)));
+        }
+    }
+    for field in ["editable", "selectable", "focusable"] {
+        let key = format!("states.{field}");
+        if flag(source.values.get(&key)) && metadata.state_issue(source, &key).is_none() {
+            report.push((field.to_owned(), Value::Bool(true)));
+        }
+    }
+}
+
+fn make_node<'a>(
+    source: &Source<'a>,
+    reference: &'a str,
     aliases: &Aliases,
     metadata: NodeMetadata<'_>,
-    projection: &mut Projection,
+    captured_pages: bool,
+    projection: &mut Projection<'a>,
 ) -> Result<Record> {
     let role = source.original.get("role").and_then(Value::as_str);
     let capabilities = metadata.capabilities
@@ -801,9 +947,18 @@ fn make_node(
             Some("subrole")
         } else if let Some((name, integer)) = known_field(key) {
             (!integer || safe_integer(Some(original)).is_some()).then_some(name)
-        } else if let Some(field) = read_only(key).filter(|_| source.statuses.get(key).is_none()) {
+        } else if (matches!(key, "states.selectable" | "states.focusable" | "states.editable") || read_only(key).is_some())
+            && metadata.state_issue(source, key).is_some()
+        {
+            // Keep source accounting and the reference without treating
+            // an uncertain capability as either an offer or a refusal.
+            put(&mut node, "preserveGroup", Value::Bool(true));
+            None
+        } else if let Some(field) = read_only(key) {
             Some(field)
-        } else if let Some(&field) = fields.decisions.get(key) {
+        } else if let Some(&field) = fields.decisions.get(key)
+            .filter(|_| !source.paths.get(key).is_some_and(|p| diagnostics.contains(p)))
+        {
             let item = if field == "itemStatus" { required(original, "value")? } else { required(source.values, key)? };
             value = if field == "rangeAllowedValues" {
                 Cow::Owned(Value::Seq(
@@ -826,12 +981,31 @@ fn make_node(
         } else if let Some((field, state)) = fields.states.get(key) {
             value = Cow::Owned(Value::Bool(*state));
             Some(*field)
+        } else if let Some((state, report)) = control_field(key) {
+            if let Some(issue) = metadata.state_issue(source, key) {
+                let mut detail = vec![("reason".to_owned(), text(issue)), ("reported".to_owned(), original.clone())];
+                if key == "states.enabled" {
+                    defer_enabled_operations(&mut node, &mut detail, source, &metadata);
+                } else {
+                    let collection = metadata.field_sources.and_then(|sources| sources.get(key))
+                        .and_then(Value::as_str) == Some("AXSelectedRows");
+                    detail.push(("collection".to_owned(), Value::Bool(collection)));
+                }
+                value = Cow::Owned(Value::Map(detail));
+                put(&mut node, "preserveGroup", Value::Bool(true));
+                Some(report)
+            } else {
+                Some(state)
+            }
         } else if let Some(
-            state @ ("enabled" | "focused" | "focusable" | "selected" | "selectable" | "editable" | "modal" | "busy" | "visible"
-            | "showing"),
+            state @ ("focusable" | "selectable" | "editable" | "modal" | "visible" | "showing"),
         ) = key.strip_prefix("states.")
         {
             Some(state)
+        } else if let Some(report) = fields.expansion_report(source, &metadata, key, original) {
+            value = Cow::Owned(report);
+            put(&mut node, "preserveGroup", Value::Bool(true));
+            Some("expansionReport")
         } else if key == "states.expanded"
             && metadata.field_sources.and_then(|sources| sources.get(key)).and_then(Value::as_str)
                 == Some("ExpandCollapse.ExpandCollapseState")
@@ -844,7 +1018,7 @@ fn make_node(
             Some("expandCollapseState")
         } else if key == "states.expanded" && matches!(original.as_str(), Some("expanded" | "collapsed")) {
             value = Cow::Owned(Value::Bool(original.as_str() == Some("expanded")));
-            Some("expanded")
+            (!diagnostics.contains(required(source.paths, key)?)).then_some("expanded")
         } else if let Some(disclosing) = fields.disclosure.get(key) {
             value = Cow::Owned(Value::Bool(*disclosing));
             Some("disclosing")
@@ -857,6 +1031,15 @@ fn make_node(
             if field == "value" {
                 if matches!(original, Value::Int(_) | Value::BigInt(_) | Value::Float(_)) {
                     put(&mut node, "valueIsNumber", Value::Bool(true));
+                }
+                // Only a state and a typed primary value from the same native field can
+                // share a mark. An independent value such as UIA Value.Value stays literal.
+                if matches!(original, Value::Bool(_) | Value::Int(_))
+                    && metadata.field_sources.is_some_and(|sources| {
+                        sources.get("states.checked").is_some_and(|origin| sources.get(key) == Some(origin))
+                    })
+                {
+                    put(&mut node, "_toggleValue", Value::Bool(true));
                 }
                 if key == "text.content" && matches!(role, Some("document" | "web_area")) {
                     put(&mut node, "valueKind", text("document"));
@@ -886,7 +1069,7 @@ fn make_node(
                     key,
                     Some(field),
                     "field",
-                    vec![("normalized".into(), normalized)],
+                    [("normalized", normalized)],
                 )?,
             );
             if preserve {
@@ -902,7 +1085,7 @@ fn make_node(
                     key,
                     None,
                     if structural { "raw" } else { "annotation" },
-                    Vec::new(),
+                    [],
                 )?,
             );
             if !structural {
@@ -952,7 +1135,7 @@ fn make_node(
                             key,
                             None,
                             "projection",
-                            vec![("projections".into(), Value::Seq(vec![shown]))],
+                            [("projections", Value::Seq(vec![shown]))],
                         )?,
                     );
                     projection
@@ -1021,14 +1204,20 @@ fn make_node(
     if string(required(source.row, "actions")?, "state")? != "complete" {
         put(&mut node, "actionsUnavailable", Value::Bool(true));
     }
+    let mut partial_values = Vec::new();
     for (key, status) in entries(Some(source.statuses)) {
         let label = status_label(status)?;
         projection.grouped.append(key, &label, reference);
+        if key == "states.selected" && source.values.get(key).is_none() && flag(get(&node, "selectable")) {
+            put(&mut node, "selectionReport", map([("reason", required(status, "state")?.clone())]));
+        }
+        let mut caption = String::new();
         if status.get("textRef").is_some() {
             projection.text_refs.put(reference, key, status.clone());
-            let mut caption = String::from("; captured text available");
-            if primary == Some(key) {
-                caption.push_str(" via this element's read_text()");
+            caption.push_str("; captured text available");
+            if captured_pages && primary == Some(key) && !flag(source.values.get("states.protected")) {
+                // A new read captures current text. Cursors only continue that new capture.
+                caption.push_str("; read_text() reads current text");
             } else {
                 caption.push_str("; no public continuation for this field");
             }
@@ -1044,6 +1233,17 @@ fn make_node(
             projection.grouped.remove(key, &label, reference)?;
             projection.grouped.append(key, &(label + &caption), reference);
         }
+        // Coverage belongs to the reported value, even for a short or empty prefix.
+        // It must travel with the field through rendering and visible diffs.
+        let state = string(status, "state")?;
+        if matches!(key.as_str(), "control_value.value" | "text.content") && matches!(state, "partial" | "error") {
+            let field = if primary == Some(key) { "value" } else { value_kind(key).unwrap() };
+            if source.values.get(key).is_some_and(|raw| raw.as_str().is_some() && get(&node, field) == Some(raw)) {
+                if caption.is_empty() { caption.push_str("; no continuation"); }
+                let report = if state == "error" { "capture error" } else { "partial capture" };
+                partial_values.push((field.to_owned(), text(format!("[{report}{caption}]"))));
+            }
+        }
         let incidental = key.starts_with("text.selections")
             && !matches!(
                 role,
@@ -1053,22 +1253,25 @@ fn make_node(
             && !truth(text_info.and_then(|item| item.get("selected_text")));
         if !incidental
             && matches!(
-                string(status, "state")?,
+                state,
                 "partial" | "error" | "timeout" | "unavailable" | "redacted" | "stale" | "conflict"
             )
         {
             put(&mut node, "preserveGroup", Value::Bool(true));
         }
     }
+    if !partial_values.is_empty() {
+        put(&mut node, "_partialTextValues", Value::Map(partial_values));
+    }
     Ok(node)
 }
 
 #[derive(Default)]
-struct Projection {
-    fields: Ledger,
-    text_refs: Ledger,
+struct Projection<'a> {
+    fields: Ledger<'a>,
+    text_refs: Ledger<'a>,
     value_fields: Record,
-    grouped: Groups,
+    grouped: Groups<'a>,
     annotations: Vec<Value>,
 }
 
@@ -1439,6 +1642,9 @@ pub(crate) fn project_numbered(
         .collect::<Result<Vec<_>>>()?;
     let unread_set: HashSet<_> = unread.iter().copied().collect();
     let rows = seq(snapshot.facts.get("nodes"));
+    let captured_pages = seq(Some(driver_features)).iter().any(|item| item.as_str() == Some("nativeCapturedText"));
+    let explicit_text: HashSet<_> = entries(snapshot.metadata.get("text_read_fields")).iter()
+        .map(|(token, _)| token.as_str()).collect();
     let mut projection = Projection::default();
     let mut nodes = Vec::with_capacity(native.len());
     let mut indices = HashMap::<&str, usize>::with_capacity(native.len());
@@ -1458,6 +1664,7 @@ pub(crate) fn project_numbered(
                 reference,
                 &aliases,
                 sources.node(&snapshot.metadata, id),
+                captured_pages && !explicit_text.contains(token),
                 &mut projection,
             )?)
         } else {
@@ -1655,6 +1862,38 @@ mod tests {
         let aliases = acquisition_aliases(&mut session, &part).unwrap();
         let sources = ProjectionSources::new(snapshot, &ordinals);
         project_numbered(snapshot, &part, &ordinals, &sources, &aliases, &text("window"), &words(&[])).unwrap()
+    }
+
+    #[test]
+    fn projection_indexes_borrow_names_but_keep_owned_evidence_and_first_position() {
+        let reference = String::from("12");
+        let key = String::from("structure.row_index");
+        let mut ledger = Ledger::default();
+        ledger.put(&reference, &key, text("raw"));
+        ledger.put("13", &key, text("neighbor"));
+        ledger.put(&reference, &key, text("projected"));
+        assert_eq!(ledger.rows.len(), 2);
+        assert_eq!(ledger.rows[0].get("value"), Some(&text("projected")));
+        assert_eq!(ledger.rows[1].get("value"), Some(&text("neighbor")));
+        let names = ledger.slots.keys().find(|(r, _)| *r == reference).unwrap();
+        assert_eq!(names.0.as_ptr(), reference.as_ptr());
+        assert_eq!(names.1.as_ptr(), key.as_ptr());
+    }
+
+    #[test]
+    fn annotation_groups_share_borrowed_members_and_reopen_in_source_order() {
+        let reference = String::from("12");
+        let mut groups = Groups::default();
+        groups.append("first", "same", &reference);
+        groups.remove("first", "same", &reference).unwrap();
+        for (key, ids) in [("other", ["0", "0", "0"]), ("first", ["11", "10", "10"]), ("second", ["10", "11", "10"])] {
+            for id in ids { groups.append(key, "same", id); }
+            if key != "other" { groups.append(key, "same", &reference); }
+        }
+        let mut output = Vec::new();
+        groups.render(&mut output).unwrap();
+        assert_eq!(output, [text("0 other: same"), text(r#"10–12 Properties ["first","second"]: same"#)]);
+        assert_eq!(groups.groups.last().unwrap().2.last().unwrap().as_ptr(), reference.as_ptr());
     }
 
     #[test]

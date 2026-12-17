@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
+from computer_use.interaction.agent.batch import current_batch
 from computer_use.interaction.operation import HostOperation
 from computer_use.interaction.query.pipeline import AppScopeReconciliation
 from computer_use.interaction.write.request.model import ActionPlan
@@ -60,6 +61,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
     async def _arun(self, plan: ActionPlan, control: Control) -> Record:
         """Execute the action using either its reconciled call claim or a new engine claim."""
         (engine, request) = (self.controller.engine, plan.request)
+        batch = current_batch(self.controller)
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
         identity: Record = {"target": label} if label else {}
@@ -84,6 +86,8 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                 else await dispatch(cast("OperationTarget", plan.target))
             )
             receipt.update(identity, intent=request.intent.kind)
+            if batch is not None:
+                batch.accepted(request, receipt)
             return receipt
         except (ComputerUseError, asyncio.CancelledError) as error:
             if isinstance(error, ComputerUseError):
@@ -94,8 +98,16 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                     error.target = f"{label} / {error.target}"
             receipt = getattr(error, "action_receipt", None)
             if receipt is not None:
+                # This same receipt can be printed from a later batch result,
+                # outside the original exception and the host's progress log.
+                cancelled = isinstance(error, asyncio.CancelledError)
+                cleanup = "unknown" if cancelled else error.scope_cleanup
+                if cleanup is not None:
+                    identity["scope_cleanup"] = cleanup
                 bound = FrozenRecord({**receipt, **identity, "intent": request.intent.kind})
-                if isinstance(error, asyncio.CancelledError):
+                if batch is not None:
+                    batch.accepted(request, bound)
+                if cancelled:
                     publish_cancelled_action(error, bound)
                 else:
                     error.action_receipt = bound
@@ -105,6 +117,21 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
 
     def _run(self, value: ActionPlan, control: Control) -> Record:
         raise TypeError("Writes require arun()")
+
+
+def _element_reference(instance, snapshot):
+    """A reread can replace the record while preserving its exact numbered binding."""
+    refs = getattr(instance, "refs", {})
+    ref = snapshot.get("source", {}).get("ref")
+    if ref is not None:
+        current = refs.get(ref)
+        if current is snapshot or (
+            current is not None and current["binding"] == snapshot["binding"]
+            and current.get("window_identity") == snapshot.get("window_identity")
+            and current.get("menu_window_identity") == snapshot.get("menu_window_identity")
+        ):
+            return ref
+    return next((number for number, item in refs.items() if item is snapshot), None)
 
 
 def _target_label(request: ExecuteAction, target: OperationTarget | None) -> str | None:
@@ -130,9 +157,7 @@ def _target_label(request: ExecuteAction, target: OperationTarget | None) -> str
         return None
     parts = [f"Window {window}"]
     if request.snapshot is not None:
-        element = next(
-            (ref for ref, snapshot in getattr(instance, "refs", {}).items() if snapshot is request.snapshot), None
-        )
+        element = _element_reference(instance, request.snapshot)
         if element is not None:
             parts.append(f"Element {element}")
     return " / ".join(parts)

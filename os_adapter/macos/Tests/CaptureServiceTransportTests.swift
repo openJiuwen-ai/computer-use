@@ -7,6 +7,80 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class CaptureServiceTransportTests: XCTestCase {
+    @MainActor func testOnlyTheRequestedVisibilityStreamSignalsItsFirstFrame() async throws {
+        try await checkVisibilityStream(disconnectBeforeFrame: false)
+    }
+
+    @MainActor func testDisconnectedVisibilityServiceEndsFrameWaitWithoutConfirmingStop() async throws {
+        try await checkVisibilityStream(disconnectBeforeFrame: true)
+    }
+
+    @MainActor private func checkVisibilityStream(disconnectBeforeFrame: Bool) async throws {
+        var fds = [Int32](repeating: -1, count: 2)
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        let channel = CaptureServiceChannel()
+        let wire = try channel.opened(fds[0]), peer = CaptureWire(fds[1])
+        defer { wire.stop(); peer.stop() }
+        var subscription: String?
+        peer.start { data in
+            guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                let id = frame["id"] as? Int else { return }
+            var value = [String: Bool]()
+            switch frame["method"] as? String {
+            case "paste.prepare": value["prepared"] = true
+            case "paste.start":
+                subscription = (frame["params"] as? [String: Any])?["id"] as? String
+                value["started"] = true
+            case "paste.stop": break
+            default: XCTFail("Unexpected method")
+            }
+            peer.send(try! JSONSerialization.data(withJSONObject: ["id": id, "value": value]))
+        } disconnected: {}
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let window = WindowGeometry.WindowMapping(id: 19, pid: owner.pid,
+            frame: CGRect(x: 0, y: 0, width: 12, height: 12), title: nil, width: 12, height: 12)
+        let started = expectation(description: "stream started")
+        let lease = PasteVisibilityLease(onEvent: { kind, _ in
+            if kind == "paste_visibility_started" { started.fulfill() }
+        }) { _ in }
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        var changes = 0
+        lease.begin { [weak lease] in
+            try await RemotePasteVisibilityStream.source(
+                window, owner: owner, deadline: deadline, channel: channel,
+                onChange: { changes += 1; lease?.stateChanged() }, stopped: { _ in })
+        }
+        await fulfillment(of: [started], timeout: 1)
+        XCTAssertFalse(lease.isActive)
+        if disconnectBeforeFrame {
+            let finished = expectation(description: "connection loss ends the wait before the frame deadline")
+            let wait = Task {
+                defer { finished.fulfill() }
+                do {
+                    _ = try await lease.waitForFrame(until: deadline)
+                    XCTFail("a lost connection should report the stream failure")
+                } catch is CaptureConnectionLost {}
+            }
+            await Task.yield()
+            peer.stop()
+            await fulfillment(of: [finished], timeout: 1)
+            try await wait.value
+            XCTAssertEqual(changes, 1)
+            XCTAssertFalse(lease.isActive)
+            let clean = await lease.stop()
+            XCTAssertFalse(clean, "disconnection cannot confirm that the service stopped its stream")
+            return
+        }
+        for key in ["different", try XCTUnwrap(subscription)] {
+            peer.send(try JSONSerialization.data(withJSONObject: ["event": ["kind": "paste.frame", "id": key]]))
+        }
+        let active = try await lease.waitForFrame(until: deadline)
+        XCTAssertTrue(active)
+        XCTAssertEqual(changes, 1)
+        let clean = await lease.stop()
+        XCTAssertTrue(clean)
+    }
+
     @MainActor func testCaptureServiceUsesTheInstalledExecutable() throws {
         let current = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
         let endpoint = try CaptureEndpoint()

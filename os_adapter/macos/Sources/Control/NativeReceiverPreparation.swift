@@ -7,6 +7,10 @@ import ApplicationServices
 /// not a declaration that text can be edited or keyboard events delivered.
 @MainActor struct NativeReceiverPreparation {
     struct Contract: Equatable { let role: String }
+    @MainActor struct WindowQueries {
+        var validate: @MainActor (NSRunningApplication) throws -> Void = { try BackgroundTarget($0).validate(input: true) }
+        var receiver: @MainActor (AXUIElement, pid_t) throws -> AXUIElement = WindowGeometry.keyboardWindow
+    }
     let application: NSRunningApplication
     let window: AXUIElement
     let element: AXUIElement?
@@ -45,31 +49,53 @@ import ApplicationServices
     /// checks; the narrow setter port permits a no-desktop ordering regression.
     static func setFocus(
         _ element: AXUIElement, detail: String, check: () throws -> Void, onPreparation: (String) -> Void,
+        onAccepted: (@MainActor (AXUIElement) -> Void)? = nil,
         set: @MainActor (AXUIElement, CFString, CFTypeRef) -> AXError = AXMessaging.setAttributeValue
     ) throws {
         try check()
         onPreparation(detail)
         let status = set(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        if status != .success {
+        if status == .success {
+            onAccepted?(element)
+        } else {
             onPreparation("\(detail) returned AXError \(status.rawValue)")
             if status == .invalidUIElement { throw DriverError("receiver disappeared during focus", code: .staleTarget) }
         }
+    }
+
+    /// Report whether optional local activity could have changed the receiver.
+    typealias BeforeFocus = @MainActor (@escaping @MainActor () throws -> Void) async throws -> Bool
+
+    static func readyBeforeFocus(
+        check: @escaping @MainActor () throws -> Void, ready: @MainActor () throws -> Bool,
+        beforeFocus: BeforeFocus?
+    ) async throws -> Bool {
+        if try ready() { return true }
+        guard let beforeFocus, try await beforeFocus(check) else { return false }
+        try check()
+        return try ready()
     }
 
     /// The caller supplies its route-specific readiness and boundary guard.
     /// Selection editing and keyboard delivery must not share a readiness flag.
     func prepare(
         check: @escaping @MainActor () throws -> Void, ready: @escaping @MainActor () throws -> Bool,
-        onPreparation: @escaping @MainActor (String) -> Void
+        onPreparation: @escaping @MainActor (String) -> Void, beforeFocus: BeforeFocus? = nil,
+        onElementFocused: (@MainActor (AXUIElement) -> Void)? = nil, queries: WindowQueries = WindowQueries()
     ) async throws {
-        try check()
-        let keyboardWindow = try WindowGeometry.keyboardWindow(window, pid: application.processIdentifier)
-        func validate() throws {
+        func checkedWindow() throws -> AXUIElement {
             try check()
-            try BackgroundTarget(application).validate(input: true)
+            try queries.validate(application)
             try RequestDiagnostics.checkCancellation()
-            guard try CFEqual(WindowGeometry.keyboardWindow(window, pid: application.processIdentifier), keyboardWindow)
-            else {
+            let current = try queries.receiver(window, application.processIdentifier)
+            try RequestDiagnostics.checkCancellation()
+            return current
+        }
+        // One live admission sample precedes the first readiness query. Every
+        // effect, optional activity handoff and poll still rechecks its window.
+        let keyboardWindow = try checkedWindow()
+        func validate() throws {
+            guard try CFEqual(checkedWindow(), keyboardWindow) else {
                 throw DriverError(
                     "the selected surface changed its keyboard window during preparation", code: .staleTarget)
             }
@@ -78,8 +104,7 @@ import ApplicationServices
             try validate()
             try cellEditor?.requireAssociation(element: element, window: window)
         }
-        try validate()
-        if try ready() { return }
+        if try await Self.readyBeforeFocus(check: validateEffect, ready: ready, beforeFocus: beforeFocus) { return }
         let root = AXUIElementCreateApplication(application.processIdentifier)
         if AXAccess.element(root, kAXFocusedWindowAttribute).map({ CFEqual($0, keyboardWindow) }) != true,
             AXAccess.writable(keyboardWindow, kAXFocusedAttribute).value == true
@@ -107,7 +132,8 @@ import ApplicationServices
                     description: "the selected receiver does not provide direct native focus")
             }
             try Self.setFocus(
-                element, detail: "native element focus", check: validateEffect, onPreparation: onPreparation)
+                element, detail: "native element focus", check: validateEffect, onPreparation: onPreparation,
+                onAccepted: onElementFocused)
         }
         for attempt in 0..<12 {
             try validate()

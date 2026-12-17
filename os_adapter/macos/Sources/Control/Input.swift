@@ -193,6 +193,17 @@ import Carbon
         let code: CGKeyCode
         let modifiers: [String]
         let keyboardType: UInt32?
+
+        @MainActor func validateDown(
+            at index: Int, receiver: () throws -> Void, binding: () throws -> KeyChord
+        ) throws {
+            // Receiver checks may call into the target. Recheck the typing
+            // key last, without rebinding an in-progress shortcut.
+            try receiver()
+            if keyboardType != nil, index == 0 || index == modifiers.count, try binding() != self {
+                throw DriverError("the keyboard layout changed before the shortcut key", code: .inputUnavailable)
+            }
+        }
     }
 
     static func chord(
@@ -292,6 +303,34 @@ import Carbon
         return (downs, ups)
     }
 
+    static func sustainKey(
+        preciseRelease: Bool, opportunity: (@MainActor (TimeInterval) -> Void)? = nil,
+        clock: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        waitPrecisely: @MainActor (Int) async throws -> Void = { try await NativeDirectedInputDelay.wait($0) }
+    ) async throws {
+        guard preciseRelease, let opportunity else {
+            // A delayed shortcut release also keeps the user's keystrokes
+            // pointed at the borrowed document. Only a qualified paste can
+            // use the hold to inspect an editor.
+            if preciseRelease || NativeForegroundRestorationScope.current?.borrowingLocalWindow == true {
+                try await waitPrecisely(15)
+            } else {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            return
+        }
+        let release = clock() + 0.015
+        try await waitPrecisely(2)
+        try Task.checkCancellation()
+        // One observation may use part of this same key hold. Leave room
+        // for cleanup and retain the original minimum even on a fast return.
+        let deadline = release - 0.005
+        if clock() < deadline { opportunity(deadline) }
+        let remaining = release - clock()
+        if remaining > 0 { try await waitPrecisely(Int(ceil(remaining * 1000))) }
+        try Task.checkCancellation()
+    }
+
     /// Selected primitive: no target search, focus preparation, activation,
     /// fallback, or post-input focus requirement. The caller checks its exact
     /// receiver before every down; releases always use the captured route.
@@ -302,7 +341,9 @@ import Carbon
         onDispatch: @escaping NativeUnitBoundary.Dispatch, onPosted: @escaping @MainActor () -> Void,
         onCleanupUnknown: @escaping () -> Void,
         beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
-        onReleased: (@MainActor (AXUIElement?) -> Void)? = nil
+        preciseRelease: Bool = false, onMainKeyPosted: (@MainActor (AXUIElement?) -> Void)? = nil,
+        duringHold: (@MainActor (TimeInterval) -> Void)? = nil,
+        onReleased: (@MainActor () -> Void)? = nil
     ) async throws {
         let encoded = try chord(key)
         let source = try source()
@@ -310,22 +351,15 @@ import Carbon
         var index = 0
         var checkedFocus: AXUIElement?
         let captureFocus: (@MainActor (AXUIElement?) -> Void)?
-        if onReleased != nil {
+        if onMainKeyPosted != nil && delivery.processRecipient != nil {
             captureFocus = { focus in checkedFocus = focus }
         } else {
             captureFocus = nil
         }
         try await withPreparedRoute(
-            source: source, delivery: delivery, validate: {
-                try await validate()
-                // Layout may change during asynchronous receiver validation. Recheck before the
-                // first down and before the main key, without replacing an in-progress chord.
-                if encoded.keyboardType != nil, index == 0 || index == events.downs.count - 1,
-                    try chord(key) != encoded
-                {
-                    throw DriverError("the keyboard layout changed before the shortcut key", code: .inputUnavailable)
-                }
-            }, onDispatch: onDispatch, onPosted: onPosted,
+            source: source, delivery: delivery, validate: validate, onDispatch: { receiver in
+                try onDispatch { try encoded.validateDown(at: index, receiver: receiver) { try chord(key) } }
+            }, onPosted: onPosted,
             onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown,
             onValidatedFocus: captureFocus
         ) { press, release in
@@ -333,9 +367,12 @@ import Carbon
                 index = event
                 try await press(events.downs[event], events.ups[event], nil)
             }
-            try await Task.sleep(for: .milliseconds(15))
+            // A posted modifier alone cannot trigger the requested chord.
+            // Record the main down before cancellation can interrupt release.
+            onMainKeyPosted?(checkedFocus)
+            try await sustainKey(preciseRelease: preciseRelease, opportunity: duringHold)
             try release()
-            onReleased?(checkedFocus)
+            onReleased?()
         }
     }
 
@@ -347,9 +384,31 @@ import Carbon
         onPosted: @escaping @MainActor () -> Void, onCleanupUnknown: @escaping () -> Void,
         beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
         savePanelPath: (@MainActor (String) throws -> NativeSavePanelPathContinuation.Proof?)? = nil,
-        attachedEditor: (@MainActor () throws -> NativeAppEditorHandoff.Proof?)? = nil
+        attachedEditor: (@MainActor () throws -> NativeAppEditorHandoff.Proof?)? = nil,
+        preserveCharacters: Bool = false, completionEditor: AXUIElement? = nil
     ) async throws {
         try validateText(text)
+        var prepareFirst = beforeFirstKeyDown
+        if let completionEditor, savePanelPath == nil, attachedEditor == nil,
+            let pair = try NativeCompletionText.prepare(text, editor: completionEditor, delivery: delivery)
+        {
+            // Preparation belongs to the first requested key, even if the
+            // extra Unicode client becomes unavailable before dispatch.
+            try await prepareFirst?()
+            prepareFirst = nil
+            var posted = false
+            do {
+                try await preparedAtomicText(
+                    pair.events, delivery: pair.delivery, applicationPID: applicationPID, validate: validate,
+                    onDispatch: onDispatch, onPosted: {
+                        posted = true
+                        onPosted()
+                    }, onCleanupUnknown: onCleanupUnknown)
+                return
+            } catch is NativeCompletionText.Unavailable where !posted {
+                try RequestDiagnostics.checkCancellation()
+            }
+        }
         let layout = delivery.processRecipient?.layoutText
         let source = try source(), ascii = layout == nil ? asciiKeys() : [:]
         var postedPrefix = ""
@@ -364,12 +423,10 @@ import Carbon
         } else { nextEditor = nil }
         try await withPreparedRoute(
             source: source, delivery: delivery, validate: validate, onDispatch: onDispatch, onPosted: onPosted,
-            onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown,
-            savePanelPath: nextPath, attachedEditor: nextEditor
+            onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: prepareFirst,
+            savePanelPath: nextPath, attachedEditor: nextEditor, typingText: true
         ) { press, release in
-            try await sendTextPairs(text) { scalar, notBefore in
-                let (down, up) = try layout?.events(for: scalar, source: source) ?? unicodeEvents(
-                    scalar, source: source, key: ascii[String(scalar)], foreground: delivery.isGlobal)
+            @MainActor func send(_ down: CGEvent, _ up: CGEvent, _ notBefore: TimeInterval?) async throws {
                 try await press(down, up, notBefore)
                 // Keep release behind a bounded provider round trip. This is
                 // delivery settling, not a post-input focus or value assertion.
@@ -384,20 +441,45 @@ import Carbon
                 }
                 try release()
                 releasedContent = true
+            }
+            try await sendTextPairs(text, sendComposed: { value, notBefore in
+                guard preserveCharacters, layout == nil, let first = value.unicodeScalars.first,
+                    let pair = try atomicTextEvents(value, source: source, key: ascii[String(first)])
+                else { return false }
+                try await send(pair.down, pair.up, notBefore)
+                return true
+            }) { scalar, notBefore in
+                let (down, up) = try layout?.events(for: scalar, source: source) ?? unicodeEvents(
+                    scalar, source: source, key: ascii[String(scalar)], foreground: delivery.isGlobal)
+                try await send(down, up, notBefore)
                 if savePanelPath != nil { postedPrefix.unicodeScalars.append(scalar) }
             }
         }
     }
 
-    /// Each scalar owns its down and release. Subsequent receiver validation
-    /// counts toward the interval between the released pair and the next down.
+    static func acceptsCharacterPair(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        return !scalars.dropFirst().isEmpty && character.utf16.count <= 20
+            && !scalars.contains(where: { $0.properties.generalCategory == .control })
+    }
+
+    /// A text field may advance focus or veto input after each character.
+    /// Keep a composed character in one pair when the literal route supports it.
+    /// Only decline before posting. A failed down or release must propagate.
     static func sendTextPairs(
-        _ text: String, sendPair: (Unicode.Scalar, TimeInterval?) async throws -> Void
+        _ text: String, sendComposed: (String, TimeInterval?) async throws -> Bool = { _, _ in false },
+        sendPair: (Unicode.Scalar, TimeInterval?) async throws -> Void
     ) async throws {
         var notBefore: TimeInterval?
-        for scalar in text.unicodeScalars {
-            try await sendPair(scalar, notBefore)
-            notBefore = ProcessInfo.processInfo.systemUptime + 0.010
+        for character in text {
+            if acceptsCharacterPair(character), try await sendComposed(String(character), notBefore) {
+                notBefore = ProcessInfo.processInfo.systemUptime + 0.010
+                continue
+            }
+            for scalar in character.unicodeScalars {
+                try await sendPair(scalar, notBefore)
+                notBefore = ProcessInfo.processInfo.systemUptime + 0.010
+            }
         }
     }
 
@@ -459,21 +541,32 @@ import Carbon
         return try atomicTextEvents(text, source: source(), key: asciiKeys()[String(first)], foreground: foreground)
     }
 
-    /// Prepare bounded Unicode payloads before changing a rich editor's
-    /// selection. Keep surrogate pairs together and verify every event's exact
-    /// payload; delivery still revalidates the receiver before each fragment.
+    /// A field may advance focus once its final character arrives. Split only
+    /// between complete characters, except when one exceeds the existing limit.
+    /// Each fragment still verifies both events and revalidates the receiver.
     static func prepareTextFragments(_ text: String, foreground: Bool) throws -> [AtomicTextEvents]? {
+        let capacity = 20
         var fragments = [AtomicTextEvents](), pending = "", units = 0
-        for scalar in text.unicodeScalars {
-            let width = scalar.value > 0xffff ? 2 : 1
-            if units + width > 20 {
-                guard let events = try prepareAtomicText(pending, foreground: foreground) else { return nil }
+        func append(_ character: Character) throws -> Bool {
+            let width = character.utf16.count
+            if units + width > capacity {
+                guard let events = try prepareAtomicText(pending, foreground: foreground) else { return false }
                 fragments.append(events)
                 pending = ""
                 units = 0
             }
-            pending.unicodeScalars.append(scalar)
+            pending.append(character)
             units += width
+            return true
+        }
+        for character in text {
+            if character.utf16.count <= capacity {
+                guard try append(character) else { return nil }
+            } else {
+                for scalar in character.unicodeScalars {
+                    guard try append(Character(scalar)) else { return nil }
+                }
+            }
         }
         if !pending.isEmpty {
             guard let events = try prepareAtomicText(pending, foreground: foreground) else { return nil }
@@ -523,9 +616,29 @@ import Carbon
         _ text: String, source: CGEventSource, key: (CGKeyCode, CGEventFlags)?, foreground: Bool
     ) throws -> (CGEvent, CGEvent) {
         let (code, flags) = key ?? (0, CGEventFlags())
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
-            let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        guard var down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+            var up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         else { throw DriverError("cannot create Unicode input events") }
+        // Retain the single UTF-16 unit on both events when AppKit would
+        // otherwise retranslate the release using the fallback key code.
+        if !foreground, key == nil, text.utf16.count == 1 {
+            func literal(_ kind: NSEvent.EventType, matching event: CGEvent) -> CGEvent? {
+                guard let copy = NSEvent.keyEvent(
+                    with: kind, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                    characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)?.cgEvent?.copy()
+                else { return nil }
+                copy.setSource(source)
+                copy.timestamp = event.timestamp
+                copy.location = event.location
+                copy.setIntegerValueField(
+                    .keyboardEventKeyboardType, value: event.getIntegerValueField(.keyboardEventKeyboardType))
+                return copy
+            }
+            if let press = literal(.keyDown, matching: down), let release = literal(.keyUp, matching: up) {
+                down = press
+                up = release
+            }
+        }
         down.flags = flags
         // Shift describes the character; global release must clear session
         // flags. Process-addressed events retain the character's full metadata.
@@ -545,7 +658,7 @@ import Carbon
         beforeFirstKeyDown: (@MainActor () async throws -> Void)? = nil,
         savePanelPath: (@MainActor () async throws -> NativeSavePanelPathContinuation.Proof?)? = nil,
         attachedEditor: (@MainActor () throws -> NativeAppEditorHandoff.Proof?)? = nil,
-        onValidatedFocus: (@MainActor (AXUIElement?) -> Void)? = nil,
+        onValidatedFocus: (@MainActor (AXUIElement?) -> Void)? = nil, typingText: Bool = false,
         send:
             @MainActor (
                 _ press: @MainActor (CGEvent, CGEvent, TimeInterval?) async throws -> Void,
@@ -559,12 +672,13 @@ import Carbon
             throw DriverError("keyboard recipient is no longer identifiable", code: .staleTarget)
         }
         var activeDelivery = delivery
+        let prompt = delivery.promptDrain(
+            typingText: typingText, borrowingWindow: NativeForegroundRestorationScope.current?.borrowingLocalWindow == true)
         let pair = PairedInput<CGEvent>(
             source: source,
-            post: { activeDelivery.post($0) },
+            post: { activeDelivery.post($0, checking: {}) },
             canRelease: { activeDelivery.canRelease(expectedProcess: process) },
-            postRelease: { activeDelivery.post($0) },
-            skipped: onCleanupUnknown)
+            skipped: onCleanupUnknown, settle: { await NativeDirectedInputDelay.settleDelivery(prompt: prompt) })
         func checkOriginalEndpoint() throws {
             guard recipient.map({ NativeProcessIdentity.read($0.pid) == process }) ?? true else {
                 throw DriverError("keyboard receiving process changed", code: .staleTarget)
@@ -590,7 +704,7 @@ import Carbon
             try await send(
                 { down, up, notBefore in
                     try await firstDown.run(beforeFirstKeyDown)
-                    try await InputPacing.validate(notBefore: notBefore) {
+                    try await pair.validateKeyDown(notBefore: notBefore) {
                         if let editor = try attachedEditor?() {
                             guard let recipient, editor.authorizes(recipient, lifetime: process) else {
                                 throw DriverError("the attached editor changed keyboard process", code: .staleTarget)
@@ -617,8 +731,9 @@ import Carbon
                             try usePath(path)
                         }
                     }
-                    try onDispatch(checkEndpoint)
-                    try pair.press(down, release: up)
+                    try pair.press(release: up) {
+                        try activeDelivery.post(down, checking: { try onDispatch(checkEndpoint) })
+                    }
                     onPosted()
                 }, { try pair.release() })
         }

@@ -11,7 +11,32 @@ struct NativeKeyboardTextEntry: Equatable {
 
     var isPlainTextControl: Bool { [kAXTextFieldRole, kAXTextAreaRole].contains(role) }
 
+    // A protected field still receives the user's keystrokes. Its metadata
+    // may explain an occupied keyboard but cannot admit SDK text input.
+    enum TypingControl { case ordinary, secure }
+
+    static func typingControl(
+        role: String?, enabled: AXRead<CFTypeRef>, field: (String) -> AXRead<CFTypeRef>
+    ) -> TypingControl? {
+        guard let entry = inspect(role: role, enabled: enabled, field: field), entry.isPlainTextControl
+        else { return nil }
+        return entry.subrole == kAXSecureTextFieldSubrole ? .secure : .ordinary
+    }
+
+    @MainActor static func typingControl(_ element: AXUIElement) -> TypingControl? {
+        typingControl(role: AXAccess.read(element, kAXRoleAttribute).value as? String,
+                      enabled: AXAccess.read(element, kAXEnabledAttribute), field: { AXAccess.read(element, $0) })
+    }
+
     static func read(
+        role: String?, enabled: AXRead<CFTypeRef>, field: (String) -> AXRead<CFTypeRef>
+    ) -> Self? {
+        guard let entry = inspect(role: role, enabled: enabled, field: field),
+            entry.subrole != kAXSecureTextFieldSubrole else { return nil }
+        return entry
+    }
+
+    private static func inspect(
         role: String?, enabled: AXRead<CFTypeRef>, field: (String) -> AXRead<CFTypeRef>
     ) -> Self? {
         guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
@@ -31,7 +56,6 @@ struct NativeKeyboardTextEntry: Equatable {
         case .unsupported, .unavailable(.noValue): subrole = nil
         default: return nil
         }
-        guard subrole != kAXSecureTextFieldSubrole else { return nil }
         return .init(role: role, subrole: subrole)
     }
 

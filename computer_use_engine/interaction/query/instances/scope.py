@@ -21,6 +21,7 @@ from computer_use.native.query.directory import (
 from computer_use.native.scopes import (
     FixedWindowInvalidated,
     FixedWindowUnconfirmed,
+    QueryRootUnavailable,
     RunningApplication,
     StartingApplication,
     window_binding,
@@ -240,6 +241,58 @@ async def refresh(controller, ui, *, accessibility=True):
     return directory
 
 
+async def reconcile_lookup_source(controller, ui, owner, context, error, lookup_windows):
+    """Reconcile one failed read-only name search, without retargeting any saved element."""
+    # pylint: disable-next=protected-access
+    instance = ui._instance
+    failed = controller.state(owner).query_target
+    if failed is None or failed.session != instance.session or instance.owners.get(failed.root_window) is not owner:
+        return False
+    proxy = isinstance(error, QueryRootUnavailable)
+    if (proxy and error.binding != failed) or error.effect != "none" or error.scope_cleanup is not None:
+        return False
+    # A failed AX proxy alone has no authority to retire a window. An App
+    # lookup may recover a delivered primary; the fixed root stays fixed.
+    # pylint: disable-next=protected-access
+    if proxy and ui._anchor is None:
+        controller.state(owner).query_target = None
+        await refresh(controller, ui, accessibility=True)
+        current = instance.members.get(failed.root_window)
+        if current is not None and current.get("node") is not None and current["node"] != failed.node:
+            same_surface = (current["instance"], current["surface"]) == (failed.instance, failed.surface)
+            if same_surface and WindowIdentity.of(current) in lookup_windows:
+                controller.state(owner).query_target = member_target(instance, current)
+        return True
+
+    # A transient child can close between the last observation and the first
+    # query. Only an ended lifetime can remove that source from a unique-match
+    # search. Missing catalogue entries and stale errors alone are insufficient.
+    if (
+        context not in instance.members or failed.root_window == context
+        or not ancestor(instance.directory, failed.root_window, context)
+    ):
+        return False
+    identity = WindowIdentity(failed.root_window, failed.surface, failed.instance)
+    root = WindowIdentity.of(instance.members[context])
+    await refresh(controller, ui, accessibility=True)
+    evidence = instance.evidence.get(identity)
+    current = instance.members.get(context)
+    if evidence is None or evidence.lifetime is not WindowLifetime.RETIRED or current is None:
+        return False
+    if WindowIdentity.of(current) != root:
+        return False
+    # Include a newly observed AX descendant in the repeated search. It may
+    # have a matching control of its own, even in a reused window slot.
+    for key, item in allowed(ui).items():
+        if key != context and item.get("node") is not None and ancestor(instance.directory, key, context):
+            native = controller.state(instance.owners[key])
+            if native.query_target is None or native.query_target.node is None:
+                native.query_target = member_target(instance, item)
+                native.query_scope_kind = "window"
+                native.selection, native.observation = None, None
+    return True
+
+
 def _inconclusive_scope_refresh(error, root):
     if not isinstance(error, ComputerUseError):
         return True  # The directory claim expired before it supplied a result.
@@ -303,11 +356,7 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
         selector = ui._instance.selector
         if controller.reader.pending_launch(selector) is not None:
             return await observe_application(controller, ui, selector, view)
-        applications = (
-            await controller.reader.directory.applications(selector=selector)
-            if selector.startswith("/")
-            else await controller.reader.directory.applications()
-        )
+        applications = await controller.reader.directory.applications(selector=selector)
         application, lookup = select_or_query_application(
             applications, selector, controller.transport.capabilities, lookup_installed=lookup_installed,
         )

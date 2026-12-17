@@ -96,6 +96,7 @@ fn related_heading(context: &Value) -> Result<String, TextError> {
 
 fn indent_section(section: &mut RenderedSection) {
     section.text = indent(&section.text, 1);
+    for fallback in &mut section.selection_literals { fallback.text.insert(0, '\t'); }
     section.prefix = indent(&section.prefix, 1);
     if let Some(hint) = &mut section.frame_hint { *hint = indent(hint, 1); }
     section.suffix = indent(&section.suffix, 1);
@@ -174,12 +175,12 @@ mod tests {
         let facts = json(
             r#"{
             "nodes":[
-                {"node":"root","requestedFields":["name","role"],"values":{"role":"button","name":"open\u2028more"},
+                {"node":"root","fieldPaths":{"name":["name"],"role":["role"]},"values":{"role":"button","name":"open\u2028more"},
                  "fieldStatus":{"name":{"state":"partial","detail":"preview"}},
                  "actions":{"state":"partial","items":[{"key":"AXPress","kind":"invoke"}]}},
-                {"node":"child","requestedFields":["name"],"values":{"name":"inside"},"fieldStatus":{},
+                {"node":"child","fieldPaths":{"name":["name"]},"values":{"name":"inside"},"fieldStatus":{},
                  "actions":{"state":"complete","items":[]}},
-                {"node":"related","requestedFields":["name"],"values":{"name":"outside"},"fieldStatus":{},
+                {"node":"related","fieldPaths":{"name":["name"]},"values":{"name":"outside"},"fieldStatus":{},
                  "actions":{"state":"complete","items":[]}}
             ],
             "relations":[{"source":"root","property":"AXLinkedUIElements","recordKey":"links",
@@ -237,6 +238,11 @@ mod tests {
         let contexts = json(r#"[["7","related"],["8","display relation"],["9","provider.macos.关联"]]"#);
         let mut parts = Vec::new();
         let section = |text: &str, refresh| RenderedSection {
+            shared: Vec::new(),
+            selection_literals: Vec::new(),
+            alignment_keys: Default::default(),
+            record_fields: Vec::new(),
+            local_status: Vec::new(),
             frame_hint: None,
             text: format!("prefix\n{text}\nsuffix"),
             prefix: "prefix".to_owned(),

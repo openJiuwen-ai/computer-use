@@ -37,6 +37,8 @@ import ApplicationServices
         var matchesRelation: @MainActor (NativeReceiverRelation, AXUIElement, AXUIElement, pid_t) throws -> Bool = {
             try $0.matches(focused: $1, window: $2, pid: $3)
         }
+        var matchesAutocompleteCaret: @MainActor (AXUIElement, AXUIElement, AXUIElement, pid_t) throws -> Bool =
+            NativeReceiverRelation.matchesAutocompleteCaret
         var ownsVirtualFocus: @MainActor (AXUIElement, AXUIElement, AXUIElement, Bool) throws -> Bool = {
             try NativeReceiverRelation.ownsVirtualFocus(editor: $0, focused: $1, window: $2, literalInsertion: $3)
         }
@@ -87,12 +89,30 @@ import ApplicationServices
         var relation: NativeReceiverRelation? = nil
         var addressedEditor = false
         var literalInsertion = false
+        var autocompleteCaret = false
+        var webArea: AXUIElement? = nil
     }
     /// A compound input may legally change responders. Bind the final endpoint check
     /// to the receiver proved by the semantic check for this down, including an
     /// independently focused element when the application's focus attribute is absent.
     @MainActor final class DispatchFocus {
         private(set) var expected: LocalFocus?
+
+        /// Positioning must not silently change the local receiver, even
+        /// when the provider reports only the exact original window.
+        func bindPositionedReceiver(_ current: LocalFocus) throws {
+            guard let expected else {
+                self.expected = current
+                return
+            }
+            guard CFEqual(current.window, expected.window), CFEqual(current.element, expected.element) else {
+                throw DriverError("the positioned keyboard receiver changed", code: .staleTarget)
+            }
+        }
+
+        func updateAutocomplete(editor: AXUIElement, window: AXUIElement) {
+            expected = .init(element: editor, window: window, autocompleteCaret: true)
+        }
 
         func update(_ state: NativeReceiverSnapshot, addressed: AXUIElement?, relation: NativeReceiverRelation? = nil,
                     continuity: NativeReceiverContinuity? = nil) {
@@ -120,6 +140,81 @@ import ApplicationServices
     var dispatchFocus: DispatchFocus? = nil
     var localKeyboardWindow: WindowGeometry.WindowMapping? = nil
     var presentedMenu: NativePresentedMenu.Proof? = nil
+
+    /// A foreground text client keeps its foreground proof on each down.
+    /// A literal character changes only the grouping of the Unicode payload.
+    func permitsComposedCharacters(
+        _ text: String, owner: pid_t, plainRendererField: (AXUIElement, AXUIElement) -> Bool = { editor, area in
+            NativeKeyboardDeliveryProposal.distinctChromiumNodes(editor, area)
+                && NativeKeyboardDeliveryProposal.plainRendererField(
+                    NativeKeyboardTextEntry.read(editor),
+                    protected: AXAccess.read(editor, "AXProtectedContent").value as? Bool == true)
+        }
+    ) -> Bool {
+        guard pid == owner else { return false }
+        if !requiresForegroundTextClient { return true }
+        guard presenter == owner, localKeyboardWindow?.pid == owner, remoteRoute == nil, remoteElement == nil,
+            let focus = expectedLocalFocus, focus.relation == nil, let area = focus.webArea
+        else { return false }
+        // Query the original field once, only for text that can use this encoding.
+        return text.contains { Input.acceptsCharacterPair($0) } && plainRendererField(focus.element, area)
+    }
+
+    func visibilityWindow(
+        for kind: NativeKeyboardIntent.Kind, foreground: Bool, owner: pid_t, key: String? = nil,
+        clearing: Bool = false
+    ) -> WindowGeometry.WindowMapping? {
+        guard !foreground, let mapping = localKeyboardWindow,
+            window == mapping.id, pid == owner else { return nil }
+        if kind == .paste { return mapping }
+        guard !requiresForegroundTextClient, presenter == owner, mapping.pid == owner,
+            remoteRoute == nil, remoteElement == nil else { return nil }
+        if kind == .replace && clearing { return mapping }
+        if kind == .key {
+            // Only the caller's explicit editor selection and history chords.
+            switch key {
+            case "super+a", "super+z", "super+shift+z", "shift+super+z": return mapping
+            default: return nil
+            }
+        }
+        guard kind == .insert || kind == .replace, expectedLocalFocus?.webArea != nil,
+            expectedLocalFocus?.relation == nil else { return nil }
+        return mapping
+    }
+
+    // Defer the provider check until the window service proves full occlusion.
+    // A command has no text proposal. Use its final validated focus without
+    // adding any requirement to resolution or delivery of that key.
+    func ownsRendererEditor(
+        until deadline: TimeInterval, command: LocalFocus? = nil, windowPaste: Bool = false,
+        areaForCommand: @MainActor (LocalFocus, pid_t) throws -> AXUIElement? = { focus, pid in
+            guard NativeProviderTextValueEvidence.nodeID(
+                AXAccess.read(focus.element, "ChromeAXNodeId").value as? String) != nil else { return nil }
+            let proof = try NativeKeyboardDeliveryProposal.read(
+                element: focus.element, window: focus.window, pid: pid, policy: .localWebNoProcess).interpreter
+            return proof.complete && proof.kind == .localWeb ? proof.area : nil
+        },
+        qualify: @MainActor (AXUIElement, AXUIElement, pid_t) -> Bool = NativeKeyboardDeliveryProposal.isElectronEditingHost
+    ) throws -> Bool {
+        // These AX calls only decide whether to observe a completed edit.
+        // A deep parent chain must share the lease deadline with stream start.
+        let now = ProcessInfo.processInfo.systemUptime
+        let limit = min(deadline, RequestDiagnostics.observationBudget?.collectionDeadline ?? .infinity)
+        guard now < limit else { return false }
+        let budget = ObservationBudget(deadline: limit, startedAt: now, boundsAXReads: true)
+        let eligible = try RequestDiagnostics.$observationBudget.withValue(budget) {
+            if let command {
+                guard !requiresForegroundTextClient, presenter == pid, localKeyboardWindow?.pid == pid,
+                    remoteRoute == nil, remoteElement == nil, command.addressedEditor || windowPaste,
+                    command.relation == nil, let area = try areaForCommand(command, pid)
+                else { return false }
+                return qualify(command.element, area, pid)
+            }
+            guard let focus = expectedLocalFocus, let area = focus.webArea else { return false }
+            return qualify(focus.element, area, pid)
+        }
+        return eligible && budget.canCollect()
+    }
 
     static func resolve(_ window: WindowGeometry.WindowMapping) throws -> Self {
         try resolve(window, using: Queries())
@@ -290,7 +385,10 @@ import ApplicationServices
         if let editingHostReady, try !editingHostReady() {
             throw NativeRouteUnavailable(description: "the original field does not own the document's text input client")
         }
-        if let expected = expectedLocalFocus ?? dispatchFocus?.expected {
+        let dispatchExpected = dispatchFocus?.expected
+        let expectedFocus = dispatchExpected?.autocompleteCaret == true
+            ? dispatchExpected : expectedLocalFocus ?? dispatchExpected
+        if let expected = expectedFocus {
             let editor = try validateExpectedFocus(expected, using: query)
             guard !requiresForegroundTextClient || query.foregroundPID() == presenter else {
                 throw DriverError("the foreground text client changed before the addressed key", code: .inputUnavailable)
@@ -327,14 +425,18 @@ import ApplicationServices
         let report = query.focusReport(presenter)
         if let current = report.value, CFEqual(current, editor) { return editor }
 
-        if case .element = report, expected.relation == nil, expectedLocalFocus == nil { throw lost }
+        if case .element = report, expected.relation == nil, !expected.autocompleteCaret,
+            expectedLocalFocus == nil { throw lost }
         guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
             query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
         let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
         switch report {
         case .element(let focused):
             guard sameFocusedWindow != false, query.actualPID(focused) == pid else { throw lost }
-            if let relation = expected.relation {
+            if expected.autocompleteCaret {
+                guard sameFocusedWindow == true,
+                    try query.matchesAutocompleteCaret(editor, focused, owningWindow, pid) else { throw lost }
+            } else if let relation = expected.relation {
                 guard case .virtualFocus = relation.selection, CFEqual(relation.editor, editor),
                     try query.matchesRelation(relation, focused, owningWindow, pid) else { throw lost }
             } else {

@@ -333,3 +333,166 @@ def test_computer_use_result_meta_carries_receipts_key(tmp_path):
         assert isinstance(meta.get("receipts"), list)
     finally:
         asyncio.run(toolkit.close())
+
+
+@pytest.mark.parametrize("path", ["direct", "routed", "cancelled"])
+def test_metrics_write_failure_does_not_replace_action_or_cancellation(tmp_path, path, caplog):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, TextContent
+
+    toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)))
+    # Make the default metrics destination unwritable after initialization.
+    metrics = tmp_path / "routing" / "metrics.jsonl"
+    metrics.mkdir(parents=True)
+    receipt = {"target": "toggle", "status": "dispatched", "intent": "click", "detail": "Sent once."}
+    result = CallToolResult(
+        content=[TextContent(type="text", text="Action [dispatched]: #1 toggle.")],
+        _meta={"computer-use": {"receipts": [receipt]}},
+    )
+    call = toolkit.connection.call = AsyncMock(return_value=result)
+    route_id, kind = GUI_FALLBACK_ID, PathKind.GUI
+    if path == "cancelled":
+        call.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(toolkit.call("computer_use", {"code": "toggle"}))
+    elif path == "routed":
+        route_id, kind = "sdk.toggle", PathKind.API
+        toolkit.routing.registry.register(TaskPath(
+            id=route_id, kind=kind, app="test", intent="toggle", sdk=SdkSpec(code_template="toggle"),
+        ))
+        output = asyncio.run(toolkit.call("route_task", {"task": "toggle", "choose": route_id}))
+        assert output.success and output.data["route"]["outcome"]["dispatched"] is True
+        assert "Action [dispatched]: #1 toggle." in output.data["content"]
+    else:
+        output = asyncio.run(toolkit.call("computer_use", {"code": "toggle"}))
+        assert output.success and output.data["mcp_result"]["_meta"]["computer-use"]["receipts"] == [receipt]
+        assert "Action [dispatched]: #1 toggle." in output.data["content"]
+    call.assert_awaited_once()
+    assert toolkit.routing.store.snapshot(route_id, kind).attempts == 1
+    assert "routing metrics" in caplog.text
+    metrics.rmdir()
+    toolkit.routing.store.record(OutcomeRecord(path_id="later", task="sample", success=True), kind)
+    assert json.loads(metrics.read_text())["path_id"] == "later"
+
+
+@pytest.mark.parametrize("source", ["directory", "unreadable"])
+def test_unreadable_history_is_diagnostic_and_does_not_block_startup(tmp_path, source, monkeypatch, caplog):
+    from pathlib import Path
+
+    history = tmp_path / "routing" / "metrics.jsonl"
+    history.parent.mkdir()
+    with monkeypatch.context() as patch:
+        if source == "directory":
+            history.mkdir()
+        else:
+            history.touch()
+            original = Path.open
+
+            def temporarily_unreadable(path, *args, **kwargs):
+                if path == history:
+                    raise PermissionError("temporarily unavailable")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(Path, "open", temporarily_unreadable)
+        toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)))
+        assert toolkit.routing.store.snapshot("path", PathKind.GUI).attempts == 0
+        assert "routing metrics" in caplog.text
+    if source == "directory":
+        history.rmdir()
+    toolkit.routing.store.record(OutcomeRecord(path_id="path", task="later", success=True), PathKind.GUI)
+    assert json.loads(history.read_text())["path_id"] == "path"
+
+
+@pytest.mark.parametrize("title", ["确认\u2028订单", "确认\ud800订单"])
+def test_operation_titles_round_trip_without_losing_receipts_or_history(tmp_path, title):
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, TextContent
+
+    config = AgentConfig(workspace=str(tmp_path))
+    toolkit = ComputerUseToolkit(config)
+    receipt = {"target": "Run", "status": "dispatched"}
+    toolkit.connection.call = AsyncMock(return_value=CallToolResult(
+        content=[TextContent(type="text", text="Action [dispatched]: #1 Run.")],
+        _meta={"computer-use": {"receipts": [receipt]}},
+    ))
+    result = asyncio.run(toolkit.call("computer_use", {"code": "run", "title": title}))
+    assert result.success and result.data["mcp_result"]["_meta"]["computer-use"]["receipts"] == [receipt]
+    assert json.loads((tmp_path / "routing" / "metrics.jsonl").read_text(encoding="utf-8"))["task"] == title
+    reloaded = ComputerUseToolkit(config)
+    assert reloaded.routing.store.snapshot(GUI_FALLBACK_ID, PathKind.GUI).successes == 1
+
+
+@pytest.mark.parametrize("broken", [
+    b'{"task":"interrupted write\xe3\x82',
+    b'null',
+    b'{"path_id":"path","task":"old","latency_s":null,"success":true}',
+    b'{"path_id":"path","task":"old","cost":"unknown"}',
+    b'{"path_id":"path","task":"old","success":"false"}',
+])
+def test_unreadable_record_does_not_erase_adjacent_metrics(tmp_path, broken):
+    config = AgentConfig(workspace=str(tmp_path))
+    store = ComputerUseToolkit(config).routing.store
+    sample = OutcomeRecord(path_id="path", task="success", success=True)
+    store.record(sample, PathKind.GUI)
+    with (tmp_path / "routing" / "metrics.jsonl").open("ab") as stream:
+        stream.write(broken + b"\n")
+    store.record(sample, PathKind.GUI)
+    restored = ComputerUseToolkit(config).routing.store
+    result = restored.snapshot("path", PathKind.GUI)
+    assert result.attempts == result.successes == 2
+
+
+@pytest.mark.parametrize("direct_result", ["ok", "failure", "lost"])
+def test_waiting_sdk_route_does_not_hide_a_concurrent_direct_sample(tmp_path, direct_result):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mcp.types import CallToolResult, TextContent
+
+    async def run():
+        first, queued = asyncio.Event(), asyncio.Event()
+
+        def report(kind, data):
+            if kind == "tool_call" and data["arguments"].get("code") == "routed":
+                queued.set()
+
+        toolkit = ComputerUseToolkit(AgentConfig(workspace=str(tmp_path)), on_event=report)
+        toolkit.routing.registry.register(TaskPath(
+            id="sdk.check", kind=PathKind.API, app="test", intent="check", sdk=SdkSpec(code_template="routed"),
+            verify=VerifySpec(kind="gui_observe", field="confirm", expect="ok"),
+        ))
+        requests = []
+
+        async def invoke(name, *, arguments):
+            code = arguments["code"]
+            requests.append(code)
+            if code == "direct":
+                # A different route enters the toolkit before this call releases the connection lock.
+                first.set()
+                await asyncio.wait_for(queued.wait(), 3)
+                if direct_result == "lost":
+                    raise ConnectionError("Reply lost")
+            return CallToolResult(
+                content=[TextContent(type="text", text="ok")],
+                isError=code == "direct" and direct_result == "failure",
+                _meta={"computer-use": {"progress": {"completion": "finished", "receiptCount": 0}}},
+            )
+
+        toolkit.connection.start = AsyncMock()
+        toolkit.connection.session = SimpleNamespace(call_tool=invoke)
+        direct = asyncio.create_task(toolkit.call("computer_use", {"code": "direct", "title": "Routed path execution"}))
+        await asyncio.wait_for(first.wait(), 3)
+        route = await toolkit.call("route_task", {"task": "check", "choose": "sdk.check"})
+        if direct_result == "lost":
+            with pytest.raises(ConnectionError):
+                await direct
+        else:
+            assert (await direct).success is (direct_result == "ok")
+        assert requests == ["direct", "routed", "confirm"] and route.data["route"]["outcome"]["success"] is True
+
+    asyncio.run(run())
+    samples = [json.loads(row) for row in (tmp_path / "routing" / "metrics.jsonl").read_text().splitlines()]
+    assert [sample["path_id"] for sample in samples] == [GUI_FALLBACK_ID, "sdk.check"]
+    assert samples[0]["success"] is {"ok": True, "failure": False, "lost": None}[direct_result]

@@ -5,6 +5,50 @@ import XCTest
 @testable import ComputerUseDriver
 
 final class NativeChromiumReleasedHitTests: XCTestCase {
+    @MainActor func testRejectedDragCenterNeedsAnExactSettledAndReconfirmedProviderHit() throws {
+        typealias Selection = NativeElementHitSelection
+        let center = Selection.Candidate(point: CGPoint(x: 209, y: 435), source: .center)
+        enum Trial: CaseIterable {
+            case delayed, obscured, changedAgain, disputed, expired, otherProvider, accepted, unavailable, expiredDuringConfirmation
+        }
+        for trial in Trial.allCases {
+            let exact = trial == .accepted
+            let rejected = Selection.Selection(
+                candidate: center, observation: Selection.Observation(
+                    evidence: .result(.success, relation: exact ? .target : .otherControl),
+                    hit: exact ? "grip" : "panel", foreground: true),
+                basis: exact ? .exactHit : .rejected)
+            var time = 0.0, reads = 0, qualifications = 0, confirmations = 0
+            let result = NativeChromiumHitRefresh<String>.refreshRejectedDrag(
+                rejected, target: "grip", until: trial == .expired ? 0 : 0.15, same: ==, now: { time },
+                qualifies: { qualifications += 1; return trial != .otherProvider }, read: { point in
+                    XCTAssertEqual(point, center.point)
+                    reads += 1
+                    time += 0.0004
+                    switch trial {
+                    case .obscured: return "panel"
+                    case .disputed: return reads % 2 == 0 ? "grip" : "panel"
+                    case .unavailable: return nil
+                    default: return reads < 3 ? "panel" : "grip"
+                    }
+                }, confirm: { candidate in
+                    XCTAssertEqual(candidate, center)
+                    confirmations += 1
+                    if trial == .expiredDuringConfirmation { time = 0.2 }
+                    let original = trial != .changedAgain
+                    return .init(evidence: .result(.success, relation: original ? .target : .otherControl),
+                                 hit: original ? "grip" : "panel", foreground: true)
+                })
+            let accepted = trial == .delayed || exact
+            XCTAssertEqual(result.basis, accepted ? .exactHit : .rejected, "\(trial)")
+            XCTAssertEqual(result.observation.hit, accepted ? "grip" : "panel", "\(trial)")
+            XCTAssertEqual(qualifications, exact || trial == .expired ? 0 : 1, "\(trial)")
+            XCTAssertEqual(confirmations, [.delayed, .changedAgain, .expiredDuringConfirmation].contains(trial) ? 1 : 0, "\(trial)")
+            if exact || trial == .expired || trial == .otherProvider { XCTAssertEqual(reads, 0) }
+            XCTAssertLessThanOrEqual(reads, 48)
+        }
+    }
+
     @MainActor func testSlowRendererCanCompleteOnlyTheOriginalBufferedDoubleClick() async throws {
         let frame = CGRect(x: 12, y: 15, width: 120, height: 54)
         let point = CGPoint(x: frame.midX, y: frame.midY)

@@ -128,6 +128,26 @@ fn carries_value(node: &ProjectionNode) -> bool {
         || (role(node) == "cell" && truth(node, "name"))
 }
 
+impl ProjectionNode {
+    // Editable describes the group itself, even when it contains other controls.
+    // Focus alone can belong to a wrapper. Check original children before pruning.
+    fn unnamed_input(&self) -> bool {
+        if role(self) != "group" || !truth(self, "_factBacked")
+            || truth(self, "name") || truth(self, "description")
+        {
+            return false;
+        }
+        let Some(caps) = capabilities(self) else { return false };
+        let allowed = |name| caps.get(name).and_then(Value::as_str) != Some("unavailable");
+        truth(self, "editable") && (allowed("typeText") || allowed("replaceText"))
+            || self.native_children.is_empty() && (cap(self, "focus") || truth(self, "focusable") && allowed("focus"))
+    }
+
+    pub(crate) fn input_only_content(&self) -> Result<bool> {
+        Ok(self.unnamed_input() && !has_display_value(self) && !independent(self, false)?)
+    }
+}
+
 fn independent(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
     let role = role(node);
     let fact_backed = truth(node, "_factBacked");
@@ -179,6 +199,7 @@ fn layout(node: &ProjectionNode, ignore_preserve_group: bool, ignore_focus: bool
         && !truth(node, "description")
         && !has_display_value(node)
         && !independent(node, ignore_preserve_group)?
+        && !node.unnamed_input()
         && !truth(node, "pressable")
         && !truth(node, "selectable")
         && !explicit_false(node, "enabled")
@@ -254,6 +275,11 @@ pub(super) fn display_boundaries(
         || truth(node, "shortcut")
         || truth(node, "submenu");
     let state = focused == Some(node.id)
+        // A partial or conflicting report replaces the ordinary flag. Its
+        // owner still has state to display even when the caption repeats.
+        || node.fields.iter().any(|(name, _)| matches!(name.as_str(),
+            "selectionReport" | "enabledReport" | "toggleReport" | "focusReport" | "busyReport" | "expansionReport"
+        ))
         || ["focused", "selected", "focusable", "offscreen", "busy", "modal"]
             .iter().any(|name| node.field(name).and_then(Value::as_bool) == Some(true))
         || ["enabled", "visible", "showing"].iter().any(|name| explicit_false(node, name))
@@ -397,6 +423,7 @@ impl Projection {
             && !truth(node, "valueExpected")
             && !protected_content(node)?
             && !truth(node, "incompleteLabelRelation")
+            && node.field("itemStatus") == target.field("itemStatus")
             && !capabilities(node).and_then(Value::as_map).is_some_and(|caps| {
                 caps.iter().any(|(_, value)| value.as_str() == Some("available"))
             })
@@ -582,7 +609,7 @@ impl Projection {
         Ok(None)
     }
 
-    fn complete_caption<'a>(
+    pub(super) fn complete_caption<'a>(
         &self, node: &'a ProjectionNode, name: &str, evidence: &CompressionEvidence,
     ) -> Option<&'a str> {
         let (_, presented) = node.provenance.iter().find(|(key, _)| key == name)?;
@@ -606,6 +633,26 @@ impl Projection {
             }
         }
         Some(text)
+    }
+
+    /// A matching title on a passive wrapper describes its control. Retain
+    /// both sources so layout can share just the title, if they stay together.
+    pub(crate) fn wrapper_title(
+        &self, wrapper: &ProjectionNode, control: &ProjectionNode, evidence: &CompressionEvidence,
+    ) -> bool {
+        if role(wrapper) != "group" || !truth(wrapper, "_factBacked")
+            || control.parent != Some(wrapper.id) || wrapper.scope != control.scope
+            || !same_blocking(wrapper, control)
+            || !matches!(super::field(&wrapper.native_fields, "actions").and_then(Value::as_seq), Some([]))
+            || !matches!(display_boundaries(wrapper, evidence, self.options.focused, true), Ok(0))
+            || ["linkedLabel", "titleRef", "labelTargets", "incompleteLabelRelation"].iter().any(|key| truth(wrapper, key))
+            || evidence.contested_sources.contains(&control.id) || evidence.incomplete_content.contains(&control.id)
+            || evidence.complete_children.get(&wrapper.id).map(Vec::as_slice) != Some(&[control.id])
+        {
+            return false;
+        }
+        self.complete_caption(wrapper, "name", evidence)
+            .is_some_and(|title| self.complete_caption(control, "name", evidence) == Some(title))
     }
 
     fn covered_caption(
@@ -686,7 +733,9 @@ impl Projection {
             current = *following;
         }
         let named = ["name", "description"].iter().any(|key| !empty_content(node.field(key)));
-        if named && !self.covered_caption(node, child, evidence, geometry) {
+        if named && (!self.covered_caption(node, child, evidence, geometry)
+            || ordinary_control(child) && self.wrapper_title(node, child, evidence))
+        {
             return Ok(None);
         }
         let child = child.id;

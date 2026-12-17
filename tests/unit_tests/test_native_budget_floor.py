@@ -4,22 +4,23 @@
 """Slow hosts: refuse a doomed native call and accept `visual` at desktop scope."""
 
 import asyncio
-import importlib
 import inspect
+import runpy
 
 import pytest
 
 from computer_use.client.computer import Computer
 from computer_use.native import lifecycle as lifecycle_module
-from computer_use.native.lifecycle import CallLifecycle
 
 
-def _reload(monkeypatch, floor=None):
+def _configured_lifecycle(monkeypatch, floor=None):
     if floor is None:
         monkeypatch.delenv("COMPUTER_USE_MIN_CALL_MS", raising=False)
     else:
         monkeypatch.setenv("COMPUTER_USE_MIN_CALL_MS", str(floor))
-    return importlib.reload(lifecycle_module)
+    # A global reload changes NativeClaimDeadline's identity for consumers
+    # that already imported it. Run the environment probe in its own namespace.
+    return runpy.run_path(lifecycle_module.__file__)
 
 
 class PortStub:
@@ -38,27 +39,22 @@ class PortStub:
 
 
 def test_call_below_floor_is_refused_without_retiring(monkeypatch):
-    _reload(monkeypatch, 1500)
-    try:
+    lifecycle = _configured_lifecycle(monkeypatch, 1500)
 
-        async def scenario():
-            calls = CallLifecycle(PortStub())
-            # Reloading the module rebinds the exception class, so resolve it here.
-            deadline_error = lifecycle_module.NativeClaimDeadline
-            with pytest.raises(deadline_error) as caught:
-                with calls.claim(400) as remaining:
-                    remaining()
-            return calls, str(caught.value)
+    async def scenario():
+        calls = lifecycle["CallLifecycle"](PortStub())
+        with pytest.raises(lifecycle["NativeClaimDeadline"]) as caught:
+            with calls.claim(400) as remaining:
+                remaining()
+        return calls, str(caught.value)
 
-        calls, message = asyncio.run(scenario())
-        assert "floor" in message
-        assert calls.retired is False
-    finally:
-        _reload(monkeypatch)
+    calls, message = asyncio.run(scenario())
+    assert "floor" in message
+    assert calls.retired is False
 
 
 def test_floor_is_off_by_default(monkeypatch):
-    assert _reload(monkeypatch).MIN_CALL_MS == 0
+    assert _configured_lifecycle(monkeypatch)["MIN_CALL_MS"] == 0
 
 
 def test_desktop_read_accepts_visual_for_parity():

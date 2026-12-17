@@ -46,6 +46,48 @@ final class SyntheticTitleActivationTests: XCTestCase {
         }
     }
 
+    func testExplicitFocusDoesNotBorrowAndReturnTheDocumentBeforeSelectingIt() async throws {
+        let target = BackgroundTarget(.current)
+        let window = WindowGeometry.WindowMapping(
+            id: 91, pid: target.application.processIdentifier, frame: .zero, title: nil, width: 0, height: 0)
+        for kind: NativeKeyboardIntent.Kind in [.focus, .insert, .replace, .paste, .key] {
+            var path = [String]()
+            let temporary = NativeKeyboardUnit.needsTemporaryKeyWindow(
+                kind, addressed: true, foreground: true, active: true
+            ) {
+                XCTAssertEqual(kind, .focus)
+                return true
+            }
+            let request = NativeFocusRequest(
+                target: target, window: window, element: nil, needsKeyWindow: temporary, check: {},
+                onPreparation: { _ in }, onCleanupUnknown: {})
+            _ = try await NativeFocusPipeline.run(request, observeOutcome: false, stages: .init(
+                begin: { _ in }, applicationContext: { _ in path.append("context") },
+                sample: { _ in .init(foreground: true, reportedActive: true, focusedWindow: 90, prepared: false) },
+                notify: { _ in XCTFail("already active") },
+                selectWindow: { _ in path.append("select B") },
+                settle: { _ in path.append("settle") },
+                confirm: { _ in path.append("confirm") },
+                finishPreparation: { _ in
+                    guard path.contains("select B") else { return false }
+                    path.append("return A")
+                    return true
+                }))
+            XCTAssertEqual(path, kind == .focus ? ["context", "confirm"]
+                : ["context", "select B", "settle", "return A", "confirm"])
+        }
+        for (addressed, foreground, active): (Bool, Bool, Bool?) in [
+            (false, true, true), (true, false, true), (true, true, false), (true, true, nil)
+        ] {
+            XCTAssertTrue(NativeKeyboardUnit.needsTemporaryKeyWindow(
+                .focus, addressed: addressed, foreground: foreground, active: active
+            ) { XCTFail("no local document lookup"); return true })
+        }
+        XCTAssertTrue(NativeKeyboardUnit.needsTemporaryKeyWindow(
+            .focus, addressed: true, foreground: true, active: true
+        ) { false })
+    }
+
     func testActiveWindowCommandCanPrepareItsDocumentDespiteMatchingWindowAndReceipt() async throws {
         let target = BackgroundTarget(.current)
         let window = WindowGeometry.WindowMapping(
@@ -83,6 +125,73 @@ final class SyntheticTitleActivationTests: XCTestCase {
         XCTAssertNil(sibling([original, exposed, target]))
         XCTAssertNil(sibling([original, peer]))
         XCTAssertNil(sibling(nil))
+    }
+
+    func testOptionalActivityChecksBeforeSamplingAndBeforeEffectOrReturn() async throws {
+        for active in [false, true] {
+            var trace = [String]()
+            let outcome = try await NativeApplicationContextUnit.prepare(
+                pid: 42, sample: {
+                    trace.append("sample")
+                    return .init(foregroundPID: 7, reportedActive: active || trace.contains("post"))
+                }, alreadyPosted: { false },
+                make: { trace.append("make"); return CGEvent(source: nil) },
+                post: { _ in trace.append("post") },
+                check: { trace.append("check") }, onPreparation: { _ in }, onNativePreparation: { _ in }, wait: {})
+            XCTAssertEqual(outcome, active ? .skipped : .activityObserved)
+            XCTAssertEqual(trace, active
+                ? ["check", "sample", "check"]
+                : ["check", "sample", "make", "check", "post", "sample", "check"])
+        }
+    }
+
+    func testOptionalActivityUsesProcessCheckBetweenValidatedEntryAndProviderSample() async throws {
+        for active in [false, true] {
+            var trace = [String]()
+            func scope() { trace.append("scope") }
+            scope() // The instance adapter validates the selected scope before entering the restoration context.
+            let outcome = try await NativeApplicationContextUnit.prepare(
+                pid: 42, sample: {
+                    trace.append("sample")
+                    return .init(foregroundPID: 7, reportedActive: active || trace.contains("post"))
+                }, alreadyPosted: { false }, make: { CGEvent(source: nil) }, post: { _ in trace.append("post") },
+                check: scope, checkObservation: { trace.append("process") }, onPreparation: { _ in },
+                onNativePreparation: { _ in }, wait: {})
+            XCTAssertEqual(outcome, active ? .skipped : .activityObserved)
+            XCTAssertEqual(trace, active
+                ? ["scope", "process", "sample", "scope"]
+                : ["scope", "process", "sample", "scope", "post", "process", "sample", "process", "scope"])
+        }
+        do {
+            _ = try await NativeApplicationContextUnit.prepare(
+                pid: 42, sample: { XCTFail("The process ended"); return .init() }, alreadyPosted: { false },
+                make: { nil }, post: { _ in XCTFail("No notification") }, check: {},
+                checkObservation: { throw CancellationError() }, onPreparation: { _ in }, onNativePreparation: { _ in },
+                wait: {})
+            XCTFail("Cancellation must survive the first sample")
+        } catch is CancellationError {}
+    }
+
+    func testOptionalActivityKeepsLiveChecksForANewModalAndInterruption() async throws {
+        for mode in ["active", "inactive", "cancelled"] {
+            var sampled = false
+            do {
+                _ = try await NativeApplicationContextUnit.prepare(
+                    pid: 42, sample: {
+                        sampled = true
+                        return .init(foregroundPID: 7, reportedActive: mode == "active")
+                    }, alreadyPosted: { false }, make: { CGEvent(source: nil) },
+                    post: { _ in XCTFail("new blocker must precede posting") },
+                    check: {
+                        guard sampled else { return }
+                        if mode == "cancelled" { throw CancellationError() }
+                        throw DriverError("New sheet.", code: .blockedByModal)
+                    }, onPreparation: { _ in XCTFail("no preparation started") },
+                    onNativePreparation: { _ in XCTFail("no event sent") }, wait: {})
+                XCTFail("expected cancellation or new sheet")
+            } catch is CancellationError { XCTAssertEqual(mode, "cancelled") }
+            catch let error as DriverError { XCTAssertEqual(error.code, .blockedByModal) }
+        }
     }
 
     func testUnknownOrActiveApplicationDoesNotReorderACommandWindow() async throws {
@@ -363,6 +472,95 @@ final class SyntheticTitleActivationTests: XCTestCase {
                 XCTFail("No prepared key context should be confirmed on a different main window")
             } catch is NativePreparationUnavailable {}
             XCTAssertEqual(samples, mainID == sibling ? 4 : 1)
+        }
+    }
+
+    func testDirectNumericReplacementCanDiscoverBeforeTheFirstWindowCheck() throws {
+        let window = AXUIElementCreateApplication(901), field = AXUIElementCreateApplication(902)
+        let unit = NativeKeyboardUnit(
+            application: .current, window: window, element: field, originalAddressedElement: true)
+        let edit = try NativeKeyboardIntent(
+            unit: "prepare_receiver", kind: "replace", parameters: ["text": "LakeP"], foreground: false)
+        func first(_ selection: NativeReplacementUnit.Selection, on target: NativeKeyboardUnit) -> Bool {
+            target.canDiscoverReceiverFirst(edit, replacement: selection, windowKey: false)
+        }
+        XCTAssertTrue(first(.range, on: unit))
+        XCTAssertTrue(first(.selectedArea, on: unit))
+        for other in [NativeReplacementUnit.Selection.markers, .selectAll, .shortcut] {
+            XCTAssertFalse(first(other, on: unit))
+        }
+        let related = NativeKeyboardUnit(application: .current, window: window, element: field)
+        XCTAssertFalse(first(.range, on: related))
+        var forwarded = unit
+        forwarded.receiverRelation = .init(editor: field, related: window, selection: .containedFocus(node: "child"))
+        XCTAssertFalse(first(.range, on: forwarded))
+        let root = NativeKeyboardUnit(
+            application: .current, window: window, element: window, originalAddressedElement: true)
+        XCTAssertFalse(first(.range, on: root))
+        let key = try NativeKeyboardIntent(
+            unit: "prepare_receiver", kind: "key", parameters: ["key": "a"], foreground: false)
+        let command = NativeKeyboardUnit(application: .current, window: window, element: nil, windowCommandScope: true)
+        XCTAssertTrue(command.canDiscoverReceiverFirst(key, replacement: nil, windowKey: true))
+        XCTAssertFalse(unit.canDiscoverReceiverFirst(key, replacement: nil, windowKey: false))
+    }
+
+    func testWindowKeyPlanningSamplesActivityOnceAndStillChecksEffectsAndRestoration() async throws {
+        let target = BackgroundTarget(.current)
+        let window = WindowGeometry.WindowMapping(
+            id: 9008, pid: target.application.processIdentifier, frame: .zero, title: nil, width: 0, height: 0)
+        for scenario in ["plain", "blocked", "restored", "no-context", "command", "report"] {
+            var samples: [String] = []
+            var blocked = false
+            let request = NativeFocusRequest(
+                target: target, window: window, element: nil, needsKeyWindow: true, check: {
+                    if blocked { throw DriverError("new modal", code: .blockedByModal) }
+                }, onPreparation: { _ in }, onCleanupUnknown: {},
+                preparesApplicationActivity: scenario != "no-context", preparesWindowCommand: scenario == "command")
+            let state = NativeFocusSnapshot(
+                foreground: false, reportedActive: scenario != "blocked", focusedWindow: window.id, prepared: true)
+            let stages = NativeFocusStages(
+                begin: { _ in },
+                applicationContext: { request in
+                    try request.check()
+                    samples.append("activity")
+                },
+                sample: { request in
+                    try request.check()
+                    samples.append("full")
+                    blocked = scenario == "blocked"
+                    return state
+                },
+                notify: { request in
+                    try request.check()
+                    XCTFail("A new sheet must block the notification")
+                },
+                selectWindow: { _ in XCTFail("The original window was already selected") },
+                settle: { _ in XCTFail("No action to settle") },
+                confirm: { request in
+                    try request.check()
+                    samples.append("confirm")
+                },
+                finishPreparation: { _ in scenario == "restored" },
+                sampleAfterApplicationContext: { _ in
+                    samples.append("state")
+                    blocked = scenario == "blocked"
+                    return state
+                })
+            do {
+                _ = try await NativeFocusPipeline.run(request, observeOutcome: scenario == "report", stages: stages)
+                XCTAssertNotEqual(scenario, "blocked")
+            } catch {
+                XCTAssertEqual(scenario, "blocked")
+                XCTAssertEqual((error as? DriverError)?.code, .blockedByModal)
+            }
+            switch scenario {
+            case "blocked": XCTAssertEqual(samples, ["activity", "state"])
+            case "restored": XCTAssertEqual(samples, ["activity", "state", "full", "confirm"])
+            case "no-context": XCTAssertEqual(samples, ["full", "confirm"])
+            case "command": XCTAssertEqual(samples, ["activity", "full", "confirm"])
+            case "report": XCTAssertEqual(samples, ["activity", "state", "confirm", "full"])
+            default: XCTAssertEqual(samples, ["activity", "state", "confirm"])
+            }
         }
     }
 

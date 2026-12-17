@@ -67,7 +67,7 @@ def test_native_read_keeps_one_opaque_capture_through_admission_and_delivery(nat
             return snapshot.numbered.prepare(checkpoint=budget.remaining)
 
     native = asyncio.run(render())
-    assert native.render(False).text() == "0 window Settings, Secondary Actions: <unavailable>"
+    assert native.render(False).text() == "0 window Settings, Action list: incomplete"
     details = native.render(True).details()
     assert 'Native read issues {"session":"session","observation":"capture"}' in details
     assert "0 actions: not_read: Action catalogue was not read" in details

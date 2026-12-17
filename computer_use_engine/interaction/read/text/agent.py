@@ -56,7 +56,9 @@ class AgentTextReadPipeline:
             value, position = continuation.value, continuation.position
             source = continuation.source or source
         else:
-            _, fresh = await AgentElementReadPipeline(self.controller).collect(ui, snapshot, max_nodes=1)
+            _, fresh = await AgentElementReadPipeline(self.controller).collect(
+                ui, snapshot, max_nodes=1, text_page=True
+            )
             captured = fresh.get("text")
             source = fresh.get("source", {})
             if captured is None:

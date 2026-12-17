@@ -174,6 +174,9 @@ pub(crate) struct GeometricPlan {
     pub(crate) relations: Vec<Relation>,
     pub(crate) reading_edges: Vec<(NodeId, NodeId)>,
     caption_relations: Vec<usize>,
+    // Missing queries do not contradict membership. A present None means
+    // an explicit empty answer or incompatible confirmed answers.
+    reported_tables: HashMap<NodeId, Option<NodeId>>,
     pub(crate) parent_reports: HashMap<NodeId, ParentReport>,
     reading_scopes: HashMap<NodeId, evidence::ReadingScope>,
     inline_captions: HashSet<NodeId>,
@@ -193,7 +196,7 @@ impl GeometricPlan {
         compound::compose(&mut plan, context)?;
         composition::classify_units(&mut plan, context)?;
         units::compose_control_units(&mut plan, context)?;
-        units::expand_transparent_frontier(&mut plan, context)?;
+        let expanded = units::expand_transparent_frontier(&mut plan, context)?;
         patterns::apply_patterns(&mut plan, context)?;
         let alignment = regions::alignments(&plan, context);
         composition::group_heading_sections(&mut plan, context, &alignment)?;
@@ -212,6 +215,7 @@ impl GeometricPlan {
         terminal::plan_record_members(&mut plan, context)?;
         templates::select_templates(&mut plan, context);
         columns::plan_columns(&mut plan, context)?;
+        units::restore_tree_branches(&mut plan, context, expanded);
         validation::finish(plan, context)
     }
 
@@ -230,6 +234,7 @@ impl GeometricPlan {
             relations: Vec::new(),
             reading_edges: Vec::new(),
             caption_relations: Vec::new(),
+            reported_tables: HashMap::new(),
             parent_reports: HashMap::new(),
             reading_scopes: HashMap::new(),
             directions: evidence::directions(context),
@@ -352,6 +357,7 @@ impl GeometricPlan {
     fn set_relations(&mut self, relations: Vec<Relation>) {
         self.reading_edges.clear();
         self.caption_relations.clear();
+        self.reported_tables.clear();
         self.relations.clear();
         for relation in relations {
             if matches!(relation.kind.as_str(), "flows_to" | "flows_from") {
@@ -365,8 +371,21 @@ impl GeometricPlan {
                 }
                 continue;
             }
-            if matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes") {
+            // An empty report still informs label resolution, but it cannot
+            // link two layout blocks. Keep it out of the per-scope scan only.
+            if !relation.targets.is_empty()
+                && matches!(relation.kind.as_str(), "labelled_by" | "labels" | "described_by" | "describes")
+            {
                 self.caption_relations.push(self.relations.len());
+            }
+            if relation.kind == "table" && relation.confirmed && relation.complete {
+                let table = match relation.targets.as_slice() {
+                    [owner] => Some(*owner),
+                    _ => None,
+                };
+                self.reported_tables.entry(relation.source)
+                    .and_modify(|existing| { if *existing != table { *existing = None; } })
+                    .or_insert(table);
             }
             self.relations.push(relation);
         }
@@ -402,6 +421,17 @@ impl GeometricPlan {
 
     pub(crate) fn same_region(&self, references: &[NodeId]) -> bool {
         regions::RegionRun::default().extend(&self.regions, references)
+    }
+
+    /// Keep each run inside every enclosing partition. Two neighbours can
+    /// agree individually while an unassigned item bridges conflicting panes.
+    pub(crate) fn region_runs<'a>(&'a self, refs: &'a [NodeId]) -> impl Iterator<Item = &'a [NodeId]> {
+        let mut run = regions::RegionRun::default();
+        refs.chunk_by(move |&left, &right| {
+            let together = run.extend(&self.regions, &[left, right]);
+            if !together { run.clear(); }
+            together
+        })
     }
 
     pub(crate) fn same_scope(&self, refs: &[NodeId], context: &GeometricContext<'_>) -> bool {

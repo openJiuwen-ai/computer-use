@@ -29,12 +29,14 @@ import ApplicationServices
         case .receiverContext(let receiverContract):
             return try BuildNativeReceiverRoutePass.run(context, receiverContract: receiverContract)
         case .pointerFocus(let target): return try BuildNativePointerFocusRoutePass.run(context, target: target)
+        case .documentText(let expected): return try NativeDocumentTextEdit.route(context, expected: expected)
         case .selectedText(let editContract):
             return try BuildNativeSelectedTextRoutePass.run(context, editContract: editContract)
         case .scroll: return try BuildNativeScrollRoutePass.run(context)
         case .keyboard(let expected, let replacement, let textPolicy):
             return try BuildNativeKeyboardRoutePass.run(
                 context, expected: expected, replacement: replacement, textPolicy: textPolicy)
+        case .windowPointKey: return try NativeWindowPointKey.route(context)
         case .presentedMenuKey(let proof):
             return try NativePresentedMenuKey.route(context, proof: proof)
         case .applicationCommand(let command):

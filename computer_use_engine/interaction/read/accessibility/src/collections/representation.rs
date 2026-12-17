@@ -10,7 +10,7 @@ use crate::render::atoms::{Format, Placement};
 use std::collections::{HashMap, HashSet};
 
 // Unknown action catalogues and independent capabilities keep their own target.
-fn passive_target(source: &Source<'_>, id: NodeId) -> bool {
+pub(super) fn passive_target(source: &Source<'_>, id: NodeId) -> bool {
     let (Some(atom), Some(node), Some(native)) = (source.atom(id), source.node(id), source.native_node(id)) else {
         return false;
     };

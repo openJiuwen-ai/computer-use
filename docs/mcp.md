@@ -124,6 +124,7 @@ with Computer() as computer:
 明确现场查询。
 
 macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名查找同名实例的窗口。
+显示名无匹配时，也可以按准确的应用包名称定位唯一运行实例，例如使用 `TextEdit` 查找本地化显示名的文本编辑应用。
 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
 macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。
@@ -143,8 +144,28 @@ p = computer.point((120, 80))         # 取自已收到的桌面截图。
 computer.click(target=p)
 ```
 
+估计截图落点时，先在一次工具调用中预览截图点。
+
+```python
+p = app.point((120, 80), window=ref)
+p.preview()
+```
+
+MCP 自动返回选点附近的 3 倍局部放大图，准星标出所选位置。横纵刻度直接给出选点时收到的截图坐标。
+若需修正，把刻度读数传给同一窗口的 `app.point()` 并再次预览。
+看准后在下一次工具调用中执行 `app.click(at=p)`。同轮提前点击会返回预览及尚未派发的提示。
+桌面截图点使用相同的 `p.preview()`，看准后执行 `computer.click(target=p)`。
+在普通 Python 中，`png = p.preview()` 同步返回 PNG 数据，供调用方展示。
+预览只读取点所绑定的截图。若之后又读取了窗口，已有的 `p` 保留原图映射，新建的点使用新交付的截图。
+
 macOS 的 App 单左键坐标点击精确命中已展开菜单的可选项时，可以使用该项的 Press。
 需要实际鼠标事件时用 `app.click(at=p, force_pointer=True)`。
+
+若 macOS 画布根据指针所在区域解释快捷键，先查看已交付的窗口截图，再用
+`app.press_key("Tab", at=p, window=ref)`。也可以把同一张截图上的坐标传给 `at`。
+SDK 先向原窗口发送移动事件，再向该窗口当前的本地接收者发键。它不会点击、请求激活或移动系统指针。
+移动事件可能改变悬停状态。若接收者随后变化，回执会保留已执行的准备，检查界面后再决定下一步。
+业务效果以写后观察为准。普通键和 Command 组合键使用 `app.press_key(key, window=ref)`。
 
 **前台与全局输入。** macOS 的 `app.read()` 直接观察运行中的应用，旧参数 `allow_foreground=True`
 在此平台已弃用。若应用正在运行且没有窗口，使用 `app.reopen()` 在后台请求打开窗口；
@@ -155,12 +176,122 @@ macOS 的单位是屏幕 point，副屏可以有负坐标。若位置取自 SDK 
 macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` 或元素，按需将原窗口置前并在同一次调用中点击。桌面截图点直接点击该屏幕位置。
 全局按键进入系统当前键盘焦点。Linux 的全局输入按桌面能力提供，粘贴可用对象的 `paste()`。会话的 `Computer(allow_global_input=False)` 会限制全局输入。
 
+#### 多步操作与延迟结果
+
+一次 `computer_use` 请求可以执行整段同步 Python。仅减少请求往返时，直接依次调用各个方法即可。
+同一窗口内的独立输入还可以用 `app.batch()` 共享最后一次自动观察。可以提前绑定控件，
+也可以在块内用 `app.element(21, window=win).click()` 直接操作已有编号。
+编号仍指向同一窗口的原对象且无需查询窗口归属时，取回它不会单独触发上一笔的观察。
+按名称或路径查找、跨窗操作和显式读取会先完成待执行的观察。
+只有适合合并读取的文本插入、替换和单次左击会推迟读取。
+输入、按键释放和必要的焦点清理按原顺序完成，需要当场观察才能清理的步骤仍会读取。
+
+`app.type_text(text, window=win)` 使用当前接收者，选择接收者前会先做完上一步等待的观察。
+若输入实际发往指定的根窗口，可与下一次已绑定的同窗独立编辑或点击共享读取。
+省略窗口或输入发往附窗时，仍单独读取。
+
+假设当前表单中，12 是目的地，17 是加急选项，21 是保存按钮。变量 `first` 是提供这些编号的
+`app.read(window=win)` 返回值。用户要求填写、加急和保存，且填写不会重建控件或改变加急选项。
+
+```python
+dest, express, save = (app.element(ref, window=win) for ref in (12, 17, 21))
+initial = express.state_in(first).toggle
+if initial not in ("on", "off"):
+    raise ValueError("加急选项状态不明确，需要再观察")
+with app.batch() as group:
+    dest.type_text("Lake", replace=True)
+    if initial == "off":
+        express.click()
+    save.click()
+last = group.last_result
+print(last.observation_status)
+```
+
+`element.state_in(observation)` 从该次观察保留的无障碍记录取得状态，不派发命令，也不要求解析显示文本。
+`toggle` 可为 `"on"`、`"off"` 或 `"mixed"`，`expansion` 可为 `"expanded"`、`"collapsed"`、`"partial"` 或
+`"leaf"`。`selected`、`enabled`、`focused` 和 `busy` 是布尔值。字段没有报告或同一对象在该次采集中的
+报告相互矛盾时，该字段为 `None`。缺少原对象时抛出 `ComputerUseError`。视觉区域仅支持指针操作。
+已有观察不会随输入更新。若状态可能改变，先 `current = express.read()`，再检查 `express.state_in(current)`。
+只有在业务含义明确时才切换，不能把未知、混合或仅有的标题文字当成未勾选。
+
+控件的启用状态和动作列表分别读取。`Action list: incomplete` 表示这次没有读全该编号的动作，
+同一行已列出的命令仍有依据。带 `[elements …]` 的声明只涉及所列编号。窗口和其中的按钮可能各自有不同的报告。
+需要按启用状态决定下一步时，检查 `button.state_in(observation).enabled`，区分 `True`、`False` 和 `None`。
+即使报告已启用，执行结果仍要看操作回执和实际观察。
+
+每次调用返回当时的结果。推迟读取的结果保留 `observation_status="not_requested"`。
+在块内访问 `group.last_result` 会先完成待执行的观察，块结束后再访问可复用最近结果。
+若没有参与操作，值为 `None`。切换窗口、显式查询或读取时保留必要的观察边界。
+如果填写后加急状态可能改变，应在该处读取并判断。打开菜单、确认框或新窗口后也应按新观察选择下一步。
+任意 Python 计算或 `print` 都不能替代主动读取。操作不会自动回滚。
+脚本结束或关闭所属 Computer 时，SDK 会先完成仍待执行的观察。取消时不再启动补读。
+即使生成器暂停在批次内，下一次脚本执行也不会接管该批次。保存下来的 `group.last_result` 只反映原批次的结果。
+
+**等待新结果时只读。** 优先查看最后一步的实际观察。若已有同一任务的新凭证，无需追加查询。
+例如，窗口 `win` 内的 21 是保存按钮，32 是订单状态区。本例中应用只在本次订单写入成功后，
+才会在该区域给出包含唯一单号的完整提示。先核对旧状态，再决定是否需要提交。
+
+```python
+save, status = (app.element(i, window=win) for i in (21, 32))
+expected = "Saved cargo #7314."
+before = status.read().text
+if expected in before:
+    print("已有同一单号的凭证，先核对订单")
+else:
+    result = save.click()
+    current = status.read(until_text=expected, timeout_ms=1800).text
+    print("看到本单凭证" if expected in current else "尚未确认", result.status)
+```
+
+`until_text` 在原控件本次子树正文中查找非空的字面文本，区分大小写，不支持正则或续页游标。
+这是子串匹配。`Saved #1` 会命中旧提示 `Saved #19`。若界面固定在单号后显示句点，连同句点一起匹配
+`Saved #1.`，并核对文字来自本次订单的状态区。帮助文字、旧记录和其他编号可能包含同一片段。
+长正文可能仅显示片段。没有看到匹配时，可用 `observation.read_details(element=ref)` 查看这次采集的详情，
+或从 `element.read_text()` 开始读取当前文本，沿返回的 `page.next` 用 `element.read_text(cursor=page.next)` 取后续页。
+等候时，SDK 会尽量保留目标分支中包含该字面值的片段。观察可另列关联对象，它们的独立分支不参与等待。
+确认时核对编号、字段和完整文字。自动生成的角色、字段标签和省略提示也属于显示正文，不能单独证明任务完成。
+未采集或已截断的部分仍未知。
+有等待条件时默认预算为 2000 毫秒。`timeout_ms` 可设为 1 到 30000 的整数，范围刷新和多次采集共享预算。
+未给等待条件时只读一次。等待只交付末次有效观察，仍须检查它是否包含所需的新事实。
+超时可能仍看到原值，读取、失效或取消错误仍会传出。独立查询不会改写保存回执。
+有些应用在保存后会换掉提示文字控件。如果树中有独立且稳定的状态区，先绑定这个区域，
+等它的子项出现新凭证。区域本身失效时，重新读原窗口并核对新对象。原编号仍指向原对象。
+如果应用没有可区分的新凭证，保留未确认状态。脚本异常或连接中断后，先查
+[执行进度和已交付的观察](design/execution-progress.md)，再决定是否需要读取原目标。
+用户主动中止后立即停止操作。
+
+#### 客户端超时与取消
+
+参考客户端在脚本请求超时或调用任务取消时，尽力通过原连接向原请求发送 MCP 取消通知。
+它无需等到下一次调用才通知服务端，也不会自动重放脚本。通知没有停止确认，已经派发的输入可能仍会生效。
+接入其他客户端时，请确认其是否会发送 `notifications/cancelled`，只停止本地等待可能让脚本继续执行。
+
+保留原连接时，可直接读取 `computer-use://execution/progress`，查询不会清空会话。
+如需继续任务，参考客户端会在下一次普通调用前尝试重置被中断的执行。
+重置会清空 Python 变量和旧句柄。上次的可用回执放在 `interrupted_progress`，本次进度放在
+`execution_progress`。即使上次脚本最终报错，也应先核对已派发的步骤。
+
+若下一次调用也丢失回复，客户端会把已找回的回执留到下一次实际返回。最近一条见
+`interrupted_progress`，更早的见 `earlier_interrupted_progress`，按执行顺序排列。直接调用
+`computer_use_reset` 也能取回对应的中断记录。客户端最多暂存 16 条，超过时
+`omitted_interruptions` 给出省略条数及其中已记录的派发和确认数量。每份记录都只描述各自的脚本。
+重置和恢复回复不会把原观察块的序号指向新回复。
+
+每条连接在内存中保留当前执行和最近 16 条终态，每条最多保留最后 8 步和 8 份回执。
+累计数仍包含更早收到的记录。断开后，新连接不能取回这些记录。进度摘要不包含原截图或完整观察。
+如果模型历史中的树已被裁剪，而任务仍需要当前完整状态，请重新取得应用和窗口，按同一范围调用
+`app.read(window=ref, full=True)`。默认重读可能只返回变化或 `Tree: unchanged`。
+
 #### 拖动与视觉反馈
 
 `app.begin_drag(start, window=ref, timeout=30)` 与 `computer.begin_drag(start, timeout=30)`
 同步返回同一种 `DragGesture`。前者将输入定向按下时绑定的原应用、原窗口，后者使用系统全局鼠标。
 macOS、Windows、Linux X11 驱动提供这两条分段输入路线；Linux Wayland 尚不支持。
 调用依据驱动能力，不支持的驱动会明确拒绝。窗口路线不会自动变成全局输入。
+
+同一窗口图片上的起点和终点已知时，优先一次调用 `app.drag(start, end, window=ref)`。
+需要观察中间状态再决定如何移动时，使用分段手势。macOS 应用可能在显式松开前结束拖放，
+即使 SDK 状态仍为 `holding`，也要核对目标区域。
 
 通过通用 `computer_use` 执行 SDK 代码即可。先读取窗口，让模型收到图片；下面的 `app`、`ref`
 来自该次读取，示例坐标须替换为实际图片中的点。在下一次调用中按住并移动一次：
@@ -216,8 +347,8 @@ App 的 `holding` 不代表系统全局左键位已改变；原接收者消失�
 调用方应先核对已完成动作，避免重复输入。不支持新状态能力的旧驱动会明确报错，不会按本地计时伪造状态。
 普通 `begin_drag()`、`status()`、`release()` 不会额外触发截图，释放动作的回执仍照常交付。
 
-`app.drag(start, end, window=ref)` 继续提供窗口定向的一次性拖动。在 macOS 上，轮询系统鼠标按键状态的控件
-可能收到定向拖动事件，却读到左键已松开；窗口在前台也可能如此。`App.begin_drag()` 也保留这个兼容边界。
+在 macOS 上，轮询系统鼠标按键状态的控件收到定向拖动事件时仍可能读到左键已松开。
+即使窗口在前台，一次性拖动和分段手势也都有此限制。
 应核对控件实际位置或数值；需要全局输入时由调用方明确选择，App 拖动不会自动切换路线。
 
 完整签名见 [SDK API](../computer_use_engine/__init__.pyi)。只安装 SDK 可用 `uv sync --no-dev`。

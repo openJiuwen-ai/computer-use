@@ -53,7 +53,7 @@ import ApplicationServices
             var found: CFTypeRef?
             guard AXUIElementCopyParameterizedAttributeValue(doc, "AXUIElementsForSearchPredicate" as CFString,
                       query as NSDictionary, &found) == .success else { return nil }
-            return found as? [AXUIElement]
+            return AXAccess.completeElements(found)
         }, focused: { AXAccess.read($0, kAXFocusedAttribute).value as? Bool == true })
         return field.flatMap(proof)
     }

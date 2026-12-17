@@ -13,6 +13,45 @@ extension NativePointerRecipient.Queries {
 }
 
 final class NativePointerRecipientTests: XCTestCase {
+    @MainActor func testHeldDragValidatesEachLiveProcessAndOneWindowPerEvent() throws {
+        func owner(_ pid: pid_t, since: UInt64 = 1) -> NativeProcessIdentity {
+            .init(pid: pid, parent: 1, seconds: since, microseconds: 0, executable: "/owner")
+        }
+        let host = owner(101)
+        for receiver in [host, owner(202)] {
+            let original = WindowGeometry.WindowMapping(
+                id: 21, pid: receiver.pid, frame: CGRect(x: 10, y: 20, width: 280, height: 180),
+                title: nil, width: 560, height: 360)
+            var calls = [pid_t](), windows = 0
+            var moved = original.frame, pid = receiver.pid
+            var replaced: pid_t?
+            func readWindow(_ id: CGWindowID) -> [String: Any] {
+                XCTAssertEqual(id, original.id)
+                windows += 1
+                return [kCGWindowNumber as String: id, kCGWindowOwnerPID as String: pid,
+                        kCGWindowBounds as String: moved.dictionaryRepresentation]
+            }
+            @MainActor func sample() throws -> WindowGeometry.WindowMapping {
+                try NativeAppDragUnit.validateReceiver(original, hostProcess: host, receiverProcess: receiver,
+                    readProcess: { calls.append($0); return owner($0, since: replaced == $0 ? 2 : 1) },
+                    readWindow: readWindow)
+            }
+            let expected = host == receiver ? [host.pid] : [host.pid, receiver.pid]
+            XCTAssertEqual(try sample().frame, original.frame)
+            moved.origin.x += 20
+            XCTAssertEqual(try sample().frame, moved)
+            XCTAssertEqual(calls, expected + expected)
+            XCTAssertEqual(windows, 2)
+            for process in expected {
+                replaced = process
+                XCTAssertThrowsError(try sample()) { XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget) }
+            }
+            replaced = nil
+            pid = 303
+            XCTAssertThrowsError(try sample()) { XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget) }
+        }
+    }
+
     @MainActor private func serviceReads(
         linked: @escaping () -> AXUIElement?, declared: @escaping () -> [AXUIElement] = { [] },
         frame: @escaping (AXUIElement) -> CGRect?
@@ -153,6 +192,54 @@ final class NativePointerRecipientTests: XCTestCase {
         query.serviceReads = serviceReads(linked: { nil }, frame: { _ in nil })
         XCTAssertThrowsError(try NativePointerRecipient.resolve(
             host, nativeWindow: nil, element: leaf, at: point, using: query, singleLeftClick: true))
+    }
+
+    @MainActor func testTranslatedImageClickKeepsItsOriginalLocalControlOrForwardingWindow() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 220, height: 110)
+        let host = WindowGeometry.WindowMapping(id: 11, pid: 101, frame: bounds, title: nil, width: 220, height: 110)
+        let moved = WindowGeometry.WindowMapping(id: host.id, pid: host.pid, frame: bounds.offsetBy(dx: 96, dy: 0),
+            title: nil, width: host.width, height: host.height)
+        let window = AXUIElementCreateApplication(host.pid), local = AXUIElementCreateApplication(102)
+        let web = AXUIElementCreateApplication(303), service = AXUIElementCreateApplication(202)
+        let point = CGPoint(x: 42, y: 35), translated = CGPoint(x: 138, y: 35)
+        var hit: AXUIElement? = local, belongs = true
+        var q = NativePointerRecipient.Queries()
+        q.hit = { _, _ in hit }
+        q.actualPID = { CFEqual($0, service) ? 202 : CFEqual($0, web) ? 303 : host.pid }
+        q.role = { _ in kAXButtonRole }
+        q.belongs = { node, _, _ in !CFEqual(node, local) || belongs }
+        q.webArea = { node, _, _ in CFEqual(node, web) ? web : nil }
+        q.process = { .init(pid: $0, parent: 1, seconds: 1, microseconds: 0, executable: "/fixture") }
+        q.endpoint = { .init(element: $0, pid: 202, kind: .prohibitedApplication) }
+        q.windowID = { CFEqual($0, service) ? 22 : 11 }
+        q.mapping = { .init(id: $0, pid: 202, frame: moved.frame) }
+        q.serviceReads = { deadline in
+            var reads = NativeHostedPointerContent.Reads(deadline: deadline)
+            reads.timeout = { _, _ in .success }
+            return reads
+        }
+        func initial() throws -> NativePointerRecipient {
+            try .resolve(host, nativeWindow: window, element: nil, at: point, using: q, singleLeftClick: true)
+        }
+        func recheck(_ prior: NativePointerRecipient) throws -> CGWindowID {
+            let refreshed = try prior.recheckCapturedPosition(host: moved, nativeWindow: window,
+                point: translated, kind: .click, windowHit: { XCTFail(); return .init(windowServer: .noWindow, accessibility: nil) },
+                using: q, singleLeftClick: true)
+            return try refreshed.validate(host: moved, pressPoint: translated, using: q).id
+        }
+        let button = try initial()
+        XCTAssertEqual(try recheck(button), host.id)
+        hit = web
+        let forwarded = try initial()
+        hit = nil
+        let coarse = try initial()
+        hit = service
+        for prior in [button, forwarded] {
+            XCTAssertThrowsError(try recheck(prior)) { XCTAssertEqual(($0 as? ClassifiedFailure)?.code, .inputUnavailable) }
+        }
+        XCTAssertEqual(try recheck(coarse), 22, "An initially missing hit still permits a more precise hosted endpoint")
+        belongs = false
+        XCTAssertEqual(try recheck(button), 22, "A sibling window's unrelated hit cannot lock this host's receiver")
     }
 
     @MainActor func testCoarseWindowHitRefinesOnlyInsideOriginalHostForSingleLeftClick() throws {

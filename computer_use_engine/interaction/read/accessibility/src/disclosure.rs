@@ -49,6 +49,7 @@ pub(crate) struct CapturedTextField {
     pub(crate) reference: String,
     pub(crate) attribute: String,
     pub(crate) native_field: String,
+    pub(crate) partial: bool,
     pub(crate) value: String,
     pub(crate) native_token: String,
     pub(crate) capture: [String; 3],
@@ -136,8 +137,11 @@ fn content_path(path: &[Value], text: &Value) -> bool {
 
 fn covers_reported_text(native: &Value, path: &[Value], value: &str) -> bool {
     let Some(text) = native.get("text") else { return true };
+    !content_path(path, text) || covers_character_count(text, value)
+}
+
+pub(crate) fn covers_character_count(text: &Value, value: &str) -> bool {
     let Some(count) = text.get("character_count").filter(|item| !matches!(item, Value::Null)) else { return true };
-    if !content_path(path, text) { return true; }
     let count = count.as_i64().and_then(|count| usize::try_from(count).ok());
     match text.get("unit").and_then(Value::as_str) {
         Some("unicode_codepoint") => count == Some(value.chars().count()),
@@ -182,14 +186,30 @@ fn editing_ranges(
     value: &str,
     offsets: &[usize],
     projected: &super::projection::ProjectionNode,
+    record: &Value,
+    issues: &[&[Value]],
 ) -> Option<Vec<(usize, usize)>> {
     let semantic = projected.field("selectionRange").and_then(|item| item.get("length"))
         .is_some_and(|item| !matches!(item, Value::Null | Value::Int(0) | Value::Bool(false)));
     let selected = has_value(projected.field("selectedText"));
-    let Some(text) = native.get("text") else { return (!semantic && !selected).then(Vec::new) };
+    let Some(text) = native.get("text") else {
+        return (!semantic && !selected && !editing_issues(issues, false)).then(Vec::new);
+    };
     let caret = text.get("caret").filter(|item| !matches!(item, Value::Null));
     let selections = text.get("selections").and_then(Value::as_seq).unwrap_or_default();
-    if selections.is_empty() && caret.is_none() {
+    // A provider can explicitly report a collapsed, empty selection on an
+    // unfocused editor without exposing positions or a caret API. There is no
+    // reported anchor to preserve. A real endpoint or a disputed report wins.
+    let unanchored = native.get("states").and_then(|state| state.get("focused")) == Some(&Value::Bool(false))
+        && projected.field("focusReport").is_none()
+        && caret.is_none() && selections.iter().all(|span| flag(span.get("collapsed"))
+            && span.get("text").and_then(Value::as_str) == Some("")
+            && span.get("start").is_none() && span.get("end").is_none());
+    let no_caret = unanchored && record.get("fieldStatus").and_then(|fields| fields.get("text.caret"))
+        .and_then(|status| status.get("state")).and_then(Value::as_str)
+        .is_some_and(|state| matches!(state, "unsupported" | "absent" | "not_read"));
+    if editing_issues(issues, no_caret) { return None; }
+    if unanchored || selections.is_empty() && caret.is_none() {
         return (!has_value(text.get("caret_active")) && !has_value(text.get("selected_text")) && !semantic && !selected)
             .then(Vec::new);
     }
@@ -222,8 +242,7 @@ fn editing_ranges(
         if let Some(captured) = span.get("text").filter(|value| !matches!(value, Value::Null)) {
             if captured.as_str() != Some(&value[offsets[start]..offsets[end]]) { return None; }
         }
-        let left = start.saturating_sub(80);
-        let right = chars.min(end.saturating_add(80));
+        let (left, right) = context_range(start, end, chars);
         if left < right { ranges.push((left, right)); }
     }
     Some(ranges)
@@ -233,20 +252,57 @@ fn overlap(left: &[Value], right: &[Value]) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn editing_issues(issues: &[&[Value]]) -> bool {
+fn editing_issues(issues: &[&[Value]], no_caret: bool) -> bool {
     issues.iter().any(|path| {
+        if no_caret && matches!(path, [Value::Text(group), Value::Text(field)] if group == "text" && field == "caret") {
+            return false;
+        }
         path.is_empty()
             || path.first().and_then(Value::as_str) == Some("text")
                 && (path.len() == 1 || path.get(1).and_then(Value::as_str).is_some_and(|name| EDITING_PATHS.contains(&name)))
     })
 }
 
-fn excerpt(source: CapturedTextField, offsets: &[usize], policy: DisclosurePolicy) -> Option<TextExcerpt> {
+fn context_range(start: usize, end: usize, chars: usize) -> (usize, usize) {
+    (start.saturating_sub(80), chars.min(end.saturating_add(80)))
+}
+
+fn literal_range(
+    value: &str, offsets: &[usize], policy: DisclosurePolicy, literal: &str,
+) -> Option<(usize, usize)> {
+    let chars = offsets.len() - 1;
+    let byte = value.find(literal)?;
+    let start = offsets.binary_search(&byte).ok()?;
+    let end = offsets.binary_search(&(byte + literal.len())).ok()?;
+    // The extra context is bounded by the same head and tail allowance
+    // as the ordinary excerpt. Never expand an oversized search string.
+    if end <= policy.head_characters || end - start > policy.head_characters
+        || value[offsets[chars - policy.tail_characters]..].contains(literal)
+    {
+        return None;
+    }
+    Some(context_range(start, end, chars))
+}
+
+fn excerpt(
+    source: CapturedTextField, offsets: &[usize], policy: DisclosurePolicy, until_text: Option<&str>,
+) -> Option<TextExcerpt> {
     let chars = offsets.len() - 1;
     if chars < policy.minimum_characters || chars <= policy.head_characters.saturating_add(policy.tail_characters) {
         return None;
     }
+    let extra = until_text.and_then(|literal| literal_range(&source.value, offsets, policy, literal));
+    let choose = |context| choose_fragments(&source, offsets, policy, context);
+    let (fragments, shown, saved) = extra.and_then(|span| choose(Some(span))).or_else(|| choose(None))?;
+    Some(TextExcerpt { source, fragments, total: chars, shown, estimated_saved_units: saved })
+}
+
+fn choose_fragments(
+    source: &CapturedTextField, offsets: &[usize], policy: DisclosurePolicy, context: Option<(usize, usize)>,
+) -> Option<(Vec<TextFragment>, usize, usize)> {
+    let chars = offsets.len() - 1;
     let mut spans = source.required_ranges.clone();
+    if let Some(range) = context { spans.push(range); }
     if policy.head_characters != 0 { spans.push((0, policy.head_characters)); }
     if policy.tail_characters != 0 { spans.push((chars - policy.tail_characters, chars)); }
     spans.sort_unstable();
@@ -275,7 +331,12 @@ fn excerpt(source: CapturedTextField, offsets: &[usize], policy: DisclosurePolic
     {
         return None;
     }
-    Some(TextExcerpt { source, fragments, total: chars, shown, estimated_saved_units: saved })
+    Some((fragments, shown, saved))
+}
+
+#[cfg(test)]
+thread_local! {
+    static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn plan(
@@ -283,7 +344,7 @@ pub(crate) fn plan(
     projection: &Projection,
     provenance: &Value,
     tokens: &[String],
-    enabled: bool,
+    mut until_text: Option<&str>,
     policy: DisclosurePolicy,
 ) -> Result<DisclosurePlan, DisclosureError> {
     if !matches!(policy.minimum_saved_fraction, fraction if fraction > 0.0 && fraction <= 1.0)
@@ -292,10 +353,20 @@ pub(crate) fn plan(
         return Err(DisclosureError::InvalidPolicy);
     }
     let mut plan = DisclosurePlan::default();
-    if !enabled || tokens.len() != tokens.iter().collect::<HashSet<_>>().len() { return Ok(plan); }
+    if tokens.len() != tokens.iter().collect::<HashSet<_>>().len() { return Ok(plan); }
     let capture = ["backend", "session", "id"].map(|key| snapshot.observation.get(key).and_then(Value::as_str));
     let [Some(backend), Some(session), Some(capture_id)] = capture else { return Err(DisclosureError::MissingCapture) };
     let native_nodes = snapshot.observation.get("nodes").ok_or(DisclosureError::MissingCapture)?;
+    // No UTF-8 field shorter in bytes than the character threshold can
+    // produce an excerpt. Skip its source lookup and ancestor walk, and
+    // avoid building the evidence indexes if the entire view is short.
+    let mut visible = projection.visible_order().map_err(|_| DisclosureError::InvalidProjection)?;
+    visible.retain(|&id| projection.node(id).is_some_and(|node| node.fields.iter().any(|(key, value)| {
+        value.as_str().is_some_and(|s| s.len() >= policy.minimum_characters) && TEXT_FIELDS.contains(&key.as_str())
+    })));
+    if visible.is_empty() { return Ok(plan); }
+    #[cfg(test)]
+    INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
     let records: HashMap<_, _> = snapshot.facts.get("nodes").and_then(Value::as_seq).into_iter().flatten()
         .filter_map(|record| record.get("node").and_then(Value::as_str).map(|token| (token, record))).collect();
     let mut fields: HashMap<&str, Vec<(&str, &Value)>> = HashMap::new();
@@ -313,6 +384,12 @@ pub(crate) fn plan(
             || matches!(relation.get("property").and_then(Value::as_str),
                 Some("labelled_by" | "label_for" | "described_by" | "description_for" | "error"))
         {
+            // An unsupported or empty relation is not a reported label binding.
+            if relation.get("targets").and_then(Value::as_seq).is_some_and(<[_]>::is_empty)
+                && matches!(relation.get("state").and_then(Value::as_str), Some("complete" | "absent" | "unsupported"))
+            {
+                continue;
+            }
             labels.extend(relation.get("source").and_then(Value::as_str));
             labels.extend(relation.get("targets").and_then(Value::as_seq).into_iter().flatten().filter_map(Value::as_str));
         }
@@ -323,7 +400,6 @@ pub(crate) fn plan(
             else { continue };
         if head == "nodes" { issues.entry(token).or_default().push(tail); }
     }
-    let visible = projection.visible_order().map_err(|_| DisclosureError::InvalidProjection)?;
     for id in &visible {
         let Some(projected) = projection.node(*id) else { continue };
         let reference = &projected.reference;
@@ -351,39 +427,48 @@ pub(crate) fn plan(
             if value.len() < policy.minimum_characters { continue; }
             let offsets = offsets(value);
             if offsets.len() - 1 < policy.minimum_characters { continue; }
+            let partial = editing && projected.field("_partialTextValues").and_then(|items| items.get(attribute)).is_some();
             let matches = fields.get(reference.as_str()).into_iter().flatten().filter_map(|(key, normalized)| {
                 let get_text = |name: &str| normalized.get(name).and_then(Value::as_str);
                 if get_text("representation") != Some("field") || get_text("field") != Some(attribute)
                     || get_text("node") != Some(token) || get_text("normalized") != Some(value)
-                    || !record.get("requestedFields").and_then(Value::as_seq).is_some_and(|keys|
-                        keys.iter().any(|item| item.as_str() == Some(*key)))
+                    || record.get("fieldPaths").and_then(|paths| paths.get(key)).is_none()
                     || record.get("values").and_then(|items| items.get(key)).and_then(Value::as_str) != Some(value)
                     || record.get("fieldStatus").and_then(|items| items.get(key)).is_some_and(|status|
-                        status.get("state").and_then(Value::as_str) != Some("complete"))
+                        status.get("state").and_then(Value::as_str) != Some(if partial { "partial" } else { "complete" }))
                 {
                     return None;
                 }
                 let path = normalized.get("path").and_then(Value::as_seq)?;
                 (!path.is_empty() && native_value(native, path).and_then(Value::as_str) == Some(value)
-                    && covers_reported_text(native, path, value) && !owned_issues.iter().any(|issue| overlap(issue, path)))
+                    // A qualified prefix is an exact capture of that prefix alone.
+                    // Any other overlapping issue still blocks an excerpt.
+                    && covers_reported_text(native, path, value)
+                    && !owned_issues.iter().any(|issue| overlap(issue, path) && !(partial && *issue == path)))
                     .then_some((*key, path))
             });
             let mut matches = matches.take(2);
             let Some((key, path)) = matches.next() else { continue };
             if matches.next().is_some() { continue; }
             let required_ranges = if editing {
-                if editing_issues(owned_issues) { continue; }
-                let Some(ranges) = editing_ranges(native, path, value, &offsets, projected) else { continue };
+                let Some(ranges) = editing_ranges(native, path, value, &offsets, projected, record, owned_issues)
+                    else { continue };
                 ranges
             } else {
                 Vec::new()
             };
             let source = CapturedTextField {
-                reference: reference.clone(), attribute: attribute.to_owned(), native_field: key.to_owned(),
+                reference: reference.clone(), attribute: attribute.to_owned(), native_field: key.to_owned(), partial,
                 value: value.to_owned(), native_token: token.to_owned(), capture: [backend, session, capture_id].map(str::to_owned),
                 required_ranges,
             };
-            if let Some(excerpt) = excerpt(source, &offsets, policy) { plan.add(*id, excerpt)?; }
+            if let Some(excerpt) = excerpt(source, &offsets, policy, until_text) {
+                // Retain one matching fragment. Only the delivered text decides whether to stop.
+                if until_text.is_some_and(|literal| excerpt.fragments.iter().any(|part| part.text.contains(literal))) {
+                    until_text = None;
+                }
+                plan.add(*id, excerpt)?;
+            }
         }
     }
     Ok(plan)
@@ -412,7 +497,7 @@ mod tests {
                 ("node", text("native")), ("observed", Value::Bool(true)),
                 ("values", value_map(&[("name", text(&content))])),
                 ("actions", value_map(&[("state", text("complete"))])),
-                ("requestedFields", Value::Seq(vec![text("name")])),
+                ("fieldPaths", value_map(&[("name", Value::Seq(vec![text("name")]))])),
             ])]))]),
             metadata: Value::Null,
             query: Value::Null,
@@ -429,7 +514,13 @@ mod tests {
             ])),
         ])]))]);
         let tokens = ["native".to_owned()];
-        let allowed = plan(&capture, &projection, &provenance, &tokens, true, DisclosurePolicy::default()).unwrap();
+        let short = DisclosurePolicy { minimum_characters: content.len() + 1, ..Default::default() };
+        INDEX_BUILDS.set(0);
+        assert_eq!(plan(&capture, &projection, &provenance, &tokens, None, short).unwrap().entries().count(), 0);
+        assert_eq!(INDEX_BUILDS.get(), 0);
+
+        let allowed = plan(&capture, &projection, &provenance, &tokens, None, DisclosurePolicy::default()).unwrap();
+        assert_eq!(INDEX_BUILDS.get(), 1);
         let excerpt = allowed.get(NodeId(0), "name").unwrap();
         assert_eq!(excerpt.source.native_token, "native");
         assert_eq!(excerpt.source.native_field, "name");
@@ -437,7 +528,7 @@ mod tests {
         observation.push(("issues".to_owned(), Value::Seq(vec![value_map(&[("path", Value::Seq(vec![
             text("nodes"), text("native"), text("name"),
         ]))])])));
-        let protected = plan(&capture, &projection, &provenance, &tokens, true, DisclosurePolicy::default()).unwrap();
+        let protected = plan(&capture, &projection, &provenance, &tokens, None, DisclosurePolicy::default()).unwrap();
         assert!(protected.get(NodeId(0), "name").is_none());
     }
 
@@ -448,9 +539,9 @@ mod tests {
         let source = CapturedTextField {
             reference: "4".into(), attribute: "value".into(), native_field: "control_value.value".into(),
             native_token: "source".into(), capture: ["macos".into(), "session".into(), "capture".into()],
-            value, required_ranges: vec![(1281, 1441)],
+            value, partial: false, required_ranges: vec![(1281, 1441)],
         };
-        let excerpt = excerpt(source, &offsets, DisclosurePolicy::default()).unwrap();
+        let excerpt = excerpt(source, &offsets, DisclosurePolicy::default(), None).unwrap();
         assert_eq!(excerpt.total, 3200);
         assert_eq!(excerpt.shown, 640);
         assert_eq!(excerpt.fragments[1].start, 1281);

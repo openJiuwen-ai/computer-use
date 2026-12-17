@@ -161,7 +161,7 @@ import ApplicationServices
         beforeAction: @escaping @MainActor () throws -> Void = {},
         onNativePreparation: @escaping @MainActor (NativePreparationEffect) -> Void = { _ in },
         observeOutcome: Bool = false, preparesApplicationActivity: Bool = true, preparesWindowCommand: Bool = false,
-        coldCommand: NativeChromiumColdCommand? = nil
+        coldCommand: NativeChromiumColdCommand? = nil, planUsingApplicationState: Bool = false
     ) async throws -> NativeFocusOutcome {
         let request = NativeFocusRequest(
             target: target, window: window, element: nativeWindow, needsKeyWindow: needsKeyWindow, check: beforeAction,
@@ -191,7 +191,8 @@ import ApplicationServices
                 settle: { _ in try await Task.sleep(for: .milliseconds(30)) }, confirm: ConfirmFocusPreparationPass.run,
                 prepareColdCommand: { try await coldCommand?.prepare($0) ?? false },
                 restoreCommandResponder: NativeChromiumDocumentFocus.restoreCommandResponder,
-                finishPreparation: { _ in try await NativeForegroundRestorationScope.current?.finish() ?? false })
+                finishPreparation: { _ in try await NativeForegroundRestorationScope.current?.finish() ?? false },
+                sampleAfterApplicationContext: planUsingApplicationState ? SampleFocusStatePass.applicationState : nil)
           )
         }
     }
@@ -205,7 +206,14 @@ import ApplicationServices
         let preparedDocument = try await request.preparesWindowCommand && request.preparesApplicationActivity
             ? stages.prepareColdCommand(request) : false
         if request.preparesApplicationActivity && !preparedDocument { try await stages.applicationContext(request) }
-        let state = try stages.sample(request)
+        // The optional context checked this window on exit. The planning read
+        // needs the application only. Notifications, selection, any later
+        // post-restoration sample and confirmation keep the live window check.
+        let state: NativeFocusSnapshot
+        if request.preparesApplicationActivity, !request.preparesWindowCommand,
+            let sample = stages.sampleAfterApplicationContext
+        { state = try sample(request) }
+        else { state = try stages.sample(request) }
         if !preparedDocument {
             let plan = PlanFocusPreparationPass.run(state, window: request.window.id, needsKeyWindow: request.needsKeyWindow)
             if plan.notify { try stages.notify(request) }

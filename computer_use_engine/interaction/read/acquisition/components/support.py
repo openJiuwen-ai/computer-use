@@ -10,8 +10,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.protocol.session import NativeCaptureAccessUnavailable
+from computer_use.session.capture_options import window_visual_text
 
 if TYPE_CHECKING:
     from typing import Awaitable, Callable
@@ -35,6 +37,30 @@ class ObservationGap:
     code: str
     detail: str
     capture_access_unavailable: bool = False
+
+
+def require_observation_session(port: NativePort, session: str | None, generation: tuple[int, str] | None) -> None:
+    """A successful finish reply can be followed by EOF before its reader resumes."""
+    current = port.connection.session_identity
+    if (generation is not None and current != generation) or (
+        session is not None and (current is None or current[1] != session)
+    ):
+        raise local_failure(
+            "The native session changed or ended before this observation could be delivered.",
+            "stale_target",
+            "observation",
+        )
+
+
+def catalogue_options(port: NativePort, combined: bool) -> dict[str, bool]:
+    """Overlap metadata only when this same native operation will collect both tree and pixels."""
+    if (
+        combined and "nativeWindowCaptureCatalogueV1" in port.capabilities
+        and "nativeCapture" in port.capabilities and port.platform == "macos"
+        and "nativeReadIsolation" not in port.capabilities
+    ):
+        return {"window_capture_catalogue": True}
+    return {}
 
 
 def observation_gap(component: str, error: ComputerUseError) -> ObservationGap:
@@ -87,6 +113,9 @@ async def collect_component(
     """
     generation = port.connection.session_identity
     try:
+        if name == "image":
+            with window_visual_text(captured_tree):
+                return await collect(), None
         return await collect(), None
     except TimeoutError as error:
         # A missed observation component is local when its native generation

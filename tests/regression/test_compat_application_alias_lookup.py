@@ -203,19 +203,17 @@ def test_old_menu_element_keeps_its_frozen_window_after_another_menu_observation
 
 
 def explicit_subtree(controller, owner, snapshot):
-    from unittest.mock import patch
-
     from computer_use.interaction.read.element.agent import AgentElementReadPipeline
 
+    # Only substitute the provider. Keep reference selection, retained
+    # bindings and publication on the public subtree path.
+    tree = captured_snapshot(snapshot["binding"], scope=snapshot["scope_kind"])
+    controller.reader.reader.read = AsyncMock(return_value=tree)
     pipeline = AgentElementReadPipeline(controller)
-    tree = SimpleNamespace(roots=("node",), refs={"1": "node"})
-    pipeline.collect = AsyncMock(return_value=(tree, snapshot))
-    pipeline.preparation = SimpleNamespace(run=lambda _request: None)
-    with patch("computer_use.interaction.read.element.agent.tree_document", return_value="Explicit source details"):
-        return asyncio.run(pipeline.run(owner, snapshot, None))
+    return asyncio.run(pipeline.run(owner, snapshot, None))
 
 
-def test_explicit_child_element_read_updates_app_alias_from_its_snapshot():
+def test_explicit_child_element_read_updates_app_alias_from_its_snapshot(native_read):
     from computer_use.session.observation_data import observation_data
 
     controller, app = setup(surface("a"), surface("b"), surface("child"))
@@ -247,7 +245,7 @@ def test_explicit_child_element_read_updates_app_alias_from_its_snapshot():
         set_observation_handler(None)
 
 
-def test_explicit_element_read_keeps_fixed_window_and_original_menu_context():
+def test_explicit_element_read_keeps_fixed_window_and_original_menu_context(native_read):
     controller, app = setup()
     fixed = window_scope(controller, app, ref(app, "a"))
     root = fixed._window_identity

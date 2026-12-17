@@ -28,7 +28,7 @@ import ApplicationServices
         ].filter { !$0.isEmpty }
     }
 
-    struct WindowMapping {
+    struct WindowMapping: Equatable {
         let id: CGWindowID
         let pid: pid_t
         let frame: CGRect
@@ -55,7 +55,8 @@ import ApplicationServices
     static func hint(_ element: AXUIElement) -> WindowSelection.Hint? { hint(element, onWindowsRead: nil) }
 
     static func hint(
-        _ element: AXUIElement, onWindowsRead: NativeWindowsReadObserver?, queryTiming: NativeWindowQueryTiming? = nil
+        _ element: AXUIElement, onWindowsRead: NativeWindowsReadObserver?, queryTiming: NativeWindowQueryTiming? = nil,
+        roles: NativeWindowRoleSamples = .init()
     ) -> WindowSelection.Hint? {
         func attribute(_ key: String) -> CFTypeRef? {
             var value: CFTypeRef?
@@ -65,6 +66,9 @@ import ApplicationServices
             queryTiming?.status(status, phase: "getter.hint", property: key, root: element)
             if key == kAXRoleAttribute, status == .success { queryTiming?.root(element, role: value as? String) }
             return status == .success ? value : nil
+        }
+        func readRole() -> String? {
+            roles.read(element) { attribute(kAXRoleAttribute) as? String }
         }
         var origin = CGPoint.zero, size = CGSize.zero
         let title = attribute(kAXTitleAttribute) as? String ?? ""
@@ -78,8 +82,8 @@ import ApplicationServices
         // example an inline editor). Its AX frame describes content, not window
         // pixels. Declared roots and popovers may use WindowServer geometry only
         // with an exact native ID; arbitrary controls retain their AX bounds.
-        if let id, ![kAXWindowRole, kAXSheetRole].contains(attribute(kAXRoleAttribute) as? String ?? ""),
-            (attribute(kAXRoleAttribute) as? String == "AXPopover"
+        if let id, ![kAXWindowRole, kAXSheetRole].contains(readRole() ?? ""),
+            (readRole() == "AXPopover"
                 || isDeclaredWindowRoot(element, onWindowsRead: onWindowsRead, queryTiming: queryTiming)), let info = WindowServerInfo.window(id)
         {
             var pid: pid_t = 0
@@ -102,6 +106,12 @@ import ApplicationServices
         return title.isEmpty && id == nil ? nil : WindowSelection.Hint(frame: nil, title: title, id: id)
     }
 
+    /// Keep only genuine AX proxies inside the original range. An invalid
+    /// child never becomes an AX getter argument or enlarges the search.
+    static func relatedElements(_ raw: CFTypeRef?, limit: Int = .max) -> [AXUIElement] {
+        AXAccess.typedElements(raw, limit: limit).elements
+    }
+
     static func isDeclaredWindowRoot(
         _ element: AXUIElement, onWindowsRead: NativeWindowsReadObserver? = nil,
         queryTiming: NativeWindowQueryTiming? = nil
@@ -114,7 +124,7 @@ import ApplicationServices
             AXAccess.read(root, kAXWindowsAttribute)
         }
         onWindowsRead?(pid, root, read)
-        return (read.value as? [AXUIElement])?.contains(where: { CFEqual($0, element) }) == true
+        return relatedElements(read.value).contains(where: { CFEqual($0, element) })
     }
 
     /// A logical interaction scope is an AX subtree, not a WindowServer ID.
@@ -162,7 +172,7 @@ import ApplicationServices
     /// window containment, capture and modal boundaries. Never match by pixels.
     static func presentedWindow(
         _ element: AXUIElement, pid: pid_t, onWindowsRead: NativeWindowsReadObserver? = nil,
-        queryTiming: NativeWindowQueryTiming? = nil
+        queryTiming: NativeWindowQueryTiming? = nil, roles: NativeWindowRoleSamples = .init()
     ) -> AXUIElement
     {
         func queryRead(_ node: AXUIElement, _ key: String) -> AXRead<CFTypeRef> {
@@ -170,8 +180,11 @@ import ApplicationServices
                 AXAccess.read(node, key)
             }
         }
+        func readRole(_ node: AXUIElement) -> String? {
+            roles.read(node) { queryRead(node, kAXRoleAttribute).value as? String }
+        }
         guard let service = BackgroundEvents.accessibilityProcessID(element), service != pid,
-            let role = queryRead(element, kAXRoleAttribute).value as? String,
+            let role = readRole(element),
             [kAXWindowRole, kAXSheetRole].contains(role)
         else { return element }
         var presenter: pid_t = 0
@@ -187,7 +200,8 @@ import ApplicationServices
                 AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &raw)
             }
             queryTiming?.status(rangeStatus, phase: "getter.presentedWindow.range", property: kAXChildrenAttribute)
-            guard rangeStatus == .success, let result = raw as? [AXUIElement], result.count == count
+            guard rangeStatus == .success, let raw,
+                let result = AXAccess.completeElements(raw), result.count == count
             else { return nil }
             return result
         }
@@ -195,7 +209,7 @@ import ApplicationServices
         AXUIElementSetMessagingTimeout(root, 0.1)
         let read = queryRead(root, kAXWindowsAttribute)
         onWindowsRead?(pid, root, read)
-        var pending = read.value as? [AXUIElement] ?? []
+        var pending = relatedElements(read.value)
         for key in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
             if let raw = queryRead(root, key).value, CFGetTypeID(raw) == AXUIElementGetTypeID() {
                 pending.append(unsafeDowncast(raw, to: AXUIElement.self))
@@ -209,7 +223,7 @@ import ApplicationServices
             guard !seen.contains(where: { CFEqual($0, candidate) }) else { continue }
             seen.append(candidate)
             AXUIElementSetMessagingTimeout(candidate, 0.05)
-            let candidateRole = queryRead(candidate, kAXRoleAttribute).value as? String
+            let candidateRole = readRole(candidate)
             guard [kAXWindowRole, kAXSheetRole].contains(candidateRole ?? "") else { continue }
             if candidateRole == role, BackgroundEvents.accessibilityProcessID(candidate) == pid,
                 let id = BackgroundEvents.nativeWindowID(candidate), let info = WindowServerInfo.window(id),
@@ -218,9 +232,9 @@ import ApplicationServices
                 candidates.append(candidate)
             }
             pending +=
-                (queryRead(candidate, "AXSheets").value as? [AXUIElement] ?? [])
+                relatedElements(queryRead(candidate, "AXSheets").value)
                 + (children(candidate) ?? []).filter {
-                    [kAXWindowRole, kAXSheetRole].contains(queryRead($0, kAXRoleAttribute).value as? String ?? "")
+                    [kAXWindowRole, kAXSheetRole].contains(readRole($0) ?? "")
                 }
         }
         // Incomplete candidate enumeration cannot establish uniqueness.
@@ -249,15 +263,47 @@ import ApplicationServices
             topLevel: { link($0, kAXTopLevelUIElementAttribute) })
     }
 
+    /// Only group relations after the leaf has supplied its own owner.
+    /// This traversal still visits every ancestor and handles a newly linked
+    /// sheet before its document. A failed group cannot suppress single reads.
+    @MainActor struct MembershipLinks {
+        private var supported = true
+        private static let keys = [kAXTopLevelUIElementAttribute, kAXWindowAttribute, kAXParentAttribute]
+
+        mutating func sample(
+            _ node: AXUIElement, selected: AXUIElement?, linked: [AXUIElement], timing: NativeWindowQueryTiming? = nil,
+            batch: (AXUIElement, [String]) -> (AXError, CFArray?) = AXAttributeReader.API().batch
+        ) -> [String: AXUIElement] {
+            guard supported, let selected, linked.count == 1, CFEqual(linked[0], selected) else { return [:] }
+            let (status, raw) = NativeWindowQueryTiming.measure(timing, "getter.owningWindow.links") {
+                batch(node, Self.keys)
+            }
+            timing?.status(status, phase: "getter.owningWindow.links")
+            guard status == .success, let slots = raw as? [AnyObject], slots.count == Self.keys.count else {
+                supported = false
+                return [:]
+            }
+            var result = [String: AXUIElement]()
+            for (key, slot) in zip(Self.keys, slots) where CFGetTypeID(slot) == AXUIElementGetTypeID() {
+                result[key] = unsafeDowncast(slot, to: AXUIElement.self)
+            }
+            // Fewer than two typed links cannot save a round trip.
+            supported = result.count >= 2
+            return result
+        }
+    }
+
     /// Resolve native containment without borrowing screenshot identity or the
     /// application's current keyboard window. Sheets precede their owner document.
     static func owningWindow(
         _ element: AXUIElement, pid: pid_t, within observed: WindowMapping? = nil, in selected: AXUIElement? = nil,
-        onWindowsRead: NativeWindowsReadObserver? = nil, queryTiming: NativeWindowQueryTiming? = nil
+        onWindowsRead: NativeWindowsReadObserver? = nil, queryTiming: NativeWindowQueryTiming? = nil,
+        roles: NativeWindowRoleSamples = .init()
     ) -> AXUIElement? {
         let metric = RequestDiagnostics.metrics?.start(.windowMembership)
         defer { metric?.end() }
-        if let selected, AXAccess.read(selected, kAXRoleAttribute).value as? String == "AXPopover",
+        if let selected,
+            roles.read(selected, { AXAccess.read(selected, kAXRoleAttribute).value as? String }) == "AXPopover",
             contains(element, in: selected)
         {
             return selected
@@ -271,37 +317,46 @@ import ApplicationServices
             if key == kAXWindowsAttribute { onWindowsRead?(pid, element, .result(status, raw)) }
             return status == .success ? raw : nil
         }
-        func native(_ element: AXUIElement, _ key: String) -> AXUIElement? {
-            guard let raw = value(element, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        func native(_ element: AXUIElement, _ key: String, _ sampled: [String: AXUIElement] = [:]) -> AXUIElement? {
+            guard let raw = sampled[key] as CFTypeRef? ?? value(element, key), CFGetTypeID(raw) == AXUIElementGetTypeID()
+            else { return nil }
             let result = unsafeDowncast(raw, to: AXUIElement.self)
             var owner: pid_t = 0
             return AXUIElementGetPid(result, &owner) == .success && owner == pid ? result : nil
         }
+        func readRole(_ node: AXUIElement) -> String? {
+            roles.read(node) { value(node, kAXRoleAttribute) as? String }
+        }
+        func presented(_ node: AXUIElement) -> AXUIElement {
+            presentedWindow(node, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming, roles: roles)
+        }
         var declaredRoots: [AXUIElement]?
         func isWindow(_ element: AXUIElement) -> Bool {
-            if [kAXWindowRole, kAXSheetRole].contains(value(element, kAXRoleAttribute) as? String ?? "") { return true }
+            if [kAXWindowRole, kAXSheetRole].contains(readRole(element) ?? "") { return true }
             if declaredRoots == nil {
-                declaredRoots = value(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
+                declaredRoots = relatedElements(value(AXUIElementCreateApplication(pid), kAXWindowsAttribute))
             }
             return declaredRoots!.contains { CFEqual($0, element) }
         }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.3
+        var relations = MembershipLinks()
         var ancestors = [AXUIElement](), links = [AXUIElement](), current: AXUIElement? = element
         while let node = current, ancestors.count < 32, ProcessInfo.processInfo.systemUptime < deadline {
             guard !ancestors.contains(where: { CFEqual($0, node) }) else { break }
             ancestors.append(node)
-            if isWindow(node) { return presentedWindow(node, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming) }
+            if isWindow(node) { return presented(node) }
+            let row = relations.sample(node, selected: selected, linked: links, timing: queryTiming)
             for key in [kAXTopLevelUIElementAttribute, kAXWindowAttribute] {
-                if let owner = native(node, key), isWindow(owner), !links.contains(where: { CFEqual($0, owner) }) {
-                    if value(owner, kAXRoleAttribute) as? String == kAXSheetRole {
-                        return presentedWindow(owner, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
+                if let owner = native(node, key, row), isWindow(owner), !links.contains(where: { CFEqual($0, owner) }) {
+                    if readRole(owner) == kAXSheetRole {
+                        return presented(owner)
                     }
                     links.append(owner)
                 }
             }
-            current = native(node, kAXParentAttribute)
+            current = native(node, kAXParentAttribute, row)
         }
-        if let linked = links.first { return presentedWindow(linked, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming) }
+        if let linked = links.first { return presented(linked) }
         // AXWindows often lists documents but omits attached file panels.
         // Accessory controls can also omit their parent/window links. Resolve
         // the native window catalogue before searching containment, using the
@@ -309,13 +364,13 @@ import ApplicationServices
         // candidates only; it never establishes the control's membership.
         func windowRoots() -> [AXUIElement] {
             let root = AXUIElementCreateApplication(pid)
-            var pending = value(root, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            var pending = relatedElements(value(root, kAXWindowsAttribute))
             for key in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
                 if let window = native(root, key) { pending.append(window) }
             }
             var result = [AXUIElement](), seen = [AXUIElement](), cursor = 0
             while cursor < pending.count, seen.count < 32, ProcessInfo.processInfo.systemUptime < deadline {
-                let candidate = presentedWindow(pending[cursor], pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
+                let candidate = presented(pending[cursor])
                 cursor += 1
                 guard !seen.contains(where: { CFEqual($0, candidate) }) else { continue }
                 seen.append(candidate)
@@ -324,9 +379,9 @@ import ApplicationServices
                     continue
                 }
                 result.append(candidate)
-                pending += value(candidate, "AXSheets") as? [AXUIElement] ?? []
-                pending += (value(candidate, kAXChildrenAttribute) as? [AXUIElement] ?? []).prefix(64).filter {
-                    [kAXWindowRole, kAXSheetRole].contains(value($0, kAXRoleAttribute) as? String ?? "")
+                pending += relatedElements(value(candidate, "AXSheets"))
+                pending += relatedElements(value(candidate, kAXChildrenAttribute), limit: 64).filter {
+                    [kAXWindowRole, kAXSheetRole].contains(readRole($0) ?? "")
                 }
             }
             return result
@@ -362,7 +417,7 @@ import ApplicationServices
                 }
                 queryTiming?.status(rangeStatus, phase: "getter.owningWindow.range", property: kAXChildrenAttribute)
                 guard rangeStatus == .success else { return [] }
-                return raw as? [AXUIElement] ?? []
+                return relatedElements(raw, limit: 64)
             }, withinBudget: { ProcessInfo.processInfo.systemUptime < deadline })
     }
 
@@ -388,9 +443,34 @@ import ApplicationServices
         return result
     }
 
+    static func attachedSurfaceCandidates(
+        _ element: AXUIElement, queryTiming: NativeWindowQueryTiming? = nil,
+        batch: ((AXUIElement, [String]) -> (AXError, CFArray?))?,
+        attribute: (AXUIElement, String) -> CFTypeRef?
+    ) -> [AXUIElement] {
+        // These two arrays were both read in full by this helper. Keep their
+        // order and use the original single read for each uncertain field.
+        // No value is shared with the subsequent live window boundary.
+        let fields = ["AXSheets", kAXChildrenAttribute]
+        var values = [String: AXRead<CFTypeRef>]()
+        if let batch {
+            let phase = "getter.inputWindow.batch", label = "AXSheets+AXChildren"
+            let (status, raw) = NativeWindowQueryTiming.measure(queryTiming, phase, property: label) {
+                batch(element, fields)
+            }
+            queryTiming?.status(status, phase: phase, property: label)
+            values = NativeWindowQueryAPI.windowValues(fields, status: status, raw: raw)
+        }
+        return fields.flatMap { field in
+            if let supplied = values[field] { return relatedElements(supplied.value) }
+            return relatedElements(attribute(element, field))
+        }
+    }
+
     static func inputWindow(
         pid: pid_t, preferring expected: WindowMapping? = nil, diagnosticStage: String? = nil,
-        onWindowsRead: NativeWindowsReadObserver? = nil, queryTiming: NativeWindowQueryTiming? = nil
+        onWindowsRead: NativeWindowsReadObserver? = nil, queryTiming: NativeWindowQueryTiming? = nil,
+        roles: NativeWindowRoleSamples = .init()
     ) -> AXUIElement? {
         let diagnosticStage = inputDiagnosticsEnabled ? diagnosticStage : nil
         let diagnosticStarted = diagnosticStage == nil ? nil : ProcessInfo.processInfo.systemUptime
@@ -404,6 +484,9 @@ import ApplicationServices
             }
             queryTiming?.status(status, phase: "getter.inputWindow", property: key)
             return status == .success ? raw : nil
+        }
+        func readRole(_ node: AXUIElement) -> String? {
+            roles.read(node) { attribute(node, kAXRoleAttribute) as? String }
         }
         func nativeElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
             var raw: CFTypeRef?
@@ -425,11 +508,6 @@ import ApplicationServices
             guard AXUIElementGetPid(result, &owner) == .success, owner == pid else { return nil }
             return result
         }
-        // Preserve the main-window fallback when a bridge leaves a defunct
-        // AXFocusedWindow object without any usable capture hint.
-        let fallback = [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { key in
-            nativeElement(root, key).map { (key, $0) }
-        }.first { Self.hint($0.1, onWindowsRead: onWindowsRead, queryTiming: queryTiming) != nil }
         func finish(_ selected: AXUIElement?, source: String) -> AXUIElement? {
             if let diagnosticStage {
                 var fields: [String: Any] = [
@@ -449,18 +527,21 @@ import ApplicationServices
             }
             return selected
         }
-        func attachedSheet(_ window: AXUIElement?) -> AXUIElement? {
-            guard var window else { return nil }
+        func hasHint(_ node: AXUIElement) -> Bool {
+            Self.hint(node, onWindowsRead: onWindowsRead, queryTiming: queryTiming, roles: roles) != nil
+        }
+        func attachedSheet(_ base: AXUIElement) -> AXUIElement {
+            var window = base
             var seen = [AXUIElement]()
             while seen.count < 16 && !seen.contains(where: { CFEqual($0, window) }) {
                 seen.append(window)
-                let children =
-                    (attribute(window, "AXSheets") as? [AXUIElement] ?? [])
-                    + (attribute(window, kAXChildrenAttribute) as? [AXUIElement] ?? [])
+                let children = attachedSurfaceCandidates(
+                    window, queryTiming: queryTiming,
+                    batch: onWindowsRead == nil ? nil : AXAttributeReader.API().batch, attribute: attribute)
                 var sheets = [AXUIElement]()
                 for child in children
-                where attribute(child, kAXRoleAttribute) as? String == kAXSheetRole
-                    && Self.hint(child, onWindowsRead: onWindowsRead, queryTiming: queryTiming) != nil
+                where readRole(child) == kAXSheetRole
+                    && hasHint(child)
                     && !sheets.contains(where: { CFEqual($0, child) })
                 { sheets.append(child) }
                 guard sheets.count == 1 else { break }
@@ -468,30 +549,26 @@ import ApplicationServices
             }
             return window
         }
-        let focus = nativeElement(root, kAXFocusedUIElementAttribute)
-        guard let focus, attribute(focus, kAXRoleAttribute) is String else {
-            let selected = attachedSheet(fallback?.1)
-            let source =
-                fallback.map { entry in
-                    selected.map { CFEqual($0, entry.1) } == true ? entry.0 : entry.0 + "/attached-sheet"
-                } ?? "none"
-            return finish(selected, source: source)
-        }
-        // Confirm a known receiver in its own subtree first. If it is absent,
-        // still look for a different actual owner; a preference never proves
-        // focus and must not mask a new popup or another document.
-        let owner =
-            NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindow") {
-                owningWindow(focus, pid: pid, within: expected, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
-            }
-            ?? (expected == nil ? nil : NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindowFallback") {
-                owningWindow(focus, pid: pid, onWindowsRead: onWindowsRead, queryTiming: queryTiming)
-            })
-        let base = owner ?? fallback?.1
-        let selected = attachedSheet(base)
-        var source = owner == nil ? fallback?.0 ?? "none" : "AXFocusedUIElement/owning-window"
-        if let base, let selected, !CFEqual(base, selected) { source += "/attached-sheet" }
-        return finish(selected, source: source)
+        let receiver = WindowSelection.inputReceiver(
+            focusedOwner: {
+                guard let focus = nativeElement(root, kAXFocusedUIElementAttribute),
+                    readRole(focus) != nil else { return nil }
+                // A preferred window narrows the first lookup. It does not
+                // hide a different actual owner, such as a new popup.
+                return NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindow") {
+                    owningWindow(focus, pid: pid, within: expected, onWindowsRead: onWindowsRead,
+                                 queryTiming: queryTiming, roles: roles)
+                } ?? (expected == nil ? nil : NativeWindowQueryTiming.measure(queryTiming, "helper.inputWindow.owningWindowFallback") {
+                    owningWindow(focus, pid: pid, onWindowsRead: onWindowsRead,
+                                 queryTiming: queryTiming, roles: roles)
+                })
+            }, fallback: {
+                // A defunct AXFocusedWindow must still permit AXMainWindow.
+                [kAXFocusedWindowAttribute, kAXMainWindowAttribute].compactMap { key in
+                    nativeElement(root, key).map { (source: key, window: $0) }
+                }.first { hasHint($0.window) }
+            }, attachedSheet: attachedSheet, same: { CFEqual($0, $1) })
+        return finish(receiver.window, source: receiver.source)
     }
 
     static func verifyInputWindow(_ window: WindowMapping) throws {

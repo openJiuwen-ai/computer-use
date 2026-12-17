@@ -92,6 +92,14 @@ pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricCo
     }
     let block = plan.block(key)?;
     let path = block.layout == "record-path";
+    // A command and its own visual label already form one complete line.
+    // Packing several of these pairs makes a single label or padding
+    // change replay unrelated commands, sometimes the entire grid.
+    if let (Some(target), Some(label)) = (block.field_target_ref, block.label_ref) {
+        if plan.evidence.get(&target)?.independent && super::evidence::owned_visual_label(context, target) == Some(label) {
+            return None;
+        }
+    }
     let mut boxes = Vec::new();
     for &id in &sources {
         let node = context.projection.node(id)?;

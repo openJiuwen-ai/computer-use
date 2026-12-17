@@ -108,6 +108,16 @@ struct ParentState {
     missing_parent: bool,
 }
 
+/// The spatial pass already identified the caption. Require the original
+/// one-child relationship too, so a nearby sibling remains only a hint.
+pub(super) fn owned_visual_label(context: &GeometricContext<'_>, target: NodeId) -> Option<NodeId> {
+    let control = context.projection.node(target)?;
+    let [child] = control.native_children.as_slice() else { return None };
+    let label = context.projection.node(*child)?;
+    (label.parent == Some(target) && field_text(control, "visualLabelRef") == Some(label.reference.as_str()))
+        .then_some(*child)
+}
+
 pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap<NodeId, ParentReport>) {
     let Some(snapshot) = context.facts else {
         return (
@@ -162,6 +172,19 @@ pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap
         // Failed probes and missing endpoints contribute no printing constraint.
         if matches!(kind, "flows_to" | "flows_from") && !(confirmed
             && matches!(state, Some("complete" | "partial")) && !targets.is_empty()) { continue; }
+        // A provider without label lookup contributes no competing
+        // endpoint. Test the original targets before scope filtering so
+        // an unresolved real link can still veto visual grouping.
+        if matches!(kind, "labelled_by" | "labels") && state == Some("unsupported")
+            && raw_targets.is_empty() && total_equals(relation.get("total"), 0)
+            && source.is_some_and(|id| {
+                owned_visual_label(context, id).is_some()
+                    || context.projection.node(id).and_then(|node| node.parent)
+                        .and_then(|parent| owned_visual_label(context, parent)) == Some(id)
+            })
+        {
+            continue;
+        }
         if kind == "parent" {
             if let Some(report) = source.and_then(|id| states.get_mut(&id)) {
                 let reliable = confirmed

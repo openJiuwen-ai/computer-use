@@ -71,6 +71,7 @@ struct NativeClickViewportLost: NativeClickMechanismFailure, CustomStringConvert
         // The selected preparation/event checks its own live boundary next.
         try RequestDiagnostics.checkCancellation()
         return NativeClickWindowPreparation(
-            pointer: pointer, point: point, needed: needed, kind: kind, elementGeometry: elementGeometry)
+            pointer: pointer, point: point, needed: needed, backgroundButtonPress: plan.offer.backgroundButtonPress,
+            kind: kind, elementGeometry: elementGeometry)
     }
 }

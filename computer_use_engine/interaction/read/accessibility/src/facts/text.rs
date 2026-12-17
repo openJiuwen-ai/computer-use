@@ -3,29 +3,26 @@
 mod provider;
 pub(super) use provider::field as provider_field;
 
-use super::{any, append, integer, is_text, map, nonnegative, number, path, set, take, text, Builder, FactsError, Value};
+use super::{any, append, integer, is_text, map, nonnegative, number, path, set, take, text, Builder, Value};
 
-fn span_endpoints(node: &mut Builder<'_>, start: Option<&Value>, end: Option<&Value>, length: Option<&Value>)
-    -> Option<(i128, i128)>
-{
-    let measured = end.is_none_or(|value| matches!(value, Value::Null));
-    let (start, other) = start.zip(if measured { length } else { end })?;
-    if ![start, other].into_iter().all(|value| matches!(value, Value::Int(_) | Value::BigInt(_))) {
-        return None;
-    }
-    let normalized = start.as_i128().zip(other.as_i128()).and_then(|(start, other)| {
-        if measured { start.checked_add(other).map(|end| (start, end)) } else { Some((start, other)) }
-    });
-    let Some((start, end)) = normalized else {
-        node.normalization_error.get_or_insert(FactsError::Unsupported("text range integers outside the native range"));
-        return None;
+// A native start and length must each fit a signed offset. Their sum can
+// exceed i64::MAX, so keep the endpoint wide without wrapping either operand.
+fn span_endpoints(start: Option<&Value>, end: Option<&Value>, length: Option<&Value>) -> Option<(i64, i128)> {
+    let start = start.and_then(integer).filter(|start| *start >= 0)?;
+    let end = match end {
+        Some(value) if !matches!(value, Value::Null) => value.as_i128()?,
+        _ => i128::from(start) + i128::from(length.and_then(integer)?),
     };
-    if start < 0 || end < start { return None; }
-    if i64::try_from(start).is_err() || i64::try_from(end - start).is_err() {
-        node.normalization_error.get_or_insert(FactsError::Unsupported("text range integers outside the native range"));
-        return None;
-    }
-    Some((start, end))
+    let origin = i128::from(start);
+    (end >= origin && end - origin <= i128::from(i64::MAX)).then_some((start, end))
+}
+
+fn reported_offsets(positions: &Value) -> Vec<Value> {
+    let fields: Vec<_> = positions.as_map().into_iter().flatten().filter(|(key, value)| {
+        matches!(key.as_str(), "start" | "startOffset" | "location" | "end" | "endOffset" | "length")
+            && matches!(value, Value::Int(_) | Value::BigInt(_))
+    }).cloned().collect();
+    if fields.is_empty() { Vec::new() } else { vec![Value::Map(fields)] }
 }
 
 pub(super) fn span(node: &mut Builder<'_>, raw: &Value, at: &[Value]) -> Value {
@@ -45,11 +42,16 @@ pub(super) fn span(node: &mut Builder<'_>, raw: &Value, at: &[Value]) -> Value {
     if positions.as_map().is_some() {
         let start = positions.get("start").or_else(|| positions.get("startOffset")).or_else(|| positions.get("location"));
         let end = positions.get("end").or_else(|| positions.get("endOffset"));
-        if let Some((start, end)) = span_endpoints(node, start, end, positions.get("length")) {
-            set(&mut result, "start", Value::from_i128(start));
+        let length = positions.get("length");
+        if let Some((start, end)) = span_endpoints(start, end, length) {
+            set(&mut result, "start", Value::Int(start));
             set(&mut result, "end", Value::from_i128(end));
-        } else if start.is_some_and(|value| !matches!(value, Value::Null)) || end.is_some_and(|value| !matches!(value, Value::Null)) {
-            node.gap(at, "error", Some("Text range endpoints are invalid or incomplete."));
+        } else if [start, end, length].into_iter().flatten().any(|value| !matches!(value, Value::Null)) {
+            if let Some(start) = start.and_then(integer).filter(|start| *start >= 0) {
+                set(&mut result, "start", Value::Int(start));
+            }
+            node.issue(at, "error", Some(text("Text range endpoints are invalid or incomplete.")),
+                None, reported_offsets(positions));
         }
     }
     for (key, field) in [("text", "text"), ("degenerate", "collapsed"), ("collapsed", "collapsed")] {
@@ -57,7 +59,7 @@ pub(super) fn span(node: &mut Builder<'_>, raw: &Value, at: &[Value]) -> Value {
             set(&mut result, field, item.clone());
         }
     }
-    if result.get("collapsed").is_none() && result.get("start").is_some() {
+    if result.get("collapsed").is_none() && result.get("start").is_some() && result.get("end").is_some() {
         let collapsed = result.get("start") == result.get("end");
         set(&mut result, "collapsed", Value::Bool(collapsed));
     }
@@ -262,6 +264,68 @@ pub(super) fn methods(node: &mut Builder<'_>) {
         }
         node.supplement(&name, &evidence, Some(&format!("provider.macos.{namespace}.{key}")), false);
     }
+    if node.backend == "macos" { reconcile_ax_ranges(node); }
+}
+
+// The string may be batched and the range queried later. Compare reports
+// only after parameterized text has supplied any independently verified
+// character count. A displayed AXValue or a page is not a document bound.
+fn reconcile_ax_ranges(node: &mut Builder<'_>) {
+    let Some(info) = node.groups.get_mut("text") else { return };
+    if info.get("selections").is_none() && info.get("visible_ranges").is_none() { return; }
+    let complete = |key: &str| {
+        node.row.get("fieldStatus").and_then(|statuses| statuses.get(key)).is_none()
+            && !node.properties.iter().any(|(_, property)| property.key_namespace == "macos.ax"
+                && property.arguments.is_empty() && property.key.as_str() == Some(key))
+    };
+    let count = info.get("character_count").and_then(integer).filter(|count| {
+        *count >= 0 && complete("AXNumberOfCharacters")
+            && node.values.get("AXNumberOfCharacters").is_none_or(|value| integer(value) == Some(*count))
+    });
+    let selected = node.values.get("AXSelectedText").and_then(Value::as_str).filter(|_| {
+        matches!(node.role.as_deref(), Some("text_area" | "text_field" | "combo_box"))
+            && node.values.get("AXSubrole").and_then(Value::as_str) != Some("AXSecureTextField")
+            && complete("AXSelectedText")
+    });
+    if count.is_none() && selected.is_none() { return; }
+
+    let mut issues = Vec::new();
+    for (field, source) in [("selections", "text.selections"), ("visible_ranges", "text.visible_ranges")] {
+        let Some(Value::Seq(spans)) = info.get_mut(field) else { continue };
+        let Some(name) = node.field_sources.get(source).and_then(Value::as_str).filter(|key| complete(key))
+            else { continue };
+        let Some(raw) = node.values.get(name) else { continue };
+        let items = raw.as_seq().unwrap_or(std::slice::from_ref(raw));
+        let single = items.len() == 1 && field == "selections";
+        let located = items.iter().filter(|item| item.get("location").and_then(integer) != Some(i64::MAX));
+        for (index, (range, item)) in spans.iter_mut().zip(located).enumerate() {
+            let Some(start) = range.get("start").and_then(integer) else { continue };
+            let end = range.get("end").and_then(Value::as_i128);
+            let outside = count.filter(|total| start > *total || end.is_some_and(|end| end > i128::from(*total)));
+            let (reason, keep_start) = if let Some(total) = outside {
+                ("AX range exceeds AXNumberOfCharacters.", start <= total)
+            } else if let (Some(content), Some(end)) = (selected.filter(|_| single), end) {
+                let length = end - i128::from(start);
+                if content.is_empty() == (length == 0) {
+                    if !content.is_empty() && content.encode_utf16().count() as i128 != length {
+                        issues.push((path(&["text", field]), "partial",
+                            "AX selection and selected text have different UTF-16 lengths.", Vec::new()));
+                    }
+                    continue;
+                }
+                ("AXSelectedText and the AX range disagree about whether the selection is empty.", false)
+            } else { continue };
+            if !keep_start { take(range, "start"); }
+            take(range, "end");
+            take(range, "collapsed");
+            let mut at = path(&["text", field]);
+            if items.len() != 1 { at.push(Value::Int(index as i64)); }
+            issues.push((at, "conflict", reason, reported_offsets(item)));
+        }
+    }
+    for (at, state, reason, reports) in issues {
+        node.issue(&at, state, Some(text(reason)), None, reports);
+    }
 }
 
 #[cfg(test)]
@@ -274,7 +338,7 @@ mod tests {
     fn complete_range_publishes_text_when_scalar_is_absent_or_unsupported() {
         let query = Query {
             facts: map([("platform", text("macos"))]), has_semantic_urls: false, interval: Value::Null,
-            kinds: Default::default(), properties: Default::default(),
+            kinds: Default::default(), properties: Default::default(), provider_ordinals: None,
         };
         let read = decode_json(br#"{"api":"AXUIElementCopyParameterizedAttributeValue","complete":true,
             "details":{"character_count_before":3,"character_count_after":3,

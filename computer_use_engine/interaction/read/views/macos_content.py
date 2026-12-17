@@ -76,15 +76,14 @@ async def capture_selected_item(member, ui, item, target):
     part = await member(
         ui, item, "tree", max_nodes=4, max_depth=1, component_budget_ms=500,
         fields=[
-            "AXRole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXURL", "AXSelected", "AXExpanded",
+            "AXRole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue", "AXURL",
+            "AXSelected", "AXExpanded", "AXDisclosing",
         ],
         detail=target,
     )
     if part.tree is None or not part.snapshots_numbered or captured_metadata(part.tree).roots != (target.node,):
         return None
-    node = captured_node(part.tree, target.node, "states")
-    states = field(node, "states")
-    if node is None or field(states, "selected") is not True or field(states, "expanded") == "expanded":
+    if not part.tree.capture.selected_item_only(target.node):
         return None
     part.gaps += (_SELECTED_ITEM_GAP,)
     return part
@@ -310,7 +309,13 @@ class MacWindowSource(WindowSource):
             ),
             "window_visibility": (
                 window_anchor(ui) == item["window"]
-                and member_view in ("both", "image")
+                # A covered document may initially publish only its host. The
+                # driver checks the exact window and an existing grant. A tree
+                # request still delivers no image or visual references.
+                and (
+                    member_view in ("both", "image")
+                    or member_view == "tree" and request.explicit_window and item["node"] is not None and not recollecting
+                )
                 and "nativeWindowReadVisibility" in controller.port.connection.capabilities
             ),
         }

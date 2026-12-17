@@ -351,7 +351,8 @@ fn omitted_actions(node: &ProjectionNode) -> Result<Vec<Value>> {
             || action.get("target").and_then(Value::as_seq).is_some_and(|path| !path.is_empty()) {
             continue;
         }
-        let invoke = kind == "invoke" && !selectable && if caps.is_some() {
+        let invoke = kind == "invoke" && !selectable && !crate::facts::provider::separate_invoke(action, actions)
+            && if caps.is_some() {
             rules::click_available(node)
         } else {
             rules::ordinary_control(node) || menu_item

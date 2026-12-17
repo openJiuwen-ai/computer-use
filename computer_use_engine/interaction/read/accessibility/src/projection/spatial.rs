@@ -32,7 +32,7 @@ fn any(fields: &Fields, names: &[&str]) -> bool {
     names.iter().any(|name| field(fields, name).is_some_and(truthy))
 }
 
-fn hidden(fields: &Fields) -> bool {
+pub(crate) fn hidden(fields: &Fields) -> bool {
     matches!(field(fields, "visible"), Some(Value::Bool(false)))
         || matches!(field(fields, "showing"), Some(Value::Bool(false)))
         || matches!(field(fields, "offscreen"), Some(Value::Bool(true)))

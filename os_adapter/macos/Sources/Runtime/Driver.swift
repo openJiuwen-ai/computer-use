@@ -39,6 +39,10 @@ import CoreGraphics
         ]
     }
 
+    nonisolated func inputClosed() {
+        requests.inputClosed { self.shutdown(code: 0) }
+    }
+
     func shutdown(code: Int32) {
         guard !requests.stopping else { return }
         let operation = requests.cancel()
@@ -161,14 +165,16 @@ import CoreGraphics
                             "capabilities": [
                                 "nativeWindowPreviewV1",
                                 "cancel", "requestDedup", "desktopCoordination", "nativeOperations",
-                                "nativeInputActivityV1", "nativeBoundContracts", "nativeUnitReadinessV2",
-                                "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath",
+                                "nativeInputActivityV1", "nativeCancelledExecuteReply", "nativeBoundContracts", "nativeUnitReadinessV2",
+                                "nativeAppActivityScopesV1", "nativeClosedActivityHandoffV1", "nativeClickPipelineV1", "nativeClickPipelineV2", "nativeClickPipelineV3", "nativeIntentEvidenceV1", "nativeDirectory", "nativeApplicationPath", "nativeRunningApplicationHint",
                                 "nativeVisualSurfaceQuery", "nativeSurfaceBatch", "nativeVisualSurfaceBatch",
                                 "nativeApplicationListing", "nativeApplicationRoots", "nativeApplicationContent",
                                 "nativeApplicationLifetime", "nativeWindowCatalogue", "nativeApplicationWindowSummary",
+                                "nativeWindowCaptureCatalogueV1",
                                 "nativeMenuActions",
                                 "nativeMenuShortcuts", "nativeCapture", "nativeCaptureKinds", "nativeCaptureRetention",
-                                "nativeVisualText",
+                                "nativeVisualText", "nativeVisualTextConfidence",
+                                "nativeWindowPointKeyV1",
                                 "nativeActionIntentOffersV1", "nativeWindowRaiseEvidenceV1", "nativePostwriteForegroundReturn",
                                 "nativeGlobalInput", "nativePointLocation", "nativeGlobalInputIntentsV1", "nativeGlobalWindowClickV1",
                                 "nativeGlobalInput:click", "nativeGlobalInput:scroll", "nativeGlobalInput:drag",
@@ -176,7 +182,9 @@ import CoreGraphics
                                 "nativeGlobalInput:drag_begin", "nativeGlobalInput:drag_move", "nativeGlobalInput:drag_end",
                                 "nativeHeldDragStateV1",
                                 "nativeAppHeldDragV1", "nativeAppInput:drag_begin", "nativeAppInput:drag_move", "nativeAppInput:drag_end",
-                                "nativeWindowReadVisibility", "nativeBackgroundApplicationReopen",
+                                "nativeWindowReadVisibility", "nativeElementReadVisibility",
+                                "nativeWindowKeyProviderV1",
+                                "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",
                                 "nativeResultRowSettling",
@@ -316,7 +324,7 @@ import CoreGraphics
             {
                 status = "error"
             }
-            if !requests.stopping {
+            if requests.canReply(to: method) {
                 switch result {
                 case .fields(let fields): reply(id, ["result": fields], remember: true)
                 case .observation(let observation): reply(id, observation: observation)
@@ -325,9 +333,7 @@ import CoreGraphics
 
         } catch {
             status = "error"
-            // The connection may already be closed. Cleanup in the operation
-            // must finish without writing another response or restarting work.
-            guard !requests.stopping else { return }
+            guard requests.canReply(to: method) else { return }
             // Keep facts and recovery separate on the wire. Application labels
             // may contain arbitrary prose, including "Effect:" and "Next:".
             let projected = Self.requestFailure(

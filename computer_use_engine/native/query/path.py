@@ -101,7 +101,7 @@ class TargetQuery(NativeGraph):
             matches.append(token)
         return tuple(matches)
 
-    async def _name(self, token):
+    async def _name(self, token, *, matching=False):
         if self.platform == "windows":
             # UIA Name is the provider's accessible name (including its label).
             # An observed empty Name is not an instruction to infer a new name
@@ -124,6 +124,13 @@ class TargetQuery(NativeGraph):
         if title is UNKNOWN or title:
             return title
         value = await self._field(label, "value")
+        if matching and label == token and self.platform == "macos" and value is UNKNOWN:
+            # A self-labelled control may expose its scalar state in AXValue.
+            # It cannot supply label text. This says nothing about whether
+            # the control is a transparent wrapper for a descendant path.
+            node = self.nodes[token]
+            if "AXValue" not in node["fieldStatus"] and isinstance(node["values"].get("AXValue"), (int, float)):
+                return ""
         return "" if value is None else value
 
     async def _matches(self, token, condition):
@@ -131,7 +138,7 @@ class TargetQuery(NativeGraph):
         for key in ("role", "identifier", "name"):
             if key not in condition:
                 continue
-            value = await self._name(token) if key == "name" else await self._field(token, key)
+            value = await self._name(token, matching=True) if key == "name" else await self._field(token, key)
             if value is UNKNOWN:
                 unknown = True
                 continue
@@ -194,10 +201,19 @@ class TargetQuery(NativeGraph):
             return tuple(unique)
         return tuple(child for child in unique if child not in self.outside_window_nodes)
 
-    async def _next_relation(self, token, relation_property, cursor, limit):
-        page, batch = await super()._next_relation(token, relation_property, cursor, limit)
+    def _page_with_fields(self, previous):
+        # AXChildren is visited before any aliasing content relation. A macOS
+        # page already validates its cursor's entire consumed identity prefix.
+        if self.platform == "macos" and previous["property"] == self.relations["children"]:
+            return True
+        return super()._page_with_fields(previous)
+
+    async def _next_relation(self, token, prior_page, limit):
+        page, batch = await super()._next_relation(token, prior_page, limit)
         first_children_page = (
-            self.platform == "macos" and relation_property == self.relations["children"] and cursor is None
+            self.platform == "macos"
+            and prior_page["property"] == self.relations["children"]
+            and prior_page.get("cursor") is None
         )
         if not first_children_page or batch is None:
             return page, batch

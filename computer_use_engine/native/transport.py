@@ -211,6 +211,32 @@ def decode_step_result(value, *, platform=None):
     )
 
 
+def _interrupted_admission(request, reply):
+    """The driver acknowledged admission, but it cannot own another request."""
+    detail = "The native operation was admitted, but its connection ended."
+    possible = False
+    if request["mode"] == "write":
+        detail += " The requested input was not dispatched."
+    elif request["intent"]["parameters"].get("windowVisibility"):
+        prepared = reply.get("windowVisibilityPrepared")
+        possible = prepared is not False
+        if prepared is None:
+            detail += " Window visibility preparation is unconfirmed."
+        else:
+            detail += " Window visibility was prepared." if prepared else " Window visibility was not prepared."
+    error = ComputerUseError(
+        {
+            "code": "execution_unknown" if possible else "execution_failed",
+            "effect": "possible" if possible else "none",
+            "target": "native operation",
+            "detail": detail,
+        },
+        method="begin",
+    )
+    error.scope_cleanup = "unknown"
+    return error
+
+
 class ConnectionPort:
     def __init__(self, connection, policy: HostPolicy):
         if connection.protocol_version != 6:
@@ -240,10 +266,14 @@ class ConnectionPort:
     def activity_scopes(self):
         return self._activity_scopes.keys()
 
-    def _check(self, operation):
+    def _check(self, operation, *, observation_reply=False):
         expected = self._operations.get(operation)
         if expected is None or self.connection.session_identity != expected[0]:
-            raise RuntimeError("The native operation's connection ended; it cannot be resumed on another driver")
+            detail = "The native operation's connection ended; it cannot be resumed on another driver"
+            if observation_reply:
+                # The lease owner attaches its cleanup status to public failures.
+                raise local_failure(detail, "execution_failed", "native observation")
+            raise RuntimeError(detail)
         return expected[1]
 
     def _observation_options(self):
@@ -285,6 +315,7 @@ class ConnectionPort:
              **(self._observation_options() if query["kind"] == "surfaces" else {})},
             dict(timeoutMs=timeout_ms),
         )
+        self._check(operation, observation_reply=True)
         invalid_result = (
             True
             if (
@@ -295,7 +326,8 @@ class ConnectionPort:
                 and result["application"] != query["application"]
                 or result["platform"] != self.platform
                 or query["kind"] == "applications" and (
-                    any(result.get(key) != query.get(key) for key in ("path", "installation", "launchSelector"))
+                    any(result.get(key) != query.get(key)
+                        for key in ("path", "installation", "launchSelector", "runningHint"))
                     or ("endedApplications" in result) != (query.get("includeEnded") is True)
                 )
             )
@@ -324,8 +356,10 @@ class ConnectionPort:
             value["globalInput"] = intent.global_input
         return value
 
-    async def begin_read(self, target, timeout_ms, *, window_visibility=False):
+    async def begin_read(self, target, timeout_ms, *, window_visibility=False, window_capture_catalogue=False):
         parameters = {"windowVisibility": True} if window_visibility else {}
+        if window_capture_catalogue:
+            parameters["windowCaptureCatalogue"] = True
         return await self._begin(dict(kind="read", parameters=parameters), "read", target, timeout_ms)
 
     async def _begin(self, intent, mode, target, timeout_ms):
@@ -375,7 +409,12 @@ class ConnectionPort:
         )
         if intent_evidence:
             request["intentEvidence"] = "v1"
+        generation = self.connection.session_identity
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
+        # A buffered EOF can retire this operation before its waiter resumes.
+        admitted = self.connection.session_identity
+        if admitted is None or generation is not None and generation != admitted:
+            raise _interrupted_admission(request, value)
         if value.get("actionIntentOffers") != request.get("actionIntentOffers"):
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested action intent offers")
@@ -388,7 +427,7 @@ class ConnectionPort:
         bound = decode_binding(value["target"])
         if mode == "write":
             follow_input_preview(self.connection, target, bound, intent)
-        self._operations[value["operation"]] = (self.connection.session_identity, original, version, action_offers)
+        self._operations[value["operation"]] = (admitted, original, version, action_offers)
         while len(self._operations) > 8:
             self._operations.pop(next(iter(self._operations)))
         return OpenedOperation(
@@ -740,6 +779,7 @@ class ConnectionPort:
         focused_fields=None,
         primary_fields=None,
         text_content=None,
+        action_detail=None,
         focused_element=None,
         strict_window=False,
         settle_result_rows_ms=None,
@@ -757,6 +797,7 @@ class ConnectionPort:
             focused_fields=focused_fields,
             primary_fields=primary_fields,
             text_content=text_content,
+            action_detail=action_detail,
             focused_element=focused_element,
             strict_window=strict_window,
             settle_result_rows_ms=settle_result_rows_ms,
@@ -874,6 +915,7 @@ class ConnectionPort:
             dict(timeoutMs=timeout_ms),
             **({"decode_response": decode_response} if decode_response is not None else {}),
         )
+        self._check(operation, observation_reply=True)
         payload = result
         if decode_response is not None:
             if not isinstance(payload, NativeReadFrame):
@@ -1147,6 +1189,8 @@ class ConnectionPort:
             # OCR evidence is collected only for a read that asked for it. A
             # driver without this capability keeps its existing capture cost.
             parameters["visualText"] = True
+            if "nativeVisualTextConfidence" in self.capabilities:
+                parameters["visualTextConfidence"] = True
         if "nativeCaptureRetention" in self.capabilities:
             parameters["retainedCaptures"] = sorted(self.capture_references)
         if confirm_retained_window:
@@ -1156,6 +1200,7 @@ class ConnectionPort:
             parameters,
             dict(timeoutMs=timeout_ms),
         )
+        self._check(operation, observation_reply=True)
         if (
             value["kind"] != ("desktopCapture" if kind == "desktop" else "capture")
             or decode_binding(value["binding"]) != target

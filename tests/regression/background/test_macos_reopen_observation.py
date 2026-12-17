@@ -17,6 +17,7 @@ from computer_use.native.lifecycle import OperationLease
 from computer_use.native.scopes import RunningApplication
 from computer_use.protocol.directory import decode_directory
 from computer_use.session.operations import current_operation_budget, operation_budget
+from computer_use.session.results import result_receipt
 from computer_use.session.state import AppState
 
 
@@ -126,9 +127,10 @@ def test_public_read_after_application_reopen(monkeypatch, case):
         return
 
     if case == "cancelled":
-        with pytest.raises(asyncio.CancelledError) as interrupted:
+        with pytest.raises(asyncio.CancelledError) as interrupted, app.batch() as batch:
             app.reopen()
         assert interrupted.value.action_receipt["status"] == "dispatched"
+        assert result_receipt(batch.last_result) is interrupted.value.action_receipt
         prepare.assert_awaited_once()
         return
 

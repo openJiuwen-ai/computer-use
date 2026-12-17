@@ -164,11 +164,17 @@ pub(crate) struct GroupDisclosurePlan {
     pub(crate) assessments: Vec<Assessment>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static INDEXED_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct Classified<'r, 'a> {
     request: &'r GroupRequest<'a>,
     protections: HashMap<NodeId, Vec<&'static str>>,
     members: HashMap<BlockId, Vec<NodeId>>,
-    native_fields: HashMap<(NodeId, String), Vec<CapturedGroupField>>,
+    native_nodes: HashMap<&'a str, &'a Value>,
+    native_fields: std::cell::OnceCell<evidence::Fields<'a>>,
     capture: [String; 3],
     aliases: HashMap<&'a str, NodeId>,
     alias_order: Vec<NodeId>,
@@ -223,12 +229,18 @@ fn section_key(prefix: &str, capture: &[String; 3], first: &str) -> String {
 }
 
 fn capture_entries(classified: &Classified<'_, '_>, refs: &[NodeId]) -> Result<Vec<GroupEntry>> {
+    let native_fields = classified.native_fields.get_or_init(|| evidence::fields(classified));
     refs.iter().map(|id| {
         let atom = classified.request.atoms.atoms.get(id).ok_or(GroupError::MissingSource(*id))?;
         let fields = atom.slots.iter().map(|slot| {
             let sources = slot.facts.iter().flat_map(|fact|
-                classified.native_fields.get(&(fact.key.source, fact.key.attribute.clone())).into_iter().flatten()
-                    .filter(|original| original.normalized == fact.value).cloned()
+                native_fields.get(&(fact.key.source, fact.key.attribute.as_str())).into_iter().flatten()
+                    .filter(|original| *original.normalized == fact.value)
+                    .map(|original| CapturedGroupField {
+                        source: fact.key.source, native_field: original.provider.to_owned(),
+                        attribute: fact.key.attribute.clone(), value: original.value.clone(),
+                        normalized: original.normalized.clone(),
+                    })
             ).collect();
             GroupField { source: *id, slot: slot.clone(), sources }
         }).collect();
@@ -511,7 +523,7 @@ mod tests {
             fact_rows.push(map([
                 ("node", text(token)), ("observed", Value::Bool(true)),
                 ("values", map([("name", text(&name))])),
-                ("requestedFields", Value::Seq(vec![text("name")])),
+                ("fieldPaths", map([("name", Value::Seq(vec![text("name")]))])),
             ]));
             semantic_nodes.push(map([
                 ("ref", text(&reference)), ("role", text("staticText")), ("name", text(&name)),
@@ -547,7 +559,9 @@ mod tests {
             enabled: true, policy: Default::default(), window: None, field_disclosure: None, deferred_actions: None,
             recovery_prefix_units: 0,
         }).unwrap();
+        INDEXED_FIELDS.set(0);
         let accepted = plan_for(&capture);
+        assert_eq!(INDEXED_FIELDS.get(), 3);
         assert_eq!(accepted.groups.len(), 1);
         let group = &accepted.groups[0];
         assert_eq!(group.section_key, "content:macos:session%3A%2F%E4%BD%A0:capture%3A%3F:1");
@@ -561,7 +575,11 @@ mod tests {
             ("path", Value::Seq(vec![text("nodes"), text(&tokens[2]), text("name")])),
             ("state", text("partial")),
         ])])));
+        INDEXED_FIELDS.set(0);
         let protected = plan_for(&capture);
+        // An uncertain member splits the run. Neither remaining fragment
+        // requires the native field index or a copy of its recovery data.
+        assert_eq!(INDEXED_FIELDS.get(), 0);
         assert!(protected.groups.is_empty());
         assert!(protected.protected_refs[&NodeId(2)].contains(&"native-uncertainty"));
     }

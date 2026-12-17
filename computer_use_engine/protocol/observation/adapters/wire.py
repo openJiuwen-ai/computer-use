@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import base64
 import math
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple
+from typing import Any, NamedTuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 _SOURCES = {"macos": "macos.ax", "windows": "windows.uia", "linux": "linux.atspi"}
@@ -31,12 +32,17 @@ def record(
     """Require one transport record with its declared fields."""
     # Exact types preserve scalar validation and identity contracts.
     # pylint: disable-next=unidiomatic-typecheck
-    if type(value) is not dict or not required.issubset(value):
+    if type(value) is not dict:
         raise ValueError("driver observation: unexpected or missing record fields")
-    # Most native values have exactly their required fields. Avoid allocating
-    # two transient sets for every scalar in a large fact batch.
-    if len(value) != len(required) and any(key not in required and key not in optional for key in value):
-        raise ValueError("driver observation: unexpected or missing record fields")
+    # Most field records contain one to three keys. Direct lookups avoid
+    # temporary sets and generators on this path.
+    for key in required:
+        if key not in value:
+            raise ValueError("driver observation: unexpected or missing record fields")
+    if len(value) != len(required):
+        for key in value:
+            if key not in required and key not in optional:
+                raise ValueError("driver observation: unexpected or missing record fields")
     return value
 
 
@@ -67,7 +73,9 @@ def _freeze_metadata(value: Any) -> Any:
 
 
 def _copy_evidence(value: Any) -> Any:
-    if isinstance(value, Mapping):
+    # The decoder produces ordinary dicts and frozen metadata dictionaries.
+    # Avoid an abstract Mapping lookup on every scalar in a pooled record.
+    if isinstance(value, (dict, MappingProxyType)):
         return {key: _copy_evidence(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_copy_evidence(item) for item in value]
@@ -141,6 +149,7 @@ class DriverWire:
         self.metadata_depths = tuple(metadata_depths)
         self._attribute_catalogues: set[int] = set()
         self._expansion_remaining = 64 * 1024 * 1024
+        self._expansion_costs: dict[int, int] = {}
         self._read_metadata = []
         for entry in array(self.raw["readMetadata"]) if "readMetadata" in self.raw else ():
             record(entry, _EMPTY_FIELDS, _READ_FIELDS)
@@ -192,8 +201,14 @@ class DriverWire:
         return entries[index]
 
     def _copy_pool(self, entry: Any) -> Any:
-        # Query reads are small, but still bound expansion independently of frame bytes.
-        self._expansion_remaining -= len(repr(entry)) * 4
+        # Both pools own detached entries for this decoder's lifetime. Measure
+        # each entry lazily, then debit its full cost on every use.
+        identity = id(entry)
+        cost = self._expansion_costs.get(identity)
+        if cost is None:
+            cost = len(repr(entry)) * 4
+            self._expansion_costs[identity] = cost
+        self._expansion_remaining -= cost
         if self._expansion_remaining < 0:
             raise ValueError("driver observation: property expansion budget exceeded")
         return _copy_evidence(entry)

@@ -1151,32 +1151,30 @@ fn join_text_parts(
     (output.len() != lines.len()).then_some(output)
 }
 
-fn ordered_reference_set(references: &[&str]) -> String {
-    let mut output = Vec::new();
+/// Abbreviate only adjacent, ascending runs. Unlike a membership set, the
+/// order, multiplicity and exact spelling of every supplied ID are significant.
+pub(super) fn ordered_reference_set(references: &[&str]) -> String {
+    let decimal = |id: &str| id.parse::<u64>().ok().filter(|_| canonical_reference(id));
+    let mut output = String::new();
     let mut start = 0;
     while start < references.len() {
+        if start > 0 {
+            output.push_str(", ");
+        }
+        output.push_str(references[start]);
         let mut end = start + 1;
-        while end < references.len()
-            && references[end - 1]
-                .parse::<u64>()
-                .ok()
-                .and_then(|value| value.checked_add(1))
-                .is_some_and(|expected| references[end].parse::<u64>() == Ok(expected))
-        {
+        let mut next = decimal(references[start]).and_then(|n| n.checked_add(1));
+        while end < references.len() && next.is_some() && decimal(references[end]) == next {
+            next = next.and_then(|n| n.checked_add(1));
             end += 1;
         }
-        if end - start >= 3 {
-            output.push(format!("{}–{}", references[start], references[end - 1]));
-        } else {
-            output.extend(
-                references[start..end]
-                    .iter()
-                    .map(|value| (*value).to_owned()),
-            );
+        if end - start > 1 {
+            output.push_str(if end - start >= 3 { "–" } else { ", " });
+            output.push_str(references[end - 1]);
         }
         start = end;
     }
-    output.join(", ")
+    output
 }
 
 fn canonical_node_line(line: &str) -> Option<NodeLine<'_>> {
@@ -1949,7 +1947,7 @@ fn contains_slice_statement(value: &str) -> bool {
         .any(|(index, _)| slice_statement(&value[index..]).is_some())
 }
 
-fn unquoted_positions(text: &str) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn unquoted_positions(text: &str) -> impl Iterator<Item = usize> + '_ {
     let mut quoted = false;
     let mut escaped = false;
     text.char_indices().filter_map(move |(index, character)| {
@@ -5698,14 +5696,68 @@ fn group_field_descriptions(
         .then_some((output, replacements))
 }
 
+/// One index per collection pass. Keep raw issues so that an incomplete
+/// collection and an incomplete field keep their separate meanings.
+#[derive(Default)]
+pub(super) struct SourceIssues<'a> {
+    pub(super) global: Vec<&'a TableValue>,
+    pub(super) by_node: HashMap<&'a str, Vec<&'a TableValue>>,
+}
+
+impl<'a> SourceIssues<'a> {
+    pub(super) fn new(observation: &'a TableValue) -> Self {
+        let mut index = Self::default();
+        for issue in observation.get("issues").and_then(TableValue::as_seq).unwrap_or_default() {
+            match issue.get("path").and_then(TableValue::as_seq).unwrap_or_default() {
+                [] => index.global.push(issue),
+                [node] if node.as_str() == Some("nodes") => index.global.push(issue),
+                [node, token, ..] if node.as_str() == Some("nodes") => {
+                    if let Some(token) = token.as_str() {
+                        index.by_node.entry(token).or_default().push(issue);
+                    }
+                }
+                _ => {}
+            }
+        }
+        index
+    }
+
+    pub(super) fn candidates(
+        &self, token: &str, include_global: bool,
+    ) -> impl Iterator<Item = &'a TableValue> + '_ {
+        let global = if include_global { self.global.as_slice() } else { &[] };
+        global.iter().chain(self.by_node.get(token).into_iter().flatten()).copied()
+    }
+
+    pub(super) fn paths(
+        &self, token: &str, include_global: bool,
+    ) -> impl Iterator<Item = &'a [TableValue]> + '_ {
+        self.candidates(token, include_global)
+            .filter_map(|issue| issue.get("path").and_then(TableValue::as_seq))
+            // The index has already matched the node prefix. A root or
+            // collection issue covers every relative field if requested.
+            .map(|path| path.get(2..).unwrap_or_default())
+    }
+
+    pub(super) fn clean(&self, token: &str, field: &[&str], include_global: bool) -> bool {
+        !self.paths(token, include_global).any(|path| {
+            path.iter().zip(field).all(|(item, part)| item.as_str() == Some(*part))
+        })
+    }
+}
+
 struct TableCapture<'a> {
     nodes: &'a TableValue,
     aliases: HashMap<&'a str, &'a str>,
-    issues: &'a [TableValue],
+    issues: &'a SourceIssues<'a>,
 }
 
 impl<'a> TableCapture<'a> {
-    fn new(observation: &'a TableValue, refs: &'a HashMap<String, String>) -> Option<Self> {
+    fn new(
+        observation: &'a TableValue,
+        refs: &'a HashMap<String, String>,
+        issues: &'a SourceIssues<'a>,
+    ) -> Option<Self> {
         let mut counts = HashMap::new();
         for token in refs.values() {
             *counts.entry(token.as_str()).or_insert(0usize) += 1;
@@ -5718,32 +5770,8 @@ impl<'a> TableCapture<'a> {
         Some(Self {
             nodes: observation.get("nodes")?,
             aliases,
-            issues: observation
-                .get("issues")
-                .and_then(TableValue::as_seq)
-                .unwrap_or_default(),
+            issues,
         })
-    }
-
-    fn clean(&self, token: &str, relative_path: &[&str], include_global: bool) -> bool {
-        let mut query = Vec::with_capacity(relative_path.len() + 2);
-        query.extend(["nodes", token]);
-        query.extend_from_slice(relative_path);
-        !self
-            .issues
-            .iter()
-            .filter_map(|issue| issue.get("path").and_then(TableValue::as_seq))
-            .any(|path| {
-                let relevant = include_global
-                    || path.len() >= 2
-                        && path[0].as_str() == Some("nodes")
-                        && path[1].as_str() == Some(token);
-                relevant
-                    && query
-                        .iter()
-                        .zip(path)
-                        .all(|(part, item)| item.as_str() == Some(part))
-            })
     }
 
     fn complete(
@@ -5775,7 +5803,7 @@ impl<'a> TableCapture<'a> {
                 .iter()
                 .map(TableValue::as_i64)
                 .eq((0..expected_count).map(Some))
-            || !self.clean(token, &["relations", key], include_global_issues)
+            || !self.issues.clean(token, &["relations", key], include_global_issues)
         {
             return None;
         }
@@ -5844,8 +5872,9 @@ impl NativeTableRelation<'_> {
 pub(super) fn capture_row_collections(
     observation: &TableValue,
     refs: &HashMap<String, String>,
+    issues: &SourceIssues<'_>,
 ) -> HashMap<String, TableRowCollection> {
-    let Some(capture) = TableCapture::new(observation, refs) else {
+    let Some(capture) = TableCapture::new(observation, refs, issues) else {
         return HashMap::new();
     };
     let mut collections = HashMap::new();
@@ -5900,7 +5929,7 @@ fn native_grid_rows(
         let row = row.as_str()?;
         let members = capture.complete(row, "children", false)?;
         if capture.role(row) != Some("row")
-            || !capture.clean(row, &["role"], false)
+            || !capture.issues.clean(row, &["role"], false)
             || capture.scope(row, source_scopes) != Some(table_scope)
             || !capture.parent_is(row, token)
             || members.targets.is_empty()
@@ -5915,10 +5944,10 @@ fn native_grid_rows(
             let row_index = u64::try_from(structure.get("row_index")?.as_i64()?).ok()?;
             let column = i64::try_from(position).ok()?;
             if !matches!(capture.role(cell), Some("cell" | "column_header"))
-                || !capture.clean(cell, &["role"], false)
+                || !capture.issues.clean(cell, &["role"], false)
                 || ["row_index", "column_index", "row_span", "column_span"]
                     .iter()
-                    .any(|field| !capture.clean(cell, &["structure", field], false))
+                    .any(|field| !capture.issues.clean(cell, &["structure", field], false))
                 || structure.get("column_index").and_then(TableValue::as_i64) != Some(column)
                 || structure.get("row_span").and_then(TableValue::as_i64) != Some(1)
                 || structure.get("column_span").and_then(TableValue::as_i64) != Some(1)
@@ -5950,15 +5979,16 @@ pub(super) fn capture_table_grids(
     observation: &TableValue,
     refs: &HashMap<String, String>,
     source_scopes: &HashMap<String, String>,
+    issues: &SourceIssues<'_>,
 ) -> Vec<NativeTableGrid> {
-    let Some(capture) = TableCapture::new(observation, refs) else {
+    let Some(capture) = TableCapture::new(observation, refs, issues) else {
         return Vec::new();
     };
     if ["session", "id"].iter().any(|key| observation.get(key).and_then(TableValue::as_str).is_none()) {
         return Vec::new();
     }
-    if capture
-        .issues
+    if issues
+        .global
         .iter()
         .filter_map(|issue| {
             issue
@@ -5983,7 +6013,7 @@ pub(super) fn capture_table_grids(
             continue;
         };
         if !matches!(capture.role(token), Some("table" | "tree"))
-            || !capture.clean(token, &["role"], false)
+            || !capture.issues.clean(token, &["role"], false)
         {
             continue;
         }
@@ -6015,8 +6045,8 @@ pub(super) fn capture_table_grids(
                 .filter(|&index| index < count);
             let Some(index) = index else { continue };
             if capture.role(column) != Some("column")
-                || !capture.clean(column, &["role"], false)
-                || !capture.clean(column, &["structure", "index"], false)
+                || !capture.issues.clean(column, &["role"], false)
+                || !capture.issues.clean(column, &["structure", "index"], false)
                 || capture.scope(column, source_scopes) != Some(table_scope)
                 || !capture.parent_is(column, token)
             {
@@ -6248,6 +6278,39 @@ mod table_publication_tests {
     }
 
     #[test]
+    fn table_fields_only_visit_issues_for_the_queried_node_and_scope() {
+        let mut paths = vec![&["nodes", "row", "role"][..]; 512];
+        paths.extend([
+            &["nodes"][..],
+            &["nodes", "cell", "structure", "row_index", "detail"][..],
+        ]);
+        let source = observation(&paths);
+        let issues = SourceIssues::new(&source);
+
+        assert!(!issues.clean("row", &["role"], false));
+        assert!(issues.clean("cell", &["role"], false));
+        assert!(issues.clean("cell", &["structure", "column_index"], false));
+        assert!(!issues.clean("cell", &["structure", "row_index"], false));
+        assert!(!issues.clean("cell", &["structure"], false));
+        assert!(!issues.clean("cell", &["role"], true));
+        assert_eq!(issues.candidates("cell", false).count(), 1);
+        assert_eq!(issues.candidates("cell", true).count(), 2);
+    }
+
+    #[test]
+    fn issue_paths_keep_global_and_node_failures_separate() {
+        let source = observation(&[
+            &[], &["other"], &["nodes", "row"], &["nodes", "cell", "role"],
+        ]);
+        let issues = SourceIssues::new(&source);
+        assert!(!issues.clean("other", &["role"], true));
+        assert!(issues.clean("other", &["role"], false));
+        assert!(!issues.clean("row", &["structure", "index"], false));
+        assert!(!issues.clean("cell", &["role", "detail"], false));
+        assert!(issues.clean("cell", &["name"], false));
+    }
+
+    #[test]
     fn native_columns_distinguish_collection_partiality_from_missing_local_evidence() {
         let refs: HashMap<_, _> = [("0", "tree"), ("1", "row"), ("2", "cell"), ("3", "column")]
             .map(|(reference, token)| (reference.to_owned(), token.to_owned()))
@@ -6257,13 +6320,13 @@ mod table_publication_tests {
             .map(|reference| (reference.clone(), "0".to_owned()))
             .collect();
         let complete = observation(&[]);
-        let rows = capture_row_collections(&complete, &refs);
+        let rows = capture_row_collections(&complete, &refs, &SourceIssues::new(&complete));
         assert_eq!(rows["0"].rows, ["1"]);
         assert_eq!(rows["0"].children, ["1", "3"]);
         assert_eq!(rows["0"].cells["1"], ["2"]);
         let partial = observation(&[&["nodes"]]);
-        assert!(capture_row_collections(&partial, &refs).is_empty());
-        let grids = capture_table_grids(&partial, &refs, &scopes);
+        assert!(capture_row_collections(&partial, &refs, &SourceIssues::new(&partial)).is_empty());
+        let grids = capture_table_grids(&partial, &refs, &scopes, &SourceIssues::new(&partial));
         let [grid] = grids.as_slice() else {
             panic!("expected one exact native column grid")
         };
@@ -6273,13 +6336,46 @@ mod table_publication_tests {
             reference: "3".to_owned(), column: 1, targets: vec!["2".to_owned()],
         }]);
         let partial_cell = observation(&[&["nodes", "cell", "structure", "row_index"]]);
-        assert!(capture_table_grids(&partial_cell, &refs, &scopes).is_empty());
+        assert!(capture_table_grids(&partial_cell, &refs, &scopes, &SourceIssues::new(&partial_cell)).is_empty());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_ranges_require_exact_canonical_consecutive_decimal_ids() {
+        let source = ["0", "1", "2", "2", "3", "05", "6", "7", "8", "+9", "10", "11", "a"];
+        assert_eq!(ordered_reference_set(&source), "0–2, 2, 3, 05, 6–8, +9, 10, 11, a");
+        assert_eq!(ordered_reference_set(&["1", "02", "3"]), "1, 02, 3");
+        assert_eq!(ordered_reference_set(&["1", "+2", "3"]), "1, +2, 3");
+        assert_eq!(ordered_reference_set(&["18446744073709551615", "0", "1"]), "18446744073709551615, 0, 1");
+    }
+
+    #[test]
+    fn every_ordered_run_roundtrips_without_sorting_or_deduplication() {
+        let ids = ["0", "1", "2", "3", "02"];
+        for length in 0..=5 {
+            for mut seed in 0..ids.len().pow(length) {
+                let input: Vec<_> = (0..length).map(|_| {
+                    let id = ids[seed % ids.len()];
+                    seed /= ids.len();
+                    id
+                }).collect();
+                let text = ordered_reference_set(&input);
+                let mut expanded = Vec::new();
+                for item in text.split(", ").filter(|s| !s.is_empty()) {
+                    if let Some((a, b)) = item.split_once('–') {
+                        expanded.extend((a.parse::<u64>().unwrap()..=b.parse().unwrap()).map(|n| n.to_string()));
+                    } else {
+                        expanded.push(item.to_owned());
+                    }
+                }
+                assert_eq!(expanded, input);
+            }
+        }
+    }
 
     fn lines(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()

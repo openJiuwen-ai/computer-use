@@ -10,7 +10,6 @@ import ApplicationServices
     {
         let contract = context.resolved.contract
         let op = context.operation
-        let bound = context.command.target
         let kind = context.command.kind
         let intentKind = context.operation.request.kind
         let receipt = context.receipt
@@ -26,14 +25,35 @@ import ApplicationServices
             _ = try NativeObjectIntent(unit: "native_text_edit", kind: intentKind, parameters: op.request.parameters)
         }
         let selected = try context.access.units.selectedTextUnit(
-            bound, actuator: contract.actuator, receiver: contract.receiver)
+            context.resolved.binding.unit, actuator: contract.actuator, receiver: contract.receiver)
         let unit = NativeReceiverPreparation(
             application: selected.application, window: selected.window, element: selected.element,
             receiverRelation: selected.receiverRelation, cellEditor: selected.cellEditor)
         return .prepare {
+            var prepared: NativePreparedWebEditor?
             try await unit.prepare(
                 check: { try unit.validate(receiverContract, check: checkBoundary) },
-                ready: { try unit.readiness().ready }, onPreparation: receipt.recordPreparation)
+                ready: { try unit.readiness().ready }, onPreparation: receipt.recordPreparation,
+                beforeFocus: { check in
+                    // Focusing an inactive remote editor directly can briefly
+                    // transfer the real foreground to its presenter. Offer local
+                    // process activity first, without granting any input route.
+                    guard intentKind != "paste", selected.cellEditor == nil, selected.receiverRelation == nil,
+                        !BackgroundTarget(selected.application).isForeground,
+                        let identity = NativeSelectedTextProviderQualification.sampleWebContentIdentity(
+                            element: selected.element, presenterPID: selected.application.processIdentifier)
+                    else { return false }
+                    let context = NativeApplicationContextUnit(application: selected.application)
+                    let outcome = try await context.prepare(
+                        requirement: .optional, check: check, onPreparation: receipt.recordPreparation,
+                        onCleanupUnknown: receipt.recordCleanupUnknown,
+                        onNativePreparation: receipt.recordOptionalActivity)
+                    guard outcome == .posted || outcome == .activityObserved else { return false }
+                    prepared = NativePreparedWebEditor(
+                        editor: selected.element, window: selected.window, provider: identity.process)
+                    return true
+                })
+            op.preparedWebEditor = prepared
             receipt.detail = "Native receiver context confirmed; inspect editing capability before sending text."
             receipt.confirmation = "confirmed"
         }

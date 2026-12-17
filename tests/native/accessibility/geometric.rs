@@ -61,3 +61,33 @@ fn prose_scope_uses_the_current_block_source_and_does_not_share_across_captures(
     assert!(!scopes::document_flow_scope(&changed_plan, &changed_context, changed_key));
     assert!(scopes::document_flow_scope(&plan, &context, key));
 }
+
+#[test]
+fn invalid_grid_row_recovers_the_dependent_grid_but_keeps_its_peer() {
+    let projection = projection(
+        r#"{"ref":"0","role":"window","children":[
+          {"ref":"1","role":"table","children":[
+            {"ref":"2","role":"button","children":[]},{"ref":"3","role":"button","children":[]},
+            {"ref":"4","role":"button","children":[]},{"ref":"5","role":"button","children":[]}
+          ]},{"ref":"6","role":"button","children":[]}
+        ]}"#, 7,
+    );
+    let geometry = geometry(&[
+        (2, 0., 0., 10., 10.), (3, 40., 0., 10., 10.),
+        (4, 0., 30., 10., 10.), (5, 40., 30., 10., 10.),
+    ]);
+    let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+    let mut plan = GeometricPlan::seed(&context, true).unwrap();
+    patterns::apply_patterns(&mut plan, &context).unwrap();
+    let peer = plan.source_block(NodeId(6));
+    assert_eq!(plan.geometric_patterns[0].kind, "grid");
+    // At final validation the partition no longer supports one generated
+    // row. A row alone is not a closed recovery unit of the typed grid.
+    plan.parent_reports.insert(NodeId(2), ParentReport::Conflict);
+    let plan = validation::finish(plan, &context).unwrap();
+    assert!(plan.geometric_patterns.is_empty());
+    assert_eq!(plan.source_block(NodeId(6)), peer);
+    let table = plan.source_block(NodeId(1)).unwrap();
+    assert_eq!(plan.block_sources(table), [1, 2, 3, 4, 5].map(NodeId));
+    assert!(plan.decisions.iter().any(|decision| decision.starts_with("local-layout-fallback:1:")));
+}

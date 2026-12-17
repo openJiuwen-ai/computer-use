@@ -1,0 +1,179 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import AppKit
+import ScreenCaptureKit
+import XCTest
+@testable import ComputerUseDriver
+
+final class WindowCataloguePreparationTests: XCTestCase {
+    func testOnlyFixedImageReadsCanScheduleACatalogue() throws {
+        var target: [String: Any] = [
+            "session": "session", "instance": "app", "rootWindow": "root", "surface": "document",
+            "node": NSNull(), "capture": NSNull(),
+        ]
+        func begin(_ mode: String = "read", _ value: Any = true) throws -> NativeBeginRequest {
+            try NativeBeginRequest([
+                "mode": mode, "target": target, "intent": [
+                    "kind": mode == "read" ? "read" : "click", "parameters": ["windowCaptureCatalogue": value],
+                ] as [String: Any],
+            ] as [String: Any])
+        }
+        let joint = try NativeIntent([
+            "kind": "read", "parameters": ["windowCaptureCatalogue": true, "windowVisibility": true],
+        ] as [String: Any], mode: "read")
+        XCTAssertTrue(joint.windowVisibility)
+        XCTAssertTrue(joint.windowCaptureCatalogue)
+        for extra in [["windowVisibility": false], ["unknown": true]] {
+            XCTAssertThrowsError(try NativeIntent([
+                "kind": "read", "parameters": ["windowCaptureCatalogue": true].merging(extra) { _, new in new },
+            ] as [String: Any], mode: "read"))
+        }
+        XCTAssertNoThrow(try begin())
+        XCTAssertThrowsError(try begin("write"))
+        XCTAssertThrowsError(try begin("read", false))
+        target["node"] = "another"
+        XCTAssertThrowsError(try begin())
+        target["node"] = NSNull()
+        target["rootWindow"] = NSNull()
+        XCTAssertThrowsError(try begin())
+    }
+
+    @MainActor private func candidate(_ id: Int = 13) throws -> MediaWindow {
+        try MediaWindow(fields: [
+            "id": CGWindowID(id), "onScreen": true, "layer": 0, "title": "Document",
+            "x": 10.0, "y": 20.0, "width": 800.0, "height": 600.0,
+        ], catalogue: "metadata")
+    }
+
+    @MainActor func testCurrentWindowFactsMustStillIdentifyTheSameVisibleGeometry() throws {
+        let window = try candidate()
+        var info: [String: Any] = [
+            kCGWindowNumber as String: 13, kCGWindowOwnerPID as String: 20, kCGWindowName as String: "Document",
+            kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: true,
+        ]
+        func matches() -> Bool { window.matchesCurrentWindow(info, owner: 20, frame: window.frame) }
+        XCTAssertTrue(matches())
+        XCTAssertFalse(window.matchesCurrentWindow(info, owner: 21, frame: window.frame))
+        XCTAssertFalse(window.matchesCurrentWindow(info, owner: 20, frame: window.frame.offsetBy(dx: 2, dy: 0)))
+        for (key, value) in [
+            kCGWindowNumber as String: 14, kCGWindowName as String: "New",
+            kCGWindowLayer as String: 2, kCGWindowIsOnscreen as String: false,
+        ] as [String: Any] {
+            let old = info[key]
+            info[key] = value
+            XCTAssertFalse(matches())
+            info[key] = old
+        }
+        info[kCGWindowOwnerPID as String] = nil
+        XCTAssertFalse(matches())
+    }
+
+    @MainActor func testTakeExactlyOneWindowOnceWithoutRetargeting() async throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let replaced = NativeProcessIdentity(pid: owner.pid, parent: owner.parent, seconds: owner.seconds + 1,
+                                             microseconds: owner.microseconds, executable: owner.executable)
+        let original = try candidate(), sibling = try candidate(14)
+        func plan(_ windows: [MediaWindow]) -> WindowCataloguePreparation {
+            WindowCataloguePreparation(process: owner, window: 13) { windows }
+        }
+        let pending = plan([sibling, original])
+        let selected = try await pending.take(process: owner, window: 13)
+        let repeated = try await pending.take(process: owner, window: 13)
+        XCTAssertEqual(selected?.windowID, original.windowID)
+        XCTAssertNil(repeated)
+        let missing = try await plan([sibling]).take(process: owner, window: 13)
+        let ambiguous = try await plan([original, original]).take(process: owner, window: 13)
+        let wrongWindow = try await plan([original, sibling]).take(process: owner, window: 14)
+        let differentOwner = try await plan([original]).take(process: replaced, window: 13)
+        XCTAssertNil(missing)
+        XCTAssertNil(ambiguous)
+        XCTAssertNil(wrongWindow)
+        XCTAssertNil(differentOwner)
+    }
+
+    @MainActor func testDroppingTheReadCancelsUnusedMetadata() async throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let intent = try NativeIntent(["kind": "read", "parameters": ["windowCaptureCatalogue": true]], mode: "read")
+        let operation = NativeOperation(timeoutMs: 2000, writable: false, intent: intent, target: [:],
+                                        release: {}, cancelActive: {})
+        var queried = false
+        let plan = WindowCataloguePreparation(process: owner, window: 13) {
+            queried = true
+            return []
+        }
+        operation.windowCatalogue = plan
+        XCTAssertEqual(operation.finish(), "complete")
+        XCTAssertNil(operation.windowCatalogue)
+        await Task.yield()
+        let staged = try await plan.take(process: owner, window: 13)
+        XCTAssertNil(staged)
+        XCTAssertFalse(queried)
+    }
+
+    @MainActor func testOnlyAnOrdinaryMetadataMissCanFallBackAfterAServiceReply() async throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        func reply(_ error: Error) async throws -> MediaWindow? {
+            let plan = WindowCataloguePreparation(process: owner, window: 13) {
+                throw CaptureServiceFailure.decode(CaptureServiceFailure.encode(error))
+            }
+            return try await plan.take(process: owner, window: 13)
+        }
+        for code in [SCStreamError.Code.userDeclined, .userStopped] {
+            do {
+                _ = try await reply(NSError(domain: SCStreamErrorDomain, code: code.rawValue))
+                XCTFail("a user refusal must not lead to another catalogue query")
+            } catch let error as WindowCaptureRefused {
+                let failure = Driver.requestFailure(error, cancellation: nil, effectPossible: false, method: "capture")
+                XCTAssertEqual(failure.code, "capture_access_unavailable")
+            }
+        }
+        do {
+            _ = try await reply(WindowSharing.userStopFailure)
+            XCTFail("preserve the capture service suspension and its recovery guidance")
+        } catch let error as DriverError {
+            XCTAssertTrue(error.captureAccessUnavailable)
+            XCTAssertEqual(error.next, WindowSharing.userStopFailure.next)
+        }
+        let ordinary = try await reply(WindowCapturePending(description: "layout changed"))
+        XCTAssertNil(ordinary)
+    }
+
+    @MainActor func testPendingMetadataYieldsToTheLaterCaptureCollectionDeadline() async throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        var cancelled = false
+        let plan = WindowCataloguePreparation(process: owner, window: 13) {
+            signal.yield()
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch is CancellationError { cancelled = true }
+            return []
+        }
+        for await _ in started { break }
+        // Begin has a longer deadline. Capture reserves its own delivery time.
+        let budget = ObservationBudget(collectionDeadline: ProcessInfo.processInfo.systemUptime + 0.04)
+        do {
+            _ = try await RequestDiagnostics.$observationBudget.withValue(budget) {
+                try await plan.take(process: owner, window: 13)
+            }
+            XCTFail("expiration should belong to the capture")
+        } catch is ObservationBudgetExceeded {}
+        XCTAssertTrue(cancelled)
+    }
+
+    @MainActor func testCancellationWhileWaitingStillBelongsToTheCaller() async throws {
+        let owner = try XCTUnwrap(NativeProcessIdentity.read(getpid()))
+        let (progress, signal) = AsyncStream<Void>.makeStream()
+        let plan = WindowCataloguePreparation(process: owner, window: 13) {
+            signal.yield()
+            try await Task.sleep(for: .seconds(10))
+            return []
+        }
+        let awaiting = Task { @MainActor in try await plan.take(process: owner, window: 13) }
+        for await _ in progress { break }
+        awaiting.cancel()
+        do {
+            _ = try await awaiting.value
+            XCTFail("the waiting capture must observe cancellation")
+        } catch is CancellationError {}
+    }
+}

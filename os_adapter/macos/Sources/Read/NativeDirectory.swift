@@ -55,6 +55,7 @@ import ApplicationServices
     /// Native window adapters share this directory's retained identities. The
     /// defaults are live OS queries; tests replace only these leaf adapters.
     @MainActor struct WindowServices {
+        var observationTime: () -> Double = CaptureClock.now
         var locate: ((String) throws -> NSRunningApplication)? = nil
         var listIfAvailable: (NSRunningApplication) -> [NativeWindows.Window]? = { NativeWindows.listIfAvailable($0) }
         var trusted: () -> Bool = AXIsProcessTrusted
@@ -71,6 +72,7 @@ import ApplicationServices
         var parents: ([CGWindowID]) -> [CGWindowID: CGWindowID]? = { NativeWindowParents.read($0) }
         var isGone: (pid_t) -> Bool = { NativeProcessIdentity.isGone($0) }
         var role: (AXUIElement) -> String? = { AXAccess.read($0, kAXRoleAttribute).value as? String }
+        var published: @MainActor (pid_t, TimeInterval) throws -> Bool? = NativeWindowPublication.published
     }
     private let windowServices: WindowServices
     private var surfaces = [String: Surface]()
@@ -330,7 +332,7 @@ import ApplicationServices
         guard ApplicationInstances<NSRunningApplication>.isInstanceSelector(application),
             case .running(let app) = try state.discovery.locate(application)
         else { throw DriverError("root discovery requires an observed running-application id", code: .invalidRequest) }
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(windowServices.observationTime())
         let appChange = try changeStatus(app, application: application).stamp
         var roots = [[String: Any]](), reasons = [String]()
         if AXIsProcessTrusted() {
@@ -483,7 +485,7 @@ import ApplicationServices
         nativeID: @MainActor (AXUIElement) -> CGWindowID? = BackgroundEvents.nativeWindowID
     ) throws {
         guard case .value(let raw) = readWindows(),
-            let declared = NativeWindowDeclarationCapture.completeElements(raw)
+            let declared = AXAccess.completeElements(raw)
         else { throw currentCaptureUnconfirmed }
         if let target, declared.contains(where: { CFEqual($0, target) }) { return }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.05
@@ -495,6 +497,26 @@ import ApplicationServices
         throw currentCaptureUnconfirmed
     }
 
+    func prepareWindowKeyProvider(_ scope: String) throws {
+        guard let selected = surfaces[scope], selected.parent == nil, selected.element != nil,
+            let native = selected.native, windowServices.trusted(),
+            windowServices.process(native.process.pid) == native.process
+        else { return }
+        try RequestDiagnostics.checkCancellation()
+        let result = windowServices.activate?(selected.owner) ?? state.accessibilityActivation.ensure(selected.owner)
+        if WindowGeometry.inputDiagnosticsEnabled {
+            diagnose(["kind": "window_key_provider", "pid": selected.owner.processIdentifier,
+                      "status": result.kind.rawValue,
+                      "attribute": result.attribute?.rawValue as Any? ?? NSNull(),
+                      "writeStatus": result.writeStatus?.rawValue as Any? ?? NSNull()])
+        }
+        try RequestDiagnostics.checkCancellation()
+    }
+
+    func currentInputWindows(of owner: NSRunningApplication) -> [NativeWindows.Window] {
+        windowServices.list(owner)
+    }
+
     /// Visual input keeps native window identity independent of AX content.
     /// Re-read known modal/containment relations; an old capture's parent edge
     /// cannot by itself authorize input into a formerly attached child.
@@ -504,7 +526,7 @@ import ApplicationServices
         let selected = try windowScope(instance: instance, root: root, surface: id).surface
         let metadata = { ["rootWindow": root, "surface": id] as [String: Any] }
         let native = NativePointerTiming.measure("captureScope.nativeWindows", metadata: metadata) {
-            windowServices.list(selected.owner)
+            currentInputWindows(of: selected.owner)
         }
         let modalHints = try retainedModalHints(owner: selected.owner, native: native)
         let necessaryHints = modalHints.contains {
@@ -780,7 +802,7 @@ import ApplicationServices
         [
             "kind": kind, "session": session, "platform": "macos", "stopReasons": reasons,
             "observed": [
-                "id": UUID().uuidString, "startedAt": began, "completedAt": Int64(Date().timeIntervalSince1970 * 1000)
+                "id": UUID().uuidString, "startedAt": began, "completedAt": Int64(windowServices.observationTime())
             ]
         ]
     }
@@ -788,7 +810,7 @@ import ApplicationServices
     func windowCatalogue(
         appName: String, collect: () throws -> (windows: [[String: Any]], stopReasons: [String])
     ) rethrows -> [String: Any] {
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(windowServices.observationTime())
         let catalogue = try collect()
         var reply = result("windowCatalogue", began: began, reasons: catalogue.stopReasons)
         reply["appName"] = appName
@@ -797,11 +819,12 @@ import ApplicationServices
     }
 
     func applications(scope: NativeInspectQuery.ApplicationScope = .all(includeEnded: false)) throws -> [String: Any] {
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(windowServices.observationTime())
         let deadline = min((RequestDiagnostics.deadline ?? .infinity) - 0.2, ProcessInfo.processInfo.systemUptime + 3)
         let path: URL?, installation: NativeInstallation?, echo: [String: String]
         switch scope {
         case .all: (path, installation, echo) = (nil, nil, [:])
+        case .preferringRunning(let hint): (path, installation, echo) = (nil, nil, ["runningHint": hint])
         case .path(let requested):
             (path, installation, echo) = (URL(fileURLWithPath: requested), nil, ["path": requested])
         case .installation(let id):
@@ -811,7 +834,9 @@ import ApplicationServices
         var limited = false
         let includeSummary: Bool
         if case .all(_, windowSummary: true) = scope { includeSummary = true } else { includeSummary = false }
-        let entries = state.discovery.nativeApplications(path: path, windowSummary: includeSummary) {
+        let entries = state.discovery.nativeApplications(
+            path: path, windowSummary: includeSummary, runningHint: echo["runningHint"]
+        ) {
             let allowed = !Task.isCancelled && ProcessInfo.processInfo.systemUptime < deadline
             if !allowed { limited = true }
             return allowed
@@ -835,7 +860,9 @@ import ApplicationServices
         return value
     }
 
-    func collectSurfaces(_ application: String, profile: NativeInspectQuery.SurfaceProfile = .accessibility) throws -> [String: Any] {
+    func collectSurfaces(
+        _ application: String, profile: NativeInspectQuery.SurfaceProfile, deadline: TimeInterval
+    ) async throws -> [String: Any] {
         guard ApplicationInstances<NSRunningApplication>.isInstanceSelector(application) else {
             throw DriverError(
                 "surface discovery requires an observed running-application id; it never launches an application",
@@ -849,7 +876,7 @@ import ApplicationServices
             }
             app = observed
         }
-        let began = Int64(Date().timeIntervalSince1970 * 1000)
+        let began = Int64(windowServices.observationTime())
         var reasons = [String]()
         let appChange = try changeStatus(app, application: application, arm: profile == .accessibility).stamp
         var rootDiscoveryComplete = true
@@ -871,37 +898,51 @@ import ApplicationServices
                 "writeStatus": activation.writeStatus?.rawValue as Any? ?? NSNull()
             ]
         }
-        // NativeWindows already classifies visible menus. Reuse those exact
-        // facts; a second AX menu scan adds latency and can mix presentations.
-        let native = windowServices.listIfAvailable(app)
-        // Exact presence checks preserve identities even when this projection
-        // omitted their windows. No tree traversal is added to this cleanup.
-        releaseEndedScopes(owner: app, native: native ?? [])
-        if native == nil {
-            reasons.append("WindowServer catalogue unavailable")
-            rootDiscoveryComplete = false
+        func catalogue() throws -> ([NativeWindows.Window]?, [NativeApplicationAccess.Window]) {
+            // NativeWindows already classifies visible menus. Reuse those exact
+            // facts; a second AX menu scan adds latency and can mix presentations.
+            let native = windowServices.listIfAvailable(app)
+            // Exact presence checks preserve identities even when this projection
+            // omitted their windows. No tree traversal is added to this cleanup.
+            releaseEndedScopes(owner: app, native: native ?? [])
+            if native == nil {
+                reasons.append("WindowServer catalogue unavailable")
+                rootDiscoveryComplete = false
+            }
+            if !windowServices.trusted() {
+                reasons.append("accessibility permission unavailable; native windows are retained")
+                rootDiscoveryComplete = false
+            }
+            // Reuse the platform's explicit AX/WindowServer correspondence. This
+            // describes native ownership, not AppSelection's default-view policy.
+            let ax: [NativeApplicationAccess.Window]
+            do {
+                ax = try state.applications.windows(
+                    app, nativeWindows: native ?? [], profile: profile,
+                    modalHints: profile == .visual ? retainedModalHints(owner: app, native: native ?? []) : [],
+                    reportIssue: {
+                        reasons.append($0.detail)
+                        if $0.scope == .roots { rootDiscoveryComplete = false }
+                    })
+            } catch {
+                try RequestDiagnostics.checkCancellation()
+                reasons.append(
+                    "AX surface catalogue failed; native windows remain available: \(error.localizedDescription)")
+                rootDiscoveryComplete = false
+                ax = []
+            }
+            return (native, ax)
         }
-        if !windowServices.trusted() {
-            reasons.append("accessibility permission unavailable; native windows are retained")
-            rootDiscoveryComplete = false
-        }
-        // Reuse the platform's explicit AX/WindowServer correspondence. This
-        // describes native ownership, not AppSelection's default-view policy.
-        let ax: [NativeApplicationAccess.Window]
-        do {
-            ax = try state.applications.windows(
-                app, nativeWindows: native ?? [], profile: profile,
-                modalHints: profile == .visual ? retainedModalHints(owner: app, native: native ?? []) : [],
-                reportIssue: {
-                    reasons.append($0.detail)
-                    if $0.scope == .roots { rootDiscoveryComplete = false }
-                })
-        } catch {
-            try RequestDiagnostics.checkCancellation()
-            reasons.append(
-                "AX surface catalogue failed; native windows remain available: \(error.localizedDescription)")
-            rootDiscoveryComplete = false
-            ax = []
+        var (native, ax) = try catalogue()
+        if profile == .accessibility, RequestDiagnostics.observationBudget?.boundsAXReads != true,
+            rootDiscoveryComplete, let pending = NativeWindowPublication.pending(
+                pid: app.processIdentifier, startedAt: Double(began) / 1000, native: native ?? [], ax: ax),
+            try await NativeWindowPublication.wait(
+                pending, deadline: min(deadline, RequestDiagnostics.deadline ?? .infinity),
+                identify: windowServices.process, published: windowServices.published)
+        {
+            try windowServices.owner(app)
+            (native, ax) = try catalogue()
         }
         let visual = Dictionary(grouping: native ?? [], by: { state.applications.windowReference($0) })
         let relations = state.applications.windowParents(ax, native: native ?? [], pid: app.processIdentifier)

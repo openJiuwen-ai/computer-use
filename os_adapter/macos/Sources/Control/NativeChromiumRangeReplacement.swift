@@ -39,13 +39,20 @@ import ApplicationServices
 
     static func ownsEditor(_ element: AXUIElement) -> Bool {
         var names: CFArray?
-        guard AXUIElementCopyAttributeNames(element, &names) == .success, let attributes = names as? [String],
-            attributes.contains("AXEditableAncestor"),
+        let status = AXMessaging.optionalObservation(element, unavailable: AXError.cannotComplete) {
+            AXUIElementCopyAttributeNames(element, &names)
+        }
+        func writable(_ name: String) -> Bool? {
+            AXMessaging.optionalObservation(element, unavailable: nil) {
+                AXAccess.writable(element, name).value
+            }
+        }
+        guard status == .success, let attributes = names as? [String], attributes.contains("AXEditableAncestor"),
             !readOnly(explicit: AXAccess.read(element, "AXReadOnly").value as? Bool,
                       selectedTextWritable: attributes.contains(kAXSelectedTextAttribute)
-                          ? AXAccess.writable(element, kAXSelectedTextAttribute).value : nil,
+                          ? writable(kAXSelectedTextAttribute) : nil,
                       valueWritable: { attributes.contains(kAXValueAttribute)
-                          ? AXAccess.writable(element, kAXValueAttribute).value : nil })
+                          ? writable(kAXValueAttribute) : nil })
         else { return false }
         return ownsEditor(element: element, attributes: attributes,
                           ancestor: AXAccess.element(element, "AXEditableAncestor"),

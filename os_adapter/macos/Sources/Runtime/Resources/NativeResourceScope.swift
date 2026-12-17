@@ -6,6 +6,22 @@ import ApplicationServices
 /// Lifecycle service: resources are transferred once to NativeOperation, which
 /// alone releases them. No new retry, worker or operation state is introduced.
 @MainActor enum NativeResourceScope {
+    static func prepareAndCheck(
+        _ begin: NativeBeginRequest, resolved: NativeResourceTarget, access: NativeResourceAccess
+    ) throws -> [String: Any] {
+        // A delivered image can bind a typed window without opting its owner
+        // into AX. Preserve that first opt-in under the desktop lease, before
+        // resolving the live receiver and modal graph.
+        if begin.mode == "write", resolved.windowScope, !begin.intent.globalInput, begin.intent.kind == "key",
+            let key = begin.intent.parameters["key"] as? String, !key.contains("+"),
+            let retained = try access.scopes.retainedKeyWindow(begin.value["target"]),
+            let scope = retained["surface"] as? String
+        {
+            try access.directory.prepareWindowKeyProvider(scope)
+        }
+        return try CheckNativeResourceBoundaryPass.run(resolved, mode: begin.mode, access: access)
+    }
+
     static func begin(_ raw: Any?, timeoutMs: Int, access: NativeResourceAccess) async throws -> [String: Any] {
         let begin = try NativeBeginRequest(raw)
         guard !access.blocksNewOperation(begin.mode) else {
@@ -28,7 +44,7 @@ import ApplicationServices
             target: resolved.initial)
         var lease = mode == "write" && !borrowed ? try await DesktopLease.acquire() : nil
         do {
-            let binding = try CheckNativeResourceBoundaryPass.run(resolved, mode: mode, access: access)
+            let binding = try prepareAndCheck(begin, resolved: resolved, access: access)
             // Arm before any preparation/input. The returned read suffix can
             // consume events from the write-to-observation gap without an RPC.
             let appChange = mode == "write" && !resolved.globalInput && !resolved.heldDragCleanup
@@ -66,11 +82,12 @@ import ApplicationServices
                 let native = surface.native
             {
                 do {
-                    let visibility = try await access.sharing.preparePasteVisibility(
-                        native.mapping, owner: surface.owner, readOperation: op.token,
+                    let visibility = try await access.sharing.prepareWindowVisibility(
+                        native.mapping, owner: surface.owner, purpose: .read(op.token),
                         requiresVisibility: { deadline in
-                            try NativeWindowWebContent.published(in: surface.element, owner: surface.owner.processIdentifier,
-                                                                 until: deadline)
+                            try NativeWindowWebContent.isLocalWebContent(
+                                in: surface.element, owner: surface.owner.processIdentifier,
+                                until: deadline, includeDocumentHost: true)
                         },
                         onUnconfirmedStop: { lease in
                             if op.state == .active { op.observationVisibility = lease }
@@ -90,6 +107,18 @@ import ApplicationServices
                 } catch {
                     op.stop("read visibility preparation ended")
                     throw error
+                }
+            }
+            // Only a known window with an existing sharing stream can overlap
+            // its next catalogue with this joint tree-and-pixels read.
+            if request.windowCaptureCatalogue, CaptureServiceChannel.isAvailable, !access.sharing.pickerOnly,
+                let name = binding["surface"] as? String, let surface = access.directory.surface(name),
+                surface.window == binding["rootWindow"] as? String, let native = surface.native,
+                access.sharing.startedWindowIDs.contains(native.mapping.id),
+                (try? access.scopes.observationSurface(binding)) != nil
+            {
+                op.windowCatalogue = WindowCataloguePreparation(process: native.process, window: native.mapping.id) {
+                    try await MediaWindow.windows(of: native.application)
                 }
             }
             var result: [String: Any] = ["operation": op.token, "target": binding, "remainingMs": replyRemaining]

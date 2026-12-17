@@ -55,23 +55,26 @@ import ApplicationServices
             }
             initial = discovery
             releaseNode = {}
-        } else if visualTarget != nil {
-            guard mode == "write", NativePointerIntent.Kind(rawValue: intent) != nil
-                || ["drag_begin", "drag_move"].contains(intent)
-            else {
-                throw DriverError(
-                    "window image input supports pointer intents",
-                    code: .invalidRequest)
+        } else if let visualTarget {
+            if mode == "write", intent == "key" {
+                _ = try NativeWindowPointKey(begin.intent.parameters)
+            } else if mode != "write" || (NativePointerIntent.Kind(rawValue: intent) == nil
+                    && !["drag_begin", "drag_move"].contains(intent)) {
+                throw DriverError("window image input requires a point gesture or a positioned key", code: .invalidRequest)
             }
             try access.sharing.checkAvailable()
-            initial = try access.scopes.inputBinding(p["target"]).wire
+            initial = intent == "key" ? try access.scopes.retainedImageKey(visualTarget)
+                : try access.scopes.inputBinding(visualTarget).wire
             releaseNode = {}
         } else if windowScope {
             try access.sharing.checkAvailable()
-            initial =
-                mode == "read"
-                ? try access.scopes.readScope(p["target"]).wire
-                : try access.scopes.inputScope(p["target"], canonicalize: true).wire
+            if mode == "read" {
+                initial = try access.scopes.readScope(p["target"]).wire
+            } else if intent == "key", let retained = try access.scopes.retainedKeyWindow(p["target"]) {
+                initial = retained
+            } else {
+                initial = try access.scopes.inputScope(p["target"], canonicalize: true).wire
+            }
             releaseNode = {}
         } else {
             try access.sharing.checkAvailable()
@@ -90,7 +93,7 @@ import ApplicationServices
                 resolved = try access.scopes.observationTarget(p["target"])
             } else {
                 let input = try access.scopes.target(p["target"], canonicalize: true)
-                resolved = (input.wire, input.node)
+                resolved = (input.scope.wire, input.node)
             }
             guard let retained = access.objects.retainNode(resolved.node) else {
                 throw DriverError("operation target expired before retention", code: .staleTarget)

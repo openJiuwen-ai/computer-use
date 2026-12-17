@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -66,7 +67,13 @@ class NativeFactCollectionAdapter(Node["ComponentLease", "ReadSnapshot"]):
         # Sequential tree/pixel collection already shares one enclosing
         # operation deadline. Dividing its remainder again can deny a small
         # tree any collection time after the driver's own publication reserve.
-        query = read.bounded(cast("Callable[[], int]", control.remaining)())
+        remaining = cast("Callable[[], int]", control.remaining)()
+        if "query_deadline" in limits:
+            # Admission also spends the optional member's allowance.
+            remaining = min(remaining, int((limits["query_deadline"] - time.monotonic()) * 1000))
+            if remaining <= 0:
+                raise TimeoutError("Attached window query budget exhausted during admission")
+        query = read.bounded(remaining)
         return await self.reader.collect(
             read,
             node=request.target.node,

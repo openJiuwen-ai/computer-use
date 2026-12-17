@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
+from computer_use.session.operations import operation
 
 from ..visual.model import VisualElement as VisualElementRecord
 from .execution import synchronous
@@ -59,7 +60,7 @@ class VisualElement:
         return self._element.rect
 
     @property
-    def confidence(self) -> float:
+    def confidence(self) -> float | None:
         return self._element.confidence
 
     def _require_current_frame(self):
@@ -80,46 +81,40 @@ class VisualElement:
             detail += f" Current elements: {hints}."
         raise local_failure(detail, "stale_frame")
 
-    @property
-    def _center_delivered(self):
-        center = self._element.center
-        state = getattr(self._controller, "state", None)
-        if state is None:
-            return center
-        try:
-            coordinates = state(self._owner).delivered_coordinates
-        except Exception:  # noqa: BLE001 - fake controllers and unobserved owners fall back to the source image
-            return center
-        if coordinates is None:
-            return center
-        return coordinates.delivered_point(center)
-
-    @property
-    def target(self):
-        """Retain the region center in the owner's delivered image."""
-        self._require_current_frame()
-        return self._owner.point(self._center_delivered, window=self._window)
-
-    async def _point_action(self, intent, args):
+    async def _resolve_point(self):
         from computer_use.interaction.agent.scope import request_scope
 
-        from . import parameters
-        from .targets import image_target, target_request
+        from .targets import visual_target
 
         self._require_current_frame()
         owner = await request_scope(self._controller, self._owner, self._window)
-        point = parameters.point(self._center_delivered)
         try:
-            target = image_target(self._controller, owner, point)
+            index = getattr(self._owner, "_visual", None)
+            return owner, visual_target(self._controller, owner, self._element, index)
         except ComputerUseError as error:
-            if "image mapping" in (error.detail or ""):
+            if error.code == "snapshot_expired":
                 raise local_failure(
-                    "visual reference requires a delivered image; read in one call, then act in a later call",
+                    "visual reference requires a delivered image. Read again and resolve the region on the new frame.",
                     "stale_target",
                 ) from error
             raise
-        request = target_request(self._controller, target, intent, args, owner=owner)
-        return await self._controller.run(request)
+
+    @property
+    @synchronous
+    async def target(self):
+        """Retain the region center in its own delivered frame."""
+        _, target = await operation(self._resolve_point)
+        return target
+
+    async def _point_action(self, intent, args):
+        from .targets import target_request
+
+        async def execute():
+            owner, target = await self._resolve_point()
+            request = target_request(self._controller, target, intent, args, owner=owner)
+            return await self._controller.run(request)
+
+        return await operation(execute)
 
     @synchronous
     async def click(self, options=None):

@@ -468,3 +468,68 @@ def test_component_recovery_does_not_hide_cancellation_or_lost_generation(failur
     with pytest.raises(type(error)) as caught:
         asyncio.run(collect_component(port, "image", collect))
     assert caught.value is error
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("case", ["canvas", "rich", "peer", "partial", "denied", "no_prior_image", "refused"])
+def test_canvas_feedback_shares_the_fresh_tree_recheck(monkeypatch, isolated, case):
+    """Only the original image-first window may need conditional pixels on a tree follow-up."""
+    from computer_use.interaction.read.views.collection import CollectionPlan
+    from computer_use.interaction.read.views.initial_window import read_initial_window
+    from computer_use.interaction.read.views.related import RelatedRead
+    from computer_use.interaction.read.views.source import observation_source
+    from computer_use.session.interfaces import WindowIdentity
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr("computer_use.native.lifecycle.time.monotonic", lambda: clock.now)
+    port = Port(clock, isolated=isolated, expired_at="none", partial=False)
+    initial = directory(window("A"), focused="A")
+    final = directory(window("A"), focused="A", reasons=["peer incomplete"] if case == "partial" else [])
+    final["rootDiscoveryComplete"] = True
+    controller, app, _ = setup(initial)
+    controller.reader = reader = NativeAppReader(port)
+    target = Binding("session", "instance:A", "A", "surface:A")
+    origin = replace(target, surface="old") if case == "peer" else target
+    identity = WindowIdentity(origin.root_window, origin.surface, origin.instance)
+    related = RelatedRead(origin, (identity,), visual_target=None if case == "no_prior_image" else identity)
+    plan = CollectionPlan("A", "tree", related=related)
+    plan.capture_access_unavailable = case == "refused"
+    plan.update(initial, {"A": initial["surfaces"][0]})
+    assert plan.next()[1] == "tree"
+    steps = []
+
+    async def nodes(_token, selected, *_args, **_options):
+        steps.append("tree")
+        root = element(selected.node, "AXWindow", "Scene")
+        items = [root]
+        if case == "rich":
+            root["properties"].append(children(["field"]))
+            items.append(element("field", "AXTextField", "Project"))
+        return NativeReadCapture(snapshot(selected, nodes=items, scope="window").capture)
+
+    async def capture(_read, **_options):
+        steps.append("image")
+        if case == "denied":
+            raise TimeoutError("capture budget")
+        return replace(captured_part("A").image, target=replace(target, capture="new"))
+
+    async def discover(*_args, **_options):
+        steps.append("recheck")
+        return app._instance.anchor, final
+
+    port.nodes = nodes
+    reader.images.collect = capture
+    reader._discover = discover
+    parts = []
+    asyncio.run(read_initial_window(
+        controller, app, plan, initial, "tree", None, parts, observation_source("macos"), lambda _: None,
+    ))
+    needs_pixels = case in {"canvas", "partial", "denied"}
+    assert steps == (["tree", "image", "recheck"] if needs_pixels else ["tree", "recheck"])
+    assert len(parts) == 1 and parts[0].tree is not None
+    assert (parts[0].image is not None) == (case in {"canvas", "partial"})
+    if case == "partial":
+        assert parts[0].image.rechecked_scope is not None
+    if case == "denied":
+        assert any(gap.component == "image" for gap in parts[0].gaps)
+    assert plan.next() is None

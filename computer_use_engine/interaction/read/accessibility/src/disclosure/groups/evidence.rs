@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    super::{active_text, flag, has_value}, BlockId, CapturedGroupField, Classified, GroupError, GroupRequest, NodeId,
+    super::{active_text, flag, has_value}, BlockId, Classified, GroupError, GroupRequest, NodeId,
     Result, Value,
 };
 use crate::render::atoms::Format;
@@ -14,7 +14,7 @@ pub(super) fn present(value: Option<&Value>) -> bool { value.is_some_and(|value|
 
 impl<'r, 'a> Classified<'r, 'a> {
     pub(super) fn native(&self, id: NodeId) -> Option<&'a Value> {
-        self.request.snapshot.observation.get("nodes")?.get(self.request.tokens.get(id.0)?)
+        self.native_nodes.get(self.request.tokens.get(id.0)?.as_str()).copied()
     }
 
     pub(super) fn reference(&self, id: NodeId) -> Result<&str> {
@@ -216,17 +216,22 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
     let mut aliases = HashMap::new();
     let mut alias_order = Vec::new();
     let references = request.semantic.get("refs").and_then(Value::as_map).unwrap_or_default();
-    let mut reference_ids = HashMap::with_capacity(references.len());
-    for (reference, token) in references {
+    for (_, token) in references {
         let source = token.as_str().and_then(|token| token_index.get(token).map(|&id| (token, id)));
-        reference_ids.entry(reference.as_str()).or_insert(source.map(|(_, id)| id));
         if let Some((token, id)) = source {
             aliases.insert(token, id);
             alias_order.push(id);
         }
     }
+    let nodes = request.snapshot.observation.get("nodes").and_then(Value::as_map).unwrap_or_default();
+    let mut native_nodes = HashMap::with_capacity(nodes.len());
+    for (token, node) in nodes {
+        // Preserve Value::get semantics even when classifying a partial capture.
+        native_nodes.entry(token.as_str()).or_insert(node);
+    }
     let mut classified = Classified {
-        request, protections: HashMap::new(), members: block_members(request)?, native_fields: HashMap::new(),
+        request, protections: HashMap::new(), members: block_members(request)?,
+        native_nodes, native_fields: Default::default(),
         capture: [backend, session, id].map(str::to_owned), aliases, alias_order,
     };
     let uncertain = uncertain(&request.snapshot.observation);
@@ -234,7 +239,7 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
         let reasons = protections(&classified, *id, &uncertain);
         if !reasons.is_empty() { classified.protections.insert(*id, reasons); }
     }
-    for (_, native) in request.snapshot.observation.get("nodes").and_then(Value::as_map).into_iter().flatten() {
+    for (_, native) in nodes {
         for (_, relation) in native.get("relations").and_then(Value::as_map).into_iter().flatten() {
             if matches!(field(relation, "kind"), Some("children" | "parent" | "window")) { continue; }
             for target in seq(relation.get("targets")).iter().filter_map(Value::as_str) {
@@ -244,6 +249,28 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
             }
         }
     }
+    Ok(classified)
+}
+
+pub(super) struct Field<'a> {
+    pub(super) provider: &'a str,
+    pub(super) value: &'a Value,
+    pub(super) normalized: &'a Value,
+}
+
+pub(super) type Fields<'a> = HashMap<(NodeId, &'a str), Vec<Field<'a>>>;
+
+/// Only eligible content or background groups need to bind recovered fields.
+/// Keep capture values borrowed until a slot actually needs an owned copy.
+pub(super) fn fields<'a>(classified: &Classified<'_, 'a>) -> Fields<'a> {
+    let request = classified.request;
+    let references = request.semantic.get("refs").and_then(Value::as_map).unwrap_or_default();
+    let mut reference_ids = HashMap::with_capacity(references.len());
+    for (reference, token) in references {
+        let source = token.as_str().and_then(|token| classified.aliases.get(token)).copied();
+        reference_ids.entry(reference.as_str()).or_insert(source);
+    }
+    let mut fields = Fields::new();
     let records: HashMap<_, _> = seq(request.snapshot.facts.get("nodes")).iter().filter_map(|record|
         field(record, "node").map(|token| (token, record))).collect();
     for row in seq(request.semantic.get("fields")) {
@@ -252,7 +279,7 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
         let Some(source) = reference_ids.get(reference).copied().flatten() else { continue };
         let Some(record) = request.tokens.get(source.0).and_then(|token| records.get(token.as_str()).copied()) else { continue };
         if record.get("observed") == Some(&Value::Bool(false)) || field(field_value, "representation") != Some("field")
-            || !seq(record.get("requestedFields")).iter().any(|key| key.as_str() == Some(provider))
+            || record.get("fieldPaths").and_then(|paths| paths.get(provider)).is_none()
             || record.get("fieldStatus").and_then(|items| items.get(provider))
                 .and_then(|status| field(status, "state")).is_some_and(|state| state != "complete")
         {
@@ -260,10 +287,11 @@ pub(super) fn classify<'r, 'a>(request: &'r GroupRequest<'a>) -> Result<Classifi
         }
         let Some(value) = record.get("values").and_then(|items| items.get(provider)) else { continue };
         let Some(attribute) = field(field_value, "field") else { continue };
-        classified.native_fields.entry((source, attribute.to_owned())).or_default().push(CapturedGroupField {
-            source, native_field: provider.to_owned(), value: value.clone(),
-            normalized: field_value.get("normalized").cloned().unwrap_or(Value::Null), attribute: attribute.to_owned(),
+        #[cfg(test)]
+        super::INDEXED_FIELDS.set(super::INDEXED_FIELDS.get() + 1);
+        fields.entry((source, attribute)).or_default().push(Field {
+            provider, value, normalized: field_value.get("normalized").unwrap_or(&Value::Null),
         });
     }
-    Ok(classified)
+    fields
 }

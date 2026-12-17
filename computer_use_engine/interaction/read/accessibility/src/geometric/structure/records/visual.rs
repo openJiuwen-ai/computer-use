@@ -952,7 +952,7 @@ mod tests {
             }
             node.reference.clone()
         }).collect();
-        let compact = CompactSnapshot::prepare(prepared, None, 0).unwrap();
+        let compact = CompactSnapshot::prepare(prepared, None, 0, None).unwrap();
         assert_eq!(compact.visible_refs().unwrap().len(), 5);
         let text = compact.render(&mut Default::default()).unwrap().body.text();
         assert_eq!(text.matches("Entry: ").count(), owners.len(), "{text}");
