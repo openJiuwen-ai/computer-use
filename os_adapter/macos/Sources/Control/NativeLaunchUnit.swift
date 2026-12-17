@@ -7,6 +7,9 @@ import AppKit
 @MainActor struct NativeLaunchUnit {
     let installation: NativeInstallation
     let discovery: ApplicationDiscovery
+    var openApplication: @MainActor (URL, NSWorkspace.OpenConfiguration) async throws -> NSRunningApplication = {
+        try await NSWorkspace.shared.openApplication(at: $0, configuration: $1)
+    }
 
     static func backgroundConfiguration() -> NSWorkspace.OpenConfiguration {
         let configuration = NSWorkspace.OpenConfiguration()
@@ -16,15 +19,13 @@ import AppKit
         return configuration
     }
 
-    func perform(check: () throws -> Void, onDispatch: () throws -> Void) async throws -> (
+    func perform(check: () throws -> Void, onDispatch: () throws -> Void,
+                 opened: (NSRunningApplication) -> Void) async throws -> (
         application: [String: Any], launched: Bool
     ) {
         try check()
         try installation.validate()
-        let matches = NSWorkspace.shared.runningApplications.filter {
-            !$0.isTerminated
-                && $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path
-        }
+        let matches = discovery.runningInstances(of: installation)
         guard matches.count <= 1 else {
             throw DriverError(
                 "several running instances now match the selected installation", code: .ambiguousTarget,
@@ -43,15 +44,14 @@ import AppKit
             let activity = NativeInputActivity.begin(
                 device: .application, transport: .launch, mechanism: "NSWorkspace.openApplication")
             defer { activity?.returned() }
-            app = try await NSWorkspace.shared.openApplication(at: installation.url, configuration: configuration)
+            app = try await openApplication(installation.url, configuration)
             launched = true
         }
-        guard app.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == installation.url.path else {
-            throw DriverError("LaunchServices returned a different application installation", code: .staleTarget)
-        }
-        try await ApplicationDiscovery.waitForLaunchObservation(BackgroundTarget(app)) {
-            !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty
-        }
+        opened(app)
+        try await ApplicationDiscovery.waitForLaunchObservation(
+            BackgroundTarget(app),
+            presentationReady: { !launched || app.isFinishedLaunching || !NativeWindows.list(app).isEmpty },
+            installationReady: { try discovery.confirmsLaunch(of: installation, for: app) })
         try check()
         guard let entry = discovery.nativeEntry(for: app) else {
             throw DriverError(

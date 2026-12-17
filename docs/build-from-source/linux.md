@@ -71,11 +71,11 @@ uv pip install --python .venv "$wheel"
 .venv/bin/computer-use-permissions
 ```
 
-打开一个有窗口的应用。先列出运行中的应用，再用输出中的应用 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字。
+打开一个有窗口的应用。第一条命令会打印应用列表，从中选一个正在运行的应用，用它的 ID 替换 `APP_ID`。第二条命令应输出窗口里的控件或文字。
 
 ```sh
-.venv/bin/python -c "from computer_use import Computer; print([(a.id, a.display_name) for a in Computer().list_apps() if a.is_running])"
-.venv/bin/python -c "from computer_use import Computer; print(Computer().app('APP_ID').read(view='tree').text)"
+.venv/bin/python -c "from computer_use import Computer; Computer().list_apps()"
+.venv/bin/python -c "from computer_use import Computer; Computer().app('APP_ID').read(view='tree')"
 ```
 
 X11 会话支持截图和模拟键鼠输入。可将第二条的 `view='tree'` 改为 `view='both'`，检查返回结果的 `screenshot`。Wayland 下可读取应用公开的无障碍树并执行无障碍动作，`"ready":true` 表示观察所需的桌面资源已就绪。

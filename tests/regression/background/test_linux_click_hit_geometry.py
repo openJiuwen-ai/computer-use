@@ -518,6 +518,30 @@ def test_nested_pages_are_revealed_outermost_first_without_changing_target(click
     assert state.events[-2:] == [("down", "w", "A"), ("up", "w", "A")]
 
 
+@pytest.mark.parametrize("unavailable_at", [2, 3])
+def test_page_status_loss_before_selection_still_allows_original_scroll(click, unavailable_at):
+    state, run = click
+    unselected_page_scene(state)
+    queries = 0
+
+    def selected(index):
+        nonlocal queries
+        queries += 1
+        if queries == unavailable_at:
+            raise RuntimeError("Selection status temporarily unavailable")
+        return state.page_order[index] == state.selected_page
+
+    def scroll():
+        state.showing, state.selected_page = True, "page"
+        return True
+
+    state.on_scroll = scroll
+    state.provider_overrides["Selection", "is_child_selected", "tabs"] = selected
+    assert run() is None
+    assert state.selection_calls == [] and state.scroll_calls == [("A", (6,))]
+    assert state.events[-2:] == [("down", "w", "A"), ("up", "w", "A")]
+
+
 def test_missing_page_selection_evidence_preserves_existing_scroll_route(click):
     state, run = click
     unselected_page_scene(state)

@@ -192,7 +192,7 @@ impl<'a> DetailSource<'a> {
             }
         }
         let actions = node.get("actions").ok_or(TextError::Invalid("actions"))?;
-        let _ = write!(output, "\n\tNative actions: {}", json(actions, JsonFormat::Literal)?);
+        let _ = write!(output, "\n\tNative actions: {}", json(&crate::action_keys::details(actions), JsonFormat::Literal)?);
         if let Some(relations) = self.relations.get(token) {
             for relation in relations {
                 let property = quoted(member_text(relation, "property")?);

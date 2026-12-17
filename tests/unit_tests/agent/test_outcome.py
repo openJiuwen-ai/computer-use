@@ -154,17 +154,41 @@ viewport progress but is still outside the bounded preparation; no requested cli
 Effect: possible"""
 
 
-def test_a_click_that_was_never_sent_is_not_an_uncertain_click():
-    # community_meal (12-09) sent this result four times: the engine refused
-    # before the pointer moved but still reported "Effect: possible", so the
-    # model treated the Publish button as possibly clicked, re-read, found the
-    # form unchanged, and tried the same stale handle again until the budget ran
-    # out with the first note unpublished.
-    assert effect_of(UNSENT_CLICK) == "none"
+def test_unsent_click_keeps_viewport_progress_separate_from_requested_input():
+    # Scrolling changed the viewport even though the requested click did not land.
+    assert effect_of(UNSENT_CLICK) == "unconfirmed"
     marked = annotate(UNSENT_CLICK)
     assert marked.startswith(UNSENT_MARKER)
     assert "stale" in marked and "scroll" in marked.lower()
     assert annotate(marked) == marked
+
+
+def test_unsent_text_after_pointer_focus_keeps_possible_preparation_effects():
+    text = (
+        "ComputerUseError: type_text [Editor]: editor selection restoration failed; no requested input sent\n"
+        "Effect: possible"
+    )
+    progress = {"isError": True, "failure": {"code": "input_unavailable", "effect": "possible"}}
+    data, error = annotate_result({"content": text, "execution_progress": progress}, text)
+    assert effect_of(text) == "unconfirmed"
+    assert error == data["content"]
+    assert "NOT SENT" in error and "preparation" in error.lower()
+    assert "unchanged" not in error and "scroll" not in error.lower()
+
+
+@pytest.mark.parametrize("value", ["no requested input sent", UNSENT_CLICK])
+def test_successful_read_cannot_supply_an_input_failure(value):
+    text = f"Window 5, App: Notes.\nTree: full\n1 text area, Value:\n{value}"
+    progress = {"completion": "finished", "receipts": []}
+    data, error = annotate_result({"content": text, "execution_progress": progress}, None)
+    assert data["content"] == text
+    assert error is None
+
+
+def test_dispatched_input_evidence_overrides_unsent_text():
+    progress = {"isError": True, "failure": {"effect": "partial", "receipt": {"status": "dispatched"}}}
+    data, error = annotate_result({"content": UNSENT_CLICK, "execution_progress": progress}, UNSENT_CLICK)
+    assert data["content"] == error == MARKER + UNSENT_CLICK
 
 
 def test_an_unsent_click_is_marked_in_the_error_field_too():

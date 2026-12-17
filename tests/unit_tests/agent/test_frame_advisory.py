@@ -32,6 +32,17 @@ def test_unchanged_frame_after_a_click_is_reported():
     assert rail._frame_advisory(_frame("AAAA")) == _STILL_MARKER
 
 
+@pytest.mark.parametrize("action, expected", [(1, None), (9, _STILL_MARKER)])
+def test_truncated_receipts_keep_their_original_action_numbers(action, expected):
+    rail = _rail()
+    rail._frame_advisory(_frame("AAAA", after_action=None))
+    frame = _frame("AAAA", after_action=action)
+    frame["execution_progress"]["receipts"] = [
+        {"number": number, "status": "dispatched"} for number in range(2, 10)
+    ]
+    assert rail._frame_advisory(frame) == expected
+
+
 def test_a_frame_that_moved_says_nothing():
     rail = _rail()
     rail._frame_advisory(_frame("AAAA"))
