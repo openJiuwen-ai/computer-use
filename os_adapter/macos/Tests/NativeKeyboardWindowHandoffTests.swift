@@ -511,6 +511,26 @@ import XCTest
         } catch is CancellationError {}
     }
 
+    func testRefreshCanFinishObservingAnOrdinaryPauseBeforeTheDispatchReserve() async throws {
+        for (lastKey, deadline) in [(1.0, 8.0), (1.25, 8.0), (1.0, 1.6)] {
+            var time = 0.0
+            let budget = NativeKeyboardWindowHandoff.PauseBudget()
+            var completed = false
+            for _ in 0..<2 {
+                do {
+                    try await NativeKeyboardWindowHandoff.waitForTypingPause(
+                        deadline: deadline, budget: budget, check: {}, now: { time },
+                        idle: { time - min(time, lastKey) }, wait: { time += $0 })
+                    completed = true
+                    break
+                } catch is NativePreparationUnavailable {}
+            }
+            XCTAssertEqual(completed, deadline == 8)
+            if completed { XCTAssertEqual(time, lastKey + 0.55, accuracy: 0.001) }
+            XCTAssertLessThanOrEqual(time, deadline - 0.15)
+        }
+    }
+
     func testRefreshCanUseUnspentPauseTimeOnceTypingHasReallyStopped() async throws {
         // Both checks share one operation. A full final stability interval
         // fits in their combined wait but not in the second slice alone.
@@ -538,7 +558,7 @@ import XCTest
         }
     }
 
-    func testUnusedPauseTimeDoesNotExtendSustainedTypingOrTheDeadline() async throws {
+    func testRefreshNeverBorrowsDuringSustainedTypingOrSpendsTheDispatchReserve() async throws {
         for stop in [false, true] {
             let budget = NativeKeyboardWindowHandoff.PauseBudget()
             var t = 100.070
@@ -552,7 +572,10 @@ import XCTest
                         }, wait: { t += $0 })
                     XCTFail("Insufficient silence for a switch")
                 } catch is NativePreparationUnavailable {
-                    XCTAssertLessThanOrEqual(t, turn == 0 ? 100.82 : 101.57)
+                    // One last quiet interval may complete on the refresh.
+                    // Even continuous typing cannot move this deadline.
+                    let end = 100.070 + 1.5 + 0.067 + 0.55
+                    XCTAssertLessThanOrEqual(t, turn == 0 ? 100.82 : end)
                 }
                 if turn == 0 { t += 0.067 }
             }

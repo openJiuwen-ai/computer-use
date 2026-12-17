@@ -30,7 +30,7 @@ pytestmark = pytest.mark.usefixtures("native_read")
 @pytest.mark.parametrize("mode", [
     "normal", "partial", "changed", "focused", "modal", "closed", "new", "same_stamp", "denied", "tight",
     "no_prior", "rich", "document", "timeout", "cancel", "retired", "moved", "replaced", "caption",
-    "lost_recheck", "native_deadline", "retry_partial", "retry_same", "retry_moved", "retry_failed",
+    "lost_recheck", "native_deadline", "retry_partial", "retry_same", "retry_scope_event", "retry_failed",
     "begin_slow", "begin_spent", "active_child", "modal_child",
 ])
 def test_canvas_and_scheduled_attached_tree_share_one_directory_recheck(monkeypatch, mode, isolated):
@@ -119,7 +119,9 @@ def test_canvas_and_scheduled_attached_tree_share_one_directory_recheck(monkeypa
         steps.append("image")
         if mode == "denied":
             raise TimeoutError("no pixels")
-        return replace(captured_part("A").image, target=replace(target, capture="new"), scope_changed=mode == "retry_moved")
+        return replace(
+            captured_part("A").image, target=replace(target, capture="new"), scope_changed=mode == "retry_scope_event",
+        )
 
     async def discover(*_args, **_options):
         steps.append("recheck")
@@ -169,7 +171,7 @@ def test_canvas_and_scheduled_attached_tree_share_one_directory_recheck(monkeypa
         return
     assert batch.scope.directory is final
     if mode in {"same_stamp", "lost_recheck", "native_deadline"} or mode.startswith("retry_"):
-        if mode == "retry_moved":
+        if mode == "retry_scope_event":
             assert steps == ["A", "image", "recheck", "B", "again"]
         else:
             assert steps == ["A", "image", "B", "recheck", "again"]
@@ -177,7 +179,14 @@ def test_canvas_and_scheduled_attached_tree_share_one_directory_recheck(monkeypa
         if mode != "same_stamp":
             part = batch.parts[0]
             source = part.source
-            assert part.confirms_image(final) == (mode not in {"retry_same", "retry_moved"})
+            assert part.confirms_image(final) == (mode != "retry_same")
+            if mode == "retry_scope_event":
+                # The event did not change the root. A fresh catalogue
+                # confirms its pixels, but not a different parent chain.
+                assert part.image.scope_changed and part.image.rechecked_scope is not None
+                other = window("Owner")
+                moved = dict(parent, parent="Owner", parentState="known")
+                assert not part.confirms_image(directory(other, moved, child))
             assert part.image.target.capture == "new" and part.image.image is source.image.image
             assert source.source_directory is initial and not source.scope_confirmed
             assert any(gap.component == "directory" for gap in source.gaps)

@@ -123,7 +123,7 @@ import XCTest
             defer { recovery.stop() }
             do {
                 try await NativeFileDrag.expose(
-                    window: 42, start: start, end: end, hit: { _ in visible ? 42 : 83 },
+                    window: 42, start: start, end: end, hit: { _ in .init(windowServer: .window(visible ? 42 : 83), accessibility: nil) },
                     prepare: {
                         // AppKit accepted the first activation. Only the actual
                         // foreground and hit windows show whether it took effect.
@@ -157,6 +157,23 @@ import XCTest
         }
     }
 
+    func testMissingFileAttributesKeepTheOriginalSourceButAnotherFileDoesNot() throws {
+        let original = URL(fileURLWithPath: "/tmp/one")
+        try NativeFileDrag.checkSource(original: original, current: nil)
+        try NativeFileDrag.checkSource(original: original, current: original)
+        XCTAssertThrowsError(try NativeFileDrag.checkSource(original: original, current: URL(fileURLWithPath: "/tmp/two"))) {
+            XCTAssertEqual(($0 as? DriverError)?.code, .staleTarget)
+        }
+    }
+
+    func testIndependentDropEvidenceDistinguishesMissingAndConflictingHits() {
+        let window: CGWindowID = 91
+        XCTAssertFalse(NativeFileDrag.obstructed(.resolve(.failed(1)) { .noElement }, window: window))
+        XCTAssertFalse(NativeFileDrag.obstructed(.resolve(.unavailable) { .window(window) }, window: window))
+        XCTAssertTrue(NativeFileDrag.obstructed(.resolve(.failed(1)) { .window(83) }, window: window))
+        XCTAssertTrue(NativeFileDrag.obstructed(.resolve(.noWindow) { .window(window) }, window: window))
+    }
+
     func testOnlyTheCoveredFileWindowNeedsExposureAndTheReceiverIsCheckedAgain() async throws {
         enum Mode: CaseIterable { case ready, source, destination, held, stillCovered, unavailable, userTakeover }
         let source = CGPoint(x: 504, y: 221), destination = CGPoint(x: 284, y: 220)
@@ -166,20 +183,21 @@ import XCTest
                 try await NativeFileDrag.expose(
                     window: 91, start: source, end: mode == .held ? nil : destination, hit: { point in
                         if mode == .held { XCTAssertEqual(point, source) }
-                        if mode == .unavailable { return nil }
-                        if mode == .stillCovered { return 83 }
-                        if prepares > 0 || mode == .ready { return 91 }
-                        if mode == .destination { return point == destination ? 83 : 91 }
-                        return point == source ? 83 : 91
+                        if mode == .unavailable && point == destination {
+                            return .resolve(.unavailable) { .failed(-25204) }
+                        }
+                        let covered = mode == .stillCovered || (prepares == 0 && mode != .ready && mode != .unavailable
+                            && (mode == .destination ? point == destination : point == source))
+                        return .init(windowServer: .window(covered ? 83 : 91), accessibility: nil)
                     }, prepare: {
                         prepares += 1
                         if mode == .userTakeover { throw CancellationError() }
                     })
-                XCTAssertTrue([.ready, .source, .destination, .held].contains(mode))
+                XCTAssertTrue([.ready, .source, .destination, .held, .unavailable].contains(mode))
             } catch is CancellationError {
                 XCTAssertEqual(mode, .userTakeover)
             } catch let error as DriverError {
-                XCTAssertTrue([.stillCovered, .unavailable].contains(mode))
+                XCTAssertEqual(mode, .stillCovered)
                 XCTAssertEqual(error.code, .inputUnavailable)
             }
             XCTAssertEqual(prepares, [.ready, .unavailable].contains(mode) ? 0 : 1)

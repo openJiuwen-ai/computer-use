@@ -40,33 +40,49 @@ import ApplicationServices
         original = url
     }
 
-    private func hit(_ point: CGPoint) -> CGWindowID? {
-        BackgroundEvents.inputWindowHit(at: point, retained: host, nativeWindow: nativeWindow).windowID
+    private func hit(_ point: CGPoint) -> NativeInputWindowHit {
+        BackgroundEvents.inputWindowHit(at: point, retained: host, nativeWindow: nativeWindow)
+    }
+
+    /// The system drop destination is independent of our process address.
+    /// An empty WindowServer hit is conclusive. A failed lookup is not.
+    static func obstructed(_ result: NativeInputWindowHit, window: CGWindowID) -> Bool {
+        result.windowServer == .noWindow || result.windowID.map { $0 != window } == true
     }
 
     func require(_ point: CGPoint) throws {
-        guard hit(point) == host.id else {
+        if Self.obstructed(hit(point), window: host.id) {
             throw DriverError("the original window cannot receive this file drop", code: .inputUnavailable)
         }
     }
 
-    func requireSource(_ recipient: NativePointerRecipient, at point: CGPoint) throws {
-        guard Self.source(recipient.localDragHit, host: host, nativeWindow: nativeWindow) == original else {
+    static func checkSource(original: URL, current: URL?) throws {
+        if let current, current != original {
             throw DriverError("the file at the original drag point changed", code: .staleTarget)
         }
+    }
+
+    func requireSource(_ recipient: NativePointerRecipient, at point: CGPoint) throws {
+        // The initial classification already established a named file. A
+        // missing filename, role or reverse AX path does not identify a new one.
+        let current = recipient.localDragHit.flatMap { AXAccess.read($0, kAXURLAttribute).value as? URL }
+        try Self.checkSource(original: original, current: current)
         try require(point)
     }
 
     static func expose(
-        window: CGWindowID, start: CGPoint, end: CGPoint?, hit: (CGPoint) -> CGWindowID?,
+        window: CGWindowID, start: CGPoint, end: CGPoint?, hit: (CGPoint) -> NativeInputWindowHit,
         prepare: () async throws -> Void
     ) async throws {
         let points = [start, end].compactMap { $0 }
-        let current = points.map(hit)
-        if current.contains(where: { $0 != nil && $0 != window }) {
-            try await prepare()
-        } else if current.allSatisfy({ $0 == window }) { return }
-        guard points.allSatisfy({ hit($0) == window }) else {
+        let covered = points.contains { point in
+            let first = hit(point)
+            if first.windowID == window { return false }
+            return obstructed(first, window: window) || obstructed(hit(point), window: window)
+        }
+        guard covered else { return }
+        try await prepare()
+        if points.contains(where: { obstructed(hit($0), window: window) }) {
             throw DriverError("the original file drag window is still covered", code: .inputUnavailable)
         }
     }
@@ -119,7 +135,7 @@ import ApplicationServices
             try await Self.awaitExposure(
                 pending: {
                     guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
-                    return hit(start) != host.id || (end.map { hit($0) != host.id } ?? false)
+                    return [start, end].compactMap { $0 }.contains { Self.obstructed(hit($0), window: host.id) }
                 }, foreground: { target.isForeground },
                 raise: {
                     guard let nativeWindow, BackgroundEvents.nativeWindowID(nativeWindow) == host.id else { return }

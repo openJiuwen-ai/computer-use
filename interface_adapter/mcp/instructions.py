@@ -370,8 +370,8 @@ for the next captured page. Tree cursors go to Element.read. Slicing text saves 
 For deferred images use the indicated print_image call to recover that exact frame.
 
 All screenshot coordinates use the displayed image's pixels. Use the constructor beside
-each image. For a small target call p = app.point((x, y), window=ref) and p.preview().
-End the call to inspect the 3x crosshair crop. Its rulers show original image coordinates.
+each image. For a small target you can call p = app.point((x, y), window=ref) and p.preview().
+To inspect the 3x crosshair crop first, end the call. Its rulers show original image coordinates.
 Correct the point with the same constructor and window, then use app.click(at=p).
 Each separate window image has its own origin. A composite uses the whole canvas.
 Map custom crops back through any resize. Retained points follow window translation,
@@ -442,9 +442,9 @@ from computer_use import VisualRef
 app.element(VisualRef(1), window=2).click()
 ```
 
-`VisualRef(n)` resolves in the latest table. A new read reassigns numbers and invalidates
-earlier visual handles. A visual region supports pointer actions. For typing, paste or keys
-use an AX receiver after clicking.
+`VisualRef(n)` uses the latest table on this App handle. Reading again on that handle
+resets the numbers and invalidates its earlier visual handles. A visual region supports
+pointer actions. For typing, paste or keys use an AX receiver after clicking.
 
 ## Using the API
 

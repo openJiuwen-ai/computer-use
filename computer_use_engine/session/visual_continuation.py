@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Script-local visual targets without publishing a raw coordinate canvas."""
+"""Bind visual references to their own image without publishing new coordinate defaults."""
 
 import weakref
 from collections.abc import Callable
@@ -13,8 +13,8 @@ from computer_use.identity import WeakIdentityMap
 from computer_use.protocol.png import png_size
 
 from .image_coordinates import ImageCoordinates
-from .images import retain_visual_point
-from .interfaces import WindowIdentity
+from .images import register_image_delivery, retain_visual_point
+from .interface_images import InterfaceImage
 
 
 @dataclass
@@ -49,7 +49,38 @@ def script_visual_coordinates(png):
     return project(png) if project is not None else None
 
 
-def retain_visual_frame(instance, observation, image, epoch):
+_delivered = WeakIdentityMap()
+
+
+def _retain(frames, index, app, image, epoch, windows, coordinates=None):
+    # Keep the same capture tokens as a retained point. The index identity
+    # (not PNG bytes or a window number) bounds the lifetime of this binding.
+    frame = _Frame(app, image, epoch, coordinates, pending=frames is not _delivered)
+    frames.set(index, frame)
+    windows.retain_target_capture(
+        frame, *(part.image.target.capture for part in image.pieces if part.scope_confirmed)
+    )
+
+
+def bind_visual_delivery(instance, observation, image, epoch, windows):
+    """Keep the original map for as long as its exact delivered table is retained."""
+    if observation.source_screenshot is not image.png:
+        return
+    table, source = weakref.ref(observation.visual), weakref.ref(image)
+    app, registry = weakref.ref(instance), weakref.ref(windows)
+
+    def delivered():
+        index, canvas, references = table(), source(), registry()
+        if index is None or canvas is None or references is None or canvas.delivered != epoch or canvas.expired:
+            return
+        # Preserve the same map an explicit point would retain. Never apply the
+        # table's center to whichever window image another App last displayed.
+        _retain(_delivered, index, app, replace(canvas), epoch, references)
+
+    register_image_delivery(image.png, delivered)
+
+
+def retain_visual_frame(instance, observation, image, epoch, windows):
     """Only an exact table returned to this script can identify a pending image."""
     scope = _scope.get()
     if scope is None or not scope.active or observation.source_screenshot is not image.png:
@@ -58,42 +89,42 @@ def retain_visual_frame(instance, observation, image, epoch):
     coordinates = None if size == shown else ImageCoordinates(
         (size["width"], size["height"]), (shown["width"], shown["height"])
     )
-    scope.frames.set(observation.visual, _Frame(weakref.ref(instance), weakref.ref(image), epoch, coordinates))
+    _retain(scope.frames, observation.visual, weakref.ref(instance), image, epoch, windows, coordinates)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class _Frame:
     application: weakref.ReferenceType
-    source: weakref.ReferenceType
+    source: InterfaceImage
     epoch: int
     coordinates: ImageCoordinates | None
+    pending: bool
 
     def canvas(self, instance, window, epoch):
         """Use this script's exact presentation grid, without changing its source."""
-        image = self.source()
-        if self.application() is not instance or self.epoch != epoch or image is None:
+        image = self.source
+        if self.application() is not instance or self.epoch != epoch:
             raise local_failure("visual reference belongs to an earlier observation", "stale_frame")
         if window is not None:
             image = image.for_window(window)
         if image is None or image.expired:
             raise local_failure("visual reference belongs to an expired window image", "stale_frame")
+        if not self.pending:
+            return image
         # Identical source pixels may carry the previous map's delivery
         # epoch, even though this frame's visual table was never displayed.
         return replace(image, delivered=None, delivered_coordinates=self.coordinates)
 
-    def register(self, image, binding):
+    def register(self, image):
         """Authorize the resolved point copy only, never its source or an equal PNG."""
-        identity = WindowIdentity(binding.root_window, binding.surface, binding.instance)
-        source = self.application().sampled_window_images.get(identity)
-        if source is None or source.png is not image.png:
-            raise local_failure("visual reference belongs to a superseded image", "stale_frame")
         _scope.get().targets.set(image, self.epoch)
         retain_visual_point(image, self.epoch)
 
 
-def script_visual_frame(index):
+def visual_frame(index):
     scope = _scope.get()
-    return scope.frames.get(index) if scope is not None else None
+    inline = scope.frames.get(index) if scope is not None else None
+    return inline or _delivered.get(index)
 
 
 def script_visual_target(image, epoch):

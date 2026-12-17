@@ -78,6 +78,23 @@ import XCTest
               title: nil, width: 600, height: 360)
     }
 
+    func testPartialLocalFocusReportsKeepTheSameAddressedReceiver() throws {
+        let window = AXUIElementCreateApplication(812), child = AXUIElementCreateApplication(813)
+        for missing in ["local", "owner", "window", "id"] {
+            let state = NativeReceiverSnapshot(
+                windowRoute: missing == "window" ? "unknown" : "yes",
+                focus: ["owner", "window"].contains(missing) ? nil : child, ancestors: [], foreground: false,
+                window: window, scopeRoute: "yes",
+                focusedWindowRead: missing == "window" ? .unavailable(.cannotComplete) : .value(window),
+                rawFocus: child, rawFocusOwner: missing == "owner" ? nil : window,
+                rawLocalFocus: missing == "local" ? nil : true)
+            let actual = NativeWindowPointKey.localReceiver(
+                state, window: window, mapping: mapping, actualPID: { _ in 812 },
+                windowID: { _ in missing == "id" ? nil : 73 })
+            XCTAssertTrue(actual.map { CFEqual($0, child) } == true, missing)
+        }
+    }
+
     func testOnlyTheExactLocallyFocusedWindowOrItsRealResponderQualifies() throws {
         let window = AXUIElementCreateApplication(812), other = AXUIElementCreateApplication(813)
         for name in ["canvas", "child", "noFocus", "otherOwner", "otherWindow", "remote", "lost", "scope", "wid"] {
@@ -86,8 +103,8 @@ import XCTest
                 windowRoute: "yes", focus: name == "noFocus" ? nil : focus, ancestors: [], foreground: false,
                 window: window, scopeRoute: name == "scope" ? "no" : "yes",
                 focusedWindowRead: .value(name == "otherWindow" ? other : window),
-                rawFocus: focus, rawFocusOwner: name == "otherOwner" ? other : window,
-                rawLocalFocus: name == "lost" ? nil : true)
+                rawFocus: name == "noFocus" ? nil : focus, rawFocusOwner: name == "otherOwner" ? other : window,
+                rawLocalFocus: name != "lost")
             let actual = NativeWindowPointKey.localReceiver(
                 snapshot, window: window, mapping: mapping, actualPID: { _ in name == "remote" ? 813 : 812 },
                 windowID: { _ in name == "wid" ? 74 : 73 })
@@ -117,6 +134,9 @@ import XCTest
             query.focusReport = { _ in .unavailable }
             query.fieldWindow = { _ in root }
             query.focusedWindow = { _ in root }
+            query.fieldFocused = { _ in true }
+            XCTAssertTrue(try endpoint.validateFocus(using: query).map { CFEqual($0, receiver) } == true)
+            query.focusedWindow = { _ in sibling }
             XCTAssertThrowsError(try endpoint.validateFocus(using: query))
         }
     }

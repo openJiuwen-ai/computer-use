@@ -427,7 +427,8 @@ import ApplicationServices
 
         if case .element = report, expected.relation == nil, !expected.autocompleteCaret,
             expectedLocalFocus == nil { throw lost }
-        guard query.fieldWindow(editor).map({ CFEqual($0, owningWindow) }) == true,
+        let owner = query.fieldWindow(editor).map { CFEqual($0, owningWindow) }
+        guard owner ?? (CFEqual(editor, owningWindow) || query.windowID(editor) == original.id),
             query.windowID(owningWindow).map({ $0 == original.id }) != false else { throw lost }
         let sameFocusedWindow = query.focusedWindow(presenter).map { CFEqual($0, owningWindow) }
         switch report {
@@ -445,15 +446,16 @@ import ApplicationServices
             }
             try validateLocalWindow(focused, using: query, failure: .staleTarget)
             guard let final = query.focus(presenter), CFEqual(final, focused) || CFEqual(final, editor) else { throw lost }
-        case .absent:
-            guard sameFocusedWindow == true, query.fieldFocused(editor) == true else { throw lost }
-            // The provider can start reporting another field during the independent checks.
-            switch query.focusReport(presenter) {
-            case .absent: break
-            case .element(let final) where CFEqual(final, editor): break
-            default: throw lost
+        case .absent, .unavailable:
+            // The application's report can fail while the original window
+            // and field still report focus. A later positive report wins.
+            let focused = query.fieldFocused(editor)
+            guard sameFocusedWindow != false, focused != false else { throw lost }
+            if let final = query.focusReport(presenter).value {
+                guard CFEqual(final, editor) else { throw lost }
+            } else {
+                guard sameFocusedWindow == true, focused == true else { throw lost }
             }
-        case .unavailable: throw lost
         }
         return editor
     }

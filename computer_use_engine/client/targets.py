@@ -50,10 +50,6 @@ class Target:
             raise local_failure("preview() requires a screenshot point from App.point() or Computer.point().")
         return self._preview.draw()
 
-    def _check_previewed_click(self):
-        if self._preview is not None:
-            self._preview.check_click()
-
     def _window_ref_for(self, controller, instance):
         """Reuse a retained image's window within its originating application."""
         if self._image is None or self._controller is not controller:
@@ -166,15 +162,15 @@ def image_target(controller, owner, point):
 
 def visual_target(controller, owner, element, index):
     """Project only through the exact canvas which provided this OCR region."""
-    from computer_use.session.visual_continuation import script_visual_frame
+    from computer_use.session.visual_continuation import visual_frame
 
-    frame = script_visual_frame(index)
-    if frame is None:
-        image = input_image(controller, owner, current=False)
-    else:
-        binding = getattr(owner, "_window_identity", None)
-        window = binding.root_window if binding is not None else None
+    frame = visual_frame(index)
+    binding = getattr(owner, "_window_identity", None)
+    window = binding.root_window if binding is not None else None
+    if frame is not None:
         image = frame.canvas(instance_state(owner), window, controller.adapters.image_delivery_epoch())
+    else:
+        image = input_image(controller, owner, current=False)
     # An alias or another fixed-window read can replace the delivered image
     # without changing the visual table stored on this particular App handle.
     if visual_frame_id(image.png) != element.frame_id:
@@ -185,7 +181,7 @@ def visual_target(controller, owner, element, index):
 
 
 def _window_target(controller, owner, image, point, *, visual=False, frame=None):
-    if frame is None:
+    if frame is None or not frame.pending:
         image = replace(image)
     try:
         source, mappings = image.point_mappings(point)
@@ -201,8 +197,8 @@ def _window_target(controller, owner, image, point, *, visual=False, frame=None)
             piece, center = image.hit(point)
         else:
             center = piece.native_point(source)
-    if frame is not None:
-        frame.register(image, piece.image.target)
+    if frame is not None and frame.pending:
+        frame.register(image)
     target = Target(
         controller, owner, piece.image.target, _point=point, _image=image, _visual_center=center,
         _preview=PointPreview(image.png, point, image.delivered_coordinates), _internal=True,

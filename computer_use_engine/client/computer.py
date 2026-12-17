@@ -234,8 +234,6 @@ class Computer:
         if (at is None) == (target is None):
             raise local_failure("click expects exactly one of at or target")
         point = self._input_point(target if target is not None else at)
-        if isinstance(point, Target):
-            point._check_previewed_click()
         return self._global_input("click", parameters.click(options), (point,))
 
     @synchronous
@@ -912,7 +910,6 @@ class App:
         if force_pointer:
             click["pointerOnly"] = True
         if isinstance(at, Target):
-            at._check_previewed_click()
             return self._point_action(at, "click", click, window=window)
         at = parameters.point(at)
         return operation(lambda: self._controller.run(UIPointer(self, "click", (at,), click, window)))

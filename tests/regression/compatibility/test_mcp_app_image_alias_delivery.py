@@ -891,8 +891,8 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_script_clears_visual_authority_from_copied_contexts(self):
         from computer_use.session.visual_continuation import (
             script_visual_coordinates,
-            script_visual_frame,
             script_visual_target,
+            visual_frame,
         )
 
         stop = ExecutionCancellation()
@@ -911,7 +911,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         saved = self.runtime.task_namespace["saved"]
         inherited = self.runtime.task_namespace["inherited"]
         self.assertIsNone(inherited.run(script_visual_coordinates, None))
-        self.assertIsNone(inherited.run(script_visual_frame, observed.visual))
+        self.assertIsNone(inherited.run(visual_frame, observed.visual))
         self.assertFalse(inherited.run(script_visual_target, saved._image, images_state.image_delivery_epoch()))
         await self.assert_saved_visual_unavailable()
         self.write.arun.assert_not_awaited()
@@ -1131,38 +1131,31 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
                         "item.click()"
                     )
                     result = await self.runtime.execute({"executionId": len(self.events) + 1, "code": code})
-                    if key == "a":
-                        self.write.arun.assert_not_awaited()
-                        self.assertTrue(result.get("isError"))
-                        self.assertIn("superseded image", result["content"][-1]["text"])
-                    else:
-                        self.assertFalse(result.get("isError"))
-                        self.write.arun.assert_awaited_once()
-                        self.assertEqual(self.runtime.task_namespace["saved"]._binding, self.last_target())
-                        self.assertEqual(self.last_target().capture, "base")
+                    self.assertFalse(result.get("isError"), result.get("content", [])[-1:])
+                    self.write.arun.assert_awaited_once()
+                    self.assertEqual(self.runtime.task_namespace["saved"]._binding, self.last_target())
+                    self.assertEqual(self.last_target().capture, "base")
+                    self.write.arun.reset_mock()
         connection = self.global_connection()
         await self.execute("computer.click(target=saved)")
         locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
         self.assertEqual(locator["target"]["capture"], "base")
 
-    async def test_inline_visual_rechecks_window_aliases_and_the_delivery_epoch(self):
+    async def test_inline_visual_keeps_its_capture_across_alias_reads_but_not_an_epoch_reset(self):
         code = (
-            "from computer_use import VisualRef, ComputerUseError\n"
+            "from computer_use import VisualRef\n"
             "item = app.element(VisualRef(1))\n"
-            "saved = item.target\n"
             "later = capture(alias, 'a')\n"
-            "try:\n"
-            "    item.click()\n"
-            "except ComputerUseError as error:\n"
-            "    assert error.code == 'stale_frame'\n"
-            "else:\n"
-            "    raise AssertionError('The alias changed this frame')\n"
+            "saved = item.target\n"
+            "item.click()\n"
             "reset_epoch()\n"
         )
         self.runtime.task_namespace["reset_epoch"] = lambda: self.runtime.executor.call(images_state.reset_image_delivery)
         await self.visual_publication(code)
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target(), self.captures[0].pieces[0].image.target)
         await self.assert_saved_visual_unavailable()
-        self.write.arun.assert_not_awaited()
+        self.write.arun.assert_awaited_once()
 
     async def test_visual_action_and_preview_share_the_fixed_windows_projected_frame(self):
         _, text, _ = await self.visual_publication(size=(2500, 1000), fixed=True, visual="auto")
@@ -1185,21 +1178,48 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pixel, (1250, 500))
         self.assertEqual(piece.image.target, saved._binding)
 
-    async def test_visual_handle_never_rebinds_to_an_aliases_new_image(self):
+    async def test_visual_handle_preserves_its_delivered_capture_after_an_alias_reads(self):
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                await self.visual_publication(size=(2500, 1000), fixed=fixed)
+                source = self.captures[-1].pieces[0].image.target
+                window = ref(self.app, "a") if fixed else None
+                await self.execute(
+                    f"from computer_use import VisualRef\nitem = app.element(VisualRef(1), window={window})"
+                )
+                await self.execute("observe(alias, 'a')")
+                self.assertNotEqual(self.captures[-1].pieces[0].image.target.capture, source.capture)
+                with patch.object(self.controller, "run", new=self.visual_pointer):
+                    await self.execute("item.click()")
+                self.assertEqual(self.last_target(), source)
+                args = self.write.arun.call_args.args[0].intent.parameters
+                self.assertEqual((args["x"], args["y"]), (1250, 500))
+                self.assertIn(source.capture, self.controller.interfaces.windows.capture_references())
+
+    async def test_visual_capture_pin_expires_with_the_delivered_index(self):
+        import gc
+        import weakref
+
+        await self.visual_publication()
+        original = self.captures[0].pieces[0].image.target.capture
+        index = weakref.ref(self.runtime.task_namespace["o"].visual)
+        await self.execute("observe(alias, 'a')")
+        self.assertIn(original, self.controller.interfaces.windows.capture_references())
+        await self.visual_publication()
+        gc.collect()
+        self.assertIsNone(index())
+        self.assertNotIn(original, self.controller.interfaces.windows.capture_references())
+
+    async def test_identical_alias_pixels_do_not_invalidate_visual_reference(self):
         await self.visual_publication()
         await self.execute("from computer_use import VisualRef\nitem = app.element(VisualRef(1))")
         await self.execute("observe(alias, 'a')")
-        with patch.object(self.controller, "run", new=AsyncMock(return_value="sent")) as run:
-            await self.execute(
-                "from computer_use import ComputerUseError\n"
-                "try:\n"
-                "    item.click()\n"
-                "except ComputerUseError as error:\n"
-                "    assert error.code == 'stale_frame' and error.effect == 'none'\n"
-                "else:\n"
-                "    raise AssertionError('old label targeted the new frame')"
-            )
-        run.assert_not_awaited()
+        first, second = self.captures
+        self.assertEqual(first.png, second.png)
+        with patch.object(self.controller, "run", new=self.visual_pointer):
+            await self.execute("item.click()")
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target(), first.pieces[0].image.target)
 
     async def test_stopped_or_interrupted_preview_keeps_coordinates_without_suggesting_a_click(self):
         await self.execute("observe(window, 'a')")
@@ -1220,39 +1240,30 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         resumed = await self.execute("p.preview()")
         self.assertIn("click the retained point", resumed["content"][0]["text"])
 
-    async def test_window_preview_omission_and_correction_only_gate_the_previewed_point(self):
+    async def test_preview_does_not_veto_a_click_even_when_the_crop_is_omitted(self):
         await self.execute("observe(window, 'a')")
-        a = ref(self.app, "a")
-        await self.execute(f"p = app.point((20, 30), window={a})")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
         with patch.object(OutputBuffer, "TEXT_LIMIT", 1):
             omitted = await self.runtime.execute({"executionId": 2, "code": "p.preview()"})
         self.assertFalse(any(block["type"] == "image" for block in omitted["content"]))
-        blocked = await self.runtime.execute({"executionId": 3, "code": "app.click(at=p)"})
-        self.assertIn("Click not sent", blocked["content"][-1]["text"])
-
         self.controller.port.calls.public_call = nullcontext
         self.controller.interfaces.write = self.write
         with patch(
             "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
             AsyncMock(return_value=self.app._instance.directory),
         ):
-            result = await self.execute(f"q = app.point((40, 30), window={a})\napp.click(at=q)")
-            self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+            await self.execute("app.click(at=p)")
             self.write.arun.assert_awaited_once()
-            result = await self.runtime.execute(
-                {"executionId": 5, "code": "png = p.preview()\nprint_image(png)\npng.clear()\napp.click(at=p)"}
-            )
+            result = await self.execute("png = p.preview()\nprint_image(png)\npng.clear()\napp.click(at=p)")
             images = [b for b in result["content"] if b["type"] == "image"]
             self.assertEqual(len(images), 1)
             self.assertIn("Point preview", images[0]["_meta"]["computer-use"]["caption"])
             self.assertNotIn("observationScope", images[0]["_meta"]["computer-use"])
-            self.assertIn("Click not sent", result["content"][-1]["text"])
-            self.write.arun.assert_awaited_once()
-            await self.execute("app.click(at=p)")
         self.assertEqual(self.write.arun.await_count, 2)
-        action = self.write.arun.call_args.args[0]
-        self.assertEqual((action.intent.parameters["x"], action.intent.parameters["y"]), (20, 30))
-        self.assertEqual(action.target.capture, self.captures[0].pieces[0].image.target.capture)
+        for call in self.write.arun.await_args_list:
+            action = call.args[0]
+            self.assertEqual((action.intent.parameters["x"], action.intent.parameters["y"]), (20, 30))
+            self.assertEqual(action.target.capture, self.captures[0].pieces[0].image.target.capture)
 
     async def test_attached_menu_model_coordinates_keep_host_and_exact_popup_receiver(self):
         item = self.app._instance.members["b"]

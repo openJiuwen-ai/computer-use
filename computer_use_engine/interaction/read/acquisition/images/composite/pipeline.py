@@ -79,7 +79,8 @@ class InterfaceImagePipeline:
         members = dict(allowed(ui))
         # UIHandle exposes the separate instance catalogue to internal pipelines.
         # pylint: disable-next=protected-access
-        source_directories = [ui._instance.directory]
+        current_directory = ui._instance.directory
+        source_directories = [current_directory]
         confirmed, aliases = {}, {}
         requested, parent_bound = set(), set()
         images = []
@@ -97,8 +98,14 @@ class InterfaceImagePipeline:
             source = part.source
             # A parent-anchored capture supplies the member's pixels. The
             # existing coordinate contract requires the member's own binding.
-            # pylint: disable-next=protected-access
-            current_capture = current_matches and part.confirms_image(ui._instance.directory)
+            current_capture = current_matches and part.confirms_image(current_directory)
+            # A timed-out catalogue does not erase the native address of
+            # this image. Keep its own pixels only. Input still validates
+            # the retained capture, live geometry and modal state.
+            if current_matches and not current_capture and part.image is not None:
+                image = part.image
+                if image.retained_scope is not None and part.image_confirmed is not False:
+                    current_capture = image.retained_scope == image.member_scope(current_directory)
             if current_capture and part.target.root_window != key:
                 parent_bound.add(identity)
             confirmed[identity] = current_capture and identity not in parent_bound

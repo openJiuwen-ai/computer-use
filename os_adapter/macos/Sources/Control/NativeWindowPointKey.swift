@@ -33,13 +33,19 @@ import ApplicationServices
         actualPID: @MainActor (AXUIElement) -> pid_t? = BackgroundEvents.accessibilityProcessID,
         windowID: @MainActor (AXUIElement) -> CGWindowID? = BackgroundEvents.nativeWindowID
     ) -> AXUIElement? {
-        guard mapping.id != 0, windowID(window) == mapping.id, state.windowRoute == "yes", state.scopeRoute == "yes",
+        let focused = state.focusedWindowRead?.value.map { CFEqual(window, $0) }
+        let owner = state.rawFocusOwner.map { CFEqual(window, $0) }
+        guard mapping.id != 0, windowID(window).map({ $0 == mapping.id }) != false,
+            state.windowRoute != "no", state.scopeRoute == "yes",
             let reported = state.window, CFEqual(window, reported),
-            let focused = state.focusedWindowRead?.value, CFEqual(window, focused),
-            let owner = state.rawFocusOwner, CFEqual(window, owner),
-            let raw = state.rawFocus, let current = state.focus, CFEqual(current, raw),
-            state.rawLocalFocus == true, actualPID(current) == mapping.pid
+            let current = state.rawFocus, actualPID(current) == mapping.pid,
+            state.focus.map({ CFEqual(current, $0) }) != false, state.rawLocalFocus != false,
+            focused != false, owner != false
         else { return nil }
+        // AXFocusedWindow and the responder's own window are independent
+        // evidence. A partial report need not discard an addressed receiver.
+        let local = owner ?? (CFEqual(current, window) || windowID(current) == mapping.id)
+        guard local, focused == true || state.rawLocalFocus == true else { return nil }
         return current
     }
 

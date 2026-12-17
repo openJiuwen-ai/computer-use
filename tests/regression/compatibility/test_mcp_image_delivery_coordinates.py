@@ -233,7 +233,7 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
         self.assertEqual(connection.requests[0][1]["intent"]["parameters"]["x"], -200)
 
-    async def test_point_preview_reaches_the_model_before_the_retained_click(self):
+    async def test_point_preview_can_accompany_an_explicit_retained_click(self):
         for platform in ("macos", "windows", "linux"):
             with self.subTest(platform=platform), TemporaryDirectory() as directory_name:
                 connection = PrimitiveConnection(
@@ -256,11 +256,6 @@ class ImageDeliveryCoordinateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("3x magnified crop", images[0]["_meta"]["computer-use"]["caption"])
                 self.assertEqual(png_size(base64.b64decode(images[0]["data"])), {"width": 634, "height": 337})
                 self.assertEqual(base64.b64decode(images[0]["data"]), self.runtime.task_namespace["preview_png"])
-                self.assertIn("Click not sent", result["content"][-1]["text"])
-                self.assertEqual(result["_meta"]["computer-use"]["receipts"], [])
-                self.assertEqual(connection.requests, [])
-
-                result = await self.execute("computer.click(target=p)")
                 self.assertFalse(result.get("isError"), result)
                 methods = [method for method, _ in connection.requests]
                 self.assertEqual(methods, ["locatePoint", "begin", "execute", "finish"])

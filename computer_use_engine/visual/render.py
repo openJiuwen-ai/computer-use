@@ -40,7 +40,10 @@ def render_legend(index: VisualIndex, *, window=None, marked=True) -> str:
     lines = [
         heading + (", marked on the image):" if marked else ", text only):"),
         visual_reference_hint(window),
-        f'app.element("label"{owner}) tries AX first. A new read invalidates old visual elements and reassigns numbers.',
+        (
+            f'app.element("label"{owner}) tries AX first. '
+            "A new read on this App invalidates old visual elements and reassigns numbers."
+        ),
     ]
     for element in index.elements:
         # Each capture label is bounded to 256 units at the wire. Quote it

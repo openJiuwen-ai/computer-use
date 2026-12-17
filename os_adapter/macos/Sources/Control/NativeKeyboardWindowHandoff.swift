@@ -171,16 +171,18 @@ import ApplicationServices
         budget.unused = 0
         let dispatchBy = deadline - 0.15
         let until = min(dispatchBy, started + 0.75 + (remaining ?? 0))
-        // Only a refresh can settle an otherwise timely edit whose HID
-        // report is delayed. Charge that same lag once, never per report.
-        let maskedUntil = remaining == nil ? until : min(dispatchBy, until + quietInterval)
+        // Only a refresh can finish observing the last interval. This also
+        // covers a delayed HID report. Charge it once, never per report.
+        let settleUntil = remaining == nil ? until : min(dispatchBy, until + quietInterval)
         let protectedSince = observingSince ?? activity.map { _ in started }
         var changedAt: TimeInterval?
         func nextCheck() -> (earliest: TimeInterval, limit: TimeInterval) {
             let elapsed = idle()
             let current = now()
             let key = current - elapsed
-            guard let protectedSince else { return (key + quietInterval, until) }
+            // A final key observed within the shared wait may still
+            // settle. The fixed limit never follows additional keys.
+            guard let protectedSince else { return (key + quietInterval, settleUntil) }
             if let stamp = activity?() { changedAt = stamp }
             // The protected HID clock publishes bursts about 500 ms late.
             // A matching field callback is precise. Without one covering
@@ -196,9 +198,9 @@ import ApplicationServices
                 // and be waiting for its first report. Cover that gap once,
                 // never beyond one additional interval from the watch.
                 let gapEnd = min(latest, protectedSince) + quietInterval
-                return (max(protectedSince, gapEnd) + quietInterval, maskedUntil)
+                return (max(protectedSince, gapEnd) + quietInterval, settleUntil)
             }
-            return (max(protectedSince, latest) + quietInterval, maskedUntil)
+            return (max(protectedSince, latest) + quietInterval, settleUntil)
         }
 
         while true {

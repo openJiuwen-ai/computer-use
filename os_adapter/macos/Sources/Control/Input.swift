@@ -39,8 +39,8 @@ import Carbon
     }
 
     private static func withKeyboardLayout<Result>(
-        _ inputSource: TISInputSource?, asciiFallback: Bool, _ read: (UnsafePointer<UCKeyboardLayout>, UInt32) -> Result
-    ) -> Result? {
+        _ inputSource: TISInputSource?, asciiFallback: Bool, _ read: (UnsafePointer<UCKeyboardLayout>, UInt32) throws -> Result
+    ) rethrows -> Result? {
         var source = inputSource
         var property = source.flatMap { TISGetInputSourceProperty($0, kTISPropertyUnicodeKeyLayoutData) }
         if property == nil && asciiFallback {
@@ -48,11 +48,11 @@ import Carbon
             property = source.flatMap { TISGetInputSourceProperty($0, kTISPropertyUnicodeKeyLayoutData) }
         }
         guard let property else { return nil }
-        return withExtendedLifetime(source) {
+        return try withExtendedLifetime(source) {
             let data = unsafeBitCast(property, to: CFData.self)
             guard let bytes = CFDataGetBytePtr(data) else { return nil }
             let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
-            return read(layout, UInt32(LMGetKbdType()))
+            return try read(layout, UInt32(LMGetKbdType()))
         }
     }
 
@@ -195,12 +195,14 @@ import Carbon
         let keyboardType: UInt32?
 
         @MainActor func validateDown(
-            at index: Int, receiver: () throws -> Void, binding: () throws -> KeyChord
+            at index: Int, receiver: () throws -> Void, binding: () throws -> KeyChord?
         ) throws {
             // Receiver checks may call into the target. Recheck the typing
             // key last, without rebinding an in-progress shortcut.
             try receiver()
-            if keyboardType != nil, index == 0 || index == modifiers.count, try binding() != self {
+            if keyboardType != nil, index == 0 || index == modifiers.count,
+                let current = try binding(), current.code != code || current.modifiers != modifiers
+            {
                 throw DriverError("the keyboard layout changed before the shortcut key", code: .inputUnavailable)
             }
         }
@@ -210,6 +212,18 @@ import Carbon
         _ key: String,
         layout: @MainActor () -> TISInputSource? = currentKeyboardLayout
     ) throws -> KeyChord {
+        guard let binding = try sampleChord(key, layout: layout) else {
+            throw DriverError("cannot read the current keyboard layout", code: .inputUnavailable)
+        }
+        return binding
+    }
+
+    /// Nil means there was no layout to compare with an already encoded key.
+    /// A readable layout that cannot produce the glyph is a real mismatch.
+    static func sampleChord(
+        _ key: String,
+        layout: @MainActor () -> TISInputSource? = currentKeyboardLayout
+    ) throws -> KeyChord? {
         let parts = key.split(separator: "+", omittingEmptySubsequences: false).map(String.init)
         let names = Array(parts.dropLast())
         guard Set(names).count == names.count, names.allSatisfy({ modifiers[$0] != nil }) else {
@@ -230,7 +244,7 @@ import Carbon
         // (Shift+1). The final '+' and '?' instead request the literal glyph.
         let command = names.contains("super")
         let control = names.contains("ctrl") && glyph.utf8.first.map { (97...122).contains($0) } == true
-        let binding: KeyChord? = withKeyboardLayout(layout(), asciiFallback: false) { layout, keyboardType in
+        return try withKeyboardLayout(layout(), asciiFallback: false) { layout, keyboardType in
             guard let key = glyphKey(glyph, requiresShift: literal != nil && explicitShift, translate: { code, shifted in
                 @MainActor func character(shifted: Bool, command: Bool) -> String? {
                     translatedCharacter(layout: layout, keyboardType: keyboardType, code: code, shifted: shifted,
@@ -247,14 +261,12 @@ import Carbon
                     return character(shifted: true, command: false)
                 }
                 return value
-            }) else { return nil }
+            }) else {
+                throw DriverError("the current keyboard layout has no matching typing key for \(glyph)", code: .inputUnavailable)
+            }
             return KeyChord(code: key.code, modifiers: key.shifted && !explicitShift ? names + ["shift"] : names,
                 keyboardType: keyboardType)
-        } ?? nil
-        guard let binding else {
-            throw DriverError("the current keyboard layout has no matching typing key for \(glyph)", code: .inputUnavailable)
         }
-        return binding
     }
 
     /// Validation must happen before an element command performs focus preparation.
@@ -358,7 +370,7 @@ import Carbon
         }
         try await withPreparedRoute(
             source: source, delivery: delivery, validate: validate, onDispatch: { receiver in
-                try onDispatch { try encoded.validateDown(at: index, receiver: receiver) { try chord(key) } }
+                try onDispatch { try encoded.validateDown(at: index, receiver: receiver) { try sampleChord(key) } }
             }, onPosted: onPosted,
             onCleanupUnknown: onCleanupUnknown, beforeFirstKeyDown: beforeFirstKeyDown,
             onValidatedFocus: captureFocus

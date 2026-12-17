@@ -26,7 +26,7 @@ import XCTest
         let original = board.changeCount
         XCTAssertNil(board.pasteboardItems?.first?.data(forType: extra))
         XCTAssertThrowsError(try PasteboardTransaction(board)) { error in
-            XCTAssertEqual((error as? DriverError)?.code, .inputUnavailable)
+            XCTAssertEqual((error as? NativeRouteUnavailable)?.code, .inputUnavailable)
         }
         XCTAssertEqual(board.changeCount, original)
         XCTAssertEqual(board.string(forType: .string), "old")

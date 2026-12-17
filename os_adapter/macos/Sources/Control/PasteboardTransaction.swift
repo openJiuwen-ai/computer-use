@@ -27,6 +27,7 @@ import AppKit
     }
     private typealias Contents = [[Representation]]
     private let pasteboard: NSPasteboard
+    private let readItems: () -> [NSPasteboardItem]?
     private let original: Contents
     private let initialChange: Int
     private var ownedChange: Int?
@@ -39,14 +40,14 @@ import AppKit
     private func mutate<T>(
         _ mechanism: String, stage: NativeInputActivity.Stage, matching contents: Contents, generation: Int,
         checking check: (() throws -> Void)? = nil, _ body: () -> T
-    ) rethrows -> T? {
+    ) throws -> T? {
         let effect = NativeInputActivity.begin(
             device: .clipboard, transport: .clipboard, mechanism: mechanism, stage: stage)
         // Activity capture can call into the OS. An intervening user copy
         // must win before both the clear and the subsequent append.
         var invoked = false
         defer { effect?.returned(nativeInvoked: invoked) }
-        guard matches(contents, generation: generation) else { return nil }
+        guard try matches(contents, generation: generation) else { return nil }
         // Reading promised data can outlive a request. Cancellation stops
         // publication, while cleanup must still restore a cleared board.
         try check?()
@@ -54,13 +55,14 @@ import AppKit
         return body()
     }
 
-    init(_ pasteboard: NSPasteboard = .general) throws {
+    init(_ pasteboard: NSPasteboard = .general, readItems: (() -> [NSPasteboardItem]?)? = nil) throws {
         self.pasteboard = pasteboard
+        self.readItems = readItems ?? { pasteboard.pasteboardItems }
         initialChange = pasteboard.changeCount
-        original = try Self.contents(of: pasteboard)
-        guard pasteboard.changeCount == initialChange else {
+        guard let snapshot = try Self.snapshot(pasteboard, generation: initialChange, readItems: self.readItems) else {
             throw OwnershipChanged(description: "The clipboard changed before paste. No paste was sent.")
         }
+        original = snapshot
     }
 
     static func readableItems(
@@ -75,9 +77,9 @@ import AppKit
         return items
     }
 
-    private static func contents(of pasteboard: NSPasteboard) throws -> Contents {
+    private static func contents(of entries: [NSPasteboardItem]) throws -> Contents {
         var items = Contents()
-        for item in try readableItems(pasteboard.pasteboardItems, types: pasteboard.types) {
+        for item in entries {
             let representations = try item.types.map { type in
                 guard let bytes = item.data(forType: type) else {
                     throw DriverError(
@@ -90,14 +92,30 @@ import AppKit
         return items
     }
 
+    /// Nil is a witnessed ownership change. Retry a failed materialization
+    /// once within the same generation, without reacquiring a newer copy.
+    private static func snapshot(
+        _ board: NSPasteboard, generation: Int, readItems: () -> [NSPasteboardItem]?, expected: Contents? = nil
+    ) throws -> Contents? {
+        for _ in 0..<2 {
+            guard board.changeCount == generation else { return nil }
+            guard let items = try? readableItems(readItems(), types: board.types) else { continue }
+            // A new advertised type already proves a change, even if the
+            // new owner has yet to supply the bytes for that type.
+            if let expected, items.map(\.types) != expected.map({ $0.map(\.type) }) { return nil }
+            if let contents = try? contents(of: items) {
+                return board.changeCount == generation ? contents : nil
+            }
+        }
+        guard board.changeCount == generation else { return nil }
+        throw NativeRouteUnavailable(description: "clipboard contents could not be verified")
+    }
+
     /// changeCount is an ownership generation, not a content revision. Another
     /// writer can replace a representation without calling clearContents(), so
     /// retaining the generation alone does not authorize overwriting its copy.
-    private func matches(_ contents: Contents, generation: Int) -> Bool {
-        guard pasteboard.changeCount == generation, let current = try? Self.contents(of: pasteboard),
-            current == contents
-        else { return false }
-        return pasteboard.changeCount == generation
+    private func matches(_ contents: Contents, generation: Int) throws -> Bool {
+        try Self.snapshot(pasteboard, generation: generation, readItems: readItems, expected: contents) == contents
     }
 
     /// Scoped input reaches this hook only after the entire paired chord is
@@ -124,7 +142,7 @@ import AppKit
         // supplies the requested paste. Multiple items, other formats and
         // even canonically equivalent spellings still require publication.
         if original == temporary {
-            guard matches(original, generation: initialChange) else {
+            guard try matches(original, generation: initialChange) else {
                 throw OwnershipChanged(description: "The clipboard changed before paste. No paste was sent.")
             }
             try RequestDiagnostics.checkCancellation()
@@ -158,15 +176,17 @@ import AppKit
         guard let written else {
             throw OwnershipChanged(description: "The clipboard changed before paste. No paste was sent.")
         }
-        if matches(temporary, generation: ownedChange) { ownedContents = temporary }
-        guard written, ownedContents == temporary else {
+        // Keep the expected content for cleanup even if the next sample
+        // fails. Restoration still checks the actual generation and bytes.
+        if written || (try? matches(temporary, generation: ownedChange)) == true { ownedContents = temporary }
+        guard written else {
             throw DriverError("could not place text on the clipboard; no paste sent", code: .inputUnavailable)
         }
         try validateOwnership()
     }
 
     func validateOwnership() throws {
-        guard let ownedChange, let ownedContents, matches(ownedContents, generation: ownedChange) else {
+        guard let ownedChange, let ownedContents, try matches(ownedContents, generation: ownedChange) else {
             throw OwnershipChanged(
                 description: "The clipboard changed before the paste command. No further input was sent.")
         }
@@ -322,7 +342,12 @@ import AppKit
     /// The optional writer allows a named-board test to reproduce service write
     /// failure; ordinary paste operations always use NSPasteboard.writeObjects.
     @discardableResult func restore(writeItems: (([NSPasteboardItem]) -> Bool)? = nil) -> RestoreResult {
-        guard let ownedChange, let ownedContents, matches(ownedContents, generation: ownedChange) else {
+        do { return try restoreChecked(writeItems: writeItems) }
+        catch { return .failed }
+    }
+
+    private func restoreChecked(writeItems: (([NSPasteboardItem]) -> Bool)?) throws -> RestoreResult {
+        guard let ownedChange, let ownedContents, try matches(ownedContents, generation: ownedChange) else {
             return .ownershipLost
         }
         // A matching board was still checked before both downs and at
@@ -344,17 +369,17 @@ import AppKit
         // clipboard and only then discovering an unrepresentable original item.
         self.ownedChange = nil
         self.ownedContents = nil
-        let cleared = mutate(
+        let cleared = try mutate(
             "NSPasteboard.clearContents", stage: .cleanup, matching: ownedContents, generation: ownedChange
         ) { pasteboard.clearContents() }
         guard let restoreChange = cleared else { return .ownershipLost }
-        if items.isEmpty { return matches([], generation: restoreChange) ? .restored : .ownershipLost }
-        let written = mutate("NSPasteboard.writeObjects", stage: .cleanup, matching: [], generation: restoreChange) {
+        if items.isEmpty { return try matches([], generation: restoreChange) ? .restored : .ownershipLost }
+        let written = try mutate("NSPasteboard.writeObjects", stage: .cleanup, matching: [], generation: restoreChange) {
             writeItems?(items) ?? pasteboard.writeObjects(items)
         }
         guard let written, pasteboard.changeCount == restoreChange else { return .ownershipLost }
         guard written else { return .failed }
-        guard matches(original, generation: restoreChange) else { return .ownershipLost }
+        guard try matches(original, generation: restoreChange) else { return .ownershipLost }
         return .restored
     }
 }

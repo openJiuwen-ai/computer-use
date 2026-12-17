@@ -5,6 +5,51 @@ import XCTest
 @testable import ComputerUseDriver
 
 @MainActor final class TemporaryPasteboardOwnershipTests: XCTestCase {
+    func testUnreadableSampleDoesNotInventAnInterveningCopy() throws {
+        for matching in [false, true] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            XCTAssertTrue(board.setString("original", forType: .string))
+            var missing = 0
+            let transaction = try PasteboardTransaction(board, readItems: {
+                if missing > 0 { missing -= 1; return nil }
+                return board.pasteboardItems
+            })
+            missing = 1
+            try transaction.install(matching ? "original" : "temporary")
+            missing = 1
+            try transaction.validateOwnership()
+            missing = 2
+            XCTAssertThrowsError(try transaction.validateOwnership()) {
+                XCTAssertFalse($0 is PasteboardTransaction.OwnershipChanged)
+            }
+            missing = 1
+            XCTAssertEqual(transaction.restore(), matching ? .unchanged : .restored)
+            XCTAssertEqual(board.string(forType: .string), "original")
+        }
+    }
+
+    func testCopyDuringFailedReadWinsOverAnyRetry() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        XCTAssertTrue(board.setString("original", forType: .string))
+        var copy = false
+        let transaction = try PasteboardTransaction(board, readItems: {
+            if copy {
+                copy = false
+                board.clearContents()
+                XCTAssertTrue(board.setString("later", forType: .string))
+                return nil
+            }
+            return board.pasteboardItems
+        })
+        copy = true
+        XCTAssertThrowsError(try transaction.install("temporary")) {
+            XCTAssertTrue($0 is PasteboardTransaction.OwnershipChanged)
+        }
+        XCTAssertEqual(board.string(forType: .string), "later")
+    }
+
     func testDesktopPasteCannotPublishBeforeItsChordAndInputSourceAreReady() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }

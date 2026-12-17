@@ -393,6 +393,9 @@ class AcquisitionPipeline(Pipeline["ReadPlan", "AcquiredObservation"]):
                     "Window directory recheck budget exhausted: "
                     + (error.detail if isinstance(error, NativeRequestDeadline) else str(error)),
                 )
+                if components.image is not None:
+                    image = components.image.retain_root(state.target, components.source_directory)
+                    value = replace(value, components=replace(components, image=image))
                 return RecheckedAttempt(
                     value,
                     components.source_directory,

@@ -274,7 +274,7 @@ def test_render_legend_lists_only_visual_only_regions():
     assert 'v2 "Q3 Report"' in legend
     assert 'app.element("label")' in legend
     assert "VisualRef(n)" in legend
-    assert "new read invalidates" in legend
+    assert "new read on this App invalidates" in legend
     assert "Cancel" not in legend
     assert "20, 20, 60, 20" not in legend
 

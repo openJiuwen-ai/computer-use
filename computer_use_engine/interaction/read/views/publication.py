@@ -587,6 +587,13 @@ def publish(
 
                 image_delivered(captured_image.png)
 
+        if captured_image is not None and result.visual is not None and result.visual.elements:
+            from computer_use.session.visual_continuation import bind_visual_delivery
+
+            bind_visual_delivery(
+                instance_state, result, captured_image, controller.adapters.image_delivery_epoch(),
+                controller.interfaces.windows,
+            )
         register_observation_delivery(result, delivered)
     (on_observation or observation_completed)(
         dict(
@@ -619,7 +626,10 @@ def publish(
         ):
             from computer_use.session.visual_continuation import retain_visual_frame
 
-            retain_visual_frame(instance_state, result, captured_image, controller.adapters.image_delivery_epoch())
+            retain_visual_frame(
+                instance_state, result, captured_image, controller.adapters.image_delivery_epoch(),
+                controller.interfaces.windows,
+            )
     return cast("Observation", result)
 
 

@@ -306,7 +306,8 @@ def test_postcapture_unconfirmed_window_keeps_its_exact_facts_pixels_and_interva
 
 @pytest.mark.parametrize("later_evidence", [
     "same", "replaced", "ended", "unknown_parent", "timeout", "native_timeout", "capture_scope_changed",
-    "final_parent_changed",
+    "final_parent_changed", "timeout_then_replaced", "timeout_then_changed", "timeout_then_ended",
+    "timeout_event_then_replaced", "timeout_event_then_ended", "timeout_event_then_reparented",
 ])
 def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, later_evidence):
     clock = SimpleNamespace(now=100.0)
@@ -330,10 +331,11 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     selected = WorkingWindow("application", "Fixture", root)
     image = replace(
         captured_part("A").image, target=replace(root, capture="capture-A"),
-        scope_changed=later_evidence == "capture_scope_changed",
+        scope_changed=later_evidence in {"capture_scope_changed", "timeout_then_changed"}
+        or later_evidence.startswith("timeout_event"),
     )
     reader.images.collect = AsyncMock(return_value=image)
-    if later_evidence == "timeout":
+    if later_evidence.startswith("timeout"):
         reader._discover = AsyncMock(side_effect=TimeoutError("recheck deadline"))
     elif later_evidence == "native_timeout":
         reader._discover = AsyncMock(side_effect=failure_error(
@@ -351,6 +353,12 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     assert observed.image.image is image.image and not observed.scope_confirmed
     assert observed.directory["stopReasons"] == list(reasons)
     final_directory, source = observed.directory, observed
+    if later_evidence in {"timeout_then_replaced", "timeout_event_then_replaced"}:
+        final_directory = directory({**latest, "instance": "other"}, owner, focused="A")
+    if later_evidence in {"timeout_then_ended", "timeout_event_then_ended"}:
+        final_directory = directory(latest, owner, focused="A", ended=(latest,))
+    if later_evidence == "timeout_event_then_reparented":
+        final_directory = directory({**latest, "parent": "Owner", "parentState": "known"}, owner, focused="A")
     if later_evidence == "final_parent_changed":
         final_directory = directory({**latest, "parent": "Owner", "parentState": "known"}, owner, focused="A")
         # A later tree upgrade can replace the source without replacing the pixels.
@@ -359,9 +367,12 @@ def test_exact_window_pixels_do_not_require_a_complete_directory(monkeypatch, la
     part = WindowPart(observed.target, image=observed.image, source=source)
     canvas, notes = InterfaceImagePipeline(controller).run(app, [part])
     assert canvas.png is image.image
-    assert notes[-1].values[0].mapping_available == (later_evidence == "same")
-    assert ("Image point for window=" in image_label(canvas.png)) == (later_evidence == "same")
-    if later_evidence == "same":
+    # A menu or unrelated child changing in the application is reason
+    # to reconcile, but does not establish a change to this native root.
+    can_map = later_evidence in {"same", "timeout", "native_timeout", "capture_scope_changed", "timeout_then_changed"}
+    assert notes[-1].values[0].mapping_available == can_map
+    assert ("Image point for window=" in image_label(canvas.png)) == can_map
+    if can_map:
         assert canvas.for_window("A").hit((20, 30))[0].image.target == image.target
     else:
         assert canvas.for_window("A") is None

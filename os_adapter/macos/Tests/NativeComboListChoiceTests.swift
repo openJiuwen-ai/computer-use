@@ -28,6 +28,26 @@ import XCTest
         XCTAssertEqual(pointer.window.id, choice.popup)
     }
 
+    func testLivePopupCanBeIdentifiedFromItsScrollAreaIfTheRowNumberIsMissing() {
+        let choice = fixture()
+        var unit = NativeElementPointerUnit(application: .current, window: choice.document, element: choice.row)
+        unit.singleLeftClick = true
+        for surface: CGWindowID? in [42, 41, nil] {
+            let actual = NativeComboListChoice.query(
+                unit, ancestors: [choice.document, choice.combo, choice.scroll, choice.list],
+                role: { node in
+                    if CFEqual(node, choice.list) { return kAXListRole }
+                    if CFEqual(node, choice.scroll) { return kAXScrollAreaRole }
+                    return kAXComboBoxRole
+                }, windowID: { node in
+                    if CFEqual(node, choice.document) { return 41 }
+                    if CFEqual(node, choice.row) { return nil }
+                    return surface
+                })
+            XCTAssertEqual(actual, surface == 42 ? choice : nil)
+        }
+    }
+
     func testAnItemFromADifferentPopupCannotInheritTheSelectedAddress() {
         func valid(owner: CGWindowID? = 41, row: CGWindowID? = 42, list: CGWindowID? = 42,
                    scroll: CGWindowID? = 42, expanded: Bool? = true) -> Bool {
@@ -36,6 +56,8 @@ import XCTest
         }
         XCTAssertTrue(valid())
         XCTAssertTrue(valid(list: nil, expanded: nil))
+        XCTAssertTrue(valid(row: nil))
+        XCTAssertTrue(valid(scroll: nil))
         XCTAssertFalse(valid(row: 41))
         XCTAssertFalse(valid(scroll: 43))
         XCTAssertFalse(valid(list: 43))

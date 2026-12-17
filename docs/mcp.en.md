@@ -216,7 +216,7 @@ p = computer.point((120, 80))         # From a desktop screenshot already receiv
 computer.click(target=p)
 ```
 
-To aim a screenshot click, preview the point in one tool call.
+To inspect a screenshot point before clicking, end the tool call after the preview.
 
 ```python
 p = app.point((120, 80), window=ref)
@@ -226,8 +226,9 @@ p.preview()
 MCP returns a 3x magnified crop around the selected point. The crosshair marks the point, and the rulers
 give coordinates on the screenshot used to create it.
 To correct the aim, pass those coordinates to `app.point()` for the same window and preview the new point.
-Once aligned, call `app.click(at=p)` in the next tool call. An early click in the preview call reports that
-the click was not sent. Desktop screenshot points use the same `p.preview()`, followed by `computer.click(target=p)`.
+If you want to inspect the result first, call `app.click(at=p)` in the next tool call. A preview also permits
+a click in the same call. Check the receipt before sending another click. For desktop screenshot points, use
+`p.preview()` and `computer.click(target=p)`.
 In a plain Python session, `png = p.preview()` synchronously returns PNG data for the caller to display.
 If a later read delivers a new window image, existing points keep their original mapping and new points use the new image.
 

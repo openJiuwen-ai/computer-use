@@ -1032,7 +1032,7 @@ import XCTest
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
     }
 
-    func testQualifiedKeyboardRecipientKeepsExactLocalFocusWhenRootReportBecomesAbsent() throws {
+    func testQualifiedKeyboardRecipientKeepsLocalFocusWithPartialRootReports() throws {
         let pid: pid_t = 901
         let window = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)
         let root = AXUIElementCreateApplication(901), field = AXUIElementCreateApplication(902)
@@ -1055,7 +1055,21 @@ import XCTest
         try recipient.validateFocus(using: queries)
         queries.windowID = { _ in window.id }
 
+        // A temporarily unreadable app-level report cannot overrule
+        // the original focused editor and focused window.
         queries.focusReport = { _ in .unavailable }
+        XCTAssertNoThrow(try recipient.validateFocus(using: queries))
+        queries.fieldWindow = { _ in nil }
+        XCTAssertNoThrow(try recipient.validateFocus(using: queries))
+        queries.fieldWindow = { _ in root }
+        queries.fieldFocused = { _ in false }
+        XCTAssertThrowsError(try recipient.validateFocus(using: queries))
+        queries.fieldFocused = { _ in true }
+        var samples = 0
+        queries.focusReport = { _ in
+            samples += 1
+            return samples == 1 ? .unavailable : .element(sibling)
+        }
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
         queries.focusReport = { _ in .element(sibling) }
         XCTAssertThrowsError(try recipient.validateFocus(using: queries))
