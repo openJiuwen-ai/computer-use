@@ -87,13 +87,14 @@ namespace ComputerUse.Windows
             if (key)
             {
                 Wire.Keys(command, common + ",code,data,queued,modifiers");
-                down = 0x100; up = 0x101;
                 value = (int)Wire.Num(command, "code", 1, 254, true);
                 data = (int)Wire.Num(command, "data", 0, Int32.MaxValue, true);
                 queued = Wire.Bool(command, "queued");
-                modifiers = (int)Wire.Num(command, "modifiers", 0, 3, true);
+                modifiers = (int)Wire.Num(command, "modifiers", 0, QueueModifiers.All, true);
+                down = QueueModifiers.SystemKey(modifiers) ? 0x104u : 0x100u;
+                up = down + 1;
                 if (Pasting ? queued || modifiers != 2 || value != 'V' :
-                    modifiers != 0 && (queued || !EditorChord.CanBorrow(value, modifiers, Document)))
+                    modifiers != 0 && (queued || !NativeKeys.IsPrimary(value)))
                     throw new Failure("invalid_request", "the chord needs a supported synchronous receiver");
             }
             else if (activation != null) Wire.Keys(command, common);

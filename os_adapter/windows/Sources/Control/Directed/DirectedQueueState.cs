@@ -338,7 +338,8 @@ namespace ComputerUse.Windows
 
         internal static bool ForegroundModifiers
         {
-            get { return PhysicalKeyDown(16) || PhysicalKeyDown(17) || PhysicalKeyDown(18); }
+            get { return PhysicalKeyDown(16) || PhysicalKeyDown(17) || PhysicalKeyDown(18) ||
+                         PhysicalKeyDown(0x5b) || PhysicalKeyDown(0x5c); }
         }
 
         // An approach or a wheel has no corresponding button bit. It may
@@ -377,18 +378,7 @@ namespace ComputerUse.Windows
                 if (primaryOnly && !standby && !user && Inactive(allowCapture: true))
                     QueueModifiers.Project(state, modifiers);
                 if (!primaryOnly)
-                {
-                    if ((modifiers & 1) != 0)
-                    {
-                        if (!user || !PhysicalKeyDown(16)) state[16] &= 127;
-                        if (!user || !PhysicalKeyDown(0xa0)) state[0xa0] &= 127;
-                    }
-                    if ((modifiers & 2) != 0)
-                    {
-                        if (!user || !PhysicalKeyDown(17)) state[17] &= 127;
-                        if (!user || !PhysicalKeyDown(0xa2)) state[0xa2] &= 127;
-                    }
-                }
+                    QueueModifiers.Release(state, modifiers, user ? (Func<int, bool>)PhysicalKeyDown : null);
             }
             return SetKeyboardState(state);
         }

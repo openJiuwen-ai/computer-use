@@ -8,10 +8,22 @@ using System.Threading;
 
 namespace ComputerUse.Windows
 {
-    internal sealed class WindowKeyboardTests : INativeWindowKeyboardReceiver, INativeWindowKeyboardProvider, INativeWindowShortcut, INativeWindowTextContinuation, INativeWindowActivation, INativeWindowRangeReplacement
+    internal sealed class WindowKeyboardTests : INativeWindowKeyboardReceiver, INativeWindowKeyboardProvider,
+        INativeWindowShortcut, INativeWindowTextContinuation, INativeWindowActivation, INativeWindowRangeReplacement,
+        INativeWindowKeyboardPair, INativeWindowCommands
     {
         readonly List<uint> messages = new List<uint>();
         readonly List<int> values = new List<int>();
+        NativeWindowKey reserved;
+        public bool WindowOnly { get; private set; }
+        bool missingAccelerator;
+        public Func<Request, Action> Command(Dictionary<string, object> target, string[] within, string chord, Request request)
+        {
+            if (missingAccelerator) throw new Failure("input_unavailable", "no accessible accelerator");
+            return null;
+        }
+        public int KeyData(ushort code) { return 1 | 0x31 << 16; }
+        public void Reserve(NativeWindowKey key, Request r) { reserved = key; }
         uint failOn;
         bool available = true;
         bool fullSelection = true, rich, transfer, selectionCommands;
@@ -31,6 +43,7 @@ namespace ComputerUse.Windows
         bool slowFirstUnit;
         internal static void Run()
         {
+            UnboundChords();
             ActivationLifetime();
             RangeReplacement();
             var probe = new WindowKeyboardTests();
@@ -82,7 +95,7 @@ namespace ComputerUse.Windows
                 var plain = EditorChord.From(NativeKeys.Chord(name));
                 Check(plain != null && plain.Plain && plain.Navigation);
                 var extend = EditorChord.From(NativeKeys.Chord("shift+" + name));
-                Check(extend != null && extend.Modifiers(false) == 1);
+                Check(extend != null && extend.Modifiers == 1);
                 Check(ScintillaInput.Resolve(extend, _ => 0u) == null);
             }
             Check(EditorChord.From(NativeKeys.Chord("Tab")) == null);
@@ -99,30 +112,30 @@ namespace ComputerUse.Windows
             probe.Expect(2310);
             probe.Dispatch("key", "shift+ctrl+Left");
             probe.Expect(2309);
-            probe.Dispatch("key", "alt+Tab");
-            probe.Expect();
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("alt+Tab")), _ => 1u) == null);
             Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+a")), _ => 0u) == null);
             Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+a")), _ => 2u) == null);
             Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+z")), m => m == 2570 ? 1u : 0u) == null);
-            Check(EditorChord.From(NativeKeys.Chord("ctrl+alt+Right")) == null);
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+alt+Right")), _ => 1u) == null);
             foreach (var action in new[] { "ctrl+a", "ctrl+z", "ctrl+y", "ctrl+v" })
             {
                 var doc = EditorChord.From(NativeKeys.Chord(action));
-                Check(doc.Modifiers(true) == 2 && doc.Modifiers(false) == 0);
+                Check(doc.Modifiers == 2);
             }
             foreach (var text in new[] { "shift+space", "shift+x", "shift+1", "shift+/" })
             {
                 var chord = EditorChord.From(NativeKeys.Chord(text));
-                Check(chord != null && !chord.Navigation && chord.Modifiers(false) == 1 && chord.Modifiers(true) == 1);
+                Check(chord != null && !chord.Navigation && chord.Modifiers == 1);
                 Check(chord.Printable && ScintillaInput.Resolve(chord, _ => 0u) == null);
             }
-            foreach (var unsupported in new[] { "ctrl+c", "ctrl+shift+v", "ctrl+shift+a", "shift+F2", "ctrl+w" })
-                Check(EditorChord.From(NativeKeys.Chord(unsupported)).Modifiers(true) == 0);
-            Check(EditorChord.From(NativeKeys.Chord("shift+ctrl+Right")).Modifiers(true) == 3);
+            Check(NativeKeys.Accelerator("ctrl+n") == "Ctrl+N");
+            Check(NativeKeys.Accelerator("shift+ctrl+p") == "Ctrl+Shift+P");
+            Check(NativeKeys.Accelerator("ctrl+alt+F1") == "Ctrl+Alt+F1");
+            Check(NativeKeys.Accelerator("Left") == null);
             // Association can copy generic and left/right modifier bits
             // from the covering thread. Preserve every toggle, CapsLock,
             // the mouse, unrelated keys and the primary key.
-            for (int mask = 0; mask <= 3; mask++)
+            for (int mask = 0; mask <= 15; mask++)
             {
                 var table = Enumerable.Repeat((byte)0x81, 256).ToArray();
                 Check(QueueModifiers.Project(table, mask));
@@ -133,9 +146,16 @@ namespace ComputerUse.Windows
                     // querying both sides must see the same modifier.
                     bool down = code == 16 || code == 160 ? (mask & 1) != 0 :
                                 code == 17 || code == 162 ? (mask & 2) != 0 :
-                                code != 18 && code != 161 && code != 163 && code != 164 && code != 165;
+                                code == 18 || code == 164 ? (mask & 4) != 0 :
+                                code == 91 ? (mask & 8) != 0 :
+                                code != 92 && code != 161 && code != 163 && code != 165;
                     Check(table[code] == (down ? 0x81 : 1));
                 }
+                QueueModifiers.Release(table, mask, key => key == 91 || key == 18);
+                Check(table[91] == ((mask & 8) != 0 ? 0x81 : 1) && table[18] == ((mask & 4) != 0 ? 0x81 : 1));
+                QueueModifiers.Release(table, mask, null);
+                foreach (var code in new[] { 16, 17, 18, 91, 160, 162, 164 }) Check(table[code] == 1);
+                Check(table['N'] == 0x81 && table[20] == 0x81);
             }
             // The same editor HWND can switch buffers between inspection and
             // execution or between two characters of the original request.
@@ -235,7 +255,7 @@ namespace ComputerUse.Windows
             }
             probe.cancel = null;
             probe.Dispatch("key", "alt+Tab");
-            probe.Expect();
+            probe.Expect(0x104, 0x105);
             // Return can commit and detach the local editor before KEYUP.
             // The release still belongs to the same live window, not to
             // its successor or to the post-commit logical focus.
@@ -415,7 +435,8 @@ namespace ComputerUse.Windows
             };
             ulong original = ScintillaInput.InactiveDocument(null, query);
             Check(original == document && ScintillaInput.InactiveDocument("shift+Left", query) == document);
-            Check(ScintillaInput.InactiveDocument("alt+Tab", query) == 0);
+            Check(ScintillaInput.InactiveDocument("ctrl+n", query) == document);
+            Check(ScintillaInput.InactiveDocument("ctrl+alt+Right", query) == document);
             readOnly = 1;
             Check(ScintillaInput.InactiveDocument(null, query) == 0);
             Check(ScintillaInput.InactiveDocument("shift+Left", query) == document);
@@ -557,16 +578,58 @@ namespace ComputerUse.Windows
             }
         }
 
+        static void UnboundChords()
+        {
+            // No menu binding and no editor-specific command. The receiver
+            // owns the meaning of the chord. Never send a literal N or WM_CHAR.
+            foreach (bool app in new[] { true, false })
+            {
+                var probe = new WindowKeyboardTests();
+                var result = probe.Dispatch("key", "ctrl+n", app);
+                Check(Equals(result["dispatch"], "dispatched"));
+                probe.Expect(0x100, 0x101);
+                Check(probe.values.SequenceEqual(new[] { 78, 78 }));
+                Check(probe.reserved.Code == 'N' && probe.reserved.Modifiers == 2 && !probe.reserved.Queued);
+                AssertProgress(result, "keyEvent", 2, 2, false, null);
+            }
+            var noMenu = new WindowKeyboardTests { missingAccelerator = true };
+            noMenu.Dispatch("key", "ctrl+n", true);
+            noMenu.Expect(0x100, 0x101);
+            var cold = new WindowKeyboardTests { WindowOnly = true };
+            cold.Dispatch("key", "ctrl+n", true);
+            cold.Expect(0x100, 0x101);
+            foreach (var chord in new[] { "ctrl+shift+p", "alt+Left", "super+e", "ctrl+alt+Right", "shift+F2",
+                                          "super+alt+ctrl+shift+F12", "ctrl+/", "ctrl+Tab", "shift+alt+F1" })
+            {
+                var key = EditorChord.From(NativeKeys.Chord(chord));
+                Check(NativeKeys.IsPrimary(key.Code));
+                var receiver = new WindowKeyboardTests();
+                receiver.Dispatch("key", chord);
+                bool system = chord == "alt+Left" || chord == "shift+alt+F1";
+                receiver.Expect(system ? 0x104u : 0x100u, system ? 0x105u : 0x101u);
+                Check(receiver.reserved.Modifiers == key.Modifiers && !receiver.reserved.Queued);
+                Check(receiver.reserved.Data == (receiver.KeyData(key.Code) | (system ? 1 << 29 : 0)));
+            }
+            using (var stop = new CancellationTokenSource())
+            {
+                var cancelled = new WindowKeyboardTests { cancel = stop };
+                var partial = cancelled.Dispatch("key", "alt+Left");
+                cancelled.Expect(0x104, 0x105);
+                AssertProgress(partial, "keyEvent", 2, 1, false, "cancelled");
+            }
+        }
+
         static void Check(bool ok)
         { if (!ok) throw new Exception("Window-directed keyboard contract or message sequence changed"); }
         void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
-        Dictionary<string, object> Dispatch(string kind, string value)
+        Dictionary<string, object> Dispatch(string kind, string value, bool app = false)
         {
             messages.Clear();
             values.Clear();
             inspected = false;
             switched = changedOwner = false;
-            var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            reserved = null;
+            var target = Wire.Obj("node", app ? null : "edit", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters",
                 Wire.Obj(kind == "key" ? "key" : "text", value)), intentEvidence: true, virtualInput: true,
                 sameOwner: () => !changedOwner && (revokeAfter < 0 || messages.Count < revokeAfter));
@@ -574,7 +637,7 @@ namespace ComputerUse.Windows
             var facts = Wire.Object(NativeWindowKeyboard.Inspect(this, op, target, new string[0], request));
             inspected = true;
             var units = Wire.Array(facts["primitives"]);
-            if (!available || value == "alt+Tab")
+            if (!available)
             {
                 Check(units.Length == 0 && !request.Effect);
                 return null;

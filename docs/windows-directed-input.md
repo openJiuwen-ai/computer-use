@@ -81,12 +81,12 @@ stateDiagram-v2
 | 截图点、元素点击 | 普通左键可使用等价的控件主动作。指针路线从原窗口客户区确定接收者，保留指定按钮及次数 | 右键、双击和 `force_pointer=True` 不会改成单次控件调用。框架可自行忽略消息 |
 | 拖动与捕获变更 | 每次移动和松开前用 [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo) 读取目标线程的实际捕获，在同一根窗口、进程和接收线程内重新换算坐标。未观察到捕获时保持定向拖动的原接收者。观察到捕获且随后释放时，只在原窗口内重新命中 | 跨线程或弹窗转移没有可验证的原绑定时停止。已有菜单、移动调整或捕获不能被新按下覆盖 |
 | 滚动 | 先使用可核实的视口能力。窗口消息的滚轮坐标采用屏幕坐标，长滚动分段检查接管 | 需要捕获的共享表面仅验证了纵向滚轮。控件可能忽略滚轮或改变实际滚动距离 |
-| 文字、按键与修饰键 | 复核窗口局部焦点、真实编辑器及文档。单键按下和松开由同一所有者处理。适用的同步导航键可借用 Shift、Ctrl 的通用位和侧键位 | 排队消息的处理时刻由应用决定。不能用短暂的同步键态模拟所有组合键。输入法合成、系统快捷键和应用自定义绑定不能一概保证 |
+| 文字、按键与修饰键 | 复核窗口局部焦点、真实编辑器及文档。单键按下和松开由同一所有者处理。组合键可在原窗口的独立后台队列中投递，带有 Shift、Ctrl、Alt 和 Win 的同步状态 | 排队消息的处理时刻由应用决定。不能用短暂的同步键态模拟所有组合键。输入法合成、系统快捷键和应用自定义绑定不能一概保证 |
 | 整段替换 | 原生 Edit 使用自己的选区协议。文档编辑器可选中自己的文字范围，验证后输入，清空时发送一对 Delete | 编辑器必须保留完整选区。准备可能移动插入点，已发生的输入不会重放 |
 | 粘贴 | 原生编辑器定向接收 `WM_PASTE`。异步文档可在剪贴板为空时接收定向 Ctrl+V | 剪贴板仍为系统共享。其他读者可能看到临时内容，用户的新复制优先 |
 | 菜单 | 检查原窗口的菜单、路径与当前展开层级，向原队列发送菜单导航 | 避开会生成桌面按键的代理。系统弹出窗口在调整层级前可能短暂遮挡前台 |
 
-[DirectedQueueState](../os_adapter/windows/Sources/Control/Directed/DirectedQueueState.cs) 在 SDK 自己的无窗口线程上短时关联非前台输入队列。先检查活跃窗口、线程、捕获、物理按键和冲突，成功后再读当前键表。只调整本次操作涉及的高位。[同步状态投影](../os_adapter/windows/Sources/Control/VirtualInput/QueueModifiers.cs)按本次操作设置 Shift 和 Ctrl，清除继承的 Alt 及不需要的修饰位。未指定左右的修饰键同时置通用位和左键位，清掉右键高位，保留切换位和无关键位。无修饰点击、移动和滚轮需要中性修饰状态。不会释放用户在前台按住的键。松开前先清主键，完成后再清借用的修饰位并解除关联。不会恢复一份过期的整表快照。原生编辑框已有非空选区时，设置鼠标高位可能导致按下等待真实拖动，因此该路径只使用定向消息携带的按钮掩码。
+[DirectedQueueState](../os_adapter/windows/Sources/Control/Directed/DirectedQueueState.cs) 在 SDK 自己的无窗口线程上短时关联非前台输入队列。先检查活跃窗口、线程、捕获、物理按键和冲突，成功后再读当前键表。只调整本次操作涉及的高位。[同步状态投影](../os_adapter/windows/Sources/Control/VirtualInput/QueueModifiers.cs)按本次操作设置 Shift、Ctrl、Alt 和 Win，清除不需要的修饰位。前三种修饰键同时置通用位和左键位，Win 使用左键位。清掉对应右键高位，保留切换位和无关键位。无修饰点击、移动和滚轮需要中性修饰状态。不会释放用户在前台按住的键。松开前先清主键，完成后再清借用的修饰位并解除关联。不会恢复一份过期的整表快照。原生编辑框已有非空选区时，设置鼠标高位可能导致按下等待真实拖动，因此该路径只使用定向消息携带的按钮掩码。
 
 鼠标消息及同步键表使用逻辑按钮。[异步按键查询](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getasynckeystate)使用物理按钮。定向路线在每次读取左右键的物理高位时按 `SM_SWAPBUTTON` 换算，保持同步键表、消息类型和坐标原样。SDK 不修改系统设置。中键和键盘按键无须换算。
 
@@ -97,6 +97,14 @@ stateDiagram-v2
 前台松手也可能发生在目标处理按下消息的过程中。如果此时前台正单独捕获同一按键，首次按下前给它一个短暂的松手机会，最多等待剩余命令预算的四分之一，计划上限 80 毫秒。没有前台按住时不等待。之后重新检查目标和按下位，允许长时间持按的两条交互继续并行。[前台窗口结束捕获的通知](https://learn.microsoft.com/en-us/windows/win32/winauto/event-constants)会唤醒正在维持按钮状态的关联线程，触发一次同样的核对。这个通知独立于下一步派发，不确认任何发送。等待期间不轮询按键。通知可能迟到，应用仍可能短暂读到松开。该处理不能原子隔离物理按键的变化，也不改变应用收到的异步物理状态。
 
 这里利用了 [AttachThreadInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-attachthreadinput)、[GetKeyboardState](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardstate) 和 [SetKeyboardState](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate) 的队列行为。Windows 会在关联变化时重置键态。驱动不关联用户的前台队列，关联结果也不等于持久状态隔离。发送线程与临时线程分开，因为相同队列时 [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) 可能无法按给定超时返回。
+
+### 应用自定义组合键
+
+`press_key` 使用 SDK 现有键名。窗口公开的唯一快捷键绑定和编辑器命令可以提供快捷路径。未发现匹配、命令不可用或菜单尚未展开时，[键盘驱动](../os_adapter/windows/Sources/Control/Keyboard/NativeWindowKeyboard.cs)仍可同步投递组合键。App 优先使用原窗口的局部接收者，缺少子控件焦点记录时也可交给原窗口处理。Element 不会被改投到父窗口。
+
+驱动把主键按下和释放发往同一接收者，保持修饰状态直到主键释放。含 Alt 且不含 Ctrl 的组合使用 [WM_SYSKEYDOWN](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeydown) 和 [WM_SYSKEYUP](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup)。`Ctrl+N` 不追加字母 n。应用仍可忽略按键或自行处理，调用方可在收到 `dispatched` 后读取窗口确认。无法隔离修饰状态时，驱动不会只发主键，也不会自动调用全局输入。
+
+`app.press_key("ctrl+v")` 可由窗口自定义处理，无须先确认焦点处有可写文本框。`paste(text)` 携带具体内容，仍须检查接收者和临时剪贴板。
 
 ### 前台输入与队列切换
 
@@ -270,6 +278,9 @@ uv run python tests/manual/windows_guard_lifetime.py results/guard-lifetime
 uv run python tests/manual/windows_app_held_drag.py --output results/held
 uv run python tests/manual/windows_app_held_drag.py --output results/recycle --recycle-read-worker
 uv run python tests/manual/windows_background_matrix.py results/wpf wpf
+uv run python tests/manual/windows_background_matrix.py results/wpf-chords wpf-chords
+uv run python tests/manual/windows_background_matrix.py results/edge-chord edge-chord
+uv run python tests/manual/windows_background_click.py results/shortcuts --scenario shortcuts
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-app wpf-move-app
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-element wpf-move-element
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-tab wpf-move-tab --quiet

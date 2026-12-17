@@ -388,11 +388,16 @@ namespace ComputerUse.Windows
             };
         }
 
-        internal void Activated(bool writing, Request r, DirectedInputClient pair, Action<string> entering)
+        internal void Activated(bool writing, NativeWindowKey key, Request r, DirectedInputClient pair, Action<string> entering)
         {
             active = true;
             Check(true, r);
             bool addressed = edit != null;
+            // The original frame can handle an App shortcut even when its
+            // active branch is not an editor. Ctrl+V only carries an SDK
+            // payload for paste(text). Keep Element identity checks below.
+            if (key != null && key.TemporaryPaste) writing = true;
+            if (!addressed && !writing && key != null && key.Modifiers != 0) return;
             if (addressed)
             {
                 // Act only on the retained peer. This preparation moves

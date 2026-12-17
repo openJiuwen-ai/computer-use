@@ -304,6 +304,16 @@ def wpf(matrix):
     app.read(view="tree")
     with matrix.cover(initial["hwnd"], initial["sibling"]):
         image = matrix.call("read", lambda: app.read(view="both"), read=True).screenshot
+        if matrix.report["scenario"] == "wpf-chords":
+            # The host has no Ctrl+N command. Its own preview handlers
+            # still need both edges, including on the first inactive call.
+            for n, receiver in enumerate((app, app.element("Neighbor field")), 1):
+                matrix.call(f"unbound-{n}", lambda target=receiver: target.press_key("ctrl+n"))
+                state = read_json(path, lambda s, count=n: s["newUp"] == count)
+                assert state["newDown"] == n and state["recipient"] == "neighbor"
+                assert (state["text"], state["neighbor"]) == ("one two", "neighbor")
+                matrix.report["cases"][-1]["after"] = state
+            return
         # A command with side effects has no inactive preparation contract.
         matrix.call("inactive-key", lambda: app.press_key("Return"), refusal=True)
         if matrix.report["quiet"]:
@@ -410,7 +420,14 @@ def wpf(matrix):
             lambda: app.press_key("ctrl+y"),
             lambda: read_json(path, lambda s: s["text"] == "one two" and not s["CanRedo"]),
         )
-        matrix.call("disabled-redo", lambda: app.press_key("ctrl+y"), refusal=True)
+        # A disabled command cannot be invoked via UIA. The key binding
+        # remains the application's decision, even when redo is a no-op.
+        before_redo = read_json(path, lambda s: not s["redoEnabled"])
+        matrix.call("disabled-redo", lambda: app.press_key("ctrl+y"))
+        after_redo = read_json(path, lambda s: s["redoUp"] == before_redo["redoUp"] + 1)
+        assert after_redo["redoDown"] == before_redo["redoDown"] + 1
+        assert after_redo["text"] == before_redo["text"] and not after_redo["CanRedo"]
+        matrix.report["cases"][-1]["after"] = after_redo
         # The application has explicit command targets. A chord without
         # such a binding must still reach the current keyboard recipient.
         before = matrix.report["beforeUnbound"] = read_json(path)
@@ -1348,6 +1365,23 @@ def browser(matrix):
     query = {"tab": "hit", "app-switch": "slow-switch"}.get(variant, variant)
     page = FORM.resolve().as_uri() + ("?" + query if query else "?repeat" if repeat > 1 else "")
     token = matrix.title.replace(" ", "")
+    if variant == "chord":
+        # An application can consume Ctrl+V outside an editor. Never
+        # inspect the clipboard or let the browser perform a paste.
+        fixture = matrix.folder / "chord.html"
+        fixture.write_text(
+            """<!doctype html><button autofocus>Command</button><script>
+            const token = location.hash.slice(1);
+            document.title = token + '|';
+            for (const type of ['keydown', 'keyup']) addEventListener(type, event => {
+                event.preventDefault();
+                if (event.ctrlKey && event.code === 'KeyV') document.title += type + '|';
+            });
+            addEventListener('paste', event => event.preventDefault());
+            </script>""",
+            encoding="utf-8",
+        )
+        page = fixture.resolve().as_uri()
     profile = matrix.folder / "browser-profile"
     tab = cold or variant.endswith("-replace") or variant in (
         "tab", "rich", "rich-switch", "rich-click", "paste", "paste-cancel", "progress", "slow-switch"
@@ -1396,6 +1430,11 @@ def browser(matrix):
     app = matrix.computer.app(window_title=initial)
     app.read(view="image")
     with matrix.cover(hwnd):
+        if variant == "chord":
+            matrix.call("ctrl+v", lambda: app.press_key("ctrl+v"))
+            wait_until(lambda: token + "|keydown|keyup|" in caption(hwnd))
+            matrix.report["events"] = caption(hwnd).split(token + "|", 1)[1].split("|")[:2]
+            return
         if variant == "keys":
             # This page also reports effects through its caption. Before
             # any input the initial binding must survive focus changes.
@@ -1527,6 +1566,7 @@ SCENARIOS = {
     "menu-parent": win32,
     "menu-traverse": win32,
     "wpf": wpf,
+    "wpf-chords": wpf,
     "wpf-handoff": wpf_handoff,
     "wpf-slow-down": wpf_drag_response,
     "wpf-slow-up": wpf_drag_response,
@@ -1550,6 +1590,8 @@ SCENARIOS = {
     "edge-hit": browser,
     "chrome-keys": browser,
     "edge-keys": browser,
+    "edge-chord": browser,
+    "chrome-chord": browser,
     "chrome-field": browser,
     "edge-field": browser,
     "chrome-redirect": browser,

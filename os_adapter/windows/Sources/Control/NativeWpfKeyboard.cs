@@ -82,7 +82,9 @@ namespace ComputerUse.Windows
                 // field, and plain caret keys have no queue receiver. Restore
                 // the logical editor before asking WPF to handle the key.
                 var chord = key == null ? null : EditorChord.From(NativeKeys.Chord(key));
-                bool localKey = key == "Tab" || chord != null && (chord.Navigation || chord.Printable);
+                // Restore the same keyboard receiver for unbound chords too.
+                // The window, not its published command list, routes the key.
+                bool localKey = key == "Tab" || chord != null;
                 if (kind == "key" && !localKey && !select || !InactiveThread(handle, false) ||
                     node == null && LocalTextBox(window, false, r) == null) return null;
                 if (key == "Tab") RequirePlainQueueKey();

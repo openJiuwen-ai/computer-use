@@ -72,6 +72,8 @@ namespace ComputerUse.Windows
 
     internal interface INativeWindowKeyboardPair
     {
+        bool WindowOnly { get; }
+        int KeyData(ushort code);
         void Reserve(NativeWindowKey key, Request request);
     }
 
@@ -82,6 +84,8 @@ namespace ComputerUse.Windows
         internal string Characters, Mechanism;
         internal bool Queued, CharacterOnly, TemporaryPaste;
         internal uint EditCommand;
+        internal uint DownMessage { get { return QueueModifiers.SystemKey(Modifiers) ? 0x104u : 0x100u; } }
+        internal uint UpMessage { get { return DownMessage + 1; } }
 
         internal static NativeWindowKey EditShortcut(ushort modifier, ushort code, int data)
         {
@@ -106,14 +110,25 @@ namespace ComputerUse.Windows
             string reason = null;
             var units = new List<object>();
             var prepared = op.VirtualKeyboard ? op.Keyboard.Prepared : null;
+            INativeWindowKeyboardReceiver windowShortcut = null;
             try
             {
                 if (provider == null)
                     throw new Failure("input_unavailable", "the driver has no window-directed keyboard provider");
                 bool app = target["node"] == null && NativeWriteOperation.Same(op.Original, target);
                 var commands = provider as INativeWindowCommands;
-                var command = kind == "key" && app && commands != null && prepared == null
-                    ? commands.Command(target, within, Wire.Str(Wire.Object(op.Intent["parameters"]), "key"), r) : null;
+                Func<Request, Action> command = null;
+                if (kind == "key" && app && commands != null && prepared == null)
+                {
+                    // Accelerator discovery is a read-only optimization. The
+                    // normal keyboard route validates the target independently.
+                    try { command = commands.Command(target, within, Wire.Str(Wire.Object(op.Intent["parameters"]), "key"), r); }
+                    catch (Failure error)
+                    {
+                        r.Check();
+                        if (error.Code != "input_unavailable") throw;
+                    }
+                }
                 var receiver = prepared ?? (app ? op.WindowKeyboardReceiver : null);
                 NativeWindowKey shortcut = null;
                 if (command == null)
@@ -134,7 +149,11 @@ namespace ComputerUse.Windows
                         throw new Failure("input_unavailable", "a local paste chord needs the directed input owner");
                     editor.PastePayload(Wire.Str(Wire.Object(op.Intent["parameters"]), "text", true), r);
                 }
-                units.Add(Declare(op, target, within, receiver, command, null, shortcut));
+                var pair = receiver as INativeWindowKeyboardPair;
+                if (command == null && pair != null && pair.WindowOnly)
+                    windowShortcut = receiver;
+                else
+                    units.Add(Declare(op, target, within, receiver, command, null, shortcut));
             }
             catch (Failure error)
             {
@@ -165,6 +184,13 @@ namespace ComputerUse.Windows
                     if (error.Code != "input_unavailable") throw;
                     reason = error.Message;
                 }
+            }
+            // A cold window can restore its own editor. If it cannot, a
+            // window shortcut still has the exact original HWND as a target.
+            if (windowShortcut != null && units.Count == 0)
+            {
+                units.Add(Declare(op, target, within, windowShortcut, null, null));
+                reason = null;
             }
             var facts = Wire.Obj("kind", "inputContext", "binding", target, "observed", "observation:" + Guid.NewGuid().ToString("N"),
                                  "targetLabel", "Original keyboard target", "identity", "yes", "withinScope", "yes",
@@ -211,13 +237,27 @@ namespace ComputerUse.Windows
             // Posted keys can be consumed after that state has changed.
             var shortcuts = receiver as INativeWindowShortcut;
             var key = EditorChord.From(chord);
-            if (shortcuts != null && key != null)
+            var pair = receiver as INativeWindowKeyboardPair;
+            if (pair != null && pair.WindowOnly)
+            {
+                if (key == null || key.Plain || op.Original["node"] != null)
+                    throw new Failure("input_unavailable", "the window has no local keyboard receiver for the requested key");
+            }
+            else if (shortcuts != null && key != null && key.EditorModifiers)
             {
                 var command = shortcuts.Shortcut(key, op.VirtualKeyboard, r);
                 if (command != null) return command;
             }
+            // A missing editor command says nothing about the application's
+            // own bindings. Reserve one synchronous DOWN/UP with the whole
+            // modifier state. Never synthesize text for an unknown shortcut.
+            if (op.VirtualKeyboard && pair != null && key != null && !key.Plain)
+                return new NativeWindowKey {
+                    Code = key.Code, Modifiers = key.Modifiers, Characters = "",
+                    Data = pair.KeyData(key.Code) | (QueueModifiers.SystemKey(key.Modifiers) ? 1 << 29 : 0)
+                };
             if (chord.Length != 2 || chord[0].Code == 91)
-                throw new Failure("input_unavailable", "this shortcut requires system keyboard state; use computer.press_key for global input");
+                throw new Failure("input_unavailable", "the recipient cannot isolate this key sequence; use computer.press_key for global input");
             return receiver.ResolveKey(chord[0].Code, r);
         }
 
@@ -301,7 +341,7 @@ namespace ComputerUse.Windows
                 // advanced. Send still enforces its HWND and generation.
                 // A character generated for that DOWN can itself edit the
                 // document (e.g. Backspace). Only its paired UP is cleanup.
-                bool release = message == 0x101 && down;
+                bool release = down && message == key.UpMessage;
                 receiver.Send(message, value, data, () => {
                     if (paste != null && !release) paste.Prepare();
                     else if (!release) receiver.CheckRecipient(continuingElement ? continuationCheck : r, continuingElement);
@@ -314,8 +354,8 @@ namespace ComputerUse.Windows
                     r.Effect = r.Dispatched = op.Dispatched = true;
                     attempted = pending = true;
                     result["dispatch"] = "unknown";
-                    if (message == 0x100) down = true;
-                    if (message == 0x101) { down = false; upPending = true; }
+                    if (key != null && message == key.DownMessage) down = true;
+                    if (release) { down = false; upPending = true; }
                 });
                 completed++;
                 pending = false;
@@ -426,17 +466,17 @@ namespace ComputerUse.Windows
                             }
                             if (clearRange) selectAll();
                             if (paste != null) paste.Publish();
-                            send(0x100, key.Code, key.Data);
+                            send(key.DownMessage, key.Code, key.Data);
                         }
                         foreach (char unit in key.Characters)
                             send(0x102, unit, key.Data);
-                        if (!key.CharacterOnly) send(0x101, key.Code, key.Data | unchecked((int)0xc0000000));
+                        if (!key.CharacterOnly) send(key.UpMessage, key.Code, key.Data | unchecked((int)0xc0000000));
                     }
                 }
                 finished = true;
                 result["detail"] = paste != null ? paste.Observe() : !attempted ? "Empty text required no input." : key != null && key.Queued
                     ? "The original window's input queue accepted the key messages."
-                    : "The original control processed the addressed keyboard messages.";
+                    : "Dispatched the addressed keyboard messages. Read the window to verify their effect.";
                 r.Check();
             }
             catch (Exception error)
@@ -450,7 +490,7 @@ namespace ComputerUse.Windows
                     // Pair a possibly received DOWN on the same live HWND, even on cancellation.
                     try
                     {
-                        receiver.Send(0x101, key.Code, key.Data | unchecked((int)0xc0000000),
+                        receiver.Send(key.UpMessage, key.Code, key.Data | unchecked((int)0xc0000000),
                                       () => { }, () => 100, key.Queued, () => { });
                         cleanup = "invoked";
                     }
@@ -494,7 +534,7 @@ namespace ComputerUse.Windows
                                                   key != null && key.EditCommand == 0x454 ? "EM_REDO" :
                                                   key != null && key.CharacterOnly ? "WM_CHAR(control)" : "SendMessageTimeoutW",
                                                   completed > 0 ? "invoked" : "possible"));
-                if (cleanup != null) effects.Add(Effect("cleanup", "keyboard", "WM_KEYUP", cleanup));
+                if (cleanup != null) effects.Add(Effect("cleanup", "keyboard", key.UpMessage == 0x105 ? "WM_SYSKEYUP" : "WM_KEYUP", cleanup));
                 if (paste != null) paste.RecordRestoration(effects);
                 if (activating) effects.Add(Effect("cleanup", "focus", "local keyboard release", releaseError == null ? "invoked" : "possible"));
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",

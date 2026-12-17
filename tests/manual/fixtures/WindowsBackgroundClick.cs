@@ -9,6 +9,7 @@ internal sealed class WindowsBackgroundClick : Form
 {
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr mode);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern short GetKeyState(int key);
     readonly string folder;
     Action onRelease;
 
@@ -21,6 +22,9 @@ internal sealed class WindowsBackgroundClick : Form
 
     protected override void WndProc(ref Message message)
     {
+        if ((message.Msg == 0x100 || message.Msg == 0x101) && message.WParam.ToInt32() == 'N' &&
+            GetKeyState(17) < 0 && folder != null)
+            File.AppendAllText(Path.Combine(folder, "window-chord"), message.Msg + Environment.NewLine);
         if (message.Msg == 0x305 && folder != null) // WM_RENDERFORMAT
         {
             var format = RegisterClipboardFormat("CUA.Test.Delayed");
@@ -116,6 +120,16 @@ internal sealed class WindowsBackgroundClick : Form
         [DllImport("user32.dll")] static extern bool ReplyMessage(IntPtr result);
         protected override void WndProc(ref Message message)
         {
+            if ((message.Msg == 0x100 || message.Msg == 0x101 || message.Msg == 0x104 || message.Msg == 0x105) &&
+                File.Exists(Path.Combine(Folder, "watch-chord")))
+            {
+                int key = message.WParam.ToInt32();
+                int mask = (GetKeyState(16) < 0 ? 1 : 0) | (GetKeyState(17) < 0 ? 2 : 0) |
+                           (GetKeyState(18) < 0 ? 4 : 0) | (GetKeyState(91) < 0 ? 8 : 0);
+                File.AppendAllText(Path.Combine(Folder, "chords"),
+                    String.Join(" ", Handle, message.Msg, key, mask, GetKeyState(key) < 0 ? 1 : 0,
+                                (message.LParam.ToInt64() >> 29) & 1) + Environment.NewLine);
+            }
             if (message.Msg == 0x302 && File.Exists(Path.Combine(Folder, "early-reply")))
             {
                 if (ReplyMessage(IntPtr.Zero)) File.WriteAllText(Path.Combine(Folder, "replied"), "yes");
@@ -137,7 +151,7 @@ internal sealed class WindowsBackgroundClick : Form
         int left = Cursor.Position.X < work.Left + work.Width / 2 ? work.Right - 500 : work.Left + 30;
         Location = new Point(Math.Max(work.Left, left), work.Top + 80);
         var editor = new TextBox { Multiline = true, Dock = DockStyle.Fill };
-        var current = new TextBox { AccessibleName = "Current editor", Text = "abcXYZ",
+        var current = new Editor { Folder = folder, AccessibleName = "Current editor", Text = "abcXYZ",
                                     Bounds = new Rectangle(24, 165, 155, 30) };
         var other = new Editor { Folder = folder, AccessibleName = "Addressed editor", Text = "other",
                                   Bounds = new Rectangle(208, 165, 170, 30) };

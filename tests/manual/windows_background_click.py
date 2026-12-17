@@ -245,13 +245,35 @@ def run(output, keyboard=False, scenario=None, repeat=1):
                 check("elementPlain", lambda: field.press_key("Right"))
                 assert selection(other) == (1, 1), selection(other)
                 assert selection(current) == (0, 6) and (contents(current), contents(other)) == ("abcXYZ", "other")
-                for unsupported in ("alt+Tab", "super+e", "ctrl+y", "alt+Left"):
-                    try:
-                        field.press_key(unsupported)
-                    except ComputerUseError as error:
-                        assert (error.code, error.effect) == ("input_unavailable", "none")
-                    else:
-                        raise AssertionError(unsupported)
+                (output / "watch-chord").touch()
+                expected = []
+                for receiver, hwnd, key, vk, mask in (
+                    (app, current, "ctrl+n", 78, 2),
+                    (field, other, "ctrl+n", 78, 2),
+                    (field, other, "ctrl+shift+p", 80, 3),
+                    (app, current, "shift+F2", 113, 1),
+                    (app, current, "shift+alt+F1", 112, 5),
+                    (field, other, "alt+Left", 37, 4),
+                    (field, other, "ctrl+alt+Right", 39, 6),
+                    (field, other, "super+e", 69, 8),
+                ):
+                    check(f"{hwnd}-{key}", lambda receiver=receiver, key=key: receiver.press_key(key))
+                    system = int((mask & 6) == 4)
+                    down = 0x104 if system else 0x100
+                    expected.extend([[hwnd, down, vk, mask, 1, system], [hwnd, down + 1, vk, mask, 0, system]])
+                    actual = [list(map(int, row.split())) for row in (output / "chords").read_text().splitlines()]
+                    assert actual == expected, (key, actual)
+                keyboard_results["chords"] = expected
+                # A second SDK has never observed the active child. The
+                # App can still process an application-level shortcut.
+                with Computer() as fresh:
+                    window = fresh.app(window_title=title + " back")
+                    window.read(view="image")
+                    check("coldWindowChord", lambda: window.press_key("ctrl+n"))
+                    keyboard_results["windowChord"] = (output / "window-chord").read_text().splitlines()
+                    assert keyboard_results["windowChord"] == ["256", "257"]
+                    assert len((output / "chords").read_text().splitlines()) == len(expected)
+                assert (contents(current), contents(other)) == ("abcXYZ", "other")
             elif scenario == "editing":
                 multi, rich, _ = map(int, (output / "more-editors").read_text().split())
                 long_text = "ab搜索😀" * 256
@@ -441,13 +463,7 @@ def run(output, keyboard=False, scenario=None, repeat=1):
                         "新值.",
                     )
                 keyboard_results["backgroundText"] = [contents(current), contents(other)]
-                try:
-                    app.press_key("alt+Tab")
-                except ComputerUseError as error:
-                    assert (error.code, error.effect) == ("input_unavailable", "none"), str(error)
-                    keyboard_results["unsupportedChord"] = [error.code, error.effect]
-                else:
-                    raise AssertionError("An App dispatched a desktop task-switching chord")
+                check("addressedChord", lambda: app.press_key("ctrl+n"))
                 # The legacy UIA proxy used to focus a checkbox whose sibling was the last editor.
                 check("checkboxAfterTyping", lambda: app.click(at=marker(image, (255, 215, 0))))
                 check("elementCheckboxAfterTyping", lambda: app.element("Original checkbox").click())

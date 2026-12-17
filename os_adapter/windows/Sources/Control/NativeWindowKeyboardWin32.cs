@@ -159,6 +159,10 @@ namespace ComputerUse.Windows
                         throw new Failure("input_unavailable", "the shared keyboard HWND cannot be bound to the selected element");
                 }
             }
+            // Missing child focus does not invalidate an App shortcut.
+            // Do not guess a child or redirect an Element to its parent.
+            bool windowOnly = receiver == IntPtr.Zero && node == null && kind == "key" && session != null;
+            if (windowOnly) receiver = root.Handle;
             if (receiver == IntPtr.Zero || !Native.Inside(root.Handle, receiver))
                 throw new Failure("input_unavailable", "the window has no known local keyboard receiver; address the intended Element or explicitly use Computer for global input");
             if (!Native.GenerationTrackingAvailable)
@@ -182,10 +186,10 @@ namespace ComputerUse.Windows
                 kind == "replace" && document == null && (shared || !(classes.Edit || classes.RichEdit20)))
                 throw new Failure("input_unavailable", "the receiver does not support the required addressed text edit");
             var result = new DirectedReceiver(this, binding, within, root, receiver, node, classes, kind != "key",
-                                               shared, combo, local, session, document);
+                                               shared, combo, local, session, document, windowOnly);
             // After Tab the native HWND can remain identical even when the WPF
             // editor changes. Pin the receiver the framework actually reports.
-            if (session != null && node == null && receiver == root.Handle && local == null &&
+            if (!windowOnly && session != null && node == null && receiver == root.Handle && local == null &&
                 Native.WpfSource(receiver) && Native.GetForegroundWindow() != receiver)
             {
                 var focused = LocalTextBox(window, true, r, kind == "insert");
@@ -218,6 +222,7 @@ namespace ComputerUse.Windows
             string pinnedRuntime;
             bool Cell { get { return node != null && node.Element.Accessible != null && node.Element.Accessible.IsCell; } }
             bool LocalFocusRequired { get { return node == null || shared || Cell; } }
+            public bool WindowOnly { get; private set; }
             bool Edit { get { return !shared && (classes.Edit || classes.RichEdit20); } }
             [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
             static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
@@ -230,8 +235,10 @@ namespace ComputerUse.Windows
             internal DirectedReceiver(NativeUiaKeyboard owner, Dictionary<string, object> binding, string[] within,
                                     Window root, IntPtr receiver, NativeNodeRecord node,
                                     NativeCharacterClassEvidence classes, bool writing, bool shared, IntPtr combo,
-                                    NativeWindowLocalEditor local, KeyboardSession session, NativeWindowDocument document)
+                                    NativeWindowLocalEditor local, KeyboardSession session, NativeWindowDocument document,
+                                    bool windowOnly)
             {
+                WindowOnly = windowOnly;
                 this.document = document;
                 this.session = session;
                 directEditor = session != null && !shared && ScintillaInput.Matches(classes);
@@ -302,7 +309,7 @@ namespace ComputerUse.Windows
                         Native.BackgroundDocumentSource(root.Handle) && InactiveThread(root.Handle, false);
                 if (restoredView) return Native.Focus(root.Handle) == recipient.Handle;
                 var focus = NativeWindowKeyboardFocus.Resolve(root.Handle);
-                return focus == recipient.Handle || focus == IntPtr.Zero && local != null;
+                return focus == recipient.Handle || focus == IntPtr.Zero && (local != null || WindowOnly);
             }
 
             public void CheckRecipient(Request r, bool continuingElement = false)
@@ -572,8 +579,8 @@ namespace ComputerUse.Windows
                 bool project = virtualInput && (key.Navigation || key.Printable) &&
                     (!key.Plain || DirectedQueueState.ForegroundModifiers) &&
                     Native.GetForegroundWindow() != root.Handle && (Edit || QueueMatches());
-                int modifiers = key.Modifiers(document != null);
-                if (project || virtualInput && document != null && modifiers != 0)
+                int modifiers = key.Modifiers;
+                if (project || virtualInput && document != null && modifiers != 0 && key.Printable)
                 {
                     IntPtr layout;
                     int data = KeyData(key.Code, out layout);
@@ -602,9 +609,7 @@ namespace ComputerUse.Windows
                     bool undo = code == 'Z';
                     CheckRecipient(r);
                     if ((NativeSelectionInsertWin32.Style(recipient.Handle) & 0x800) != 0 ||
-                        QueryEdit(undo ? 0x00c6u : 0x0455u, r) == 0) // EM_CANUNDO, EM_CANREDO
-                        throw new Failure("input_unavailable", undo ? "the rich editor has no undo action" :
-                                                                 "the rich editor has no redo action");
+                        QueryEdit(undo ? 0x00c6u : 0x0455u, r) == 0) return null; // EM_CANUNDO, EM_CANREDO
                     return new NativeWindowKey { EditCommand = undo ? 0x0304u : 0x0454u };
                 }
                 if (!classes.Edit || (code != 'A' && code != 'Z')) return null;
@@ -613,6 +618,12 @@ namespace ComputerUse.Windows
                 int editData = KeyData(code, out editLayout);
                 r.Check();
                 return NativeWindowKey.EditShortcut(17, code, editData);
+            }
+
+            public int KeyData(ushort code)
+            {
+                IntPtr layout;
+                return KeyData(code, out layout);
             }
 
             int KeyData(ushort code, out IntPtr layout)
@@ -671,8 +682,7 @@ namespace ComputerUse.Windows
                 CheckRecipient(request);
                 pair = new DirectedInputClient(owner.pair, (string)binding["surface"], root, recipient);
                 pair.Activate(key, request, () => entering("WM_ACTIVATE"));
-                bool paste = key != null && key.Modifiers == 2 && key.Code == 'V';
-                document.Activated(writing || paste, request, pair, entering);
+                document.Activated(writing, key, request, pair, entering);
             }
 
             public void Deactivate() { if (pair != null) pair.Cancel(currentRequest); }
@@ -707,13 +717,15 @@ namespace ComputerUse.Windows
                 }
                 // Process and queue lookups can outlive the foreground that
                 // authorized this unit. Sample ownership after those waits.
-                if (document != null && message != 0x101) pair.CheckActivation();
+                bool down = message == 0x100 || message == 0x104;
+                bool up = message == 0x101 || message == 0x105;
+                if (document != null && !up) pair.CheckActivation();
                 int timeout = ready();
-                if (message == 0x100 || message == 0x101)
+                if (down || up)
                 {
                     try
                     {
-                        if (message == 0x100) pair.Press(timeout, currentRequest);
+                        if (down) pair.Press(timeout, currentRequest);
                         else pair.Up(timeout, currentRequest);
                     }
                     catch (Failure error)

@@ -9,12 +9,15 @@ namespace ComputerUse.Windows
     // drop a modifier to obtain a match or stage one for a posted command.
     internal sealed class EditorChord
     {
-        internal readonly bool Control, Shift;
+        internal readonly int Modifiers;
         internal readonly ushort Code;
-        internal bool Plain { get { return !Control && !Shift; } }
+        internal bool Control { get { return (Modifiers & QueueModifiers.Control) != 0; } }
+        internal bool Shift { get { return (Modifiers & QueueModifiers.Shift) != 0; } }
+        internal bool Plain { get { return Modifiers == 0; } }
+        internal bool EditorModifiers { get { return (Modifiers & (QueueModifiers.Alt | QueueModifiers.Super)) == 0; } }
 
-        internal bool Navigation { get { return IsNavigation(Code); } }
-        internal bool Printable { get { return !Control && IsPrintable(Code); } }
+        internal bool Navigation { get { return EditorModifiers && IsNavigation(Code); } }
+        internal bool Printable { get { return EditorModifiers && !Control && IsPrintable(Code); } }
 
         // Only keys expressible by NativeKeys. Resolve the character from
         // the receiver's layout, never from the spelling of the key chord.
@@ -31,40 +34,29 @@ namespace ComputerUse.Windows
             return code >= 0x21 && code <= 0x28;
         }
 
-        // One modifier contract shared by the keyboard planner and
-        // the independent synchronous sender. Never omit a modifier.
-        internal static bool CanBorrow(int code, int modifiers, bool document)
-        {
-            if (modifiers <= 0 || modifiers > 3) return false;
-            return IsNavigation(code) || modifiers == 1 && IsPrintable(code) ||
-                   document && modifiers == 2 && (code == 'A' || code == 'Z' || code == 'Y' || code == 'V');
-        }
-
-        internal int Modifiers(bool document)
-        {
-            int mask = (Control ? 2 : 0) | (Shift ? 1 : 0);
-            return CanBorrow(Code, mask, document) ? mask : 0;
-        }
-
-        EditorChord(ushort code, bool control, bool shift)
+        EditorChord(ushort code, int modifiers)
         {
             Code = code;
-            Control = control;
-            Shift = shift;
+            Modifiers = modifiers;
         }
 
         internal static EditorChord From(NativeKeyEvent[] chord)
         {
             int last = chord.Length / 2 - 1;
             if (last < 0 || last == 0 && !IsNavigation(chord[0].Code) && !IsPrintable(chord[0].Code)) return null;
-            bool control = false, shift = false;
+            int modifiers = 0;
             for (int i = 0; i < last; i++)
             {
-                if (chord[i].Code == 17) control = true;
-                else if (chord[i].Code == 16) shift = true;
-                else return null;
+                switch (chord[i].Code)
+                {
+                    case 16: modifiers |= QueueModifiers.Shift; break;
+                    case 17: modifiers |= QueueModifiers.Control; break;
+                    case 18: modifiers |= QueueModifiers.Alt; break;
+                    case 91: modifiers |= QueueModifiers.Super; break;
+                    default: return null;
+                }
             }
-            return new EditorChord(chord[last].Code, control, shift);
+            return new EditorChord(chord[last].Code, modifiers);
         }
     }
 
@@ -125,8 +117,8 @@ namespace ComputerUse.Windows
                    String.Equals(evidence.RealClass, "Scintilla", StringComparison.OrdinalIgnoreCase);
         }
 
-        // Cold App input can ask the owning window to restore its receiver.
-        // Do not prepare for a key that needs a different input mechanism.
+        // Let the owning window choose its inactive receiver. A missing
+        // scalar editor command does not rule out a synchronous chord.
         internal static ulong InactiveDocument(string key, Func<uint, ulong> query)
         {
             if (key == null)
@@ -136,7 +128,8 @@ namespace ComputerUse.Windows
             else
             {
                 var chord = EditorChord.From(NativeKeys.Chord(key));
-                if (chord == null || Resolve(chord, message => (uint)query(message)) == null) return 0;
+                if (chord == null) return 0;
+                if (chord.Plain ? Resolve(chord, message => (uint)query(message)) == null : query(2570) == 0) return 0;
             }
             return query(2381) == 0 ? query(2357) : 0; // SCI_GETFOCUS, SCI_GETDOCPOINTER
         }
@@ -151,6 +144,7 @@ namespace ComputerUse.Windows
 
         static uint Command(EditorChord key)
         {
+            if (!key.EditorModifiers) return 0;
             if (!key.Control)
             {
                 if (key.Code == 37) return key.Shift ? 2305u : 2304u; // SCI_CHARLEFT[EXTEND]

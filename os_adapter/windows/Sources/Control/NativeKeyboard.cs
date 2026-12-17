@@ -35,6 +35,36 @@ namespace ComputerUse.Windows
                                              { ".", 0xBE },
                                              { "/", 0xBF },
                                              { "`", 0xC0 } };
+        // The input owner verifies the same primary-key domain as the
+        // parser. Which shortcuts have an effect belongs to the receiver.
+        internal static bool IsPrimary(int code)
+        {
+            return code >= '0' && code <= '9' || code >= 'A' && code <= 'Z' ||
+                   code >= 112 && code <= 123 || Known.ContainsValue((ushort)code);
+        }
+
+        // AcceleratorKey is optional. A provider may use a different
+        // spelling or omit the menu entirely. Neither prevents key delivery.
+        internal static string Accelerator(string key)
+        {
+            if (key.IndexOf('+') < 0) return null;
+            var chord = EditorChord.From(Chord(key));
+            if (chord == null) return null;
+            string primary = key.Substring(key.LastIndexOf('+') + 1);
+            switch (primary)
+            {
+                case "Page_Up": primary = "Page Up"; break;
+                case "Page_Down": primary = "Page Down"; break;
+                case "Return": primary = "Enter"; break;
+                case "BackSpace": primary = "Backspace"; break;
+                default: primary = Char.ToUpperInvariant(primary[0]) + primary.Substring(1); break;
+            }
+            return (chord.Control ? "Ctrl+" : "") +
+                   ((chord.Modifiers & QueueModifiers.Alt) != 0 ? "Alt+" : "") +
+                   (chord.Shift ? "Shift+" : "") +
+                   ((chord.Modifiers & QueueModifiers.Super) != 0 ? "Win+" : "") + primary;
+        }
+
         // Validate the entire chord before any focus preparation or key down.
         internal static NativeKeyEvent[] Chord(string key)
         {

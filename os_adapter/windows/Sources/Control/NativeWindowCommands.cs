@@ -12,21 +12,10 @@ namespace ComputerUse.Windows
     {
         // Only application-level commands with a published accelerator and a
         // single live Invoke binding. AccessKey and visible labels are not bindings.
-        // Restrict this substitution to editing and application commands.
-        // System-wide and clipboard chords have different ownership rules.
-        static readonly Dictionary<string, string> CommandKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
-            { "ctrl+f", "Ctrl+F" }, { "ctrl+s", "Ctrl+S" },
-            { "ctrl+a", "Ctrl+A" }, { "ctrl+z", "Ctrl+Z" }, { "ctrl+y", "Ctrl+Y" },
-            { "ctrl+left", "Ctrl+Left" }, { "ctrl+right", "Ctrl+Right" },
-            { "ctrl+up", "Ctrl+Up" }, { "ctrl+down", "Ctrl+Down" },
-            { "shift+left", "Shift+Left" }, { "shift+right", "Shift+Right" },
-            { "shift+up", "Shift+Up" }, { "shift+down", "Shift+Down" }
-        };
-
         public Func<Request, Action> Command(Dictionary<string, object> target, string[] within, string chord, Request r)
         {
-            string accelerator;
-            if (!CommandKeys.TryGetValue(chord, out accelerator)) return null;
+            var accelerator = NativeKeys.Accelerator(chord);
+            if (accelerator == null) return null;
             var window = boundary.Validate(target, within, r);
             try
             {

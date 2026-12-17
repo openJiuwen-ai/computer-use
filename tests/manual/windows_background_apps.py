@@ -452,11 +452,20 @@ def office(matrix):
         if not scenario.endswith("-history"):
             return
         before = read()
-        # This WPS installation does not publish a command binding for
-        # either chord. Check both refusals and the unchanged document.
-        matrix.call("unbound-undo", lambda: app.press_key("ctrl+z"), refusal=True)
-        matrix.call("unbound-redo", lambda: app.press_key("ctrl+y"), refusal=True)
-        assert read() == before
+        # A missing accelerator is not a refusal. Record the document
+        # independently of the dispatch receipt, including ignored keys.
+        undo = [None, "untouched"] if sheet else payload + "\r\r"
+        previous = before
+        for key, expected in (("ctrl+z", undo), ("ctrl+y", before)):
+            matrix.call("unbound-" + key, lambda key=key: app.press_key(key))
+            time.sleep(0.35)
+            observed = read()
+            assert verify_owned(hwnd, pid, token) and observed in (before, undo)
+            matrix.report["cases"][-1].update(
+                after=observed, effectObserved=observed != previous and observed == expected
+            )
+            previous = observed
+        assert observed == before
 
     # Isolate the agent's explicit decision from the covered measurements.
     # Only activate this single disposable document if the guard still owns
@@ -468,7 +477,6 @@ def office(matrix):
     user.SetForegroundWindow(wt.HWND(hwnd))
     wait_for(lambda: desktop()[0] == hwnd)
     history = matrix.report["globalControls"] = []
-    undo = [None, "untouched"] if sheet else payload + "\r\r"
     for key, expected in (("ctrl+z", undo), ("ctrl+y", before)):
         assert owns_document()
         foreground, focus, *_ = desktop()
