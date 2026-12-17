@@ -49,6 +49,27 @@ fn role(platform: &str, raw: Field<'_>) -> Option<String> {
     })
 }
 
+fn interfaces(items: Field<'_>) -> &[Value] {
+    match items {
+        Field::Value(value) => value.as_seq().filter(|items| items.len() <= 64 &&
+            items.iter().all(|item| item.as_str().is_some_and(|item| !item.is_empty()))).unwrap_or_default(),
+        _ => &[],
+    }
+}
+
+// Some editable document regions are UIA Groups. Preserve the exact
+// peer only when its own text range declares that it can be edited.
+// This conveys neither a replacement contract nor a way to place a caret.
+fn editable_group(values: &Value, states: &Value) -> bool {
+    let get = |name| field(values, states, name);
+    matches!(get("ControlType"), Field::Value(value)
+        if matches!(value.as_str(), Some("ControlType.Group" | "Group")))
+        && get("IsKeyboardFocusable").flag() == Some(true)
+        && get("Text.IsReadOnly").flag() == Some(false)
+        && get("Value.IsReadOnly").flag() != Some(true)
+        && interfaces(get("SupportedPatterns")).iter().any(|item| item.as_str() == Some("TextPatternIdentifiers.Pattern"))
+}
+
 pub(super) fn input_container(platform: &str, node: &Value) -> Option<bool> {
     let values = node.get("values")?;
     let states = node.get("fieldStatus")?;
@@ -56,6 +77,7 @@ pub(super) fn input_container(platform: &str, node: &Value) -> Option<bool> {
     let raw = field(values, states, name);
     Some(matches!(&raw, Field::Value(Value::Text(_)))
         && matches!(role(platform, raw).as_deref(), Some("window" | "group" | "unknown"))
+        && !(platform == "windows" && editable_group(values, states))
         && !(platform == "linux" && field(values, states, "editable").flag() == Some(true)))
 }
 
@@ -118,12 +140,7 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
     let editable = if windows { None } else { get("editable").flag() };
     let focusable = get(if windows { "IsKeyboardFocusable" } else { "focusable" }).flag() == Some(true);
     let read_only = get(if windows { "Value.IsReadOnly" } else { "readOnly" }).flag();
-    let items = get(if windows { "SupportedPatterns" } else { "interfaces" });
-    let interfaces = match items {
-        Field::Value(value) => value.as_seq().filter(|items| items.len() <= 64 &&
-            items.iter().all(|item| item.as_str().is_some_and(|item| !item.is_empty()))).unwrap_or_default(),
-        _ => &[],
-    };
+    let interfaces = interfaces(get(if windows { "SupportedPatterns" } else { "interfaces" }));
     let uses = |item| interfaces.iter().any(|value| value.as_str() == Some(item));
     let editor = matches!(role, Some("textField" | "textArea" | "document" | "webArea" | "incrementor" | "comboBox" | "unknown"));
     let mut result = Capabilities::all(Unknown);
@@ -137,11 +154,12 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
             && (uses("ValuePatternIdentifiers.Pattern") && read_only == Some(false)
                 || uses("TextPatternIdentifiers.Pattern") && text_read_only == Some(false));
         if can_focus { result.focus = Available; }
-        if has("nativeTextInput") && focusable && editing {
+        let group = editable_group(values, states);
+        if has("nativeTextInput") && focusable && (editing || group) {
             result.type_text = Available;
             let selection = get("Text.SupportedTextSelection");
-            if uses("TextPatternIdentifiers.Pattern") && matches!(selection, Field::Value(value)
-                if matches!(value.as_str(), Some("Single" | "Multiple"))) {
+            if (!group || has("nativeVirtualInputV1")) && uses("TextPatternIdentifiers.Pattern")
+                && matches!(selection, Field::Value(value) if matches!(value.as_str(), Some("Single" | "Multiple"))) {
                 result.replace_text = Available;
             }
         }

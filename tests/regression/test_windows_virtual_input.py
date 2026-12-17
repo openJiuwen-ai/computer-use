@@ -1,0 +1,744 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""A Windows object operation negotiates input evidence independently of Computer."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from computer_use.errors import ComputerUseError
+from computer_use.interaction.write.engine import Engine
+from computer_use.native.contracts import Binding, Dispatch, GlobalTarget, HostPolicy, Intent, Knowledge, StepResult
+from computer_use.native.semantics import control_capabilities, input_container
+from computer_use.native.transport import ConnectionPort, decode_context, decode_step_result, encode_target
+from computer_use.protocol.execution import decode_begin, decode_execution_result
+from computer_use.session.results import action_result
+from computer_use_mcp.receipts import failure_evidence, failure_text, receipt_evidence
+
+from regression.test_main_read_transport_compat import input_context
+from regression.test_text_input_routes import KEYS, TARGET, RecordingPort, observed
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+APP = Binding("session", "app", "window", "surface")
+ELEMENT = Binding("session", "app", "window", "surface", "control")
+GLOBAL = GlobalTarget("session")
+
+
+@pytest.mark.parametrize(
+    "extra, direct",
+    [
+        ({}, True),
+        ({"ControlType": "ControlType.Pane"}, False),
+        ({"SupportedPatterns": []}, False),
+        ({"Text.IsReadOnly": "mixed"}, False),
+        ({"Value.IsReadOnly": True}, False),
+        ({"IsKeyboardFocusable": False}, False),
+    ],
+)
+def test_writable_document_group_keeps_its_keyboard_binding(extra, direct):
+    node = {
+        "values": {
+            "ControlType": "ControlType.Group",
+            "IsKeyboardFocusable": True,
+            "SupportedPatterns": ["TextPatternIdentifiers.Pattern"],
+            "Text.IsReadOnly": False,
+            "Text.SupportedTextSelection": "Single",
+            **extra,
+        },
+        "fieldStatus": {},
+        "actions": {"state": "complete", "items": []},
+    }
+    assert input_container("windows", node) is not direct
+    caps = control_capabilities("windows", node, ("nativeTextInput",))
+    assert (caps["typeText"] == "available") is direct
+    assert caps["replaceText"] != "available"
+    features = ("nativeTextInput", "nativeVirtualInputV1")
+    caps = control_capabilities("windows", node, features)
+    assert (caps["replaceText"] == "available") is direct
+    node["values"]["Text.SupportedTextSelection"] = "None"
+    caps = control_capabilities("windows", node, features)
+    assert (caps["typeText"] == "available") is direct
+    assert caps["replaceText"] != "available"
+
+
+def port_for(*, platform="windows", capability=True, echo=True):
+    async def request(method, parameters, options):
+        assert method == "begin"
+        decode_begin(parameters)
+        reply = {"operation": "op", "target": parameters["target"], "remainingMs": 1000}
+        if ("virtualInput" in parameters) == echo:
+            reply["virtualInput"] = "v1"
+        return decode_execution_result(method, reply)
+
+    return ConnectionPort(
+        SimpleNamespace(
+            protocol_version=6,
+            platform=platform,
+            capabilities={"nativeVirtualInputV1"} if capability else set(),
+            session_identity=(1, "session"),
+            request=AsyncMock(side_effect=request),
+        ),
+        HostPolicy(),
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", [APP, ELEMENT, GLOBAL])
+@pytest.mark.parametrize("platform,capability", [("windows", True), ("windows", False), ("macos", True)])
+async def test_negotiate_only_advertised_directed_input(target, platform, capability):
+    port = port_for(platform=platform, capability=capability)
+    await port.begin(Intent("key", {"key": "shift+Left"}, global_input=target == GLOBAL), target, 1000)
+    request = port.connection.request.await_args.args[1]
+    enabled = platform == "windows" and capability and target != GLOBAL
+    assert request.get("virtualInput") == ("v1" if enabled else None)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capability", [False, True])
+async def test_mismatched_input_agreement_retires_connection(capability):
+    port = port_for(capability=capability, echo=False)
+    with pytest.raises(ValueError, match="virtual input"):
+        await port.begin(Intent("insert", {"text": "abc"}), APP, 1000)
+    assert port.calls.retired
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["click", "scroll", "drag", "drag_begin", "drag_end", "paste", "openMenu"])
+@pytest.mark.parametrize("available", [True, False])
+@pytest.mark.parametrize("target", [APP, ELEMENT])
+async def test_window_input_observes_capture_only_after_desktop_contract_agreement(kind, available, target):
+    port = port_for()
+    if available:
+        port.connection.capabilities.add("nativeDirectedInputV1")
+    await port.begin(Intent(kind, {}), target, 1000)
+    request = port.connection.request.await_args.args[1]
+    assert request.get("virtualInput") == ("v1" if available else None)
+    evidence = {"impact": {"desktopChanges": {"capture": "no"}}}
+    if available:
+        port._check_capture("op", evidence)
+    else:
+        with pytest.raises(ValueError, match="capture"):
+            port._check_capture("op", evidence)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("target", [GLOBAL, Binding("session", None, None, None, capture="desktop")])
+async def test_desktop_click_keeps_global_semantics_with_directed_driver(target):
+    port = port_for()
+    port.connection.capabilities.add("nativeDirectedInputV1")
+    await port.begin(Intent("click", {"x": 4, "y": 8}, global_input=True), target, 1000)
+    assert "virtualInput" not in port.connection.request.await_args.args[1]
+
+
+def test_never_attach_virtual_input_to_global_or_read():
+    with pytest.raises(ValueError):
+        decode_begin(
+            {
+                "mode": "read",
+                "target": encode_target(APP),
+                "intent": {"kind": "read", "parameters": {}},
+                "virtualInput": "v1",
+            }
+        )
+    with pytest.raises(ValueError):
+        decode_begin(
+            {
+                "mode": "write",
+                "target": encode_target(GLOBAL),
+                "intent": {"kind": "key", "parameters": {"key": "a"}, "globalInput": True},
+                "virtualInput": "v1",
+            }
+        )
+
+
+def test_native_editor_proof_identifies_only_the_original_control():
+    payload = input_context(encode_target(ELEMENT), 1)
+    payload.update(nativeRole="Pane", primitives=[])
+    proof = {"state": "confirmed", "ancestors": [], "source": "nativeEditor", "node": ELEMENT.node}
+    payload["input"]["currentReceiver"] = proof
+    result = decode_execution_result("inspect", payload)
+    current = decode_context(result["input"]).current_receiver
+    assert current.source == "nativeEditor" and current.node == ELEMENT.node
+    assert result["nativeRole"] == "Pane" and not result["primitives"]
+    for invalid in (
+        {"state": "absent", "node": None},
+        {"node": "another"},
+        {"node": "descendant", "ancestors": [ELEMENT.node]},
+    ):
+        payload["input"]["currentReceiver"] = {**proof, **invalid}
+        with pytest.raises(ValueError, match="original receiver scope"):
+            decode_execution_result("inspect", payload)
+
+
+def reply(dispatch="partial", **progress):
+    return {
+        "target": encode_target(TARGET),
+        "dispatch": dispatch,
+        "detail": "original editor",
+        "preparation": [],
+        "confirmation": "unavailable",
+        "cleanup": "complete",
+        "errorCode": None if dispatch == "dispatched" else "input_unavailable",
+        "retryReason": None,
+        "context": None,
+        "inputProgress": {
+            "unit": "utf16",
+            "planned": 3,
+            "acceptedAtLeast": 1,
+            "confirmedAtLeast": 0,
+            "moreMayHaveRun": False,
+            "held": [],
+            "stopReason": "userTakeover",
+            **progress,
+        },
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first", [None, "virtualRuntime"])
+async def test_different_mechanisms_do_not_share_pre_dispatch_failure_or_reset_on_refresh(first):
+    legacy = replace(KEYS, global_input=Knowledge.NO, preparation_options=())
+    independent = replace(legacy, id="a", mechanism_family="virtualRuntime")
+    one, two = (independent, legacy) if first else (legacy, independent)
+    port = RecordingPort(
+        [observed(one, platform="windows"), observed(replace(one, id="renewed"), two, platform="windows")],
+        [
+            StepResult(
+                TARGET,
+                Dispatch.NOT_DISPATCHED,
+                "control refused",
+                error_code="input_unavailable",
+                retry_reason="routeUnavailable",
+            ),
+            StepResult(TARGET, Dispatch.DISPATCHED, "command sent"),
+        ],
+    )
+    result = action_result(await Engine(port).execute(Intent("key", {"key": "ctrl+a"}), TARGET))
+    assert [c.primitive for c in port.commands] == [one, two]
+    assert [a.get("mechanism_family") for a in result.impact["attempts"]] == [
+        one.mechanism_family,
+        two.mechanism_family,
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "dispatch,reason", [("partial", "userTakeover"), ("partial", "observation"), ("unknown", "transport")]
+)
+async def test_accepted_prefix_survives_unknown_tail_and_cannot_replay(dispatch, reason):
+    more = dispatch == "unknown"
+    wire = reply(dispatch, moreMayHaveRun=more, stopReason=reason)
+    if reason == "observation":
+        wire["errorCode"] = "execution_unknown"
+    response = decode_execution_result("execute", wire)
+    step = decode_step_result(response, platform="windows")
+    port = RecordingPort([observed(replace(KEYS, global_input=Knowledge.NO), platform="windows")], [step])
+    with pytest.raises(ComputerUseError) as exc:
+        await Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET)
+    assert len(port.commands) == 1 and exc.value.effect == "partial"
+    evidence = exc.value.impact["attempts"][0]["input_progress"]
+    assert evidence["stop_reason"] == reason
+    assert evidence["more_may_have_run"] is more
+    assert evidence["accepted_at_least"] == 1 and evidence["confirmed_at_least"] == 0
+    assert "1/3" in str(exc.value) and "A😀" not in str(exc.value)
+    assert "1/3" in failure_text(exc.value) and "A😀" not in failure_text(exc.value)
+    assert ("More input may have run" in failure_text(exc.value)) == more
+    attempt = failure_evidence(exc.value)["impact"]["attempts"][0]
+    assert attempt["input_progress"]["stop_reason"] == reason
+    assert attempt["input_progress"]["accepted_at_least"] == 1 and attempt["input_progress"]["held"] == []
+
+
+@pytest.mark.anyio
+async def test_lost_key_up_retains_cleanup_and_key_evidence_in_mcp():
+    raw = reply("unknown", unit="keyEvent", planned=2, moreMayHaveRun=True, stopReason="transport", held=["key"])
+    raw.update(cleanup="unknown", errorCode="execution_unknown")
+    step = decode_step_result(decode_execution_result("execute", raw), platform="windows")
+    port = RecordingPort([observed(replace(KEYS, global_input=Knowledge.NO), platform="windows")], [step])
+    with pytest.raises(ComputerUseError) as exc:
+        await Engine(port).execute(Intent("key", {"key": "Tab"}), TARGET)
+    assert len(port.commands) == 1
+    attempt = failure_evidence(exc.value)["impact"]["attempts"][0]
+    assert attempt["cleanup"] == attempt["dispatch"] == "unknown"
+    assert attempt["input_progress"]["held"] == ["key"]
+    text = failure_text(exc.value)
+    assert "1/2 keyEvent" in text and "More input may have run" in text and "Input cleanup: unknown." in text
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"acceptedAtLeast": 4},
+        {"confirmedAtLeast": 2},
+        {"acceptedAtLeast": 0},
+        {"dispatch": "notDispatched"},
+        {"dispatch": "dispatched"},
+        {"moreMayHaveRun": True},
+        {"stopReason": None},
+        {"held": ["key"]},
+        {"unit": "bogus"},
+    ],
+)
+def test_inconsistent_progress_is_rejected(invalid):
+    with pytest.raises(ValueError):
+        decode_execution_result("execute", reply(**invalid))
+
+
+@pytest.mark.anyio
+async def test_local_restore_does_not_dispatch_tab_and_renews_exact_receiver_before_key():
+    restore = replace(
+        KEYS,
+        readiness=Knowledge.NO,
+        pending=("receiver",),
+        global_input=Knowledge.NO,
+        preparation_options=("background",),
+        mechanism_family="virtualRuntime",
+    )
+    ready = replace(restore, id="ready", readiness=Knowledge.YES, pending=(), preparation_options=())
+    port = RecordingPort(
+        [observed(restore, platform="windows"), observed(ready, platform="windows")],
+        [
+            StepResult(TARGET, Dispatch.NOT_DISPATCHED, "restored", preparation=("local keyboard receiver",)),
+            StepResult(TARGET, Dispatch.DISPATCHED, "Tab"),
+        ],
+    )
+    result = action_result(await Engine(port).execute(Intent("key", {"key": "Tab"}), TARGET))
+    assert [(c.prepare, c.foreground) for c in port.commands] == [(True, False), (False, False)]
+    assert [a["dispatch"] for a in result.impact["attempts"]] == ["notDispatched", "dispatched"]
+
+
+def test_virtual_input_never_offers_preparation_in_the_foreground():
+    with pytest.raises(ValueError, match="addressed keyboard"):
+        replace(KEYS, global_input=Knowledge.NO, preparation_options=("foreground",), mechanism_family="virtualRuntime")
+    with pytest.raises(ValueError, match="addressed keyboard"):
+        replace(KEYS, global_input=Knowledge.YES, preparation_options=(), mechanism_family="virtualRuntime")
+
+
+@pytest.mark.anyio
+async def test_success_progress_reaches_structured_receipts_without_claiming_verified_text():
+    wire = reply("dispatched", acceptedAtLeast=3, stopReason=None)
+    step = decode_step_result(decode_execution_result("execute", wire), platform="windows")
+    port = RecordingPort([observed(replace(KEYS, global_input=Knowledge.NO), platform="windows")], [step])
+    raw = await Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET)
+    result = action_result(raw)
+    assert result.status == "dispatched" and result.impact.attempts[0].input_progress.accepted_at_least == 3
+    assert result.impact.attempts[0].input_progress.confirmed_at_least == 0
+    with pytest.raises(AttributeError):
+        result.impact.attempts[0].input_progress.planned = 0
+    evidence = receipt_evidence(raw)
+    assert evidence["impact"]["attempts"][0]["input_progress"]["accepted_at_least"] == 3
+    assert "A😀" not in str(evidence)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind,text,unit,events,valid",
+    [
+        ("replace", "", "key_sequence", 2, True),
+        ("replace", "", "key_sequence", 1, False),
+        ("replace", "", "native_text_edit", 2, False),
+        ("replace", "xx", "key_sequence", 2, False),
+        ("insert", "", "key_sequence", 2, False),
+    ],
+)
+async def test_empty_replacement_can_report_a_paired_delete(kind, text, unit, events, valid):
+    from computer_use.native.contracts import Channel, UnitCommand
+
+    port = port_for()
+    intent = Intent(kind, {"text": text})
+    await port.begin(intent, TARGET, 1000)
+    channel = Channel.KEYBOARD if unit == "key_sequence" else Channel.OBJECT
+    command = UnitCommand(replace(KEYS, unit=unit, channel=channel), TARGET, intent)
+    result = reply("dispatched", unit="keyEvent", planned=events, acceptedAtLeast=events, stopReason=None)
+    if valid:
+        port._check_progress("op", command, result)
+        assert not port.calls.retired
+    else:
+        with pytest.raises(ValueError, match="progress"):
+            port._check_progress("op", command, result)
+        assert port.calls.retired
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "negotiated,unit,size,prepare,accepted",
+    [
+        (True, "native_text_edit", 3, False, True),
+        (True, "key_sequence", 3, False, True),
+        (True, "native_text_edit", 2, False, False),
+        (False, "key_sequence", 3, False, False),
+        (True, "native_value_replace", 3, False, False),
+        (True, "key_sequence", 3, True, False),
+    ],
+)
+async def test_progress_requires_negotiated_matching_unit_and_utf16_length(negotiated, unit, size, prepare, accepted):
+    from computer_use.native.contracts import Channel, UnitCommand
+
+    port = port_for(capability=negotiated)
+    intent = Intent("insert", {"text": "A😀"})
+    await port.begin(intent, APP, 1000)
+    channel = Channel.KEYBOARD if unit == "key_sequence" else Channel.OBJECT
+    command = UnitCommand(replace(KEYS, unit=unit, channel=channel), APP, intent, prepare=prepare)
+    response = reply("dispatched", planned=size, acceptedAtLeast=size, stopReason=None)
+    if accepted:
+        port._check_progress("op", command, response)
+        assert not port.calls.retired
+    else:
+        with pytest.raises(ValueError, match="progress"):
+            port._check_progress("op", command, response)
+        assert port.calls.retired
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("capability", [True, False])
+@pytest.mark.parametrize(("field", "decoded"), [("capture", "capture"), ("cursorClip", "cursor_clip")])
+async def test_foreground_capture_changes_require_agreement_and_survive_decode(capability, field, decoded):
+    port = port_for(capability=capability)
+    await port.begin(Intent("insert", {"text": "A😀"}), APP, 1000)
+    wire = reply("dispatched", acceptedAtLeast=3, stopReason=None)
+    wire.pop("inputProgress")
+    wire["impact"] = {
+        "coverage": "complete",
+        "foregroundChanged": "no",
+        "effects": [],
+        "clipboardRestoration": "notUsed",
+        "desktopChanges": {
+            "keyboardFocus": "no",
+            "cursor": "no",
+            "targetOrder": "no",
+            "clipboard": "no",
+            "inputActivity": "yes",
+            "globalInput": "no",
+            field: "unknown",
+        },
+    }
+    response = decode_execution_result("execute", wire)
+    if capability:
+        port._check_capture("op", response)
+        desktop = decode_step_result(response, platform="windows").impact.desktop_changes
+        assert desktop[decoded] == "unknown" and desktop["cursor"] == "no"
+    else:
+        with pytest.raises(ValueError, match="capture"):
+            port._check_capture("op", response)
+        assert port.calls.retired
+
+
+@pytest.mark.anyio
+async def test_atomic_edit_cannot_claim_an_acknowledged_substring():
+    from computer_use.native.contracts import Channel, UnitCommand
+
+    port = port_for()
+    intent = Intent("insert", {"text": "A😀"})
+    await port.begin(intent, APP, 1000)
+    step = UnitCommand(replace(KEYS, unit="native_text_edit", channel=Channel.OBJECT), APP, intent)
+    with pytest.raises(ValueError, match="progress"):
+        port._check_progress("op", step, reply("partial", acceptedAtLeast=1))
+
+
+def interrupted_input(reply_kind):
+    import asyncio
+
+    from regression.background.test_background_read_transport import ReplyConnection
+
+    class Interrupted(ReplyConnection):
+        def __init__(self):
+            super().__init__(None, platform="windows")
+            self._hello["capabilities"] += ("nativeBoundContracts", "nativeTextInput")
+            if reply_kind != "legacy":
+                self._hello["capabilities"] += ("nativeVirtualInputV1",)
+            self.methods = []
+            self.signal = asyncio.Event()
+
+        def _write(self, frame):
+            method = frame["method"]
+            self.methods.append(method)
+            if method == "begin":
+                result = {"operation": "operation", "target": frame["params"]["target"], "remainingMs": 1000}
+                if reply_kind != "legacy":
+                    result["virtualInput"] = "v1"
+            elif method == "finish":
+                result = {"cleanup": "unknown" if reply_kind == "finish_lost" else "complete"}
+                if frame["params"].get("afterObservation") and result["cleanup"] == "complete":
+                    result["foregroundPending"] = True
+            else:
+                assert method == "execute" and self.methods == ["begin", "execute"]
+                self.current = frame
+                self.signal.set()
+                return
+            self.payload = {"result": result}
+            super()._write(frame)
+
+        def answer(self):
+            result = reply(stopReason="cancelled")
+            result["errorCode"] = "cancelled"
+            if reply_kind == "completed":
+                result = reply("dispatched", acceptedAtLeast=3, stopReason=None)
+            if reply_kind == "prepare":
+                result = reply("notDispatched")
+                result.pop("inputProgress")
+                result.update(preparation=["local keyboard receiver"], errorCode=None, confirmation="confirmed")
+            if reply_kind == "wrong_target":
+                result["target"] = encode_target(ELEMENT)
+            if reply_kind == "malformed":
+                result["inputProgress"]["planned"] = 7
+            self.payload = {"result": result}
+            super()._write(self.current)
+
+        def _cancel_pending(self, pending):
+            if pending["cancelSent"]:
+                return
+            pending["cancelSent"] = True
+            self.methods.append("cancel")
+            if self._pending is pending and reply_kind not in ("lost", "legacy", "repeat"):
+                asyncio.get_running_loop().call_later(0.002 if reply_kind == "late" else 0, self.answer)
+
+    conn = Interrupted()
+    wire = ConnectionPort(conn, HostPolicy())
+    keys = replace(KEYS, global_input=Knowledge.NO)
+    if reply_kind == "prepare":
+        keys = replace(
+            keys,
+            readiness=Knowledge.NO,
+            pending=("receiver",),
+            preparation_options=("background",),
+            mechanism_family="virtualRuntime",
+        )
+    port = RecordingPort([observed(keys, platform="windows")], [])
+    port.begin, port.execute, port.finish = wire.begin, wire.execute, wire.finish
+    return conn, port
+
+
+def test_cancellation_and_retirement_share_the_first_cleanup_deadline(monkeypatch):
+    from computer_use.native import connection as native
+
+    now = 100
+    monkeypatch.setattr(native, "_now", lambda: now)
+    monkeypatch.setattr(native, "requestCleanupGraceMs", 750)
+    pending = {"startedAt": 0}
+    assert native.Connection._cleanup_seconds(pending, 5000) == 0.75
+    now += 700
+    assert native.Connection._cleanup_seconds(pending, 5000) == 0.05
+    now += 80
+    assert native.Connection._cleanup_seconds(pending, 5000) == 0
+    assert native.Connection._cleanup_seconds({"startedAt": 0}, 100) == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cut", ["exit", "expiry", "cancel", "cancel_then_exit", "simultaneous"])
+async def test_disconnected_input_settles_the_original_driver_within_the_cleanup_allowance(monkeypatch, cut):
+    import asyncio
+
+    from computer_use.native import connection as native
+
+    conn, port = interrupted_input("lost")
+    retiring, release = asyncio.Event(), asyncio.Event()
+
+    async def wait():
+        retiring.set()
+        await release.wait()
+        child.returncode = 0
+        return 0
+
+    child = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), returncode=None, wait=wait)
+    conn._child, conn._child_uses_eof = child, True
+    monkeypatch.setattr(native, "requestCleanupGraceMs", 5 if cut == "expiry" else 750)
+    call = asyncio.create_task(Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET))
+    await asyncio.wait_for(conn.signal.wait(), 2)
+    if cut in ("cancel_then_exit", "simultaneous"):
+        call.cancel("host stop")
+        if cut == "cancel_then_exit":
+            await asyncio.sleep(0)
+            assert conn.methods[-1] == "cancel"
+    conn.close(RuntimeError("input channel lost"))
+    try:
+        await asyncio.wait_for(retiring.wait(), 1)
+        if cut == "cancel":
+            call.cancel()
+        wait_for_exit = cut != "expiry"
+        done, _ = await asyncio.wait((call,), timeout=0.02 if wait_for_exit else 0.3)
+    finally:
+        release.set()
+        await conn.wait_closed()
+    cancelled = cut in ("cancel", "cancel_then_exit", "simultaneous")
+    with pytest.raises(asyncio.CancelledError if cancelled else ComputerUseError) as stopped:
+        await call
+    assert bool(done) != wait_for_exit
+    if cancelled:
+        assert stopped.value.input_failure.effect == "possible"
+    else:
+        assert stopped.value.code == "execution_unknown" and stopped.value.effect == "possible"
+    assert port.calls.retired and conn.methods == ["begin", "execute", "cancel"]
+    (attempt,) = stopped.value.impact["attempts"]
+    assert attempt.dispatch == "unknown" and attempt.input_progress is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cancelled_addressed_input_closes_without_deferring_to_a_cancelled_read(cancel):
+    import asyncio
+
+    from computer_use.interaction.write.request.foreground_return import complete_return
+    from computer_use.native.foreground_return import foreground_return_scope
+    from computer_use.session.operations import operation_budget
+
+    conn, port = interrupted_input("late")
+    conn._hello["capabilities"] += ("nativePostwriteForegroundReturn",)
+    wire = port.finish.__self__
+    intent = Intent("insert", {"text": "A😀"})
+    if not cancel:
+        with operation_budget(5000), foreground_return_scope(wire) as owner:
+            opened = await wire.begin(intent, TARGET, 1000)
+            await wire.finish(opened.token)
+            assert owner.operation == opened.token
+            assert conn.sent[-1]["params"]["afterObservation"] is True
+        return
+
+    async def interrupted_call():
+        with operation_budget(5000), foreground_return_scope(wire) as owner:
+            try:
+                await Engine(port).execute(intent, TARGET)
+            except asyncio.CancelledError as stopped:
+                await complete_return(owner, None, stopped)
+                raise
+
+    task = asyncio.create_task(interrupted_call())
+    await asyncio.wait_for(conn.signal.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError) as stopped:
+        await task
+    assert conn.methods == ["begin", "execute", "cancel", "finish"]
+    assert getattr(stopped.value, "scope_cleanup", None) is None
+    assert not wire.calls.retired and "afterObservation" not in conn.sent[-1]["params"]
+    (attempt,) = stopped.value.impact["attempts"]
+    assert attempt.input_progress.accepted_at_least == 1
+    assert attempt.cleanup == "complete"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind,field,value",
+    [("insert", "text", "A😀"), ("replace", "text", "B私"), ("key", "key", "shift+Left")],
+    ids=["insert", "replace", "key"],
+)
+async def test_virtual_input_diagnostics_omit_payload_without_changing_the_request(monkeypatch, kind, field, value):
+    from computer_use.native import connection as native
+
+    events = []
+    monkeypatch.setattr(native, "diagnostic", events.append)
+    conn, port = interrupted_input("partial")
+    conn._hello["capabilities"] += ("nativeKeyboardIntents",)
+    await port.begin(Intent(kind, {field: value}), TARGET, 1000)
+    (request,) = conn.sent
+    assert request["params"]["intent"]["parameters"][field] == value
+    (event,) = (e for e in events if e["kind"] == "command_start")
+    assert event["params"]["virtualInput"] == "v1" and event["params"]["intent"]["kind"] == kind
+    assert value not in str(events)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "reply_kind",
+    ["partial", "completed", "late", "lost", "wrong_target", "malformed", "legacy", "repeat", "finish_lost"],
+)
+async def test_cancelled_window_input_recovers_only_the_matching_terminal_receipt(monkeypatch, reply_kind):
+    import asyncio
+
+    from computer_use.native import connection as native
+
+    monkeypatch.setattr(native, "requestCleanupGraceMs", 30 if reply_kind == "lost" else 500)
+    conn, port = interrupted_input(reply_kind)
+    operation = asyncio.create_task(Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET))
+    await asyncio.sleep(0)
+    if operation.done():
+        await operation
+    await asyncio.wait_for(conn.signal.wait(), 2)
+    if reply_kind == "completed":
+        conn.answer()
+    operation.cancel("original host stop")
+    if reply_kind == "repeat":
+        await asyncio.sleep(0)
+        operation.cancel("second stop")
+    with pytest.raises(asyncio.CancelledError, match="original host stop") as stopped:
+        await operation
+    (attempt,) = stopped.value.impact["attempts"]
+    assert conn.methods.count("execute") == 1 and conn.methods.count("cancel") <= 1
+    assert port.inspections == 1 and not port.calls.busy
+    if reply_kind in ("partial", "late", "completed", "finish_lost"):
+        done = reply_kind == "completed"
+        assert (attempt.dispatch, attempt.cleanup) == ("dispatched" if done else "partial", "complete")
+        assert attempt.input_progress.accepted_at_least == (3 if done else 1)
+        assert attempt.input_progress.stop_reason == (None if done else "cancelled")
+        assert conn.methods[-1] == "finish" and port.calls.retired == (reply_kind == "finish_lost")
+        if reply_kind == "finish_lost":
+            assert stopped.value.scope_cleanup == "unknown"
+    else:
+        assert attempt.input_progress is None and attempt.dispatch == "unknown"
+        assert port.calls.retired
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply_kind", ["late", "finish_lost", "prepare", "lost"])
+async def test_mcp_host_stop_reports_cancelled_input_once(monkeypatch, reply_kind):
+    import asyncio
+
+    from computer_use import Computer
+    from computer_use.client.execution import ExecutionCancellation
+    from computer_use.native import connection as native
+    from computer_use_mcp import runtime
+
+    if reply_kind == "lost":
+        monkeypatch.setattr(native, "requestCleanupGraceMs", 30)
+    monkeypatch.setattr(runtime, "require_image_delivery", lambda: None)
+    for name in (
+        "set_execution_guard",
+        "set_diagnostic_handler",
+        "set_text_page_handler",
+        "set_observation_handler",
+        "set_action_handler",
+        "set_drag_result_handler",
+    ):
+        monkeypatch.setattr(runtime, name, lambda _handler: None)
+    cancellation = ExecutionCancellation()
+    conn, port = interrupted_input(reply_kind)
+
+    def factory():
+        computer = Computer()
+        computer.interruptible = lambda: computer._executor.run(
+            lambda: Engine(port).execute(Intent("insert", {"text": "A😀"}), TARGET)
+        )
+        return computer
+
+    host = runtime.Runtime(lambda _message: None, computer_factory=factory)
+    try:
+        message = {"code": "computer.interruptible()", "executionId": "stop-text"}
+        execution = asyncio.create_task(host.execute(message, cancellation=cancellation))
+        await asyncio.wait_for(conn.signal.wait(), 2)
+        cancellation.cancel()
+        result = await asyncio.wait_for(execution, 3)
+        later = await host.execute({"code": "pass", "executionId": "fresh-call"})
+    finally:
+        await host.close()
+    assert conn.methods == ["begin", "execute", "cancel"] + ([] if reply_kind == "lost" else ["finish"])
+    meta = result["_meta"]["computer-use"]
+    assert result["isError"] and not meta["receipts"]
+    failure = meta["failure"]
+    assert failure["code"] == "cancelled"
+    assert failure.get("scope_cleanup") == ("unknown" if reply_kind in ("finish_lost", "lost") else None)
+    (attempt,) = failure["impact"]["attempts"]
+    if reply_kind in ("prepare", "lost"):
+        assert failure["effect"] == "possible" and attempt["input_progress"] is None
+        assert attempt["dispatch"] == ("notDispatched" if reply_kind == "prepare" else "unknown")
+        if reply_kind == "prepare":
+            assert attempt["preparation_only"] and attempt["preparation"] == ["local keyboard receiver"]
+            assert conn.current["params"]["command"]["kind"] == "prepare_receiver"
+        assert "1/3" not in str(result["content"])
+    else:
+        assert failure["effect"] == "partial" and attempt["input_progress"]["accepted_at_least"] == 1
+        assert str(result["content"]).count("1/3") == 1
+    assert "A😀" not in str(result)
+    assert "failure" not in later["_meta"]["computer-use"] and "1/3" not in str(later)

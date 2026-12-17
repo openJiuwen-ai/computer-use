@@ -64,6 +64,7 @@ def primitive(case, *, ready=True, pending=(), background=Knowledge.YES):
         pending,
         background,
         action=case[5],
+        global_input=Knowledge.NO,
     )
 
 
@@ -200,12 +201,13 @@ async def test_requested_input_never_reenters_preparation_or_another_route(case,
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case[0])
-async def test_foreground_preparation_follows_background_unavailability(case):
-    role = "ControlType.Button"
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+async def test_background_preparation_exhaustion_respects_the_object_input_boundary(case, platform):
+    role = "ControlType.Button" if platform == "windows" else "button"
     if case[0] == "openMenu":
-        case = (*case[:5], "ExpandCollapse.Expand")
-        role = "ControlType.MenuItem"
-    cold = facts(case, primitive(case, ready=False, pending=("receiver",)), platform="windows", native_role=role)
+        case = (*case[:5], "ExpandCollapse.Expand" if platform == "windows" else "show menu")
+        role = "ControlType.MenuItem" if platform == "windows" else "menu item"
+    cold = facts(case, primitive(case, ready=False, pending=("receiver",)), platform=platform, native_role=role)
     results = [
         StepResult(
             case[4],
@@ -218,8 +220,14 @@ async def test_foreground_preparation_follows_background_unavailability(case):
         StepResult(case[4], Dispatch.DISPATCHED, "sent"),
     ]
     port = RecordingPort(
-        [cold, cold, facts(case, primitive(case), platform="windows", native_role=role)], results, HostPolicy()
+        [cold, cold, facts(case, primitive(case), platform=platform, native_role=role)], results, HostPolicy()
     )
+    if platform == "windows":
+        with pytest.raises(ComputerUseError) as error:
+            await Engine(port).execute(Intent(case[0], case[3]), case[4])
+        assert error.value.code == "input_unavailable"
+        assert [(c.prepare, c.foreground) for c in port.commands] == [(True, False)]
+        return
     result = await Engine(port).execute(Intent(case[0], case[3]), case[4])
     assert result["status"] == "dispatched"
     assert [(c.prepare, c.foreground) for c in port.commands] == [(True, False), (True, True), (False, False)]

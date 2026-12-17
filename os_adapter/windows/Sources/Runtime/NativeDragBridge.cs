@@ -14,21 +14,26 @@ namespace ComputerUse.Windows
     internal sealed class NativeDragBridge : IDisposable
     {
         readonly NativeDragSession owner;
+        readonly Func<Dictionary<string, object>, Request, object> pair;
         readonly string session;
         readonly bool allowed;
         readonly Thread thread;
+        readonly CancellationTokenSource stopping = new CancellationTokenSource();
         readonly object gate = new object();
         NamedPipeServerStream listener;
         bool closed;
         long grantedId;
         Request grantedRequest;
         internal readonly string Name = "cu-" + Guid.NewGuid().ToString("N");
-        internal NativeDragBridge(NativeDragSession owner, string session, bool allowed)
+        internal NativeDragBridge(NativeDragSession owner, string session, bool allowed,
+                                  Func<Dictionary<string, object>, Request, object> pair = null)
         {
             this.owner = owner;
+            this.pair = pair;
             this.session = session;
             this.allowed = allowed;
-            listener = new NamedPipeServerStream(Name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte);
+            listener = new NamedPipeServerStream(Name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                                                 PipeOptions.Asynchronous);
             thread = new Thread(Run) { IsBackground = true, Name = "Computer Use held worker port" };
             thread.Start();
         }
@@ -83,7 +88,10 @@ namespace ComputerUse.Windows
                 bool connected = false, inputCommand = false;
                 try
                 {
-                    pipe.WaitForConnection();
+                    // On Windows, disposing a synchronous listener does not
+                    // wake ConnectNamedPipe. Do not delay returning an input
+                    // lease behind the join timeout of this unrelated port.
+                    pipe.WaitForConnectionAsync(stopping.Token).GetAwaiter().GetResult();
                     connected = true;
                     var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 1024, true);
                     var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, true) { AutoFlush = true };
@@ -101,6 +109,8 @@ namespace ComputerUse.Windows
                         var p = Wire.Object(value["parameters"]);
                         object result;
                         if (method == "state") result = owner.State(p, request);
+                        else if (method == "pair" && pair != null)
+                            result = pair(p, request);
                         else if (method == "admit")
                         {
                             Wire.Keys(p, "kind,parameters,global");
@@ -125,7 +135,9 @@ namespace ComputerUse.Windows
                     catch (Exception error)
                     {
                         var failure = error as Failure;
-                        response = Wire.Obj("error", Wire.Obj("code", failure == null ? "execution_unknown" : failure.Code, "detail", error.Message));
+                        response = Wire.Obj("error", Wire.Obj("code", failure == null ? "execution_unknown" : failure.Code,
+                            "detail", error.Message, "takeover", error is InputTakenOver, "notSent", error is DirectedNotSent,
+                            "pointPosted", error is DirectedNotSent ? ((DirectedNotSent)error).PointPosted : null));
                     }
                     writer.WriteLine(Wire.Json(response));
                 }
@@ -152,8 +164,14 @@ namespace ComputerUse.Windows
         }
         public void Dispose()
         {
-            lock (gate) { closed = true; if (listener != null) listener.Dispose(); }
-            thread.Join(1000);
+            lock (gate)
+            {
+                if (stopping.IsCancellationRequested) return;
+                closed = true;
+                stopping.Cancel();
+                if (listener != null) listener.Dispose();
+            }
+            if (thread.Join(1000)) stopping.Dispose();
         }
     }
 
@@ -206,11 +224,18 @@ namespace ComputerUse.Windows
                 if (response.TryGetValue("error", out raw))
                 {
                     var error = Wire.Object(raw);
+                    if (error.ContainsKey("takeover") && Wire.Bool(error, "takeover")) throw new InputTakenOver();
+                    if (error.ContainsKey("notSent") && Wire.Bool(error, "notSent"))
+                        throw DirectedNotSent.FromWire(error);
                     throw new Failure(Wire.Str(error, "code"), Wire.Str(error, "detail"));
                 }
                 return response["result"];
                 }
             }
+        }
+        internal object Pair(Dictionary<string, object> parameters, Request request)
+        {
+            return Call("pair", parameters, request);
         }
         public bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request)
         {

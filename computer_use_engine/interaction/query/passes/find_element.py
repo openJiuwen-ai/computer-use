@@ -28,6 +28,7 @@ def create(*, port: NativePort) -> Callable[[FindLease, Control], Awaitable[Find
         The request's timeout bounds waiting for an absent match.
         """
         request, read = (value.plan.request, value.read)
+        menus = set()
         selected, _ = await resolve_path(
             port,
             read.token,
@@ -36,8 +37,9 @@ def create(*, port: NativePort) -> Callable[[FindLease, Control], Awaitable[Find
             [dict(segment) for segment in request.path],
             timeout_ms=request.timeout_ms,
             strict_window=request.strict_window,
+            menu_nodes=menus,
         )
-        return replace(value, selected=selected)
+        return replace(value, selected=selected, menu_nodes=frozenset(menus))
 
     return resolve
 

@@ -46,6 +46,18 @@ def failure_effect_lines(failure: Mapping[str, Any]) -> list[str]:
                 lines.append("Requested input was not dispatched.")
                 effect += " (preparation or cleanup)"
     lines.append(f"Effect: {effect}")
+    for attempt in attempts:
+        progress = attempt.get("input_progress")
+        if progress is not None:
+            detail = (
+                f"Accepted at least {progress['accepted_at_least']}/{progress['planned']} {progress['unit']} units, "
+                f"confirmed at least {progress['confirmed_at_least']}."
+            )
+            if progress["stop_reason"]:
+                detail += f" Stopped ({progress['stop_reason']})."
+            if progress["more_may_have_run"]:
+                detail += " More input may have run."
+            lines.append(detail)
     return lines
 
 

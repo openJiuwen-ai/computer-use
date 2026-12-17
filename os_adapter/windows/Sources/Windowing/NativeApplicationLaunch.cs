@@ -144,6 +144,13 @@ namespace ComputerUse.Windows
                 receipt["errorCode"] = Equals(receipt["dispatch"], "unknown") ? "execution_unknown" : "input_unavailable";
                 receipt["detail"] = "Windows desktop Shell startup failed: " + error.Message;
             }
+            bool requested = !Equals(receipt["dispatch"], "notDispatched");
+            var launch = Wire.Obj("stage", "input", "device", "application", "transport", "launch",
+                                  "mechanism", "ShellExecute(SW_SHOWNOACTIVATE)",
+                                  "state", Equals(receipt["dispatch"], "dispatched") ? "invoked" : "possible");
+            receipt["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
+                                         "clipboardRestoration", "notUsed",
+                                         "effects", requested ? new object[] { launch } : new object[0]);
             return receipt;
         }
 
@@ -164,7 +171,7 @@ namespace ComputerUse.Windows
             // windows omit metadata. The normal app read selects its windows.
             if (matches.Length != 0)
                 notes.Clear();
-            else if (verifyAbsence && catalogue.NativeProcessNames == null)
+            else if (verifyAbsence && !catalogue.RetainedAll)
                 throw new Failure("observation_incomplete",
                                   "Windows could not confirm whether the selected application already has a running window.");
             return NativeReadBackend.ApplicationRows(matches);

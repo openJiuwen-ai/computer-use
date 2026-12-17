@@ -51,7 +51,7 @@ namespace ComputerUse.Windows
             public void RequireDesktop() { if (!Desktop) throw new Failure("desktop_unavailable", "test desktop disconnected"); }
             public NativeCaptureGeometry Screen(NativePointerPoint[] points, Request request)
             { return new NativeCaptureGeometry(-200, 0, 1400, 900, 1400); }
-            public int Send(NativePointerEvent[] events)
+            public int Send(NativePointerEvent[] events, Request request)
             {
                 if (BlockNext) { BlockNext = false; Entered.Set(); Continue.Wait(); }
                 foreach (var value in events)
@@ -82,7 +82,8 @@ namespace ComputerUse.Windows
             BridgeDisconnect("admit");
             BridgeDisconnect("execute");
             BridgeCleanupFailure();
-            Console.WriteLine("Windows held drag owner: 14 scenarios passed (portable input port, actual runtime and IPC).");
+            IdleBridgeExit();
+            Console.WriteLine("Windows held drag owner: 15 scenarios passed (portable input port, actual runtime and IPC).");
         }
         static void Basic()
         {
@@ -373,6 +374,25 @@ namespace ComputerUse.Windows
                 }
             }
         }
+        static void IdleBridgeExit()
+        {
+            using (var owner = new NativeDragSession(() => new Input()))
+            {
+                var bridge = new NativeDragBridge(owner, "s", true);
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                var listener = (Thread)typeof(NativeDragBridge).GetField("thread", flags).GetValue(bridge);
+                // Exercise an actual completed exchange so the listener
+                // will be waiting for the next client during Dispose.
+                var proxy = new NativeDragProxy(bridge.Name, "s");
+                var request = Request();
+                bridge.Grant(request.NativeRequestId, request);
+                try { proxy.State(Wire.Obj("gestureId", Guid.NewGuid().ToString()), request); }
+                catch (Failure) { /* No drag was started. */ }
+                finally { bridge.Dispose(); }
+                Require(!listener.IsAlive, "idle private port remained blocked after disposal");
+            }
+        }
+
         static void BridgeCleanupFailure()
         {
             var input = new Input();

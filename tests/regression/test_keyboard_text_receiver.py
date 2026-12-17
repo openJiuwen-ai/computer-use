@@ -223,7 +223,8 @@ class WindowsTextStreamPort(TextEvidencePort):
         facts = await super().inspect(operation, target, timeout_ms, **options)
         # Older UIA drivers need an independent writable TextPattern sample to qualify these keys.
         routes = tuple(
-            replace(route, text_route="legacyTextRange") if route.unit in ("key_sequence", "clipboard_paste") else route
+            replace(route, text_route="legacyTextRange", global_input=Knowledge.NO)
+            if route.unit in ("key_sequence", "clipboard_paste") else route
             for route in facts.primitives
         )
         return replace(facts, primitives=routes, input=replace(facts.input, keyboard_surface=self.keyboard_surface))

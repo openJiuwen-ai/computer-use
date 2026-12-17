@@ -23,6 +23,7 @@ from computer_use.native.contracts import (
 )
 
 if TYPE_CHECKING:
+    import asyncio
     from typing import Any
 
     from computer_use.interaction.records import ElementPath as LookupPath
@@ -302,9 +303,11 @@ class AttemptOutcome:
         command: Executed command, absent for immediate completion.
         step: Native dispatch, preparation, confirmation, and cleanup receipt.
         completed: Completed public receipt, used when empty input needs no native unit.
+        interruption: Host cancellation to propagate immediately after recording the terminal step.
     """
 
     resolved: ResolvedWrite
     command: UnitCommand | None = None
     step: StepResult | None = None
     completed: Mapping[str, Any] | None = None
+    interruption: asyncio.CancelledError | None = None

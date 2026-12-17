@@ -10,8 +10,10 @@ namespace ComputerUse.Windows
     {
         readonly NativeObjectPipeline objects;
         readonly NativePointer pointer;
-        internal NativeClickPipeline(NativeObjectPipeline objects, NativePointer pointer)
+        readonly INativeMenuOwner menus;
+        internal NativeClickPipeline(NativeObjectPipeline objects, NativePointer pointer, INativeMenuOwner menus)
         {
+            this.menus = menus;
             this.objects = objects;
             this.pointer = pointer;
         }
@@ -42,7 +44,20 @@ namespace ComputerUse.Windows
                     family = contract.Click.RouteFamily;
                     NativeClickDiagnostics.Select(diagnostics, contract.Click);
                     operation.Click.StartAttempt();
-                    if (contract.Unit == "native_action")
+                    if (menus != null && contract.Action != NativeClickAction.ShowMenu &&
+                        contract.Action != NativeClickAction.SelectMenu)
+                        menus.ReturnMenu(r);
+                    if (contract.WindowPoint != null)
+                    {
+                        if ((bool)command["foreground"])
+                            throw new Failure("invalid_request", "window-directed clicking has no activation step");
+                        phase = "dispatch";
+                        if (contract.Unit == "native_action")
+                            NativeCapturedPointClick.Execute(operation, contract, r, result);
+                        else
+                            NativeWindowMessageClick.Execute(operation, contract, r, result);
+                    }
+                    else if (contract.Unit == "native_action")
                     {
                         // This span includes the existing UIA query/prepare/final
                         // guard/send boundary. Keep those calls adjacent.
@@ -92,7 +107,7 @@ namespace ComputerUse.Windows
                         String.IsNullOrWhiteSpace(error.Message) ? "Native click failed." : error.Message;
                     if (operation.Click.Preparation.Any(p => p.Observation == "unknown" || p.Cleanup != "complete"))
                         operation.Click.RequireObservation();
-                    if (!operation.Click.HasRequestedInput &&
+                    if (!operation.InputRevoked && !operation.Click.HasRequestedInput &&
                         operation.Click.ContinuationCompatible && (string)result["errorCode"] == "input_unavailable")
                         result["retryReason"] = phase == "prepare" ? "preparationUnavailable" : "routeUnavailable";
                 }

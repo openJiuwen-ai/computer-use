@@ -69,11 +69,6 @@ namespace ComputerUse.Windows
         void SelectAll(NativeKeyboardState state, Request request);
     }
 
-    internal interface INativePasteClipboardSequence
-    {
-        bool FinalParagraph(Request request);
-    }
-
     internal sealed class NativeTextSegment
     {
         internal string Text;

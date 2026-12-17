@@ -53,6 +53,18 @@ def test_receipt_observation_and_explicit_print_share_the_action_number(monkeypa
             assert earlier == "previous | Earlier action [dispatched]: Window 2 / click."
             assert receipts == []
 
+            _, receipts = await execute("""
+                changes = {"global_input": "no", "cursor": "no", "keyboard_focus": "yes", "target_order": "unknown",
+                           "clipboard": "no", "input_activity": "yes"}
+                observed = {"foreground_changed": "yes", "foreground_restoration": "ownershipLost",
+                            "desktop_changes": changes}
+                action_completed({**receipt, "impact": {"attempts": [{"dispatch": "dispatched", "actual": observed}]}})
+            """)
+            evidence = receipts[0]["impact"]["attempts"][0]["actual"]
+            assert evidence["foreground_restoration"] == "ownershipLost"
+            assert evidence["desktop_changes"]["global_input"] == "no"
+            assert evidence["desktop_changes"]["keyboard_focus"] == "yes"
+
             # A read gap can arrive before the matching write receipt, including in a batch of equal clicks.
             before_receipt, _ = await execute("""
                 action_completed(receipt)

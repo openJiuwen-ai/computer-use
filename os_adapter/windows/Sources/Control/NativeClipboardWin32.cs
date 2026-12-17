@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -9,13 +10,20 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeWindowsClipboard : INativeClipboardProvider
     {
+        readonly Func<Dictionary<string, object>, Request, object> protect;
+
+        internal NativeWindowsClipboard(Func<Dictionary<string, object>, Request, object> protect)
+        {
+            this.protect = protect;
+        }
+
         public INativeClipboardPublication Create()
         {
-            return new NativeClipboardWin32();
+            return new NativeClipboardWin32(protect);
         }
     }
 
-    internal sealed class NativeClipboardWin32 : INativeClipboardPublication
+    internal sealed partial class NativeClipboardWin32 : INativeClipboardTransaction, INativeClipboardStandby
     {
         const uint UnicodeText = 13, Moveable = 2;
         readonly NativeClipboardOwner actor;
@@ -23,9 +31,10 @@ namespace ComputerUse.Windows
         volatile bool changed, releaseFailed;
         public bool Changed { get { return changed; } }
 
-        internal NativeClipboardWin32()
+        internal NativeClipboardWin32(Func<Dictionary<string, object>, Request, object> protect = null)
         {
-            actor = new NativeClipboardOwner(Close);
+            this.protect = protect;
+            actor = new NativeClipboardOwner(() => { try { Close(); } finally { DiscardSnapshot(); } });
         }
 
         public void Publish(string text, Request r)
@@ -48,12 +57,13 @@ namespace ComputerUse.Windows
             r.Check();
             if (changed)
                 throw new Failure("invalid_request", "clipboard publication has already been used");
-            if (!OpenClipboard(actor.Handle))
+            if (!OpenClipboard(protectedOwner == IntPtr.Zero ? actor.Handle : protectedOwner))
                 return false;
             opened = true;
             IntPtr memory = IntPtr.Zero;
             try
             {
+                if (temporary && !CaptureSnapshot(r)) return false;
                 // Allocate before touching the existing clipboard. Once it
                 // has been cleared, complete the publication without a
                 // cancellation point between EmptyClipboard and SetClipboardData.
@@ -72,6 +82,11 @@ namespace ComputerUse.Windows
                     GlobalUnlock(memory);
                 }
                 r.Check();
+                if (temporary && !OriginalUnchanged()) return false;
+                if (protectedSequence.HasValue && originalSequence != protectedSequence.Value)
+                    throw new Failure("input_unavailable", "the clipboard changed during backup; nothing was replaced");
+                if (protectedSequence.HasValue && (restored.WaitOne(0) || !Native.IsWindow(protectedOwner)))
+                    throw new Failure("input_unavailable", "the backup ended before the clipboard was cleared");
                 if (!EmptyClipboard())
                     throw Error("clipboard could not be cleared");
                 changed = true;
@@ -86,7 +101,12 @@ namespace ComputerUse.Windows
             {
                 if (memory != IntPtr.Zero && GlobalFree(memory) != IntPtr.Zero)
                     releaseFailed = true;
+                if (temporary && changed) publicationSequence = GetClipboardSequenceNumber();
                 Close();
+                // Some synthesized formats may be announced at close. Never
+                // attribute a subsequent user's copy to a vanished publisher.
+                if (temporary && changed && protectedOwner != IntPtr.Zero && GetClipboardOwner() == protectedOwner)
+                    publicationSequence = GetClipboardSequenceNumber();
             }
         }
 
@@ -95,8 +115,8 @@ namespace ComputerUse.Windows
             r.Check();
             // A reader does not need to identify itself or relinquish the
             // clipboard lock. A new writer takes ownership on EmptyClipboard.
-            if (!published || GetClipboardOwner() != actor.Handle)
-                throw new Failure("input_unavailable", "clipboard changed before the paste chord; no paste sent");
+            if (!published || !OwnsPublication())
+                throw new Failure("input_unavailable", "clipboard changed before delivery; no paste sent");
         }
 
         void Close()
@@ -110,7 +130,8 @@ namespace ComputerUse.Windows
 
         public void Dispose()
         {
-            actor.Dispose();
+            try { actor.Dispose(); }
+            finally { if (restored != null) restored.Dispose(); }
             if (releaseFailed)
                 throw new NativeClipboardCleanupFailure("clipboard allocation could not be released");
         }

@@ -83,7 +83,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         # limit() also covers element scope refresh before native admission.
         with self.controller.port.calls.limit(WRITE_WITH_OBSERVATION_MS):
             port = self.controller.port
-            if request.intent.kind != "click" or request.intent.global_input:
+            windows = getattr(port, "platform", None) == "windows"
+            if request.intent.global_input or (not windows and request.intent.kind != "click"):
                 return await self.run_observed(request, control)
             with foreground_return_scope(port) as owner:
                 outcome = None
@@ -201,6 +202,11 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
 
                 action_observation_completed(error)
             raise
+        if menu_origin is not None and windows_visual and receipt["status"] in ("dispatched", "verified"):
+            # Inline menus can appear inside the original UIA tree with
+            # no new directory entry. Retain its pixels and collect that
+            # exact root, independently of any newly owned popup.
+            related = replace(related, menu_origin=menu_origin)
         observation_intent = receipt.pop("observationIntent", None)
         observation_target = receipt.pop("observationTarget", None)
         dispatched_family_action = related is not None and window_family_only and (receipt["status"] == "dispatched")
@@ -264,7 +270,10 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         related_owner = owner if strict_window else getattr(owner, "_app", owner)
         view = "tree"
         if getattr(self.controller.port, "platform", None) == "windows" and request.intent.kind != "closeWindow":
-            view = "both" if request.intent.kind == "action" else "image"
+            # A fixed window has no related-directory scan. Its inline
+            # menu is part of the original tree, even on an owned popup site.
+            inline_menu = strict_window and request.intent.kind == "openMenu"
+            view = "both" if request.intent.kind == "action" or inline_menu else "image"
         if not self.session_usable(request, session_identity):
             return replace(
                 outcome,

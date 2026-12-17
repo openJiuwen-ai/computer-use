@@ -207,8 +207,9 @@ NativeDirectory: TypeAlias = Record
 All variants retain session/platform/observed/stopReasons. The selected kind
 adds applications, surfaces, or roots; a surface/root directory's application
 field is an identity string. Windows running-window directories may publish
-nativeProcessNames when primary Win32 enumeration and identity retention
-completed. Each pair associates a process name with a native application ID.
+nativeProcessNames when primary Win32 enumeration and process naming
+completed. A null application marks a process whose lifetime could not be
+retained. Its name only contradicts matches and never authorizes selection.
 Surface directories also publish
 rootDiscoveryComplete: whether independent-root discovery and relationships
 are complete, independently of attached-content discovery. stopReasons retain

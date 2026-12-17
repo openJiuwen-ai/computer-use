@@ -15,6 +15,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Mapping
 
 from computer_use.protocol.execution import validate_primitive_contract
+from computer_use.protocol.input_progress import input_progress, validate_mechanism, validate_progress
 
 if TYPE_CHECKING:
     pass
@@ -323,8 +324,13 @@ class CurrentReceiverEvidence:
     node: str | None = None
     ancestors: tuple[str, ...] = ()
     detail: str = ""
+    source: Literal["nativeEditor"] | None = None
 
     def __post_init__(self):
+        if self.source is not None and (
+            self.source != "nativeEditor" or self.state != "confirmed" or self.ancestors
+        ):
+            raise ValueError("An exact native editor must be its own receiver scope")
         if self.state not in ("confirmed", "absent", "unavailable", "conflict"):
             raise ValueError("Invalid current receiver evidence state")
         if not isinstance(self.ancestors, tuple) or len(set(self.ancestors)) != len(self.ancestors):
@@ -509,6 +515,7 @@ class NativeImpact:
     clipboard_restoration: str
     omitted_effects: int = 0
     foreground_restoration: str = "unavailable"
+    desktop_changes: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -527,7 +534,7 @@ class Primitive:
     click: ClickOffer | None = None
     global_input: Knowledge = Knowledge.UNKNOWN
     preparation_impact: PreparationImpact | None = None
-    keyboard_editing: Literal["insert", "replace"] | None = None
+    keyboard_editing: Literal["insert", "replace", "paste"] | None = None
     # Absent on older drivers. An empty declaration grants no preparation.
     preparation_options: tuple[Literal["background", "foreground"], ...] | None = None
 
@@ -542,6 +549,7 @@ class Primitive:
         | None
     ) = None
     satisfies_intent: Literal["openMenu"] | None = None
+    mechanism_family: Literal["virtualRuntime", "documentCommand"] | None = None
 
     def __post_init__(self):
         from computer_use.protocol.execution import unit_contracts, validate_preparation_options, validate_text_route
@@ -557,11 +565,16 @@ class Primitive:
             raise ValueError("Menu intent evidence requires an addressed native action")
         if self.text_route is not None:
             validate_text_route(self.text_route, self.unit, self.channel)
+        if self.mechanism_family is not None:
+            validate_mechanism(self.mechanism_family, self.unit, self.channel, self.global_input,
+                               self.preparation_options, self.click)
         if self.keyboard_editing is not None:
             keyboard_primitive = (
-                self.keyboard_editing in ("insert", "replace")
-                and self.unit == "key_sequence"
-                and self.channel == Channel.KEYBOARD
+                self.channel == Channel.KEYBOARD
+                and (
+                    self.keyboard_editing in ("insert", "replace") and self.unit == "key_sequence"
+                    or self.keyboard_editing == "paste" and self.unit == "clipboard_paste"
+                )
             )
             if not keyboard_primitive or self.global_input != Knowledge.NO:
                 raise ValueError("Keyboard editing evidence requires an addressed keyboard primitive")
@@ -631,6 +644,30 @@ class UnitCommand:
 
 
 @dataclass(frozen=True)
+class InputProgress:
+    """Lower bounds at the declared transport unit, independent of business success."""
+
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: str | None
+    held: tuple[str, ...] = ()
+
+    def wire(self):
+        return {
+            "unit": self.unit,
+            "planned": self.planned,
+            "acceptedAtLeast": self.accepted_at_least,
+            "confirmedAtLeast": self.confirmed_at_least,
+            "moreMayHaveRun": self.more_may_have_run,
+            "stopReason": self.stop_reason,
+            "held": list(self.held),
+        }
+
+
+@dataclass(frozen=True)
 class StepResult:
     """Native outcome separating dispatch, preparation, confirmation, and cleanup."""
 
@@ -652,8 +689,14 @@ class StepResult:
     observe_window_layout: bool = False
     observation_intent: Literal["openMenu", "closeWindow"] | None = None
     local_activity_only: bool = False
+    input_progress: InputProgress | None = None
 
     def __post_init__(self):
+        if self.input_progress is not None:
+            if self.click is not None or not isinstance(self.target, Binding):
+                raise ValueError("Addressed keyboard progress cannot describe a click or global command")
+            raw = input_progress.parse(self.input_progress.wire())
+            validate_progress(raw, self.dispatch, self.confirmation, self.cleanup, self.retry_reason, self.error_code)
         if self.retry_reason not in (None, "routeUnavailable", "preparationUnavailable", "preconditionChanged"):
             raise ValueError("Invalid replanning reason")
         if self.retry_reason is not None and (

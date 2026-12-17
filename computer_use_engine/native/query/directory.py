@@ -148,8 +148,12 @@ def select_application(directory, selector, *, allow_catalogue_lookup=False):
         )
         # An exact ID observed by Win32 stands independently of desktop UIA enrichment.
         exact_id = len(matches) == 1 and matches[0]["identifier"] == selector
-        complete_win32_lookup = allow_catalogue_lookup and exact_id and any(
-            row["application"] == matches[0]["id"] for row in native_processes or ()
+        # A process with inaccessible lifetime metadata can contradict a name,
+        # but cannot establish application IDs or rule out another launch match.
+        complete_win32_lookup = (
+            allow_catalogue_lookup and exact_id
+            and all(row["application"] is not None for row in native_processes or ())
+            and any(row["application"] == matches[0]["id"] for row in native_processes or ())
         )
         if not (exact_windows_process or complete_win32_lookup):
             _refuse(

@@ -26,7 +26,8 @@ from computer_use.native.contracts import (
     StepResult,
     UnitCommand,
 )
-from .test_text_input_routes import KEYS, TARGET, RecordingPort, observed
+from .test_text_input_routes import KEYS as KEY_SEQUENCE
+from .test_text_input_routes import TARGET, RecordingPort, observed
 
 
 @pytest.fixture
@@ -35,9 +36,11 @@ def anyio_backend():
 
 
 SHAPES = ("owned-combo", "date-spinner")
-# Keep the unit currently emitted by the Windows ValuePattern adapter. The
-# regression is public preference/history handling, not setter reclassification.
-VALUE = Primitive("value", "native_text_edit", Channel.OBJECT, Knowledge.YES, Knowledge.YES)
+# Older Windows drivers labeled ValuePattern setters as native text edits.
+# Preserve selection and recovery for their existing contracts.
+VALUE = Primitive("value", "native_text_edit", Channel.OBJECT, Knowledge.YES, Knowledge.YES,
+                  global_input=Knowledge.NO)
+KEYS = replace(KEY_SEQUENCE, global_input=Knowledge.NO)
 COLD_KEYS = replace(KEYS, readiness=Knowledge.NO, pending=("receiver",))
 
 
@@ -91,20 +94,19 @@ def test_contextual_preference_does_not_remove_declared_setter_candidates(shape)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("shape", SHAPES)
-async def test_unused_setter_survives_both_keyboard_preparation_refusals(shape):
+async def test_unused_setter_survives_background_keyboard_preparation_refusal(shape):
     cold = contextual(shape, VALUE, COLD_KEYS)
     port = RecordingPort(
-        [cold, cold, cold],
+        [cold, cold],
         [
             unavailable_preparation("background preparation unavailable"),
-            unavailable_preparation("foreground preparation unavailable"),
             sent(),
         ],
     )
 
     assert (await run(port, shape))["status"] == "dispatched"
-    assert signature(port, shape) == [("keys", True, False), ("keys", True, True), ("value", False, False)]
-    assert port.inspections == 3
+    assert signature(port, shape) == [("keys", True, False), ("value", False, False)]
+    assert port.inspections == 2
 
 
 @pytest.mark.anyio

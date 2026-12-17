@@ -370,9 +370,9 @@ namespace ComputerUse.Windows
                 IntPtr host = store.NativeHandle(e, request);
                 Check();
                 node.Window.Native.Validate();
-                return host == IntPtr.Zero                              ? "unknown"
-                       : Native.Inside(node.Window.Native.Handle, host) ? "content"
-                                                                        : "independent";
+                if (host == IntPtr.Zero) return "unknown";
+                return Native.Inside(node.Window.Native.Handle, host) || store.InlineOwnedMenu(node, host, request)
+                    ? "content" : "independent";
             }
 
             if (name == "UIA.Collection")
@@ -394,7 +394,7 @@ namespace ComputerUse.Windows
                 return TextReader(node, name).ObjectRanges(child => store.KeepRelated(child, node, request));
             }
             if (name == "Text.LineRanges")
-                return TextReader(node, name).LineRanges();
+                return TextReader(node, name).LineRanges(request);
             if (name == "Text.CaretRange")
             {
                 if (!Patterns(e).Any(pattern => pattern.Id == 10024))
@@ -1149,6 +1149,9 @@ namespace ComputerUse.Windows
             var root = store.ReadNode((string)target["node"], (string)target["surface"], request);
             if (!NativeObservationTraversal.IncludesBody(root, strictWindow))
                 throw new Failure("outside_window_scope", "the selected native node belongs to another window");
+            if (depthLimit > 0 && root.Id == root.Window.RootNode &&
+                !query.ContainsKey("relationPage") && !query.ContainsKey("childrenPage"))
+                NativeAccessibleReference.RequestDocument(root.Window.Native, root.Element, request, until);
             var followed = query.ContainsKey("followRelations")
                                ? Wire.Array(query["followRelations"]).Cast<string>().ToArray()
                                : new string[0];
@@ -1627,6 +1630,18 @@ namespace ComputerUse.Windows
                 {
                     row["kind"] = "menu";
                     row["content"] = menu;
+                    // A USER popup can also be a direct UIA child of its
+                    // physical owner. Publish its *host-scoped* identity.
+                    // Reuse still requires the actual subtree in that capture.
+                    if (node != null && root != null && parent != null && owner == root.MenuParent)
+                    {
+                        try
+                        {
+                            Check();
+                            menu["hostNode"] = store.Keep(root.Element, parent, request);
+                        }
+                        catch (Exception error) { Status(error); }
+                    }
                 }
                 rows.Add(row);
             }

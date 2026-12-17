@@ -10,6 +10,116 @@ namespace ComputerUse.Windows
 {
     internal static class IntentTests
     {
+        static void TargetOrder()
+        {
+            var target = new IntPtr(1);
+            var neighbor = new IntPtr(2);
+            var other = new IntPtr(3);
+            var inactive = new IntPtr(4);
+            var overlay = new IntPtr(5);
+            var outside = new IntPtr(6);
+            var stack = new Dictionary<IntPtr, IntPtr> {
+                { target, neighbor }, { overlay, inactive }, { inactive, neighbor },
+                { neighbor, other }, { other, IntPtr.Zero }, { outside, neighbor }
+            };
+            var secondDisplay = IntPtr.Zero;
+            Func<IntPtr?> observe = () => NativeTargetLayer.Above(target, h => stack[h], stack.ContainsKey,
+                h => h != inactive, h => h == overlay, (h, flags) => {
+                    if (flags != 0) throw new Exception("off-display windows must not use a fallback monitor");
+                    return h == outside ? secondDisplay : new IntPtr(8);
+                });
+            if (observe() != neighbor) throw new Exception("visible layer missing");
+            stack[target] = overlay;
+            if (observe() != neighbor) throw new Exception("SDK decoration and hidden IME changed the reported target order");
+            stack[target] = outside;
+            if (observe() != neighbor) throw new Exception("a WS_VISIBLE window outside all displays changed target order");
+            secondDisplay = new IntPtr(9);
+            if (observe() != outside) throw new Exception("a visible window on a second display was ignored");
+            secondDisplay = IntPtr.Zero;
+            stack[outside] = overlay;
+            if (observe() != neighbor) throw new Exception("off-display and hidden windows hid the real predecessor");
+            Func<IntPtr, IntPtr, bool> above = (upper, lower) =>
+                NativeTargetLayer.IsAbove(upper, lower, h => stack[h], stack.ContainsKey);
+            if (!above(neighbor, target) || !above(other, neighbor) || above(target, neighbor) ||
+                above(IntPtr.Zero, target) || above(target, target))
+                throw new Exception("popup order must allow interleaved helpers and detect a reversed stack");
+            stack[target] = inactive;
+            if (observe() != neighbor) throw new Exception("hidden input window obscured the original layer");
+            stack[inactive] = other;
+            if (observe() != other) throw new Exception("missed a visible crossing behind a hidden input window");
+            stack[inactive] = IntPtr.Zero;
+            if (observe() != IntPtr.Zero) throw new Exception("an observed top layer is distinct from missing evidence");
+            stack[inactive] = target;
+            if (observe().HasValue || above(other, target))
+                throw new Exception("a cyclic observation reported known order");
+            stack[inactive] = new IntPtr(9);
+            if (observe().HasValue) throw new Exception("a destroyed neighbor reported known order");
+
+            // A decoration can move below the target between two GW_HWNDPREV
+            // reads. Only a fresh walk from the target can tell which visible
+            // window is now above it.
+            int starts = 0;
+            Func<IntPtr?> moving = () => NativeTargetLayer.Above(target, h => {
+                if (h == target && ++starts == 1) return overlay;
+                return stack[h];
+            }, stack.ContainsKey, h => h != inactive, h => h == overlay, (h, flags) => new IntPtr(8));
+            stack[inactive] = target;
+            stack[target] = other;
+            if (moving() != other || starts != 2) throw new Exception("a transient cycle hid a visible crossing");
+            starts = 0;
+            stack[target] = overlay;
+            if (moving().HasValue || starts != 2) throw new Exception("a persistent cycle must remain unknown");
+            starts = 0;
+            stack[inactive] = new IntPtr(9);
+            if (moving().HasValue || starts != 1) throw new Exception("retried a destroyed neighbor");
+        }
+
+        static void ReadSubscriptions()
+        {
+            // Removing a handler can block for seconds when the application's
+            // menu creates a new window. Neither registration nor retirement
+            // is allowed to consume a tree read's budget.
+            var first = new NativeWindowRecord();
+            var middle = new NativeWindowRecord();
+            var last = new NativeWindowRecord();
+            var seen = new List<NativeWindowRecord>();
+            var threads = new HashSet<int>();
+            using (var removing = new ManualResetEvent(false))
+            using (var release = new ManualResetEvent(false))
+            {
+                bool blocked = false;
+                int detached = 0;
+                using (var subscription = new NativeReadSubscription<NativeWindowRecord>(
+                    selected => {
+                        threads.Add(Thread.CurrentThread.ManagedThreadId);
+                        seen.Add(selected);
+                        return selected;
+                    },
+                    () => {
+                        threads.Add(Thread.CurrentThread.ManagedThreadId);
+                        if (++detached == 1)
+                        {
+                            removing.Set();
+                            blocked = !release.WaitOne(3000);
+                        }
+                    }))
+                {
+                    subscription.Observe(first);
+                    Require(SpinWait.SpinUntil(() => subscription.Current(first) == first, 2000), "listener not ready");
+                    Require(subscription.Observe(first) == first, "stable window lost its event token");
+                    Require(subscription.Observe(middle) == null && removing.WaitOne(2000), "failed to detach");
+                    Require(subscription.Current(first) == null && subscription.Observe(last) == null,
+                            "a retired listener became authoritative");
+                    release.Set();
+                    Require(SpinWait.SpinUntil(() => subscription.Current(last) == last, 2000), "lost the new window");
+                }
+                Require(!blocked && seen.SequenceEqual(new[] { first, last }) && detached == 2,
+                        "event maintenance blocked the caller or subscribed an obsolete window");
+                Require(threads.Count == 1 && !threads.Contains(Thread.CurrentThread.ManagedThreadId),
+                        "UIA subscription lifecycle escaped its single worker");
+            }
+        }
+
         static void Require(bool condition, string message)
         {
             if (!condition)
@@ -61,39 +171,35 @@ namespace ComputerUse.Windows
         }
 
         static void CheckElementWheel(bool authorized, bool remainsReachable,
-                                      bool alreadyAtTarget = false, bool obstructAfterMove = false, bool missingViewportIdentity = false)
+                                      bool missingViewportIdentity = false, int failMessage = 0)
         {
             var target = Wire.Obj("node", "row", "surface", "list", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "scroll", "parameters",
-                        Wire.Obj("pages", 1, "direction", "down")));
+                        Wire.Obj("pages", 2.25, "direction", "down")));
             var r = new Request(CancellationToken.None, 5000, authorized);
-            var pointer = new PointerProbe { Reachable = true, InitiallyAtTarget = alreadyAtTarget,
-                                             ObstructAfterMove = obstructAfterMove };
+            var pointer = new PointerProbe { Reachable = true, FailMessage = failMessage };
             var driver = new NativeExecution(null, pointer: new NativePointer(pointer),
                 scroll: new NativeScroll(new Scroll(0) { Scrollable = false, MissingViewportIdentity = missingViewportIdentity }));
             var facts = Wire.Object(driver.Inspect(op, target, new string[0], r));
             var wheel = Wire.Array(facts["primitives"]).Select(Wire.Object)
-                .SingleOrDefault(p => (string)p["unit"] == "pointer_sequence");
-            Require((wheel != null) == authorized, "allow an authorized wheel on the retained item without ScrollPattern");
-            if (wheel == null) return;
-            Require(pointer.ExactHitRequested, "element-wheel point selection must qualify the original control");
-            if (!remainsReachable) { pointer.Reachable = false; pointer.Obstructed = true; }
+                .Single(p => (string)p["unit"] == "pointer_sequence");
+            Require(Equals(wheel["globalInput"], "no"), "object wheel must be addressed regardless of global permission");
+            pointer.LoseReceiver = !remainsReachable;
             var result = Wire.Object(driver.Execute(op, Wire.Obj("target", target, "kind", "pointer_sequence",
                 "foreground", false, "primitiveId", wheel["id"]), r));
-            if (!remainsReachable || obstructAfterMove)
-            {
-                Require((string)result["dispatch"] == "notDispatched" &&
-                        pointer.Sends.All(batch => batch.All(input => input.Flags == 0xc001)) &&
-                        pointer.Sends.Count == (obstructAfterMove ? 1 : 0),
-                        "do not wheel when the target was lost before or after positioning");
-                return;
-            }
-            var batches = pointer.Sends;
-            var last = batches.Last();
-            Require((string)result["dispatch"] == "dispatched" && batches.Count == (alreadyAtTarget ? 1 : 2) &&
-                    (alreadyAtTarget || batches[0].Length == 1 && batches[0][0].Flags == 0xc001) &&
-                    last.Length == 1 && last[0].Flags == 0x800 && last[0].Data < 0,
-                    "prepare the live hover before sending a single wheel delta");
+            Require(pointer.Sends.Count == 0, "addressed wheel moved the real mouse");
+            if (!remainsReachable)
+                Require(Equals(result["dispatch"], "notDispatched") && pointer.Messages.Count == 0,
+                        "do not wheel when original receiver changed");
+            else if (failMessage > 0)
+                Require(Equals(result["dispatch"], failMessage == 1 ? "unknown" : "partial") &&
+                        pointer.Messages.Count == failMessage && result["retryReason"] == null &&
+                        ((string)result["detail"]).Contains("unconfirmed"), "wheel must preserve uncertain page and never replay");
+            else
+                Require(Equals(result["dispatch"], "dispatched") &&
+                        pointer.Messages.SequenceEqual(new uint[] { 0x20a, 0x20a, 0x20a }) &&
+                        pointer.WheelDeltas.SequenceEqual(new[] { -360, -360, -90 }),
+                        "wheel pages must preserve direction and fractional remainder");
         }
 
         static void CheckWheelAfterPatternWithdrawal()
@@ -116,7 +222,7 @@ namespace ComputerUse.Windows
             var sent = Wire.Object(driver.Execute(op, Wire.Obj("target", target, "kind", wheel["unit"],
                 "foreground", false, "primitiveId", wheel["id"]), r));
             Require((string)sent["dispatch"] == "dispatched" && provider.Calls == 0 &&
-                    pointer.Sends.Count == 1 && pointer.Sends[0][0].Flags == 0x800,
+                    pointer.Sends.Count == 0 && pointer.Messages.SequenceEqual(new uint[] { 0x20a }),
                     "use the retained item and its original viewport for one wheel after an unsent UIA page");
         }
 
@@ -160,25 +266,33 @@ namespace ComputerUse.Windows
         static void CheckReplace(string text, bool ignore, int setters, string dispatch, string confirmation)
         {
             var field = new ValueControl { Ignore = ignore };
-            var target = Wire.Obj("node", "edit");
+            var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "replace", "parameters", Wire.Obj("text", text)));
-            op.Contracts.Add("id", new NativeInputContract { Id = "id", Target = target, Within = new string[0],
-                                           Unit = "native_text_edit", Role = "ControlType.Edit", Supported = true });
-            var receipt = Wire.Object(new NativeObjectPipeline(field).Execute(op,
-                Wire.Obj("target", target, "kind", "native_text_edit", "primitiveId", "id", "foreground", false),
-                new Request(CancellationToken.None, 5000)));
+            var request = new Request(CancellationToken.None, 5000);
+            var execution = new NativeExecution(field);
+            var facts = Wire.Object(execution.Inspect(op, target, new string[0], request));
+            var value = Wire.Object(Wire.Array(facts["primitives"]).Single());
+            Require(Equals(value["unit"], "native_value_replace"), "ValuePattern must declare a whole-value setter");
+            var receipt = Wire.Object(execution.Execute(op,
+                Wire.Obj("target", target, "kind", value["unit"], "primitiveId", value["id"], "foreground", false), request));
             Require(field.Setters == setters && (string)receipt["dispatch"] == dispatch &&
                     (string)receipt["confirmation"] == confirmation && receipt["errorCode"] == null,
                     "Unexpected replacement progress: " + receipt["detail"]);
         }
 
-        sealed class Popup : INativeObjectProvider, INativeExpansionObjectProvider, INativeClickObjectProvider
+        sealed class Popup : INativeObjectProvider, INativeExpansionObjectProvider, INativeClickObjectProvider, INativeMenuOwner
         {
             internal bool Collapsed = true;
             internal string Role = "ControlType.ComboBox";
             internal string[] Actions = { "ExpandCollapse.Expand", "Invoke.Invoke" };
-            internal int Inputs, Probes;
-            internal bool RequireClickRead, ThrowAfterAction;
+            internal int Inputs, Probes, Returns;
+            internal bool ReplaceOnReturn;
+            public void ReturnMenu(Request request)
+            {
+                Returns++;
+                if (ReplaceOnReturn) Actions = new string[0];
+            }
+            internal bool RequireClickRead, ThrowAfterAction, NativeMenu;
             internal string Fault;
             public IDisposable Acquire(Request r) { throw new NotSupportedException(); }
             public NativeObjectState Read(Dictionary<string, object> target, string[] within, Request r)
@@ -188,7 +302,9 @@ namespace ComputerUse.Windows
             }
             public NativeObjectState ReadClick(Dictionary<string, object> target, string[] within, Request r)
             {
-                return new NativeObjectState { Role = Role, Enabled = true, ActionsComplete = true, Actions = Actions };
+                var state = new NativeObjectState { Role = Role, Enabled = true, ActionsComplete = true, Actions = Actions };
+                if (NativeMenu) state.DispatchMenu = (op, request, result) => Inputs++;
+                return state;
             }
             public NativeObjectState ReadExpansion(Dictionary<string, object> target, string[] within, Request r)
             {
@@ -235,40 +351,31 @@ namespace ComputerUse.Windows
                     "The original control must still be collapsed immediately before Expand: " + result["detail"]);
         }
 
-        sealed class Keyboard : INativeKeyboardProvider, INativeKeyboardTextProvider, INativeKeyboardReplacementProvider
+        sealed class Keyboard : INativeKeyboardProvider, INativeKeyboardTextProvider, INativeClipboardProvider
         {
             internal NativeKeyboardState State;
-            internal string Literal;
+            public INativeClipboardPublication Create() { throw new NotSupportedException(); }
             public NativeKeyboardState Read(Dictionary<string, object> target, string[] within, Request r, bool text = false)
             { return State; }
             public void RequireIdle(NativeKeyEvent[] events, Request r) { throw new NotSupportedException(); }
-            public void Activate(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public void Focus(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
-            public int Send(NativeKeyEvent[] events) { throw new NotSupportedException(); }
             public INativeKeyboardSequence BeginSequence(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public NativeTextSelection Selection(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
             public void SelectAll(NativeKeyboardState s, Request r) { throw new NotSupportedException(); }
-            public NativeTextReplacement Replacement(NativeKeyboardState s, string value, Request r)
-            { Literal = value; return null; }
         }
 
-        static void CheckText(string kind, string role, string focus, bool writableRange, string expected)
+        static void CheckPasteEvidence()
         {
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
-            var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters", Wire.Obj("text", "")),
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "paste", "parameters", Wire.Obj("text", "payload")),
                                               intentEvidence: true);
             var fake = new Keyboard { State = new NativeKeyboardState { Enabled = true, Focusable = true,
-                TextWritable = true, TextSelection = true, WritableTextRange = writableRange, Role = role,
-                Foreground = true, WindowRoute = true, Focused = true, FocusedNode = focus } };
-            var facts = Wire.Object(new NativeKeyboard(fake).Inspect(op, target, new string[0],
-                new Request(CancellationToken.None, 5000)));
-            var unit = Wire.Object(Wire.Array(facts["primitives"])[0]);
-            Require(unit.ContainsKey("preparationOptions"), "The Windows keyboard mechanism must declare its own preparation modes");
-            object proof;
-            unit.TryGetValue("textRoute", out proof);
-            Require((string)proof == expected, "The original focused writable range must be independently identified");
-            if (role == "ControlType.Spinner")
-                Require(fake.Literal == "", "An empty replacement must reach the capability query unchanged");
+                TextWritable = true, TextSelection = true, WritableTextRange = true, Role = "ControlType.Text",
+                Foreground = true, WindowRoute = true, Focused = true, FocusedNode = "original" } };
+            var facts = Wire.Object(new NativeKeyboard(fake, fake).Inspect(op, target, new string[0],
+                new Request(CancellationToken.None, 5000, true)));
+            Require(Wire.Array(facts["primitives"]).Length == 0,
+                    "a focused writable range alone must not offer an implicit global paste");
         }
 
         static void CheckPrimaryClick(string role, string[] actions, string expected, string equivalence,
@@ -282,8 +389,8 @@ namespace ComputerUse.Windows
                                     new Request(CancellationToken.None, 5000)));
             var primitives = Wire.Array(facts["primitives"]).Select(Wire.Object).ToArray();
             if (obstructed)
-                Require(primitives.Any(p => (string)p["unit"] == "pointer_sequence"),
-                        "The original physical route is still available for its own preparation");
+                Require(primitives.Any(p => (string)Wire.Object(p["click"])["delivery"] == "surface_pointer"),
+                        "Covering the root must leave its independently addressable client available");
             var offers = primitives.Where(p => (string)p["unit"] == "native_action").ToArray();
             Require(offers.Length == (expected == null ? 0 : 1), "Only the action for this click may be offered");
             if (expected != null)
@@ -291,6 +398,42 @@ namespace ComputerUse.Windows
                         (string)Wire.Object(offers[0]["action"])["name"] == expected &&
                         (string)Wire.Object(offers[0]["click"])["equivalence"] == equivalence,
                         "Incorrect ordinary click semantics for " + role);
+        }
+
+        static void CheckClickAfterMenu(bool item, bool replace)
+        {
+            var button = new Popup { NativeMenu = item, Role = item ? "ControlType.MenuItem" : "ControlType.Button",
+                Actions = new[] { item ? NativeClickAction.SelectMenu : "Invoke.Invoke" }, ReplaceOnReturn = replace };
+            var execution = new NativeExecution(button);
+            var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj()),
+                                              true, true, actionIntentOffers: true, virtualInput: true);
+            var request = new Request(CancellationToken.None, 5000);
+            var facts = Wire.Object(execution.Inspect(op, target, new string[0], request));
+            Require(button.Returns == 0, "menu was closed during inspection");
+            var offer = Wire.Object(Wire.Array(facts["primitives"]).Single());
+            execution.Execute(op, Wire.Obj("target", target, "kind", "native_action",
+                                "primitiveId", offer["id"], "foreground", false), request);
+            Require(button.Returns == (item ? 0 : 1) && button.Inputs == (replace ? 0 : 1),
+                    "an unrelated click must release the menu before its final action check");
+        }
+
+        static void CheckDirectedMenu(string kind, string action, bool negotiated)
+        {
+            var popup = new Popup { Role = "ControlType.MenuItem", Actions = new[] { action }, NativeMenu = true };
+            var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters", Wire.Obj()),
+                                              kind == "click", kind == "click", actionIntentOffers: true,
+                                              virtualInput: negotiated);
+            Require(op.Keyboard == null, "Menu negotiation must not start a virtual text or keyboard session");
+            var facts = Wire.Object(new NativeExecution(popup).Inspect(op, target, new string[0],
+                                    new Request(CancellationToken.None, 5000)));
+            var offers = Wire.Array(facts["primitives"]).Select(Wire.Object)
+                             .Where(p => (string)p["unit"] == "native_action").ToArray();
+            bool offered = negotiated && (kind == "click" || action == NativeClickAction.ShowMenu);
+            Require(offers.Length == (offered ? 1 : 0) &&
+                    (!offered || Wire.Str(Wire.Object(offers[0]["action"]), "name") == action),
+                    "A directed menu offer requires a negotiated session and a matching action for " + kind);
         }
 
         static void CheckMenuNegotiation(bool negotiated)
@@ -311,7 +454,7 @@ namespace ComputerUse.Windows
         static void CheckKeyPreparation(bool foreground, bool focused, bool enabled, string expected)
         {
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
-            var op = new NativeWriteOperation(target, Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "x")));
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "focus", "parameters", Wire.Obj()));
             var provider = new Keyboard { State = new NativeKeyboardState {
                 Enabled = enabled, Focusable = true, Foreground = foreground, Focused = focused,
                 WindowRoute = foreground, TextWritable = true, Role = "ControlType.Edit" } };
@@ -322,10 +465,31 @@ namespace ComputerUse.Windows
                     "The keyboard must offer only the preparation possible in the observed state");
         }
 
-        sealed class PointerProbe : INativePointerProvider, INativeElementPointerProvider, INativeGlobalPointer
+        class PointerProbe : INativePointerProvider, INativeElementPointerProvider, INativeGlobalPointer, INativeWindowPointProvider, INativeWindowPoint
         {
             internal int GeometryError = unchecked((int)0x80004005);
-            internal bool LayoutUnavailable;
+            internal bool LayoutUnavailable, LoseReceiver;
+            internal int FailMessage;
+            internal readonly List<int> WheelDeltas = new List<int>();
+            internal readonly List<uint> Messages = new List<uint>();
+            public bool DoubleClicks { get { return true; } }
+            public INativeWindowPoint ResolvePoint(Dictionary<string, object> t, string[] w, Dictionary<string, object> p, Request r)
+            {
+                Element(t, w, r);
+                return this;
+            }
+            public void Refresh(Request r)
+            {
+                r.Check();
+                if (LoseReceiver) throw new Failure("input_unavailable", "original client point is no longer eligible");
+            }
+            public void Send(uint message, int buttons, int timeout, Action entering)
+            {
+                entering();
+                Messages.Add(message);
+                if (message == 0x020a || message == 0x020e) WheelDeltas.Add(buttons >> 16);
+                if (Messages.Count == FailMessage) throw new Failure("execution_unknown", "message acknowledgement lost");
+            }
             internal bool Obstructed;
             internal bool Reachable, ExactHitRequested;
             internal bool InitiallyAtTarget, ObstructAfterMove, RejectWheel;
@@ -392,9 +556,7 @@ namespace ComputerUse.Windows
                                                   NativePointerGestureIntent g, Request r)
             {
                 if (Obstructed)
-                    return new NativePointerState {
-                        Occlusion = new NativeClickOcclusion((IntPtr)42, new NativeClickTargetCondition(request => request.Check()))
-                    };
+                    return new NativePointerState();
                 if (Reachable)
                     return new NativePointerState { Ready = true, Foreground = true, ForegroundReady = true,
                                                     PhysicalReady = true, Recipient = (IntPtr)1 };
@@ -459,26 +621,82 @@ namespace ComputerUse.Windows
             }
             if (chooseAction)
                 button.Actions = new string[0]; // Final read of the same button loses only its pattern.
+            pointer.LoseReceiver = !chooseAction && inserted == 0;
+            pointer.FailMessage = chooseAction ? 0 : inserted;
             var receipt = send(chooseAction ? "native_action" : "pointer_sequence");
             var click = Wire.Object(receipt["click"]);
             var transport = Wire.Object(click["transportEvidence"]);
-            if (!chooseAction && inserted == 2)
+            if (!chooseAction && inserted != 0)
             {
-                Require((string)receipt["dispatch"] == "partial" && receipt["retryReason"] == null &&
-                        (string)Wire.Object(click["continuation"])["kind"] == "stop" && pointer.Sends.Count == 2 &&
-                        pointer.Sends[1].Single().Flags == 4 && button.Inputs == 0,
-                        "A partial click must release its button and never select another route");
+                Require((string)receipt["dispatch"] == (inserted == 1 ? "unknown" : "partial") &&
+                        receipt["retryReason"] == null && (string)Wire.Object(click["continuation"])["kind"] == "stop" &&
+                        pointer.Messages.SequenceEqual(new uint[] { 0x201, 0x202 }) && button.Inputs == 0,
+                        "An unacknowledged message must never replay; release only its original button");
                 return;
             }
             Require((string)receipt["dispatch"] == "notDispatched" && (string)receipt["retryReason"] == "routeUnavailable" &&
-                    (string)Wire.Object(click["continuation"])["kind"] == "reselectWithinScope" &&
-                    Equals(transport["callEntered"], !chooseAction) &&
-                    (chooseAction || Equals(transport["submitted"], 0)),
-                    "A zero-effect failed route must preserve same-operation reselection: " + Wire.Json(click));
+                    (string)Wire.Object(click["continuation"])["kind"] == "reselectWithinScope" && !((bool)transport["callEntered"]),
+                    "Failure before either transport entered must permit another original-target route");
             var final = send(chooseAction ? "pointer_sequence" : "native_action");
-            Require((string)final["dispatch"] == "dispatched" && pointer.Sends.Count == 1 &&
-                    button.Inputs == (chooseAction ? 0 : 1),
-                    "The independently ready route must complete once on the original operation");
+            Require((string)final["dispatch"] == "dispatched" && pointer.Sends.Count == 0 &&
+                    pointer.Messages.Count == (chooseAction ? 2 : 0) && button.Inputs == (chooseAction ? 0 : 1),
+                    "Complete on the remaining addressed route without system input");
+        }
+
+        sealed class CapturedCheckBoxProbe : INativeCapturedClick
+        {
+            internal int Inspections;
+            public NativeCapturedAction DefaultClick(Request r)
+            {
+                Inspections++;
+                return new NativeCapturedAction(NativeClickAction.LegacyDefault, () => {});
+            }
+            public bool DoubleClicks { get { return true; } }
+            public void Refresh(Request r) { r.Check(); }
+            public void Send(uint message, int buttons, int timeout, Action entering) { throw new NotSupportedException(); }
+        }
+        static void CheckCapturedClickOptions()
+        {
+            var receiver = new CapturedCheckBoxProbe();
+            var capture = Wire.Obj("node", null, "surface", "window", "capture", "image");
+            var mouse = new NativeInputContract { Target = capture, Within = new string[0], WindowPoint = receiver };
+            var request = new Request(CancellationToken.None, 5000);
+            foreach (var options in new[] { Wire.Obj("count", 2), Wire.Obj("button", "right"),
+                                            Wire.Obj("pointerOnly", true), Wire.Obj() })
+            {
+                var op = new NativeWriteOperation(capture, Wire.Obj("kind", "click", "parameters", options), true, true);
+                var candidate = NativeCapturedPointClick.Offer(op, mouse, request);
+                Require(options.Count == 0 ? candidate != null && (string)Wire.Object(candidate["click"])["equivalence"] == "capturedPointClick"
+                                           : candidate == null && receiver.Inspections == 0,
+                        "Only a plain captured left click can consult the checkbox default action");
+                if (candidate == null) continue;
+                var receipt = Wire.Obj();
+                NativeCapturedPointClick.Execute(op, op.Contracts[(string)candidate["id"]], request, receipt);
+                Require(receipt.ContainsKey("impact") && Wire.Array(Wire.Object(receipt["impact"])["effects"])
+                    .Select(Wire.Object).Any(e => Equals(e["stage"], "input") && Equals(e["transport"], "accessibility") &&
+                        Equals(e["mechanism"], NativeClickAction.LegacyDefault) && Equals(e["state"], "invoked")),
+                    "A captured control activation must record its actual input mechanism");
+            }
+        }
+
+        static void CheckGlobalWindowClick(int accepted, string expected)
+        {
+            var input = new PointerProbe { Reachable = true, Accepted = accepted };
+            var desktop = Wire.Obj("session", "session", "global", true);
+            var element = Wire.Obj("session", "session", "instance", "app", "rootWindow", "root",
+                                   "surface", "window", "capture", null, "node", "original");
+            var intent = Wire.Obj("kind", "click", "parameters", Wire.Obj("windowPoint", Wire.Obj("target", element, "point", null)));
+            var op = new NativeWriteOperation(desktop, intent);
+            var execution = new NativeExecution(new Popup(), pointer: new NativePointer(input));
+            execution.Validate(intent, desktop);
+            var receipt = Wire.Object(execution.Execute(op, Wire.Obj("target", desktop, "kind", "global_input",
+                "primitiveId", "global", "foreground", false), new Request(CancellationToken.None, 5000, true)));
+            Require((string)receipt["dispatch"] == expected && !receipt.ContainsKey("click") &&
+                    NativeWriteOperation.Same(Wire.Object(receipt["target"]), desktop) && input.Messages.Count == 0,
+                    "A global window click must retain its original binding through physical dispatch and report its progress");
+            if (accepted == 2)
+                Require(input.Sends.Count == 2 && input.Sends.Last().Single().Flags == 4,
+                        "A partially inserted window click releases only its paired button");
         }
 
         static void CheckRawPointer(string kind, int accepted, string dispatch, bool authorize = true, int throwOn = 0)
@@ -531,14 +749,78 @@ namespace ComputerUse.Windows
                 "foreground", false, "primitiveId", contract["id"]), r));
         }
 
+        sealed class ViewportProbe : PointerProbe, INativeWindowViewport
+        {
+            internal readonly Scroll Pattern = new Scroll(0);
+            internal string Mode;
+            public NativeScrollState ReadViewport(string direction, bool position, Request r)
+            {
+                r.Check();
+                if (Mode == "optional") throw new COMException("no optional UIA provider", unchecked((int)0x80004001));
+                int previous = Pattern.Calls + Messages.Count;
+                return new NativeScrollState {
+                    Enabled = true, LocatorEnabled = true, Scrollable = true, Role = "ControlType.Pane",
+                    ContainingViewport = previous > 0 && Mode.StartsWith("changed") ? "outer" : "inner",
+                    Percent = 25, ViewSize = Mode == "changed-wheel" ? (double?)null : 15
+                };
+            }
+        }
+
+        static void CheckRecreatedPeer()
+        {
+            var request = new Request(CancellationToken.None, 5000, true);
+            bool compared = false;
+            var dead = NativeObservationIdentity.Verify("reused",
+                () => { throw new System.Windows.Automation.ElementNotAvailableException(); },
+                () => { compared = true; return true; }, request);
+            Require(dead == NativeObservationIdentityState.Changed && !compared,
+                    "a destroyed UIA peer must not restrict a newly observed subtree that reused its RuntimeId");
+            var missing = NativeObservationIdentity.Verify("x", () => { throw new COMException(); }, () => true, request);
+            var conflict = NativeObservationIdentity.Verify("x", () => "x", () => false, request);
+            var comparison = NativeObservationIdentity.Verify("x", () => "x",
+                () => { throw new System.Windows.Automation.ElementNotAvailableException(); }, request);
+            Require(missing == NativeObservationIdentityState.Ambiguous &&
+                    conflict == NativeObservationIdentityState.Ambiguous &&
+                    comparison == NativeObservationIdentityState.Ambiguous,
+                    "incomplete comparisons cannot prove which of the two peers expired");
+        }
+
+        static void CheckImageViewport(string mode)
+        {
+            var target = Wire.Obj("surface", "original", "node", null, "capture", "image");
+            var intent = Wire.Obj("kind", "scroll", "parameters", Wire.Obj("x", 30, "y", 40, "pages", 2.5, "direction", "down"));
+            var op = new NativeWriteOperation(target, intent);
+            var probe = new ViewportProbe { Reachable = true, Mode = mode };
+            var driver = new NativeExecution(null, pointer: new NativePointer(probe), scroll: new NativeScroll(probe.Pattern));
+            var request = new Request(CancellationToken.None, 5000, true);
+            var context = Wire.Object(driver.Inspect(op, target, new string[0], request));
+            var chosen = Wire.Object(Wire.Array(context["primitives"]).Single());
+            bool wheel = mode == "changed-wheel" || mode == "optional";
+            Require(Equals(chosen["globalInput"], "no") && Equals(chosen["unit"], wheel ? "pointer_sequence" : "native_scroll"),
+                    "the selected image scroll mechanism must preserve the original surface");
+            var result = Wire.Object(driver.Execute(op, Wire.Obj("target", target, "kind", chosen["unit"],
+                "foreground", false, "primitiveId", chosen["id"]), request));
+            bool changed = mode.StartsWith("changed");
+            int expected = changed ? 1 : 3;
+            Require(probe.Sends.Count == 0 && probe.Messages.Count == (wheel ? expected : 0) &&
+                    probe.Pattern.Calls == (wheel ? 0 : expected) && Equals(result["dispatch"], changed ? "partial" : "dispatched") &&
+                    result["retryReason"] == null, "image scroll must retain the original viewport through page two: " + mode);
+        }
+
         static void CheckCoordinateWheel()
         {
             var early = new List<string>();
             NativeWriteOperation op;
             foreach (bool global in new[] { false, true })
             {
-                var probe = new PointerProbe { PollsBeforeArrival = 2 };
+                var probe = new PointerProbe { PollsBeforeArrival = 2, Reachable = true };
                 var receipt = CoordinateWheel(global, probe, out op);
+                if (!global)
+                {
+                    Require(probe.Sends.Count == 0 && probe.Messages.SequenceEqual(new uint[] { 0x020e }) && probe.WheelDeltas.Single() == 360,
+                            "an App wheel must reach the original HWND without moving the cursor");
+                    continue;
+                }
                 if (probe.WheelBeforeArrival) early.Add(global ? "Computer" : "App image");
                 Require((string)receipt["dispatch"] == "dispatched", "coordinate wheel should complete once");
                 Require(probe.WheelPaced, "a changed coordinate must allow its movement to be processed before the wheel");
@@ -579,8 +861,8 @@ namespace ComputerUse.Windows
                             (string)effect["state"] == "invoked", "interrupted pacing only moves the physical pointer");
                 }
             }
-            foreach (bool global in new[] { false, true })
             {
+                bool global = true;
                 var onPoint = new PointerProbe { InitiallyAtTarget = true };
                 var receipt = CoordinateWheel(global, onPoint, out op);
                 Require(!onPoint.WheelPaced && onPoint.Sends.Count == 1 && onPoint.Sends[0].Single().Flags == 0x1000 &&
@@ -620,10 +902,10 @@ namespace ComputerUse.Windows
                         uncertain.Sends.Count == 2 && uncertain.Sends.Last().Single().Flags == 0x1000,
                         "an uncertain wheel stops this operation and is never repeated");
             }
-            var obstruction = new PointerProbe { ObstructAfterMove = true };
-            var blocked = CoordinateWheel(false, obstruction, out op);
-            Require((string)blocked["dispatch"] == "notDispatched" && obstruction.Sends.Count == 1 && !op.Dispatched,
-                    "a window covered during positioning must not receive a wheel at another window");
+            var obstruction = new PointerProbe { Reachable = true, Obstructed = true };
+            var covered = CoordinateWheel(false, obstruction, out op);
+            Require(Equals(covered["dispatch"], "dispatched") && obstruction.Sends.Count == 0 && op.Dispatched,
+                    "desktop occlusion must not make a captured point ineligible for addressed input");
         }
 
         static void CheckEditProtocolIdentity()
@@ -656,6 +938,10 @@ namespace ComputerUse.Windows
             standard.NativeClass = standard.RealClass = "WindowsForms10.RichEdit20W.lookalike";
             standard.StandardClassIndex = 0;
             Require(!standard.RichEdit20, "A class prefix cannot authorize rich-editor-specific messages");
+            standard.RealClass = "RichEditD2DPT";
+            Require(standard.RichEdit20 && !standard.Edit, "the DirectWrite plain text RichEdit exposes the rich edit protocol");
+            standard.RealClass = "RichEditD2DPT.custom";
+            Require(!standard.RichEdit20, "do not infer a native rich editor from a partial class name");
         }
 
         static void CheckSegmentedRangeContract()
@@ -690,6 +976,18 @@ namespace ComputerUse.Windows
 
         static void Main()
         {
+            try { RunTests(); }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                Console.Error.WriteLine(error.StackTrace);
+                Environment.ExitCode = 1;
+            }
+        }
+
+        static void RunTests()
+        {
+            TargetOrder();
             HeldDragTests.Run();
             AppHeldDragTests.Run();
             GeometryRecoveryTests.Run();
@@ -722,15 +1020,14 @@ namespace ComputerUse.Windows
                     !NativeStartMenu.OwnsNewPopup(shell, popup, shell, (IntPtr)30, true) &&
                     !NativeStartMenu.OwnsNewPopup(shell, popup, shell, popup, null),
                     "Another foreground or unknown launcher state cannot receive Escape");
-            CheckText("insert", "ControlType.Text", "original", true, "focusedWritableRange");
-            CheckText("insert", "ControlType.Custom", "original", true, "focusedWritableRange");
-            CheckText("insert", "ControlType.Custom", "sibling", true, null);
-            CheckText("insert", "ControlType.Text", null, true, null);
-            CheckText("insert", "ControlType.Text", "sibling", true, null);
-            CheckText("insert", "ControlType.Text", "original", false, null);
-            CheckText("replace", "ControlType.Spinner", "original", false, null);
+            CheckPasteEvidence();
+            WindowKeyboardTests.Run();
+            DirectedInputTests.Run();
+            VirtualKeyboardTests.Run();
+            WindowPasteTests.Run();
+            ReadSubscriptions();
             CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke" }, "Invoke.Invoke", "elementClick");
-            CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", "Toggle.Toggle" }, "Invoke.Invoke", "fallbackOnly");
+            CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", "Toggle.Toggle" }, null, null);
             CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", "Toggle.Toggle" }, null, null, true);
             CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke" }, "Invoke.Invoke", "elementClick", true);
             CheckIndependentClick(false);
@@ -739,12 +1036,48 @@ namespace ComputerUse.Windows
             CheckClickContinuation(true, 3);
             CheckClickContinuation(true, 3, throwAfterAction: true);
             CheckClickContinuation(false, 0);
+            CheckClickContinuation(false, 1);
             CheckClickContinuation(false, 2);
+            CheckCapturedClickOptions();
+            CheckGlobalWindowClick(3, "dispatched");
+            CheckGlobalWindowClick(2, "partial");
+            CheckPrimaryClick("ControlType.CheckBox", new[] { "Toggle.Toggle", "Invoke.Invoke", NativeClickAction.LegacyDefault },
+                              NativeClickAction.LegacyDefault, "elementClick", true);
+            CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", NativeClickAction.LegacyDefault },
+                              NativeClickAction.LegacyDefault, "elementClick", true);
+            CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", "Toggle.Toggle", NativeClickAction.LegacyDefault },
+                              null, null, true);
+            CheckPrimaryClick("ControlType.MenuItem", new[] { "LegacyIAccessible.OpenSubmenu" },
+                              "LegacyIAccessible.OpenSubmenu", "elementClick", true);
+            CheckPrimaryClick("ControlType.MenuItem", new[] { "LegacyIAccessible.DoDefaultAction" },
+                              "LegacyIAccessible.DoDefaultAction", "elementClick", true);
+            foreach (var candidate in new[] { "LegacyIAccessible.OpenSubmenu", "LegacyIAccessible.DoDefaultAction", "Invoke.Invoke" })
+            {
+                var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
+                var op = new NativeWriteOperation(target, Wire.Obj("kind", "openMenu", "parameters", Wire.Obj()),
+                                                  actionIntentOffers: true);
+                var provider = new Popup { Role = "ControlType.MenuItem", Actions = new[] { candidate } };
+                var facts = Wire.Object(new NativeExecution(provider).Inspect(op, target, new string[0],
+                                        new Request(CancellationToken.None, 5000)));
+                var items = Wire.Array(facts["primitives"]).Select(Wire.Object).ToArray();
+                Require(candidate.EndsWith(".OpenSubmenu")
+                            ? items.Length == 1 && (string)items[0]["satisfiesIntent"] == "openMenu"
+                            : items.Length == 0, "Opening a submenu must never invoke a leaf command");
+            }
+            Require(typeof(INativeKeyboardProvider).GetMethod("Send") == null &&
+                    typeof(INativeGlobalKeyboardAuthority).GetMethod("Send") != null,
+                    "Only the explicit desktop keyboard owns the SendInput port");
+            foreach (string kind in new[] { "openMenu", "click" })
+                foreach (string action in new[] { NativeClickAction.ShowMenu, NativeClickAction.SelectMenu })
+                    foreach (bool negotiated in new[] { true, false }) CheckDirectedMenu(kind, action, negotiated);
+            CheckClickAfterMenu(false, false);
+            CheckClickAfterMenu(false, true);
+            CheckClickAfterMenu(true, false);
             CheckMenuNegotiation(true);
             CheckMenuNegotiation(false);
-            CheckKeyPreparation(false, false, true, "foreground");
+            CheckKeyPreparation(false, false, true, null);
             CheckKeyPreparation(true, false, true, "background");
-            CheckKeyPreparation(true, true, true, null);
+            CheckKeyPreparation(true, true, true, "background");
             CheckKeyPreparation(false, false, false, null);
             CheckRawPointer("click", 3, "dispatched");
             CheckRawPointer("click", 2, "partial");
@@ -752,20 +1085,25 @@ namespace ComputerUse.Windows
             CheckRawPointer("click", 3, "notDispatched", false);
             CheckRawPointer("scroll", 2, "dispatched");
             CheckCoordinateWheel();
+            CheckRecreatedPeer();
+            CheckImageViewport("pattern");
+            CheckImageViewport("optional");
+            CheckImageViewport("changed-pattern");
+            CheckImageViewport("changed-wheel");
             CheckRawPointer("drag", 3, "dispatched");
             CheckRawPointer("drag", 3, "partial", throwOn: 2);
             CheckPrimaryClick("ControlType.ListItem", new[] { "Invoke.Invoke" }, null, null);
             CheckPrimaryClick("ControlType.ListItem", new[] { "Invoke.Invoke", "SelectionItem.Select" },
-                              "SelectionItem.Select", "fallbackOnly");
+                              "SelectionItem.Select", "elementClick");
             CheckPopup("left", null, false);
             CheckPopup("left", null, true);
             CheckPopup("left", "input_unavailable", false);
             CheckPopup("right", null, false);
             CheckElementWheel(true, true);
             CheckElementWheel(true, false);
-            CheckElementWheel(true, true, alreadyAtTarget: true);
+            CheckElementWheel(true, true, failMessage: 1);
             CheckElementWheel(true, true, missingViewportIdentity: true);
-            CheckElementWheel(true, true, obstructAfterMove: true);
+            CheckElementWheel(true, true, failMessage: 2);
             CheckElementWheel(false, true);
             CheckWheelAfterPatternWithdrawal();
             CheckScrollChangedViewport();

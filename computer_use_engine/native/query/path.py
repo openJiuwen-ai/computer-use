@@ -16,7 +16,7 @@ from computer_use.native.semantics import RELATIONS, field_value, followed_relat
 from computer_use.protocol.element_path import element_path
 
 
-async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, strict_window=False):
+async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, strict_window=False, menu_nodes=None):
     """Wait only for absence, within the same lease and total call deadline.
 
     A zero timeout means one lookup, not zero time for native IPC. Each retry
@@ -31,7 +31,10 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
     while True:
         query = TargetQuery(port, operation, root, remaining, strict_window=strict_window)
         try:
-            return await query.resolve(path), query.within
+            selected = await query.resolve(path)
+            if menu_nodes is not None:
+                menu_nodes.update(query.menus)
+            return selected, query.within
         except UnavailableRelationSlots as error:
             # Hints use only facts already collected by this live lookup. No
             # missing subtree is expanded or counted as evidence of uniqueness.
@@ -68,6 +71,7 @@ class TargetQuery(NativeGraph):
         if strict_window:
             self.query_options["strict_window"] = True
         self.within = ()
+        self.menus = set()
 
     def known_named_nodes(self, condition):
         """Direct names only; linked labels and missing fields need an independent lookup."""
@@ -155,7 +159,43 @@ class TargetQuery(NativeGraph):
             return False
         return None if UNKNOWN in values or actions["state"] != "complete" else True
 
+    @staticmethod
+    def _unread_members(edge):
+        return (
+            edge is not None
+            and edge["state"] == "timeout"
+            and edge["certainty"] == "unknown"
+            and not edge["targets"]
+            and edge.get("total") is None
+        )
+
+    def _remember_nodes(self, batch):
+        # The UIA batch can expire just after dequeuing the last descendant.
+        # Keep its reference in the parent. If traversal reaches it, _node
+        # will read that same object under the remaining budget. Never defer
+        # the requested root or discard a partially observed body.
+        nodes = batch["nodes"]
+        if self.platform == "windows" and len(nodes) > 1:
+            last = nodes[-1]
+            if (
+                last["node"] not in batch["roots"]
+                and not last["values"]
+                and last["requestedFields"]
+                and all(last["fieldStatus"].get(k, {}).get("state") == "timeout" for k in last["requestedFields"])
+                and not last["actions"]["items"]
+                and last["actions"]["state"] == "unavailable"
+                and all(self._unread_members(r) for r in batch["relations"] if r["source"] == last["node"])
+            ):
+                batch = {**batch, "nodes": nodes[:-1]}
+        super()._remember_nodes(batch)
+
     async def _contents(self, token):
+        if self.platform == "windows" and self.operation is not None:
+            # When the properties did fit in the batch, complete only the
+            # unavailable child list. The usual scope and page checks apply.
+            key = self.relations["children"]
+            if self._unread_members(self.edges.get((token, key))):
+                await self._read_relation(token, key)
         children = list(await self._relation(token, "children"))
         if self.platform == "macos" and token == self.root.node:
             branches = self.edges.get((token, "window_content_branches"))
@@ -251,6 +291,7 @@ class TargetQuery(NativeGraph):
             # Native depth limits each collection. The logical search shares
             # the graph's node and time budgets across all of its collections.
             active = set()
+            menus = set()
             stack = [(node, True) for node in reversed(candidates)]
             while stack:
                 token, entering = stack.pop()
@@ -282,9 +323,17 @@ class TargetQuery(NativeGraph):
                         # another branch, or a complete negative lookup.
                         incomplete |= inline is None
                         continue  # Select independent surfaces via App methods' window= parameter.
+                if role == "menu" and self.platform == "windows":
+                    menus.add(token)
                 matched = await self._matches(token, condition)
                 incomplete |= matched is None
                 if matched is True:
+                    # Remember only the exact menu ancestors on this
+                    # successful path, never menus in sibling branches.
+                    if menus:
+                        self.menus.update(menus.intersection(active))
+                        if token in menus:
+                            self.menus.add(token)
                     found.append(token)
                     if len(found) > 1:
                         self.fail("ambiguous_target", f"Path step {step + 1} has more than one native match.")

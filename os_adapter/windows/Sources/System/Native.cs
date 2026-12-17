@@ -91,6 +91,8 @@ namespace ComputerUse.Windows
         internal static extern IntPtr GetAncestor(IntPtr h, uint flags);
         [DllImport("user32.dll")]
         internal static extern IntPtr GetWindow(IntPtr h, uint command);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
         [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
         internal static extern IntPtr GetWindowLongPtr(IntPtr h, int index);
         [DllImport("user32.dll")]
@@ -130,6 +132,9 @@ namespace ComputerUse.Windows
         [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
         static extern uint SendInputRaw(uint count, INPUT[] inputs, int size);
         static long lastVisualInput;
+        // Count only events actually accepted by the OS from this driver. A
+        // concurrent typist's keys are never inspected or attributed to us.
+        internal static long GlobalEvents;
         internal static void NoteVisualInput()
         {
             Interlocked.Exchange(ref lastVisualInput, (long)Math.Ceiling(Wire.Now));
@@ -140,7 +145,10 @@ namespace ComputerUse.Windows
             NativeGlobalInput.Require(globalInputAllowed);
             uint sent = SendInputRaw(count, inputs, size);
             if (sent > 0)
+            {
+                Interlocked.Add(ref GlobalEvents, sent);
                 NoteVisualInput();
+            }
             return sent;
         }
 
@@ -208,7 +216,7 @@ namespace ComputerUse.Windows
             }
         }
 
-        internal static void Initialize()
+        internal static void Initialize(bool trackWindowKeyboard = true, bool trackCapture = false)
         {
             InitializeDpiAwareness();
             var ready = new ManualResetEvent(false);
@@ -227,6 +235,8 @@ namespace ComputerUse.Windows
                                         var subscription =
                                             SetWinEventHook(0x8001, 0x8001, IntPtr.Zero, destroy, 0, 0, 0);
                                         GenerationTrackingAvailable = subscription != IntPtr.Zero;
+                                        using (trackWindowKeyboard ? NativeWindowKeyboardFocus.Observe() : null)
+                                        using (NativeDesktopEvents.Observe(!trackWindowKeyboard, trackCapture))
                                         using (var availability = NativeDesktopState.Observe())
                                         {
                                             ready.Set();
@@ -360,6 +370,21 @@ namespace ComputerUse.Windows
             var b = new StringBuilder(256);
             GetClassName(h, b, b.Capacity);
             return b.ToString();
+        }
+
+        // These HWNDs can be inactive proxies for a separate document.
+        // The outer frame can acknowledge a character without forwarding
+        // it and can activate on a raw DOWN after a foreground click.
+        internal static bool BackgroundDocumentSource(IntPtr handle)
+        {
+            if (GetAncestor(handle, 2) == GetForegroundWindow()) return false;
+            var name = Class(handle);
+            return name == "Chrome_RenderWidgetHostHWND" || name == "Chrome_WidgetWin_1";
+        }
+
+        internal static bool WpfSource(IntPtr handle)
+        {
+            return Class(handle).StartsWith("HwndWrapper[", StringComparison.Ordinal);
         }
 
         internal static Rectangle Bounds(IntPtr h)

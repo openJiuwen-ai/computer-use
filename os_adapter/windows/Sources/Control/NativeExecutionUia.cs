@@ -4,6 +4,7 @@ using System;
 using UIA = NativeUIA;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
 using System.Windows.Automation;
@@ -114,42 +115,6 @@ namespace ComputerUse.Windows
             return window;
         }
 
-        static NativeOwnedModalState SampleOwnedBlocker(NativeWindowRecord original, NativeWindowRecord blocker,
-                                                       Request r, bool alreadyConfirmed)
-        {
-            original.Native.Validate();
-            if (original.Native.Pid != blocker.Native.Pid)
-                return NativeOwnedModalState.Changed;
-            bool alive = true;
-            try
-            {
-                blocker.Native.Validate();
-            }
-            catch (NativeWindowEnded)
-            {
-                alive = false;
-            }
-            r.Check();
-            var owner = original.Native.Handle;
-            var dialog = blocker.Native.Handle;
-            var foreground = Native.GetForegroundWindow();
-            bool enabled = Native.IsWindowEnabled(owner);
-            bool visible = alive && Native.IsWindowVisible(dialog);
-            if (foreground != dialog && foreground != owner && foreground != IntPtr.Zero)
-                return NativeOwnedModalState.Changed;
-            if (!visible)
-            {
-                if (foreground == owner && enabled)
-                    return NativeOwnedModalState.Cleared;
-                return alreadyConfirmed ? NativeOwnedModalState.Pending : NativeOwnedModalState.Changed;
-            }
-            if (!alreadyConfirmed && (foreground != dialog || enabled))
-                return NativeOwnedModalState.Changed;
-            return !Native.IsIconic(dialog) && Native.IsWindowEnabled(dialog) && OwnedBy(dialog, owner, r)
-                       ? NativeOwnedModalState.Pending
-                       : NativeOwnedModalState.Changed;
-        }
-
         static void RequireInteraction(NativeWindowRecord observed, NativeWindowRecord interaction, Request r)
         {
             observed.Native.Validate();
@@ -193,8 +158,7 @@ namespace ComputerUse.Windows
                 if (node == null)
                     throw new Failure("blocked_by_modal", "an owned native modal window blocks the selected control");
                 if (!store.Within(node.Element, native, r))
-                    throw new NativeOwnedModalBlock(window,
-                        (check, confirmed) => SampleOwnedBlocker(window, native, check, confirmed));
+                    throw new Failure("blocked_by_modal", "an owned native modal window blocks the selected control");
                 // All blocking modals must contain this exact live element and
                 // form one native owner chain. PID or tree order is not proof.
                 if (OwnedBy(candidate, interaction.Native.Handle, r))
@@ -293,8 +257,9 @@ namespace ComputerUse.Windows
 
         readonly NativeReadStore store;
         readonly NativeUiaBoundary boundary;
-        internal NativeUiaObjects(NativeReadStore store)
+        internal NativeUiaObjects(NativeReadStore store, Func<Dictionary<string, object>, Request, object> pair)
         {
+            this.pair = pair;
             this.store = store;
             boundary = new NativeUiaBoundary(store);
         }
@@ -316,17 +281,23 @@ namespace ComputerUse.Windows
             if (window == null || target["node"] == null)
                 throw new Failure("invalid_request", "object input needs an observed native element");
             var element = store.Node((string)target["node"], (string)target["surface"], r).Element;
-            return NativeExactActionObservation.Read(
+            bool systemMenu = false;
+            var state = NativeExactActionObservation.Read(
                 element, action,
                 () => NativeUiaBoundary.Property(element, AutomationElement.IsEnabledProperty, r) as bool?,
                 () =>
                 {
                     AutomationPattern type;
                     object pattern;
-                    return NativeUiaActions.Patterns.TryGetValue(action, out type) &&
-                           element.TryGetCurrentPattern(type, out pattern);
+                    if (!NativeUiaActions.Patterns.TryGetValue(action, out type) ||
+                        !element.TryGetCurrentPattern(type, out pattern)) return false;
+                    systemMenu = type != WindowPattern.Pattern && type != ScrollItemPattern.Pattern &&
+                        NativeMenuBarHit.UsesDesktopKeys(window.Native.Handle, element, r);
+                    return !systemMenu;
                 },
                 () => boundary.Validate(target, within, r), r);
+            if (systemMenu) state.ActionUnavailable = NativeMenuBarHit.Unavailable;
+            return state;
         }
 
         public NativeObjectState ReadValueReplacement(Dictionary<string, object> target, string[] within, Request r)
@@ -356,10 +327,60 @@ namespace ComputerUse.Windows
             // Capability and optional-value getters may execute provider code.
             // They cannot renew or replace the retained object/window/scope.
             var interaction = boundary.Validate(target, within, r);
-            if (state.Enabled == true && (state.Replaceable == true || available == false))
+            // A cell's ValuePattern can commit the row and detach its live
+            // editor. During editing, replace the editor range in place.
+            if (element.Accessible != null && element.Accessible.CellEditor(element) != null)
+                state.Replaceable = false;
+            else if (state.Enabled == true && (state.Replaceable == true || available == false))
                 state.SelectionReplacement = OfferMultilineReplacement(target, within, node, interaction,
                                                                          available == true, r);
             return state;
+        }
+
+        // A checkbox may expose Invoke and Toggle together. Its own MSAA default
+        // action identifies the click without guessing between those methods.
+        const int LegacyPatternId = (int)UIA.UIA_PatternIds.UIA_LegacyIAccessiblePatternId;
+        const int PushButtonRole = 0x2b; // ROLE_SYSTEM_PUSHBUTTON
+        const int CheckButtonRole = 0x2c; // ROLE_SYSTEM_CHECKBUTTON
+        static Action ButtonDefault(UiaElement element, Request r, bool checkbox)
+        {
+            r.Check();
+            int expected = checkbox ? CheckButtonRole : PushButtonRole;
+            // For native WinForms buttons the UIA Invoke proxy can focus an
+            // owned dialog before calling its action. Its HWND client exposes
+            // the same button default without the proxy's focus preparation.
+            if (!checkbox && !Equals(NativeUiaBoundary.Property(element, AutomationElement.FrameworkIdProperty, r), "WinForm"))
+                return null;
+            var pattern = UiaClient.Call(() => element.Native.GetCurrentPattern(LegacyPatternId)) as UIA.IUIAutomationLegacyIAccessiblePattern;
+            if (pattern == null || pattern.CurrentRole != expected || String.IsNullOrWhiteSpace(pattern.CurrentDefaultAction))
+                return null;
+            // The UIA legacy proxy can focus a sibling of the last editor before
+            // clicking. Ask the checkbox's own HWND for its client accessibility object.
+            // A virtual child sharing an HWND keeps its element-specific pattern.
+            var hwnd = new IntPtr(element.Current.NativeWindowHandle);
+            var peer = hwnd == IntPtr.Zero ? null : UiaElement.FromHandle(hwnd);
+            if (peer != null && UiaClient.Call(() => UiaClient.Current.CompareElements(element.Native, peer.Native)) != 0)
+            {
+                var client = NativeAccessibleReference.Client(hwnd);
+                if (client != null &&
+                    Equals(client.get_accRole(0), expected) && !String.IsNullOrWhiteSpace(client.get_accDefaultAction(0)))
+                {
+                    r.Check();
+                    return WithRepaint(() => client.accDoDefaultAction(0));
+                }
+            }
+            r.Check();
+            return checkbox ? WithRepaint(() => pattern.DoDefaultAction()) : null;
+        }
+
+        internal static Action CapturedCheckBox(IntPtr hwnd, Request r)
+        {
+            var element = UiaElement.FromHandle(hwnd);
+            if (element == null || new IntPtr(element.Current.NativeWindowHandle) != hwnd ||
+                !Equals(NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r), ControlType.CheckBox) ||
+                !Equals(NativeUiaBoundary.Property(element, AutomationElement.IsEnabledProperty, r), true))
+                return null;
+            return ButtonDefault(element, r, true);
         }
 
         public NativeObjectState ReadClick(Dictionary<string, object> target, string[] within, Request r)
@@ -393,6 +414,43 @@ namespace ComputerUse.Windows
                 var patterns = new HashSet<int>(element.GetSupportedPatterns().Select(p => p.Id));
                 r.Check();
                 state.Actions = NativeUiaActions.Names(patterns);
+                if (state.Role == "ControlType.MenuItem" && NativeMenuBarHit.UsesDesktopKeys(window.Native.Handle, element, r))
+                {
+                    state.Actions = new string[0];
+                    if (!OfferMenu(state, node, r)) state.ActionUnavailable = NativeMenuBarHit.Unavailable;
+                }
+                else if (state.Role == "ControlType.MenuItem" && (element.Accessible != null ||
+                    patterns.Contains(LegacyPatternId) && !patterns.Contains(ExpandCollapsePattern.Pattern.Id)))
+                {
+                    bool managed = false;
+                    try
+                    {
+                        var menu = NativeAccessibleReference.Menu(element, r, out managed);
+                        var action = menu == null ? null : menu.ActionName(element);
+                        if (action != null) state.Actions = new[] { action };
+                        else if (managed) state.Actions = new string[0];
+                    }
+                    catch (COMException error)
+                    {
+                        if ((uint)error.HResult == 0x80040201) throw;
+                        if (managed) state.Actions = new string[0];
+                    }
+                    r.Check();
+                }
+                if (click && (state.Role == "ControlType.CheckBox" || state.Role == "ControlType.Button" &&
+                    patterns.Contains(InvokePattern.Pattern.Id) && !patterns.Contains(TogglePattern.Pattern.Id)) &&
+                    patterns.Contains(LegacyPatternId) &&
+                    !patterns.Contains(ExpandCollapsePattern.Pattern.Id) && !patterns.Contains(SelectionItemPattern.Pattern.Id))
+                {
+                    // This optional query cannot invalidate independently qualified UIA patterns.
+                    try
+                    {
+                        if (ButtonDefault(element, r, state.Role == "ControlType.CheckBox") != null)
+                            state.Actions = state.Actions.Concat(new[] { NativeClickAction.LegacyDefault }).ToArray();
+                    }
+                    catch (COMException error) { if ((uint)error.HResult == 0x80040201) throw; }
+                    r.Check();
+                }
                 state.ActionsComplete = true;
                 if (expansion && patterns.Contains(ExpandCollapsePattern.Pattern.Id))
                 {
@@ -443,7 +501,7 @@ namespace ComputerUse.Windows
             var element = (UiaElement)state.Native;
             object pattern;
             r.Check();
-            if (unit == "native_text_edit")
+            if (unit == "native_value_replace")
             {
                 if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
                     throw new Failure("input_unavailable", "the addressed ValuePattern is no longer available");
@@ -451,9 +509,26 @@ namespace ComputerUse.Windows
                 if (value.CurrentIsReadOnly != 0)
                     throw new Failure("input_unavailable", "the addressed value became read-only");
                 r.Check();
+                if (element.Accessible != null && element.Accessible.CellEditor(element) != null)
+                    throw new Failure("input_unavailable", "the cell entered editing before value replacement");
+                r.Check();
                 return WithRepaint(() => value.SetValue(text));
             }
 
+            if (state.Role == "ControlType.MenuItem" &&
+                (action == NativeClickAction.LegacyDefault || action == NativeClickAction.OpenSubmenu))
+            {
+                bool managed;
+                var menu = NativeAccessibleReference.Menu(element, r, out managed);
+                if (menu == null) throw new Failure("input_unavailable", "the original menu peer is no longer available");
+                return WithRepaint(menu.Resolve(element, action, r));
+            }
+            if (action == NativeClickAction.LegacyDefault && (state.Role == "ControlType.CheckBox" || state.Role == "ControlType.Button"))
+            {
+                var original = ButtonDefault(element, r, state.Role == "ControlType.CheckBox");
+                if (original == null) throw new Failure("input_unavailable", "the original button lost its default action");
+                return original;
+            }
             AutomationPattern type;
             if (!NativeUiaActions.Patterns.TryGetValue(action, out type) ||
                 !element.TryGetCurrentPattern(type, out pattern))

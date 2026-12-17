@@ -248,9 +248,22 @@ class Connection:
         if preview is not None:
             read_fd, write_fd = os.pipe()
         provenance = startup_provenance(command)
+        release_guard = None
         try:
             env = dict(os.environ)
             if windows:
+                if default_path is not None:
+                    from computer_use.windows_guard import _prepare_driver
+
+                    try:
+                        async with asyncio.timeout_at(deadline / 1000 if deadline is not None else None):
+                            release_guard = await _prepare_driver(env)
+                    except TimeoutError as error:
+                        raise local_failure(
+                            "request budget exhausted waiting for the Windows input supervisor before dispatch",
+                            "execution_failed",
+                            "connection",
+                        ) from error
                 env.pop("COMPUTER_USE_PREVIEW_FD", None)
                 env.pop("COMPUTER_USE_LIFETIME_FD", None)
                 program = [command, *driver.get("args", [])]
@@ -275,6 +288,8 @@ class Connection:
                 **options,
             )
         except BaseException:
+            if release_guard is not None:
+                release_guard()
             if read_fd >= 0:
                 os.close(read_fd)
             raise
@@ -290,7 +305,9 @@ class Connection:
             )
             self._preview_transport = transport
             self._track(read_previews(reader, preview))
-        self._track_child(child, command, provenance)
+        watcher = self._track_child(child, command, provenance)
+        if release_guard is not None:
+            watcher.add_done_callback(lambda _: release_guard())
 
     def _track_child(self, child, command, provenance):
         diagnostic(
@@ -307,7 +324,7 @@ class Connection:
         atexit.register(self._on_exit)
         self._track(self._read_stdout(child))
         self._stderr_reader = self._track(self._read_stderr(child, self._traces))
-        self._track(self._watch(child))
+        return self._track(self._watch(child))
 
     def _on_exit(self):
         child = self._child
@@ -404,6 +421,7 @@ class Connection:
             return await self._request(
                 method, params, options.get("timeoutMs") if options is not None else None,
                 decode_response=decode_response,
+                on_cancelled_reply=options.get("onCancelledReply") if options is not None else None,
             )
         finally:
             self._requesting = False
@@ -467,7 +485,7 @@ class Connection:
         # connection; only driver retirement is independent cleanup work.
         await future
 
-    async def _request(self, method, params, budget, *, decode_response=None):
+    async def _request(self, method, params, budget, *, decode_response=None, on_cancelled_reply=None):
         if method is not None and method not in REQUEST_EFFECTS:
             raise local_failure("unsupported native protocol-6 method", "invalid_request", method)
         if self._pending is not None or self._waiting_for_exit:
@@ -846,13 +864,18 @@ class Connection:
             self._command_target(method, params),
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
+        diagnostic_params = params
+        if method == "begin" and params.get("virtualInput") == "v1":
+            # Diagnostic sinks need the intent kind, never the input text
+            # or chord. Keep the original validated command on the wire.
+            diagnostic_params = {**params, "intent": {**params["intent"], "parameters": {"redacted": True}}}
         diagnostic(
             dict(
                 kind="command_start",
                 traceId=trace_id,
                 id=id__value,
                 method=method,
-                params=params,
+                params=diagnostic_params,
                 target=target_value,
                 timeoutMs=timeout_ms_local,
             )
@@ -916,10 +939,55 @@ class Connection:
         except Exception as error:
             self.close(error)
         try:
-            return await future
-        except asyncio.CancelledError:
-            self.close(RuntimeError("host cancelled the request"))
+            if on_cancelled_reply is None:
+                return await future
+            try:
+                return await asyncio.shield(future)
+            except ComputerUseError:
+                await self._settle_disconnected_input(pending, timeout_ms_local)
+                raise
+        except asyncio.CancelledError as interrupted:
+            received = on_cancelled_reply is not None and await self._collect_cancelled_reply(
+                pending, timeout_ms_local, interrupted, on_cancelled_reply
+            )
+            if not received and (on_cancelled_reply is None or "retiring" not in pending):
+                self.close(RuntimeError("host cancelled the request"))
             raise
+
+    @staticmethod
+    def _cleanup_seconds(pending, timeout_ms):
+        # Disconnect and cancellation can arrive in either order. Both
+        # drain the original request within one cleanup allowance.
+        now = _now()
+        until = pending.setdefault("cleanupUntil", min(now, pending["startedAt"] + timeout_ms) + requestCleanupGraceMs)
+        return max(0, until - now) / 1000
+
+    async def _settle_disconnected_input(self, pending, timeout_ms):
+        # Only the retiring driver for this request can settle its last
+        # addressed input. Exit itself never confirms a delivery.
+        retiring = pending.get("retiring")
+        if retiring is not None and not retiring.done():
+            await asyncio.wait((retiring,), timeout=self._cleanup_seconds(pending, timeout_ms))
+
+    async def _collect_cancelled_reply(self, pending, timeout_ms, interrupted, receive):
+        """Signal cancellation immediately, then drain only this command's terminal receipt."""
+        future = pending["future"]
+        interrupted._terminal_reply = None
+        try:
+            if self._pending is pending:
+                self._cancel_pending(pending)
+                await asyncio.wait((future,), timeout=self._cleanup_seconds(pending, timeout_ms))
+            await self._settle_disconnected_input(pending, timeout_ms)
+            if future.done() and not future.cancelled():
+                interrupted._terminal_reply = receive(future.result())
+                return True
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - only the original cancellation may escape
+            # Preserve the original cancellation even on disconnect, invalid
+            # evidence or a second cancellation during bounded cleanup.
+            _LOG.debug("No usable terminal receipt after cancellation.", exc_info=True)
+        if not future.cancel() and not future.cancelled():
+            future.exception()
+        return False
 
     def _receive(self, data: bytes) -> None:
         try:
@@ -1182,6 +1250,8 @@ class Connection:
                         self._retiring = None
 
             self._retiring = asyncio.create_task(retire())
+            if pending_value is not None:
+                pending_value["retiring"] = self._retiring
 
         # A failed observer must neither interrupt process retirement nor
         # replace an action receipt that is already being returned.

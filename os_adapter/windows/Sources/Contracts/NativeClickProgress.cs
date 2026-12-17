@@ -61,6 +61,18 @@ namespace ComputerUse.Windows
             r.Dispatched = true;
         }
 
+        internal void NotSent(Request r)
+        {
+            // The private owner proved that this addressed call stopped
+            // before Win32. Undo just its provisional transport entry.
+            AttemptedEvents--;
+            CallInFlight = false;
+            CallEntered = CallReturned = AttemptedEvents > 0;
+            if (!CallEntered) Mechanism = null;
+            r.Dispatched = HasRequestedInput;
+            r.Effect = HasRequestedInput || Preparation.Count != 0;
+        }
+
         internal void Returned(int accepted, int expected, Request r)
         {
             CallReturned = true;
@@ -89,7 +101,7 @@ namespace ComputerUse.Windows
         {
             CallInFlight = false;
             AcceptanceKnown = false;
-            Dispatch = "unknown";
+            Dispatch = NativeWindowMessageClick.IsMessage(Mechanism) && AcceptedEvents > 0 ? "partial" : "unknown";
         }
 
         public NativePreparationEffect Preparing(string kind)
@@ -115,7 +127,7 @@ namespace ComputerUse.Windows
                 bool contextOnly = unchanged || p.Kind == "foreground";
                 preparation.Add(Wire.Obj(
                     "kind", p.Kind == "foreground" ? "activation" : p.Kind == "shellMenu" ? "windowSelection"
-                            : p.Kind == "scrollIntoView" ? "pointerPreparation" : "keyboardPreparation",
+                            : p.Kind == "scrollIntoView" || p.Kind == "localMouseEntry" ? "pointerPreparation" : "keyboardPreparation",
                     "scope", new Dictionary<string, object>(target), "dispatch", p.Dispatch,
                     "effect", contextOnly ? "contextOnly" : p.Observation == "unknown" ? "unknown" : "contentPossible",
                     "continuation", unchanged || contextOnly && p.Observation != "unknown" ? "withinScope"
@@ -124,7 +136,18 @@ namespace ComputerUse.Windows
                     "wait", p.Observation == "confirmed" ? "satisfied"
                             : p.Observation == "unavailable" ? "exhausted" : "unavailable"));
             }
-            return Wire.Obj("preparationEvidence", preparation, "transportEvidence", Wire.Obj("kind", Mechanism == null ? "none" : Mechanism == "UIA" ? "nativeAction" : "inserted", "callEntered", CallEntered, "callReturned", CallReturned, "submitted", Mechanism == "SendInput" && AcceptanceKnown ? (object)AcceptedEvents : null, "expected", Mechanism == "SendInput" ? (object)AttemptedEvents : null), "continuation", Wire.Obj("kind", HasRequestedInput ? "stop" : !ContinuationCompatible ? "observe" : Equals(retryReason, "preconditionChanged") ? "sameCandidateRefresh" : retryReason != null ? "reselectWithinScope" : "stop", "target", new Dictionary<string, object>(target), "routeFamily", family));
+            bool message = NativeWindowMessageClick.IsMessage(Mechanism);
+            bool counted = message || Mechanism == "SendInput";
+            var transport = Wire.Obj("kind", Mechanism == null ? "none" : Mechanism == "UIA" || Mechanism == "Win32.Menu" ? "nativeAction" :
+                                             message ? "posted" : "inserted",
+                                     "callEntered", CallEntered, "callReturned", CallReturned,
+                                     "submitted", counted && (AcceptanceKnown || AcceptedEvents > 0) ? (object)AcceptedEvents : null,
+                                     "expected", counted ? (object)AttemptedEvents : null);
+            return Wire.Obj("preparationEvidence", preparation, "transportEvidence", transport,
+                            "continuation", Wire.Obj("kind", HasRequestedInput ? "stop" : !ContinuationCompatible ? "observe"
+                                : Equals(retryReason, "preconditionChanged") ? "sameCandidateRefresh"
+                                : retryReason != null ? "reselectWithinScope" : "stop",
+                                "target", new Dictionary<string, object>(target), "routeFamily", family));
         }
     }
 }

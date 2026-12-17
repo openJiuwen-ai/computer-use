@@ -117,7 +117,7 @@ class InterfacePointerPipeline:
             The action receipt for the mapped member window.
         """
         elements = tuple(point for point in points if isinstance(point, dict)) if intent == "drag" else ()
-        if elements and (global_input or self.controller.port.platform != "macos"):
+        if elements and (global_input or self.controller.port.platform not in ("macos", "windows")):
             raise local_failure("element drag endpoints are unavailable on this platform", "unsupported_operation")
         if len(elements) == 2:
             start, end = elements
@@ -133,7 +133,7 @@ class InterfacePointerPipeline:
         if elements:
             element, = elements
             piece, parameters = self._mixed_drag(image, points, element)
-        elif intent == "drag" and not global_input and self.controller.port.platform == "macos":
+        elif intent == "drag" and not global_input and self.controller.port.platform in ("macos", "windows"):
             # The press selects this window. Releasing inside it does not select a new receiver.
             press = image.hit(points[0])
             mapped = (press, image.hit(points[1], drag_source=press[0]))

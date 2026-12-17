@@ -24,7 +24,9 @@ namespace ComputerUse.Windows
                 // The native message IDs for paragraph queries apply to this family.
                 return StandardClassIndex == 65536 + 30 || StandardClassIndex == 0 &&
                        (String.Equals(RealClass, "RichEdit20W", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(RealClass, "RICHEDIT50W", StringComparison.OrdinalIgnoreCase));
+                        String.Equals(RealClass, "RICHEDIT50W", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(RealClass, "RichEditD2DPT", StringComparison.OrdinalIgnoreCase) ||
+                        String.Equals(RealClass, "RichEditD2D", StringComparison.OrdinalIgnoreCase));
             }
         }
     }

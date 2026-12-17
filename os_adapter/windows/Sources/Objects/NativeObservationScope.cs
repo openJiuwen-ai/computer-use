@@ -166,8 +166,19 @@ namespace ComputerUse.Windows
             request.Check();
             try
             {
-                if (previousRuntime() != runtime)
+                try
+                {
+                    if (previousRuntime() != runtime)
+                        return NativeObservationIdentityState.Changed;
+                }
+                catch (ElementNotAvailableException)
+                {
+                    // Only the old peer was queried. Expire its binding and
+                    // independently retain the replacement. The same error
+                    // from CompareElements cannot identify which peer left.
+                    request.Check();
                     return NativeObservationIdentityState.Changed;
+                }
                 bool same = compare();
                 request.Check();
                 return same ? NativeObservationIdentityState.Same : NativeObservationIdentityState.Ambiguous;

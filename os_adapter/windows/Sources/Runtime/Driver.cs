@@ -71,6 +71,7 @@ namespace ComputerUse.Windows
             response["id"] = id;
             if (checkpoint != null)
             {
+                response["globalEvents"] = Interlocked.Exchange(ref Native.GlobalEvents, 0);
                 var health = native as INativeWorkerHealthStatus;
                 string retirement = health == null ? null : health.WorkerRetirementReason;
                 if (retirement != null)
@@ -291,7 +292,7 @@ namespace ComputerUse.Windows
             try
             {
                 r.Check();
-                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish", "dragState" }.Contains(method))
+                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish", "finishForegroundReturn", "dragState" }.Contains(method))
                     throw new Failure("invalid_request", "method '" + method + "' is not supported by protocol 6");
                 var result = native.Perform(method, p, r);
                 // Units journal cancellation after possible dispatch in their

@@ -69,7 +69,7 @@ namespace ComputerUse.Windows
             NativeSelectionInsertState ReadSelectionInsert(Request request)
             {
                 owner.ValidateTarget(target, request);
-                NativeRoute(request);
+                NativeRecipient(request);
                 var state = new NativeSelectionInsertState();
                 if (element == null || target.Editor != null || multiline ||
                     target.Node == null && pid != target.Window.Native.Pid)
@@ -121,7 +121,7 @@ namespace ComputerUse.Windows
                 ValidateDispatchReceiver(request);
                 owner.RequireExplicitWithin(target, request);
                 ValidateDispatchFocus(request);
-                NativeRoute(request);
+                NativeRecipient(request);
                 state.Ready = true;
                 return state;
             }
@@ -174,7 +174,7 @@ namespace ComputerUse.Windows
                     throw new Failure(
                         "input_unavailable",
                         "the original native selection editor became read-only, disabled or changed mechanism; no edit sent");
-                NativeRoute(request);
+                NativeRecipient(request);
                 request.Check();
             }
             IDisposable INativeSelectionInsertSequence.CreateBuffer(string text)

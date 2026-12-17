@@ -40,6 +40,14 @@ namespace ComputerUse.Windows
                     result["detail"] = "The original control already holds the requested value.";
                     return result;
                 }
+                if (plan.Contract.Action == NativeClickAction.ShowMenu || plan.Contract.Action == NativeClickAction.SelectMenu)
+                {
+                    if (!operation.DirectedInput || plan.Contract.ExplicitAction || state.DispatchMenu == null)
+                        throw new Failure("input_unavailable", "the native menu input owner is unavailable");
+                    CheckDispatchConditionsPass.Run(plan, r, provider);
+                    state.DispatchMenu(operation, r, result);
+                    return result;
+                }
                 var mutate = PrepareNativeUnitPass.Run(plan, state, r, provider);
                 CheckDispatchConditionsPass.Run(plan, r, provider);
                 MarkDispatchInFlightPass.Run(operation, r, result);
@@ -47,7 +55,7 @@ namespace ComputerUse.Windows
                 if (operation.ClickV1)
                     operation.Click.Completed();
                 result["detail"] = "Native object operation returned.";
-                if (unit == "native_text_edit")
+                if (unit == "native_value_replace")
                     ObserveObjectEffectPass.Run(plan, state, r, result, provider);
                 r.Check();
             }

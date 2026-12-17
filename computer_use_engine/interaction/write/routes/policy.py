@@ -102,6 +102,7 @@ class RouteKey:
     receiver: SelectedReceiver | None
     click_family: str | None = None
     activation: bool | None = None
+    mechanism_family: str | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +128,7 @@ def route_key(command: UnitCommand) -> RouteKey:
         command.receiver,
         command.primitive.click.route_family if command.primitive.click is not None else None,
         command.foreground if command.primitive.click is not None else None,
+        command.primitive.mechanism_family,
     )
 
 
@@ -213,7 +215,7 @@ def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, 
 
 def has_exact_keyboard_edit_route(facts: Facts, intent: Intent, attempts: RouteHistory) -> bool:
     """Use a native exact-owner keyboard recipe without interpreting AX setters."""
-    if intent.kind not in ("insert", "replace"):
+    if intent.kind not in ("insert", "replace", "paste"):
         return False
     binding = facts.binding
     if not isinstance(binding, Binding) or binding.node is None or binding.capture is not None:

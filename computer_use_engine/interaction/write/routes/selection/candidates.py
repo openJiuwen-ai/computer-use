@@ -123,7 +123,18 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
         else False
     )
     if matches_key:
-        candidates = [p for p in candidates if p.channel == Channel.POINTER]
+        # A Windows ScrollPattern offered for a captured window pixel binds
+        # its live viewport and rechecks it before every page.
+        binding = facts.binding
+        window_scroll = (
+            intent.kind == "scroll" and not intent.global_input and facts.platform == "windows"
+            and isinstance(binding, Binding) and binding.surface is not None and binding.capture is not None
+            and binding.node is None
+        )
+        candidates = [
+            p for p in candidates if p.channel == Channel.POINTER
+            or (window_scroll and p.unit == "native_scroll" and p.global_input == Knowledge.NO)
+        ]
         candidates.extend(p for p in facts.primitives if _certified_click(request, p, "capturedPointClick"))
     elif intent.kind in ("click", "openMenu"):
         actions = [p for p in facts.primitives if p.unit == "native_action" and p.action is not None]
@@ -220,8 +231,8 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
         return (
             1 if ready_text_keys else channel_order,
             1 if primitive.unit == "native_value_replace" else 0,
-            0,
-            primitive.id,
+            1 if primitive.mechanism_family is not None else 0,
+            primitive.mechanism_family or primitive.id,
         )
 
     # Click admission carries the reason even when a native route is unavailable.

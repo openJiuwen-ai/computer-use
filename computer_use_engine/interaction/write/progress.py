@@ -20,6 +20,12 @@ if TYPE_CHECKING:
     from computer_use.protocol.records import Record
 
 
+def accepted_prefix(step: StepResult) -> bool:
+    """An uncertain tail cannot erase the lower bound already acknowledged."""
+    progress = step.input_progress
+    return progress is not None and 0 < progress.accepted_at_least < progress.planned
+
+
 def failure(
     code: str,
     target: str,
@@ -453,6 +459,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
                 step.detail,
                 progress.dispatched,
                 progress.preparation,
+                minimum_effect="partial" if accepted_prefix(step) else "none",
             ),
         )
     if step.dispatch != Dispatch.DISPATCHED:

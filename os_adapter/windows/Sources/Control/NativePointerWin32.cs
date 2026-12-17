@@ -69,8 +69,11 @@ namespace ComputerUse.Windows
             internal string Kind;
         }
 
-        internal NativeWindowsPointer(NativeReadStore windows, NativePointerCaptures captures, bool allowGlobalInput = false)
+        readonly Func<Dictionary<string, object>, Request, object> pair;
+        internal NativeWindowsPointer(NativeReadStore windows, NativePointerCaptures captures, bool allowGlobalInput = false,
+                                      Func<Dictionary<string, object>, Request, object> pair = null)
         {
+            this.pair = pair;
             this.windows = windows;
             globalInputAllowed = allowGlobalInput;
             this.captures = captures;

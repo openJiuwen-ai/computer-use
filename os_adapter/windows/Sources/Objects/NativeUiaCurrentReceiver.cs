@@ -2,6 +2,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Windows.Automation;
 
 namespace ComputerUse.Windows
 {
@@ -68,11 +70,43 @@ namespace ComputerUse.Windows
             }
         }
 
-        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r)
+        // Some editors are exposed as Panes with scroll-bar children. A
+        // directed request for that exact HWND is not a request to forward
+        // to whatever owns the desktop focus.
+        static IntPtr ExactEditor(NativeNodeRecord node, NativeWindowRecord window, Request r)
+        {
+            try
+            {
+                var raw = NativeUiaBoundary.Property(node.Element, AutomationElement.NativeWindowHandleProperty, r);
+                var handle = raw is int ? new IntPtr((int)raw) : IntPtr.Zero;
+                if (handle == IntPtr.Zero || !Native.Inside(window.Native.Handle, handle) ||
+                    !ScintillaInput.Matches(NativeCharacterWin32.ClassIdentity(handle))) return IntPtr.Zero;
+                var original = UiaElement.FromHandle(handle);
+                return original != null && !String.IsNullOrEmpty(node.Runtime) &&
+                       NativeReadStore.Runtime(original) == node.Runtime ? handle : IntPtr.Zero;
+            }
+            catch (COMException) { r.Check(); return IntPtr.Zero; }
+            catch (ElementNotAvailableException) { r.Check(); return IntPtr.Zero; }
+        }
+
+        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r, bool local)
         {
             var window = boundary.Validate(scope, new string[0], r);
             var node = store.Node((string)scope["node"], (string)scope["surface"], r);
-            return CurrentReceiverPath.Read(node.Element, node.Id, new Tree(store, node.Window), r, () => NativeUiaBoundary.SameWindow(window, boundary.Validate(scope, new string[0], r), r));
+            Action check = () => NativeUiaBoundary.SameWindow(window, boundary.Validate(scope, new string[0], r), r);
+            var editor = local ? ExactEditor(node, window, r) : IntPtr.Zero;
+            if (editor != IntPtr.Zero)
+            {
+                // The first positive receiver can precede the offer. Preserve
+                // its document without making the UIA role depend on a reply.
+                ulong? document = null;
+                try { document = NativeEditorQuery.Document(editor, r); }
+                catch (InputProbeUnavailable) { r.Check(); }
+                check();
+                return new NativeCurrentReceiverEvidence("confirmed", node.Id, source: "nativeEditor",
+                                                         editorDocument: document);
+            }
+            return CurrentReceiverPath.Read(node.Element, node.Id, new Tree(store, node.Window), r, check);
         }
     }
 }

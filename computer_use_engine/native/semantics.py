@@ -737,6 +737,20 @@ def composite_editor_owner(role, values, *, platform=None):
     return platform == "linux" or values.get("editable") is not False
 
 
+def _windows_editable_group(raw_role, values):
+    # Some document editors expose only a Group and a writable text
+    # range. Keep their own binding, without inferring full replacement.
+    patterns = values["interfaces"]
+    return (
+        raw_role in ("ControlType.Group", "Group")
+        and values["focusWritable"] is True
+        and values["textReadOnly"] is False
+        and values["readOnly"] is not True
+        and isinstance(patterns, tuple)
+        and "TextPatternIdentifiers.Pattern" in patterns
+    )
+
+
 def input_container(platform: str, node: Mapping[str, Any]) -> bool:
     """Classify the observed target using the established native input contract.
 
@@ -755,6 +769,7 @@ def input_container(platform: str, node: Mapping[str, Any]) -> bool:
     return (
         isinstance(role, str)
         and role_name(platform, role) in LAYOUT_ROLES | {"window"}
+        and not (platform == "windows" and _windows_editable_group(role, control_values(platform, node)))
         and not any(field_value(platform, node, key) is True for key in ("editable", "valueWritable", "textWritable"))
     )
 
@@ -874,16 +889,18 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
         patterns = values["interfaces"]
         if "nativeKeyboardIntents" in driver_features and values["focusWritable"] is True:
             caps["focus"] = "available"
+        editable_group = _windows_editable_group(raw_role, values)
         if (
             "nativeTextInput" in driver_features
             and values["focusWritable"] is True
-            and editing_evidence(role, values, platform=platform) is True
+            and (editable_group or editing_evidence(role, values, platform=platform) is True)
         ):
             caps["typeText"] = "available"
             if (
                 isinstance(patterns, tuple)
                 and "TextPatternIdentifiers.Pattern" in patterns
                 and field_value(platform, node, "textSelection") in ("Single", "Multiple")
+                and (not editable_group or "nativeVirtualInputV1" in driver_features)
             ):
                 caps["replaceText"] = "available"
         if values.get("textReadOnly") is True:

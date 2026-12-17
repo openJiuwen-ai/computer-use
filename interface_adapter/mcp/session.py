@@ -381,7 +381,11 @@ class ExecutionSession:
             **{READY_ENV: "1", PIPELINE_TAG_ENV: "1"},
         )
         if os.name == "nt":
+            from .windows_input import GUARD_ENV, WorkerGuards
             from .windows_worker import WorkerInterpreterOutsideJob, start_windows_worker
+
+            guards = WorkerGuards()
+            env[GUARD_ENV] = "1"
 
             def spawned(child, job, listener):
                 self._child = child
@@ -393,7 +397,10 @@ class ExecutionSession:
                         await job.wait_empty()
                     finally:
                         job.close()
-                        await listener.wait_closed()
+                        try:
+                            await guards.close()
+                        finally:
+                            await listener.wait_closed()
 
                 self._exited = self._track(exited())
 
@@ -418,7 +425,7 @@ class ExecutionSession:
                 )
                 raise WorkerStartupFailure(worker.failure(detail)) from None
 
-            self._track(self._receive(child, self._reader, worker))
+            self._track(self._receive(child, self._reader, worker, guards))
             await self._wait_ready(worker)
             return
         parent_value, child_socket = socket.socketpair()
@@ -478,7 +485,7 @@ class ExecutionSession:
         if not ready and worker.generation == self._generation:
             raise WorkerStartupFailure(worker.failure())
 
-    async def _receive(self, child, reader, worker):
+    async def _receive(self, child, reader, worker, guards=None):
         pipeline_lines = {}
         error = None
         try:
@@ -500,6 +507,9 @@ class ExecutionSession:
                     raise ValueError("Execution process returned invalid output.")
                 if message.get("ready") is True:
                     worker.mark_ready()
+                elif guards is not None and ("reserveInputGuard" in message or "releaseInputGuard" in message):
+                    writer = self._writer
+                    guards.handle(message, lambda response, stream=writer: write_message(stream, response))
                 elif "previewTarget" in message:
                     target = message["previewTarget"]
                     if target is None or isinstance(target, str):

@@ -73,7 +73,7 @@ _schemas = {
             installation=identity.optional(),
             launchSelector=identity.optional(),
             endedApplications=array(identity, max=4096).optional(),
-            nativeProcessNames=array(obj({"application": identity, "name": identity}), max=512).optional(),
+            nativeProcessNames=array(obj({"application": identity.nullable(), "name": identity}), max=512).optional(),
             windowTitle=obj({"title": identity, "complete": boolean()}).optional(),
             **_common,
         )
@@ -221,12 +221,15 @@ def decode_directory(value):
                 raise ValueError("protocol: invalid Windows caption catalogue")
         native_names = result.get("nativeProcessNames")
         if native_names is not None:
-            named = {row["application"] for row in native_names}
+            bound = [row["application"] for row in native_names if row["application"] is not None]
+            if len(bound) < len(native_names) and not result["stopReasons"]:
+                raise ValueError("protocol: unretained Win32 processes require a directory gap")
+            named = set(bound)
             native_candidates = {
                 item["id"] for item in result["applications"] if item["isRunning"] and item.get("windows")
             }
             running_windows = result["platform"] == "windows" and result.get("scope") == "runningWindows"
-            if not running_windows or len(native_names) != len(named) or not named.issubset(native_candidates):
+            if not running_windows or len(bound) != len(named) or not named.issubset(native_candidates):
                 raise ValueError("protocol: invalid Win32 process name catalogue")
         for item in result["applications"]:
             keys = item.get("matchKeys", [])

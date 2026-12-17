@@ -1,0 +1,232 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+using System;
+using System.Collections.Generic;
+using System.Threading;
+
+namespace ComputerUse.Windows
+{
+    // A reservation is read-only. The caller marks the first possible
+    // dispatch immediately before sending the separate press command.
+    internal sealed class DirectedInputClient
+    {
+        readonly Func<Dictionary<string, object>, Request, object> call;
+        readonly string id = Guid.NewGuid().ToString("N");
+        readonly Window root, receiver;
+        readonly string surface;
+        bool reserved, document;
+        PointerDelivery delivery;
+        DirectedInputPeer inputOwner, driver;
+        EventWaitHandle handoff;
+        internal bool TakenOver { get { return handoff != null && handoff.WaitOne(0); } }
+        internal static string SignalName(string id)
+        {
+            return @"Local\ComputerUse.DragHandoff." + Guid.ParseExact(id, "N").ToString("N");
+        }
+        void Finish()
+        {
+            reserved = false;
+            if (inputOwner != null) { inputOwner.Dispose(); inputOwner = null; }
+            if (driver != null) { driver.Dispose(); driver = null; }
+            if (handoff != null)
+            {
+                handoff.Dispose();
+                handoff = null;
+            }
+        }
+        internal string HandoffEffect { get; private set; }
+        internal string EntryEffect { get; private set; }
+
+        internal DirectedInputClient(Func<Dictionary<string, object>, Request, object> call, string surface,
+                                     Window root, Window receiver)
+        {
+            this.call = call;
+            this.surface = surface;
+            this.root = root;
+            this.receiver = receiver;
+        }
+
+        internal static object Identity(Window window)
+        {
+            window.Validate();
+            return Wire.Obj("handle", window.Handle.ToInt64().ToString(), "pid", (long)window.Pid,
+                            "started", window.Started.ToString());
+        }
+
+        Dictionary<string, object> Open(string kind, int duration)
+        {
+            return Wire.Obj("op", "reserve", "kind", kind, "root", Identity(root), "source", Identity(receiver),
+                            "expires", NativeDragSession.Uptime + duration);
+        }
+
+        object Post(Dictionary<string, object> command, int timeout, Request request)
+        {
+            command["id"] = id;
+            var envelope = Wire.Obj("command", command, "timeout", timeout);
+            // Only the request-scoped UIA proxy needs the parent checkpoint
+            // key. Held drags are already in the stable driver.
+            if (surface != null && Equals(command["op"], "reserve")) envelope["surface"] = surface;
+            return call(envelope, request ?? new Request(CancellationToken.None, 1000));
+        }
+
+        void ReservePointer(Dictionary<string, object> command, Request request, PointerDelivery use)
+        {
+            var response = Post(command, 500, request);
+            reserved = true;
+            delivery = use;
+            // Only a drag can request an input handoff surface. It may
+            // rely on capture established by the application during DOWN.
+            var plan = response is bool ? null : Wire.Object(response);
+            use.QueuedButtons = plan != null && Wire.Bool(plan, "queuedButtons");
+            bool prepare = plan == null ? (bool)response : Wire.Bool(plan, "entry");
+            bool show = plan != null && Wire.Bool(plan, "handoff");
+            if (!prepare && !show) return;
+            request.Check();
+            var journal = request.ClickPreparation;
+            var entry = !prepare || journal == null ? null : journal.Preparing("localMouseEntry");
+            // Capture and a client MOVE can change hover state. Preserve
+            // this even if the caller never gets as far as the first DOWN.
+            if (show) HandoffEffect = "possible";
+            if (prepare) EntryEffect = "possible";
+            request.Effect = true;
+            SendEvent(Wire.Obj("op", "prepare"), 500, request);
+            if (show) HandoffEffect = "invoked";
+            if (prepare) EntryEffect = "invoked";
+            if (entry != null)
+            {
+                entry.Dispatch = "dispatched";
+                entry.Observation = "confirmed";
+            }
+        }
+
+        internal void Mouse(uint press, NativePointerPoint point, Request request, PointerDelivery use, int heldMs = 0,
+                            bool single = true)
+        {
+            var command = Open(heldMs == 0 ? "click" : "drag", heldMs == 0 ? 4000 : heldMs + 2000);
+            command["press"] = (int)press; command["x"] = point.X; command["y"] = point.Y;
+            if (single && press == 0x201 && Environment.GetEnvironmentVariable("COMPUTER_USE_WINDOWS_QUEUED_POINTER") == "1")
+                command["queuedButtons"] = true;
+            // A brief entry and exit can fall entirely between driver
+            // samples. Retain the owner's handoff decision for this pair.
+            if (heldMs > 0)
+                handoff = new EventWaitHandle(false, EventResetMode.ManualReset, SignalName(id));
+            try { ReservePointer(command, request, use); }
+            finally { if (!reserved) Finish(); }
+        }
+        internal void Wheel(NativePointerPoint point, int delta, uint message, Request request, PointerDelivery use)
+        {
+            var command = Open("wheel", 4000);
+            if (message == 0x20e) command["horizontal"] = true;
+            command["delta"] = delta;
+            command["x"] = point.X;
+            command["y"] = point.Y;
+            ReservePointer(command, request, use);
+        }
+        internal void BeginMenu(Request request, Action entering)
+        {
+            Post(Open("menu", 60000), 500, request);
+            reserved = true;
+            bool changed = true;
+            try { changed = (bool)Post(Wire.Obj("op", "prepare"), 500, request); }
+            finally { if (changed) entering(); }
+        }
+
+        internal bool ReturnMenu(Request request)
+        {
+            if (!reserved) return false;
+            try { return (bool)Post(Wire.Obj("op", "returnMenu"), 500, request); }
+            finally { Finish(); }
+        }
+
+        internal bool MenuContains(NativeMenuItem item, Request request)
+        {
+            return reserved && (bool)Post(Wire.Obj("op", "menuContains", "site", item.Site.ToInt64().ToString(),
+                                                   "menu", item.Menu.ToInt64().ToString()), 500, request);
+        }
+
+        internal bool SelectMenu(NativeMenuItem item, Request request)
+        {
+            if (!reserved) throw new Failure("stale_target", "the menu owner has been released");
+            return (bool)Post(item.Command(), 500, request);
+        }
+
+        internal string ClipboardSession { get { CheckActivation(); return id; } }
+
+        internal void Activate(NativeWindowKey key, Request request, Action entering)
+        {
+            document = true;
+            int duration = (int)Math.Max(1, Math.Min(120000, request.Deadline - Wire.Now));
+            var command = key == null ? Open("documentText", duration) : KeyCommand(key, key.TemporaryPaste ? "documentPaste" : "documentKey");
+            var peers = Wire.Object(Post(command, 500, request));
+            reserved = true;
+            try
+            {
+                inputOwner = new DirectedInputPeer((int)Wire.Num(peers, "owner", 1, Int32.MaxValue, true));
+                driver = new DirectedInputPeer((int)Wire.Num(peers, "driver", 1, Int32.MaxValue, true));
+                CheckActivation();
+                entering();
+                Post(Wire.Obj("op", "prepare"), 500, request);
+            }
+            catch { Cancel(request); throw; }
+        }
+        internal void CheckActivation()
+        {
+            if (!reserved || inputOwner == null || driver == null || inputOwner.HasExited || driver.HasExited)
+                throw new Failure("execution_unknown", "the original document input owner exited; no more input sent");
+        }
+
+        Dictionary<string, object> KeyCommand(NativeWindowKey key, string kind)
+        {
+            var command = Open(kind, 4000);
+            command["code"] = (int)key.Code; command["data"] = key.Data; command["queued"] = key.Queued;
+            command["modifiers"] = key.Modifiers;
+            return command;
+        }
+        internal void Keyboard(NativeWindowKey key, Request request)
+        {
+            Post(KeyCommand(key, "key"), 500, request);
+            reserved = true;
+        }
+        void SendEvent(Dictionary<string, object> command, int timeout, Request request)
+        {
+            if (delivery == null) { Post(command, timeout, request); return; }
+            try
+            {
+                if (handoff != null) delivery.DragCommand((string)command["op"]);
+                var result = Post(command, timeout, request);
+                if (!Equals(result, true) && Wire.Bool(Wire.Object(result), "point")) delivery.MessagePoint(true);
+            }
+            catch (Exception error)
+            {
+                // A command can lose ownership after queuing the approach
+                // but before any addressed press. Do not count a press here.
+                var refused = error as DirectedNotSent;
+                if (refused == null || refused.PointPosted != false)
+                    delivery.MessagePoint(refused != null && refused.PointPosted == true);
+                throw;
+            }
+        }
+
+        internal void Press(int timeout, Request request)
+        {
+            root.Validate(); receiver.Validate();
+            SendEvent(Wire.Obj("op", "press"), timeout, request);
+        }
+        internal void Up(int timeout, Request request)
+        {
+            SendEvent(Wire.Obj("op", "up"), timeout, request);
+            if (!document) reserved = false;
+        }
+        internal void Continue(NativePointerPoint point, bool up, Request request)
+        {
+            SendEvent(Wire.Obj("op", up ? "up" : "move", "x", point.X, "y", point.Y), up ? 500 : 100, request);
+            if (up) Finish();
+        }
+        internal bool Cancel(Request request)
+        {
+            if (!reserved) return true;
+            try { return Equals(Post(Wire.Obj("op", "cancel"), 500, request), true); }
+            finally { Finish(); }
+        }
+    }
+}

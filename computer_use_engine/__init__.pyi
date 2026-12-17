@@ -15,6 +15,7 @@ __all__ = [
     "ActionImpact",
     "ActualInputImpact",
     "InputAttempt",
+    "InputProgress",
     "InputEffect",
     "PreparationImpact",
     "App",
@@ -200,7 +201,9 @@ class App:
         window: int | None = None, force_pointer: bool = False,
     ) -> ActionResult: ...
     def scroll(self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None) -> ActionResult: ...
-    def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    def drag(
+        self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
+    ) -> ActionResult: ...
     # 驱动支持时定向持按；不回退全局输入，不改变系统全局按钮状态。
     def begin_drag(
         self, start: Point | Element | Target, *, window: int | None = None, timeout: float = 30,
@@ -313,11 +316,23 @@ class ActualInputImpact:
     coverage: Literal["complete", "partial"]
     effects: tuple[InputEffect, ...]
     foreground_changed: Literal["yes", "no", "unknown"]
+    desktop_changes: Mapping[str, Literal["yes", "no", "unknown"]] | None
     clipboard_restoration: Literal["notUsed", "restored", "ownershipLost", "failed", "unknown"]
     foreground_restoration: Literal[
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+
+class InputProgress:
+    unit: Literal["utf16", "keyEvent", "command"]
+    planned: int
+    accepted_at_least: int
+    confirmed_at_least: int
+    more_may_have_run: bool
+    stop_reason: Literal[
+        "userTakeover", "recipientChanged", "cancelled", "deadline", "transport", "observation", "unavailable", "cleanup"
+    ] | None
+    held: tuple[Literal["key"], ...]
 
 class InputAttempt:
     route: str
@@ -329,6 +344,8 @@ class InputAttempt:
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
+    mechanism_family: Literal["virtualRuntime", "documentCommand"] | None
+    input_progress: InputProgress | None
 
 class ActionImpact:
     global_input_allowed: bool

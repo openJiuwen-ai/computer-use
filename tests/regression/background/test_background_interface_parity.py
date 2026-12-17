@@ -99,6 +99,7 @@ def test_runtime_return_fields_and_literals_match_public_types(stub):
         "InputEffect",
         "ActualInputImpact",
         "InputAttempt",
+        "InputProgress",
         "ActionImpact",
         "ObservationError",
         "TextPage",

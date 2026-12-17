@@ -14,7 +14,7 @@ namespace ComputerUse.Windows
             if (plan.Evidence == NativeObjectEvidenceRequirement.ValueReplacement)
             {
                 var value = provider as INativeValueReplacementObjectProvider;
-                if (plan.Unit != "native_text_edit" || plan.Contract.SelectionInsert != null || value == null)
+                if (plan.Unit != "native_value_replace" || plan.Contract.SelectionInsert != null || value == null)
                     throw new Failure("invalid_request", "the whole-value query belongs only to its selected replacement unit");
                 return value.ReadValueReplacement(plan.Target, plan.Contract.Within, r);
             }
@@ -22,19 +22,13 @@ namespace ComputerUse.Windows
             if (plan.Evidence == NativeObjectEvidenceRequirement.ExactAction && exact != null &&
                 !plan.Contract.FixedClickChoice && !plan.Contract.RequireCollapsedExpansion)
             {
-                var exactState = exact.ReadAction(plan.Target, plan.Contract.Within, plan.Contract.Action, r);
-                if (plan.Contract.ClickTargetCondition != null)
-                    plan.Contract.ClickTargetCondition.Require(r);
-                return exactState;
+                return exact.ReadAction(plan.Target, plan.Contract.Within, plan.Contract.Action, r);
             }
             if (!plan.Contract.RequireCollapsedExpansion)
             {
                 var click = plan.Contract.Click == null ? null : provider as INativeClickObjectProvider;
-                var ordinary = click == null ? provider.Read(plan.Target, plan.Contract.Within, r)
+                return click == null ? provider.Read(plan.Target, plan.Contract.Within, r)
                                              : click.ReadClick(plan.Target, plan.Contract.Within, r);
-                if (plan.Contract.ClickTargetCondition != null)
-                    plan.Contract.ClickTargetCondition.Require(r);
-                return ordinary;
             }
             if (plan.Unit != "native_action" || plan.Contract.Action != "ExpandCollapse.Expand")
                 throw new Failure("invalid_request",
@@ -42,10 +36,7 @@ namespace ComputerUse.Windows
             var expansion = provider as INativeExpansionObjectProvider;
             if (expansion == null)
                 throw new Failure("input_unavailable", "the selected Expand condition cannot currently be confirmed");
-            var state = expansion.ReadExpansion(plan.Target, plan.Contract.Within, r);
-            if (plan.Contract.ClickTargetCondition != null)
-                plan.Contract.ClickTargetCondition.Require(r);
-            return state;
+            return expansion.ReadExpansion(plan.Target, plan.Contract.Within, r);
         }
         internal static void CheckState(NativeObjectState state, NativeInputContract contract,
                                         NativeObjectEvidenceRequirement evidence = NativeObjectEvidenceRequirement.SemanticSnapshot)
@@ -54,7 +45,7 @@ namespace ComputerUse.Windows
             {
                 if (state.SelectionReplacement != null)
                     throw new Failure("input_unavailable", "the target now requires a native selection replacement");
-                if (contract.Unit != "native_text_edit" || contract.SelectionInsert != null ||
+                if (contract.Unit != "native_value_replace" || contract.SelectionInsert != null ||
                     state.Enabled != true || state.Replaceable != true)
                     throw new Failure("input_unavailable", "the original ValuePattern is not confirmed enabled and writable");
                 return;
@@ -92,7 +83,7 @@ namespace ComputerUse.Windows
                 throw new Failure("input_unavailable", "the selected control's primary click action is no longer confirmed");
             if (contract.Unit == "native_action" &&
                     (!state.ActionsComplete || state.Actions.Count(x => x == contract.Action) != 1) ||
-                contract.Unit == "native_text_edit" && state.Replaceable != true)
+                contract.Unit == "native_value_replace" && state.Replaceable != true)
                 throw new Failure("input_unavailable", "the selected native capability is no longer available");
         }
     }

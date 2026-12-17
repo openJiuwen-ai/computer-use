@@ -67,13 +67,6 @@ namespace ComputerUse.Windows
             Check(r);
         }
 
-        public void Activate(NativeKeyboardState state, Request r)
-        {
-            throw new Failure(
-                "input_unavailable",
-                "desktop input follows the current foreground; choose its recipient with a desktop click or shortcut");
-        }
-
         public void Focus(NativeKeyboardState state, Request r)
         {
             throw new Failure("invalid_request", "desktop input has no addressed element to focus");

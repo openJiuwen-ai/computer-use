@@ -45,18 +45,18 @@ def uses_global_primitive(port, request):
             "The current desktop driver does not support held drags. Update the driver or use a supported desktop.",
             "unsupported_operation", "Computer",
         )
-    if port.platform == "windows" and kind == "click":
-        point, = request.points
-        # The Windows window-bound SendInput route can expose and recheck the original receiver.
-        # pylint: disable-next=protected-access
-        if not isinstance(point, tuple) and not point._binding.is_desktop:
-            return False
     if "nativeGlobalInputIntentsV1" in port.capabilities:
         if f"nativeGlobalInput:{kind}" not in port.capabilities:
             raise local_failure(
                 f"The current desktop does not support global {kind}.", "unsupported_operation", "Computer"
             )
         return True
+    if port.platform == "windows" and kind == "click" and not isinstance(request.points[0], tuple):
+        binding, _ = point_locator(request.points[0])
+        if binding.surface is not None:
+            raise local_failure(
+                "Update the Windows driver to click a window target in the foreground.", "unsupported_operation", "Computer"
+            )
     # These are the raw operations supported by drivers predating per-intent negotiation.
     return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
 
@@ -68,10 +68,10 @@ async def global_parameters(port, request, remaining):
             points.append(target)
             continue
         binding, point = point_locator(target)
-        if port.platform == "macos" and request.intent.kind == "click" and binding.surface is not None:
+        if port.platform in ("macos", "windows") and request.intent.kind == "click" and binding.surface is not None:
             if "nativeGlobalWindowClickV1" not in port.capabilities:
                 raise local_failure(
-                    "Update the macOS driver to click a window target in the foreground.",
+                    "Update the desktop driver to click a window target in the foreground.",
                     "unsupported_operation",
                     "Computer",
                 )
@@ -122,6 +122,8 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
                 "dispatch": dispatch,
                 "cleanup": step.cleanup.value if step is not None else "unknown",
                 "actual": actual,
+                "mechanism_family": None,
+                "input_progress": None,
             },
         )
         if entered

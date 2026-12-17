@@ -7,6 +7,9 @@ namespace ComputerUse.Windows
     internal interface INativeGlobalKeyboardAuthority
     {
         void RequireGlobalInput();
+        // No request/deadline argument: paired releases must survive cancellation
+        // and target destruction. Return the native accepted-event count.
+        int Send(NativeKeyEvent[] events);
     }
 
     internal static class NativeGlobalInput

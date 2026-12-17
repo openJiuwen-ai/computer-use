@@ -47,6 +47,38 @@ def member_target(instance: InstanceState, item: SurfaceInfo) -> Binding:
     return Binding(instance.directory["session"], item["instance"], item["window"], item["surface"], item["node"])
 
 
+def coalesce_menu_matches(instance: InstanceState, matched, targets) -> None:
+    """Keep the working-window binding for an exact, separately queried UIA popup."""
+    if not any(snapshot.get("lookup_menu_nodes") for snapshot in matched.values()):
+        return
+    if not instance.directory or instance.directory.get("platform") != "windows":
+        return
+    live = {
+        target.root_window
+        for target in targets
+        if target is not None and target.node is not None and target.root_window in instance.members
+        and target == member_target(instance, instance.members[target.root_window])
+    }
+    by_window = {s["binding"].root_window: s for s in matched.values()}
+    for key, snapshot in tuple(matched.items()):
+        window = snapshot["binding"].root_window
+        if window not in live:
+            continue
+        item = instance.members[window]
+        content = item.get("content") or {}
+        host = content.get("host")
+        if host not in live or host not in by_window or host == window:
+            continue
+        # Require two successful paths through the two identities of
+        # this menu. Equal labels, bounds and owner HWNDs are insufficient.
+        if (
+            content.get("kind") == "menu" and content.get("evidence") == "UIA.ControlType.Menu"
+            and item["node"] in snapshot.get("lookup_menu_nodes", ())
+            and content.get("hostNode") in by_window[host].get("lookup_menu_nodes", ())
+        ):
+            del matched[key]
+
+
 def validate_session(controller: SessionController, ui: UIHandle) -> None:
     """Validate application session and this Window, never another display primary."""
     if controller.port.calls.retired:

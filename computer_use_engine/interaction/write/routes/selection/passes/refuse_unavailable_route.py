@@ -27,12 +27,11 @@ def refuse_unavailable_route(options: RouteOptions) -> NoReturn:
         stage_admission(primitive).available
         and global_input_denied(
             UnitCommand(primitive, facts.binding, intent, facts.actuator, receiver=facts.receiver),
-            request.policy,
-            facts.platform,
+            request,
         )
         for primitive in candidates
     ):
-        code, detail = global_input_failure(request.policy, facts.platform)
+        code, detail = global_input_failure(request)
         refuse(code, facts, detail)
     if any(
         stage_admission(primitive).preparation

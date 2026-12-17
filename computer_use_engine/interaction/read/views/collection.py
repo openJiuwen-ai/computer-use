@@ -156,6 +156,11 @@ class CollectionPlan:
         self.order = tuple(
             WindowIdentity.of(permitted[key]) for key in dict.fromkeys((*priority, *keys)) if key in permitted
         )
+        source_window = self.related.original_window if self.related is not None else None
+        source_live = (
+            source_window is not None and source_window.window in permitted
+            and WindowIdentity.of(permitted[source_window.window]) == source_window
+        )
         for identity in self.order:
             item = permitted[identity.window]
             root = item.get("node")
@@ -195,6 +200,15 @@ class CollectionPlan:
                 )
                 if needs_both:
                     requested = components("both")
+            # A newly attached dialog needs its own delivered query root.
+            # A visual-only directory may acquire that root during the existing
+            # recheck. Keep the pixels and request only the missing component.
+            if (
+                preserve_images and source_live and root is not None and identity.window in newly_seen
+                and not self.strict_window and not transient_content(item)
+                and interaction_contains(directory, identity.window, source_window.window)
+            ):
+                requested = components("both")
             if identity == self.menu_origin:
                 requested = requested | {"tree"} if identity.window in keys else frozenset({"tree"})
             self.requested[identity] = self.requested.get(identity, frozenset()) | requested

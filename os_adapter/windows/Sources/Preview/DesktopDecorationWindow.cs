@@ -12,25 +12,34 @@ using System.Windows.Forms;
 
 namespace ComputerUse.Windows
 {
-    // A disabled, nonactivating, click-through decoration. Only this HWND is
-    // excluded from discovery, never the driver's other windows or its PID.
+    // Nonactivating SDK windows. Pointer and banner are click-through.
+    // The visible, temporary drag handoff accepts only takeover requests.
+    // Only these HWNDs are excluded from application discovery.
     internal sealed class DesktopDecorationWindow : NativeWindow, IDisposable
     {
         internal const string PointerTitle = "ComputerUse.AgentPointer.v1";
         internal const string BannerTitle = "ComputerUse.ActivityBanner.v1";
+        internal const string HandoffTitle = "ComputerUse.DragHandoff.v1";
         const string Property = "ComputerUse.AgentPointer.decoration.v1";
         static readonly IntPtr magic = new IntPtr(0x435541);
         static readonly uint captureMessage = RegisterWindowMessage("ComputerUse.AgentPointer.capture.v1");
         static readonly string executable = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
         readonly Action captureReleased;
+        readonly Action<bool> handoff;
         readonly bool captureExcluded;
         int captures;
         bool visible;
         volatile bool stopped;
-        internal DesktopDecorationWindow(string title, Action captureReleased = null, bool excludeFromCapture = false)
+        internal DesktopDecorationWindow(string title, Action captureReleased = null, bool excludeFromCapture = false,
+                                         Action<bool> handoff = null)
         {
             this.captureReleased = captureReleased;
-            CreateHandle(new CreateParams { Caption = title, Style = unchecked((int)0x88000000), ExStyle = 0x080800a0, Width = 1, Height = 1 }); // POPUP|DISABLED; NOACTIVATE|LAYERED|TRANSPARENT|TOOLWINDOW
+            this.handoff = handoff;
+            CreateHandle(new CreateParams {
+                Caption = title, Width = 1, Height = 1,
+                Style = unchecked((int)(handoff == null ? 0x88000000 : 0x80000000)), // POPUP, optionally disabled
+                ExStyle = handoff == null ? 0x080800a0 : 0x08080080 // NOACTIVATE, LAYERED, TOOLWINDOW
+            });
             SetProp(Handle, Property, magic);
             captureExcluded = excludeFromCapture && SetWindowDisplayAffinity(Handle, 0x11); // WDA_EXCLUDEFROMCAPTURE.
         }
@@ -42,7 +51,7 @@ namespace ComputerUse.Windows
                 if (GetProp(handle, Property) != magic)
                     return false;
                 var title = Native.Title(handle);
-                if (title != PointerTitle && title != BannerTitle)
+                if (title != PointerTitle && title != BannerTitle && title != HandoffTitle)
                     return false;
                 using (var process = Process.GetProcessById((int)Native.PID(handle)))
                     return String.Equals(Path.GetFullPath(process.MainModule.FileName), executable, StringComparison.OrdinalIgnoreCase);
@@ -57,10 +66,10 @@ namespace ComputerUse.Windows
         {
             if ((uint)message.Msg == captureMessage)
             {
-                if (captureExcluded)
+                if (captureExcluded || handoff != null)
                 {
-                    // Keep the session banner visible while Windows omits it
-                    // from captures. Other decorations retain hide/restore.
+                    // The banner is excluded by Windows. A visible takeover
+                    // affordance must remain available throughout a read.
                     message.Result = new IntPtr(1);
                     return;
                 }
@@ -72,6 +81,23 @@ namespace ComputerUse.Windows
                     captureReleased();
                 message.Result = new IntPtr(1);
                 return;
+            }
+
+            if (handoff != null)
+            {
+                if (message.Msg == 0x84)
+                {
+                    message.Result = new IntPtr(1); // HTCLIENT
+                    return;
+                }
+                if (message.Msg == 0x21 || message.Msg >= 0x200 && message.Msg <= 0x20e)
+                {
+                    handoff(message.Msg != 0x200);
+                    // A press before the old capture is released belongs to
+                    // handoff only. It must never activate an abandoned button.
+                    message.Result = message.Msg == 0x21 ? new IntPtr(4) : IntPtr.Zero; // MA_NOACTIVATEANDEAT
+                    return;
+                }
             }
 
             if (message.Msg == 0x21)
@@ -100,6 +126,20 @@ namespace ComputerUse.Windows
             if (visible)
                 Native.ShowWindow(Handle, 0);
             visible = false;
+        }
+
+        internal bool PlaceHandoff(IntPtr target)
+        {
+            // Place and show together, immediately behind all applications
+            // covering this client. Never activate, raise or reposition them.
+            if (handoff == null || target == IntPtr.Zero || !Native.IsWindow(target)) return false;
+            IntPtr above = Native.GetWindow(target, 3);
+            if (above == Handle && visible) return true;
+            bool positioned = above == Handle;
+            if (!SetWindowPos(Handle, positioned ? IntPtr.Zero : above, 0, 0, 0, 0,
+                              positioned ? 0x257u : 0x253u)) return false;
+            visible = true;
+            return true;
         }
 
         internal bool Present(Bitmap bitmap, Point position, byte opacity, IntPtr target)
@@ -138,6 +178,7 @@ namespace ComputerUse.Windows
                     return false;
                 }
 
+                if (handoff != null) return PlaceHandoff(target);
                 if (target == IntPtr.Zero)
                     SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x13); // Desktop decoration, no activation.
                 else

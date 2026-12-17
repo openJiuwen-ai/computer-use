@@ -50,7 +50,7 @@ namespace ComputerUse.Windows
         }
 
         internal static NativePointerPoint Project(NativePointerCapture capture, NativeCapturedWindowFrame currentWindow,
-                                                   NativePointerPoint original)
+                                                   NativePointerPoint original, bool directed = false)
         {
             capture.RequireCapturedPoint(original);
             if (capture.Binding["surface"] == null)
@@ -61,7 +61,10 @@ namespace ComputerUse.Windows
             if (x < Int32.MinValue || x > Int32.MaxValue || y < Int32.MinValue || y > Int32.MaxValue)
                 throw new Failure("snapshot_expired", "translated window point exceeds physical screen coordinates");
             var translated = new NativePointerPoint((int)x, (int)y);
-            capture.RequirePoint(translated);
+            // A window capture can include valid client pixels beyond the monitor.
+            // Directed delivery resolves the point inside that HWND. Only the
+            // physical pointer needs a display at the translated position.
+            if (!directed) capture.RequirePoint(translated);
             return translated;
         }
     }

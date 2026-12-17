@@ -28,7 +28,7 @@ namespace ComputerUse.Windows
                 state.Enabled = null;
                 state.Actions = new string[0];
                 state.ActionsComplete = false;
-                state.ClickMetadataUnavailable = "The UIA action metadata query failed; only independently validated input candidates remain available.";
+                state.ActionUnavailable = "The UIA action metadata query failed; only independently validated input candidates remain available.";
             }
 
             r.Check();

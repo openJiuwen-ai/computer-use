@@ -31,7 +31,6 @@ namespace ComputerUse.Windows
         // NaturalActivation is an admitted inactive single-click route, not
         // evidence that Windows has activated the target.
         internal bool PhysicalReady, NaturalActivation;
-        internal NativeClickOcclusion Occlusion;
         // Read-only geometry for a candidate capture projection. Only the
         // selected execution freezes it; these facts grant no later authority.
         internal NativeCapturedWindowFrame CurrentWindowBounds;
@@ -104,8 +103,6 @@ namespace ComputerUse.Windows
         internal int Count, Amount;
         internal object DispatchRecipient;
         internal bool NaturalActivation;
-        internal Action<Request> CheckScrollViewport;
-        internal NativeClickOcclusion Occlusion;
         internal int PointCount { get { return CapturedFrame == null ? Points.Length : CapturedFrame.Count; } }
         internal NativePointerPoint Point(int index)
         {
@@ -271,6 +268,17 @@ namespace ComputerUse.Windows
         internal object Inspect(NativeWriteOperation operation, Dictionary<string, object> target, string[] within,
                                 Request r)
         {
+            if (target["surface"] != null)
+            {
+                Validate(operation.Intent, target);
+                return NativeWindowPoint.Inspect(provider as INativeWindowPointProvider, operation, target, within, r);
+            }
+            return InspectPhysical(operation, target, within, r);
+        }
+
+        internal object InspectPhysical(NativeWriteOperation operation, Dictionary<string, object> target, string[] within,
+                                        Request r)
+        {
             NativePointerPlan plan;
             NativePointerState state;
             if (ElementIntent(operation.Intent, target))
@@ -299,7 +307,6 @@ namespace ComputerUse.Windows
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "pointer_sequence",         Supported = true,
                 Target = new Dictionary<string, object>(target),  Within = (string[])within.Clone(), Pointer = plan
             };
-            plan.Occlusion = state.Occlusion;
             bool canPrepare =
                 !state.CaptureBlocked && !state.ForegroundReady && target["surface"] != null;
             if (operation.ClickV1)
@@ -690,7 +697,6 @@ namespace ComputerUse.Windows
                 while (!provider.CursorAt(point) && Wire.Now < until) r.Wait(5);
                 if (pace != null && provider.CursorAt(point)) pace(r);
             }
-            if (plan.CheckScrollViewport != null) plan.CheckScrollViewport(r);
             if (contract != null && !Guard(contract, 0, false, r).Ready)
                 throw new Failure("input_unavailable", "the original scroll target is no longer reachable");
             if (!provider.CursorAt(point))
@@ -710,9 +716,18 @@ namespace ComputerUse.Windows
             try
             {
                 if (!operation.Contracts.TryGetValue((string)command["primitiveId"], out contract) ||
-                    contract.Unit != "pointer_sequence" || contract.Pointer == null || !contract.Supported ||
+                    contract.Unit != "pointer_sequence" || !contract.Supported ||
                     !NativeWriteOperation.Same(target, contract.Target))
                     throw new Failure("stale_target", "the pointer contract expired or belongs to another image");
+                if (target["surface"] != null)
+                {
+                    if ((string)command["kind"] != "pointer_sequence" || (bool)command["foreground"] ||
+                        contract.WindowPoint == null || !Equals(operation.Intent["kind"], "scroll"))
+                        throw new Failure("invalid_request", "an object wheel requires its addressed contract");
+                    NativeWindowWheel.Execute(operation, contract, r, result);
+                    return result;
+                }
+                NativeGlobalInput.Require(r.GlobalInputAllowed);
                 bool preparing = (string)command["kind"] == "prepare_receiver";
                 if (!preparing && ((string)command["kind"] != "pointer_sequence" || (bool)command["foreground"]))
                     throw new Failure("invalid_request", "pointer dispatch cannot activate a window");
@@ -725,27 +740,8 @@ namespace ComputerUse.Windows
                         throw new Failure(
                             "input_unavailable",
                             "another native window owns mouse capture; no activation or requested click was sent");
-                    if (!state.Ready && !state.ForegroundReady && (bool)command["foreground"] &&
-                        target["surface"] != null)
-                    {
-                        provider.RequireIdle(r);
-                        state = Guard(contract, 0, false, r);
-                        if (state.CaptureBlocked)
-                            throw new Failure(
-                                "input_unavailable",
-                                "another native window acquired mouse capture; no activation or requested click was sent");
-                        if (!state.Ready && !state.ForegroundReady)
-                        {
-                            r.Check();
-                            preparation.Add("foreground");
-                            r.Effect = true;
-                            provider.Activate(state, r);
-                            double until = Math.Min(r.Deadline, Wire.Now + 400);
-                            while (!(state = Guard(contract, 0, false, r)).Ready && Wire.Now < until)
-                                r.Wait(20);
-                        }
-                    }
-
+                    // Explicit window clicks own activation in PrepareClick.
+                    // A desktop point only needs to remain reachable.
                     if (!state.Ready)
                         throw new Failure(
                             "input_unavailable",

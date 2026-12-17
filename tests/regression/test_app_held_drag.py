@@ -150,6 +150,15 @@ def test_app_gesture_cannot_observe_another_scope_before_moving(app_hold, scope)
     gesture.release()
 
 
+def test_normal_close_pairs_once_before_the_transport_closes(app_hold):
+    computer, controller, app = app_hold
+    app.begin_drag((10, 20), window=7)
+    computer.close()
+    computer.close()
+    assert [r.intent.kind for r in app_inputs(controller)] == ["drag_begin", "drag_end"]
+    assert all(not r.intent.global_input for r in app_inputs(controller))
+
+
 def test_retained_host_cleanup_releases_app_gesture_through_original_directed_dispatcher(app_hold):
     computer, controller, app = app_hold
     app.begin_drag((10, 20), window=7)
@@ -296,6 +305,18 @@ def test_other_platforms_without_directed_capability_fail_before_native_input(tm
         connection.run(AppDragInputPipeline(controller).arun(request))
     assert caught.value.code == "unsupported_operation" and caught.value.effect == "none"
     assert connection.requests == []
+
+
+def test_takeover_is_a_terminal_directed_drag_without_synthetic_mouse_up():
+    from uuid import uuid4
+
+    state = {"gestureId": str(uuid4()), "state": "released", "remainingMs": 0, "timeoutMs": 15000,
+             "endReason": "user_takeover", "position": {"x": 10, "y": 3}, "sampledAtUptimeMs": 1234,
+             "scope": "app", "releaseDispatch": "notDispatched"}
+    assert decode_drag_state(state) == state
+    for change in ({"state": "holding"}, {"scope": "global"}, {"releaseDispatch": "dispatched"}):
+        with pytest.raises(ValueError):
+            decode_drag_state({**state, **change})
 
 
 def test_native_drag_state_preserves_directed_scope_and_undelivered_release():

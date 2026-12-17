@@ -69,6 +69,10 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 ),
                 cleanup=receipt.cleanup.value if receipt is not None else "unknown",
                 actual=actual,
+                mechanism_family=primitive.mechanism_family,
+                input_progress=asdict(receipt.input_progress)
+                if receipt is not None and receipt.input_progress is not None
+                else None,
             )
         )
     return dict(global_input_allowed=policy.allow_global_input, attempts=tuple(attempts))

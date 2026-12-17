@@ -84,6 +84,22 @@ def test_directory_warning_does_not_authorize_uncertain_windows_process_names(ch
     assert caught.value.code == "observation_incomplete"
 
 
+def test_unretained_process_can_only_disprove_a_name_match():
+    data = directory()
+    data["applications"][0]["identifier"] = "app.test.launch"
+    row = {"application": None, "name": "Restricted"}
+    data["nativeProcessNames"].append(row)
+    assert decode_directory(data) == data
+    assert select_application(data, "windowsterminal")["id"] == "application:fixture"
+    with pytest.raises(ComputerUseError, match="partial"):
+        select_application(data, "app.test.launch", allow_catalogue_lookup=True)
+    row["name"] = "WINDOWSTERMINAL"
+    with pytest.raises(ComputerUseError, match="partial"):
+        select_application(data, "WindowsTerminal")
+    with pytest.raises(ValueError):
+        decode_directory({**data, "stopReasons": []})
+
+
 def test_non_windows_cannot_claim_primary_windows_process_name_evidence():
     value = directory(platform="macos")
     with pytest.raises(ComputerUseError) as caught:

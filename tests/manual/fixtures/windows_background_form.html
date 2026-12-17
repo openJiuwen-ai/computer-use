@@ -1,0 +1,248 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local background form</title>
+<style>
+body {margin: 44px; font: 18px sans-serif}
+input, button {display: block; margin: 12px; width: 330px; height: 44px; font: inherit}
+#search {background: rgb(30, 144, 255)}
+#inner {overflow: auto; width: 340px; height: 145px; background: rgb(255, 69, 0)}
+#content {height: 1700px}
+</style>
+<form>
+  <input id="other" aria-label="Untouched" value="neighbor" autofocus>
+  <input id="search" aria-label="Search field" autocomplete="off">
+  <button type="submit">Submit query</button>
+</form>
+<div id="inner" aria-label="Inner list" role="region"><div id="content">Scrollable area</div></div>
+<script>
+const token = location.hash.slice(1)
+const selectionChange = ["?redirect-replace", "?shrink-replace"].includes(location.search)
+const replacing = selectionChange || ["?rich-replace", "?aria-replace", "?form-replace"].includes(location.search)
+const rich = [
+  "?rich", "?rich-switch", "?rich-click", "?rich-replace", "?aria-replace", "?redirect-replace"
+].includes(location.search)
+if (rich) {
+  const field = document.createElement("div")
+  field.id = "search"
+  field.contentEditable = true
+  if (location.search === "?aria-replace") field.setAttribute("role", "textbox")
+  field.setAttribute("aria-label", "Search field")
+  field.style = "width:330px; min-height:44px; margin:12px"
+  document.querySelector("#search").replaceWith(field)
+  field.insertAdjacentHTML("afterend", '<div tabindex="0" aria-label="Plain group">No editor</div>')
+}
+const search = document.querySelector("#search")
+const other = document.querySelector("#other")
+const inner = document.querySelector("#inner")
+let submitted = 0, changes = 0, lastText = '', trusted = 0, downs = 0, ups = 0
+let replaced = 0, deleted = 0, badSelection = 0
+if (replacing) {
+  if (rich) search.textContent = "original"
+  else search.value = "original"
+  const text = () => rich ? search.textContent : search.value
+  const selection = () => rich ? getSelection().toString() : text().slice(search.selectionStart, search.selectionEnd)
+  if (selectionChange) {
+    document.addEventListener("selectionchange", () => {
+      if (document.activeElement !== search || selection() !== "original" || badSelection) return
+      // The provider can already report all eight characters selected
+      // while this handler is still deciding where the next key goes.
+      const until = performance.now() + 360
+      while (performance.now() < until) {}
+      if (rich) other.focus()
+      else search.setSelectionRange(2, 6)
+      badSelection++
+      publish()
+    })
+  }
+  search.addEventListener("beforeinput", event => {
+    const first = !replaced && !deleted
+    const clear = event.inputType === "deleteContentForward"
+    if ((first || clear) && text() && selection() !== text()) badSelection++
+    if (clear) deleted++
+    else replaced++
+    if (!event.isTrusted || !document.hasFocus()) editsOutside++
+  })
+  search.addEventListener("keydown", event => { if (event.isTrusted && event.key === "Delete") downs++ })
+  search.addEventListener("keyup", event => { if (event.isTrusted && event.key === "Delete") ups++ })
+  window.addEventListener("blur", publish)
+}
+const keys = ["?keys", "?progress"].includes(location.search)
+const progress = location.search === "?progress"
+let filtered = 0, pointerEvents = 0, pointerStart = null
+if (progress) {
+  search.addEventListener("beforeinput", event => {
+    if (event.data === "!") {
+      filtered++
+      event.preventDefault()
+    }
+  })
+  search.addEventListener("input", () => { if (pointerStart === null) pointerStart = pointerEvents })
+  for (const type of ["pointermove", "pointerdown", "pointerup", "mousemove", "wheel", "click"]) {
+    document.addEventListener(type, () => pointerEvents++, true)
+  }
+}
+// Keep the renderer busy inside the first input handler. The native
+// frame can acknowledge several more characters during this interval.
+function switchEditor() {
+  const end = performance.now() + (location.search === "?slow-switch" ? 2240 : 260)
+  while (performance.now() < end) {}
+  other.focus()
+}
+const pasting = location.search === "?paste" || location.search === "?paste-cancel"
+let pastes = 0, pasteInputs = 0
+if (pasting) {
+  search.addEventListener("keydown", event => {
+    if (event.ctrlKey && event.keyCode === 86 && pastes === 1) {
+      // The frame can reply well before the renderer reads CF_UNICODETEXT.
+      const until = performance.now() + 470
+      while (performance.now() < until) {}
+    }
+  })
+  search.addEventListener("paste", event => {
+    if (location.search === "?paste-cancel") event.preventDefault()
+    if (event.isTrusted && event.clipboardData.getData("text/plain") === "粘贴🐟") pastes++
+    if (!document.hasFocus()) editsOutside++
+  })
+  search.addEventListener("input", event => {
+    if (event.isTrusted && event.inputType === "insertFromPaste") pasteInputs++
+    if (!document.hasFocus()) editsOutside++
+  })
+  window.addEventListener("blur", publish)
+}
+let keyDown = [], keyUp = [], editsOutside = 0
+if (rich) {
+  search.addEventListener("click", event => { if (event.isTrusted) trusted++; publish() })
+  search.addEventListener("input", event => {
+    if (!event.isTrusted || !document.hasFocus()) editsOutside++
+    if (location.search === "?rich-switch") switchEditor()
+  })
+  window.addEventListener("blur", publish)
+}
+if (keys) {
+  for (const [name, events] of [["keydown", keyDown], ["keyup", keyUp]]) {
+    document.addEventListener(name, event => {
+      if (!event.isTrusted || !document.hasFocus()) editsOutside++
+      if (event.key !== "Control" && event.key !== "Shift") {
+        events.push([event.keyCode, +event.shiftKey + 2 * event.ctrlKey + 4 * event.altKey])
+      }
+      publish()
+    }, true)
+  }
+  search.addEventListener("input", () => { if (!document.hasFocus()) editsOutside++ })
+  document.addEventListener("selectionchange", publish)
+  window.addEventListener("blur", publish)
+}
+const cold = ["?cold", "?cold-image", "?cold-key"].includes(location.search)
+const detailed = cold || ["?hit", "?field", "?redirect", "?stale", "?switch", "?slow-switch", "?same"].includes(location.search)
+if (location.search === "?cold-key") search.focus()
+if (location.search === "?redirect") search.addEventListener("focus", () => other.focus())
+if (location.search === "?stale") other.addEventListener("focus", () => {if (trusted) search.focus()})
+if (location.search === "?switch") search.addEventListener("input", () => other.focus())
+if (location.search === "?slow-switch") search.addEventListener("input", switchEditor)
+if (location.search === "?same") search.addEventListener("focus", () => search.setAttribute("aria-label", "Untouched"))
+if (detailed) search.addEventListener("click", event => {
+  if (event.isTrusted) trusted++
+  publish()
+})
+if (detailed) {
+  search.addEventListener("keydown", event => { if (event.isTrusted && event.key === "Enter") downs++ })
+  search.addEventListener("keyup", event => { if (event.isTrusted && event.key === "Enter") ups++ })
+  window.addEventListener("blur", publish)
+  window.addEventListener("focus", publish)
+}
+// Give the browser a painted page before the foreground guard covers it.
+// No SDK query or browser accessibility switch is used to make it ready.
+let painted = !cold
+if (cold) requestAnimationFrame(() => requestAnimationFrame(() => {
+  painted = true
+  publish()
+}))
+function publish() {
+  if (!painted) return
+  if (replacing) {
+    const text = rich ? search.textContent : search.value
+    const next = token + "|" + JSON.stringify([
+      text === "original" ? 1 : text === "替换ok" ? 2 : text === "" ? 0 : 3, +(other.value === "neighbor"),
+      +document.hasFocus(), replaced, deleted, changes, downs, ups, badSelection, editsOutside
+    ]) + "|"
+    if (document.title !== next) document.title = next
+    return
+  }
+  if (pasting) {
+    const next = token + "|" + JSON.stringify([
+      pastes, pasteInputs, changes, +(search.value === "粘贴🐟".repeat(changes)),
+      +(other.value === "neighbor"), +(document.activeElement === search), +document.hasFocus(), editsOutside
+    ]) + "|"
+    if (document.title !== next) document.title = next
+    return
+  }
+  if (rich) {
+    const next = token + "|" + JSON.stringify([
+      +(document.activeElement === search), +(other.value === "neighbor"), +document.hasFocus(),
+      search.innerText.length, changes, editsOutside, +(search.innerText === "test搜索"), trusted
+    ]) + "|"
+    if (document.title !== next) document.title = next
+    return
+  }
+  if (keys) {
+    // The key test binds by exact caption before it covers this page. A
+    // focus transition during startup must not change that selector.
+    // Report the live state as soon as the first edit or key is observed.
+    if (!progress && !changes && !search.value && !keyDown.length && !keyUp.length && !editsOutside) {
+      const ready = token + "|[]|"
+      if (document.title !== ready) document.title = ready
+      return
+    }
+    const next = token + "|" + JSON.stringify([
+      keyDown.length, keyUp.length, keyDown.at(-1), keyUp.at(-1), editsOutside,
+      search.value, search.selectionStart, search.selectionEnd, submitted,
+      +(other.value === "neighbor"), +document.hasFocus(), +(document.activeElement === search),
+      ...(progress ? [filtered, pointerEvents - (pointerStart ?? pointerEvents)] : [])
+    ]) + "|"
+    if (document.title !== next) document.title = next
+    return
+  }
+  if (detailed) {
+    const next = token + "|" + JSON.stringify([
+      trusted, +(document.activeElement === search), +(other.value === "neighbor"),
+      +document.hasFocus(), search.value.length, changes, +(search.value === "test搜索"),
+      submitted, +(lastText === "test搜索"), downs, ups
+    ]) + "|"
+    if (document.title !== next) document.title = next
+    return
+  }
+  if (!inner.scrollTop && !changes && !submitted && document.activeElement !== search) {
+    if (document.title !== token + "|ready|") document.title = token + "|ready|"
+    return
+  }
+  // Window managers may elide long titles. Encode exact comparisons in
+  // the fixture itself, including a third state for unexpected contents.
+  const value = s => s === "" ? 0 : s === "test搜索" ? 1 : s === "test42" ? 2 : 3
+  const next = token + "|" + JSON.stringify([
+    submitted, changes, value(search.value), +(other.value === "neighbor"),
+    ["other", "search"].indexOf(document.activeElement.id),
+    Math.round(inner.scrollTop), Math.round(window.scrollY), value(lastText)
+  ]) + "|"
+  if (document.title !== next) document.title = next
+}
+document.querySelector("form").addEventListener("submit", event => {
+  event.preventDefault()
+  submitted += 1
+  lastText = search.value
+  publish()
+  if (location.search === "?repeat") {
+    setTimeout(() => {
+      search.value = ""
+      other.focus()
+      inner.scrollTop = 0
+      publish()
+    }, 400)
+  }
+})
+search.addEventListener("input", () => {changes += 1; publish()})
+document.addEventListener("focusin", publish)
+inner.addEventListener("scroll", publish)
+window.addEventListener("scroll", publish)
+setInterval(publish, 100)
+publish()
+</script>

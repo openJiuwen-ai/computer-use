@@ -60,6 +60,7 @@ def test_windows_container_text_uses_the_pinned_receivers_own_contract(kind, sta
                      platform="windows", input=InputContext(current_receiver=proof))
     primitive = Primitive("text", unit, Channel.KEYBOARD, Knowledge.YES if state == "ready" else Knowledge.NO,
                           readiness=Knowledge.YES if state == "ready" else Knowledge.NO,
+                          global_input=Knowledge.NO,
                           text_route="focusedWritableRange" if state == "ready" else None)
     recipient = replace(original, binding=editor, primitives=(primitive,), native_role="ControlType.Text",
                         input=InputContext(focused_node="other" if state == "focus-moved" else editor.node,
@@ -204,11 +205,11 @@ def test_admission_uses_only_the_explicit_native_preparation_modes(background, o
 
 @pytest.mark.parametrize("offers_foreground", [False, True])
 @pytest.mark.parametrize("background_failed", [False, True])
-@pytest.mark.parametrize("platform", ["macos", "windows"])
-def test_background_preparation_cannot_authorize_macos_foreground(platform, offers_foreground, background_failed):
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+def test_background_edit_preparation_cannot_acquire_foreground_on_macos_or_windows(platform, offers_foreground, background_failed):
     unit = scenario(prepare=True)
     options = ("background", "foreground") if offers_foreground else ("background",)
-    primitive = replace(unit.command.primitive, preparation_options=options)
+    primitive = replace(unit.command.primitive, preparation_options=options, global_input=Knowledge.NO)
     facts = replace(unit.plan.resolved.target.facts, platform=platform, primitives=(primitive,))
     prepared = replace(unit.command, primitive=primitive)
     key = route_key(prepared)
@@ -216,7 +217,7 @@ def test_background_preparation_cannot_authorize_macos_foreground(platform, offe
     request = SelectionRequest(facts, unit.command.intent, HostPolicy(), attempts)
     eligible = eligible_unit_routes(CandidateSet(request, (primitive,)))
     selected = select_unit_route(eligible).selected
-    expected_foreground = platform == "windows" and background_failed and offers_foreground
+    expected_foreground = platform == "linux" and background_failed and offers_foreground
     assert selected == (replace(prepared, prepare=True, foreground=True) if expected_foreground else None)
 
 

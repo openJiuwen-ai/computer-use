@@ -15,8 +15,8 @@ For precise alignment before releasing, retain an App and read its window, then 
 App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
 The tool automatically presents the move, image and sampled native state even when the result
 is assigned to a variable. End the call so the model can inspect that image before deciding the
-next move or release. A known-endpoint App.drag/Computer.drag remains appropriate;
-App input never silently becomes global input.
+next move or release. A known-endpoint App.drag/Computer.drag remains appropriate.
+App.begin_drag keeps the held gesture window-directed.
 
 """ + EXPERIENCE_HINT + """
 
@@ -93,7 +93,8 @@ class Computer:
     def point(self, at: Point) -> Target: ...
 
     # For click/scroll, pass either at or target. An Element supplies its center.
-    # On macOS and Windows, clicking an App image point or Element brings its window forward as needed in the same call.
+    # On macOS and Windows, Computer.click on an App image point or Element brings its window forward
+    # as needed in the same call.
     # A desktop image point clicks what is on screen there. Use point() for screenshot pixels.
     # Current macOS, Windows and X11/XTEST drivers take bare tuples in native screen coordinates.
     def click(
@@ -177,7 +178,7 @@ class App:
     ) -> Observation: ...
 
     # Coordinates use the delivered App image. macOS menu clicks may invoke the item's Press action;
-    # force_pointer=True requests a window-directed mouse sequence on macOS.
+    # force_pointer=True requests a window-directed mouse sequence on macOS and Windows.
     def click(
         self, options: ClickOption | None = None, *, at: Point | Target,
         window: int | None = None, force_pointer: bool = False
@@ -186,8 +187,10 @@ class App:
         self, direction: Direction, *, at: Point | Target, pages: float = 1, window: int | None = None
     ) -> ActionResult: ...
     # Scoped drag endpoints must lie in the same captured member window.
-    # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
-    def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    # macOS and Windows accept Element and image endpoints in either order. Verify the widget moved.
+    def drag(
+        self, start: Point | Element | Target, end: Point | Element | Target, *, window: int | None = None,
+    ) -> ActionResult: ...
     # Capable macOS/Windows/X11 drivers: window-directed held input; never a global fallback.
     # Directed events do not change system-wide pressed-button state.
     def begin_drag(
@@ -332,17 +335,20 @@ Each window/page has its own accessibility coverage. Unknown or incomplete AX do
 not rule out image input, and a failed route does not rule out other methods.
 For "Blocked by: w", use window=w to address the blocking window.
 
-On macOS, App and Element use background input. For foreground mouse input, use
-computer.click(target=p) when the driver supports that point's route. If window-bound
-global clicking is reported unsupported, read the desktop and use computer.point for
-a visible location; do not reinterpret App pixels as native screen coordinates.
-Direct keyboard input goes to the current OS focus. The host controls whether global input is available.
-Windows/Linux ordinary object operations may use global input; App.begin_drag and its
-gesture operations remain window-directed and never fall back to global input.
-On Windows, ordinary clicks prefer eligible foreground mouse input when global input
-is allowed. The SDK can activate the target and scroll an offscreen element into view
-within the same call. Use the returned screenshot to continue; perform_action requests
-the specifically named native action instead of an ordinary click.
+On macOS and Windows, App and Element prefer background input. Object clicks, scrolling,
+typing, paste, keys and App drags never automatically switch to global input, including
+during preparation or cleanup. Check the receipt and observed state before deciding
+whether to explicitly call a Computer method. Do not replay possible or partial input.
+computer.click(target=p) accepts a retained element or App image point and may bring
+that window forward. If unsupported, use a visible desktop location.
+On Windows, App keyboard input uses the selected window's own receiver. An Element
+addresses its bound control. Some shortcuts need the system keyboard. Direct Computer
+keyboard input goes to the current OS focus. Windows App/Element paste temporarily
+publishes text and restores the clipboard only while it still owns the payload.
+Other applications can change focus themselves. Verify effects on the original target.
+Linux object operations may use global input. App.begin_drag and its gesture operations
+stay window-directed. The host controls whether global input is available. Use perform_action
+to request a specifically named native action.
 
 ## Output and continuation
 

@@ -53,6 +53,7 @@ namespace ComputerUse.Windows
         readonly NativeQueryPipeline queries;
         readonly NativeCapturePipeline captures;
         readonly NativeExecution writer;
+        readonly Func<Dictionary<string, object>, Func<bool>> observeOwner;
         readonly INativeHeldDrag heldDrag;
         readonly NativeApplicationLaunch launch;
         readonly INativeCaptureBackend capture;
@@ -100,13 +101,15 @@ namespace ComputerUse.Windows
             string session, INativeReadBackend reader, NativeExecution writer = null,
             INativeCaptureBackend capture = null,
             Action<string, Dictionary<string, object>, NativePointerPoint, bool, int, bool> displayPointer = null,
-            NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null)
+            NativeApplicationLaunch launch = null, INativeHeldDrag heldDrag = null,
+            Func<Dictionary<string, object>, Func<bool>> observeOwner = null)
         {
             this.session = session;
             this.heldDrag = heldDrag;
             binding = raw => NativeBinding.Resolve(raw, session);
             this.reader = reader;
             this.writer = writer;
+            this.observeOwner = observeOwner;
             this.launch = launch;
             this.capture = capture;
             this.displayPointer = displayPointer;
@@ -234,7 +237,7 @@ namespace ComputerUse.Windows
 
             if (method == "begin")
             {
-                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers");
+                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers,virtualInput");
                 string mode = Wire.Str(p, "mode");
                 var intent = Wire.Object(p["intent"]);
                 var target = NativeBinding.Resolve(p["target"], session, allowGlobal: true, allowInstallation: launch != null);
@@ -256,6 +259,14 @@ namespace ComputerUse.Windows
                 if (actionIntentOffers && (Wire.Str(p, "actionIntentOffers") != "v1" || !writable || installation ||
                     global || !(kind == "openMenu" || kind == "click" && clickVersion == "v3")))
                     throw new Failure("invalid_request", "action offers require an addressed menu or v3 click");
+                bool virtualInput = p.ContainsKey("virtualInput");
+                bool virtualKeyboard = virtualInput && NativeWriteOperation.KeyboardIntent(kind);
+                if (virtualInput && (Wire.Str(p, "virtualInput") != "v1" || !writable || installation || global ||
+                    target["surface"] == null || writer == null ||
+                    !virtualKeyboard && !NativeDragRequest.IsHeld(kind) &&
+                        !new[] { "click", "scroll", "drag", "paste", "openMenu" }.Contains(kind) ||
+                    !writer.Capabilities.Contains(virtualKeyboard ? "nativeVirtualInputV1" : "nativeDirectedInputV1")))
+                    throw new Failure("invalid_request", "virtual input requires an addressed window operation");
                 bool intentEvidence = p.ContainsKey("intentEvidence");
                 if (intentEvidence && (Wire.Str(p, "intentEvidence") != "v1" || !writable || installation || global ||
                     target["node"] == null || !new[] { "insert", "replace", "paste", "openMenu" }.Contains(kind)))
@@ -282,6 +293,11 @@ namespace ComputerUse.Windows
                 if (operation != null)
                     throw new Failure("busy", "another native operation is active");
                 r.Check();
+                // The keyboard capability negotiates text/key planning only.
+                // Observe ownership across every directed write, including
+                // the gap between point inspection and the first DOWN.
+                var sameOwner = writable && !global && !installation && observeOwner != null
+                    ? observeOwner(target) : null;
                 bool heldLease = writable && heldDrag != null && heldDrag.Admit(kind, parameters, global, r);
                 if (!installation && !heldLease)
                     NativeResourcePipeline.Acquire(writable, target, r, global ? null : reader,
@@ -292,7 +308,7 @@ namespace ComputerUse.Windows
                 deadline = r.Deadline;
                 highStep = 0;
                 write = writable ? new NativeWriteOperation(target, intent, clickV1, clickVersion == "v3",
-                                                            intentEvidence, actionIntentOffers) : null;
+                                                            intentEvidence, actionIntentOffers, virtualInput, sameOwner) : null;
                 if (write != null && !installation && displayPointer != null)
                 {
                     string displayOperation = operation;
@@ -303,6 +319,8 @@ namespace ComputerUse.Windows
 
                 var begun = Wire.Obj("operation", operation, "target", new Dictionary<string, object>(original),
                                      "remainingMs", Math.Max(0, (int)Math.Floor(deadline - Wire.Now)));
+                if (virtualInput)
+                    begun["virtualInput"] = "v1";
                 if (intentEvidence)
                     begun["intentEvidence"] = "v1";
                 if (actionIntentOffers)

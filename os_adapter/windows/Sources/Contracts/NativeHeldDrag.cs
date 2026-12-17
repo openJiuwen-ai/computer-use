@@ -23,8 +23,23 @@ namespace ComputerUse.Windows
     internal interface INativeAppDragEndpoints
     {
         Dictionary<string, object> Resolve(Dictionary<string, object> target,
-                                            Dictionary<string, object> parameters, Request request);
+                                            Dictionary<string, object> parameters, bool press, Request request);
     }
+    // Only directed pairs implement this. The owner polls between calls too,
+    // so a user need not wait for another RPC or the public gesture timeout.
+    internal interface INativeAppDragReservation : INativeAppInputOwner
+    {
+        string HandoffEffect { get; }
+        void Reserve(Request request, int duration);
+    }
+    internal interface INativeAppInputOwner
+    {
+        bool TakenOver { get; }
+        // A completed reservation can still leave the app's capture ownership
+        // unconfirmed. A lost cleanup reply is a separate failure.
+        bool CancelPair();
+    }
+
     internal interface INativeAppDragContext
     {
         NativePointerPoint Resume(Dictionary<string, object> endpoint, Request request);
@@ -33,7 +48,8 @@ namespace ComputerUse.Windows
     // acknowledgement. It must not be treated like a pre-dispatch rejection.
     internal sealed class NativeAppDragUncertain : Failure
     {
-        internal NativeAppDragUncertain() : base("execution_unknown", "directed mouse message did not acknowledge within 100 ms") { }
+        internal NativeAppDragUncertain(string detail = "directed mouse delivery is unknown")
+            : base("execution_unknown", detail) { }
     }
     internal sealed class NativeAppDragPosition
     {
@@ -66,14 +82,15 @@ namespace ComputerUse.Windows
     internal sealed class NativeDragRequest
     {
         internal readonly string Id;
-        internal readonly int X, Y, Timeout;
+        internal readonly int X, Y, EndX, EndY, Timeout;
         internal static bool IsHeld(string kind)
         {
             return kind == "drag_begin" || kind == "drag_move" || kind == "drag_end";
         }
         internal NativeDragRequest(string kind, Dictionary<string, object> parameters, bool permitsElement = false)
         {
-            string required = kind == "drag_begin" ? "gestureId,timeoutMs" : "gestureId";
+            string required = kind == "drag" ? "gestureId,timeoutMs,toX,toY"
+                              : kind == "drag_begin" ? "gestureId,timeoutMs" : "gestureId";
             bool point = kind != "drag_end";
             Wire.Keys(parameters, required + (point && !permitsElement ? ",x,y" : ""),
                       point && permitsElement ? "x,y" : "");
@@ -88,7 +105,12 @@ namespace ComputerUse.Windows
                 X = (int)Math.Floor(Wire.Num(parameters, "x", Int32.MinValue, Int32.MaxValue));
                 Y = (int)Math.Floor(Wire.Num(parameters, "y", Int32.MinValue, Int32.MaxValue));
             }
-            if (kind == "drag_begin")
+            if (kind == "drag")
+            {
+                EndX = (int)Wire.Num(parameters, "toX", Int32.MinValue, Int32.MaxValue, true);
+                EndY = (int)Wire.Num(parameters, "toY", Int32.MinValue, Int32.MaxValue, true);
+            }
+            if (kind == "drag_begin" || kind == "drag")
                 Timeout = (int)Wire.Num(parameters, "timeoutMs", 1000, 60000, true);
         }
     }

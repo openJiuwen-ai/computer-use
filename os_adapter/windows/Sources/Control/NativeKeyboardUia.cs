@@ -3,21 +3,17 @@
 using System;
 using UIA = NativeUIA;
 using System.Collections.Generic;
-using System.Linq;
-using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
 namespace ComputerUse.Windows
 {
-    internal sealed partial class NativeUiaKeyboard : INativeKeyboardProvider, INativeGlobalKeyboardAuthority,
+    internal sealed partial class NativeUiaKeyboard : INativeKeyboardProvider,
                                                       INativeKeyboardTextProvider,
-                                                      INativeKeyboardEditorPreparation,
                                                       INativeAppInsertProvider
     {
         readonly NativeReadStore store;
-        readonly bool globalInputAllowed;
+        readonly Func<Dictionary<string, object>, Request, object> pair;
         readonly NativeUiaBoundary boundary;
-        readonly NativePointer pointer;
         readonly INativeCharacterMessagePort characterMessages;
         sealed class Target
         {
@@ -26,13 +22,12 @@ namespace ComputerUse.Windows
             internal Dictionary<string, object> Binding;
             internal string[] Within;
         }
-        internal NativeUiaKeyboard(NativeReadStore store, NativePointer pointer = null,
-                                   INativeCharacterMessagePort characterMessages = null, bool allowGlobalInput = false)
+        internal NativeUiaKeyboard(NativeReadStore store,
+                                   INativeCharacterMessagePort characterMessages = null,
+                                   Func<Dictionary<string, object>, Request, object> pair = null)
         {
-
+            this.pair = pair;
             this.store = store;
-            globalInputAllowed = allowGlobalInput;
-            this.pointer = pointer;
             this.characterMessages = characterMessages ?? NativeCharacterWin32.Messages;
             boundary = new NativeUiaBoundary(store);
         }
@@ -185,7 +180,21 @@ namespace ComputerUse.Windows
             var nativeFocus = Native.Focus(handle);
             state.WindowRoute = state.Foreground && NativeKeyboardRoute.Contains(handle, inputOwner, nativeFocus,
                                                                                  node != null && state.Focused);
-            if (state.WindowRoute)
+            if (!text && !state.Foreground && receiver != null && inputOwner != IntPtr.Zero)
+            {
+                var local = NativeWindowKeyboardFocus.Resolve(handle);
+                if (inputOwner == local)
+                {
+                    var peer = UiaElement.FromHandle(inputOwner);
+                    state.LocalFocus = peer != null && NativeReadStore.Runtime(peer) == receiver.Runtime;
+                }
+                // The same local evidence that permits directed text also
+                // satisfies focus(). Do not call a provider's SetFocus to
+                // discover whether a shared host retained this editor.
+                if (!state.LocalFocus && (local == IntPtr.Zero || local == inputOwner))
+                    state.LocalFocus = NativeWindowLocalEditor.Find(store, inputOwner, receiver, r) != null;
+            }
+            if (state.WindowRoute || state.LocalFocus)
                 NativeInputAccess.RequireWindow(handle);
             r.Check();
             return state;
@@ -194,34 +203,10 @@ namespace ComputerUse.Windows
         public void RequireIdle(NativeKeyEvent[] events, Request r)
         {
             if (events.Length != 0)
-                NativeGlobalInput.Require(globalInputAllowed);
+                throw new Failure("invalid_request", "UIA preparation cannot request a desktop key sequence");
             r.Check();
             NativeDesktopState.RequireInput();
-            Native.Released();
-            foreach (ushort code in events.Where(e => !e.Up && !e.Unicode).Select(e => e.Code).Distinct())
-                if ((Native.GetAsyncKeyState(code) & 0x8000) != 0)
-                    throw new Failure("input_unavailable", "a requested key is already held; no input sent");
             r.Check();
-        }
-
-        public void Activate(NativeKeyboardState state, Request r)
-        {
-            var target = (Target)state.Native;
-            ValidateTarget(target, r);
-            RequireIdle(new NativeKeyEvent[0], r);
-            // This unit is reached only after Python and NativeKeyboard have
-            // authorized foreground preparation, before requested input. Use
-            // the existing bounded Win32/UIA window activation helper.
-            Native.Foreground(target.Window.Native, true, r, true, () => ValidateTarget(target, r));
-            try
-            {
-                ValidateTarget(target, r);
-            }
-            catch (NativeOwnedModalBlock block)
-            {
-                block.AfterActivation = ReferenceEquals(target.Window, block.Original);
-                throw;
-            }
         }
 
         public void Focus(NativeKeyboardState state, Request r)
@@ -235,7 +220,10 @@ namespace ComputerUse.Windows
             if (NativeUiaBoundary.Property(node.Element, AutomationElement.IsKeyboardFocusableProperty, r) as bool? != true)
                 throw new Failure("input_unavailable", "the original control no longer supports keyboard focus");
             RequireIdle(new NativeKeyEvent[0], r);
+            Native.Released();
             ValidateTarget(target, r);
+            if (state.Role == "ControlType.MenuItem" && NativeMenuBarHit.UsesDesktopKeys(target.Window.Native.Handle, node.Element, r))
+                throw new Failure("input_unavailable", "the system menu proxy may use desktop keys to request focus");
             // SetFocus providers can activate a window. Never call it to probe
             // an inactive window before foreground preparation is selected.
             if (Native.GetForegroundWindow() != target.Window.Native.Handle)
@@ -250,50 +238,6 @@ namespace ComputerUse.Windows
             {
                 Native.NoteVisualInput();
             }
-        }
-
-        public void RequireGlobalInput()
-        {
-            NativeGlobalInput.Require(globalInputAllowed);
-        }
-
-        public int Send(NativeKeyEvent[] events)
-        {
-            var inputs = events.Select(e => Native.Key(e.Code, e.Up, e.Unicode, e.Extended)).ToArray();
-            return (int)Native.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Native.INPUT)), globalInputAllowed);
-        }
-
-        public void PrepareEditor(NativeKeyboardState state, NativeWriteOperation operation, Request r,
-                                  List<string> preparation)
-        {
-            var target = (Target)state.Native;
-            if (pointer == null || target.Node == null || state.Role != "ControlType.ComboBox" ||
-                !state.SelectionPreparable)
-                throw new Failure("input_unavailable",
-                                  "the selected control has no supported internal-editor preparation");
-            ValidateTarget(target, r);
-            RequireIdle(new NativeKeyEvent[0], r);
-            if (Native.GetForegroundWindow() != target.Window.Native.Handle)
-                throw new Failure("input_unavailable",
-                                  "the selected window lost foreground before editor preparation; no click sent");
-            var click = new NativeWriteOperation(target.Binding, Wire.Obj("kind", "click", "parameters", Wire.Obj())) {
-                DisplayPointer = operation.DisplayPointer
-            };
-            click.Bind(target.Binding, target.Within);
-            var facts = Wire.Object(pointer.Inspect(click, target.Binding, target.Within, r));
-            var primitive = Wire.Object(Wire.Array(facts["primitives"])[0]);
-            preparation.Add("editorFocusClick");
-            var result =
-                Wire.Object(pointer.Execute(click,
-                                            Wire.Obj("kind", "pointer_sequence", "primitiveId", primitive["id"],
-                                                     "target", target.Binding, "foreground", false),
-                                            r));
-            if (click.Cleanup != "complete")
-                operation.Cleanup = click.Cleanup;
-            if (result["errorCode"] != null)
-                throw new Failure(click.Dispatched ? "execution_unknown" : (string)result["errorCode"],
-                                  "Internal-editor focus preparation: " + (string)result["detail"] +
-                                      " No text was sent.");
         }
     }
 }

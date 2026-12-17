@@ -100,9 +100,9 @@ async def test_exhausted_new_pair_preparation_keeps_ready_whole_value_route():
 
 @pytest.mark.anyio
 async def test_same_pair_keeps_background_then_foreground_before_another_pair_prepares():
-    cold = pair(0, FOCUS, platform="windows")
+    cold = pair(0, FOCUS, platform="linux")
     port = RecordingPort(
-        [cold, cold, pair(1, FOCUS, platform="windows"), pair(2, EDIT, platform="windows")],
+        [cold, cold, pair(1, FOCUS, platform="linux"), pair(2, EDIT, platform="linux")],
         [
             StepResult(
                 TARGET,

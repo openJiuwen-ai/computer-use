@@ -23,6 +23,7 @@ _executors = weakref.WeakSet()
 class ExecutionCancellation:
     def __init__(self):
         self.cancelled = threading.Event()
+        self.interrupted_input = None
         self._tasks = set()
         self._executors = set()
         self._cleanup = []
@@ -157,6 +158,13 @@ class SessionExecutor:
                 # Future.result() reports a generic cancellation. Preserve any
                 # progress the coroutine attached before marking itself cancelled.
                 cancellation_error = error
+                interrupted = getattr(error, "input_failure", None)
+                if interrupted is not None and cancellation is not None and cancellation.cancelled.is_set():
+                    # The host's trace may replace the exception as the script
+                    # unwinds. Keep only this execution's receipt, no traceback.
+                    interrupted.impact = getattr(error, "impact", None)
+                    interrupted.scope_cleanup = getattr(error, "scope_cleanup", None)
+                    cancellation.interrupted_input = interrupted
                 raise
             finally:
                 self._tasks.discard(task)
@@ -386,7 +394,11 @@ class SessionExecutor:
 
         async def release():
             async with self._resource_cleanup:
-                if self._external:
+                # A deliberate close ends an App gesture through its original
+                # directed route. EOF alone also covers a dead client and must
+                # allow the driver to cancel without committing a stray click.
+                held = self._held_drags.get(id(controller))
+                if self._external or (held is not None and held[4] is not None):
                     try:
                         await self._release_held_drag(controller)
                     except (Exception, asyncio.CancelledError) as release_error:

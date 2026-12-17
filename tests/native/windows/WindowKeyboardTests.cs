@@ -1,0 +1,662 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Threading;
+
+namespace ComputerUse.Windows
+{
+    internal sealed class WindowKeyboardTests : INativeWindowKeyboardReceiver, INativeWindowKeyboardProvider, INativeWindowShortcut, INativeWindowTextContinuation, INativeWindowActivation, INativeWindowRangeReplacement
+    {
+        readonly List<uint> messages = new List<uint>();
+        readonly List<int> values = new List<int>();
+        uint failOn;
+        bool available = true;
+        bool fullSelection = true, rich, transfer, selectionCommands;
+        int[] progress;
+        int revokeAfter = -1;
+        int handoffDuringChecks = -1;
+        bool changedOwner;
+        int probeAfter = -1;
+        bool silent;
+        CancellationTokenSource cancel;
+        KeyboardSession session;
+        int changeDocumentAfter = -1;
+        int tabs, selectedTab;
+        int switchDuringValidation = -1;
+        bool switched;
+        bool inspected;
+        bool slowFirstUnit;
+        internal static void Run()
+        {
+            ActivationLifetime();
+            RangeReplacement();
+            var probe = new WindowKeyboardTests();
+            probe.LocalReceiver();
+            ReinspectDocument();
+            SharedDocument();
+            ColdDocument();
+            LateHandoff();
+            probe.Dispatch("replace", "A\U0001F600");
+            probe.Expect(0xb1, 0x102, 0x102, 0x102);
+            Check(probe.values.SequenceEqual(new[] { 0, 65, 0xd83d, 0xde00 }));
+            probe.Dispatch("replace", "");
+            probe.Expect(0xb1, 0x303);
+            probe.fullSelection = false;
+            probe.Dispatch("replace", "other");
+            probe.Expect(0xb1);
+            probe.fullSelection = true;
+            probe.Dispatch("key", "BackSpace");
+            probe.Expect(0x100, 0x102, 0x101);
+            probe.Dispatch("key", "ctrl+a");
+            probe.Expect(0x102);
+            Check(probe.values.Single() == 1);
+            probe.Dispatch("key", "ctrl+z");
+            probe.Expect(0x102);
+            Check(probe.values.Single() == 26);
+            probe.rich = true;
+            probe.Dispatch("key", "ctrl+z");
+            probe.Expect(0x304);
+            probe.Dispatch("key", "ctrl+y");
+            probe.Expect(0x454);
+            probe.rich = false;
+            probe.selectionCommands = true;
+            // An exact editor can consume character navigation even when
+            // it has no active queue. Plain movement must not extend.
+            var move = probe.Dispatch("key", "Left");
+            AssertProgress(move, "command", 1, 1, false, null);
+            probe.Expect(2304);
+            probe.Dispatch("key", "Right");
+            probe.Expect(2306);
+            // Home/End need the same neutral modifiers as Left/Right,
+            // without inventing a host-specific scalar edit command.
+            foreach (string name in new[] { "Home", "End" })
+            {
+                var edge = EditorChord.From(NativeKeys.Chord(name));
+                Check(edge != null && edge.Plain && ScintillaInput.Resolve(edge, _ => 0u) == null);
+            }
+            foreach (string name in new[] { "Up", "Down", "Page_Up", "Page_Down" })
+            {
+                var plain = EditorChord.From(NativeKeys.Chord(name));
+                Check(plain != null && plain.Plain && plain.Navigation);
+                var extend = EditorChord.From(NativeKeys.Chord("shift+" + name));
+                Check(extend != null && extend.Modifiers(false) == 1);
+                Check(ScintillaInput.Resolve(extend, _ => 0u) == null);
+            }
+            Check(EditorChord.From(NativeKeys.Chord("Tab")) == null);
+            var directed = probe.Dispatch("key", "shift+Left");
+            AssertProgress(directed, "command", 1, 1, false, null);
+            probe.Expect(2305);
+            probe.Dispatch("key", "ctrl+shift+Home");
+            probe.Expect(2317);
+            // Stock hosts bind this chord both to word-end and to the
+            // following word start. The editor class cannot disambiguate.
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("shift+ctrl+Right")),
+                                         m => m == 2570 ? 1u : 0u) == null);
+            probe.Dispatch("key", "ctrl+Right");
+            probe.Expect(2310);
+            probe.Dispatch("key", "shift+ctrl+Left");
+            probe.Expect(2309);
+            probe.Dispatch("key", "alt+Tab");
+            probe.Expect();
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+a")), _ => 0u) == null);
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+a")), _ => 2u) == null);
+            Check(ScintillaInput.Resolve(EditorChord.From(NativeKeys.Chord("ctrl+z")), m => m == 2570 ? 1u : 0u) == null);
+            Check(EditorChord.From(NativeKeys.Chord("ctrl+alt+Right")) == null);
+            foreach (var action in new[] { "ctrl+a", "ctrl+z", "ctrl+y", "ctrl+v" })
+            {
+                var doc = EditorChord.From(NativeKeys.Chord(action));
+                Check(doc.Modifiers(true) == 2 && doc.Modifiers(false) == 0);
+            }
+            foreach (var text in new[] { "shift+space", "shift+x", "shift+1", "shift+/" })
+            {
+                var chord = EditorChord.From(NativeKeys.Chord(text));
+                Check(chord != null && !chord.Navigation && chord.Modifiers(false) == 1 && chord.Modifiers(true) == 1);
+                Check(chord.Printable && ScintillaInput.Resolve(chord, _ => 0u) == null);
+            }
+            foreach (var unsupported in new[] { "ctrl+c", "ctrl+shift+v", "ctrl+shift+a", "shift+F2", "ctrl+w" })
+                Check(EditorChord.From(NativeKeys.Chord(unsupported)).Modifiers(true) == 0);
+            Check(EditorChord.From(NativeKeys.Chord("shift+ctrl+Right")).Modifiers(true) == 3);
+            // Association can copy generic and left/right modifier bits
+            // from the covering thread. Preserve every toggle, CapsLock,
+            // the mouse, unrelated keys and the primary key.
+            for (int mask = 0; mask <= 3; mask++)
+            {
+                var table = Enumerable.Repeat((byte)0x81, 256).ToArray();
+                Check(QueueModifiers.Project(table, mask));
+                Check(!QueueModifiers.Project(table, mask));
+                for (int code = 0; code < table.Length; code++)
+                {
+                    // A chord without a side uses the left key. A receiver
+                    // querying both sides must see the same modifier.
+                    bool down = code == 16 || code == 160 ? (mask & 1) != 0 :
+                                code == 17 || code == 162 ? (mask & 2) != 0 :
+                                code != 18 && code != 161 && code != 163 && code != 164 && code != 165;
+                    Check(table[code] == (down ? 0x81 : 1));
+                }
+            }
+            // The same editor HWND can switch buffers between inspection and
+            // execution or between two characters of the original request.
+            probe.changeDocumentAfter = 0;
+            probe.Dispatch("key", "shift+Left");
+            probe.Expect();
+            probe.Dispatch("insert", "UV");
+            probe.Expect();
+            probe.changeDocumentAfter = 1;
+            var switched = probe.Dispatch("insert", "UV");
+            probe.Expect(0x102);
+            AssertProgress(switched, "utf16", 2, 1, false, "recipientChanged");
+            probe.changeDocumentAfter = 2;
+            var sameEditor = probe.Dispatch("insert", "UV");
+            AssertProgress(sameEditor, "utf16", 2, 2, false, null);
+            probe.changeDocumentAfter = -1;
+            // The native window and process checks can outlive the document
+            // originally bound to the view. Model a switch *inside* Send,
+            // before it can commit the first edit or the following unit.
+            probe.switchDuringValidation = 0;
+            probe.Dispatch("key", "shift+Left");
+            if (probe.values.Count != 0) throw new Exception("the command reached the next document");
+            probe.switchDuringValidation = 1;
+            var late = probe.Dispatch("insert", "UV");
+            if (probe.values.Count != 1) throw new Exception("a character crossed the document boundary");
+            AssertProgress(late, "utf16", 2, 1, false, "recipientChanged");
+            probe.switchDuringValidation = -1;
+            probe.selectionCommands = false;
+            probe.transfer = true;
+            var partial = probe.Dispatch("insert", "#X");
+            probe.Expect(0x102);
+            Check(probe.values.Single() == '#' && Equals(partial["dispatch"], "partial"));
+            AssertProgress(partial, "utf16", 2, 1, false, "recipientChanged");
+            // A queued editor can transfer focus while processing the
+            // starter of a combining sequence. That transfer still wins.
+            probe.available = true;
+            var combining = probe.Dispatch("insert", "#\u0301X");
+            probe.Expect(0x102);
+            AssertProgress(combining, "utf16", 3, 1, false, "recipientChanged");
+            probe.available = true;
+            probe.transfer = false;
+            probe.progress = new int[0];
+            var unicode = probe.Dispatch("insert", "\U0001F600Y");
+            AssertProgress(unicode, "utf16", 3, 3, false, null);
+            probe.Expect(0x102, 0x102, 0x102);
+            Check(probe.progress.SequenceEqual(new[] { 2 }));
+            Check(TextBoundary.Starts("ascii") == null);
+            Check(TextBoundary.Starts("\r\nx").SequenceEqual(new[] { true, false, true }));
+            Check(TextBoundary.Starts("\U0001f469\u200d\U0001f4bbZ").SequenceEqual(
+                new[] { true, false, false, false, false, true }));
+            Check(TextBoundary.Starts("a\u0301b").SequenceEqual(new[] { true, false, true }));
+            probe.probeAfter = 2;
+            var clustered = probe.Dispatch("insert", "\U0001f468\U0001f3fd\u200d\U0001f4bb");
+            AssertProgress(clustered, "utf16", 7, 7, false, null);
+            var delayed = probe.Dispatch("insert", "ABZ");
+            AssertProgress(delayed, "utf16", 3, 2, false, "transport");
+            probe.probeAfter = -1;
+            probe.silent = true;
+            var unobserved = probe.Dispatch("insert", "XYZ");
+            probe.Expect(0x102);
+            AssertProgress(unobserved, "utf16", 3, 1, false, "observation");
+            probe.silent = false;
+            probe.revokeAfter = 1;
+            var interrupted = probe.Dispatch("insert", "a\u0301B");
+            probe.Expect(0x102, 0x102);
+            AssertProgress(interrupted, "utf16", 3, 2, false, "userTakeover");
+            // A ZWJ belongs to the preceding text element. It does not
+            // make the next ordinary letter part of the same emoji.
+            var joined = probe.Dispatch("insert", "a\u200db\u200dc");
+            AssertProgress(joined, "utf16", 5, 2, false, "userTakeover");
+            Check(probe.values.SequenceEqual(new[] { 97, 0x200d }));
+            var flag = probe.Dispatch("insert", "\U0001f1e8\U0001f1f3Z");
+            AssertProgress(flag, "utf16", 5, 4, false, "userTakeover");
+            var composing = probe.Dispatch("insert", "\u1100\u1161\u11a8Z");
+            AssertProgress(composing, "utf16", 4, 3, false, "userTakeover");
+            // A single cluster need not have a finite natural yield within
+            // the send budget. Let the current scalar finish in that case.
+            probe.slowFirstUnit = true;
+            var prolonged = probe.Dispatch("insert", "\U0001f600" + new string('\u0301', 500) + "Z");
+            AssertProgress(prolonged, "utf16", 503, 2, false, "userTakeover");
+            probe.slowFirstUnit = false;
+            probe.revokeAfter = 0;
+            var prevented = probe.Dispatch("insert", "Q");
+            probe.Expect();
+            AssertProgress(prevented, "utf16", 1, 0, false, "userTakeover");
+            probe.revokeAfter = -1;
+            // The first message is already accepted when the host
+            // cancels. Finish just its text element, never start the next.
+            foreach (var part in new[] { "A", "\r\n", "\U0001f600", "e\u0301", "\U0001f468\U0001f3fd\u200d\U0001f4bb" })
+            {
+                using (probe.cancel = new CancellationTokenSource())
+                {
+                    var cut = probe.Dispatch("insert", part + "Z");
+                    Check(probe.values.SequenceEqual(part.Select(c => (int)c)));
+                    AssertProgress(cut, "utf16", part.Length + 1, part.Length, false, "cancelled");
+                }
+            }
+            probe.cancel = null;
+            probe.Dispatch("key", "alt+Tab");
+            probe.Expect();
+            // Return can commit and detach the local editor before KEYUP.
+            // The release still belongs to the same live window, not to
+            // its successor or to the post-commit logical focus.
+            var commit = probe.Dispatch("key", "Return");
+            probe.Expect(0x100, 0x101);
+            Check(Equals(commit["dispatch"], "dispatched") && !probe.available);
+            probe.available = true;
+            probe.failOn = 0x102;
+            var error = probe.Dispatch("key", "BackSpace");
+            probe.Expect(0x100, 0x102, 0x101);
+            Check(Equals(error["dispatch"], "unknown"));
+            AssertProgress(error, "keyEvent", 3, 1, true, "transport");
+            probe.failOn = 0x101;
+            var noRelease = probe.Dispatch("key", "Home");
+            AssertProgress(noRelease, "keyEvent", 2, 1, true, "transport");
+            Check(Wire.Array(Wire.Object(noRelease["inputProgress"])["held"]).Length == 1);
+            probe.Expect(0x100, 0x101);
+            probe.available = false;
+            probe.Dispatch("insert", "x");
+            probe.Expect();
+        }
+
+        static void AssertProgress(Dictionary<string, object> result, string unit, int plan, int accepted,
+                                   bool pending, string reason)
+        {
+            var progress = Wire.Object(result["inputProgress"]);
+            Check(Equals(progress["unit"], unit) && Equals(progress["planned"], plan) &&
+                  Equals(progress["acceptedAtLeast"], accepted) && Equals(progress["confirmedAtLeast"], 0) &&
+                  Equals(progress["moreMayHaveRun"], pending) && Equals(progress["stopReason"], reason));
+        }
+
+        static void LateHandoff()
+        {
+            // Recipient checks can precede the HWND lifetime and queue
+            // queries. A switch during those queries must stop this unit.
+            var probe = new WindowKeyboardTests { handoffDuringChecks = 1 };
+            var prefix = probe.Dispatch("insert", "UV");
+            if (probe.values.Count != 1)
+                throw new Exception("directed text crossed a handoff during window validation");
+            AssertProgress(prefix, "utf16", 2, 1, false, "userTakeover");
+            probe.handoffDuringChecks = 0;
+            var before = probe.Dispatch("replace", "Q");
+            probe.Expect();
+            AssertProgress(before, "utf16", 1, 0, false, "userTakeover");
+            var key = probe.Dispatch("key", "Return");
+            probe.Expect();
+            AssertProgress(key, "keyEvent", 2, 0, false, "userTakeover");
+            // A committed key down still needs its original key up.
+            probe.handoffDuringChecks = 1;
+            var cut = probe.Dispatch("key", "BackSpace");
+            if (probe.messages.Contains(0x102))
+                throw new Exception("a character reached the original edit after takeover during key down");
+            probe.Expect(0x100, 0x101);
+            Check(Equals(cut["dispatch"], "partial"));
+            AssertProgress(cut, "keyEvent", 3, 1, false, "userTakeover");
+            Check(Wire.Array(Wire.Object(cut["inputProgress"])["held"]).Length == 0);
+
+            // Once the character was delivered, release still completes.
+            probe.handoffDuringChecks = 2;
+            var completed = probe.Dispatch("key", "BackSpace");
+            probe.Expect(0x100, 0x102, 0x101);
+            AssertProgress(completed, "keyEvent", 3, 3, false, null);
+            probe.handoffDuringChecks = 1;
+            var pair = probe.Dispatch("key", "Return");
+            probe.Expect(0x100, 0x101);
+            AssertProgress(pair, "keyEvent", 2, 2, false, null);
+        }
+
+        void LocalReceiver()
+        {
+            var scope = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            var root = new Dictionary<string, object>(scope);
+            root["node"] = null;
+            var op = new NativeWriteOperation(root, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+a")),
+                                              virtualInput: true);
+            var request = new Request(CancellationToken.None, 5000, true);
+            var current = new Current();
+            var owner = new NativeExecution(null, currentReceiver: current);
+            owner.InspectCurrentReceiver(op, scope, request);
+            Check(op.ExactEditor);
+            op.Bind(scope, new string[0]);
+            owner.InspectCurrentReceiver(op, scope, request);
+            var other = new Dictionary<string, object>(scope);
+            other["node"] = "other";
+            try { owner.InspectCurrentReceiver(op, other, request); Check(false); }
+            catch (Failure error) { Check(error.Code == "invalid_request"); }
+            current.Source = null;
+            try { owner.InspectCurrentReceiver(op, scope, request); Check(false); }
+            catch (Failure error) { Check(error.Code == "input_unavailable"); }
+            current.Source = "nativeEditor";
+            current.Node = "replacement";
+            try { owner.InspectCurrentReceiver(op, scope, request); Check(false); }
+            catch (Failure error) { Check(error.Code == "input_unavailable"); }
+            current.Node = null;
+            owner.InspectCurrentReceiver(op, scope, request);
+            Check(!op.InputTerminated && !request.Effect);
+        }
+
+        sealed class Current : INativeCurrentReceiverProvider
+        {
+            internal string Source = "nativeEditor", Node;
+            internal ulong? Document;
+            public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool local)
+            { return new NativeCurrentReceiverEvidence("confirmed", Node ?? (string)scope["node"],
+                                                       source: Source, editorDocument: Document); }
+        }
+
+        // A fresh offer for the same Element can create a new HWND receiver.
+        // It must still address the document established by this operation.
+        sealed class FreshEditor : INativeWindowKeyboardProvider
+        {
+            internal bool Changed;
+            public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> t, string[] w, string kind,
+                                                                  KeyboardSession session, Request request)
+            {
+                return new WindowKeyboardTests { session = session, changeDocumentAfter = 0, inspected = Changed };
+            }
+        }
+
+        static void ReinspectDocument()
+        {
+            var provider = new FreshEditor();
+            var scope = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            var intent = Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "U"));
+            var request = new Request(CancellationToken.None, 5000, true);
+            var op = new NativeWriteOperation(scope, intent, virtualInput: true);
+            Action<NativeWriteOperation> inspect = operation => {
+                operation.Bind(scope, new string[0]);
+                operation.Contracts.Clear();
+                NativeWindowKeyboard.Inspect(provider, operation, scope, new string[0], request);
+            };
+            inspect(op);
+            inspect(op);
+            Check(op.Contracts.Count == 1);
+            provider.Changed = true;
+            try { inspect(op); throw new Exception("a renewed offer adopted a different document"); }
+            catch (Failure error) { Check(error.Code == "stale_target"); }
+            Check(op.Contracts.Count == 0 && !request.Effect);
+            var fresh = new NativeWriteOperation(scope, intent, virtualInput: true);
+            inspect(fresh);
+            Check(fresh.Contracts.Count == 1);
+
+            var resolved = new NativeWriteOperation(scope, intent, virtualInput: true);
+            var current = new Current { Document = 0x100000011UL };
+            var evidence = resolved.Receiver(current, scope, request);
+            Check(Wire.Object(evidence.WireValue()).Keys.OrderBy(x => x).SequenceEqual(
+                new[] { "ancestors", "node", "source", "state" }));
+            // A failed optional probe neither erases the known document nor
+            // changes the exact control into an unknown UIA receiver.
+            current.Document = null;
+            resolved.Receiver(current, scope, request);
+            try { inspect(resolved); throw new Exception("the first offer forgot the resolved document"); }
+            catch (Failure error) { Check(error.Code == "stale_target"); }
+            Check(resolved.Contracts.Count == 0 && !request.Effect);
+            current.Document = 0x200000011UL;
+            try { resolved.Receiver(current, scope, request); Check(false); }
+            catch (Failure error) { Check(error.Code == "stale_target"); }
+            var adjacent = new NativeWriteOperation(scope, intent, virtualInput: true);
+            adjacent.Receiver(current, scope, request);
+            inspect(adjacent);
+            Check(adjacent.Contracts.Count == 1 && !request.Effect);
+        }
+
+        static void ColdDocument()
+        {
+            ulong document = 0x100000011UL, focus = 0, readOnly = 0;
+            Func<uint, ulong> query = message => {
+                switch (message)
+                {
+                    case 2570: return 1;
+                    case 2423: return 0;
+                    case 2140: return readOnly;
+                    case 2357: return document;
+                    case 2381: return focus;
+                    default: throw new Exception("unexpected preparation probe");
+                }
+            };
+            ulong original = ScintillaInput.InactiveDocument(null, query);
+            Check(original == document && ScintillaInput.InactiveDocument("shift+Left", query) == document);
+            Check(ScintillaInput.InactiveDocument("alt+Tab", query) == 0);
+            readOnly = 1;
+            Check(ScintillaInput.InactiveDocument(null, query) == 0);
+            Check(ScintillaInput.InactiveDocument("shift+Left", query) == document);
+            readOnly = 0;
+            var session = new KeyboardSession();
+            try { ScintillaInput.RequireRestored(original, query, session); Check(false); }
+            catch (Failure failure) { Check(failure.Code == "input_unavailable"); }
+            focus = 1;
+            Check(ScintillaInput.InactiveDocument(null, query) == 0);
+            ScintillaInput.RequireRestored(original, query, session);
+            document = 0x200000011UL;
+            try { ScintillaInput.RequireRestored(original, query, new KeyboardSession()); Check(false); }
+            catch (Failure failure) { Check(failure.Code == "stale_target"); }
+        }
+
+        static void SharedDocument()
+        {
+            var view = Rectangle.FromLTRB(100, 200, 820, 500);
+            Check(ScintillaTabs.CoversView(Rectangle.FromLTRB(98, 152, 822, 502), view));
+            Check(ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 167, 827, 200), view));
+            Check(!ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 167, 370, 200), view));
+            Check(!ScintillaTabs.CoversView(Rectangle.FromLTRB(100, 120, 820, 145), view));
+            Check(!ScintillaTabs.CoversView(Rectangle.Empty, view));
+            var evidence = new NativeCharacterClassEvidence { NativeClass = "Custom", RealClass = "Custom" };
+            Check(!ScintillaTabs.Matches(evidence));
+            evidence.StandardClassIndex = 65536 + 15;
+            Check(ScintillaTabs.Matches(evidence));
+            evidence.NativeClass = evidence.RealClass = "SysTabControl32";
+            evidence.StandardClassIndex = 0;
+            Check(ScintillaTabs.Matches(evidence));
+            evidence.StandardClassIndex = 65536 + 4;
+            Check(!ScintillaTabs.Matches(evidence));
+            ScintillaTabs.Check(m => m == 0x1304 ? 2u : UInt64.MaxValue);
+            ScintillaTabs.Check(m => { Check(m == 0x1304); return 1; });
+            var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            var request = new Request(CancellationToken.None, 5000, true);
+            foreach (string node in new[] { "edit", null })
+            foreach (string kind in new[] { "insert", "key" })
+            {
+                target["node"] = node;
+                var parameters = kind == "insert" ? Wire.Obj("text", "UV") : Wire.Obj("key", "shift+Left");
+                var intent = Wire.Obj("kind", kind, "parameters", parameters);
+                var probe = new WindowKeyboardTests { selectionCommands = true, tabs = 2, selectedTab = 1 };
+                var op = new NativeWriteOperation(target, intent, virtualInput: true);
+                var facts = Wire.Object(NativeWindowKeyboard.Inspect(probe, op, target, new string[0], request));
+                if (Wire.Array(facts["primitives"]).Length != 0 || op.Contracts.Count != 0)
+                    throw new Exception("a shared editor exposed input without a document-bound destination");
+                probe.tabs = 1;
+                probe.selectedTab = 0;
+                var single = new NativeWriteOperation(target, intent, virtualInput: true);
+                facts = Wire.Object(NativeWindowKeyboard.Inspect(probe, single, target, new string[0], request));
+                Check(Wire.Array(facts["primitives"]).Length == 1 && !request.Effect);
+                probe.tabs = 2;
+                try
+                {
+                    NativeWindowKeyboard.Execute(single, single.Contracts.Values.Single(), request, Wire.Obj(), new List<string>());
+                    throw new Exception("a newly shared view accepted an old single-page offer");
+                }
+                catch (Failure failure) { Check(failure.Code == "input_unavailable"); }
+                Check(!request.Effect && !single.Dispatched && probe.messages.Count == 0);
+            }
+        }
+
+        string activation;
+        int opened, closed;
+        public bool RequiresActivation { get { return activation != null; } }
+        public void Activate(NativeWindowKey key, Request request, Action<string> entering)
+        {
+            Check(inspected && messages.Count == 0 && opened == 0);
+            entering("WM_ACTIVATE");
+            opened++;
+            if (activation == "prepare") throw new Failure("execution_unknown", "activation interrupted");
+            if (activation == "takeover") changedOwner = true;
+        }
+
+        public void Deactivate()
+        {
+            Check(opened == 1);
+            closed++;
+            if (activation == "cleanup") throw new Failure("execution_unknown", "unconfirmed handoff");
+        }
+
+        int selections;
+        public bool UsesTextRange { get { return activation == "range"; } }
+        public void SelectAll(Request r, Action entering)
+        {
+            Check(opened == 1 && closed == 0 && messages.Count == 0);
+            entering();
+            selections++;
+        }
+
+        static void RangeReplacement()
+        {
+            foreach (string text in new[] { "", "XY" })
+            {
+                var editor = new WindowKeyboardTests { activation = "range" };
+                var result = editor.Dispatch("replace", text);
+                Check(editor.selections == 1 && editor.closed == 1);
+                if (text == "")
+                {
+                    editor.Expect(0x100, 0x101);
+                    Check(editor.values.SequenceEqual(new[] { 46, 46 }));
+                }
+                else editor.Expect(0x102, 0x102);
+                AssertProgress(result, text == "" ? "keyEvent" : "utf16", 2, 2, false, null);
+                var effects = Wire.Array(Wire.Object(result["impact"])["effects"]).Select(Wire.Object);
+                Check(effects.Count(e => Equals(e["mechanism"], "TextRange.Select") &&
+                    Equals(e["transport"], "accessibility") && Equals(e["state"], "invoked")) == 1);
+                var changed = new WindowKeyboardTests { activation = "range", fullSelection = false };
+                changed.Dispatch("replace", text);
+                Check(changed.selections == 1 && changed.closed == 1);
+                changed.Expect();
+            }
+        }
+
+        static void ActivationLifetime()
+        {
+            foreach (string stage in new[] { "input", "prepare", "takeover", "partial", "cleanup", "key", "empty" })
+            {
+                var local = new WindowKeyboardTests { activation = stage };
+                if (stage == "partial") local.revokeAfter = 1;
+                var result = local.Dispatch(stage == "key" ? "key" : "insert",
+                                            stage == "key" ? "BackSpace" : stage == "empty" ? "" : "AB");
+                bool empty = stage == "empty";
+                Check(local.opened == (empty ? 0 : 1) && local.opened == local.closed);
+                if (empty || stage == "prepare" || stage == "takeover") local.Expect();
+                else if (stage == "partial") local.Expect(258);
+                else if (stage == "key") local.Expect(256, 258, 257);
+                else local.Expect(258, 258);
+                var effects = Wire.Array(Wire.Object(result["impact"])["effects"]).Select(Wire.Object).ToArray();
+                if (empty) { Check(effects.Length == 0); continue; }
+                Check(Equals(effects.First()["stage"], "preparation") &&
+                      Equals(effects.First()["state"], stage == "prepare" ? "possible" : "invoked") &&
+                      Equals(effects.Last()["stage"], "cleanup") &&
+                      Equals(effects.Last()["state"], stage == "cleanup" ? "possible" : "invoked"));
+                if (stage == "cleanup")
+                    Check(Equals(result["dispatch"], "dispatched") &&
+                          Equals(Wire.Object(result["inputProgress"])["stopReason"], "cleanup"));
+            }
+        }
+
+        static void Check(bool ok)
+        { if (!ok) throw new Exception("Window-directed keyboard contract or message sequence changed"); }
+        void Expect(params uint[] expected) { Check(messages.SequenceEqual(expected)); }
+        Dictionary<string, object> Dispatch(string kind, string value)
+        {
+            messages.Clear();
+            values.Clear();
+            inspected = false;
+            switched = changedOwner = false;
+            var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters",
+                Wire.Obj(kind == "key" ? "key" : "text", value)), intentEvidence: true, virtualInput: true,
+                sameOwner: () => !changedOwner && (revokeAfter < 0 || messages.Count < revokeAfter));
+            var request = new Request(cancel == null ? CancellationToken.None : cancel.Token, 5000, true);
+            var facts = Wire.Object(NativeWindowKeyboard.Inspect(this, op, target, new string[0], request));
+            inspected = true;
+            var units = Wire.Array(facts["primitives"]);
+            if (!available || value == "alt+Tab")
+            {
+                Check(units.Length == 0 && !request.Effect);
+                return null;
+            }
+            var unit = Wire.Object(units.Single());
+            Check(Equals(unit["globalInput"], "no") && Wire.Array(unit["preparationOptions"]).Length == 0);
+            if (selectionCommands && kind == "key")
+                Check(Equals(unit["mechanismFamily"], "documentCommand"));
+            var result = Wire.Obj();
+            try { NativeWindowKeyboard.Execute(op, op.Contracts[(string)unit["id"]], request, result, new List<string>()); }
+            catch (Failure error)
+            {
+                Check(cancel != null && error.Code == "cancelled" ||
+                      (changeDocumentAfter >= 0 || switched) && error.Code == "stale_target" ||
+                      probeAfter >= 0 && error is InputProbeUnavailable ||
+                      silent && error is InputObservationUnavailable ||
+                      (revokeAfter >= 0 || changedOwner) && error is InputTakenOver ||
+                      transfer && op.Dispatched && !available && error.Code == "input_unavailable" ||
+                      (activation == "prepare" || activation == "cleanup" || failOn != 0) && error.Code == "execution_unknown" ||
+                      !fullSelection && op.SelectionPreparationStarted && !op.Dispatched && error.Code == "input_unavailable");
+            }
+            if (activation == "cleanup") Check(op.Cleanup == "failed" && op.WorkerRetirementReason != null);
+            if (revokeAfter >= 0) Check(op.InputTerminated);
+            if (failOn != 0) Check(op.Dispatched && request.Effect);
+            if (failOn == 0x101) Check(op.Cleanup == "unknown");
+            return result;
+        }
+
+        public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> t, string[] w, string k, KeyboardSession active, Request r)
+        { session = active; return this; }
+        public void Validate(Request r) { CheckRecipient(r); }
+        public void CheckRecipient(Request r, bool continuingElement = false)
+        {
+            r.Check();
+            if (!continuingElement && tabs > 0)
+                ScintillaTabs.Check(m => m == 0x1304 ? (ulong)tabs : (ulong)selectedTab);
+            if (!available) throw new Failure("input_unavailable", "the original edit was lost");
+            if (switchDuringValidation >= 0)
+                session.Document.Observe(switched ? 0x200000011UL : 0x100000011UL);
+            if (changeDocumentAfter >= 0)
+                // Equal low 32 bits must not make two references equal.
+                session.Document.Observe(inspected && values.Count >= changeDocumentAfter ? 0x200000011UL : 0x100000011UL);
+            if (!continuingElement && values.Count == probeAfter) throw new InputProbeUnavailable();
+        }
+        public Action ObserveEdit(Request r)
+        {
+            return () => {
+                r.Check();
+                if (silent) throw new InputObservationUnavailable("test: no fresh edit evidence");
+                if (transfer) available = false;
+                if (progress != null) progress = progress.Concat(new[] { values.Count }).ToArray();
+            };
+        }
+        public void RequireFullSelection(Request r)
+        { if (!fullSelection) throw new Failure("input_unavailable", "the range was not selected"); }
+        public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
+        {
+            if (selectionCommands && virtualInput)
+                return ScintillaInput.Resolve(key, m => m == 2570 ? 1u : 0u);
+            if (!key.Control || key.Shift) return null;
+            const ushort modifier = 17;
+            ushort code = key.Code;
+            if (rich && (code == 'Y' || code == 'Z'))
+                return new NativeWindowKey { EditCommand = code == 'Y' ? 0x454u : 0x304u };
+            return NativeWindowKey.EditShortcut(modifier, code, 1);
+        }
+        public NativeWindowKey ResolveKey(ushort key, Request r)
+        { return new NativeWindowKey { Code = key, Data = 1, Queued = key == 13, Characters = key == 8 ? "\b" : "" }; }
+        public void Send(uint message, int value, int data, Action validate, Func<int> ready,
+                         bool queued, Action entering)
+        {
+            if (values.Count == switchDuringValidation) switched = true;
+            validate();
+            if (values.Count == handoffDuringChecks) changedOwner = true;
+            Check(ready() > 0);
+            entering();
+            messages.Add(message);
+            values.Add(value);
+            if (slowFirstUnit && values.Count == 1) Thread.Sleep(270);
+            if (cancel != null && values.Count == 1) cancel.Cancel();
+            if (message == 0x100 && queued && value == 13) available = false;
+            if (message == failOn) throw new Failure("execution_unknown", "timed out after entering the window procedure");
+        }
+    }
+}

@@ -25,8 +25,13 @@ namespace ComputerUse.Windows
     internal sealed class NativeWindowCatalogue
     {
         internal readonly List<NativeWindowRecord> Windows = new List<NativeWindowRecord>();
-        // Present only when Win32 enumeration and retention covered the full primary catalogue.
+        // Complete Win32 name coverage may include unretained processes.
+        // A name alone cannot establish a window or rule out a launch match.
         internal Dictionary<string, object>[] NativeProcessNames;
+        internal bool RetainedAll
+        {
+            get { return NativeProcessNames != null && NativeProcessNames.All(row => row["application"] != null); }
+        }
     }
 
     internal sealed class NativeNodeRecord
@@ -177,7 +182,8 @@ namespace ComputerUse.Windows
 
         internal static string Runtime(UiaElement element)
         {
-            return String.Join(".", element.GetRuntimeId());
+            var runtime = element.GetRuntimeId();
+            return runtime.Length == 0 ? NativeAccessibleReference.Identity(element) : String.Join(".", runtime);
         }
 
         // Encoding borrows the identity already retained during collection;
@@ -185,7 +191,7 @@ namespace ComputerUse.Windows
         internal int[] ObservedRuntime(string id)
         {
             NativeNodeRecord node;
-            return !nodes.TryGetValue(id, out node) || String.IsNullOrEmpty(node.Runtime)
+            return !nodes.TryGetValue(id, out node) || String.IsNullOrEmpty(node.Runtime) || node.Element.Accessible != null
                        ? null
                        : node.Runtime.Split('.').Select(Int32.Parse).ToArray();
         }
@@ -308,6 +314,31 @@ namespace ComputerUse.Windows
             return entry;
         }
 
+        // Protected processes can expose a process name even when StartTime
+        // is denied. Never retain the inaccessible surface or use its name as
+        // positive identity. Preserve it as a potential same-name conflict.
+        static string UnretainedProcessName(IntPtr handle, Exception error)
+        {
+            var denied = error as System.ComponentModel.Win32Exception;
+            if (denied == null || denied.NativeErrorCode != 5) return null;
+            try
+            {
+                long generation = Native.Generation(handle);
+                uint pid = Native.PID(handle);
+                if (pid == 0) return null;
+                using (var process = Process.GetProcessById((int)pid))
+                {
+                    string name = process.ProcessName;
+                    if (String.IsNullOrWhiteSpace(name) || Native.PID(handle) != pid ||
+                        Native.Generation(handle) != generation) return null;
+                    return name;
+                }
+            }
+            catch (System.ComponentModel.Win32Exception) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (InvalidOperationException) { return null; }
+        }
+
         internal NativeWindowCatalogue Catalog(Request r, List<string> notes, bool accessibility = true,
                                                double? captureDeadline = null)
         {
@@ -339,6 +370,7 @@ namespace ComputerUse.Windows
 
             var result = new NativeWindowCatalogue();
             var primaryApplications = new Dictionary<string, string>();
+            var unresolved = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < current.Count; i++)
             {
                 r.Check();
@@ -362,6 +394,11 @@ namespace ComputerUse.Windows
                 {
                     if (error.Code == "cancelled" || error.Code == "deadline_exceeded")
                         throw;
+                    // EnumWindows precedes optional desktop UIA work. A
+                    // transient HWND can be gone by the time we retain it.
+                    // Only a surviving, unidentified window can still
+                    // conflict with a live process-name match.
+                    if (!Native.IsWindow(current[i])) continue;
                     if (primary)
                         primaryComplete = false;
                     Note(notes, "Window changed during discovery: " + error.Message);
@@ -369,15 +406,21 @@ namespace ComputerUse.Windows
                 catch (Exception error)
                 {
                     r.Check();
-                    if (primary)
-                        primaryComplete = false;
+                    if (!Native.IsWindow(current[i])) continue;
+                    if (primary && primaryComplete)
+                    {
+                        string name = UnretainedProcessName(current[i], error);
+                        if (name == null) primaryComplete = false;
+                        else unresolved.Add(name);
+                    }
                     Note(notes, "Native window metadata unavailable: " + error.Message);
                 }
             }
 
-            if (primaryComplete)
+            if (primaryComplete && primaryApplications.Count + unresolved.Count <= 512)
                 result.NativeProcessNames = primaryApplications.Select(item =>
-                    Wire.Obj("application", item.Key, "name", Text(item.Value))).ToArray();
+                    Wire.Obj("application", item.Key, "name", Text(item.Value)))
+                    .Concat(unresolved.Select(name => Wire.Obj("application", null, "name", name))).ToArray();
             applicationNames.Enrich(result.Windows, r, captureDeadline);
             return result;
         }
@@ -699,14 +742,20 @@ namespace ComputerUse.Windows
             return Retain(element, source.Window, runtime, ownership, source.ObservationOnly, r, validateStable);
         }
 
-        internal NativeNodeRecord ReadNode(string id, string surface, Request r)
+        internal NativeNodeRecord ReadNode(string id, string surface, Request r, bool requested = false)
         {
             r.Check();
             RequireTracking();
             NativeNodeRecord item;
             if (!nodes.TryGetValue(id, out item) || item.Surface != surface)
+            {
+                // The validated HWND can outlive a worker's observation store.
+                // Identify only a missing request binding, never a descendant,
+                // a mismatched surface or a failed window-lifetime check.
+                if (requested && item == null) r.Target = "observationNode";
                 throw new Failure("stale_target",
                                   "native observation reference is expired or belongs to another window");
+            }
             item.Window.Native.Validate();
             // A stale/virtualized native object is useful diagnostic evidence:
             // its individual fields will report unavailable. Do not turn one
@@ -816,6 +865,27 @@ namespace ComputerUse.Windows
             return item;
         }
 
+        // A windowless UIA Window may be the presentation wrapper for
+        // an inline Menu on an owned popup site. The native popup host is a
+        // separate top-level window. Ownership alone does not make dialogs
+        // or other independently rooted windows part of this lookup.
+        internal bool InlineOwnedMenu(NativeNodeRecord node, IntPtr host, Request r)
+        {
+            var owner = node.Window.Native;
+            IntPtr popup = Native.GetAncestor(host, 2);
+            if (popup == IntPtr.Zero || Native.GetWindow(popup, 4) != owner.Handle ||
+                !Native.IsWindowVisible(popup) || node.Element.Native.CurrentNativeWindowHandle != IntPtr.Zero)
+                return false;
+            r.Check();
+            var menu = UiaClient.FirstChild(node.Element);
+            if (menu == null || menu.Native.CurrentControlType != ControlType.Menu.Id ||
+                menu.Native.CurrentIsOffscreen != 0 || !Within(menu, node.Window, r))
+                return false;
+            r.Check();
+            return Native.GetAncestor(NativeHandle(menu, r), 2) == popup &&
+                Native.IsWindowVisible(popup) && Native.GetWindow(popup, 4) == owner.Handle;
+        }
+
         internal bool IsAttachedMenuCapture(NativeWindowRecord host, IntPtr capture, Request r)
         {
             // Reuse observed menu semantics, but revalidate every HWND and live
@@ -874,6 +944,14 @@ namespace ComputerUse.Windows
             }
         }
 
+        internal IntPtr RetainedHandle(Dictionary<string, object> target)
+        {
+            object id;
+            NativeWindowRecord record;
+            return target.TryGetValue("surface", out id) && id is string &&
+                surfaces.TryGetValue((string)id, out record) ? record.Native.Handle : IntPtr.Zero;
+        }
+
         internal NativeWindowRecord Validate(Dictionary<string, object> target, Request r, bool observation = false)
         {
             NativeNodeRecord ignored;
@@ -915,7 +993,7 @@ namespace ComputerUse.Windows
             if (target["node"] != null)
             {
                 if (observation)
-                    node = ReadNode((string)target["node"], (string)target["surface"], r);
+                    node = ReadNode((string)target["node"], (string)target["surface"], r, requested: true);
                 else
                     node = Node((string)target["node"], (string)target["surface"], r);
             }

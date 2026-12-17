@@ -1,0 +1,89 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+using System;
+using System.Collections.Generic;
+
+namespace ComputerUse.Windows
+{
+    internal interface INativeCapturedClick : INativeWindowPoint
+    {
+        NativeCapturedAction DefaultClick(Request request);
+    }
+
+    internal sealed class NativeCapturedAction
+    {
+        internal const string EmptyEditor = "IAccessible.accDoDefaultAction";
+        internal readonly string Name;
+        internal readonly Action Invoke;
+
+        internal NativeCapturedAction(string name, Action invoke)
+        {
+            Name = name;
+            Invoke = invoke;
+        }
+    }
+
+    // Only a plain left click at the verified point can use a primary
+    // action. Forced and repeated gestures keep their message semantics.
+    internal static class NativeCapturedPointClick
+    {
+        internal static Dictionary<string, object> Offer(NativeWriteOperation op, NativeInputContract mouse, Request r)
+        {
+            var receiver = mouse.WindowPoint as INativeCapturedClick;
+            var p = Wire.Object(op.Intent["parameters"]);
+            bool element = mouse.Target["node"] != null;
+            if (receiver == null || !op.ClickEquivalence || !element && mouse.Target["capture"] == null ||
+                (p.ContainsKey("button") && !Equals(p["button"], "left")) ||
+                (p.ContainsKey("count") && Convert.ToInt32(p["count"]) != 1) ||
+                (p.ContainsKey("pointerOnly") && (bool)p["pointerOnly"]))
+                return null;
+            var action = NativePointerProperty.Read(() => receiver.DefaultClick(r), r) as NativeCapturedAction;
+            // Element buttons are already offered by the object provider.
+            if (action == null || element && action.Name != NativeCapturedAction.EmptyEditor) return null;
+            var route = action.Name == NativeCapturedAction.EmptyEditor
+                ? "windows.msaa.emptyEditorClick" : action.Name == NativeClickAction.LegacyDefault
+                ? "windows.uia.capturedCheckBoxDefault" : "windows.uia.capturedButtonInvoke";
+            var contract = new NativeInputContract {
+                Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "native_action", Supported = true,
+                Action = action.Name, Target = mouse.Target, Within = mouse.Within, WindowPoint = receiver,
+                Click = new NativeClickOffer(route, "semantic", "object_action", "ready", null, new string[0])
+            };
+            op.Contracts.Add(contract.Id, contract);
+            var click = contract.Click.WireValue();
+            click["equivalence"] = element ? "elementClick" : "capturedPointClick";
+            return Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "object", "globalInput", "no",
+                            "action", Wire.Obj("name", contract.Action, "description", "Activate the verified control at the requested point"),
+                            "supported", "yes", "readiness", "yes", "pending", new string[0], "backgroundPreparation", "no",
+                            "click", click);
+        }
+
+        internal static void Execute(NativeWriteOperation op, NativeInputContract contract, Request r,
+                                     Dictionary<string, object> receipt)
+        {
+            var receiver = (INativeCapturedClick)contract.WindowPoint;
+            receiver.Refresh(r);
+            var click = receiver.DefaultClick(r);
+            if (click == null || click.Name != contract.Action)
+                throw new Failure("input_unavailable", "the original control lost its verified click action");
+            // Querying the accessibility provider runs application code. Check the capture and
+            // the retained child lifetime/point again immediately before invoking its callback.
+            receiver.Refresh(r);
+            op.CheckOwnership();
+            op.Click.BeginCall(r, "UIA", 1);
+            try
+            {
+                click.Invoke();
+                op.Click.Completed();
+                receipt["detail"] = "The control at the verified point returned from its primary click action.";
+            }
+            finally
+            {
+                receipt["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
+                    "clipboardRestoration", "notUsed", "effects", new[] {
+                        Wire.Obj("stage", "input", "device", "element", "transport", "accessibility",
+                                 "mechanism", click.Name, "state", op.Click.CallInFlight ? "possible" : "invoked")
+                    });
+            }
+        }
+    }
+}

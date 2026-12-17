@@ -111,7 +111,8 @@ class TextEvidencePort:
         self.inspections.append((target, options))
         primitives = []
         if self.value_route:
-            primitives.append(Primitive("value", "native_value_replace", Channel.OBJECT, self.supported, Knowledge.YES))
+            primitives.append(Primitive("value", "native_value_replace", Channel.OBJECT, self.supported, Knowledge.YES,
+                                        global_input=Knowledge.NO if self.platform == "windows" else Knowledge.UNKNOWN))
         if self.key_state is not None:
             unit = "clipboard_paste" if getattr(self, "intent", Intent("insert")).kind == "paste" else "key_sequence"
             primitives.append(
@@ -123,6 +124,7 @@ class TextEvidencePort:
                     Knowledge.YES if self.key_state == "ready" else Knowledge.NO,
                     () if self.key_state == "ready" else ("receiver",),
                     Knowledge.YES,
+                    global_input=Knowledge.NO if self.platform == "windows" else Knowledge.UNKNOWN,
                 )
             )
         return Facts(

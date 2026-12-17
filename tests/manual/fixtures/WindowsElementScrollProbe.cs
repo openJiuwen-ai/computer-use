@@ -101,6 +101,8 @@ internal static class WindowsElementScrollProbe
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         bool removed = false, positioned = false, blocked = false;
         Window auxiliary = null;
+        XY initial = new XY(), placed = new XY();
+        bool saved = false;
         int auxiliaryWheels = 0;
         int innerChanges = 0;
         double innerOffset = 0;
@@ -111,7 +113,21 @@ internal static class WindowsElementScrollProbe
         }));
         timer.Tick += (_, e) =>
         {
-            if (File.Exists(Path.Combine(folder, "stop"))) { app.Shutdown(); return; }
+            if (File.Exists(Path.Combine(folder, "stop")))
+            {
+                // The fixture alone owns the initial hover and the optional
+                // Computer.scroll movement. Don't undo later user movement.
+                XY last;
+                if (positioned && saved && GetCursorPos(out last))
+                {
+                    var destination = wheel.PointToScreen(new Point(wheel.ActualWidth / 2, wheel.ActualHeight / 2));
+                    if (last.Equals(placed) || (File.Exists(Path.Combine(folder, "global-wheel")) &&
+                        last.X == (int)destination.X && last.Y == (int)destination.Y))
+                        SetCursorPos(initial.X, initial.Y);
+                }
+                app.Shutdown();
+                return;
+            }
             if (!removed && File.Exists(Path.Combine(folder, "remove")))
             {
                 inner.Items.Remove(original);
@@ -139,7 +155,9 @@ internal static class WindowsElementScrollProbe
                     start = auxiliary;
                 }
                 var point = start.PointToScreen(new Point(start.ActualWidth / 2, start.ActualHeight / 2));
-                positioned = SetCursorPos((int)point.X, (int)point.Y);
+                saved = GetCursorPos(out initial);
+                placed = new XY { X = (int)point.X, Y = (int)point.Y };
+                positioned = saved && SetCursorPos(placed.X, placed.Y);
                 wheel.Focus();
             }
             var center = wheel.PointToScreen(new Point(wheel.ActualWidth / 2, wheel.ActualHeight / 2));

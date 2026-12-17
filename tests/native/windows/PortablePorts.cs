@@ -36,6 +36,7 @@ namespace System.Web.Script.Serialization
 
 namespace System.Windows.Automation
 {
+    internal sealed class ElementNotAvailableException : System.Exception {}
     internal sealed class ControlType
     {
         internal static readonly ControlType Edit = new ControlType(), Document = new ControlType();

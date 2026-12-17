@@ -869,6 +869,10 @@ class App:
     @_app_operation
     def drag(self, start, end, *, window=None):
         _window(window)
+        if isinstance(start, Element):
+            start = as_target(self._controller, start)
+        if isinstance(end, Element):
+            end = as_target(self._controller, end)
         if isinstance(start, Target) or isinstance(end, Target):
             return self._point_action(start, "drag", {}, window=window, end=end)
         start, end = parameters.point(start), parameters.point(end)

@@ -21,9 +21,10 @@ namespace ComputerUse.Windows
         { return Wire.Obj("gestureId", id, "x", x, "y", 40); }
         static Dictionary<string, object> State(INativeHeldDrag owner, string id)
         { return Wire.Object(owner.State(Wire.Obj("gestureId", id), R())); }
-        sealed class Input : INativeDragInput
+        class Input : INativeDragInput
         {
             internal readonly List<NativePointerEvent> Events = new List<NativePointerEvent>();
+            internal readonly List<double> Deadlines = new List<double>();
             internal bool Gone, UncertainDown, UncertainUp, Unavailable, FailScreen;
             internal Action Moving;
             internal int Releases, Thread;
@@ -42,8 +43,9 @@ namespace ComputerUse.Windows
             public void RequireDesktop() { if (Gone) throw new NativeDragRecipientGone(); if (Unavailable) throw new Failure("input_unavailable", "lifetime tracking unavailable"); }
             public NativeCaptureGeometry Screen(NativePointerPoint[] points, Request r)
             { RequireDesktop(); if (FailScreen) throw new Failure("snapshot_expired", "step resolution failed"); return new NativeCaptureGeometry(0, 0, 1, 1, 1); }
-            public int Send(NativePointerEvent[] values)
+            public int Send(NativePointerEvent[] values, Request request)
             {
+                Deadlines.Add(request == null ? Double.PositiveInfinity : request.Deadline);
                 RequireDesktop();
                 foreach (var value in values)
                 {
@@ -66,6 +68,21 @@ namespace ComputerUse.Windows
                 return values.Length;
             }
         }
+        sealed class CapturedInput : Input, INativePointerEntry, INativeAppDragReservation
+        {
+            public void Reserve(Request request, int duration) { request.Check(); }
+            public bool TakenOver { get { return false; } }
+            public bool CancelPair() { throw new Exception("normal drag must release"); }
+            internal bool NativeCapture;
+            public string HandoffEffect { get { return "invoked"; } }
+            public string EntryEffect { get { return NativeCapture ? null : "invoked"; } }
+        }
+        sealed class TimedOutRelease : Input, INativeAppInputOwner
+        {
+            internal int Cancels;
+            public bool TakenOver { get { return false; } }
+            public bool CancelPair() { Cancels++; return true; }
+        }
         static NativeDragSession Owner(Input input)
         { return new NativeDragSession(() => null, (endpoint, r) => input); }
         static Dictionary<string, object> Send(INativeAppHeldDrag owner, string kind, Dictionary<string, object> p,
@@ -73,7 +90,37 @@ namespace ComputerUse.Windows
         { return Wire.Object(owner.ExecuteApp(kind, p, target ?? Target(), Wire.Obj(), r ?? R())); }
         internal static void Run()
         {
-            var input = new Input();
+            Input input = new CapturedInput();
+            using (var owner = Owner(input))
+            {
+                var p = P(Guid.NewGuid().ToString());
+                p["toX"] = 66; p["toY"] = 42;
+                Check(owner.Admit("drag", p, false, R()), "the stable owner must hold the one-shot lease");
+                var receipt = Send(owner, "drag", p);
+                Check(Equals(receipt["dispatch"], "dispatched") && input.Events.First().Flags == 2 &&
+                    input.Events.Last().Flags == 4 && input.Events.Last().X == 66 && input.Releases == 1,
+                    "one-shot drag must use addressed down, movement and exactly one paired release");
+                Check(Wire.Array(receipt["preparation"]).SequenceEqual(new object[] { "dragHandoff", "localMouseEntry" }),
+                    "drag must expose the handoff display, capture and hover as preparation");
+                var effects = Wire.Array(Wire.Object(receipt["impact"])["effects"]).Select(Wire.Object).ToArray();
+                Check(effects.Length == 3 && Equals(effects[0]["mechanism"], "dragHandoff") &&
+                      Equals(effects[0]["state"], "invoked") && Equals(effects[1]["mechanism"], "SetCapture + WM_MOUSEMOVE"),
+                      "the handoff display was missing from the order of effects");
+            }
+            input = new CapturedInput { NativeCapture = true };
+            using (var owner = Owner(input))
+            {
+                var p = P(Guid.NewGuid().ToString());
+                p["toX"] = 66; p["toY"] = 42;
+                var receipt = Send(owner, "drag", p);
+                Check(receipt.ContainsKey("preparation") &&
+                    Wire.Array(receipt["preparation"]).SequenceEqual(new object[] { "dragHandoff" }),
+                    "a drag relying on application capture must report its handoff without claiming hover preparation");
+                var effects = Wire.Array(Wire.Object(receipt["impact"])["effects"]).Select(Wire.Object).ToArray();
+                Check(effects.Length == 2 && Equals(effects[0]["mechanism"], "dragHandoff") &&
+                      Equals(effects[1]["stage"], "input"), "handoff-only receipt lost the actual preparation order");
+            }
+            input = new Input();
             using (var owner = Owner(input))
             {
                 string id = Guid.NewGuid().ToString();
@@ -133,6 +180,22 @@ namespace ComputerUse.Windows
                 owner.Stop("connection_closed");
                 Check(input.Events.Last().Flags == 4 && input.Releases == 1, "disconnect did not release original pair");
             }
+            var timedOut = new TimedOutRelease { UncertainUp = true };
+            var guarded = Owner(timedOut);
+            try
+            {
+                var id = Guid.NewGuid().ToString();
+                Send(guarded, "drag_begin", P(id));
+                var result = Send(guarded, "drag_end", Wire.Obj("gestureId", id));
+                var status = State(guarded, id);
+                Check(Equals(result["dispatch"], "unknown") && Equals(result["cleanup"], "complete") &&
+                      timedOut.Cancels == 1 && timedOut.Releases == 1 && Equals(status["state"], "unknown") &&
+                      status["releaseDispatch"] == null, "uncertain UP must clean the reservation and retain uncertainty");
+                Check(!guarded.Admit("click", Wire.Obj(), false, R()), "a confirmed cancellation blocked unrelated input");
+                Send(guarded, "drag_end", Wire.Obj("gestureId", id));
+                Check(timedOut.Events.Count(e => e.Flags == 4) == 1, "repeated release sent UP after cancellation");
+            }
+            finally { try { guarded.Dispose(); } catch (Failure) { } }
             input = new Input();
             var uncertain = Owner(input);
             try
@@ -172,10 +235,134 @@ namespace ComputerUse.Windows
                 Check((string)result["dispatch"] == "partial" && (string)Wire.Object(effects[0])["state"] == "notInvoked" &&
                     (string)Wire.Object(effects[1])["state"] == "invoked", "cleanup UP fabricated a move input effect");
             }
+            var deleted = new Directed();
+            using (var owner = Owner(deleted))
+            {
+                string id = Guid.NewGuid().ToString();
+                Send(owner, "drag_begin", P(id));
+                deleted.Gone = true;
+                Send(owner, "drag_end", Wire.Obj("gestureId", id));
+                Check(deleted.Cancelled == 1 && deleted.Releases == 1 && deleted.Events.Count == 1 &&
+                    Equals(State(owner, id)["releaseDispatch"], "notDispatched"),
+                    "a destroyed child left its directed pair in the sender");
+            }
+            Takeover();
+            ChangedDuringTakeover();
+            StepBudget();
             Coordinates();
+            DirectedWindowPixels();
             InitialCleanupPosition();
             Bridge();
-            Console.WriteLine("Windows App held owner: 12 scenarios passed; controlled ports, not real desktop acceptance.");
+            Console.WriteLine("Windows App held owner and coordinate checks passed.");
+        }
+        sealed class Directed : Input, INativeAppInputOwner
+        {
+            internal volatile bool User;
+            internal readonly ManualResetEventSlim Closed = new ManualResetEventSlim();
+            internal int Cancelled;
+            public bool TakenOver { get { return User; } }
+            internal bool LostCaptureIdentity;
+            public bool CancelPair() { Cancelled++; Closed.Set(); return !LostCaptureIdentity; }
+        }
+        static void ChangedDuringTakeover()
+        {
+            var input = new Directed { LostCaptureIdentity = true };
+            using (var owner = Owner(input))
+            {
+                string id = Guid.NewGuid().ToString();
+                Send(owner, "drag_begin", P(id, timeout: 10000));
+                input.User = true;
+                Check(input.Closed.Wait(1200), "did not end the original reservation");
+                var state = State(owner, id);
+                Check(Equals(state["state"], "unknown") && Equals(state["releaseDispatch"], "notDispatched"),
+                    "a capture transfer at activation was reported as a confirmed cancellation");
+                var end = Send(owner, "drag_end", Wire.Obj("gestureId", id));
+                Check(Equals(end["errorCode"], "execution_unknown") && Equals(end["dispatch"], "notDispatched")
+                      && Equals(end["cleanup"], "failed") && input.Events.Count == 1 && input.Cancelled == 1
+                      && input.Releases == 1, "a retry did not preserve the capture uncertainty or repeated input");
+                input.User = input.LostCaptureIdentity = false;
+                var fresh = Guid.NewGuid().ToString();
+                Send(owner, "drag_begin", P(fresh));
+                Send(owner, "drag_end", Wire.Obj("gestureId", fresh));
+                Check(input.Events.Count == 3 && input.Releases == 2 && input.Cancelled == 1,
+                      "an ended reservation blocked the next independent pair");
+            }
+        }
+        static void StepBudget()
+        {
+            var input = new Directed();
+            using (var owner = Owner(input))
+            {
+                string id = Guid.NewGuid().ToString();
+                var start = new Request(CancellationToken.None, 4000);
+                Send(owner, "drag_begin", P(id, timeout: 8000), r: start);
+                var move = new Request(CancellationToken.None, 2000);
+                Send(owner, "drag_move", Move(id, 60), r: move);
+                var end = new Request(CancellationToken.None, 500);
+                Send(owner, "drag_end", Wire.Obj("gestureId", id), r: end);
+                Check(input.Deadlines.Count >= 3 && input.Deadlines.First() == start.Deadline &&
+                    input.Deadlines.Skip(1).Take(input.Deadlines.Count - 2).All(value => value == move.Deadline) &&
+                    input.Deadlines.Last() == end.Deadline,
+                    "a held input event did not receive the budget of its own call");
+            }
+        }
+        static void Takeover()
+        {
+            foreach (bool moving in new[] { false, true })
+            {
+                var input = new Directed();
+                using (var owner = Owner(input))
+                {
+                    string id = Guid.NewGuid().ToString();
+                    Send(owner, "drag_begin", P(id, timeout: 10000));
+                    if (moving)
+                    {
+                        input.Moving = () => input.User = true;
+                        var moved = Send(owner, "drag_move", Move(id, 150));
+                        Check(Equals(moved["dispatch"], "partial") && moved["errorCode"] != null,
+                              "drag after takeover should retain its accepted prefix");
+                    }
+                    else input.User = true;
+                    Check(input.Closed.Wait(1200), "held pointer ignored user takeover while waiting for the next RPC");
+                    var state = State(owner, id);
+                    Check(Equals(state["state"],"released") && Equals(state["endReason"],"user_takeover")
+                        && Equals(state["releaseDispatch"], "notDispatched"), "takeover reported a fabricated UP");
+                    Check(Equals(Send(owner, "drag_end", Wire.Obj("gestureId",id))["dispatch"], "notDispatched")
+                        && input.Events.Count == (moving ? 2 : 1) && input.Cancelled == 1 && input.Releases == 1,
+                        "a stale client resumed or replayed a relinquished button");
+                }
+            }
+        }
+        static void DirectedWindowPixels()
+        {
+            var display = new NativeCaptureGeometry(0, 0, 800, 600, 800);
+            var image = new NativeCaptureGeometry(100, 100, 300, 200, 300);
+            var capture = new NativePointerCapture(Target(), image, display, "primary", new[] { display });
+            var moved = new NativeCapturedWindowFrame(-120, -60, 300, 200);
+            var start = capture.Point(20, 30);
+            var client = NativeCapturedPointerFrame.Project(capture, moved, start, directed: true);
+            Check(client.X == -100 && client.Y == -30, "a directed window pixel was clipped to the display");
+            try
+            {
+                NativeCapturedPointerFrame.Project(capture, moved, start);
+                throw new Exception("the global pointer accepted a point outside the desktop");
+            }
+            catch (Failure ex) { Check(ex.Code == "invalid_request", "global pointer lost the display error"); }
+            var inside = NativeCapturedPointerFrame.Project(capture, moved, capture.Point(140, 80));
+            Check(inside.X == 20 && inside.Y == 20, "an on-display global pixel was lost");
+            try
+            {
+                NativeCapturedPointerFrame.Project(capture, moved, new NativePointerPoint(99, 100), directed: true);
+                throw new Exception("a directed point escaped its retained image");
+            }
+            catch (Failure ex) { Check(ex.Code == "invalid_request", "directed pointer lost the image error"); }
+            try
+            {
+                var resized = new NativeCapturedWindowFrame(-120, -60, 301, 200);
+                NativeCapturedPointerFrame.Project(capture, resized, start, directed: true);
+                throw new Exception("a resized window retained stale directed pixels");
+            }
+            catch (Failure ex) { Check(ex.Code == "snapshot_expired", "directed pointer lost the resize error"); }
         }
         static void Coordinates()
         {
@@ -213,7 +400,7 @@ namespace ComputerUse.Windows
         }
         sealed class Endpoints : INativeAppDragEndpoints
         {
-            public Dictionary<string, object> Resolve(Dictionary<string, object> target, Dictionary<string, object> p, Request r)
+            public Dictionary<string, object> Resolve(Dictionary<string, object> target, Dictionary<string, object> p, bool press, Request r)
             { return Wire.Obj("x", p["x"], "y", p["y"]); }
         }
         static void Bridge()
@@ -228,8 +415,11 @@ namespace ComputerUse.Windows
                 Check(writer.Capabilities.Contains("nativeAppHeldDragV1"), "qualified endpoint capability missing");
                 var target = Target(session);
                 var intent = Wire.Obj("kind", "drag_begin", "parameters", P(id));
-                var runtime = new NativeRuntime(session, null, writer, null, heldDrag: proxy);
+                bool observed = false;
+                var runtime = new NativeRuntime(session, null, writer, null, heldDrag: proxy,
+                    observeOwner: scope => { observed = NativeWriteOperation.Same(scope, target); return () => true; });
                 var begun = Wire.Object(runtime.Perform("begin", Wire.Obj("mode", "write", "target", target, "intent", intent), R()));
+                Check(observed, "a directed drag must observe ownership before resolution without keyboard negotiation");
                 var command = Wire.Obj("operation", begun["operation"], "step", 1, "command",
                     Wire.Obj("kind", "app_drag", "primitiveId", "app_drag", "target", target, "foreground", false));
                 var result = Wire.Object(runtime.Perform("execute", command, R()));

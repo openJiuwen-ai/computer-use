@@ -18,6 +18,7 @@ from computer_use.interaction.query.instances.membership import ancestor, ancest
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
     allowed,
+    coalesce_menu_matches,
     display_selection,
     member_target,
     refresh,
@@ -415,8 +416,9 @@ class AgentInterfacePipeline:
         # lookup by its original root. Unreturned/background reads grant no
         # new name/path context. A retired popup is not
         # the App's lifetime: a fresh name query may use the App's already
-        # actually delivered current primary. Fixed handles and numbered references do
-        # not acquire this recovery, and no input/image delivery is advanced.
+        # actually delivered primary. A fixed Windows scope may
+        # renew the UIA proxy of its original window only. Numbered references
+        # keep their original binding. Input and image delivery do not advance.
         from computer_use.session.lookup_continuation import current_lookup_continuation
 
         # pylint: disable-next=protected-access
@@ -436,7 +438,8 @@ class AgentInterfacePipeline:
                 "stale_target",
             )
         # pylint: disable-next=protected-access
-        if ui._anchor is not None:
+        anchor = ui._anchor
+        if anchor is not None:
             from .scope import lookup_window
 
             # Acquire only the specified root's query facts inside this lookup.
@@ -579,10 +582,14 @@ class AgentInterfacePipeline:
                     )
                 except QueryRootUnavailable as error:
                     failed = self.controller.state(owner).query_target
-                    # pylint: disable-next=protected-access
-                    if reconciled or ui._anchor is not None or menu_only:
-                        raise
                     failed_binding = error.binding
+                    # A Windows observation store may expire while the same
+                    # verified HWND survives. A fixed query may renew only
+                    # that exact root, never follow another window.
+                    if reconciled or menu_only or (
+                        anchor is not None and (error.native_domain != "UIA" or failed_binding.root_window != anchor)
+                    ):
+                        raise
                     if failed != failed_binding or instance.owners.get(failed_binding.root_window) is not owner:
                         raise
                     if failed_binding.session != instance.session:
@@ -600,7 +607,7 @@ class AgentInterfacePipeline:
             if recovery is not None:
                 reconciled = True
                 owner, error = recovery
-                # Disprove only this AX proxy, not its physical Window. The
+                # Disprove only this query proxy, not its physical Window. The
                 # pure lookup has dispatched no input; reuse the original
                 # budget for one current App catalogue and exact-root retry.
                 self.controller.state(owner).query_target = None
@@ -611,10 +618,10 @@ class AgentInterfacePipeline:
                     same_surface = (current["instance"], current["surface"]) == (
                         error.binding.instance, error.binding.surface,
                     )
-                    if same_surface and WindowIdentity.of(current) in lookup_windows:
+                    if same_surface and (anchor is not None or WindowIdentity.of(current) in lookup_windows):
                         self.controller.state(owner).query_target = member_target(instance, current)
                 owners, incomplete = lookup_sources()
-                if not owners or incomplete:
+                if not owners or incomplete or (anchor is not None and owner not in owners):
                     raise error
                 continue
             stop_search = bool(matched or incomplete) or not owners
@@ -625,6 +632,8 @@ class AgentInterfacePipeline:
             if remaining is not None:
                 delay = min(delay, remaining / 1000)
             await asyncio.sleep(delay)
+        if len(matched) > 1:
+            coalesce_menu_matches(instance, matched, (self.controller.state(o).query_target for o in owners))
         if len(matched) > 1:
             raise local_failure(
                 "the name/path matches controls in several member windows",
@@ -838,9 +847,8 @@ class AgentInterfacePipeline:
         self, ui: UIHandle, intent: str, points: tuple[Point | ElementSnapshot, ...], options: Record, control: Control,
         *, global_input=False, image=None,
     ) -> ActionResult:
-        if intent == "click" and "pointerOnly" in options and self.controller.transport.platform != "macos":
-            # Other adapters already use pointer delivery for coordinates. Keep
-            # their existing strict wire schemas unchanged by this macOS option.
+        if intent == "click" and "pointerOnly" in options and self.controller.transport.platform not in ("macos", "windows"):
+            # Older coordinate-only adapters do not accept this wire option.
             options = {key: value for key, value in options.items() if key != "pointerOnly"}
         return await InterfacePointerPipeline(self.controller, self.write).run(
             ui, intent, points, options, control, global_input=global_input, image=image

@@ -6,10 +6,21 @@ namespace ComputerUse.Windows
 {
     internal static class NativeClickAction
     {
+        internal const string ShowMenu = "Win32.OpenMenu";
+        internal const string SelectMenu = "Win32.SelectMenuItem";
+        internal const string LegacyDefault = "LegacyIAccessible.DoDefaultAction";
+        internal const string OpenSubmenu = "LegacyIAccessible.OpenSubmenu";
+
         internal static bool UnambiguousInvoke(NativeObjectState state)
         {
             return !state.Actions.Any(action => action == "ExpandCollapse.Expand" || action == "Toggle.Toggle" ||
                                                action == "SelectionItem.Select");
+        }
+        internal static bool DefaultSelection(NativeObjectState state)
+        {
+            return state.ActionsComplete && new[] { "ControlType.DataItem", "ControlType.TreeItem", "ControlType.ListItem",
+                                                    "ControlType.TabItem", "ControlType.RadioButton" }.Contains(state.Role) &&
+                   Select(state, false) == "SelectionItem.Select";
         }
         internal static bool DefaultToggle(NativeObjectState state)
         {
@@ -30,16 +41,22 @@ namespace ComputerUse.Windows
                 if (state.Role != "ControlType.ComboBox" && state.Role != "ControlType.MenuItem" &&
                     state.Role != "ControlType.SplitButton")
                     return null;
-                actions = new[] { "ExpandCollapse.Expand" };
+                actions = state.Role == "ControlType.MenuItem"
+                    ? new[] { ShowMenu, "ExpandCollapse.Expand", OpenSubmenu } : new[] { "ExpandCollapse.Expand" };
             }
             else switch (state.Role)
             {
-                case "ControlType.ComboBox":
                 case "ControlType.MenuItem":
+                    actions = new[] { ShowMenu, SelectMenu, "ExpandCollapse.Expand", OpenSubmenu, LegacyDefault, "Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select" };
+                    break;
+                case "ControlType.ComboBox":
                     actions = new[] { "ExpandCollapse.Expand", "Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select" };
                     break;
+                case "ControlType.Button":
+                    actions = new[] { LegacyDefault, "Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select" };
+                    break;
                 case "ControlType.CheckBox":
-                    actions = new[] { "Toggle.Toggle", "Invoke.Invoke", "SelectionItem.Select" };
+                    actions = new[] { LegacyDefault, "Toggle.Toggle", "Invoke.Invoke", "SelectionItem.Select" };
                     break;
                 case "ControlType.DataItem":
                 case "ControlType.TreeItem":

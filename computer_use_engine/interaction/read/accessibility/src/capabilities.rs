@@ -223,6 +223,40 @@ mod tests {
     }
 
     #[test]
+    fn windows_group_requires_its_own_writable_range_to_keep_keyboard_input() {
+        let features = ["nativeTextInput"].map(str::to_owned);
+        for (kind, focus, writable, extra, status, direct) in [
+            ("ControlType.Group", true, "false", "", "", true),
+            ("Group", true, "false", "", "", true),
+            ("Group", true, "false", r#","Value.IsReadOnly":true"#, "", false),
+            ("Group", true, "false", "", r#""Text.IsReadOnly":{"state":"error"}"#, false),
+            ("Group", true, "true", "", "", false),
+            ("Group", true, r#""mixed""#, "", "", false),
+            ("Group", false, "false", "", "", false),
+            ("Pane", true, "false", "", "", false),
+        ] {
+            let group = |selection: &str| row(&format!(r#"{{
+                "node":"e","values":{{"ControlType":"{kind}","IsKeyboardFocusable":{focus},
+                    "SupportedPatterns":["TextPatternIdentifiers.Pattern"],
+                    "Text.IsReadOnly":{writable},"Text.SupportedTextSelection":"{selection}"{extra}}},
+                "fieldStatus":{{{status}}}
+            }}"#));
+            let node = group("Single");
+            assert_eq!(portable::input_container("windows", &node), Some(!direct));
+            let caps = portable::capabilities("windows", &node, &features, None).unwrap();
+            assert_eq!(caps.type_text == Support::Available, direct);
+            assert_ne!(caps.replace_text, Support::Available);
+            let virtual_input = ["nativeTextInput", "nativeVirtualInputV1"].map(str::to_owned);
+            let caps = portable::capabilities("windows", &node, &virtual_input, None).unwrap();
+            assert_eq!(caps.replace_text == Support::Available, direct);
+            let unavailable = group("None");
+            let caps = portable::capabilities("windows", &unavailable, &virtual_input, None).unwrap();
+            assert_eq!(caps.type_text == Support::Available, direct);
+            assert_ne!(caps.replace_text, Support::Available);
+        }
+    }
+
+    #[test]
     fn capability_status_restricts_display_without_guessing_an_input_route() {
         let features = ["nativeActionIntents", "nativeActuators", "nativeTextInput", "nativeKeyboardIntents"];
         let features = features.map(str::to_owned);

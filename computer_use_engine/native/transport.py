@@ -34,6 +34,7 @@ from computer_use.native.contracts import (
     HostPolicy,
     InputContext,
     InputEffect,
+    InputProgress,
     Knowledge,
     NativeImpact,
     OpenedOperation,
@@ -47,10 +48,11 @@ from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.preview import follow_input_preview
 from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
+from computer_use.protocol.execution import directed_input_intents, virtual_keyboard_intents
 from computer_use.protocol.primitives import utf16_length
 from computer_use.protocol.records import relation_end, relation_slots
 from computer_use.session.capture_options import visual_text_requested
-from computer_use.session.operations import application_activity_scope
+from computer_use.session.operations import application_activity_scope, current_operation_budget
 
 if TYPE_CHECKING:
     from computer_use.protocol.records import Record
@@ -112,7 +114,7 @@ def decode_context(value):
     current = value.get("currentReceiver")
     if current is not None:
         values["current_receiver"] = CurrentReceiverEvidence(
-            current["state"], current["node"], tuple(current["ancestors"]), current.get("detail", "")
+            current["state"], current["node"], tuple(current["ancestors"]), current.get("detail", ""), current.get("source")
         )
     for name in ("selection_known", "geometry_current", "window_route", "pointer_route"):
         values[name] = Knowledge(values[name])
@@ -175,6 +177,7 @@ def decode_click_receipt(value):
 def decode_native_impact(value):
     if value is None:
         return None
+    desktop = value.get("desktopChanges")
     return NativeImpact(
         value["coverage"],
         tuple(InputEffect(**item) for item in value["effects"]),
@@ -182,6 +185,13 @@ def decode_native_impact(value):
         value["clipboardRestoration"],
         value.get("omittedEffects", 0),
         value.get("foregroundRestoration", "unavailable"),
+        None if desktop is None else {
+            "keyboard_focus": desktop["keyboardFocus"], "cursor": desktop["cursor"],
+            "target_order": desktop["targetOrder"], "clipboard": desktop["clipboard"],
+            "input_activity": desktop["inputActivity"], "global_input": desktop["globalInput"],
+            **({"capture": desktop["capture"]} if "capture" in desktop else {}),
+            **({"cursor_clip": desktop["cursorClip"]} if "cursorClip" in desktop else {}),
+        },
     )
 
 
@@ -201,6 +211,7 @@ def decode_step_result(value, *, platform=None):
             InputEffect("preparation", "focus", "process", "processApplicationActivationNotification", "invoked"),
         )
     )
+    progress = value.get("inputProgress")
     return StepResult(
         decode_binding(value["target"]), Dispatch(value["dispatch"]), value["detail"],
         tuple(value["preparation"]), Confirmation(value["confirmation"]), Cleanup(value["cleanup"]),
@@ -208,6 +219,10 @@ def decode_step_result(value, *, platform=None):
         decode_click_receipt(value.get("click")), impact,
         value.get("appChangeInputBaseline"), value.get("satisfiedIntent"), value.get("observeWindowLayout", False),
         value.get("observationIntent"), local_activity_only,
+        input_progress=None if progress is None else InputProgress(
+            progress["unit"], progress["planned"], progress["acceptedAtLeast"], progress["confirmedAtLeast"],
+            progress["moreMayHaveRun"], progress["stopReason"], tuple(progress["held"]),
+        ),
     )
 
 
@@ -375,7 +390,20 @@ class ConnectionPort:
         )
         if intent_evidence:
             request["intentEvidence"] = "v1"
+        virtual_input = (
+            self.platform == "windows" and mode == "write" and isinstance(target, Binding)
+            and target.surface is not None
+            and (
+                intent["kind"] in virtual_keyboard_intents and "nativeVirtualInputV1" in self.capabilities
+                or intent["kind"] in directed_input_intents and "nativeDirectedInputV1" in self.capabilities
+            )
+        )
+        if virtual_input:
+            request["virtualInput"] = "v1"
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
+        if value.get("virtualInput") != request.get("virtualInput"):
+            self.calls.retired = True
+            raise ValueError("Native begin did not acknowledge the requested virtual input contract")
         if value.get("actionIntentOffers") != request.get("actionIntentOffers"):
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested action intent offers")
@@ -388,7 +416,12 @@ class ConnectionPort:
         bound = decode_binding(value["target"])
         if mode == "write":
             follow_input_preview(self.connection, target, bound, intent)
-        self._operations[value["operation"]] = (self.connection.session_identity, original, version, action_offers)
+        # Only an addressed write may retain desktop observations across the
+        # public read suffix. Nested read leases and Computer keep ordinary cleanup.
+        addressed = mode == "write" and isinstance(target, Binding) and target.root_window is not None
+        self._operations[value["operation"]] = (
+            self.connection.session_identity, original, version, action_offers, addressed, virtual_input,
+        )
         while len(self._operations) > 8:
             self._operations.pop(next(iter(self._operations)))
         return OpenedOperation(
@@ -640,6 +673,8 @@ class ConnectionPort:
             raise ValueError("Native inspection changed the selected receiver relationship")
         if not launch and (value["input"].get("currentReceiver") is not None) != current_receiver:
             raise ValueError("Native inspection changed the requested current receiver observation")
+        if current_receiver and "source" in value["input"]["currentReceiver"] and not self._virtual_input(operation):
+            raise ValueError("Unnegotiated virtual input receiver")
         version = self._operations[operation][2]
         if any(("click" in p) != (version in ("v1", "v2", "v3")) for p in value["primitives"]):
             raise ValueError("Native primitive does not match the negotiated click contract")
@@ -648,6 +683,8 @@ class ConnectionPort:
         native_intent_evidence = "nativeIntentEvidenceV1" in self.capabilities
         original_intent = json.loads(self._operations[operation][1])
         action_offers = self._operations[operation][3]
+        if any("mechanismFamily" in p for p in value["primitives"]) and not self._virtual_input(operation):
+            raise ValueError("Unnegotiated virtual input mechanism")
         if any("satisfiesIntent" in p for p in value["primitives"]) and (
             not action_offers or original_intent["kind"] != "openMenu"
         ):
@@ -678,6 +715,7 @@ class ConnectionPort:
                 click=decode_click_offer(p.get("click"), version, self.platform, action_offers=action_offers),
                 global_input=Knowledge(p.get("globalInput", "unknown")),
                 keyboard_editing=p.get("keyboardEditing"),
+                mechanism_family=p.get("mechanismFamily"),
                 satisfies_intent=p.get("satisfiesIntent"),
                 text_route=(p.get("textRoute") if native_intent_evidence
                             else legacy_text_route(self.platform, original_intent, value, p)),
@@ -1169,9 +1207,48 @@ class ConnectionPort:
             raise ValueError("Native capture exceeded its requested image budget")
         return value
 
+    def _virtual_input(self, operation):
+        return self._operations[operation][5]
+
+    def _check_capture(self, operation, value):
+        desktop = (value.get("impact") or {}).get("desktopChanges") or {}
+        if ("capture" in desktop or "cursorClip" in desktop) and not self._virtual_input(operation):
+            self.calls.retired = True
+            raise ValueError("Unnegotiated foreground capture or cursor confinement evidence")
+
+    def _check_progress(self, operation, command, value):
+        progress = value.get("inputProgress")
+        if progress is None:
+            return
+        if (not self._virtual_input(operation) or command.prepare
+                or command.primitive.unit not in ("key_sequence", "native_text_edit")):
+            self.calls.retired = True
+            raise ValueError("Unnegotiated or misplaced virtual input progress")
+        intent = command.intent
+        if intent.kind == "key":
+            valid = command.primitive.unit == "key_sequence" and progress["unit"] in ("keyEvent", "command")
+        else:
+            length = utf16_length(intent.parameters["text"])
+            valid = progress["unit"] == "utf16" and progress["planned"] == length
+            if intent.kind == "replace" and length == 0:
+                # An Edit control clears its selection with one command. A
+                # windowless range consumes a paired Delete on its frame.
+                valid = progress["unit"] == "command" or (
+                    command.primitive.unit == "key_sequence"
+                    and progress["unit"] == "keyEvent"
+                    and progress["planned"] == 2
+                )
+            if command.primitive.unit == "native_text_edit":
+                valid = valid and progress["acceptedAtLeast"] in (0, progress["planned"])
+        if not valid:
+            self.calls.retired = True
+            raise ValueError("Input progress changed the requested input units")
+
     async def execute(self, operation, step, command, timeout_ms):
         original = self._check(operation)
         version = self._operations[operation][2]
+        if command.primitive.mechanism_family is not None and not self._virtual_input(operation):
+            raise ValueError("Unnegotiated virtual input mechanism")
         if command.primitive.unit == "native_selection" and version not in ("v2", "v3"):
             raise ValueError("Native selection requires the negotiated v2 click contract")
         if (
@@ -1248,9 +1325,22 @@ class ConnectionPort:
             target=encode_target(command.target),
             foreground=command.foreground,
         )
-        value = await self.connection.request(
-            "execute", dict(operation=operation, step=step, command=wire), dict(timeoutMs=timeout_ms)
-        )
+        options = dict(timeoutMs=timeout_ms)
+        if self._virtual_input(operation) and command.primitive.unit in ("key_sequence", "native_text_edit"):
+            def cancelled_reply(raw):
+                self._check(operation)
+                receipt = self._decode_execute(operation, command, version, raw)
+                if receipt.target != command.target:
+                    raise ValueError("Cancelled input changed its target")
+                return receipt
+
+            options["onCancelledReply"] = cancelled_reply
+        value = await self.connection.request("execute", dict(operation=operation, step=step, command=wire), options)
+        return self._decode_execute(operation, command, version, value)
+
+    def _decode_execute(self, operation, command, version, value):
+        self._check_capture(operation, value)
+        self._check_progress(operation, command, value)
         if ("click" in value) != (version in ("v1", "v2", "v3")):
             self.calls.retired = True
             raise ValueError("Native receipt does not match the negotiated click contract")
@@ -1336,11 +1426,18 @@ class ConnectionPort:
         self._check(operation)
         owner = current_return.get()
         params = {"operation": operation}
-        # The click contract is present only on an addressed write. Ordinary
-        # reads and direct Computer calls retain their existing finish contract.
-        owned_click = owner is not None and owner.port is self and (self._operations[operation][2] is not None)
-        if owned_click and self.platform == "macos" and ("nativePostwriteForegroundReturn" in self.capabilities):
-            params["afterObservation"] = True
+        if owner is not None and owner.port is self and "nativePostwriteForegroundReturn" in self.capabilities:
+            opened = self._operations[operation]
+            if self.platform == "macos" and opened[2] is not None:
+                params["afterObservation"] = True
+            elif self.platform == "windows" and opened[4]:
+                # A cancelled directed operation has no read suffix.
+                # Close it with finish.
+                # Deferring would leave the driver waiting for a new claim
+                # that the cancelled operation budget cannot admit.
+                budget = current_operation_budget() if self._virtual_input(operation) else None
+                if budget is None or not budget.cancelled():
+                    params["afterObservation"] = True
         generation = self.connection.session_identity
         value = await self.connection.request("finish", params, dict(timeoutMs=1000))
         if "foregroundPending" in value:
@@ -1357,6 +1454,7 @@ class ConnectionPort:
         value = await self.connection.request(
             "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
         )
+        self._check_capture(operation, value)
         return ForegroundReturnReceipt(
             decode_native_impact(value["impact"]), tuple(value["preparation"]), Cleanup(value["cleanup"])
         )

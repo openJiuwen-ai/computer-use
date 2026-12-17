@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Settle macOS foreground restitution without changing the original delivery or its read suffix."""
+"""Settle foreground evidence and restitution without changing the original delivery or its read suffix."""
 
 import asyncio
 
@@ -37,6 +37,14 @@ def merge_return(impact, delta):
         "clipboard_restoration": actual.get("clipboard_restoration", "unknown"),
         "omitted_effects": omitted,
     }
+    desktop = actual.get("desktop_changes") or {}
+    later = observed.get("desktop_changes") or {}
+    if desktop or later:
+        final["desktop_changes"] = {
+            key: next(state for state in ("yes", "unknown", "no")
+                      if state in (desktop.get(key, "unknown"), later.get(key, "unknown")))
+            for key in dict.fromkeys((*desktop, *later))
+        }
     attempt = {**last, "actual": final, "cleanup": delta.cleanup.value if delta else "unknown"}
     if delta and delta.preparation:
         attempt["preparation"] = (*(last.get("preparation") or ()), *delta.preparation)

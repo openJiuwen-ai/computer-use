@@ -134,7 +134,18 @@ class NativeGraph:
             available = min(2000, self.max_nodes - len(self.nodes))
             if available < 1:
                 self.fail("observation_incomplete", "Query exhausted its native node budget.")
-            batch = await self._collect_nodes(token, available, self.max_depth if depth is None else depth)
+            try:
+                batch = await self._collect_nodes(token, available, self.max_depth if depth is None else depth)
+            except ComputerUseError as error:
+                # An isolated UIA worker can lose its node store while the
+                # original window checkpoint survives. Only a fresh path query
+                # can reacquire that root. Never infer this from error prose.
+                if (
+                    self.platform == "windows" and token == self.root.node and not self.nodes
+                    and error.code == "stale_target" and error.target == "observationNode" and error.effect == "none"
+                ):
+                    raise QueryRootUnavailable(self.root, native_domain="UIA", native_code=None) from error
+                raise
             self._remember_nodes(batch)
         node = self.nodes[token]
         if self.platform == "macos" and token == self.root.node:
@@ -301,6 +312,25 @@ class NativeGraph:
             values["sensitive"] = await self._field(token, "sensitive")
         return normalize_control_values(self.platform, values)
 
+    async def _read_relation(self, token, key):
+        """Acquire the first page on the current operation and bind its actual observation."""
+        cache_key = token, key
+        page = await self.port.query_relation(
+            self.operation, replace(self.root, node=token), key, None, min(2000, self.max_nodes), self.remaining()
+        )
+        relation = page["relation"]
+        if (
+            page["session"] != self.root.session
+            or page["surface"] != self.root.surface
+            or page["platform"] != self.platform
+            or relation["source"] != token
+            or relation["property"] != key
+        ):
+            raise ValueError("Supplementary native relation changed its source or scope")
+        self.edges[cache_key] = relation
+        self.edge_sources[cache_key] = [page["observed"]["id"]]
+        return relation
+
     async def _relation(self, token, kind, *, read_missing=False, optional=False):
         await self._node(token)
         key = self.relations.get(kind)
@@ -311,25 +341,7 @@ class NativeGraph:
             return self.completed_edges[cache_key]
         relation = self.edges.get(cache_key)
         if relation is None and read_missing:
-            page = await self.port.query_relation(
-                self.operation, replace(self.root, node=token), key, None, min(2000, self.max_nodes), self.remaining()
-            )
-            relation = page["relation"]
-            invalid_token_condition = (
-                True
-                if (
-                    page["session"] != self.root.session
-                    or page["surface"] != self.root.surface
-                    or page["platform"] != self.platform
-                    or relation["source"] != token
-                    or relation["property"] != key
-                )
-                else False
-            )
-            if invalid_token_condition:
-                raise ValueError("Supplementary native relation changed its source or scope")
-            self.edges[cache_key] = relation
-            self.edge_sources[cache_key] = [page["observed"]["id"]]
+            relation = await self._read_relation(token, key)
         if relation is None:
             self.fail("observation_incomplete", "Required native relation was not collected: " + kind)
         # Standard AX optional relationships use unsupported for leaf/absent

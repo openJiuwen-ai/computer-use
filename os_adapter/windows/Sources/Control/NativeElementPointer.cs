@@ -24,7 +24,12 @@ namespace ComputerUse.Windows
                    destination == Native.WindowFromPoint(new Native.POINT { X = point.X, Y = point.Y });
         }
 
-        public NativePointerPoint Locate(Dictionary<string, object> target, object pixel, Request r)
+        NativePointerPoint INativeGlobalPointer.Locate(Dictionary<string, object> target, object pixel, Request r)
+        {
+            return Locate(target, pixel, r, directed: false);
+        }
+
+        internal NativePointerPoint Locate(Dictionary<string, object> target, object pixel, Request r, bool directed)
         {
             if (target["capture"] != null)
             {
@@ -41,7 +46,7 @@ namespace ComputerUse.Windows
                 var window = windows.Validate(target, r);
                 var frame = Native.Bounds(window.Native.Handle);
                 return NativeCapturedPointerFrame.Project(image,
-                    new NativeCapturedWindowFrame(frame.X, frame.Y, frame.Width, frame.Height), point);
+                    new NativeCapturedWindowFrame(frame.X, frame.Y, frame.Width, frame.Height), point, directed);
             }
             if (target["node"] == null || pixel != null)
                 throw new Failure("invalid_request", "an element location needs an element and no image coordinates");
@@ -201,8 +206,9 @@ namespace ComputerUse.Windows
         {
             try
             {
-                return NativeElementHit.Observe(
-                    node.Element, node.Runtime, () => UiaElement.FromPoint(point), NativeReadStore.Runtime,
+                UiaElement hit = null;
+                var observed = NativeElementHit.Observe(
+                    node.Element, node.Runtime, () => hit = UiaElement.FromPoint(point), NativeReadStore.Runtime,
                     UiaClient.Parent, value => windows.Within(value, node.Window, r),
                     value =>
                     {
@@ -215,6 +221,9 @@ namespace ComputerUse.Windows
                         });
                     },
                     r.Check, competing => DistinctTargetWindow(node, competing, r));
+                if (observed.Kind == NativeElementHitKind.OtherControl && NativeMenuBarHit.SameItem(node, hit, point, r))
+                    return new NativeElementHit(NativeElementHitKind.Target);
+                return observed;
             }
             catch (ElementNotAvailableException error)
             {
@@ -328,10 +337,7 @@ namespace ComputerUse.Windows
                 Foreground = active,
                 ForegroundReady = foregroundReady,
                 Recipient = destination,
-                CaptureBlocked = known && gui.Capture != IntPtr.Zero && (!belongs || sibling),
-                Occlusion = gesture.CanActivateWindow
-                                ? ReadOcclusion(interaction.Native, point, known, gui, physicalReady, r)
-                                : null
+                CaptureBlocked = known && gui.Capture != IntPtr.Zero && (!belongs || sibling)
             };
         }
 
