@@ -7,7 +7,7 @@
 openJiuwen 的跨平台桌面好帮手。<br>
 看清界面，动手操作，再确认结果。
 
-[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [English](README.md)
+[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [OS-Omni](#os-omni-v1) &nbsp; · &nbsp; [English](README.md)
 
 | Baba Is You · 解谜操作 | Blender · 场景编辑 |
 | :---: | :---: |
@@ -297,6 +297,22 @@ CUA
     </tr>
   </tbody>
 </table>
+
+## OS-Omni v1
+
+**Jiuwen CUA + DeepSeek V4.1 Flash（1017）** 在五个平台上完成了 **172/240 项任务（71.7%）**。根据 OS-Omni 官方分项数据，同一模型在这五个平台上共完成 **66/240 项（27.5%）**，两者相差 **44.2 个百分点**。
+
+| 平台 | Jiuwen CUA + DeepSeek | [官方 DeepSeek 成绩](https://github.com/OS-Copilot/OS-Omni/blob/main/platform_summary.csv) | [官方榜单最高分（模型）](https://os-copilot.github.io/OS-Omni-Home/#leaderboard) |
+| --- | ---: | ---: | --- |
+| Linux | **87.5%**（42/48） | 62.5%（30/48） | 95.8% · Gemini 4 |
+| macOS | **64.6%**（31/48） | 16.7%（8/48） | 54.2% · Claude Opus 5.5 |
+| Windows | **83.3%**（40/48） | 22.9%（11/48） | 66.7% · GPT-6-Astra |
+| Web | **81.3%**（39/48） | 22.9%（11/48） | 87.5% · GPT-6-Astra |
+| iOS | **41.7%**（20/48） | 12.5%（6/48） | 41.7% · Claude Opus 5.5 |
+
+在单独的 macOS 评测中，**Jiuwen CUA + Qwen4-35B-A3B** 经 RSI 优化后完成了 **32/48 项任务（66.67%）**。官方榜单尚未收录该模型。
+
+> **评测口径**　五平台汇总不含 Android 和跨设备任务。[官方评测协议](https://os-copilot.github.io/OS-Omni-Home/#method)仅允许通过截图观察界面。本项目的 DeepSeek 评测在 macOS 和 iOS 上还允许读取无障碍树。macOS 上也允许使用终端，31 个通过项中有 1 项通过直接写入应用数据库完成。由于工具权限不同，表中成绩仅供参考。
 
 ## 参与贡献
 

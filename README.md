@@ -7,7 +7,7 @@
 openJiuwen's cross-platform desktop companion.<br>
 Read the screen. Use the app. Check the result.
 
-[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [简体中文](README_CN.md)
+[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [OS-Omni](#os-omni-v1) &nbsp; · &nbsp; [简体中文](README_CN.md)
 
 | Baba Is You · Puzzle gameplay | Blender · Scene editing |
 | :---: | :---: |
@@ -297,6 +297,22 @@ CUA
     </tr>
   </tbody>
 </table>
+
+## OS-Omni v1
+
+**Jiuwen CUA + DeepSeek V4.1 Flash (1017)** completed **172 of 240 tasks (71.7%)** across five platforms. The official OS-Omni run with the same model completed **66 of 240 tasks (27.5%)** on those platforms, a difference of **44.2 percentage points**.
+
+| Platform | Jiuwen CUA + DeepSeek | [Official DeepSeek results](https://github.com/OS-Copilot/OS-Omni/blob/main/platform_summary.csv) | [Top model on the leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard) |
+| --- | ---: | ---: | --- |
+| Linux | **87.5%** (42/48) | 62.5% (30/48) | 95.8% · Gemini 4 |
+| macOS | **64.6%** (31/48) | 16.7% (8/48) | 54.2% · Claude Opus 5.5 |
+| Windows | **83.3%** (40/48) | 22.9% (11/48) | 66.7% · GPT-6-Astra |
+| Web | **81.3%** (39/48) | 22.9% (11/48) | 87.5% · GPT-6-Astra |
+| iOS | **41.7%** (20/48) | 12.5% (6/48) | 41.7% · Claude Opus 5.5 |
+
+In a separate macOS run, **Jiuwen CUA + Qwen4-35B-A3B** completed **32/48 tasks (66.67%)** after RSI optimization. The official leaderboard has no entry for this model.
+
+> **Evaluation scope** · The totals exclude Android and cross-device workflows. The [official protocol](https://os-copilot.github.io/OS-Omni-Home/#method) limits observations to screenshots. Our DeepSeek runs also allowed access to the accessibility tree on macOS and iOS. On macOS, the agent used the terminal to write directly to the application database for one of its 31 completed tasks. These differences in tool access limit direct comparisons.
 
 ## Contributing
 
