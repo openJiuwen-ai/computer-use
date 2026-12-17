@@ -7,7 +7,7 @@
 openJiuwen 的跨平台桌面好帮手。<br>
 看清界面，动手操作，再确认结果。
 
-[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [OS-Omni](#os-omni-v1) &nbsp; · &nbsp; [English](README.md)
+[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [Benchmark](#benchmark) &nbsp; · &nbsp; [English](README.md)
 
 | Baba Is You · 解谜操作 | Blender · 场景编辑 |
 | :---: | :---: |
@@ -298,21 +298,30 @@ CUA
   </tbody>
 </table>
 
-## OS-Omni v1
+## Benchmark
 
-**Jiuwen CUA + DeepSeek V4.1 Flash（1017）** 在五个平台上完成了 **172/240 项任务（71.7%）**。根据 OS-Omni 官方分项数据，同一模型在这五个平台上共完成 **66/240 项（27.5%）**，两者相差 **44.2 个百分点**。
+Jiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
 
-| 平台 | Jiuwen CUA + DeepSeek | [官方 DeepSeek 成绩](https://github.com/OS-Copilot/OS-Omni/blob/main/platform_summary.csv) | [官方榜单最高分（模型）](https://os-copilot.github.io/OS-Omni-Home/#leaderboard) |
-| --- | ---: | ---: | --- |
-| Linux | **87.5%**（42/48） | 62.5%（30/48） | 95.8% · Gemini 4 |
-| macOS | **64.6%**（31/48） | 16.7%（8/48） | 54.2% · Claude Opus 5.5 |
-| Windows | **83.3%**（40/48） | 22.9%（11/48） | 66.7% · GPT-6-Astra |
-| Web | **81.3%**（39/48） | 22.9%（11/48） | 87.5% · GPT-6-Astra |
-| iOS | **41.7%**（20/48） | 12.5%（6/48） | 41.7% · Claude Opus 5.5 |
+### OS-Omni v1
 
-在单独的 macOS 评测中，**Jiuwen CUA + Qwen4-35B-A3B** 经 RSI 优化后完成了 **32/48 项任务（66.67%）**。官方榜单尚未收录该模型。
+OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备任务。表中前两行是项目实测，其余各行列出[官方榜单](https://os-copilot.github.io/OS-Omni-Home/#leaderboard)上的全部 7 个模型和人类参考成绩。
 
-> **评测口径**　五平台汇总不含 Android 和跨设备任务。[官方评测协议](https://os-copilot.github.io/OS-Omni-Home/#method)仅允许通过截图观察界面。本项目的 DeepSeek 评测在 macOS 和 iOS 上还允许读取无障碍树。macOS 上也允许使用终端，31 个通过项中有 1 项通过直接写入应用数据库完成。由于工具权限不同，表中成绩仅供参考。
+| 评测对象 | 平均 | Windows | Linux | macOS | iOS | Android | Web | 跨设备 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Jiuwen CUA w/ DeepSeek v4.1 Flash 1017 | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| Jiuwen CUA w/ Qwen4-35B-A3B<br>（RSI 优化后） | — | — | — | **66.67%**<br>32/48 | — | Coming Soon | — | Coming Soon |
+| Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
+| GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
+| Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
+| DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
+| Qwen 3.8 Max | 13.1% | 6.3% | 6.3% | 4.2% | 12.5% | 31.3% | 6.3% | 25.0% |
+| Qwen 3.8 27B | 1.2% | 0.0% | 0.0% | 2.1% | 6.3% | 0.0% | 0.0% | 0.0% |
+| Qwen 3.8 9B | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+
+表中百分比为任务完成率，平均值按七个分组等权计算。破折号（—）表示暂无成绩。
+
+> [官方评测协议](https://os-copilot.github.io/OS-Omni-Home/#method)仅允许模型通过截图观察界面。表中第一行的评测还允许 Agent 读取 macOS 和 iOS 的无障碍树。Agent 在 macOS 上完成了 31 项任务，其中 1 项是通过终端直接写入应用数据库完成的。工具权限不同，成绩仅供参考。
 
 ## 参与贡献
 

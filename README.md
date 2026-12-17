@@ -7,7 +7,7 @@
 openJiuwen's cross-platform desktop companion.<br>
 Read the screen. Use the app. Check the result.
 
-[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [OS-Omni](#os-omni-v1) &nbsp; · &nbsp; [简体中文](README_CN.md)
+[**Get started →**](#get-started) &nbsp; · &nbsp; [MCP](docs/mcp.en.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.en.md) &nbsp; · &nbsp; [Benchmark](#benchmark) &nbsp; · &nbsp; [简体中文](README_CN.md)
 
 | Baba Is You · Puzzle gameplay | Blender · Scene editing |
 | :---: | :---: |
@@ -298,21 +298,30 @@ CUA
   </tbody>
 </table>
 
-## OS-Omni v1
+## Benchmark
 
-**Jiuwen CUA + DeepSeek V4.1 Flash (1017)** completed **172 of 240 tasks (71.7%)** across five platforms. The official OS-Omni run with the same model completed **66 of 240 tasks (27.5%)** on those platforms, a difference of **44.2 percentage points**.
+You can use Jiuwen CUA with the model of your choice. Each result reflects the full agent setup, including the model and the tools available to it.
 
-| Platform | Jiuwen CUA + DeepSeek | [Official DeepSeek results](https://github.com/OS-Copilot/OS-Omni/blob/main/platform_summary.csv) | [Top model on the leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard) |
-| --- | ---: | ---: | --- |
-| Linux | **87.5%** (42/48) | 62.5% (30/48) | 95.8% · Gemini 4 |
-| macOS | **64.6%** (31/48) | 16.7% (8/48) | 54.2% · Claude Opus 5.5 |
-| Windows | **83.3%** (40/48) | 22.9% (11/48) | 66.7% · GPT-6-Astra |
-| Web | **81.3%** (39/48) | 22.9% (11/48) | 87.5% · GPT-6-Astra |
-| iOS | **41.7%** (20/48) | 12.5% (6/48) | 41.7% · Claude Opus 5.5 |
+### OS-Omni v1
 
-In a separate macOS run, **Jiuwen CUA + Qwen4-35B-A3B** completed **32/48 tasks (66.67%)** after RSI optimization. The official leaderboard has no entry for this model.
+OS-Omni v1 has 300 tasks in total, with 48 on each of six platforms and 12 cross-device workflows. The first two rows show our results. The remaining rows cover all seven models and the human reference from the [official leaderboard](https://os-copilot.github.io/OS-Omni-Home/#leaderboard).
 
-> **Evaluation scope** · The totals exclude Android and cross-device workflows. The [official protocol](https://os-copilot.github.io/OS-Omni-Home/#method) limits observations to screenshots. Our DeepSeek runs also allowed access to the accessibility tree on macOS and iOS. On macOS, the agent used the terminal to write directly to the application database for one of its 31 completed tasks. These differences in tool access limit direct comparisons.
+| Agent / Model | Average | Windows | Linux | macOS | iOS | Android | Web | Cross-device |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Jiuwen CUA w/ DeepSeek v4.1 Flash 1017 | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
+| Jiuwen CUA w/ Qwen4-35B-A3B<br>(after RSI optimization) | — | — | — | **66.67%**<br>32/48 | — | Coming Soon | — | Coming Soon |
+| Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
+| GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
+| Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
+| DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
+| Qwen 3.8 Max | 13.1% | 6.3% | 6.3% | 4.2% | 12.5% | 31.3% | 6.3% | 25.0% |
+| Qwen 3.8 27B | 1.2% | 0.0% | 0.0% | 2.1% | 6.3% | 0.0% | 0.0% | 0.0% |
+| Qwen 3.8 9B | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+
+Scores are task success rates. The average gives equal weight to all seven groups. A dash (—) means no score is available.
+
+> The [official protocol](https://os-copilot.github.io/OS-Omni-Home/#method) limits model observations to screenshots. In our first configuration, the agent could also read the accessibility tree on macOS and iOS. On macOS, it used the terminal to write directly to the application database for one of the 31 completed tasks. These differences limit direct comparisons.
 
 ## Contributing
 
