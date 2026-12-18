@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import ceil
 from typing import TYPE_CHECKING
+from weakref import ReferenceType
 
 from computer_use.interaction.read.delivery.image_caption import (
     png_summary,
@@ -103,11 +104,20 @@ class ImageCaption:
     facts: dict
     hints: ImagePointHints
     regions: tuple[tuple[int, tuple[int, int, int, int]], ...] = ()
+    controller_ref: ReferenceType | None = None
+    computer_name: str = "computer"
 
     def render(self, eligible: set[str] | None = None) -> str:
         """Optionally narrow the action hints without changing the captured facts."""
         points = tuple(point for point in self.hints.points if eligible is None or point in eligible)
         target = self.hints.target if points and (eligible is None or self.hints.target in eligible) else None
+
+        # Eligibility uses canonical hints. Qualify only SDK expressions, never captured text.
+        def qualify(expression):
+            return expression.replace("computer.", self.computer_name + ".", 1)
+
+        if target:
+            target = qualify(target)
         caption = render_image_caption(*self.size, dict(self.facts, coordinateTarget=target))
         if not points:
             return caption
@@ -121,7 +131,8 @@ class ImageCaption:
         )
         if regions:
             regions += ("Bounds can overlap and include transparent pixels.",)
-        return "\n".join((caption, *regions, *points, "Preview this point: p.preview()", *self.hints.actions))
+        actions = tuple(qualify(action) for action in self.hints.actions)
+        return "\n".join((caption, *regions, *map(qualify, points), "Preview this point: p.preview()", *actions))
 
 
 def _delivered_regions(source, coordinates, size):
@@ -233,7 +244,8 @@ def image_caption(png, context_already_shown=False, coordinates: ImageCoordinate
             )
     hints = _point_hints(source, facts.get("stale", False))
     regions = _delivered_regions(source, coordinates, size) if hints.windows else ()
-    return ImageCaption((size["width"], size["height"]), facts, hints, regions)
+    controller_ref = source.get("coordinateController") if source is not None else None
+    return ImageCaption((size["width"], size["height"]), facts, hints, regions, controller_ref)
 
 
 def image_label(png, context_already_shown=False, coordinates: ImageCoordinates | None = None):
