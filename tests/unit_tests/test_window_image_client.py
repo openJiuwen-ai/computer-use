@@ -2,11 +2,14 @@
 
 import asyncio
 import re
+import subprocess
+import sys
 import weakref
 from io import BytesIO
 
 from computer_use.client.images import register_image
 from computer_use.protocol.png import PNG
+from computer_use.session import events
 from computer_use_mcp.runtime import Runtime
 from PIL import Image
 
@@ -73,4 +76,12 @@ async def _exercise():
 
 
 def test_window_hints_keep_the_capturing_session_after_reassignment():
+    # Runtime installs process-wide SDK callbacks. Exercise it in its own process
+    # so later SDK tests cannot dispatch through a retired MCP executor.
+    previous = events._observation_handler
+    subprocess.run([sys.executable, __file__], check=True, timeout=30)
+    assert events._observation_handler is previous
+
+
+if __name__ == "__main__":
     asyncio.run(_exercise())
