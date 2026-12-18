@@ -64,3 +64,35 @@ def test_replay_checks_progress_ownership_before_normalizing_ids():
     canonical_progress(metadata, session, events)
     assert progress["sessionId"] != session and step["operationId"] != operation
     assert step["number"] == 1 and step["sourceId"] == 7 and step["completion"] == "finished"
+
+
+def test_replay_preserves_delivery_edges_and_validates_marks_before_normalizing_ids():
+    from hashlib import sha256
+    from secrets import token_hex
+
+    from manual.sdk_migration_replay import canonical_context
+
+    def message(identity, *parents, mode="full"):
+        mark = {"index": 0, "sha256": sha256(b"Orders").hexdigest()}
+        context = {**mark, "id": identity, "mode": mode, "requires": list(parents)}
+        return {"observationBlocks": [mark], "observationContext": [context]}
+
+    blocks = [{"type": "text", "text": "Orders"}]
+    first, second, third = (token_hex(12) for _ in range(3))
+    mapping = {}
+    canonical_context(message(first), blocks, mapping)
+    canonical_context(message(second, first, mode="diff"), blocks, mapping)
+    for invalid in (
+        message(first), message(third, third, mode="diff"), message(third, token_hex(12), mode="unchanged"),
+        message(third, first, mode="full"),
+    ):
+        with pytest.raises(AssertionError):
+            canonical_context(invalid, blocks, mapping)
+    with pytest.raises(AssertionError):
+        canonical_context(message(third), [{"type": "text", "text": "Other"}], mapping)
+    a = message(third, first, mode="diff")
+    b = message(third, second, mode="diff")
+    canonical_context(a, blocks, mapping.copy())
+    canonical_context(b, blocks, mapping.copy())
+    assert a != b
+    assert a["observationContext"][0]["requires"] == [mapping[first]]

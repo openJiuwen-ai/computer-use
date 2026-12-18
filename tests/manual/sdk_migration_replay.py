@@ -17,6 +17,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from datetime import timedelta
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -159,7 +160,24 @@ def canonical_progress(metadata, session_id, events):
     progress["sessionId"] = "<mcp-session>"
 
 
-def canonical_result(result, out, session_id):
+def canonical_context(metadata, blocks, published):
+    """Validate the delivered dependency graph before replacing connection-local identities."""
+    for row in metadata.get("observationContext", ()):
+        index = row["index"]
+        assert type(index) is int and 0 <= index < len(blocks) and blocks[index]["type"] == "text"
+        digest = sha256(blocks[index]["text"].encode("utf-8", "surrogatepass")).hexdigest()
+        marks = [mark for mark in metadata["observationBlocks"] if mark["index"] == index]
+        assert len(marks) == 1 and marks[0]["sha256"] == row["sha256"] == digest
+        token, parents = row["id"], row["requires"]
+        assert isinstance(token, str) and token and token not in published
+        assert row["mode"] in ("full", "diff", "unchanged") and isinstance(parents, list)
+        assert not (row["mode"] == "full" and parents)
+        assert len(parents) == len(set(parents)) and all(parent in published for parent in parents)
+        row["requires"] = [published[parent] for parent in parents]
+        published[token] = row["id"] = f"<observation-{len(published)}>"
+
+
+def canonical_result(result, out, session_id, published):
     value = result.model_dump(mode="json", by_alias=True, exclude_none=True)
     metadata = value["_meta"]["computer-use"]
     journal = Path(metadata["logPath"]).resolve(strict=True)
@@ -168,6 +186,7 @@ def canonical_result(result, out, session_id):
     assert type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0, elapsed
     metadata.update(logPath="<tool-journal>", durationMs="<elapsed-ms>")
     canonical_progress(metadata, session_id, lines(journal))
+    canonical_context(metadata, value["content"], published)
     return value, journal
 
 
@@ -212,9 +231,10 @@ async def mcp_transcript(source, out, tape):
             assert not setup.isError, setup.content
             save(out / "loaded.json", json.loads(setup.content[0].text))
             session_id = setup.meta["computer-use"].get("progress", {}).get("sessionId")
+            published = {}
             for name, code in STEPS.items():
                 result = await client.call_tool("computer_use", {"title": name, "code": code})
-                value, journal = canonical_result(result, out, session_id)
+                value, journal = canonical_result(result, out, session_id, published)
                 outputs.append({"step": name, "value": value})
                 assert not result.isError, (name, result.content)
     save(out / "outputs.json", outputs)

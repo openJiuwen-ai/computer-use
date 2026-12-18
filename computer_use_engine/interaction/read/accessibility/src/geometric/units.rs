@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    block_key, composition::{form_control, member_span}, evidence::{node_evidence, original_parent, original_role},
+    block_key, composition::{form_control, MemberIndex}, evidence::{node_evidence, original_parent, original_role},
     field_text, ordered_ancestry, reading_scope, role, scopes::owners,
     seq, truth, Block, BlockId, Box, GeometricContext, GeometricPlan, GeometryError, ParentReport, Result,
 };
@@ -30,7 +30,7 @@ const STRUCTURAL_FIELDS: &[&str] = &[
 ];
 
 fn exact_parent(plan: &GeometricPlan, node: NodeId, parent: NodeId) -> bool {
-    matches!(plan.parent_reports.get(&node), Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) if *id == parent)
+    matches!(plan.native.parent_reports.get(&node), Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) if *id == parent)
 }
 
 fn allowed_text(value: Option<&Value>, allowed: &[&str]) -> bool {
@@ -67,12 +67,9 @@ fn passive_caption_wrapper(plan: &GeometricPlan, context: &GeometricContext<'_>,
     }
     let members: Vec<_> = std::iter::once(reference).chain(node.native_children.iter().copied()).collect();
     plan.same_scope(&members, context)
-        && matches!(plan.parent_reports.get(&reference), Some(ParentReport::Confirmed(_) | ParentReport::Semantic(_)))
+        && matches!(plan.native.parent_reports.get(&reference), Some(ParentReport::Confirmed(_) | ParentReport::Semantic(_)))
         && node.native_children.iter().all(|child| exact_parent(plan, *child, reference))
-        && !plan.relations.iter().any(|relation| {
-            !matches!(relation.kind.as_str(), "children" | "parent" | "window")
-                && (relation.source == reference && !relation.targets.is_empty() || relation.targets.contains(&reference))
-        })
+        && !plan.native.linked.contains(&reference)
 }
 
 fn same_extent(a: &Box, b: &Box) -> bool {
@@ -283,7 +280,8 @@ fn conflicts(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeI
     {
         return true;
     }
-    plan.relations.iter().filter(|relation| matches!(relation.kind.as_str(), "labels" | "labelled_by")).any(|relation| {
+    [target, label].into_iter().flat_map(|id| plan.native.captions_at(id, context))
+        .filter(|relation| matches!(relation.kind.as_str(), "labels" | "labelled_by")).any(|relation| {
         if relation.targets.is_empty() {
             return (relation.source == target || relation.source == label) && (!relation.complete || !relation.confirmed);
         }
@@ -333,7 +331,7 @@ fn same_visual_control(plan: &GeometricPlan, context: &GeometricContext<'_>, tar
 
 fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>, target: NodeId) -> Option<NodeId> {
     let node = context.projection.node(target)?;
-    let atoms = context.atoms?;
+    let atoms = context.shapes?;
     if !matches!(role(node), "button" | "link")
         || node.field("capabilities").and_then(|caps| caps.get("click")).and_then(Value::as_str) != Some("available")
     {
@@ -354,14 +352,9 @@ fn duplicate_child_caption(plan: &GeometricPlan, context: &GeometricContext<'_>,
             }
         }
     }
-    let mut captions = atoms.get(&target)?.slots.iter().filter(|slot| slot.caption);
-    let caption = captions.next()?.value.as_str().filter(|caption| !caption.is_empty())?;
-    let [slot] = atoms.get(&child)?.slots.as_slice() else { return None; };
-    if captions.next().is_some() || !matches!(slot.key.as_str(), "name" | "description" | "value")
-        || slot.format != "text" || slot.protected || slot.value.as_str() != Some(caption) || caption.contains(['\r', '\n', '\t'])
-    {
-        return None;
-    }
+    let caption = field_text(node, "name").filter(|caption| !caption.is_empty())?;
+    let original = context.projection.node(child)?;
+    if atoms.get(&child)?.single_text(original) != Some(caption) { return None; }
     same_visual_control(plan, context, target, child).then_some(child)
 }
 
@@ -395,6 +388,7 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
         }
     }
     let mut used = HashSet::new();
+    let mut index = MemberIndex::default();
     for target in plan.target_refs.clone() {
         let Some(&label) = labels.get(&target) else { continue; };
         if users[&label] != 1 || used.contains(&target) || used.contains(&label)
@@ -402,7 +396,7 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
         {
             continue;
         }
-        let Some(span) = member_span(plan, context, &[target, label]) else { continue; };
+        let Some(span) = index.span(plan, context, &[target, label]) else { continue; };
         if plan.block(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?.kind == "field" { continue; }
         let children = unit_order(plan, context, span.children, target);
         let key = block_key(plan, "control-unit", span.parent, &children)?;
@@ -416,12 +410,12 @@ pub(super) fn compose_control_units(plan: &mut GeometricPlan, context: &Geometri
             .filter(|id| *id != target && *id != label).map(|id| (id, "content")));
         block.visual_unit = true;
         let key = plan.insert(block);
-        plan.block_mut(span.parent).ok_or(GeometryError::MissingBlock(span.parent))?.children.splice(span.start..span.stop, [key]);
+        index.reserve(span.parent, span.start, span.stop, key, plan);
         used.extend([target, label]);
         let node = context.projection.node(target).ok_or(GeometryError::Invalid("control unit target"))?;
         plan.decisions.push(format!("geometric-control-unit:{}", node.reference));
     }
-    Ok(())
+    index.apply(plan, context)
 }
 
 #[cfg(test)]
@@ -447,7 +441,7 @@ mod tests {
             (NodeId(1), Box { space: "screen".to_owned(), x: 12.0, y: 2.0, width: 20.0, height: 12.0 }),
             (NodeId(2), Box { space: "screen".to_owned(), x: 0.0, y: 0.0, width: 50.0, height: 18.0 }),
         ]);
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         compose_control_units(&mut plan, &context).unwrap();
         let parent = plan.block(plan.roots[0]).unwrap();
@@ -479,7 +473,7 @@ mod tests {
         ].map(|(id, x, y, width, height)| (
             NodeId(id), Box { space: "screen".to_owned(), x, y, width, height },
         )));
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let ids: Vec<_> = (0..6).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
         expand_transparent_frontier(&mut plan, &context).unwrap();
@@ -500,7 +494,7 @@ mod tests {
           {"ref":"3","role":"group","capabilities":{"click":"unavailable"},"actions":[],"children":[
             {"ref":"4","role":"button","name":"Cancel","children":[]}]}] }"#, 5);
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let ids: Vec<_> = (0..5).map(|id| plan.source_block(NodeId(id)).unwrap()).collect();
         expand_transparent_frontier(&mut plan, &context).unwrap();

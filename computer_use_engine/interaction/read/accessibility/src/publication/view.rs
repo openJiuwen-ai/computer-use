@@ -347,7 +347,7 @@ fn displayed_field(root: &CompactRoot, id: NodeId, attribute: &str, content: &st
             .tables
             .values()
             .flat_map(|table| &table.detail_fields)
-            .any(|field| field.reference == id && field.slot.key == attribute)
+            .any(|field| field.reference == id && field.key == attribute)
 }
 
 fn selection(capture: &ReadCapture, token: &str) -> Option<bool> {
@@ -455,7 +455,7 @@ mod tests {
     use super::*;
 
     fn word(value: &str) -> Value {
-        Value::Text(value.to_owned())
+        Value::text(value.to_owned())
     }
 
     fn map<const N: usize>(items: [(&str, Value); N]) -> Value {

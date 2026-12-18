@@ -439,6 +439,7 @@ struct Writer<'a> {
     declaration_counts: HashMap<BlockId, usize>,
     local_declarations: Vec<Declaration>,
     local_status: Vec<String>,
+    decorations: HashMap<String, (String, char)>,
     alignment_keys: HashMap<String, String>,
     record_fields: Vec<(String, RecordContext)>,
     record_buttons: HashSet<NodeId>,
@@ -684,6 +685,17 @@ impl<'a> Writer<'a> {
     ) -> Result<()> {
         if !self.seen.insert(id) {
             return Err(TextError::Invalid("geometric duplicate target"));
+        }
+        if !self.atoms.demand.full(id) {
+            let source = self.projection.node(id).ok_or(TextError::Invalid("inline source"))?;
+            let owner = self.atoms.demand.inline[&id].owner;
+            let target = self.atom(owner)?;
+            self.nodes.push(RenderedNode {
+                reference: source.reference.clone(), parent: Some(target.reference.clone()),
+                depth, layout: context.to_vec(), ..RenderedNode::default()
+            });
+            self.order.push(id);
+            return Ok(());
         }
         let atom = self.atom(id)?;
         if atom.coverage.unexpanded_menu {
@@ -997,6 +1009,13 @@ impl<'a> Writer<'a> {
             }
             self.remember(*id, depth + 1, &context, None)?;
             match member.mode {
+                MemberMode::Decoration => {
+                    let source = self.projection.node(*id).ok_or(TextError::Invalid("decoration source"))?;
+                    let glyph = source.field("name").and_then(|name| name.as_str()).and_then(|s| s.chars().next())
+                        .ok_or(TextError::Invalid("decoration glyph"))?;
+                    let owner = self.atom(plan.target)?.reference.clone();
+                    self.decorations.insert(source.reference.clone(), (owner, glyph));
+                }
                 MemberMode::Complete if !self.options.notes_only.contains(id) => {
                     let mut lines = self.atom_lines(*id, false, true, None)?.into_iter();
                     if inline {
@@ -1690,7 +1709,7 @@ fn render_in_order(
         nodes: Vec::new(),
         order: Vec::new(),
         seen: HashSet::new(),
-        reading_endpoints: plan.reading_edges.iter().flat_map(|&(from, to)| [from, to]).collect(),
+        reading_endpoints: plan.native.reading_edges.iter().flat_map(|&(from, to)| [from, to]).collect(),
         group_parents: options.groups.into_iter().flat_map(|plan| plan.groups.iter().map(|g| g.parent)).collect(),
         shared_actions_unavailable: HashSet::new(),
         shared_missing_enablement: HashSet::new(),
@@ -1702,6 +1721,7 @@ fn render_in_order(
         declaration_counts: HashMap::new(),
         local_declarations: Vec::new(),
         local_status: Vec::new(),
+        decorations: HashMap::new(),
         alignment_keys: HashMap::new(),
         record_fields: Vec::new(),
         record_buttons: HashSet::new(),
@@ -1792,6 +1812,7 @@ fn render_in_order(
     let mut notes = Vec::new();
     for id in &writer.order {
         budget.step()?;
+        if !atoms.demand.full(*id) { continue; }
         let atom = writer.atom(*id)?;
         let values = writer.values(*id, &atom.slots, false)?;
         let mut style = writer.style(*id);
@@ -1842,10 +1863,6 @@ fn render_in_order(
             prefix.push_str(" Row/Column are 1-based.");
         }
     }
-    if atoms.compact_menu {
-        if !prefix.is_empty() { prefix.push('\n'); }
-        prefix.push_str(super::atoms::MENU_HINT);
-    }
     let mut lines = writer.lines;
     if !prefix.is_empty() {
         lines.insert(0, prefix.clone());
@@ -1862,6 +1879,7 @@ fn render_in_order(
         text,
         nodes: writer.nodes,
         local_status: writer.local_status,
+        decorations: writer.decorations,
         alignment_keys: writer.alignment_keys,
         record_fields: writer.record_fields,
         frame_hint,
@@ -1900,9 +1918,9 @@ mod tests {
         for index in (0..COUNT).rev() {
             let role = if index == 0 { "window" } else { "group" };
             children = vec![Value::Map(vec![
-                ("ref".into(), Value::Text(index.to_string())),
-                ("role".into(), Value::Text(role.to_owned())),
-                ("name".into(), Value::Text(format!("Layer {index}"))),
+                ("ref".into(), Value::text(index.to_string())),
+                ("role".into(), Value::text(role.to_owned())),
+                ("name".into(), Value::text(format!("Layer {index}"))),
                 ("children".into(), Value::Seq(children)),
             ])];
         }
@@ -1918,7 +1936,7 @@ mod tests {
                 projection: &projection,
                 geometry: &geometry,
                 facts: None,
-                atoms: None,
+                shapes: None,
             },
             true,
         )

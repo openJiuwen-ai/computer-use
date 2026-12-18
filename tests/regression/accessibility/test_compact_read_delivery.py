@@ -409,19 +409,19 @@ def test_dense_menus_keep_each_command_on_its_owner_in_full_and_diff(native_read
     old, new = page("before"), page("after")
     document = _document(new)
     legend = "+menu means this element lists AXShowMenu."
-    assert document.text.count(legend) == 1
-    assert document.text.count("Actions: AXShowMenu") == 0
+    assert legend not in document.text
+    assert "+menu" not in document.text
     for index in range(9):
         ref = new.aliases[f"slot{index}"]
         title = f"Sort {'after' if index == 3 else index}"
-        assert f"{ref} menu button {title}, +menu" in document.text
+        assert f"{ref} menu button {title}, Actions: AXShowMenu" in document.text
         assert "AXShowMenu" in new.numbered.element_details(ref, ("session", None, None, "surface", None))
     assert 'Shows the menu [name: "AXShowMenu"]' in _document(new, details=True).text
     delta = plan_document_diff(_document(old), document, old.refs, new.refs)
     delivered = render_document(document, delta, public_api=True)
     assert delta.mode == "diff"
-    assert delivered.count(legend) == 1
-    assert f'{new.aliases["slot3"]} menu button Sort after, +menu' in delivered
+    assert legend not in delivered
+    assert f'{new.aliases["slot3"]} menu button Sort after, Actions: AXShowMenu' in delivered
     assert "Sort 7" not in delivered
 
 

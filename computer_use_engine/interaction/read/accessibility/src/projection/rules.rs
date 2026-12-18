@@ -210,7 +210,7 @@ fn layout(node: &ProjectionNode, ignore_preserve_group: bool, ignore_focus: bool
         && !node.disclosure_state().is_some())
 }
 
-fn anonymous(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
+pub(super) fn anonymous(node: &ProjectionNode, ignore_preserve_group: bool) -> Result<bool> {
     Ok(layout(node, ignore_preserve_group, false, false)?
         && !truth(node, "identifier")
         && !explicit_false(node, "visible")
@@ -386,6 +386,7 @@ impl Projection {
     }
 
     pub(super) fn keep(&self, id: NodeId) -> bool {
+        if self.sources.labels.separate.contains(&id) { return true; }
         let Some(subtree) = self.options.subtree else { return false };
         if subtree == id {
             return true;
@@ -596,8 +597,14 @@ impl Projection {
         {
             removable = anonymous(node, true)?;
         }
-        let raw_layout = truth(node, "_factBacked") && role(node) == "group"
-            && explicit_false(node, "isControlElement") && explicit_false(node, "isContentElement");
+        // A provider's raw-view flags say nothing about a card boundary.
+        // Only drop the heading of a passive group filling its parent's
+        // exact viewport. The source and its children stay in the layout.
+        let raw_layout = compact && role(node) == "group" && parent == node.parent
+            && self.anchor(id).is_some_and(|anchor| anchor.fills_parent && !anchor.boundary && !anchor.independent)
+            && evidence.reports.get(id.0).is_some_and(|report| report.non_content() && report.passive())
+            && !evidence.contested_sources.contains(&id) && !evidence.independent_endpoints.contains(&id)
+            && !evidence.incomplete_children.contains(&id);
         if !self.keep(id) && Some(id) != self.options.focused && removable
             && (!in_table || !matches!(role(node), "cell" | "column"))
             && (node.children.len() <= 1 || sole_wrapper || raw_layout)
@@ -660,7 +667,7 @@ impl Projection {
     ) -> bool {
         if !self.options.native_facts
             || ["linkedLabel", "titleRef", "incompleteLabelRelation"].iter().any(|key| truth(node, key))
-            || self.targets.iter().any(|(_, targets)| targets.contains(&node.reference))
+            || self.sources.labels.by_target.contains_key(&node.id)
             || evidence.incomplete_content.contains(&child.id)
             || !geometry.get(&node.id).is_some_and(|bounds| geometry.get(&child.id) == Some(bounds))
         {
@@ -837,9 +844,9 @@ impl Projection {
                 self.node_mut(parent)?.children.push(child);
                 put(&mut self.node_mut(child)?.fields, "outlineDepth", Value::Int(depth));
                 self.changes.push(Value::Map(vec![
-                    ("sourceRef".to_owned(), Value::Text(row_reference.clone())),
-                    ("kind".to_owned(), Value::Text("outline".to_owned())),
-                    ("targetRef".to_owned(), Value::Text(parent_ref)),
+                    ("sourceRef".to_owned(), Value::text(row_reference.clone())),
+                    ("kind".to_owned(), Value::text("outline".to_owned())),
+                    ("targetRef".to_owned(), Value::text(parent_ref)),
                 ]));
                 stack.truncate(index + 1);
             } else {

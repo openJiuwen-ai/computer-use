@@ -200,7 +200,7 @@ mod tests {
             projection: &projection,
             geometry: &Default::default(),
             facts: None,
-            atoms: None,
+            shapes: None,
         };
         let plan = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
         render_geometric(&plan, &projection, &atoms, &WriterOptions::default(), &mut Default::default())

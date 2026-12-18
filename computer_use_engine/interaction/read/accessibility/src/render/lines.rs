@@ -193,7 +193,7 @@ pub(crate) fn binary_value(node: &ProjectionNode) -> Option<&'static str> {
 }
 
 fn dialog(node: &impl Fields) -> bool {
-    role(node) == "sheet" || matches!(node.text("subrole"), Some("dialog" | "systemDialog"))
+    role(node) == "sheet" || matches!(node.text("subrole"), Some("dialog" | "systemDialog" | "alert"))
 }
 
 fn hidden(node: &impl Fields) -> bool {
@@ -203,6 +203,9 @@ fn hidden(node: &impl Fields) -> bool {
 pub(super) fn role_selection(node: &ProjectionNode) -> (String, bool, &'static [&'static str]) {
     let role = role(node);
     let description = node.text("roleDescription").filter(|value| !value.is_empty());
+    if node.text("subrole") == Some("alert") {
+        return ("alert".to_owned(), false, &["role", "subrole"]);
+    }
     if dialog(node) && role != "sheet" {
         return ("dialog".to_owned(), false, &["role", "subrole"]);
     }
@@ -293,10 +296,12 @@ fn span(node: &impl Fields, key: &str) -> Result<(i64, i64)> {
 pub(super) fn carries_value(node: &impl Fields) -> bool {
     node.flag("valueExpected")
         || TEXT_ROLES.contains(&role(node))
-        || matches!(
-            role(node),
-            "slider" | "checkBox" | "switch" | "radioButton" | "progressIndicator" | "incrementor"
-        )
+        || matches!(role(node), "slider" | "progressIndicator" | "incrementor")
+        // Toggle state can be the complete report. Do not manufacture a
+        // failed second read, or lose a distinct value or an uncertain state.
+        || matches!(role(node), "checkBox" | "switch" | "radioButton")
+            && (node.value("value").is_some() || node.value("toggleReport").is_some()
+                || !matches!(node.text("toggleState"), Some("on" | "off" | "mixed")))
         || role(node) == "cell" && node.text("name").is_some_and(|name| !name.is_empty())
         // A reported static value can appear or disappear while its name stays the same.
         || role(node) == "staticText" && node.text("name").is_some_and(|name| {
@@ -319,6 +324,14 @@ pub(super) fn has_display_value(node: &impl Fields) -> bool {
 
 pub(super) fn capabilities(node: &impl Fields) -> Option<&Value> {
     node.value("capabilities").filter(|value| **value != Value::Null)
+}
+
+pub(super) fn observation_only(node: &impl Fields) -> bool {
+    capabilities(node).is_some_and(|caps| caps.flag("observationOnly"))
+}
+
+pub(super) fn catalogue_notice(node: &ProjectionNode) -> bool {
+    node.flag("actionsUnavailable") && !node.flag("_catalogueNotRequested")
 }
 
 pub(super) fn click_deferred(node: &ProjectionNode) -> bool {
@@ -577,6 +590,12 @@ pub(super) fn state_labels(
         states.push("focused".to_owned());
     } else if node.flag("focused") {
         states.push("reports focus".to_owned());
+    }
+    if node.flag("accessibilityFocused") {
+        states.push("accessibility focus".to_owned());
+    }
+    if node.flag("virtualized") {
+        states.push("virtualized".to_owned());
     }
     if node.flag("modal") {
         states.push("modal".to_owned());
@@ -1018,7 +1037,9 @@ fn child_hints(
                 format!(", offset {start}")
             };
             let mut description = format!("{read}/{total} read{offset}");
-            if let Some(next) = next {
+            if observation_only(node) && (next.is_some() || end != total) {
+                description.push_str("; partial");
+            } else if let Some(next) = next {
                 if options.public_api {
                     description.push_str("; partial; cursor below");
                 } else {
@@ -1111,12 +1132,11 @@ fn capture_caption(
     complete_emission: bool, options: &LineOptions<'_>,
 ) {
     let Some(evidence) = options.compression_evidence else { return; };
-    let facts: Vec<_> = node.provenance.iter().filter(|(field, _)| field == attribute)
-        .flat_map(|(_, value)| value.parts.iter().flat_map(|part| part.facts.iter().cloned()))
-        .collect();
+    let mut facts = node.provenance.iter().filter(|(field, _)| field == attribute)
+        .flat_map(|(_, value)| value.parts.iter().flat_map(|part| &part.facts)).peekable();
     let complete = complete_emission && node.text(attribute).is_some_and(|value| !value.is_empty())
-        && !facts.is_empty() && facts.iter().all(|fact| evidence.complete_text.contains(fact));
-    captions.push(UrlCaption { field: attribute.to_owned(), text: rendered.to_owned(), facts, complete });
+        && facts.peek().is_some() && facts.all(|fact| evidence.complete_text.contains(fact));
+    captions.push(UrlCaption { text: rendered.into(), complete });
 }
 
 #[derive(Default)]
@@ -1228,6 +1248,8 @@ fn node_line(
         ("busy", node.flag("busy")), ("headingLevel", node.value("headingLevel").is_some_and(|value| value.as_i64() != Some(0))),
         ("landmarkType", node.text("landmarkType").is_some_and(|value| !value.is_empty())),
         ("focused", !focused && node.flag("focused")),
+        ("accessibilityFocused", node.flag("accessibilityFocused")),
+        ("virtualized", node.flag("virtualized")),
         ("modal", node.flag("modal") || node.false_flag("modal") && dialog(node)),
         ("visible", hidden(node)), ("showing", hidden(node)),
     ] {
@@ -1326,7 +1348,8 @@ fn node_line(
     if let Some(value) = node.text("placeholder").filter(|value| !value.is_empty()) {
         fields.push(format!("Placeholder: {}", claims.caption(node, "placeholder", value, options.compact)));
     }
-    if let Some(caps) = capabilities(node).filter(|_| !node.false_flag("enabled") && node.seq("blockedBy").is_empty()) {
+    if let Some(caps) = capabilities(node).filter(|caps| !caps.flag("observationOnly")
+        && !node.false_flag("enabled") && node.seq("blockedBy").is_empty()) {
         let standard = if options.compact {
             standard_click(node)
         } else {
@@ -1352,7 +1375,8 @@ fn node_line(
         capture_caption(&mut captions, node, "description", &rendered, full, options);
         fields.push(format!("Description: {rendered}"));
     }
-    let mut decision_value = None;
+    // Limits, visibility and item status have their own provenance. They
+    // cannot supply the scalar value, even when that read is unavailable.
     for (attribute, label) in [
         ("rangeMinimum", "Minimum"),
         ("rangeMaximum", "Maximum"),
@@ -1374,7 +1398,6 @@ fn node_line(
                 json(value, JsonFormat::Literal)?
             };
             fields.push(format!("{label}: {value}"));
-            decision_value = Some(value);
         }
     }
     for (attribute, label, allow_empty) in [
@@ -1402,9 +1425,6 @@ fn node_line(
         }
     }
     let value_parts = shortened(raw_value.unwrap_or_default(), VALUE_LIMIT)?;
-    // The existing diagnostic formatter reuses the last decision's display
-    // value for the following scalar line. Keep that legacy presentation here.
-    let value = decision_value.as_deref().or(value);
     let value_label = value_label(projection, node)?;
     let embedded = if options.compact {
         value.and_then(compact_embedded)
@@ -1481,7 +1501,7 @@ fn node_line(
         fields.push(format!("Selected text: {}", field(value)));
     }
     fields.extend(action_fields(projection, node, options)?);
-    if node.flag("actionsUnavailable") {
+    if catalogue_notice(node) {
         fields.push("Action list: incomplete".to_owned());
     }
     let help = node.text("help");

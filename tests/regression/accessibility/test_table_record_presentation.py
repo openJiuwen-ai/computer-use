@@ -359,15 +359,15 @@ def test_unconfirmed_visual_grid_cannot_break_native_observation(native_read, ow
     assert rendered.count("Invoke.Invoke") == 4
 
 
-def test_exact_coordinate_names_can_be_factored_but_exceptions_stay_local(native_read):
+def test_exact_coordinate_names_and_exceptions_stay_local(native_read):
     data = grid(indexed=False)
     for i in range(3):
         for col, label in enumerate(("Item", "Amount")):
             field(data, f"r{i}c{col}", "Name", f"{label} Record {i}")
     pair = document(native_read, data)
     assert_records(pair)
-    assert "cell names = column + row" in body(pair)
-    assert "Item Record 1" not in body(pair) and "Amount Record 1" not in body(pair)
+    assert "cell names = column + row" not in body(pair)
+    assert "Item Record 1" in body(pair) and "Amount Record 1" in body(pair)
     field(data, "r1c1", "Name", "Amount Record 1 pending")
     changed = document(native_read, data)
     assert "Amount Record 1 pending" in body(changed)

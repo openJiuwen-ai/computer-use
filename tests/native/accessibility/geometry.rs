@@ -1,6 +1,55 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
     #[test]
+    fn geometry_keeps_original_shape_separate_from_conversion_and_visibility() {
+        let capture = json(r#"{
+            "coordinate_spaces":{
+                "screen":{"y_direction":"down"},
+                "a":{"y_direction":"up","parent":"b","to_parent":[1,0,0,1,0,0]},
+                "b":{"y_direction":"down","parent":"a","to_parent":[1,0,0,1,0,0]},
+                "slant":{"y_direction":"down","parent":"screen","to_parent":[1,0.25,0,1,0,0]},
+                "orphan":{"y_direction":"down","parent":"gone","to_parent":[1,0,0,1,0,0]}
+            },
+            "nodes":{
+                "origin":{"geometry":{"bounds":{"space":"screen","x":-50,"y":-1,"width":3,"height":2}}},
+                "caret":{"geometry":{"bounds":{"space":"screen","x":3,"y":2,"width":0,"height":8}}},
+                "line":{"geometry":{"bounds":{"space":"screen","x":3,"y":2,"width":1,"height":0}}},
+                "point":{"geometry":{"bounds":{"space":"screen","x":3,"y":2,"width":0,"height":0}}},
+                "missing":{},
+                "negative":{"geometry":{"bounds":{"space":"screen","x":1,"y":1,"width":-2,"height":2}}},
+                "cycle":{"geometry":{"bounds":{"space":"a","x":1,"y":1,"width":2,"height":2}}},
+                "skew":{"geometry":{"bounds":{"space":"slant","x":1,"y":1,"width":2,"height":2}}},
+                "lost":{"geometry":{"bounds":{"space":"orphan","x":1,"y":1,"width":2,"height":2}}},
+                "hidden":{"states":{"visible":false},"relations":{
+                    "children":{"kind":"children","targets":["origin"]},
+                    "candidate":{"kind":"children","evidence":"candidate","targets":["caret"]},
+                    "label":{"kind":"labels","targets":["line"]}
+                }},
+                "broken":{"geometry":{"bounds":{"space":"screen","x":3,"y":2,"width":5,"height":8}}},
+                "wide":{"geometry":{"bounds":{"space":"screen","x":1,"y":2,"width":1e308,"height":1e308}}}
+            },
+            "issues":[{"path":["nodes","broken","geometry","bounds","width"],"state":"partial"}]
+        }"#);
+        let index = collect_bounds(&capture);
+        assert!(index.layout.is_empty());
+        assert_eq!(index.excluded[&NodeId(0)].x, -50.);
+        let status = &index.status;
+        assert!(status[0].inherited && !status[1].inherited && !status[2].inherited);
+        assert_eq!(status[1].shape, Shape::ZeroWidth);
+        assert_eq!(status[2].shape, Shape::ZeroHeight);
+        assert_eq!(status[3].shape, Shape::Point);
+        assert_eq!(status[4].shape, Shape::Missing);
+        assert_eq!(status[5].shape, Shape::Negative);
+        assert_eq!(status[6].conversion, Conversion::Cycle);
+        assert_eq!(status[7].conversion, Conversion::Unsupported);
+        assert_eq!(status[8].conversion, Conversion::MissingParent);
+        assert_eq!(status[9].visibility, Visibility::Hidden);
+        assert_eq!(status[10].shape, Shape::Positive);
+        assert_eq!(status[10].conversion, Conversion::Restricted);
+        assert_eq!(status[11].shape, Shape::Overflow);
+    }
+
+    #[test]
     fn geometry_restrictions_use_only_paths_overlapping_bound_or_space_inputs() {
         let issues = json(r#"[
             {"path":["nodes","usable","states","visible"],"state":"unsupported"},

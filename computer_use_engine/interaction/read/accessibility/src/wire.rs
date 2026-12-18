@@ -4,7 +4,7 @@
 
 use std::{collections::TryReserveError, ops::Range};
 
-use super::{value::Value, wire_value::VALUE_DEPTH_LIMIT};
+use super::{value::{TextValue, Value}, wire_value::VALUE_DEPTH_LIMIT};
 use crate::dense;
 
 #[cfg(test)]
@@ -236,7 +236,7 @@ impl Json<'_> {
             Some(b'n') => self.literal("null", Value::Null),
             Some(b't') => self.literal("true", Value::Bool(true)),
             Some(b'f') => self.literal("false", Value::Bool(false)),
-            Some(b'"') => self.string().map(Value::Text),
+            Some(b'"') => self.string(TextValue::inline).map(Value::Text),
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(b'[') => return Ok(ValueStart::Sequence),
             Some(b'{') => return Ok(ValueStart::Object),
@@ -353,7 +353,7 @@ impl Json<'_> {
 
     fn key(&mut self) -> WireResult<String> {
         self.whitespace();
-        let key = self.string()?;
+        let key = self.string::<String>(|_| None)?;
         self.whitespace();
         self.expect(b':')?;
         Ok(key)
@@ -503,7 +503,7 @@ impl Json<'_> {
         Ok(Value::BigInt(number))
     }
 
-    fn string(&mut self) -> WireResult<String> {
+    fn string<T: From<String>>(&mut self, inline: impl FnOnce(&str) -> Option<T>) -> WireResult<T> {
         self.expect(b'"')?;
         let mut output = String::new();
         let mut start = self.offset;
@@ -513,13 +513,21 @@ impl Json<'_> {
         let bytes = self.source.as_bytes();
         while let Some(&byte) = bytes.get(cursor) {
             match byte {
+                b'"' if output.is_empty() => {
+                    let raw = &self.source[start..cursor];
+                    self.offset = cursor + 1;
+                    if let Some(short) = inline(raw) { return Ok(short); }
+                    output.try_reserve_exact(raw.len())?;
+                    output.push_str(raw);
+                    return Ok(output.into());
+                }
                 b'"' | b'\\' => {
                     let raw = &self.source[start..cursor];
                     output.try_reserve(raw.len())?;
                     output.push_str(raw);
                     self.offset = cursor + 1;
                     if byte == b'"' {
-                        return Ok(output);
+                        return Ok(output.into());
                     }
                     let escaped = self.escape()?;
                     output.try_reserve(escaped.len_utf8())?;

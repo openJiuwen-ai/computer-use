@@ -6,7 +6,7 @@ use crate::geometry::Geometry;
 
 use super::{
     field, rules, truthy, value_lines::covered_value_lines, CompressionEvidence, NodeId, Projection,
-    ProjectionError, ProjectionNode, Result, TextSource, Value,
+    ProjectionError, ProjectionNode, Result, TextSource, Value, ValuePart,
 };
 
 const TEXT_FIELDS: [&str; 3] = ["name", "description", "value"];
@@ -64,12 +64,13 @@ impl Projection {
         Ok(false)
     }
 
-    fn field_parts(&self, node: &ProjectionNode, name: &str, evidence: &CompressionEvidence) -> Option<Vec<TextSource>> {
+    fn field_parts<'a>(
+        &self, node: &'a ProjectionNode, name: &str, evidence: &CompressionEvidence,
+    ) -> Option<&'a [ValuePart]> {
         let (_, presented) = node.provenance.iter().find(|(key, _)| key == name)?;
         if presented.parts.is_empty() {
             return None;
         }
-        let mut parts = Vec::new();
         for part in &presented.parts {
             let text = part.value.as_str()?;
             if part.facts.is_empty() {
@@ -82,10 +83,9 @@ impl Projection {
                 {
                     return None;
                 }
-                parts.push(TextSource { fact: fact.clone(), field: name.to_owned(), text: part.value.clone() });
             }
         }
-        Some(parts)
+        Some(&presented.parts)
     }
 
     fn owned_text(&self, node: &ProjectionNode, evidence: &CompressionEvidence) -> Option<Vec<TextSource>> {
@@ -98,7 +98,11 @@ impl Projection {
             }
             let text = value?.as_str()?;
             if values.insert(text) {
-                result.extend(self.field_parts(node, name, evidence)?);
+                for part in self.field_parts(node, name, evidence)? {
+                    result.extend(part.facts.iter().map(|fact| TextSource {
+                        fact: fact.clone(), field: name.to_owned(), text: part.value.clone(),
+                    }));
+                }
             }
         }
         Some(result)
@@ -149,7 +153,9 @@ impl Projection {
         Ok(Some(parts))
     }
 
-    fn captions(&self, owner: &ProjectionNode, evidence: &CompressionEvidence) -> (HashSet<String>, HashSet<String>) {
+    fn captions<'a>(
+        &self, owner: &'a ProjectionNode, evidence: &CompressionEvidence,
+    ) -> (HashSet<&'a str>, HashSet<&'a str>) {
         let mut whole = HashSet::new();
         let mut represented = HashSet::new();
         for name in TEXT_FIELDS {
@@ -160,9 +166,9 @@ impl Projection {
             }
             let Some(value) = owner.field(name).and_then(Value::as_str).filter(|text| !text.is_empty()) else { continue };
             if let Some(parts) = self.field_parts(owner, name, evidence) {
-                whole.insert(value.to_owned());
-                represented.insert(value.to_owned());
-                represented.extend(parts.iter().map(|part| text_part(part).to_owned()));
+                whole.insert(value);
+                represented.insert(value);
+                represented.extend(parts.iter().filter_map(|part| part.value.as_str()));
             }
         }
         (whole, represented)
@@ -184,7 +190,7 @@ impl Projection {
             if owner.children.is_empty() { continue; }
             let record = record_owner(owner);
             if !record && (!rules::ordinary_control(owner) || rules::role(owner) == "row")
-                || self.folded_into.iter().any(|(source, _)| *source == id)
+                || self.folded_owner(id).is_some()
                 || rules::incomplete(owner)? || evidence.incomplete_content.contains(&id)
             {
                 continue;
@@ -216,8 +222,10 @@ impl Projection {
             }
             let (mut whole, mut represented) = self.captions(owner, evidence);
             let values: Vec<_> = ordered.iter().map(text_part).collect();
-            if !values.is_empty() && [" ", ", ", ""].iter().any(|separator| whole.contains(&values.join(separator))) {
-                represented.extend(values.iter().map(|value| value.to_string()));
+            if !values.is_empty() && whole.iter().any(|title| {
+                [" ", ", ", ""].iter().any(|separator| super::equals_joined(title, values.iter().copied(), separator))
+            }) {
+                represented.extend(values.iter().copied());
             }
             let mut whole_represented = represented.clone();
             let uncovered: Vec<_> = ordered.iter().filter(|part| !represented.contains(text_part(part))).cloned().collect();
@@ -229,7 +237,7 @@ impl Projection {
                 let text = line.get("attribute").and_then(Value::as_str).and_then(|key| field(&source.native_fields, key))
                     .and_then(Value::as_str).ok_or(ProjectionError::Invalid("unknown value-line field"))?;
                 line_sources.insert(source.id);
-                represented.insert(text.to_owned());
+                represented.insert(text);
             }
             let derived = TEXT_FIELDS.iter().all(|name| rules::empty_content(owner.field(name)));
             if derived {
@@ -237,14 +245,13 @@ impl Projection {
                 if values.is_empty() || values.len() != distinct.len() || candidates.iter().any(|(_, branch)| branch.is_none()) {
                     continue;
                 }
-                let proposed = values.join(" ");
                 let mut allowed = true;
                 for node in candidates.iter().flat_map(|(_, branch)| branch.iter().flatten()) {
                     let node = self.display_node(*node)?;
                     allowed &= TEXT_FIELDS.iter().all(|name| {
                         let value = node.field(name);
                         rules::empty_content(value) || value.and_then(Value::as_str).is_some_and(|text| {
-                            text == proposed || distinct.contains(text)
+                            distinct.contains(text) || super::equals_joined(text, values.iter().copied(), " ")
                         })
                     });
                 }
@@ -287,7 +294,7 @@ impl Projection {
                 }
                 for source in branch {
                     let node = self.display_node(source)?;
-                    let reference = Value::Text(node.reference.clone());
+                    let reference = Value::text(node.reference.clone());
                     if let Some(position) = node.field("spatialPosition").filter(|value| truthy(value)) {
                         positions.push(Value::Map(vec![
                             ("sourceRef".to_owned(), reference.clone()),
@@ -307,8 +314,8 @@ impl Projection {
             let owner = self.node_mut(id)?;
             owner.children = retained;
             let mut event = vec![
-                ("sourceRef".to_owned(), Value::Text(owner.reference.clone())),
-                ("kind".to_owned(), Value::Text("owned-passive-content".to_owned())),
+                ("sourceRef".to_owned(), Value::text(owner.reference.clone())),
+                ("kind".to_owned(), Value::text("owned-passive-content".to_owned())),
                 ("members".to_owned(), Value::Seq(folded)),
                 ("derivedCaption".to_owned(), Value::Bool(derived)),
             ];

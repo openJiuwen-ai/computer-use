@@ -7,6 +7,7 @@ mod index;
 mod macos;
 pub(super) mod provider;
 pub(super) mod query;
+pub(crate) mod reports;
 mod text;
 
 pub(crate) use index::field_status_details;
@@ -121,7 +122,7 @@ pub(crate) struct FactSnapshot {
     pub(crate) query: Value,
 }
 
-fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+fn text(value: impl Into<crate::value::TextValue>) -> Value { Value::Text(value.into()) }
 
 fn map<K: Into<String>>(items: impl IntoIterator<Item = (K, Value)>) -> Value {
     Value::Map(items.into_iter().map(|(key, value)| (key.into(), value)).collect())
@@ -179,7 +180,8 @@ fn truthy(value: &Value) -> bool {
         Value::Null => false,
         Value::Bool(value) => *value,
         Value::Int(value) => *value != 0,
-        Value::BigInt(value) | Value::Text(value) => !value.is_empty(),
+        Value::BigInt(value) => !value.is_empty(),
+        Value::Text(value) => !value.is_empty(),
         Value::Float(value) => *value != 0.0,
         Value::Bytes(value) => !value.is_empty(),
         Value::Seq(value) => !value.is_empty(),
@@ -279,7 +281,7 @@ fn group_order(group: &str) -> &'static [&'static str] {
         "numeric_value" => &["value", "minimum", "maximum", "small_step", "large_step", "description", "read_only", "allowed_values"],
         "text" => &["source", "unit", "content", "content_field", "character_count", "selected_text", "read_only",
             "runs", "selections", "caret", "caret_active", "visible_ranges", "line_ranges", "embedded", "supported_selection"],
-        "states" => &["enabled", "focusable", "focused", "selectable", "selected", "editable", "protected", "busy",
+        "states" => &["enabled", "focusable", "focused", "accessibility_focused", "selectable", "selected", "editable", "protected", "busy",
             "modal", "has_popup", "active", "main_window", "visible", "showing", "offscreen", "virtualized",
             "checked", "expanded", "window_state"],
         "structure" => &["heading_level", "landmark", "landmark_description", "level", "index", "set_size",
@@ -463,6 +465,7 @@ struct Builder<'a> {
     kinds: &'a HashMap<String, String>,
     capture: &'a str,
     backend: &'a str,
+    mobile: Option<&'a provider::mobile::Coordinates>,
     properties: &'a [(usize, WireProperty<'static>)],
     catalogues: HashSet<String>,
     data: Value,
@@ -507,7 +510,7 @@ impl<'a> Builder<'a> {
         let backend = required(&query.facts, "platform")?.as_str()
             .ok_or(FactsError::Invalid("expected platform"))?;
         Ok(Self {
-            identity, row, values, capture, backend, properties, kinds: &query.kinds, catalogues,
+            identity, row, values, capture, backend, properties, kinds: &query.kinds, catalogues, mobile: None,
             data: Value::Map(Vec::new()), groups: Value::Map(Vec::new()), supplements: Vec::new(),
             actions: Vec::new(), relations: Value::Map(Vec::new()), geometry: Value::Map(Vec::new()),
             trace_inputs: query.provider_ordinals.is_some(),
@@ -811,7 +814,8 @@ impl<'a> Builder<'a> {
 
     fn bounds(&mut self, raw: &Value, at: &[Value]) -> Value {
         self.screen_space = true;
-        let mut result = map([("space", text(format!("{}:screen", self.backend)))]);
+        let space = self.mobile.map_or_else(|| format!("{}:screen", self.backend), |m| m.name.clone());
+        let mut result = map([("space", text(space))]);
         for key in ["x", "y", "width", "height"] {
             if let Some(value) = raw.get(key).filter(|value| !matches!(value, Value::Null)) {
                 let numeric = number(value);
@@ -844,7 +848,17 @@ impl<'a> Builder<'a> {
     /// A control query may rely only on a field whose direct reports agree.
     fn disputed_states(&self) -> Vec<Value> {
         let mut disputed = Vec::new();
+        let mut first_catalogue = None;
         for (_, property) in self.properties {
+            if property.key_namespace == "toolkit" && property.key.as_str() == Some("actions")
+                && property.arguments.is_empty()
+            {
+                if let Some(first) = first_catalogue {
+                    if first != (&property.value, &property.read) { disputed.push(text("actions")); }
+                } else {
+                    first_catalogue = Some((&property.value, &property.read));
+                }
+            }
             if !property.arguments.is_empty() || property.key_namespace == "toolkit" || property.state != "value" {
                 continue;
             }
@@ -854,6 +868,13 @@ impl<'a> Builder<'a> {
             if first == later { continue; }
             let key = match (self.backend, name) {
                 ("macos", "AXDisclosing") => "disclosing",
+                ("windows", "IsControlElement" | "IsContentElement") if property.key_namespace == "windows.uia" => {
+                    if first.as_bool().is_none() || later.as_bool().is_none()
+                        || self.row.get("fieldStatus").and_then(|s| s.get(name)).is_some()
+                        || query::field_status(property.state, &property.read, "windows.uia", name).is_some()
+                    { continue; }
+                    if name == "IsControlElement" { "windows.is_control_element" } else { "windows.is_content_element" }
+                }
                 ("macos", "settable.AXFocused" | "settable.AXValue" | "settable.AXSelectedText") => name,
                 ("windows", "SupportedPatterns") | ("linux", "interfaces") => {
                     provider::interface_disputes(self.backend, first, later, &mut disputed);
@@ -945,6 +966,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     let rows = array(required(&query.facts, "nodes")?)?;
     let backend = required(&query.facts, "platform")?.as_str()
         .ok_or(FactsError::Invalid("expected platform"))?;
+    let mobile = provider::mobile::Coordinates::from_query(&query.facts);
     let mut builders = Vec::with_capacity(rows.len());
     let mut ordinals = HashMap::new();
     let observed = required(&query.facts, "observed")?;
@@ -956,6 +978,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     for row in rows {
         let token = required(row, "node")?.as_str().ok_or(FactsError::Invalid("expected node identity"))?;
         let mut builder = Builder::new(token, row, &query, capture)?;
+        builder.mobile = mobile.as_ref();
         builder.paths = std::mem::take(&mut paths);
         if backend == "macos" {
             macos::fields(&mut builder);
@@ -993,7 +1016,7 @@ pub(super) fn normalize_query(query: query::Query) -> Result<FactSnapshot> {
     }
     let mut nodes = Vec::with_capacity(builders.len());
     let mut node_index = HashMap::with_capacity(builders.len());
-    let mut spaces = Value::Map(Vec::new());
+    let mut spaces = mobile.as_ref().map_or_else(|| Value::Map(Vec::new()), |m| m.spaces.clone());
     let mut relation_fields = Vec::new();
     let mut field_sources = Vec::new();
     let mut diagnostic_fields = Vec::new();

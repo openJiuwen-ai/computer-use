@@ -22,7 +22,7 @@ fn cell(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: NodeId, key
     let node = context.projection.node(id)?;
     if role(node) != "cell" || node.scope != context.projection.node(owner)?.scope
         || original_parent(plan, id) != (Some(owner), true)
-        || plan.reported_tables.get(&id).is_some_and(|table| *table != Some(owner))
+        || plan.native.reported_tables.get(&id).is_some_and(|table| *table != Some(owner))
     {
         return None;
     }
@@ -38,7 +38,7 @@ fn cell(plan: &GeometricPlan, context: &GeometricContext<'_>, owner: NodeId, key
         (child.layout == "tree" && child.children.is_empty() && child.source_refs == [source]
             && role(item) == "cell" && item.scope == node.scope
             && original_parent(plan, source) == (Some(id), true)
-            && plan.reported_tables.get(&source).is_none_or(|table| *table == Some(owner))
+            && plan.native.reported_tables.get(&source).is_none_or(|table| *table == Some(owner))
             && source::cell_extent(item, "rowRange") == Some((row, 1))
             && source::cell_extent(item, "columnRange") == Some((column, 1)))
             .then_some(())

@@ -365,10 +365,10 @@ mod tests {
     #[test]
     fn identifiers_and_toggle_symbols_are_exact() {
         for value in ["Title", "_Title", "A_title", "Title_lable", "Field__label"] {
-            assert!(identifier(&Value::Text(value.to_owned())));
+            assert!(identifier(&Value::text(value.to_owned())));
         }
         for value in ["title", "__Title", "A_Label", "你_title", "an ordinary title"] {
-            assert!(!identifier(&Value::Text(value.to_owned())));
+            assert!(!identifier(&Value::text(value.to_owned())));
         }
         assert_eq!(glyph("checkBox", "mixed"), Some("[-]"));
         assert_eq!(glyph("radioButton", "on"), Some("(*)"));

@@ -94,7 +94,7 @@ enum Canonical {
     Int(i64),
     BigInt(String),
     Float(u64),
-    Text(String),
+    Text(crate::value::TextValue),
     Bytes(Vec<u8>),
     Seq(Vec<Canonical>),
     Map(Vec<(String, Canonical)>),
@@ -899,10 +899,7 @@ fn share_fields(planner: &Planner<'_>, plan: &mut SharingPlan) -> Result<()> {
 pub(crate) fn plan_sharing(request: SharingRequest<'_>) -> Result<SharingPlan> {
     let target_refs: HashSet<_> = request.interface.target_refs.iter().copied().collect();
     if target_refs.len() != request.interface.target_refs.len()
-        || target_refs.len() != request.atoms.atoms.len()
-        || !target_refs.iter().all(|id| request.atoms.atoms.contains_key(id))
-        || request.atoms.order.iter().copied().collect::<HashSet<_>>() != target_refs
-        || request.atoms.order.len() != target_refs.len()
+        || !request.atoms.covers(&request.interface.target_refs)
     {
         return Err(SharingError("sharing requires matching interface and atom sources"));
     }

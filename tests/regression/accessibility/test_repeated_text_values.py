@@ -89,7 +89,7 @@ def text_pair(
     return captured(engine, source, raw, {node["id"]: str(i) for i, node in enumerate(raw["nodes"])})
 
 
-PAIR = "2 static text > 3 static text (both +menu), same Value: Destination"
+PAIR = "2 static text Value: Destination, Actions: AXShowMenu > 3 static text (same Value), Actions: AXShowMenu"
 
 
 def test_same_static_value_keeps_both_targets_and_their_native_commands(native_read):
@@ -97,8 +97,8 @@ def test_same_static_value_keeps_both_targets_and_their_native_commands(native_r
     frame = text_pair(native_read, source)
     text = frame["state"].text
     assert PAIR in text
-    assert "4 text field" in text and "5 static text Value: Destination, +menu" in text
-    assert text.splitlines().count(HINT) == 1
+    assert "4 text field" in text and "5 static text Value: Destination, Actions: AXShowMenu" in text
+    assert HINT not in text
     snapshot = frame["document"].parts[0].prepared.snapshot.numbered
     for ref, target in [("2", "outer"), ("3", "inner")]:
         assert frame["refs"][ref] == target
@@ -159,7 +159,7 @@ def test_literal_punctuation_previews_and_empty_values_are_not_new_command_or_va
 def test_only_the_same_controls_literal_name_can_also_be_its_placeholder(native_read, presenter, options, expected):
     source = Record()
     start = text_pair(native_read, source)
-    shown = '4 text field Name and placeholder: Destination, Value: "", +menu'
+    shown = '4 text field Name and placeholder: Destination, Value: "", Actions: AXShowMenu'
     assert shown in presenter.text(start)
     presenter.delivered(start)
     changed = text_pair(native_read, source, **options)
@@ -173,7 +173,7 @@ def test_only_the_same_controls_literal_name_can_also_be_its_placeholder(native_
 def test_an_actual_value_equal_to_a_placeholder_is_still_a_value(native_read):
     name = "Order: 批次 | Destination"
     frame = text_pair(native_read, Record(), name=name, placeholder=name, value=name)
-    assert f'4 text field Name and placeholder: "{name}", Value: "{name}", +menu' in frame["state"].text
+    assert f'4 text field Name and placeholder: "{name}", Value: "{name}", Actions: AXShowMenu' in frame["state"].text
     details = frame["document"].parts[0].prepared.snapshot.numbered.element_details("4", [])
     assert name in details and "AXShowMenu" in details
 
@@ -202,7 +202,7 @@ def test_a_partial_prefix_does_not_establish_equality_of_the_full_fields(native_
         assert "4 text field Name and placeholder: Destination" in text
         for ref in (2, 3):
             qualifier = "[partial capture; no continuation] " if (index, field) == (ref, "AXValue") else ""
-            line = f"{ref} static text Value: {qualifier}Destination, +menu"
+            line = f"{ref} static text Value: {qualifier}Destination, Actions: AXShowMenu"
             assert line in text
             if ref == 3 or qualifier:
                 assert line in presenter.text(frame)
@@ -216,10 +216,19 @@ def test_a_partial_prefix_does_not_establish_equality_of_the_full_fields(native_
 @pytest.mark.parametrize(
     "owner, expected",
     [
-        ("AXGroup", "2 status > 3 static text (both +menu), Name and child Value: Shipping destination"),
+        (
+            "AXGroup",
+            (
+                "2 status Shipping destination, Actions: AXShowMenu > "
+                "3 static text (Value matches parent name), Actions: AXShowMenu"
+            ),
+        ),
         (
             "AXTextArea",
-            "2 text area Memo, Value: Shipping destination, +menu, Enabled: ? > 3 static text (same Value) +menu",
+            (
+                "2 text area Memo, Value: Shipping destination, Actions: AXShowMenu, Enabled: ?"
+                "\n\t\t\t3 static text Value: Shipping destination, Actions: AXShowMenu"
+            ),
         ),
     ],
 )
@@ -232,16 +241,16 @@ def test_only_the_unary_display_child_can_match_a_literal_parent_name_or_input_v
     presenter.delivered(initial)
     changed = text_pair(native_read, source, label="Shipping destination", owner_role=owner, change="value")
     for text in [changed["state"].text, presenter.text(changed)]:
-        assert "3 static text Value: Departure, +menu" in text and expected not in text
+        assert "3 static text Value: Departure, Actions: AXShowMenu" in text and expected not in text
     presenter.delivered(changed)
-    assert expected in presenter.text(initial)
+    assert expected.replace("\n", "\n~") in presenter.text(initial)
 
 
 def test_a_longer_description_of_a_short_name_does_not_replace_the_two_literals(native_read):
     frame = text_pair(native_read, Record(), label="A", owner_role="AXGroup")
     text = frame["state"].text
-    assert "2 status A, +menu" in text
-    assert "3 static text Value: A, +menu" in text
+    assert "2 status A, Actions: AXShowMenu" in text
+    assert "3 static text Value: A, Actions: AXShowMenu" in text
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -263,7 +272,7 @@ def test_equal_sibling_text_never_receives_a_checkbox_state_or_an_unreported_lab
     for state, glyph in [("unchecked", "[ ]"), ("checked", "[x]"), ("unchecked", "[ ]")]:
         frame = text_pair(native_read, source, change=state)
         full = frame["state"].text
-        control = f"4 {glyph} check box Destination, +menu"
+        control = f"4 {glyph} check box Destination, Actions: AXShowMenu"
         assert full.index(control) < full.index(PAIR)
         assert "Labels for:" not in full
         assert control in presenter.text(frame)
@@ -293,18 +302,18 @@ def test_group_label_tracks_the_reported_owner_without_adopting_its_text(native_
     for owner, label in [("first", "1 container"), ("second", "4 container Alternate,"), (None, None)]:
         frame = read(owner)
         body, delta = frame["state"].text, presenter.text(frame)
-        assert '3 text field Code, Value: "", +menu' in body
-        assert '2 static text Value: "Code ", +menu' in body
+        assert '3 text field Code, Value: "", Actions: AXShowMenu' in body
+        assert '2 static text Value: "Code ", Actions: AXShowMenu' in body
         if label:
             assert body.count("Labels for:") == 1
-            assert f"{label} Labels for: 3, +menu" in body
-            assert f"{label} Labels for: 3, +menu" in delta
+            assert f"{label} Labels for: 3, Actions: AXShowMenu" in body
+            assert f"{label} Labels for: 3, Actions: AXShowMenu" in delta
         else:
             assert "Labels for:" not in body
-            assert "4 container Alternate, +menu" in delta
+            assert "4 container Alternate, Actions: AXShowMenu" in delta
         presenter.delivered(frame)
         assert "Tree: unchanged" in presenter.text(frame)
 
     mirrored = read("first", mirrored=True)["state"].text
-    assert "1 container Labels for: 3, +menu" in mirrored
+    assert "1 container Labels for: 3, Actions: AXShowMenu" in mirrored
     assert mirrored.count("Labels for:") == 1

@@ -21,7 +21,7 @@ use super::{
     numbering::NodeId,
     projection::{Projection, ProjectionError},
     render::{
-        atoms::{finalize_atoms, plan_atoms, policy, AtomFinalizeOptions, AtomOptions, AtomPlan, DispositionKind},
+        atoms::{finalize_atoms, policy, AtomFinalizeOptions, AtomOptions, AtomPlan, DispositionKind},
         details::DetailSource,
         fallback::{self, append_scoped, FailureStage, PresentationFailure},
         geometric::{groups as group_text, render_geometric, GeometricRendered, WriterOptions},
@@ -57,7 +57,7 @@ impl From<DeliveryInterrupted> for CompactError {
 
 pub(crate) struct CompactRoot {
     pub(crate) projection: Arc<Projection>,
-    pub(crate) interface: GeometricPlan,
+    pub(crate) interface: Arc<GeometricPlan>,
     flow_render: std::sync::OnceLock<GeometricRendered>,
     pub(crate) atoms: AtomPlan,
     pub(crate) disclosure: DisclosurePlan,
@@ -158,14 +158,61 @@ fn viewport_note(
     }))
 }
 
+/// A structural match is only a proposal for sharing a prefix. A focused
+/// member, role alias or state exception in the actual delivery revokes it.
+fn confirm_prefixes(plan: &mut GeometricPlan, atoms: &AtomPlan) {
+    let agrees = |source, prefix| {
+        let (Some(a), Some(b)) = (atoms.atoms.get(&source), atoms.atoms.get(&prefix)) else { return false; };
+        a.role == b.role && a.source_description == b.source_description && a.states == b.states
+    };
+    let proposals: Vec<_> = plan.active_ids().filter(|&id| {
+        plan.block(id).is_some_and(|b| b.shared_prefix_ref.is_some() || b.column_prefix_refs.iter().any(Option::is_some))
+    }).collect();
+    for id in proposals {
+        let block = plan.block(id).expect("active prefix proposal");
+        let mut shared = block.shared_prefix_ref;
+        let mut columns = block.column_prefix_refs.clone();
+        for child in block.children.iter().filter_map(|&child| plan.block(child)) {
+            shared = shared.filter(|&prefix| child.primary_ref.is_some_and(|source| agrees(source, prefix)));
+            if columns.is_empty() { continue; }
+            for (i, &member) in child.children.iter().enumerate() {
+                let slot = child.column_slots.get(i).copied().unwrap_or(Some(i));
+                if let Some(prefix) = slot.and_then(|column| columns.get_mut(column)) {
+                    *prefix = prefix.filter(|&p| plan.block(member).and_then(|b| b.primary_ref).is_some_and(|s| agrees(s, p)));
+                }
+            }
+        }
+        let block = plan.block_mut(id).expect("active prefix proposal");
+        block.shared_prefix_ref = shared;
+        block.column_prefix_refs = columns;
+    }
+}
+
 impl CompactRoot {
     pub(crate) fn prepare(
         capture: &PreparedCapture, model: &ModelSources<'_>, atom_sources: &policy::Captured<'_>, root: usize,
         window: Option<&WindowContext>, recovery_prefix: usize, until_text: Option<&str>,
+        budget: &mut DeliveryBudget<'_>,
     ) -> Result<Self, CompactError> {
         let branch = capture.branches.get(root).ok_or(CompactError::MissingRoot)?;
         let projection = branch.projection.as_ref().map_err(|_| CompactError::MissingRoot)?;
         let snapshot = &capture.capture.snapshot;
+        let mut interface = if let Some(plan) = branch.layout.get() {
+            projection.work.count(projection.root, "layout_hits", 1);
+            Arc::clone(plan)
+        } else {
+            let shapes = crate::geometric::layout_inputs(projection);
+            let context = GeometricContext {
+                projection, geometry: &capture.geometry, facts: Some(snapshot), shapes: Some(&shapes),
+            };
+            let mut plan = GeometricPlan::build_checked(&context, true, budget).map_err(CompactError::Geometry)?;
+            content::record::bind_entries(&mut plan, &context);
+            Arc::new(plan)
+        };
+        let recovery_records = groups::needs_background_records(&interface, window);
+        let mut demand = content::DisplayDemand::select(projection, &interface, &capture.evidence, recovery_records)
+            .map_err(CompactError::Content)?;
+        let selected = collections::select(&interface, projection, &mut demand, snapshot, &capture.geometry);
         let summarized = model.selection_summary_refs(projection);
         let actions = model.deferred_actions(projection).map_err(CompactError::Render)?;
         let detail_policy = policy::plan(atom_sources, projection, &capture.evidence, &summarized)
@@ -177,26 +224,31 @@ impl CompactRoot {
             role_aliases: Some(&detail_policy.role_aliases), suppressed_actions: Some(&actions.projected),
             ..AtomOptions::default()
         };
-        let mut atoms = plan_atoms(projection, &options).map_err(CompactError::Render)?;
-        let actual: HashSet<_> = atoms.atoms.values().flat_map(|atom| &atom.dispositions)
-            .filter(|item| item.kind == DispositionKind::Details).map(|item| &item.fact.key).collect();
-        let deferred_native_fields = detail_policy.destinations.into_iter()
-            .filter_map(|(fact, destination)| actual.contains(&fact).then_some(destination)).collect();
-        let atom_evidence = atoms.layout_evidence();
-        let context = GeometricContext {
-            projection, geometry: &capture.geometry, facts: Some(snapshot), atoms: Some(&atom_evidence),
-        };
-        let mut interface = GeometricPlan::build(&context, true).map_err(CompactError::Geometry)?;
-        content::record::bind_entries(&mut interface, &context);
+        budget.batch(interface.target_refs.len())?;
         let disclosure = disclosure::plan(
             snapshot, projection, &capture.semantic, capture.capture.tokens(), until_text, DisclosurePolicy::default(),
         ).map_err(CompactError::Disclosure)?;
-        finalize_atoms(&mut atoms, projection, &AtomFinalizeOptions {
+        let context = AtomFinalizeOptions {
             compact: projection.options.compact, public_api: projection.options.public_api,
             share_descriptions: projection.options.share_descriptions, subtree: projection.options.subtree.is_some(),
             interface: Some(&interface), disclosure: Some(&disclosure), evidence: Some(&capture.evidence),
             snapshot: Some(snapshot), semantic: Some(&capture.semantic), tokens: capture.capture.tokens(),
-        }).map_err(CompactError::Render)?;
+        };
+        let fields = crate::render::atoms::select_fields(projection, &options, demand, &context, budget)
+            .map_err(CompactError::Render)?;
+        budget.batch(interface.target_refs.len())?;
+        let mut atoms = crate::render::atoms::selected_atoms(projection, &options, fields, budget)
+            .map_err(CompactError::Render)?;
+        let actual: HashSet<_> = atoms.atoms.values().flat_map(|atom| &atom.dispositions)
+            .filter(|item| item.kind == DispositionKind::Details).map(|item| &item.fact.key).collect();
+        let deferred_native_fields = detail_policy.destinations.into_iter()
+            .filter_map(|(fact, destination)| actual.contains(&fact).then_some(destination)).collect();
+        finalize_atoms(&mut atoms, projection, &context).map_err(CompactError::Render)?;
+        budget.batch(atoms.order.len())?;
+        let mut collections = selected.finish(&atoms, &capture.geometry).map_err(CompactError::Collection)?;
+        // Prefix eligibility uses roles and states for this semantic plan.
+        // Alias width, disclosure and window recovery do not change either.
+        if let Some(plan) = Arc::get_mut(&mut interface) { confirm_prefixes(plan, &atoms); }
         let fields = content::plan_fields(projection, &interface, &atoms, Some(&capture.evidence), true)
             .map_err(CompactError::Content)?;
         let groups = groups::plan(&GroupRequest {
@@ -205,10 +257,9 @@ impl CompactRoot {
             field_disclosure: Some(&disclosure), deferred_actions: Some(&actions.native),
             recovery_prefix_units: recovery_prefix,
         }).map_err(CompactError::Group)?;
+        budget.batch(interface.target_refs.len())?;
         let mut excluded_sources = fields.excluded_sources();
         excluded_sources.extend(groups.groups.iter().flat_map(|group| group.recovery_refs.iter().copied()));
-        let mut collections = collections::prepare(&interface, projection, &atoms, snapshot, &capture.geometry)
-            .map_err(CompactError::Collection)?;
         // Group/field formatting owns its members and takes precedence over the table writer.
         let claimed_blocks: HashSet<_> = fields.fields.iter().map(|field| field.block)
             .chain(groups.groups.iter().map(|group| group.parent)).collect();
@@ -236,7 +287,7 @@ impl CompactRoot {
             projection, interface: &interface, atoms: &atoms, evidence: &sharing_evidence,
             compression: Some(&capture.evidence), disclosure: Some(&disclosure), excluded_sources: &excluded_sources,
         }).map_err(CompactError::Sharing)?;
-        let coverage = coverage::plan(projection, &atoms, &interface.roots, &interface.target_refs, |id| {
+        let coverage = coverage::plan(projection, &atoms, &interface.roots, &atoms.order, |id| {
             interface.block(id).map(|block| CoverageBlock {
                 primary: block.primary_ref, source_refs: &block.source_refs, children: &block.children,
             })
@@ -262,6 +313,8 @@ impl CompactRoot {
             HashSet::new()
         };
         outside_window_fields.retain(|id| projection.node(*id).is_some());
+        budget.batch(interface.target_refs.len())?;
+        let _ = branch.layout.set(Arc::clone(&interface));
         Ok(Self { projection: Arc::clone(projection), interface, flow_render: Default::default(), atoms, disclosure, collections, fields, groups, sharing, coverage, folded_outline_members, outside_window_fields, viewport_notes, outside_viewport, intersects_viewport, slices, readable, deferred_native_fields })
     }
 
@@ -359,8 +412,16 @@ impl CompactSnapshot {
         Ok(refs)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare(
+        capture: PreparedCapture, window: Option<&WindowContext>, recovery_prefix: usize, until_text: Option<&str>,
+    ) -> Result<Self, CompactError> {
+        Self::prepare_checked(capture, window, recovery_prefix, until_text, &mut DeliveryBudget::default())
+    }
+
+    pub(crate) fn prepare_checked(
         capture: PreparedCapture, window: Option<&WindowContext>, mut recovery_prefix: usize, until_text: Option<&str>,
+        budget: &mut DeliveryBudget<'_>,
     ) -> Result<Self, CompactError> {
         let model = ModelSources::new(&capture.capture.snapshot, &capture.semantic, capture.capture.tokens())
             .map_err(CompactError::Render)?;
@@ -374,7 +435,7 @@ impl CompactSnapshot {
             // An element read has one requested root. Other semantic roots
             // are references or unplaced captures outside its subtree.
             let literal = if index == 0 { until_text } else { None };
-            match CompactRoot::prepare(&capture, &model, &atom_sources, index, window, recovery_prefix, literal) {
+            match CompactRoot::prepare(&capture, &model, &atom_sources, index, window, recovery_prefix, literal, budget) {
                 Ok(root) => {
                     recovery_prefix = root.groups.groups.iter().map(|group| group.recovery_units)
                         .max().unwrap_or(recovery_prefix);
@@ -411,7 +472,7 @@ impl CompactSnapshot {
         baseline.model_notes = Arc::clone(&self.model_notes);
         if !baseline.options.details {
             let backend = self.capture.capture.snapshot.observation.get("backend").and_then(Value::as_str).unwrap_or("");
-            for root in self.roots.iter().filter_map(CompactBranch::projected).filter(|r| !r.interface.reading_edges.is_empty()) {
+            for root in self.roots.iter().filter_map(CompactBranch::projected).filter(|r| !r.interface.native.reading_edges.is_empty()) {
                 match root.reading_presentation(backend, budget) {
                     Ok(rendered) => baseline.reading_predecessors.extend(rendered.reading_predecessors.clone()),
                     Err(CompactError::Render(TextError::Interrupted)) => return Err(InvalidPreparedComparison::Interrupted),
@@ -526,7 +587,7 @@ impl CompactSnapshot {
 
 fn presentation_failure(error: CompactError, stage: FailureStage) -> Result<PresentationFailure, CompactError> {
     let detail = match error {
-        CompactError::MissingRoot | CompactError::Source(_)
+        CompactError::MissingRoot | CompactError::Source(_) | CompactError::Geometry(GeometryError::Interrupted)
         | CompactError::Render(TextError::Unsupported(_) | TextError::Interrupted) => {
             return Err(error);
         }
@@ -539,7 +600,7 @@ fn presentation_failure(error: CompactError, stage: FailureStage) -> Result<Pres
 fn render_root(
     root: &CompactRoot, capture: [&str; 3], tokens: &[String], budget: &mut DeliveryBudget<'_>,
 ) -> Result<(RenderedSection, Option<(String, String)>), CompactError> {
-    let GeometricRendered { section, background, .. } = if root.interface.reading_edges.is_empty() {
+    let GeometricRendered { section, background, .. } = if root.interface.native.reading_edges.is_empty() {
         root.render(capture[0], budget)?
     } else { root.reading_presentation(capture[0], budget)?.clone() };
     let catalogue = if root.groups.groups.is_empty() {

@@ -288,7 +288,7 @@ mod tests {
             projection: &projection,
             geometry: &Geometry::new(),
             facts: None,
-            atoms: None,
+            shapes: None,
         };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let mut records = Vec::new();

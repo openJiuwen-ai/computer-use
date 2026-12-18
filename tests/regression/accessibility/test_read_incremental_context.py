@@ -45,6 +45,73 @@ def presenter():
         out.close()
 
 
+def test_client_context_follows_delivered_native_scopes_through_spill_and_explicit_refresh(native_read, presenter):
+    first, other = Record(), Record()
+
+    def send(source, *, full=False, change=None, deliver=True):
+        obs = presenter.prepare(dict(keypad(native_read, source, rename=change), full=full))
+        context = {}
+        text = presenter.text(obs, context=context)
+        if deliver:
+            presenter.delivered(obs, context=context)
+        assert "Keypad" not in repr(context) and set(context) == {"id", "mode", "requires"}
+        return context, text
+
+    one, _ = send(first)
+    two, _ = send(other)
+    assert one["mode"] == two["mode"] == "full" and one["id"] != two["id"]
+    assert one["requires"] == two["requires"] == []
+    candidate, _ = send(first, change=3, deliver=False)
+    update, body = send(first, change=3)
+    assert update["mode"] == "diff" and "Tree: diff" in body
+    assert candidate["requires"] == update["requires"] == [one["id"]]
+    for _ in range(3):
+        same, body = send(first, change=3)
+        assert same["mode"] == "unchanged" and "Tree: unchanged" in body
+        assert same["requires"] == [update["id"]]
+    assert send(other)[0]["requires"] == [two["id"]]
+    renewed, _ = send(first, full=True)
+    assert renewed["requires"] == [] and renewed["mode"] == "full"
+    assert send(first)[0]["requires"] == [renewed["id"]]
+
+
+def test_a_multi_window_update_does_not_reparent_an_unchanged_window(native_read, presenter):
+    source = Record()
+
+    def component(name, start, label):
+        raw = observation("macos")
+        raw["nodes"] = [
+            macos_node("root", "AXWindow", name, children=["button"]),
+            macos_node("button", "AXButton", label, children=[], action="AXPress"),
+        ]
+        return captured(
+            native_read, source, raw, {"root": str(start), "button": str(start + 1)}, scope=("window", name)
+        )
+
+    def send(*parts):
+        document = DisplayDocument.join(part["document"] for part in parts)
+        state = lazy_observation(document)
+        refs = {ref: key for part in parts for ref, key in part["refs"].items()}
+        retain_observation_data(state, (), refs)
+        output = presenter.prepare(dict(
+            parts[0], document=document, state=state, refs=refs, coverage=document_coverage(document)
+        ))
+        context = {}
+        presenter.text(output, context=context)
+        presenter.delivered(output, context=context)
+        return context
+
+    a, b, changed = component("A", 0, "Open"), component("B", 3, "Open"), component("A", 0, "Next")
+    first, second = send(a), send(b)
+    parents = [first["id"], second["id"]]
+    assert send(a, b)["requires"] == parents
+    assert send(a, b)["requires"] == parents
+    update = send(changed, b)
+    assert update["mode"] == "diff" and update["requires"] == parents
+    assert send(b)["requires"] == [second["id"]]
+    assert send(changed)["requires"] == [update["id"]]
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_missing_reference_runs_keep_order_and_scope_after_spill(native_read, presenter, partial):
     source = Record()

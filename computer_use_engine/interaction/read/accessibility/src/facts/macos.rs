@@ -395,7 +395,7 @@ pub(super) fn status(node: &mut Builder<'_>, provider: &str, status: &Value) {
                 && delivered.is_none_or(|delivered| integer(total).is_none_or(|total| delivered <= total));
             if valid {
                 let mut reference = map([
-                    ("token", text(token)), ("kind", text("text")), ("consistency", text("captured")),
+                    ("token", Value::Text(token.clone())), ("kind", text("text")), ("consistency", text("captured")),
                     ("unit", text("utf16_code_unit")),
                 ]);
                 if !matches!(total, Value::Null) { set(&mut reference, "total", total.clone()); }
@@ -436,7 +436,11 @@ pub(super) fn declared_actions(node: &mut Builder<'_>, kinds: &[(&str, &str)]) {
     for (index, raw) in items.iter().enumerate() {
         let Some(name) = raw.get("name").and_then(Value::as_str) else { continue };
         let kind = lookup(kinds, name).unwrap_or("custom");
-        let mut action = map([("kind", text(kind)), ("key", text(name)), ("label", text(name))]);
+        let key = if node.mobile.is_some() { "reported_key" } else { "key" };
+        let mut action = map([("kind", text(kind)), (key, text(name)), ("label", text(name))]);
+        if node.mobile.is_some() {
+            super::provider::mobile::report_action(node, raw, index, &mut action);
+        }
         let at = vec![text("actions"), Value::Int(index as i64), text("description")];
         if let Some(description) = raw.get("description").filter(|value| !matches!(value, Value::Null)) {
             if is_text(description) { set(&mut action, "description", description.clone()); }

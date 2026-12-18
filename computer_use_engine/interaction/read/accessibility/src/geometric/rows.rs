@@ -115,18 +115,9 @@ pub(crate) fn row_unit(key: BlockId, plan: &GeometricPlan, context: &GeometricCo
             return None;
         }
         boxes.push(context.geometry.get(&id).cloned());
-        if let Some(atoms) = context.atoms.filter(|_| sources.len() > 1) {
+        if let Some(atoms) = context.shapes.filter(|_| sources.len() > 1) {
             let atom = atoms.get(&id)?;
-            if atom.partial
-                || atom.declarations
-                || atom.slots.iter().any(|slot| {
-                    slot.block
-                        || slot
-                            .value
-                            .as_str()
-                            .is_some_and(|text| text.contains(['\r', '\n', '\t', '|']))
-                })
-            {
+            if atom.partial || atom.declarations || atom.row_break {
                 return None;
             }
         }
@@ -407,6 +398,12 @@ fn vertical_order(keys: &[BlockId], measured: &HashMap<BlockId, Box>) -> Vec<Blo
         // Adding forward edges preserves the existing stable topological order.
         return keys.to_vec();
     }
+    // All members cross a common horizontal line. No positive vertical
+    // gap can establish precedence, even if the tops differ slightly.
+    let lowest_top = keys.iter().map(|k| measured[k].y).fold(f64::NEG_INFINITY, f64::max);
+    if keys.iter().all(|key| measured[key].bottom() >= lowest_top) {
+        return keys.to_vec();
+    }
     let mut vertical = keys.to_vec();
     vertical.sort_by(|a, b| cmp(measured[a].y, measured[b].y));
     if vertical
@@ -575,7 +572,7 @@ mod tests {
         ].into_iter().map(|(id, x, y, width, height)| {
             (NodeId(id), Box { space: "window".to_owned(), x, y, width, height })
         }).collect();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         // The separate unconfirmed incoming edge provides no order evidence.
         plan.set_relations([(2, 5, true), (5, 3, true), (5, 8, false)].into_iter().map(|(source, target, confirmed)| super::super::Relation {
@@ -624,7 +621,7 @@ mod tests {
         ].into_iter().map(|(id, x, y, width, height)| {
             (NodeId(id), Box { space: "window".to_owned(), x, y, width, height })
         }).collect();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let plan = GeometricPlan::build(&context, true).unwrap();
         let root = plan.block(plan.roots[0]).unwrap();
         let titlebar = plan.block(plan.source_block(NodeId(1)).unwrap()).unwrap();

@@ -13,7 +13,7 @@ use crate::{numbering::NodeId, projection::{spatial::referenceable_caption, Proj
 
 mod records;
 
-pub(super) use records::{build_record_blocks, child_relations, confirmed_children};
+pub(super) use records::{build_record_blocks, confirmed_children};
 pub(super) use records::{record_issue, record_row_issue};
 
 fn control(node: &ProjectionNode) -> bool {
@@ -63,7 +63,7 @@ fn label_evidence(plan: &GeometricPlan, context: &GeometricContext<'_>, label: N
         if let Some(target) = target.filter(|target| selected.contains(target)) { evidence.native.insert(target); }
         else { evidence.conflict = true; }
     }
-    for relation in &plan.relations {
+    for relation in selected.iter().copied().chain([label]).flat_map(|id| plan.native.captions_at(id, context)) {
         if !matches!(relation.kind.as_str(), "labelled_by" | "labels") { continue; }
         let complete = relation.complete && relation.confirmed;
         for endpoint in &relation.targets {
@@ -374,7 +374,7 @@ mod tests {
             {"ref":"2","role":"checkBox","titleRef":"1","children":[]},
             {"ref":"3","role":"image","children":[]}]}"#, 4);
         let geometry = Geometry::from_iter([(NodeId(1), bounds(0.0, 0.0)), (NodeId(2), bounds(28.0, 0.0)), (NodeId(3), bounds(56.0, 0.0))]);
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let parent = plan.roots[0];
         let children = plan.block(parent).unwrap().children.clone();
@@ -401,7 +401,7 @@ mod tests {
                 {{"ref":"3","role":"radioButton","{second}":"1","children":[]}}]}}"#);
             let projection = projection(&input, 4);
             let geometry = Geometry::from_iter([(NodeId(1), bounds(0.0, 0.0)), (NodeId(2), bounds(0.0, 20.0)), (NodeId(3), bounds(25.0, 20.0))]);
-            let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+            let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
             let mut plan = GeometricPlan::seed(&context, true).unwrap();
             let parent = plan.roots[0];
             let children = plan.block(parent).unwrap().children.clone();
@@ -430,7 +430,7 @@ mod tests {
         let right = bounds(25.0, 0.0);
         let expected = super::super::union([Some(left.clone()), Some(right.clone())]);
         let geometry = Geometry::from_iter([(NodeId(1), left), (NodeId(2), right)]);
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let mut children = plan.block(plan.roots[0]).unwrap().children.clone();
         for level in 0..2_000 {

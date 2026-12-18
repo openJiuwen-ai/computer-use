@@ -141,7 +141,7 @@ impl NativeCurrent {
     }
 }
 
-fn text(value: &str) -> Value { Value::Text(value.to_owned()) }
+fn text(value: &str) -> Value { Value::text(value.to_owned()) }
 fn optional(value: &Option<String>) -> Value { value.as_deref().map_or(Value::Null, text) }
 fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())

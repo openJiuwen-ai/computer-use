@@ -8,7 +8,8 @@ ObservationPresenter and per-execution ObservationOutput; co-location does not
 share their state across processes. Delivered baselines persist for this session.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from secrets import token_hex
 
 from computer_use.client.images import image_output_scope
 from computer_use.identity import WeakIdentityMap
@@ -284,7 +285,7 @@ class ObservationPresenter:
             operationBudget=budget,
         )
 
-    def text(self, observation):
+    def text(self, observation, *, context=None):
         if "draftState" in observation and observation["draftState"] is not observation["state"]:
             raise ValueError("Prepared delivery belongs to another captured observation")
         trees = self.trees(observation)
@@ -308,13 +309,47 @@ class ObservationPresenter:
                         ),
                     },
                 }
-        return DeliverySelectionPipeline().run(DeliverySelection(observation, previous))
+        selected = DeliverySelectionPipeline().run(DeliverySelection(observation, previous))
+        if context is not None and trees:
+            # Only producer-bound trees have an unambiguous delivery stream.
+            # Keep raw session/surface IDs and application text inside the worker.
+            token = token_hex(12)
+            required = {}
+            retained = []
+            for i, baseline in enumerate(baselines):
+                mode = selected.tree_modes[i] if i < len(selected.tree_modes) else "full"
+                parent = None
+                if mode != "full":
+                    # An old client or a missing delivery stamp cannot prove
+                    # the reference client has the predecessor. Leave a gap.
+                    parent = (baseline or {}).get("historyId") or token_hex(12)
+                    required[parent] = None
+                retained.append(parent if mode == "unchanged" else token)
+            context.update(id=token, mode=selected.mode, requires=list(required))
+            if len(trees) > 1:
+                # Internal only. Unchanged components preserve their own
+                # parent, even when another window in this block changed.
+                context["components"] = retained
+        return selected.text
 
-    def delivered(self, observation):
-        if "baselineDrafts" in observation:
-            if observation["draftState"] is not observation["state"]:
+    def delivered(self, observation, *, context=None):
+        if "baselineDrafts" in observation or context:
+            if "baselineDrafts" in observation and observation["draftState"] is not observation["state"]:
                 raise ValueError("Prepared baseline belongs to another captured observation")
-            for draft in observation["baselineDrafts"]:
+            drafts = observation.get("baselineDrafts")
+            if drafts is None:
+                drafts = (assemble_baseline().run(value) for value in self.baseline_inputs(observation))
+            for i, draft in enumerate(drafts):
+                if context:
+                    # Repeated unchanged replies do not form a chain of new
+                    # dependencies. Retain the last substantive observation.
+                    parents = context["requires"]
+                    if "components" in context:
+                        token = context["components"][i]
+                    else:
+                        token = parents[0] if context["mode"] == "unchanged" and len(parents) == 1 else context["id"]
+                    size = draft.size + len(token)
+                    draft = replace(draft, size=size, baseline={**draft.baseline, "bytes": size, "historyId": token})
                 publish_observation(store=self).run(draft)
             return
         for value in self.baseline_inputs(observation):

@@ -382,7 +382,7 @@ pub(super) fn collect(
 }
 
 fn value_text(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 struct ActionSource<'a> {

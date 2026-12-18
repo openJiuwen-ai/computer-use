@@ -19,6 +19,8 @@ use super::DisclosurePlan;
 mod evidence;
 mod background;
 
+pub(crate) use background::needs_background_records;
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum GroupError {
     InvalidPolicy,
@@ -172,12 +174,13 @@ thread_local! {
 struct Classified<'r, 'a> {
     request: &'r GroupRequest<'a>,
     protections: HashMap<NodeId, Vec<&'static str>>,
-    members: HashMap<BlockId, Vec<NodeId>>,
+    members: evidence::Membership,
     native_nodes: HashMap<&'a str, &'a Value>,
     native_fields: std::cell::OnceCell<evidence::Fields<'a>>,
     capture: [String; 3],
     aliases: HashMap<&'a str, NodeId>,
-    alias_order: Vec<NodeId>,
+    recovery_rank: HashMap<NodeId, usize>,
+    folded_sources: HashMap<NodeId, Vec<NodeId>>,
 }
 
 fn units(value: &str) -> usize { value.len().div_ceil(4) }
@@ -191,7 +194,7 @@ fn python_repr(value: &Value, nested: bool) -> String {
         Value::Float(value) if value.is_nan() => "nan".to_owned(),
         Value::Float(value) if value.is_infinite() => (if value.is_sign_negative() { "-inf" } else { "inf" }).to_owned(),
         Value::Float(value) => decimal::float(*value, true),
-        Value::Text(value) => if nested { python_str_repr(value) } else { value.clone() },
+        Value::Text(value) => if nested { python_str_repr(value) } else { value.as_str().to_owned() },
         Value::Seq(values) => {
             let mut result = values.iter().map(|item| python_repr(item, true)).collect::<Vec<_>>().join(", ");
             if values.len() == 1 { result.push(','); }
@@ -371,11 +374,6 @@ fn candidate(
     }), "beneficial-complete-passive-run"))
 }
 
-fn safe(classified: &Classified<'_, '_>, child: BlockId) -> Result<bool> {
-    let members = classified.members.get(&child).ok_or(GroupError::MissingBlock(child))?;
-    Ok(!members.is_empty() && !classified.recovery(members)?.iter().any(|id| classified.protections.contains_key(id)))
-}
-
 fn freeze(classified: Classified<'_, '_>, mut selected: GroupDisclosurePlan) -> Result<GroupDisclosurePlan> {
     let request = classified.request;
     let mut seen = HashSet::new();
@@ -477,7 +475,7 @@ pub(crate) fn plan(request: &GroupRequest<'_>) -> Result<GroupDisclosurePlan> {
             let block = request.interface.block(parent).ok_or(GroupError::MissingBlock(parent))?;
             if start == block.children.len() { continue; }
             let mut end = start;
-            while end < block.children.len() && safe(&classified, block.children[end])? { end += 1; }
+            while end < block.children.len() && classified.members.safe(block.children[end])? { end += 1; }
             if end == start {
                 pending.push((parent, start + 1));
                 pending.push((block.children[start], 0));
@@ -507,7 +505,7 @@ mod tests {
         Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
     }
 
-    fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+    fn text(value: impl Into<String>) -> Value { Value::text(value.into()) }
 
     #[test]
     fn exact_passive_groups_keep_capture_aliases_and_drop_uncertain_members() {
@@ -548,7 +546,7 @@ mod tests {
             ("ref", text("0")), ("role", text("window")), ("children", Value::Seq(semantic_nodes)),
         ]), &aliases, Default::default()).unwrap();
         let atoms = plan_atoms(&projection, &Default::default()).unwrap();
-        let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None };
         let interface = GeometricPlan::seed(&context, true).unwrap().freeze().unwrap();
         let semantic = map([
             ("refs", Value::Map(tokens.iter().enumerate().map(|(id, token)| (id.to_string(), text(token))).collect())),

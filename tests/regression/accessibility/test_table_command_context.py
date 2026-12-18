@@ -117,22 +117,22 @@ def named_cells():
     return raw
 
 
-def test_exact_coordinate_names_do_not_repeat_or_replace_an_editable_value(native_read):
+def test_coordinate_names_stay_with_their_editable_values(native_read):
     raw = named_cells()
     before = editable(native_read, raw)
     snap, _ = before
     text = body(before)
-    assert "cell names = column + row" in text
+    assert "cell names = column + row" not in text
     ref = snap.aliases["r1c1"]
     cells = text.splitlines()
     item = next(i for i, line in enumerate(cells) if "Cedar" in line)
-    assert f"Amount: {ref} (replace-only) Value: 23" in cells[item + 1]
-    assert "Amount Record 1" not in text
+    assert f"Amount: {ref} (replace-only) Amount Record 1, Value: 23" in cells[item + 1]
     assert "Amount Record 1" in snap.numbered.element_details(ref, [])
     field(raw, "r1c1", "Name", "Amount Record 1 held")
     after = editable(native_read, raw)
     assert "Amount Record 1 held" in body(after)
     assert "Amount Record 1 held" in delta(before, after)
+    assert "Amount Record 1, Value: 23" in delta(after, before)
 
 
 @pytest.mark.parametrize(

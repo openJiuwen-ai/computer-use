@@ -6,13 +6,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     numbering::NodeId,
-    projection::{FactKey, Projection},
-    render::lines::{role, Fields},
-    value::Value,
+    projection::{equals_joined, Projection},
+    render::lines::{embedded, role, Fields},
+    value::{TextValue, Value},
 };
 
-use super::super::Disposition;
-use super::{complete_slot, AtomFinalizeOptions, AtomPlan, DispositionKind, Result, TextError};
+use super::super::{demand::{Choice, Subject}, AtomOptions};
+use super::{complete_field, AtomFinalizeOptions, Result, TextError};
 
 struct Source<'a> {
     token: &'a str,
@@ -22,7 +22,7 @@ struct Source<'a> {
 }
 
 fn string(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::Text(value.into())
 }
 
 fn map<const N: usize>(items: [(&str, Value); N]) -> Value {
@@ -141,58 +141,45 @@ fn capture_sources<'a>(
 
 #[derive(Clone)]
 pub(crate) struct Caption {
-    pub(crate) field: String,
-    pub(crate) text: String,
-    pub(crate) facts: Vec<FactKey>,
+    pub(crate) text: TextValue,
     pub(crate) complete: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct UrlPlan {
     pub(crate) destinations: Vec<Value>,
-    pub(crate) peer_groups: Vec<Value>,
+    pub(crate) peer_groups: Vec<Vec<NodeId>>,
     pub(crate) selected: Vec<NodeId>,
 }
 
 fn caption_complete(
     projection: &Projection,
     id: NodeId,
-    slot: &super::Slot,
+    field: &str,
     value: &str,
+    preview: bool,
     options: &AtomFinalizeOptions<'_>,
-) -> (Vec<FactKey>, bool) {
+) -> bool {
     if options
         .disclosure
-        .is_some_and(|disclosure| disclosure.get(id, &slot.key).is_some())
-        || slot.has_preview()
+        .is_some_and(|disclosure| disclosure.get(id, field).is_some())
+        || preview
     {
-        return (Vec::new(), false);
+        return false;
     }
     let presented = projection
         .node(id)
-        .and_then(|node| node.provenance.iter().find(|(name, _)| name == &slot.key));
+        .and_then(|node| node.provenance.iter().find(|(name, _)| name == field));
     let Some((_, presented)) = presented else {
-        return (Vec::new(), false);
+        return false;
     };
-    let facts = presented
-        .parts
-        .iter()
-        .flat_map(|part| part.facts.iter().cloned())
-        .collect::<Vec<_>>();
     let same = if let Some(separator) = &presented.separator {
-        let parts = presented
-            .parts
-            .iter()
-            .map(|part| part.value.as_str())
-            .collect::<Option<Vec<_>>>();
-        parts.is_some_and(|parts| parts.join(separator) == value)
+        presented.parts.iter().all(|part| part.value.as_str().is_some())
+            && equals_joined(value, presented.parts.iter().filter_map(|part| part.value.as_str()), separator)
     } else {
         presented.parts.first().and_then(|part| part.value.as_str()) == Some(value)
     };
-    (
-        facts,
-        same && complete_slot(projection, id, slot, options.evidence),
-    )
+    same && complete_field(projection, id, field, options.evidence)
 }
 
 fn context(
@@ -235,7 +222,7 @@ fn context(
     Ok(current)
 }
 
-type PeerKey = (NodeId, Option<NodeId>, Vec<String>);
+type PeerKey<'a> = (NodeId, Option<NodeId>, Vec<&'a str>);
 
 fn published_ref(projection: &Projection, id: NodeId) -> Result<&str> {
     projection
@@ -278,11 +265,10 @@ pub(crate) fn plan_urls(
     }
     let sources = capture_sources(projection, options)?;
     plan_url_sources(
-        projection, options, order, parents, captions, candidates, &sources, 0,
+        projection, options, order, parents, captions, candidates, &sources,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan_url_sources(
     projection: &Projection,
     options: &AtomFinalizeOptions<'_>,
@@ -291,208 +277,106 @@ fn plan_url_sources(
     captions: &HashMap<NodeId, Vec<Caption>>,
     candidates: &[NodeId],
     sources: &HashMap<NodeId, Source<'_>>,
-    previous_groups: usize,
 ) -> Result<UrlPlan> {
     if sources.is_empty() {
         return Ok(UrlPlan::default());
     }
     let mut contexts = HashMap::new();
-    let mut groups: HashMap<PeerKey, Vec<NodeId>> = HashMap::new();
-    let mut keys = HashMap::new();
+    let mut groups: HashMap<PeerKey<'_>, Vec<NodeId>> = HashMap::new();
     for id in order {
         let (Some(source), Some(fragments)) = (sources.get(id), captions.get(id)) else {
             continue;
         };
         let parent = context(*id, projection, parents, captions, &mut contexts)?;
-        let key = (
-            source.scope,
-            parent,
-            fragments
-                .iter()
-                .map(|caption| caption.text.clone())
-                .collect(),
-        );
-        groups.entry(key.clone()).or_default().push(*id);
-        keys.insert(*id, key);
+        let text = fragments.iter().map(|caption| caption.text.as_str()).collect();
+        groups.entry((source.scope, parent, text)).or_default().push(*id);
     }
-    groups.retain(|_, peers| {
-        let first = &sources[&peers[0]];
-        first.complete
-            && peers.iter().all(|peer| {
-                let source = &sources[peer];
-                source.complete && source.url == first.url
-            })
-    });
 
-    let mut published = HashMap::new();
+    // Every peer participates, including non-links and incomplete sources.
+    // Once equality is proven only the IDs are needed for candidate selection.
+    let mut approved = HashSet::new();
     let mut plan = UrlPlan::default();
+    for peers in groups.into_values() {
+        let first = &sources[&peers[0]];
+        if !first.complete || !peers.iter().all(|peer| {
+            let source = &sources[peer];
+            source.complete && source.url == first.url
+        }) {
+            continue;
+        }
+        approved.extend(peers.iter().copied());
+        if projection.options.trace {
+            plan.peer_groups.push(peers);
+        }
+    }
     for &id in candidates {
         let node = projection
             .node(id)
             .ok_or(TextError::Invalid("URL candidate node"))?;
-        let (Some(source), Some(fragments), Some(key)) =
-            (sources.get(&id), captions.get(&id), keys.get(&id))
-        else {
+        let (Some(source), Some(fragments)) = (sources.get(&id), captions.get(&id)) else {
             continue;
         };
-        if !matches!(role(node), "link" | "image")
-            || !source.complete
+        if !approved.contains(&id)
+            || !matches!(role(node), "link" | "image")
             || source.url.is_none_or(str::is_empty)
             || source.url != node.text("url")
             || !fragments.iter().any(|fragment| fragment.complete)
         {
             continue;
         }
-        let Some(peers) = groups.get(key) else {
-            continue;
-        };
-        let scope = scope(projection, options, key.0)?;
-        let index = if let Some(index) = published.get(key) {
-            *index
-        } else {
-            let index = (previous_groups + plan.peer_groups.len()) as i64;
-            let context = key
-                .1
-                .map(|id| published_ref(projection, id))
-                .transpose()?
-                .map_or(Value::Null, string);
-            let caption = Value::Seq(key.2.iter().map(|part| string(part)).collect());
-            let peers = peers
-                .iter()
-                .map(|peer| {
-                    let source = &sources[peer];
-                    Ok(map([
-                        ("ref", string(published_ref(projection, *peer)?)),
-                        ("native", string(source.token)),
-                        ("url", source.url.map_or(Value::Null, string)),
-                        ("readState", string("complete")),
-                    ]))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            plan.peer_groups.push(map([
-                ("index", Value::Int(index)),
-                ("scope", scope.clone()),
-                ("context", context),
-                ("caption", caption),
-                ("peers", Value::Seq(peers)),
-            ]));
-            published.insert(key.clone(), index);
-            index
-        };
-        let captions = fragments
-            .iter()
-            .map(|caption| {
-                let facts = caption
-                    .facts
-                    .iter()
-                    .map(|fact| {
-                        Ok(map([
-                            ("ref", string(published_ref(projection, fact.source)?)),
-                            ("field", string(&fact.attribute)),
-                        ]))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(map([
-                    ("field", string(&caption.field)),
-                    ("text", string(&caption.text)),
-                    ("complete", Value::Bool(caption.complete)),
-                    ("facts", Value::Seq(facts)),
-                ]))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // Accounting verifies this exact occurrence against the native path,
+        // scope and URL. The caption already has a field provenance record.
         plan.destinations.push(map([
             ("ref", string(published_ref(projection, id)?)),
             ("native", string(source.token)),
-            ("scope", scope),
+            ("scope", scope(projection, options, source.scope)?),
             ("path", Value::Seq(vec![string("url")])),
-            ("url", source.url.map_or(Value::Null, string)),
+            ("url", node.field("url").cloned().unwrap_or(Value::Null)),
             ("readState", string("complete")),
             ("status", Value::Null),
-            ("caption", Value::Seq(captions)),
-            ("peerGroup", Value::Int(index)),
         ]));
         plan.selected.push(id);
+    }
+    if !plan.peer_groups.is_empty() {
+        let selected: HashSet<_> = plan.selected.iter().copied().collect();
+        plan.peer_groups.retain(|peers| peers.iter().any(|id| selected.contains(id)));
+        plan.peer_groups.sort_unstable_by_key(|peers| peers[0].0);
     }
     Ok(plan)
 }
 
-pub(super) fn finalize_urls(
-    atoms: &mut AtomPlan,
-    projection: &Projection,
-    options: &AtomFinalizeOptions<'_>,
-) -> Result<()> {
-    if !options.compact {
-        return Ok(());
-    }
-    let sources = capture_sources(projection, options)?;
-    if sources.is_empty() {
-        return Ok(());
-    }
-    let parents: HashMap<_, _> = atoms
-        .atoms
-        .iter()
-        .map(|(id, atom)| (*id, atom.parent))
-        .collect();
+/// Peer equality uses only selected, complete caption sources. No URL slot
+/// or other display object is needed to establish that an entry may defer.
+pub(in crate::render::atoms) fn select_urls(
+    projection: &Projection, context: &AtomFinalizeOptions<'_>, options: &AtomOptions<'_>,
+    subjects: &[Subject], choices: &[Choice], candidates: &[NodeId],
+) -> Result<UrlPlan> {
+    if !context.compact { return Ok(UrlPlan::default()); }
+    let sources = capture_sources(projection, context)?;
+    if sources.is_empty() { return Ok(UrlPlan::default()); }
+    let mut order = Vec::with_capacity(subjects.len());
+    let mut parents = HashMap::with_capacity(subjects.len());
     let mut captions = HashMap::new();
-    let mut candidates = Vec::new();
-    for id in &atoms.order {
-        let atom = atoms.atoms.get(id).ok_or(TextError::Invalid("URL atom"))?;
+    for subject in subjects {
+        let id = subject.id;
+        order.push(id);
+        parents.insert(id, subject.parent);
+        let node = projection.node(id).ok_or(TextError::Invalid("URL subject"))?;
         let mut fragments = Vec::new();
-        for slot in &atom.slots {
-            if slot.key == "url" {
-                candidates.push(*id);
-            }
-            if !matches!(slot.key.as_str(), "name" | "description" | "value") {
-                continue;
-            }
-            let Some(value) = slot.value.as_str().filter(|value| !value.is_empty()) else {
-                continue;
+        for choice in &choices[subject.choices.clone()] {
+            let Choice::Show(field) = choice else { continue };
+            if !matches!(field.key, "name" | "description" | "value") { continue; }
+            let Some(text) = field.text(node).filter(|s| !s.is_empty()) else { continue };
+            let preview = options.compact && options.captured_details && field.protection.is_none()
+                && embedded(text).is_some();
+            let complete = caption_complete(projection, id, field.key, text, preview, context);
+            let text = match node.field(field.key) {
+                Some(Value::Text(value)) if value.as_str() == text => value.clone(),
+                _ => TextValue::from(text),
             };
-            let (facts, complete) = caption_complete(projection, *id, slot, value, options);
-            fragments.push(Caption {
-                field: slot.key.clone(),
-                text: value.to_owned(),
-                facts,
-                complete,
-            });
+            fragments.push(Caption { text, complete });
         }
-        if !fragments.is_empty() {
-            captions.insert(*id, fragments);
-        }
+        if !fragments.is_empty() { captions.insert(id, fragments); }
     }
-    let plan = plan_url_sources(
-        projection,
-        options,
-        &atoms.order,
-        &parents,
-        &captions,
-        &candidates,
-        &sources,
-        atoms.deferred_native_url_peers.len(),
-    )?;
-    atoms.deferred_native_urls.extend(plan.destinations);
-    atoms.deferred_native_url_peers.extend(plan.peer_groups);
-    for id in plan.selected {
-        let atom = atoms
-            .atoms
-            .get_mut(&id)
-            .ok_or(TextError::Invalid("selected URL atom"))?;
-        let index = atom
-            .slots
-            .iter()
-            .position(|slot| slot.key == "url")
-            .ok_or(TextError::Invalid("selected URL slot"))?;
-        let slot = atom.slots.remove(index);
-        atom.dispositions.retain(|item| item.slot != "url");
-        atom.dispositions
-            .extend(slot.facts.into_iter().map(|fact| Disposition {
-                fact,
-                target: id,
-                slot: "url".to_owned(),
-                kind: DispositionKind::Details,
-            }));
-        atom.claims
-            .retain(|claim| claim.fact.source != id || claim.fact.attribute != "url");
-    }
-    Ok(())
+    plan_url_sources(projection, context, &order, &parents, &captions, candidates, &sources)
 }

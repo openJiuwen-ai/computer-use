@@ -135,7 +135,7 @@ impl LegacySnapshot {
             seed.defer_urls(&urls.selected)?;
             for destination in &mut urls.destinations {
                 if let Value::Map(fields) = destination {
-                    fields.push(("property".to_owned(), Value::Text("url".to_owned())));
+                    fields.push(("property".to_owned(), Value::text("url".to_owned())));
                 }
             }
             urls.destinations

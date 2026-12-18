@@ -236,7 +236,7 @@ fn value_map<const N: usize>(pairs: [(&str, Value); N]) -> Value {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 #[test]

@@ -129,6 +129,7 @@ fn nested_modal_windows_and_value_labels_retain_their_own_scope() {
 fn related_document_keeps_crlf_notes_hints_and_original_node_context() {
     let scope = Value::Seq(vec![Value::Seq(vec![v("1"), v("related")])]);
     let original = RenderedSection {
+        decorations: Default::default(),
         shared: Vec::new(),
         selection_literals: Vec::new(),
         alignment_keys: Default::default(),

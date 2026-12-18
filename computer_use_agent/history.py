@@ -13,6 +13,9 @@ from .outcome import strip_annotation
 _HISTORY = "computer_use_observations"
 # A later budget pass may drop even the last copy.
 _OMITTED = "[An identical full tree appeared in a later tool reply.]"
+_OMITTED_BLOCK = "[Tree omitted from history.]"
+_OMITTED_REPEAT = "[Tree omitted]"
+_MISSING_CONTEXT = "\n[Earlier tree missing. Repeat this read with full=True in the same scope.]"
 _OMITTED_IMAGE = (
     "[Screenshot dropped from history: only the most recent captures are kept in "
     "context. Capture the surface again if this one matters.]"
@@ -99,6 +102,23 @@ def remember_route(message, data):
         message.metadata[_HISTORY] = {"digest": _digest(content), "observations": []}
 
 
+def _tree_contexts(blocks, metadata, positions):
+    """A context cannot qualify a receipt, a print or a stale producer mark as a tree."""
+    contexts = {}
+    for index, row in observation_marks(blocks, metadata.get("observationContext")).items():
+        parents = row.get("requires")
+        token = row.get("id")
+        mode = row.get("mode")
+        if (index in positions and isinstance(token, str) and token
+                and mode in ("full", "diff", "unchanged") and isinstance(parents, list)
+                and all(isinstance(item, str) and item and item != token for item in parents)
+                and (mode != "full" or not parents)):
+            contexts[index] = {"id": token, "requires": tuple(parents), "mode": mode}
+            if mode == "unchanged" and parents:
+                contexts[index]["unchanged_digest"] = row["sha256"]
+    return contexts
+
+
 def remember_observations(message, result, *, stopped=False):
     # A later operation can fail after a complete observation was delivered.
     # Register its separate tree blocks without discarding errors or receipts.
@@ -122,13 +142,19 @@ def remember_observations(message, result, *, stopped=False):
     observations, offset = history["observations"], len(message.content) - len(content)
     marks = metadata.get("observationBlocks")
     positions = observation_marks(blocks, marks)
+    contexts = _tree_contexts(blocks, metadata, positions)
     for index, block in enumerate(blocks):
         if block["type"] == "text":
             body = block["text"]
             end = offset + len(body)
             identified = _APP_HEADER.match(body)
             recorded = index in positions if "observationBlocks" in metadata else identified
-            if recorded and (heading := _TREE.search(body)):
+            if index in contexts:
+                # A real full tree can start with a bare row. Its text digest
+                # alone cannot substitute another handle's delivery lineage.
+                observations.append((offset, end, None))
+                history.setdefault("contexts", {})[offset] = contexts[index]
+            elif recorded and (heading := _TREE.search(body)):
                 # Local Element numbers alone do not identify an app/window.
                 # Trim older subtrees for budget, never cross-deduplicate them.
                 # A provider note can itself contain a verbatim "Tree: full".
@@ -145,28 +171,44 @@ def remember_observations(message, result, *, stopped=False):
 def _observation_history(message):
     history = message.metadata.get(_HISTORY) if message.role == "tool" else None
     if history and isinstance(message.content, str) and _digest(message.content) == history["digest"]:
+        # JSON storage converts the offset keys to strings, but block
+        # boundaries remain numeric. Use only offsets in the verified spans.
+        contexts = history.get("contexts", {})
+        if any(isinstance(key, str) for key in contexts):
+            history = {**history, "contexts": {
+                start: contexts.get(start, contexts.get(str(start))) for start, _, _ in history["observations"]
+                if start in contexts or str(start) in contexts
+            }}
         return history
     return None
 
 
-def _replace_observations(message, replacements):
+def _replace_observations(message, original, by_start, *, gaps=()):
     """Replace known tree spans and retain the surrounding evidence boundary."""
     content = message.content
-    by_start = {start: replacement for start, _, replacement in replacements}
-    retained, pieces = [], []
+    retained, pieces, contexts = [], [], {}
     shift = cursor = 0
-    for start, end, digest in message.metadata[_HISTORY]["observations"]:
+    for start, end, digest in original["observations"]:
+        context = original.get("contexts", {}).get(start)
         if start in by_start:
             pieces.extend((content[cursor:start], by_start[start]))
             cursor = end
             shift += len(by_start[start]) - (end - start)
         else:
-            retained.append((start + shift, end + shift, digest))
+            position = start + shift
+            if start in gaps:
+                pieces.extend((content[cursor:end], _MISSING_CONTEXT))
+                cursor = end
+                shift += len(_MISSING_CONTEXT)
+                context = {**context, "gap": True}
+            retained.append((position, end + shift, digest))
+            if context is not None:
+                contexts[position] = context
     pieces.append(content[cursor:])
     content = "".join(pieces)
     # An empty span list still protects receipts/errors after every tree was
     # omitted. Later text-budget passes must not treat them as a raw tree.
-    history = {**message.metadata[_HISTORY], "digest": _digest(content), "observations": retained}
+    history = {**original, "digest": _digest(content), "observations": retained, "contexts": contexts}
     metadata = {**message.metadata, _HISTORY: history}
     return message.model_copy(update={"content": content, "metadata": metadata})
 
@@ -180,20 +222,20 @@ def compact_observations(messages):
         history = _observation_history(message)
         if history is None:
             continue
-        retained, replacements = [], []
+        retained, replacements = [], {}
         for start, end, digest in history["observations"]:
             if digest is None:
                 continue
             if digest in full_texts:
                 header = message.content[start:end].partition("\n")[0]
-                replacements.append((start, end, header + "\n" + _OMITTED))
+                replacements[start] = header + "\n" + _OMITTED
             else:
                 retained.append(digest)
         # The SDK can keep separate diff baselines for different handles of
         # the same displayed window. Window numbers cannot identify a baseline.
         full_texts.update(retained)
         if replacements:
-            messages[index] = _replace_observations(message, replacements)
+            messages[index] = _replace_observations(message, history, replacements)
             changed = True
     return changed
 
@@ -316,38 +358,113 @@ def _trim_text(content, head, *, stopped=False):
     return trimmed if len(content) > head and len(trimmed) < len(content) else content
 
 
+def _required_views(contexts, latest):
+    """Keep the newest observation and its predecessors, even after a later receipt."""
+    owners = {}
+    pending = []
+    for position, row in contexts.items():
+        token = row["id"]
+        owners[token] = position if token not in owners else None
+        if position[0] == latest:
+            pending.append(position)
+    required = set(pending)
+    while pending:
+        current = pending.pop()
+        for token in contexts[current]["requires"]:
+            parent = owners.get(token)
+            if parent is not None and parent < current and parent not in required:
+                required.add(parent)
+                pending.append(parent)
+    return required
+
+
+def _context_gaps(contexts, replacements, histories):
+    """A retained delta supplies no complete baseline when its own parent was evicted."""
+    available, seen = set(), set()
+    unresolved = []
+    for position, row in contexts.items():
+        index, start = position
+        token = row["id"]
+        if token in seen:
+            available.discard(token)
+        elif start not in replacements.get(index, {}):
+            if not row.get("gap") and all(parent in available for parent in row["requires"]):
+                available.add(token)
+            elif not histories[index].get("stopped"):
+                unresolved.append(position)
+        seen.add(token)
+
+    # An unchanged reply always refers to the last substantive block. If
+    # that block was lost, an identical repeat needs just one recovery hint.
+    # Never collapse a diff, an independent lineage, or a referenced block.
+    gaps = defaultdict(set)
+    if not unresolved:
+        return gaps
+    referenced = {parent for row in contexts.values() for parent in row["requires"]}
+    latest_repeat = {}
+    for index, start in reversed(unresolved):
+        row = contexts[index, start]
+        if digest := row.get("unchanged_digest"):
+            key = (tuple(row["requires"]), digest)
+            if latest_repeat.setdefault(key, index) > index and row["id"] not in referenced:
+                replacements[index][start] = _OMITTED_REPEAT
+                continue
+        if not row.get("gap"):
+            gaps[index].add(start)
+    return gaps
+
+
 def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
     """Spend a soft character budget on tool replies, newest observations first.
 
     Screenshots are capped separately, but a window's accessibility tree is
     also large (often 40–60k characters) and a long run keeps every one of
     them. The latest reply, mapped action evidence and the opening of each
-    older tree stay visible even if they alone exceed the budget. One reply
-    may contain several windows and independent reads.
+    older unstructured tree stay visible even if they alone exceed the budget.
+    Producer-linked trees are retained or omitted as complete blocks, keeping
+    a table's rows, header and exceptions together.
     """
     indexes = [
         index
         for index, message in enumerate(messages)
         if getattr(message, "role", "") == "tool" and isinstance(getattr(message, "content", None), str)
     ]
+    if not indexes:
+        return False
     total = sum(len(messages[index].content) for index in indexes)
-    if total <= budget:
+    histories = {index: _observation_history(messages[index]) for index in indexes}
+    contexts = {
+        (index, start): context
+        for index, history in histories.items() if history
+        for start, context in history.get("contexts", {}).items()
+    }
+    if total <= budget and not contexts:
         return False
     # Reserve everything that must survive, including receipts in older replies.
     candidates = []
-    for index in indexes[:-1]:
+    for index in indexes[:-1] if total > budget else ():
         content = messages[index].content
-        history = _observation_history(messages[index])
+        history = histories[index]
         spans = history["observations"] if history is not None else [(0, len(content), None)]
         for start, end, _ in spans:
-            trimmed = _trim_text(content[start:end], head, stopped=history and history.get("stopped"))
+            context = contexts.get((index, start))
+            if context is not None:
+                trimmed = _OMITTED_REPEAT if context.get("unchanged_digest") else _OMITTED_BLOCK
+            else:
+                trimmed = _trim_text(content[start:end], head, stopped=history and history.get("stopped"))
             if len(trimmed) < end - start:
                 total -= end - start - len(trimmed)
                 candidates.append((index, start, end, trimmed, history is not None))
 
     # Restore entire blocks while they fit. A large tree should not displace
     # another view in the same reply that can still be retained intact.
-    replacements = defaultdict(list)
+    if candidates and contexts:
+        latest = next((i for i in reversed(indexes) if histories[i] and histories[i]["observations"]), indexes[-1])
+        required = _required_views(contexts, latest)
+        # Stable partition: restore required predecessors first and keep
+        # newest-first order among all other independent observations.
+        candidates.sort(key=lambda item: (item[0], item[1]) in required)
+    replacements = defaultdict(dict)
     changed = False
     for index, start, end, trimmed, registered in reversed(candidates):
         cost = end - start - len(trimmed)
@@ -355,10 +472,11 @@ def trim_tool_text(messages, budget=MAX_TOOL_CHARS, head=TOOL_TEXT_HEAD):
             total += cost
             continue
         if registered:
-            replacements[index].append((start, end, trimmed))
+            replacements[index][start] = trimmed
         else:
             messages[index] = messages[index].model_copy(update={"content": trimmed})
         changed = True
-    for index, edits in replacements.items():
-        messages[index] = _replace_observations(messages[index], edits)
-    return changed
+    gaps = _context_gaps(contexts, replacements, histories)
+    for index in replacements.keys() | gaps.keys():
+        messages[index] = _replace_observations(messages[index], histories[index], replacements[index], gaps=gaps[index])
+    return changed or bool(gaps) or bool(replacements)

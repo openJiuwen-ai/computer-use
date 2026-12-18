@@ -18,7 +18,7 @@ from functools import cache
 from types import MappingProxyType
 from typing import Any, Literal, NewType, TypeAlias
 
-Backend: TypeAlias = Literal["macos", "windows", "linux"]
+Backend: TypeAlias = Literal["macos", "windows", "linux", "android", "ios"]
 NodeId = NewType("NodeId", str)
 SpaceId = NewType("SpaceId", str)
 Role = NewType("Role", str)  # Platform-neutral role vocabulary.
@@ -160,6 +160,7 @@ class CoordinateSpace(_Immutable):
     unit: Literal["point", "physical_pixel", "logical_pixel", "provider"]
     origin: Literal[
         "primary_screen_top_left",
+        "screen_top_left",
         "desktop_top_left",
         "window_top_left",
         "element_top_left",
@@ -202,6 +203,9 @@ class Action(_Immutable):
     target: FieldPath | None = None  # 相对当前节点，如 ("control_value", "value")
     available: bool | None = None
     shortcuts: tuple[Shortcut, ...] = ()
+    reported_key: str | None = None  # 名称来自只读快照，无派发端口。
+    provider_id: int | None = None
+    arguments: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -284,6 +288,7 @@ class States(_Immutable):
     checked: Literal["on", "off", "mixed"] | None = None
     expanded: Literal["expanded", "collapsed", "partial", "leaf"] | None = None
     window_state: Literal["normal", "minimized", "maximized"] | None = None
+    accessibility_focused: bool | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)

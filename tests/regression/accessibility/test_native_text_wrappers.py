@@ -11,6 +11,11 @@ from regression.accessibility.test_read_incremental_context import captured
 from regression.test_migrated_read_projection import ax_field, ax_relation, macos_node, uia_relation
 from regression.test_migrated_read_provider_facts import observation, property_row, provider_value
 
+CLOSED_ENTRY = (
+    "4 container (collapsed) Actions: AXShowMenu > "
+    "5 static text (collapsed) Value: Entry 1, Actions: AXShowMenu"
+)
+
 
 def wrapped(engine, source, change=None, *, label=None, reported=True, inset=None, leading=None, level=False):
     raw = observation("macos")
@@ -62,7 +67,10 @@ def test_paired_menu_keeps_a_literal_field_in_the_role_quoted(native_read):
         current = wrapped(native_read, source, "role")
         presenter.delivered(first)
         for text in [current["state"].text, presenter.text(current)]:
-            assert '4 "panel Value: Draft" > 5 static text Value: Entry 1, both +menu collapsed' in text
+            assert (
+                '4 "panel Value: Draft" (collapsed) Actions: AXShowMenu > '
+                '5 static text (collapsed) Value: Entry 1, Actions: AXShowMenu'
+            ) in text
     finally:
         presenter.close()
 
@@ -74,8 +82,11 @@ def test_static_value_and_menu_retain_the_exact_native_pair_on_first_and_later_r
         for change, label in [(None, "Entry 1"), ("name", "Renamed"), (None, "Entry 1")]:
             frame = wrapped(native_read, source, change)
             out = presenter.text(frame)
-            assert f"4 container > 5 static text Value: {label}, both +menu collapsed" in out
-            assert out.splitlines().count(HINT) == 1
+            assert (
+                "4 container (collapsed) Actions: AXShowMenu > "
+                f"5 static text (collapsed) Value: {label}, Actions: AXShowMenu"
+            ) in out
+            assert HINT not in out
             native = frame["document"].parts[0].prepared.snapshot.numbered
             for ref, name in [("4", "b"), ("5", "textb")]:
                 assert frame["refs"][ref] == name
@@ -88,7 +99,7 @@ def test_static_value_and_menu_retain_the_exact_native_pair_on_first_and_later_r
 
 @pytest.mark.parametrize("change, evidence", [
     ("partial", "Children: 1/2"), ("help", "Container only"), ("press", "AXPress"),
-    ("missing", "Action list: incomplete"), ("unknown", "Value: Entry 1, +menu"),
+    ("missing", "Action list: incomplete"), ("unknown", "Value: Entry 1, Actions: AXShowMenu"),
     ("expanded", "(expanded) Value: Entry 1"), ("conflict", "Entry 1"),
 ])
 def test_exceptions_do_not_inherit_commands_or_states_from_their_parent(native_read, change, evidence):
@@ -100,15 +111,15 @@ def test_exceptions_do_not_inherit_commands_or_states_from_their_parent(native_r
         current = wrapped(native_read, source, change)
         for text in [current["state"].text, presenter.text(current)]:
             assert evidence in text
-            assert "Entry 1, both +menu collapsed" not in text
+            assert CLOSED_ENTRY not in text
             assert "Presentation fallback" not in text
         presenter.delivered(current)
-        assert "Entry 1, both +menu collapsed" in presenter.text(initial)
+        assert CLOSED_ENTRY in presenter.text(initial)
     finally:
         presenter.close()
 
 
-def test_a_neighbouring_wrapper_changing_size_does_not_reformat_shared_commands(native_read):
+def test_a_neighbouring_wrapper_changing_size_does_not_reformat_local_commands(native_read):
     source = Record()
     presenter = ObservationPresenter(max_bytes=0, max_scopes=0)
     try:
@@ -127,14 +138,14 @@ def test_wrap_long_fields_under_the_correct_group_without_disturbing_other_pairs
     try:
         initial = wrapped(native_read, source, reported=False)
         presenter.delivered(initial)
-        short = "4 container > 5 static text Value: Entry 1, both +menu"
+        short = "4 container Actions: AXShowMenu > 5 static text Value: Entry 1, Actions: AXShowMenu"
         assert any(line.strip() == short for line in initial["state"].text.splitlines())
-        assert "Entry 1, both +menu collapsed" not in initial["state"].text
+        assert CLOSED_ENTRY not in initial["state"].text
         label = "甲乙📌" * 19
         long = wrapped(native_read, source, label=label, reported=False)
         for text in [long["state"].text, presenter.text(long)]:
-            assert f"5 static text Value: {label}, +menu" in text
-            assert text.index("4 container +menu") < text.index(label)
+            assert f"5 static text Value: {label}, Actions: AXShowMenu" in text
+            assert text.index("4 container Actions: AXShowMenu") < text.index(label)
             assert short not in text
         presenter.delivered(long)
         restored = presenter.text(initial)
@@ -153,16 +164,22 @@ def test_leading_invisible_text_keeps_its_own_group_and_literal_mixed_text(nativ
             if raw == "U+200B":
                 assert "Tree: diff" in text
             if raw == "\u200b":
-                assert "2 container [3 static text Value: U+200B], both +menu" in text
+                assert "2 container Actions: AXShowMenu [3 static text Value: U+200B, Actions: AXShowMenu]" in text
             else:
-                assert f"2 container > 3 static text Value: {raw}, both +menu" in text
-            assert not any(line.strip() == "2 container +menu" for line in text.splitlines())
+                assert f"2 container Actions: AXShowMenu > 3 static text Value: {raw}, Actions: AXShowMenu" in text
+            assert not any(line.strip() == "2 container Actions: AXShowMenu" for line in text.splitlines())
             presenter.delivered(frame)
         closed = wrapped(native_read, source, leading="\u200b")
-        assert "2 container [3 static text Value: U+200B], both +menu collapsed" in presenter.text(closed)
+        assert (
+            "2 container (collapsed) Actions: AXShowMenu "
+            "[3 static text (collapsed) Value: U+200B, Actions: AXShowMenu]"
+        ) in presenter.text(closed)
         expanded = wrapped(native_read, source, leading="\u200b", level=True)
         text = presenter.text(expanded)
-        assert "2 container +menu collapsed [3 static text (expanded) Outline level: 0, Value: U+200B, +menu]" in text
+        assert (
+            "2 container (collapsed) Actions: AXShowMenu "
+            "[3 static text (expanded) Outline level: 0, Value: U+200B, Actions: AXShowMenu]"
+        ) in text
     finally:
         presenter.close()
 

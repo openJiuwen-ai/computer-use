@@ -362,7 +362,7 @@ impl ActionAccounting {
             let secondary = secondaries(&node.native_fields);
             let state = facts.get("actions").and_then(|actions| field(actions, "state")).unwrap_or("not_read");
             for (index, action) in seq(native.get("actions")).iter().enumerate() {
-                let key = field(action, "key");
+                let key = field(action, "key").or_else(|| field(action, "reported_key"));
                 let kind = field(action, "kind").unwrap_or_default();
                 let supports = (matches!(kind, "show_menu" | "scroll_into_view") || deferred.contains(&(*id, index)))
                     && key.is_none_or(|key| secondary.contains(&(key, kind)));

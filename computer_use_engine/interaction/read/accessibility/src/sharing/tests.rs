@@ -6,7 +6,7 @@ use crate::{
     render::atoms::{plan_atoms, AtomOptions}, wire::decode_json,
 };
 
-fn value(source: &str) -> Value { Value::Text(source.to_owned()) }
+fn value(source: &str) -> Value { Value::text(source.to_owned()) }
 fn json(source: &str) -> Value { decode_json(source.as_bytes()).unwrap() }
 fn map<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Map(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
@@ -58,7 +58,7 @@ fn only_equal_complete_occurrences_under_one_owner_are_shared() {
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..AtomOptions::default() }).unwrap();
     let geometry = HashMap::new();
     let interface = GeometricPlan::build(&GeometricContext {
-        projection: &projection, geometry: &geometry, facts: None, atoms: None,
+        projection: &projection, geometry: &geometry, facts: None, shapes: None,
     }, false).unwrap();
     let excluded = HashSet::new();
     let plan = |snapshot: &FactSnapshot| {
@@ -130,6 +130,12 @@ fn text_reuse_requires_original_ancestry_and_keeps_exact_unicode_ranges() {
     assert_eq!(excerpt.fragments[0].start, 0);
     assert_eq!(excerpt.fragments[1].end, child.chars().count());
     let destination = selected.destinations().next().unwrap();
+    let original = snapshot.observation.get("nodes").unwrap();
+    let body = original.get("leaf").unwrap().get("control_value").unwrap().get("value").unwrap().as_str().unwrap();
+    let title = original.get("root").unwrap().get("name").unwrap().as_str().unwrap();
+    assert_eq!(body.as_ptr(), excerpt.source.value.as_ptr());
+    assert_eq!(title.as_ptr(), excerpt.anchor.value.as_ptr());
+    assert_eq!(body.as_ptr(), destination.get("value").unwrap().as_str().unwrap().as_ptr());
     assert_eq!(destination.get("scope"), Some(&Value::Seq(vec![value("session"), value("capture"), value("1")])));
     assert!(destination.get("statement").and_then(Value::as_str).unwrap().ends_with("captured details: element 2]"));
     assert_eq!(atoms.atoms[&NodeId(1)].slots.iter().find(|slot| slot.key == "value").unwrap().value, value(&child));
@@ -201,7 +207,7 @@ fn unavailable_peer_command_keeps_its_qualification_on_the_control() {
             compact: true, captured_details: true, ..AtomOptions::default()
         }).unwrap();
         let interface = GeometricPlan::build(&GeometricContext {
-            projection: &projection, geometry: &HashMap::new(), facts: None, atoms: None,
+            projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None,
         }, false).unwrap();
         let mut evidence = SharingEvidence::default();
         for id in 1..=members.len() {

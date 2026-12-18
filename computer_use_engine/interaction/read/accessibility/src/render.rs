@@ -103,6 +103,7 @@ pub(super) enum RecordContext {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RenderedSection {
+    pub(super) decorations: std::collections::HashMap<String, (String, char)>,
     pub(super) shared: SharedFields,
     pub(super) selection_literals: Vec<SelectionLiteral>,
     // Only renderer-added column padding is absent from the comparison
@@ -302,7 +303,6 @@ pub(super) fn field(text: &str) -> String {
         })
         || text.contains("(partial:")
         || text.contains("(showing ")
-        || text.contains("+menu")
         || text.starts_with("same text as element ")
         || text.contains(|value| {
             matches!(value, ',' | '"' | '>' | '\\' | '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}')

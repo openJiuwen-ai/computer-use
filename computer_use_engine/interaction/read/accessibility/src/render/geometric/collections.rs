@@ -11,8 +11,6 @@ use super::super::CellCaption;
 use super::{nested, BlockId, Context, LayoutContext, NodeId, RecordContext, Result, TextError, Writer};
 use std::collections::HashSet;
 
-const CELL_NAMES: &str = "cell names = column + row";
-
 // A table may also own unrelated header cells and partially captured rows.
 // Only the explicit Records grid can stand in for its own direct leaf cells.
 pub(super) fn listed_cells(table: &TablePlan, atoms: &super::AtomPlan, ids: &[NodeId]) -> Option<String> {
@@ -134,6 +132,31 @@ struct CellText {
 }
 
 impl<'a> Writer<'a> {
+    // The title is local reading context, never a new target or a change
+    // to cell ownership. Only the table's own verified sort band may fill
+    // a missing title, and only with the button's complete displayed name.
+    fn record_columns(&self, table: &TablePlan) -> Vec<String> {
+        let buttons = self.options.collections.and_then(|plan| {
+            let &group = table.remaining_refs.iter().find(|id| plan.column_header_groups.contains(id))?;
+            Some(&self.projection.node(group)?.children)
+        });
+        table.column_indices.iter().enumerate().map(|(i, column)| {
+            let title = table.headings.get(i).and_then(Option::as_ref).map(|h| h.label.as_str())
+                .or_else(|| table.column_labels.get(i)?.as_deref())
+                .or_else(|| {
+                    let id = *buttons?.get(i)?;
+                    let name = self.atoms.atoms.get(&id)?.slots.iter().find(|s| s.key == "name")?;
+                    if !name.complete_caption || !self.full_item_text(id, name) { return None; }
+                    name.value.as_str()
+                });
+            let number = column + 1;
+            match title.filter(|name| !name.trim().is_empty() && !name.contains(['\n', '\r'])) {
+                Some(name) => format!("Column {number} ({})", caption_field(name)),
+                None => format!("Column {number}"),
+            }
+        }).collect()
+    }
+
     fn collection_slots<'p>(
         &self,
         details: &HashSet<(NodeId, &str)>,
@@ -195,7 +218,7 @@ impl<'a> Writer<'a> {
         let (child, atom, slot, line) = labels.next()?;
         if labels.next().is_some() || slot.placement == Placement::Block { return None; }
         let value = slot_value(slot).ok()?;
-        let mut text = atom_prefix(atom, &self.style(atom.id), false);
+        let mut text = atom_prefix(atom, &self.style(atom.id));
         text.push(' ');
         if let Some(label) = slot.label { text.push_str(&format!("{label}: ")); }
         text.push_str(&value);
@@ -383,12 +406,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn displayed_name(&self, id: NodeId) -> Option<&str> {
-        let atom = self.atoms.atoms.get(&id)?;
-        let slot = atom.slots.iter().find(|slot| slot.key == "name")?;
-        self.full_item_text(id, slot).then(|| slot.value.as_str()).flatten()
-    }
-
     fn displayed_value(&self, id: NodeId) -> Option<&Slot> {
         let slot = self.atoms.atoms.get(&id)?.slots.iter().find(|slot| slot.key == "value")?;
         (slot.placement == Placement::Inline && slot.format == Format::Text && self.displays_full_text(id, slot))
@@ -463,41 +480,6 @@ impl<'a> Writer<'a> {
         Some(format!("(shown cells {}) {}", shared?, cells.join(" | ")))
     }
 
-    // A displayed column title and row name must reproduce each entire name,
-    // in order, including the separating space. Never parse a business value
-    // or reuse a pattern inferred from neighboring cells. The member's own
-    // name remains in its comparison record and detailed observation.
-    fn factor_coordinate_names(&mut self, table: &TablePlan) -> bool {
-        if !self.projection.options.compact || table.rows.len() < 2 || table.headings.len() < 2
-            || !matches!(table.layout, "aligned-table" | "table")
-        {
-            return false;
-        }
-        let mut saved = 0;
-        for row in &table.rows {
-            let Some(name) = self.displayed_name(row.reference) else { return false };
-            if row.cells.len() != table.headings.len() { return false; }
-            for (cell, heading) in row.cells.iter().zip(&table.headings) {
-                let Some(title) = heading.as_ref().map(|h| h.label.as_str()).filter(|s| !s.is_empty()) else { return false };
-                let Some(label) = self.displayed_name(cell.reference) else { return false };
-                if label.strip_prefix(title).and_then(|s| s.strip_prefix(' ')) != Some(name)
-                    // The complete input value stays next to its own reference.
-                    // Only its exact coordinate name moves to the table heading.
-                    || !self.displayed_value(cell.reference)
-                        .is_some_and(|value| matches!(value.protection, None | Some("input")))
-                {
-                    return false;
-                }
-                saved += label.chars().count();
-            }
-        }
-        if saved <= CELL_NAMES.len() + 3 { return false; }
-        for cell in table.rows.iter().flat_map(|row| &row.cells) {
-            self.inline_omissions.entry(cell.reference).or_default().push("name".to_owned());
-        }
-        true
-    }
-
     pub(super) fn visible_members(
         &mut self, sets: &[ReportedMembers], indent: &str, rows: &[TableRowPlan],
     ) -> Result<()> {
@@ -541,13 +523,10 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_records_body(
-        &mut self,
-        table: &'a TablePlan,
-        depth: usize,
-        context: LayoutContext,
-        indent: String,
-    ) -> Result<()> {
+    fn record_labels(&self, table: &TablePlan) -> Result<Vec<String>> {
+        if table.columns_described_locally() {
+            return Ok(Vec::new());
+        }
         let mut headings = vec![format!("Rows{}", header(table.row_prefix.as_ref(), None)?)];
         for (position, ((column, prefix), label)) in table
             .column_indices
@@ -567,6 +546,17 @@ impl<'a> Writer<'a> {
             };
             headings.push(format!("{label}{}", header(prefix.as_ref(), generated_column)?));
         }
+        Ok(headings)
+    }
+
+    fn write_records_body(
+        &mut self,
+        table: &'a TablePlan,
+        depth: usize,
+        context: LayoutContext,
+        indent: String,
+    ) -> Result<()> {
+        let headings = self.record_labels(table)?;
         let (label, separator) = if table.layout == "outline" {
             (if table.partial { "Outline (captured rows)" } else { "Outline" }, "; ")
         } else if table.layout == "aligned-table" {
@@ -586,14 +576,26 @@ impl<'a> Writer<'a> {
                 details.push("captured rows".to_owned());
             }
         }
-        if self.factor_coordinate_names(table) {
-            details.push(CELL_NAMES.to_owned());
-        }
         let note = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
-        let heading = format!("{indent}{label}{note}: {}", headings.join(separator));
+        let mut heading = format!("{indent}{label}{note}:");
+        if !headings.is_empty() {
+            heading.push(' ');
+            heading.push_str(&headings.join(separator));
+        }
         self.lines.push(heading.clone());
+        if self.projection.work.enabled() {
+            // A common header can carry the only displayed role and focus
+            // state of a cell. Only credit it when the header was emitted.
+            for prefix in table.row_prefix.iter().chain(table.column_prefixes.iter().flatten()) {
+                for member in &prefix.members {
+                    if let Some(atom) = self.atoms.atoms.get(&member.reference) {
+                        atom.contribute_prefix(&member.slot_keys);
+                    }
+                }
+            }
+        }
         let details: HashSet<_> = table.detail_fields.iter()
-            .map(|field| (field.reference, field.slot.key.as_str())).collect();
+            .map(|field| (field.reference, field.key)).collect();
         let owner = self.atom(table.reference)?.reference.as_str();
         let row_context: LayoutContext =
             nested(&context, &format!("table:{owner}"), &heading).into();
@@ -637,9 +639,8 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let labels = self.projection.options.compact.then(|| field_labels(table)).flatten();
-        let numbered = self.projection.options.compact && table.layout == "table"
-            && table.column_indices.len() >= 3 && table.headings.iter().all(Option::is_none)
-            && table.column_labels.iter().all(Option::is_none);
+        let numbered = self.projection.options.compact && table.layout == "table" && table.column_indices.len() >= 3;
+        let mut columns = None;
         let mut level_runs = table.outline_level_runs.iter().peekable();
         let mut current_level = None;
         let mut rows: Vec<_> = table.rows.iter().enumerate().collect();
@@ -766,8 +767,9 @@ impl<'a> Writer<'a> {
                 } else if let Some(caption) = label {
                     let remaining = trailing.len() + 1..trailing.len() + cells.len();
                     self.record_fields.push((anchor, RecordContext::Columns { caption, remaining }));
-                    for (index, (column, cell)) in table.column_indices.iter().zip(cells).enumerate() {
-                        self.lines.push(format!("{indent}\tC{} {cell}", column + 1));
+                    let columns = columns.get_or_insert_with(|| self.record_columns(table));
+                    for (index, (column, cell)) in columns.iter().zip(cells).enumerate() {
+                        self.lines.push(format!("{indent}\t{column}: {cell}"));
                         if index == 0 { self.lines.extend(trailing.drain(..).skip(1)); }
                     }
                 }

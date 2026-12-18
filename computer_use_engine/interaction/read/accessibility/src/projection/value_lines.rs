@@ -84,13 +84,13 @@ pub(super) fn covered_value_lines(
         }
         let Some((start, end, _)) = lines.find(|(_, _, line)| *line == text) else { return Ok(None) };
         result.push(Value::Map(vec![
-            ("sourceRef".to_owned(), Value::Text(source.reference.clone())),
-            ("attribute".to_owned(), Value::Text(key.attribute.clone())),
-            ("targetRef".to_owned(), Value::Text(target.reference.clone())),
-            ("field".to_owned(), Value::Text("value".to_owned())),
+            ("sourceRef".to_owned(), Value::text(source.reference.clone())),
+            ("attribute".to_owned(), Value::text(key.attribute.clone())),
+            ("targetRef".to_owned(), Value::text(target.reference.clone())),
+            ("field".to_owned(), Value::text("value".to_owned())),
             ("start".to_owned(), Value::Int(original[..start].encode_utf16().count() as i64)),
             ("end".to_owned(), Value::Int(original[..end].encode_utf16().count() as i64)),
-            ("unit".to_owned(), Value::Text("utf16_code_unit".to_owned())),
+            ("unit".to_owned(), Value::text("utf16_code_unit".to_owned())),
         ]));
     }
     Ok(Some(result))

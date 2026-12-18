@@ -127,8 +127,8 @@ def test_optional_trace_belongs_to_the_delivered_frame(tmp_path, monkeypatch):
     evidence = detailed.pop("facts")
     assert "facts" not in original
     assert evidence["nodes"][0]["ref"] == next(iter(original["refs"]))
-    for key in ("engine", "refs", "input", "full", "blocks", "client", "retained"):
-        assert detailed[key] == original[key]
+    assert detailed == original
+    assert original["context"] == [{"index": 0, "mode": "full", "requires": []}]
 
 
 @pytest.mark.usefixtures("native_read")

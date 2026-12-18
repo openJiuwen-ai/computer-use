@@ -44,6 +44,49 @@ def toggle(snapshot):
     return element().state_in(frame).toggle
 
 
+@pytest.mark.parametrize(("provider", "value", "state"), [
+    ("windows", "On", "on"), ("windows", "Off", "off"), ("windows", "Indeterminate", "mixed"),
+    ("linux", True, "on"), ("linux", False, "off"),
+])
+def test_a_checked_report_is_sufficient_without_an_independent_value(native_read, provider, value, state):
+    ready = choice(native_read, provider, value=value)
+    snap, doc = ready
+    assert toggle(snap) == state
+    assert f"({state})" in doc.text and TOGGLES[provider][-1] in doc.text
+    assert "Value: <unavailable>" not in doc.text
+    uncertain = choice(native_read, provider, value=value, report="partial")
+    assert "checked unknown" in delta(ready, uncertain)
+    assert f"({state})" in delta(uncertain, ready)
+
+
+def test_a_real_value_loss_must_not_be_hidden_by_a_confirmed_toggle(native_read):
+    ready = choice(native_read, "windows", extra=[("Value.Value", "independent")])
+    assert "(on)" in ready[1].text and "Value: independent" in ready[1].text
+    raw = observation("windows")
+    props = raw["nodes"][0]["properties"]
+    props[0]["value"] = provider_value("ControlType.CheckBox")
+    props[1]["value"] = provider_value("Choice")
+    props.append(property_row("windows.uia", "Toggle.ToggleState", provider_value("On")))
+    read = {"complete": False, "issues": [{"reason": "partial"}]}
+    props.append(property_row("windows.uia", "Value.Value", provider_value(None), read=read))
+    failed = document(native_read, raw)
+    assert "(on)" in failed[1].text and "Value: <unavailable>" in failed[1].text
+    assert "Choice" in delta(ready, failed) and "independent" in delta(failed, ready)
+
+
+@pytest.mark.parametrize("state", ["unsupported", "error", "timeout", "not_read"])
+def test_a_provider_without_a_value_pattern_differs_from_a_failed_value_read(native_read, state):
+    raw = observation("windows")
+    props = raw["nodes"][0]["properties"]
+    props[0]["value"] = provider_value("ControlType.CheckBox")
+    props.append(property_row("windows.uia", "Toggle.ToggleState", provider_value("Off")))
+    props.append(property_row("windows.uia", "Value.Value", None, state=state))
+    snap, doc = document(native_read, raw)
+    assert "(off)" in doc.text
+    assert ("Value: <unavailable>" in doc.text) is (state != "unsupported")
+    assert state in snap.numbered.element_details("0", [])
+
+
 @pytest.mark.parametrize(
     ("provider", "options", "mark"),
     [

@@ -54,7 +54,9 @@ class DisplayReferences:
         return None if aliases is None else dict(zip(tokens, aliases, strict=True))
 
 
-def read_references(session: str, platform: str | None) -> DisplayReferences:
+def read_references(session: str, platform: str | None, *, first: int = 0) -> DisplayReferences:
     """Select one alias owner for the entire driver session."""
+    if platform in ("android", "ios"):
+        return DisplayReferences(session, native=require_read_engine().NativeReadReferences(session, first))
     native = require_read_engine().NativeReadReferences(session) if platform in ("macos", "windows", "linux") else None
     return DisplayReferences(session, native=native)

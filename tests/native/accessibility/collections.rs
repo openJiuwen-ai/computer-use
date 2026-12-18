@@ -18,8 +18,8 @@ fn overlapping_collection_issues_cannot_prove_exact_cell_placement() {
         let mut fields = facts.observation.as_map().unwrap().to_vec();
         let (_, issuer) = fields.iter_mut().find(|(key, _)| key == "issues").unwrap();
         *issuer = Value::Seq(vec![Value::Map(vec![
-            ("state".to_owned(), Value::Text(state.to_owned())),
-            ("path".to_owned(), Value::Seq(path.into_iter().map(|field| Value::Text(field.to_owned())).collect())),
+            ("state".to_owned(), Value::text(state.to_owned())),
+            ("path".to_owned(), Value::Seq(path.into_iter().map(|field| Value::text(field.to_owned())).collect())),
         ])]);
         let candidate = FactSnapshot {
             observation: Value::Map(fields),

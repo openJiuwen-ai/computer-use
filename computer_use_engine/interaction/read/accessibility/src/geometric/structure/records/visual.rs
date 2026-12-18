@@ -38,13 +38,6 @@ impl Axis {
         }
     }
 
-    fn end(self, bounds: &Box) -> f64 {
-        match self {
-            Self::Vertical => bounds.bottom(),
-            Self::Horizontal => bounds.right(),
-        }
-    }
-
     fn cross(self, bounds: &Box) -> (f64, f64, f64) {
         match self {
             Self::Vertical => (bounds.x, bounds.width, bounds.height),
@@ -106,7 +99,7 @@ fn envelope<'a>(
                 (None, Some(_)) => true,
                 // A confirmed unary wrapper supplies a layout bound, never a
                 // clickable point. Original caption bounds are checked later.
-                (_, None) => super::confirmed_children(&plan.relations, children, parent, &[child]),
+                (_, None) => super::confirmed_children(&plan.native.relations, children, parent, &[child]),
             };
             if same_envelope {
                 child = parent;
@@ -160,27 +153,8 @@ fn fields(
                 found.original.insert(source);
             }
         }
-        if let Some(node) = block.primary_ref.and_then(|source| context.projection.node(source)) {
-            // A native click capability can turn a group into an ordinary
-            // control for semantic caption folding. Its displayed atom still
-            // carries the exact source of each caption. Use those origins to
-            // recognize the record without making the captions visible twice.
-            for caption in &node.text_sources {
-                let source = caption.fact.source;
-                let original = context.projection.node(source);
-                let represented = context.atoms.and_then(|atoms| atoms.get(&node.id)).is_some_and(|atom| {
-                    atom.slots.iter().any(|slot| slot.key == caption.field)
-                });
-                if source != node.id && plan.source_block(source).is_none() && represented
-                    && caption.text.as_str().is_some_and(|text| !text.trim().is_empty())
-                    && original.is_some_and(|original| original.native_children.is_empty() && original.scope == node.scope
-                        && original.native_fields.iter().any(|(key, value)| key == "role"
-                            && matches!(value.as_str(), Some("staticText" | "heading"))))
-                    && in_record(source)
-                {
-                    found.original.insert(source);
-                }
-            }
+        if let Some(members) = block.primary_ref.and_then(|id| plan.caption_positions.get(&id)) {
+            found.original.extend(members.iter().copied().filter(|&source| in_record(source)));
         }
         pending.extend(block.children.iter().copied());
     }
@@ -322,24 +296,43 @@ fn lane_coordinates(axis: Axis, bounds: &Box) -> [(f64, f64); 2] {
     ]
 }
 
-fn intersecting(bounds: &[&Box], axis: Axis) -> HashSet<usize> {
-    let mut order: Vec<_> = (0..bounds.len()).collect();
-    order.sort_by(|&a, &b| cmp(axis.along(bounds[a]), axis.along(bounds[b])));
+#[derive(Default)]
+struct OverlapWork {
+    visits: usize,
+    comparisons: usize,
+    unresolved: usize,
+}
+
+fn intersecting(bounds: &[&Box], work: &mut OverlapWork) -> HashSet<usize> {
+    use crate::geometry::neighbors::{Neighbors, Rect};
+
     let mut conflicts = HashSet::new();
-    for (position, &first) in order.iter().enumerate() {
-        for &other in &order[position + 1..] {
-            if axis.along(bounds[other]) >= axis.end(bounds[first]) {
-                break;
-            }
-            if overlaps(bounds[first], bounds[other]) {
-                conflicts.extend([first, other]);
+    if bounds.len() <= 8 {
+        // A single leaf needs no index.
+        for (i, &first) in bounds.iter().enumerate() {
+            for (j, &other) in bounds[..i].iter().enumerate() {
+                work.comparisons += 1;
+                if overlaps(first, other) { conflicts.extend([i, j]); }
             }
         }
+        return conflicts;
+    }
+    let index = Neighbors::new(bounds.iter().copied().map(Rect::from));
+    for (i, &item) in bounds.iter().enumerate() {
+        // Any proven intersection precludes this particular grouping.
+        // If the index budget is exhausted, retain the item independently.
+        let found = index.any(Rect::from(item), &mut work.visits, |j| {
+            if i == j { return false; }
+            work.comparisons += 1;
+            overlaps(item, bounds[j])
+        });
+        if found.is_none() { work.unresolved += 1; }
+        if found != Some(false) { conflicts.insert(i); }
     }
     conflicts
 }
 
-fn repeated_lanes(candidates: &[Candidate<'_>], axis: Axis) -> Vec<Vec<usize>> {
+fn repeated_lanes(candidates: &[Candidate<'_>], axis: Axis, work: &mut OverlapWork) -> Vec<Vec<usize>> {
     let mut domains = BTreeMap::<_, Vec<_>>::new();
     for (index, candidate) in candidates.iter().enumerate() {
         domains
@@ -389,7 +382,7 @@ fn repeated_lanes(candidates: &[Candidate<'_>], axis: Axis) -> Vec<Vec<usize>> {
     }
     for members in families.iter_mut().filter(|members| members.len() >= 2) {
         let bounds: Vec<_> = members.iter().map(|&index| candidates[index].bounds).collect();
-        let conflicts = intersecting(&bounds, axis);
+        let conflicts = intersecting(&bounds, work);
         let mut position = 0;
         members.retain(|_| {
             let keep = !conflicts.contains(&position);
@@ -423,29 +416,21 @@ fn repeated_lanes(candidates: &[Candidate<'_>], axis: Axis) -> Vec<Vec<usize>> {
     runs
 }
 
-fn sweep_axis(bounds: &[&Box]) -> Axis {
-    let mut x = (f64::INFINITY, f64::NEG_INFINITY, 0.0);
-    let mut y = x;
-    for bounds in bounds {
-        x = (x.0.min(bounds.x), x.1.max(bounds.x), x.2 + bounds.width);
-        y = (y.0.min(bounds.y), y.1.max(bounds.y), y.2 + bounds.height);
-    }
-    if (x.1 - x.0) * y.2 > (y.1 - y.0) * x.2 { Axis::Horizontal } else { Axis::Vertical }
-}
-
 struct TextBand {
     extent: RowExtent,
     items: Vec<LayoutItem>,
 }
 
-fn visual_rows(plan: &GeometricPlan, context: &GeometricContext<'_>, fields: &[BlockId]) -> Vec<Vec<BlockId>> {
+fn visual_rows(
+    plan: &GeometricPlan, context: &GeometricContext<'_>, fields: &[BlockId], work: &mut OverlapWork,
+) -> Vec<Vec<BlockId>> {
     let mut items: Vec<_> = fields.iter().map(|&key| {
         let source = plan.block(key).unwrap().primary_ref.unwrap();
         LayoutItem { key, bounds: context.geometry[&source].clone() }
     }).collect();
     items.sort_by(|a,b| cmp(a.bounds.y, b.bounds.y).then_with(|| cmp(a.bounds.x, b.bounds.x)));
     let bounds: Vec<_> = items.iter().map(|item| &item.bounds).collect();
-    let conflicts = intersecting(&bounds, sweep_axis(&bounds));
+    let conflicts = intersecting(&bounds, work);
     let mut active: Vec<TextBand> = Vec::new();
     let mut bands = Vec::new();
     for (position, item) in items.into_iter().enumerate() {
@@ -492,8 +477,9 @@ fn visual_rows(plan: &GeometricPlan, context: &GeometricContext<'_>, fields: &[B
 
 fn place_record(
     plan: &mut GeometricPlan, context: &GeometricContext<'_>, record: &Candidate<'_>, covered: &mut HashSet<BlockId>,
+    work: &mut OverlapWork,
 ) -> Result<()> {
-    let rows = visual_rows(plan, context, &record.fields);
+    let rows = visual_rows(plan, context, &record.fields, work);
     let moved: HashSet<_> = rows.iter().flatten().copied().collect();
     let mut pending = vec![record.frontier];
     while let Some(key) = pending.pop() {
@@ -527,20 +513,23 @@ fn consecutive_native_records(
     let Some(relations) = index.get(&parent) else { return false };
     let branches: Vec<_> = peers.iter().map(|peer| peer.branch).collect();
     relations.iter().all(|&position| {
-        let relation = &plan.relations[position];
+        let relation = &plan.native.relations[position];
         relation.complete && relation.confirmed
             && relation.targets.windows(branches.len()).any(|run| run == branches)
     })
 }
 
 pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) -> Result<()> {
+    let mut work = crate::geometric::decision::ChoiceWork::default();
+    let mut overlap = OverlapWork::default();
     let mut child_counts = HashMap::new();
-    for &source in plan.parent_reports.keys() {
+    for &source in plan.native.parent_reports.keys() {
         if let (Some(parent), true) = original_parent(plan, source) {
             *child_counts.entry(parent).or_default() += 1;
         }
     }
-    let child_relations = super::child_relations(&plan.relations);
+    let native = std::sync::Arc::clone(&plan.native);
+    let child_relations = &native.children;
     let parents: Vec<_> = plan.active_ids().collect();
     let mut covered = HashSet::new();
     for parent in parents {
@@ -560,20 +549,20 @@ pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) ->
             .iter()
             .filter_map(|&key| candidate(plan, context, key, &child_counts, &child_relations))
             .collect();
-        let mut lanes = repeated_lanes(&candidates, Axis::Vertical);
-        lanes.extend(repeated_lanes(&candidates, Axis::Horizontal));
+        let mut lanes = repeated_lanes(&candidates, Axis::Vertical, &mut overlap);
+        lanes.extend(repeated_lanes(&candidates, Axis::Horizontal, &mut overlap));
         // A record can be certain even when its collection direction is ambiguous.
         // Score before placing anything, then compare only lanes sharing a member.
         let mut membership = vec![Vec::new(); candidates.len()];
         let mut evidence = Vec::new();
         lanes.retain(|lane| {
             let peers: Vec<_> = lane.iter().map(|&i| &candidates[i]).collect();
-            let native = consecutive_native_records(plan, &child_relations, &peers);
+            let native = consecutive_native_records(plan, child_relations, &peers);
             native || lane.len() >= 3
         });
         for (index, lane) in lanes.iter().enumerate() {
             let peers: Vec<_> = lane.iter().map(|&i| &candidates[i]).collect();
-            let native = consecutive_native_records(plan, &child_relations, &peers);
+            let native = consecutive_native_records(plan, child_relations, &peers);
             // Members in a repeated lane establish records. Only independent
             // ownership evidence distinguishes cross-cutting collections.
             evidence.push(crate::geometric::decision::Evidence {
@@ -588,10 +577,7 @@ pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) ->
         }
         let winners: Vec<_> = membership
             .iter()
-            .map(|indices| {
-                let mut best = crate::geometric::decision::frontier(indices, &evidence);
-                best.next().filter(|_| best.next().is_none())
-            })
+            .map(|indices| work.unique(indices, &evidence))
             .collect();
         let mut runs = HashMap::new();
         let mut grouped_members = HashSet::new();
@@ -614,7 +600,7 @@ pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) ->
             // and flow proofs govern moving records into one collection only.
             let common_container = native_container
                 || plan.same_region(&sources)
-                || consecutive_native_records(plan, &child_relations, &peers);
+                || consecutive_native_records(plan, child_relations, &peers);
             if common_container {
                 let key = block_key(plan, "record-blocks", parent, &members)?;
                 let first = children
@@ -631,7 +617,7 @@ pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) ->
         }
         for (i, candidate) in candidates.iter().enumerate() {
             if !membership[i].is_empty() {
-                place_record(plan, context, candidate, &mut covered)?;
+                place_record(plan, context, candidate, &mut covered, &mut overlap)?;
             }
         }
         if !runs.is_empty() {
@@ -645,6 +631,11 @@ pub(super) fn build(plan: &mut GeometricPlan, context: &GeometricContext<'_>) ->
             plan.block_mut(parent).unwrap().children = children;
         }
     }
+    work.record(context.projection);
+    let p = context.projection;
+    p.work.count(p.root, "record_overlap_visits", overlap.visits);
+    p.work.count(p.root, "record_overlap_pairs", overlap.comparisons);
+    p.work.count(p.root, "record_overlap_deferred", overlap.unresolved);
     Ok(())
 }
 
@@ -684,30 +675,45 @@ mod tests {
     use crate::value::Value;
     use super::*;
     use crate::{
-        geometric::{AtomLayoutEvidence, AtomSlot, ParentReport},
+        geometric::{LayoutShape, ParentReport},
         projection::{Projection, ProjectionOptions},
         wire::decode_json,
     };
 
-    fn text_atom(id: usize) -> AtomLayoutEvidence {
-        AtomLayoutEvidence {
-            role_label: "Text".into(),
-            source_description: None,
-            state_labels: Vec::new(),
-            has_actions: false,
-            actions_unavailable: false,
-            declarations: false,
-            partial: false,
-            focused: false,
-            slots: matches!(id % 5, 3 | 4 | 1).then(|| AtomSlot {
-                key: "name".into(), format: "text".into(), value: Value::Text("label".into()),
-                block: false, caption: false, protected: false, preview: false, label: None,
-            }).into_iter().collect(),
-        }
+    fn text_atom(id: usize) -> LayoutShape {
+        LayoutShape::sample(matches!(id % 5, 3 | 4 | 1).then_some("label"))
     }
 
     fn frame(x: f64, y: f64, width: f64, height: f64) -> Box {
         Box { space: "window".into(), x, y, width, height }
+    }
+
+    #[test]
+    fn overlapping_cards_stop_after_one_proven_conflict_per_member() {
+        let card = frame(-0.2, 0.1, 200., 84.);
+        let input = vec![&card; 1024];
+        let mut work = OverlapWork::default();
+        let conflicts = intersecting(&input, &mut work);
+        assert_eq!(conflicts.len(), input.len());
+        assert_eq!(work.unresolved, 0);
+        assert!(work.comparisons <= input.len(), "{} pairs", work.comparisons);
+    }
+
+    #[test]
+    fn record_conflicts_match_full_scan_for_fractional_and_edge_contacts() {
+        let mut input = vec![frame(-80., 3., 1_000., 0.05), frame(-11.9, 3., 0.1, 90.)];
+        for i in 0..256 {
+            let x = ((i * 17) % 43) as f64 * 3.25 - 12.8;
+            let y = ((i * 1069) % 107) as f64 * 2.875;
+            input.push(frame(x, y, 6.5, 1.5 + (i % 5) as f64));
+        }
+        let input: Vec<_> = input.iter().collect();
+        let expected: HashSet<_> = (0..input.len()).filter(|&i| {
+            (0..input.len()).any(|j| i != j && overlaps(input[i], input[j]))
+        }).collect();
+        let mut work = OverlapWork::default();
+        assert_eq!(intersecting(&input, &mut work), expected);
+        assert_eq!(work.unresolved, 0);
     }
 
     #[test]
@@ -751,7 +757,7 @@ mod tests {
             decode_json(root.as_bytes()).unwrap(), &aliases, ProjectionOptions::default(),
         ).unwrap();
         let atoms = (0..28).map(|id| (NodeId(id), text_atom(id))).collect();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: Some(&atoms) };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: Some(&atoms) };
 
         let inspect = |plan: &GeometricPlan, expected: &[NodeId]| {
             let panel = plan.block(plan.source_block(NodeId(1)).unwrap()).unwrap();
@@ -784,7 +790,7 @@ mod tests {
         assert!(plan.freeze().is_ok());
 
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
-        plan.parent_reports.insert(NodeId(2), ParentReport::Unknown);
+        std::sync::Arc::make_mut(&mut plan.native).parent_reports.insert(NodeId(2), ParentReport::Unknown);
         build(&mut plan, &context).unwrap();
         crate::content::record::bind_entries(&mut plan, &context);
         inspect(&plan, &[NodeId(8), NodeId(13), NodeId(18), NodeId(23)]);
@@ -819,12 +825,12 @@ mod tests {
         let counts = HashMap::from([(NodeId(12), 1)]);
         let frontier = plan.source_block(NodeId(13)).unwrap();
         for confirmed in [false, true] {
-            plan.relations = vec![crate::geometric::Relation {
+            plan.set_relations(vec![crate::geometric::Relation {
                 source: NodeId(12), property: "children".into(), kind: "children".into(),
                 targets: vec![NodeId(13)], complete: true, confirmed,
-            }];
-            let index = super::super::child_relations(&plan.relations);
-            let found = envelope(&plan, &context_without_owner, NodeId(13), &counts, &index);
+            }]);
+            let index = &plan.native.children;
+            let found = envelope(&plan, &context_without_owner, NodeId(13), &counts, index);
             assert_eq!(found.map(|(scope, branch, _)| (scope, branch)), confirmed.then_some((NodeId(1), NodeId(12))));
             if let Some((_, _, bounds)) = found {
                 assert_eq!(crate::content::record::unique_entry(&context_without_owner, &record_owners(&plan, &context_without_owner, frontier, bounds,

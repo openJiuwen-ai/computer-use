@@ -216,7 +216,8 @@ pub(super) fn methods(node: &mut Builder<'_>) {
         let args = &property.arguments;
         if args.is_empty() { continue; }
         let key = match &property.key {
-            Value::Text(value) | Value::BigInt(value) => value.clone(),
+            Value::Text(value) => value.as_str().to_owned(),
+            Value::BigInt(value) => value.clone(),
             Value::Int(value) => value.to_string(),
             _ => continue,
         };
@@ -247,7 +248,7 @@ pub(super) fn methods(node: &mut Builder<'_>) {
                     let previous = action.get("description").and_then(Value::as_str);
                     if previous.is_none_or(|previous| description.starts_with(previous)) {
                         let shortcuts = take(action, "shortcuts");
-                        set(action, "description", text(description));
+                        set(action, "description", Value::Text(description.clone()));
                         if let Some(shortcuts) = shortcuts { set(action, "shortcuts", shortcuts); }
                         let at = vec![text("actions"), Value::Int(index as i64), text("description")];
                         node.source(&name, &at);

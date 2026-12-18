@@ -694,9 +694,9 @@ class ExecutionSession:
         notice = {"type": "text", "text": message}
         if OutputBuffer().admits(notice, *result["content"]):
             result["content"].insert(0, notice)
-            meta["observationBlocks"] = [
-                {**mark, "index": mark["index"] + 1} for mark in meta.get("observationBlocks", ())
-            ]
+            for key in ("observationBlocks", "observationContext"):
+                if key in meta:
+                    meta[key] = [{**mark, "index": mark["index"] + 1} for mark in meta[key]]
             return
         # Only the matching stream has trustworthy stdout spans. Reordering
         # or superseding observations can change the worker's final layout.
@@ -717,6 +717,9 @@ class ExecutionSession:
         meta["observationBlocks"] = [
             mark for mark in marks if output.content[mark["index"]]["text"] == original[mark["index"]]
         ]
+        if "observationContext" in meta:
+            retained = {mark["index"] for mark in meta["observationBlocks"]}
+            meta["observationContext"] = [row for row in meta["observationContext"] if row["index"] in retained]
 
     def _finish(self, result, *, interrupted=False):
         pending, self._pending = self._pending, None
@@ -746,6 +749,7 @@ class ExecutionSession:
             # Streamed text was never acknowledged as an observation. A
             # tree-like print must not fall through to legacy history trimming.
             worker_meta["observationBlocks"] = []
+            worker_meta.pop("observationContext", None)
         elif pending["userStopped"]:
             # Esc may rewrite the final block and its diagnostic.
             worker_meta.pop("terminalSuffixChars", None)
@@ -797,7 +801,7 @@ class ExecutionSession:
                     key: worker_meta[key]
                     for key in (
                         "receipts", "failure", "dragResults", "verification", "terminalDiagnostic",
-                        "terminalSuffixChars", "captureNotices", "captureFloor", "observationBlocks",
+                        "terminalSuffixChars", "captureNotices", "captureFloor", "observationBlocks", "observationContext",
                     )
                     if key in worker_meta
                 },

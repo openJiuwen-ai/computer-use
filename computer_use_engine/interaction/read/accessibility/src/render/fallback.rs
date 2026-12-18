@@ -35,12 +35,12 @@ impl RenderedFallback {
             .section
             .nodes
             .iter()
-            .map(|node| Value::Text(node.reference.clone()))
+            .map(|node| Value::text(node.reference.clone()))
             .collect();
         Value::Map(vec![
-            ("text".to_owned(), Value::Text(self.section.text.clone())),
+            ("text".to_owned(), Value::text(self.section.text.clone())),
             ("refs".to_owned(), Value::Seq(refs)),
-            ("presentation".to_owned(), Value::Text("uncompressed".to_owned())),
+            ("presentation".to_owned(), Value::text("uncompressed".to_owned())),
             ("issue".to_owned(), self.issue.clone()),
         ])
     }
@@ -64,9 +64,9 @@ pub(crate) fn render(
         failure.stage == FailureStage::Terminal,
     )?;
     let issue = Value::Map(vec![
-        ("root".to_owned(), Value::Text(root.clone())),
-        ("error".to_owned(), Value::Text(failure.error.to_owned())),
-        ("detail".to_owned(), Value::Text(failure.detail.clone())),
+        ("root".to_owned(), Value::text(root.clone())),
+        ("error".to_owned(), Value::text(failure.error.to_owned())),
+        ("detail".to_owned(), Value::text(failure.detail.clone())),
     ]);
     Ok(RenderedFallback { section, issue })
 }
@@ -88,7 +88,7 @@ fn related_heading(context: &Value) -> Result<String, TextError> {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
             && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        let kind = if identifier { kind.clone() } else { quoted(kind) };
+        let kind = if identifier { kind.as_str().to_owned() } else { quoted(kind) };
         subjects.push(format!("{kind} of {owner}"));
     }
     Ok(format!("Related elements ({}):", subjects.join("; ")))
@@ -238,6 +238,7 @@ mod tests {
         let contexts = json(r#"[["7","related"],["8","display relation"],["9","provider.macos.关联"]]"#);
         let mut parts = Vec::new();
         let section = |text: &str, refresh| RenderedSection {
+            decorations: Default::default(),
             shared: Vec::new(),
             selection_literals: Vec::new(),
             alignment_keys: Default::default(),

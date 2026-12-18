@@ -114,7 +114,7 @@ fn action_keys(native: &[Value], display: &[Action], issues: &[&Value]) -> Vec<V
     let full = Value::Seq(vec![
         Value::Seq(native.iter().map(action_record).collect()),
         Value::Seq(display.iter().map(|action| Value::Seq(vec![
-            Value::Text(action.name.clone()), Value::Text(action.label.clone()), action.record.clone(),
+            Value::text(action.name.clone()), Value::text(action.label.clone()), action.record.clone(),
         ])).collect()),
         Value::Seq(issues.iter().map(|issue| issue_record(issue, items(issue.get("path"))[2..].to_vec())).collect()),
     ]);

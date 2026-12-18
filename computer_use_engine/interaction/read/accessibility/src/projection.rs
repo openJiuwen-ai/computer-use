@@ -4,15 +4,18 @@
 //! separate edges. The latter can change without rebinding the native NodeId.
 
 use std::borrow::Borrow;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{geometry::Geometry, numbering::NodeId, value::Value};
 
 mod semantics;
+pub(crate) mod sources;
 mod captions;
 mod derived;
 mod editor;
+mod bindings;
 mod evidence;
 mod owned_content;
 mod passive;
@@ -82,7 +85,7 @@ pub(crate) fn branch_members<E>(
     Ok(members)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectionOptions {
     pub(crate) include_background: bool,
     pub(crate) native_facts: bool,
@@ -145,6 +148,20 @@ impl PresentedValue {
     }
 }
 
+/// Compare exact UTF-8 pieces, without joining a large title just to test
+/// equivalence. Separators between empty pieces still count.
+pub(crate) fn equals_joined<'a>(mut candidate: &str, parts: impl IntoIterator<Item = &'a str>, separator: &str) -> bool {
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            let Some(tail) = candidate.strip_prefix(separator) else { return false };
+            candidate = tail;
+        }
+        let Some(tail) = candidate.strip_prefix(part) else { return false };
+        candidate = tail;
+    }
+    candidate.is_empty()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TextSource {
     pub(crate) fact: FactKey,
@@ -154,6 +171,9 @@ pub(crate) struct TextSource {
 
 #[derive(Debug, Default)]
 pub(crate) struct CompressionEvidence {
+    pub(crate) native: Option<std::sync::Arc<crate::geometric::SourceRelations>>,
+    pub(crate) reports: std::sync::Arc<[crate::facts::reports::SourceReport]>,
+    pub(crate) spatial: std::sync::Arc<Vec<crate::geometry::SpatialStatus>>,
     pub(crate) complete_text: HashSet<FactKey>,
     pub(crate) complete_descriptions: HashSet<FactKey>,
     pub(crate) provider_wrappers: HashSet<NodeId>,
@@ -164,6 +184,7 @@ pub(crate) struct CompressionEvidence {
     pub(crate) concrete_inputs: HashSet<NodeId>,
     pub(crate) semantic_regions: HashSet<NodeId>,
     pub(crate) contested_sources: HashSet<NodeId>,
+    pub(crate) independent_endpoints: HashSet<NodeId>,
     pub(crate) unobserved_parents: HashSet<NodeId>,
     pub(crate) static_titles: HashSet<NodeId>,
     pub(crate) incomplete_content: HashSet<NodeId>,
@@ -179,7 +200,7 @@ pub(crate) struct PassiveCaptionSource {
     pub(crate) reported_windows: Vec<(NodeId, Option<NodeId>)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CaptionEquivalence {
     pub(crate) owner: NodeId,
     pub(crate) scope: NodeId,
@@ -202,12 +223,48 @@ pub(crate) struct Elision {
     pub(crate) destinations: Vec<NodeId>,
     pub(crate) rule: &'static str,
     pub(crate) evidence: Vec<FactKey>,
+    resolution: Resolution,
+}
+
+#[derive(Clone, Debug)]
+enum Resolution {
+    Pending,
+    Visiting,
+    Direct,
+    Expanded(Vec<NodeId>),
+}
+
+impl Elision {
+    pub(crate) fn resolved(&self) -> Option<&[NodeId]> {
+        match &self.resolution {
+            Resolution::Pending | Resolution::Visiting => None,
+            Resolution::Direct => Some(&self.destinations),
+            Resolution::Expanded(targets) => Some(targets),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectionNode {
     pub(crate) id: NodeId,
     pub(crate) reference: String,
+    data: Arc<NodeData>,
+}
+
+// A new numeric view can share the full source, fields, hierarchy and
+// provenance. Only nodes with cross-references need new field values.
+impl std::ops::Deref for ProjectionNode {
+    type Target = NodeData;
+
+    fn deref(&self) -> &NodeData { &self.data }
+}
+
+impl std::ops::DerefMut for ProjectionNode {
+    fn deref_mut(&mut self) -> &mut NodeData { Arc::make_mut(&mut self.data) }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NodeData {
     pub(crate) parent: Option<NodeId>,
     pub(crate) scope: NodeId,
     pub(crate) native_fields: Fields,
@@ -263,24 +320,38 @@ impl ProjectionNode {
     pub(crate) fn field(&self, name: &str) -> Option<&Value> {
         field(&self.fields, name)
     }
+
+    /// Coverage of the collected child interval, independent of whether
+    /// a row will be rendered as a table, a path or individual elements.
+    pub(crate) fn partial_children(&self) -> bool {
+        self.field("partialReason").and_then(Value::as_str).is_some()
+            || self.field("nextChildOffset").and_then(Value::as_i64).is_some()
+            || self.field("childOmissions").and_then(Value::as_seq).is_some_and(|items| !items.is_empty())
+            || self.field("childCount").and_then(Value::as_i64).is_some_and(|count| {
+                let read = self.field("childrenRead").and_then(Value::as_i64).unwrap_or(self.native_children.len() as i64);
+                read < count && (self.field("role").and_then(Value::as_str) != Some("application")
+                    || self.field("childrenEnd").and_then(Value::as_i64) != Some(count))
+            })
+    }
 }
 
 /// The source order includes nodes suppressed by interaction scoping. The
 /// display order includes every admitted node before compression.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Projection {
+    pub(crate) work: crate::work::Work,
     pub(crate) root: NodeId,
     pub(crate) roots: Vec<NodeId>,
     pub(crate) source_order: Vec<NodeId>,
     pub(crate) display_order: Vec<NodeId>,
     pub(crate) elisions: Vec<Elision>,
     pub(crate) folded_into: Vec<(NodeId, NodeId)>,
-    pub(crate) resolved_elisions: Vec<(NodeId, Vec<NodeId>)>,
-    pub(crate) targets: Vec<(String, Vec<String>)>,
+    pub(crate) sources: sources::SourceLayout,
     pub(crate) changes: Vec<Value>,
     pub(crate) caption_equivalences: Vec<CaptionEquivalence>,
     pub(crate) stages: Vec<StageTrace>,
     pub(crate) options: ProjectionOptions,
+    numbering_captions: HashSet<NodeId>,
     nodes: Vec<ProjectionNode>,
     indexes: HashMap<NodeId, usize>,
     references: HashMap<String, NodeId>,
@@ -288,7 +359,7 @@ pub(crate) struct Projection {
     lifecycle: Option<Vec<ProjectionEvent>>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectionEvent {
     pub(crate) name: &'static str,
     pub(crate) phase: &'static str,
@@ -336,7 +407,7 @@ pub(super) struct ProjectionInput {
     options: ProjectionOptions,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StageTrace {
     pub(crate) name: &'static str,
     pub(crate) calls: usize,
@@ -352,7 +423,7 @@ impl Projection {
     ) -> Result<Self> {
         let semantic = Self::compose_display_semantics(root.borrow())?;
         let input = Self::build_projection_input(semantic, aliases, options)?;
-        Self::build_presentation_ir(input, aliases)
+        Self::build_presentation_ir(input, aliases, Default::default())
     }
 
     pub(super) fn compose_display_semantics(root: &Value) -> Result<ProjectionSemantics> {
@@ -369,7 +440,9 @@ impl Projection {
         Ok(ProjectionInput { source, root, options })
     }
 
-    pub(super) fn build_presentation_ir(input: ProjectionInput, aliases: &HashMap<String, NodeId>) -> Result<Self> {
+    pub(super) fn build_presentation_ir(
+        input: ProjectionInput, aliases: &HashMap<String, NodeId>, work: crate::work::Work,
+    ) -> Result<Self> {
         let ProjectionInput { source: ProjectionSemantics(source), root: root_id, options } = input;
         let mut projection = Self {
             root: root_id,
@@ -378,12 +451,13 @@ impl Projection {
             display_order: Vec::new(),
             elisions: Vec::new(),
             folded_into: Vec::new(),
-            resolved_elisions: Vec::new(),
-            targets: Vec::new(),
+            sources: Default::default(),
             changes: Vec::new(),
             caption_equivalences: Vec::new(),
             stages: Vec::new(),
+            work,
             options,
+            numbering_captions: HashSet::new(),
             nodes: Vec::new(),
             indexes: HashMap::new(),
             references: HashMap::new(),
@@ -398,6 +472,7 @@ impl Projection {
         projection.capture_source(source, aliases, root_id)?;
         projection.capture_display(display, aliases)?;
         projection.annotate_editor_owners()?;
+        projection.sources = sources::SourceLayout::capture(&projection)?;
         Ok(projection)
     }
 
@@ -409,10 +484,6 @@ impl Projection {
         self.references.get(reference).and_then(|&id| self.node(id))
     }
 
-    pub(crate) fn protect_spatial_regions(&mut self, geometry: &Geometry) -> Result<()> {
-        self.run_rule("protect_spatial_regions", |projection| spatial::protect_regions(projection, geometry))
-    }
-
     pub(crate) fn organize_spatial(&mut self, geometry: &Geometry, evidence: &CompressionEvidence) -> Result<()> {
         self.run_rule("reconstruct_outlines", Self::reconstruct_outlines)?;
         self.lifecycle_scope("SpatialOrganizationPipeline", |projection| spatial::organize(projection, geometry, evidence))
@@ -421,9 +492,13 @@ impl Projection {
     /// Ordered, pure compression over one exact semantic branch. Evidence
     /// and geometry are taken from the original capture.
     pub(crate) fn compress(&mut self, evidence: &CompressionEvidence, geometry: &Geometry) -> Result<()> {
+        self.work.count(self.root, "relation_builds", 1);
         self.run_rule("share_empty_descriptions", |projection| projection.share_empty_descriptions(evidence))?;
+        // Discover sibling partitions on native membership. Moving a title
+        // first can empty a pane and erase the boundary that would protect it.
+        self.run_rule("protect_spatial_regions", |projection| spatial::protect_regions(projection, geometry, evidence))?;
+        self.place_sources(evidence, geometry);
         self.run_rule("associate_labels", Self::associate_labels)?;
-        self.protect_spatial_regions(geometry)?;
         self.run_rule("compose_passive_text_lines", |projection| projection.compose_passive_text_lines(evidence, geometry))?;
         self.lifecycle_scope("CompressionTraversal", |projection| projection.compress_local(evidence, geometry))?;
         self.organize_spatial(geometry, evidence)?;
@@ -473,7 +548,7 @@ impl Projection {
                 (!node.fields.is_empty()).then_some(node.id)
             }).collect();
             for editor in editors {
-                put(&mut self.node_mut(editor)?.fields, "editorOwnerRef", Value::Text(reference.clone()));
+                put(&mut self.node_mut(editor)?.fields, "editorOwnerRef", Value::text(reference.clone()));
             }
         }
         Ok(())
@@ -531,9 +606,8 @@ impl Projection {
             self.indexes.insert(id, self.nodes.len());
             self.references.insert(reference.clone(), id);
             self.source_order.push(id);
-            self.nodes.push(ProjectionNode {
-                id,
-                reference,
+            remove(&mut tree.nodes[index].fields, "ref");
+            let data = NodeData {
                 parent,
                 scope,
                 native_fields: std::mem::take(&mut tree.nodes[index].fields),
@@ -547,7 +621,8 @@ impl Projection {
                 shared_descriptions: Vec::new(),
                 source_roles: Vec::new(),
                 source_display_size: 0,
-            });
+            };
+            self.nodes.push(ProjectionNode { id, reference, data: Arc::new(data) });
         }
         Ok(())
     }
@@ -585,7 +660,8 @@ impl Projection {
                     projected.provenance.push((name.clone(), PresentedValue::original(value, id, name)));
                 }
             }
-            projected.source_display_size = node.fields.len();
+            remove(&mut tree.nodes[index].fields, "ref");
+            projected.source_display_size = tree.nodes[index].fields.len();
             projected.fields = std::mem::take(&mut tree.nodes[index].fields);
         }
         Ok(())
@@ -604,6 +680,12 @@ impl Projection {
             pending.extend(node.children.iter().rev().copied());
         }
         Ok(ordered)
+    }
+
+    /// Preserve the session allocator's established row and caption priority
+    /// without applying legacy presentation edits to the compact projection.
+    pub(crate) fn numbering_order(&self, geometry: &Geometry) -> Result<Vec<NodeId>> {
+        spatial::numbering_order(self, geometry)
     }
 }
 

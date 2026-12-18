@@ -12,7 +12,9 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-_SOURCES = {"macos": "macos.ax", "windows": "windows.uia", "linux": "linux.atspi"}
+from . import mobile
+
+_SOURCES = {"macos": "macos.ax", "windows": "windows.uia", "linux": "linux.atspi", **mobile.SOURCES}
 _STATES = {"value", "absent", "unsupported", "not_read", "error", "timeout", "unavailable", "redacted"}
 _KINDS = {"element", "text_range", "text_marker", "text_marker_range", "native_value", "unknown"}
 _VALUE_REQUIRED = frozenset(("nativeType", "data"))
@@ -162,6 +164,10 @@ class DriverWire:
             raise ValueError("driver observation: capture identity and interval are required")
         text(self.details["observation_id"])
         text(self.details.get("surface"))
+        if self.platform in mobile.SOURCES:
+            mobile.validate_snapshot(self.platform, self.details.get("mobile_snapshot"), self.nodes)
+        elif "mobile_snapshot" in self.details:
+            raise ValueError("driver observation: unexpected mobile snapshot profile")
         self._property_pool = []
         if self.platform != "windows" and "propertyPool" in self.raw:
             raise ValueError("driver observation: property pools are Windows-only")
@@ -596,7 +602,8 @@ def query_facts(wire: DriverWire) -> dict[str, Any]:
                 outside.append(identity)
             continue
         values, statuses, requested = {}, {}, []
-        actions = {"state": "unavailable", "items": [], "detail": "Action catalogue was not read"}
+        default = "not_read" if wire.platform in mobile.SOURCES else "unavailable"
+        actions = {"state": default, "items": [], "detail": "Action catalogue was not read"}
         for index, raw_property in enumerate(array(raw["properties"])):
             key, value, state, arguments, read = wire.property(raw_property)
             if identity == focus_root and key == ("toolkit", "focused_read_seed"):
@@ -705,6 +712,7 @@ def query_facts(wire: DriverWire) -> dict[str, Any]:
         **({"focusedElement": focus_seeds[0]} if len(focus_seeds) == 1 and focus_seeds[0] is not None else {}),
         **({"outsideWindowNodes": outside} if outside else {}),
         **({"changeToken": wire.details["change_token"]} if "change_token" in wire.details else {}),
+        **({"mobileSnapshot": wire.details["mobile_snapshot"]} if wire.platform in mobile.SOURCES else {}),
     }
 
 

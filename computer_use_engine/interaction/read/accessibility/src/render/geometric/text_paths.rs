@@ -3,8 +3,9 @@
 //! Keep a retained unary container with its own visible text. The visual
 //! frontier may have moved that container to the end of the same block.
 use crate::geometric::ParentReport;
+use crate::value::Value;
 
-use super::super::atoms::{inline_menu, slot_value, Placement};
+use super::super::atoms::Placement;
 use super::{
     atom_lines, coverage_lines, width, Atom, Block, BlockId, Fields, HashMap, HashSet,
     LayoutContext, NodeId, Result, Writer,
@@ -37,6 +38,19 @@ impl<'a> Writer<'a> {
         Some(atom)
     }
 
+    // Use a confirmed local menu only to keep the native parent and its text
+    // together. Each target keeps its own states and action catalogue.
+    fn has_local_menu(&self, atom: &Atom) -> bool {
+        let [command] = atom.actions.as_slice() else { return false };
+        let style = self.style(atom.id);
+        self.atoms.captured_details && command.source == atom.id && command.reference == atom.reference
+            && !atom.actions_unavailable && !command.ambiguous
+            && command.name == "AXShowMenu" && command.record.text("kind") == Some("show_menu")
+            && !command.record.false_flag("available") && command.record.seq("target").is_empty()
+            && !style.note_actions.contains(&command.catalogue_index)
+            && !style.omit_actions.contains(&command.catalogue_index)
+    }
+
     fn text_path(&self, owner: NodeId, key: BlockId, retained: &HashSet<BlockId>) -> Option<TextPath> {
         let head = self.plan.block(key)?;
         if head.layout != "tree" { return None; }
@@ -62,7 +76,7 @@ impl<'a> Writer<'a> {
         let mut child = text.id;
         let mut groups = Vec::new();
         loop {
-            let ParentReport::Confirmed(parent) = *self.plan.parent_reports.get(&child)? else { return None };
+            let ParentReport::Confirmed(parent) = *self.plan.native.parent_reports.get(&child)? else { return None };
             if self.plan.projected_parents.get(&child) != Some(&parent) { return None; }
             if parent == owner { break; }
             let source = self.plan.source_block(parent)?;
@@ -80,13 +94,15 @@ impl<'a> Writer<'a> {
         let detached = key == leaf;
         if groups.is_empty() || !detached && head.primary_ref != Some(groups[0].id) { return None; }
         let disabled_parent = detached && groups.len() == 1 && groups[0].slots.is_empty() && text.slots.len() == 1
-            && self.disabled_text_source(groups[0]) && inline_menu(text, &self.style(text.id), self.atoms).is_none();
+            && self.disabled_text_source(groups[0]) && !self.has_local_menu(text);
+        // As in inline_marker, keep a zero-width marker visible beside
+        // its owner even when the controls' own fields fill the line.
         let line = self.inline_path(&groups, text, marker, disabled_parent)
-            .filter(|s| width::width(s) <= width::RECORD_COLUMNS);
+            .filter(|s| marker || width::width(s) <= width::RECORD_COLUMNS);
         // A long menu label or a command exception still belongs under its
         // own menu parent. Leave unrelated ordered runs intact.
         if line.is_none() && !disabled_parent && (groups.len() != 1 || !detached || marker
-            || [groups[0], text].iter().all(|a| inline_menu(a, &self.style(a.id), self.atoms).is_none()))
+            || [groups[0], text].iter().all(|a| !self.has_local_menu(a)))
         {
             return None;
         }
@@ -104,22 +120,15 @@ impl<'a> Writer<'a> {
 
     fn inline_path(&self, groups: &[&Atom], text: &Atom, marker: bool, disabled_parent: bool) -> Option<String> {
         if let [group] = groups {
-            // Both roles remain visible. Share only the same command and
-            // state, never a neighbouring label or an extra field.
-            let bare = group.slots.is_empty() && text.slots.len() == 1;
-            let mut style = self.style(text.id);
-            let menu = inline_menu(group, &self.style(group.id), self.atoms).filter(|&(mark, collapsed)| {
-                bare && inline_menu(text, &style, self.atoms) == Some((mark, collapsed))
-                    && group.states == text.states && (collapsed || text.states.is_empty())
-            });
-            let paired = menu.map(|(mark, _)| mark).or_else(|| {
-                (disabled_parent && self.disabled_text_source(text)).then_some("disabled")
-            });
-            let (mut line, lines) = if paired.is_some() {
-                if menu.is_some() { style.omit_actions = std::slice::from_ref(&text.actions[0].catalogue_index); }
+            let disabled = disabled_parent && self.disabled_text_source(text);
+            let menus = group.slots.is_empty() && text.slots.len() == 1
+                && group.states == text.states && (text.states.is_empty() || text.states == ["collapsed"])
+                && self.has_local_menu(group) && self.has_local_menu(text);
+            let (mut line, lines) = if disabled {
+                let mut style = self.style(text.id);
                 style.omit_states = true;
                 (format!("{} {}", group.reference, group.rendered_role()), atom_lines(text, &style, self.atoms, None).ok()?)
-            } else if marker {
+            } else if marker || menus {
                 let lines = self.atom_lines(group.id, false, true, None).ok()?;
                 let [parent] = lines.as_slice() else { return None };
                 (parent.clone(), self.atom_lines(text.id, false, true, None).ok()?)
@@ -134,7 +143,7 @@ impl<'a> Writer<'a> {
             } else {
                 line.push_str(&format!(" > {value}"));
             }
-            if let Some(mark) = paired { line.push_str(&format!(", both {mark}")); }
+            if disabled { line.push_str(", both disabled"); }
             Some(line)
         } else {
             if marker { return None; }
@@ -160,7 +169,7 @@ impl<'a> Writer<'a> {
         let tail = children.iter().rev().take_while(|&&key| detached(key)).count();
         // A sole menu pair has the same spelling whether the frontier
         // retained its parent separately or the text stayed nested.
-        if tail == 0 && !self.atoms.compact_menu { return paths; }
+        if tail == 0 && !self.atoms.captured_details { return paths; }
         let (heads, sources) = children.split_at(children.len() - tail);
         let retained = sources.iter().copied().collect();
         // An exception stays under its own parent next to an inline pair.
@@ -190,7 +199,7 @@ impl<'a> Writer<'a> {
     // parent. A nearby control with an equal name is not a labelling relation.
     fn same_text_child(&self, block: &Block, depth: usize, line: usize) -> Option<(NodeId, String)> {
         let [key] = block.children.as_slice() else { return None };
-        if !self.projection.options.compact || !self.atoms.compact_menu || block.layout != "tree"
+        if !self.projection.options.compact || block.layout != "tree"
             || block.visual_unit || self.lines.len() != line + 1
         {
             return None;
@@ -202,7 +211,7 @@ impl<'a> Writer<'a> {
         let child = self.projection.node(inner.id)?;
         let [value] = inner.slots.as_slice() else { return None };
         if anchor != owner || block.source_refs != [owner]
-            || !matches!(self.plan.parent_reports.get(&inner.id), Some(ParentReport::Confirmed(id)) if *id == owner)
+            || !matches!(self.plan.native.parent_reports.get(&inner.id), Some(ParentReport::Confirmed(id)) if *id == owner)
             || self.plan.projected_parents.get(&inner.id) != Some(&owner)
             || parent.native_children != [inner.id] || parent.children != [inner.id]
             || child.text("role") != Some("staticText") || !child.native_children.is_empty()
@@ -212,28 +221,26 @@ impl<'a> Writer<'a> {
         {
             return None;
         }
-        let (mark, collapsed) = inline_menu(inner, &self.style(inner.id), self.atoms)?;
-        if !collapsed && !inner.states.is_empty() { return None; }
+        if !self.has_local_menu(inner) || !inner.states.is_empty() && inner.states != ["collapsed"] { return None; }
         let outer = self.atoms.atoms.get(&owner)?;
         let literal = outer.slots.iter().find(|slot| slot.key == field_key)?;
         if literal.value != value.value || !self.displays_full_text(owner, literal) { return None; }
-        let (together, separate) = match field_key {
-            "value" if literal.label == Some("Value") => ("same Value", "same Value"),
-            "name" if literal.placement == Placement::Caption => ("Name and child Value", "Value matches parent name"),
+        let relation = match field_key {
+            "value" if literal.label == Some("Value") => "same Value",
+            "name" if literal.placement == Placement::Caption => "Value matches parent name",
             _ => return None,
         };
         let original = &self.lines[line];
         let text = self.atom_lines(inner.id, false, true, None).ok()?;
         let [shown] = text.as_slice() else { return None };
-        let joined = if outer.slots.len() == 1 && outer.states == inner.states && self.path_atom(owner).is_some()
-            && inline_menu(outer, &self.style(owner), self.atoms) == Some((mark, collapsed))
-        {
-            format!("{}{} {} > {} {} (both {mark}), {together}: {}", "\t".repeat(depth - 1), outer.reference,
-                outer.rendered_role(), inner.reference, inner.rendered_role(), slot_value(literal).ok()?)
-        } else {
-            // Preserve every field of an input or a control with an extra command.
-            format!("{original} > {} {} ({separate}) {mark}", inner.reference, inner.rendered_role())
-        };
+        // Substitute only the verified duplicate. The normal renderer owns
+        // the role, states and command list for each element.
+        let mut shared = value.clone();
+        shared.label = None;
+        shared.value = Value::text(format!("({relation})"));
+        let child = self.atom_lines(inner.id, false, true, Some(&[shared])).ok()?;
+        let [child] = child.as_slice() else { return None };
+        let joined = format!("{original} > {child}");
         (joined.len() < original.len() + 1 + depth + shown.len()
             && width::width(joined.trim_start_matches('\t')) <= width::RECORD_COLUMNS)
             .then_some((inner.id, joined))

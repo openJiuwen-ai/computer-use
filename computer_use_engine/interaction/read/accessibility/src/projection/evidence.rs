@@ -370,16 +370,20 @@ impl CompressionEvidence {
         }
         let mut aliases = HashMap::new();
         let mut related = HashSet::new();
+        let mut relation_owners = HashSet::new();
         let mut label_targets = HashSet::new();
         let mut parent_count = HashMap::new();
-        for (_, node) in rows(native.get("nodes")) {
+        for (origin, node) in rows(native.get("nodes")) {
             for (_, relation) in rows(node.get("relations")) {
                 let kind = text(relation, "kind");
                 for token in targets(relation).iter().filter_map(Value::as_str) {
                     match kind {
                         Some("children") => { *parent_count.entry(token).or_insert(0) += 1; }
                         Some("parent" | "window") => {}
-                        _ => { related.insert(token); }
+                        _ => {
+                            related.insert(token);
+                            relation_owners.insert(origin.as_str());
+                        }
                     }
                     if matches!(kind, Some("labelled_by" | "labels")) {
                         label_targets.insert(token);
@@ -394,6 +398,9 @@ impl CompressionEvidence {
                 aliases.insert(token, id);
             }
             let Some(&node) = native_nodes.get(token) else { continue };
+            if related.contains(token) || relation_owners.contains(token) {
+                evidence.independent_endpoints.insert(id);
+            }
             let issues = issue_rows.get(token).map(Vec::as_slice).unwrap_or(&[]);
             let diagnostics = seq(diagnostics_by_token.get(token).copied());
             if !related.contains(token) && parent_count.get(token).copied().unwrap_or(0) <= 1 {

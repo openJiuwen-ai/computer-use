@@ -1648,7 +1648,7 @@ fn is_menu(role: &str) -> bool {
 
 fn read_layout_json(text: &str) -> Option<String> {
     match super::wire::decode_json(text.as_bytes()).ok()? {
-        super::value::Value::Text(value) => Some(value),
+        super::value::Value::Text(value) => Some(value.into()),
         _ => None,
     }
 }
@@ -6169,7 +6169,7 @@ mod table_publication_tests {
     }
 
     fn text(value: &str) -> TableValue {
-        TableValue::Text(value.to_owned())
+        TableValue::text(value.to_owned())
     }
 
     fn relation(kind: &str, targets: &[&str]) -> TableValue {

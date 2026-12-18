@@ -82,6 +82,11 @@ pub(super) fn render(
         let RenderedPart::Section(section) = part else { continue };
         for node in &section.nodes {
             let id = &node.reference;
+            if delta.changed_icons.contains(id) {
+                if let Some((owner, glyph)) = section.decorations.get(id) {
+                    output.push(format!("Icon changed on element {owner} (label {id}): {glyph}"));
+                }
+            }
             if !left_missing.is_empty() && left_missing.remove(id.as_str()) {
                 // A missing report that became local, a disabled state or a
                 // conflict is already on the changed row. Only a real positive
@@ -170,16 +175,6 @@ pub(super) fn render(
         ));
     }
     if let Some(message) = &delta.note_changes.withdrawal { output.push(indent(message, depth)); }
-    let hint = super::atoms::MENU_HINT;
-    // Current-body recovery may already include the legend inside a multi-line item.
-    // Literal marks in provider fields are quoted by the regular field formatter.
-    let lines = || output.iter().flat_map(|part| part.lines());
-    if snapshot.parts.iter().any(|part| matches!(part, RenderedPart::Section(s) if s.prefix.ends_with(hint)))
-        && !lines().any(|line| line.trim_start() == hint)
-        && lines().any(|line| line.contains("+menu") && unquoted_positions(line).any(|i| line[i..].starts_with("+menu")))
-    {
-        output.insert(0, indent(hint, depth));
-    }
     let mut body = output.join("\n");
     for line in &delta.note_changes.current {
         // The comparison stores the same indented/abbreviated line as full.
@@ -464,9 +459,6 @@ fn append_rows<'a>(
             if stop > record_end { anchor = index; record_end = stop; }
             let current = hunk.previous_line.as_deref()
                 .and_then(|old| exceptions.inline_change(rows[index], old)).unwrap_or(rows[index]);
-            // Add explanatory text once for the delivered delta, outside its
-            // change markers. The legend is never an added or edited control.
-            if current == super::atoms::MENU_HINT { continue; }
             // Catalogue recovery can use only the cells actually delivered.
             let mut delivered = Cow::Borrowed(current);
             if marked && !hunk.moved && !hunk.moved_away && current == rows[index] {

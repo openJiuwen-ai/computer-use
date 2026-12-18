@@ -47,7 +47,7 @@ fn numbered_row(
     let cells: Vec<_> = placed
         .iter()
         .map(|(slot, text)| match slot {
-            Some(col) => format!("C{} {text}", col + 1),
+            Some(col) => format!("Column {}: {text}", col + 1),
             None => format!("(column unknown) {text}"),
         })
         .collect();
@@ -385,11 +385,11 @@ mod tests {
         ];
         assert_eq!(
             numbered_row(&cells, false, &mut number),
-            "Row 1: C1 81 first | (column unknown) 43 other | C3 52 third"
+            "Row 1: Column 1: 81 first | (column unknown) 43 other | Column 3: 52 third"
         );
         assert_eq!(
             numbered_row(&[(Some(1), "28 only".into())], false, &mut number),
-            "Row 2: C2 28 only"
+            "Row 2: Column 2: 28 only"
         );
     }
 }

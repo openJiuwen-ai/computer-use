@@ -148,7 +148,7 @@ impl<'s, 'a> Source<'s, 'a> {
             source: id,
             attribute: attribute.to_owned(),
         };
-        let text = |value: &str| Value::Text(value.to_owned());
+        let text = |value: &str| Value::text(value.to_owned());
         let destination = [
             ("ref", text(&node.reference)),
             ("native", text(token)),

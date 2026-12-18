@@ -118,142 +118,129 @@ pub(super) fn owned_visual_label(context: &GeometricContext<'_>, target: NodeId)
         .then_some(*child)
 }
 
-pub(super) fn capture(context: &GeometricContext<'_>) -> (Vec<Relation>, HashMap<NodeId, ParentReport>) {
-    let Some(snapshot) = context.facts else {
-        return (
-            Vec::new(),
-            context
-                .projection
-                .source_order
-                .iter()
-                .filter_map(|&id| {
-                    context
-                        .projection
-                        .node(id)
-                        .map(|node| (id, ParentReport::Semantic(node.parent)))
-                })
-                .collect(),
-        );
-    };
-    let nodes = snapshot
-        .observation
-        .get("nodes")
-        .and_then(Value::as_map)
-        .unwrap_or_default();
-    let ids: HashMap<_, _> = nodes
-        .iter()
-        .enumerate()
-        .map(|(index, (token, _))| (token.as_str(), NodeId(index)))
-        .collect();
-    let mut states: HashMap<_, ParentState> = ids.values().map(|id| (*id, ParentState::default())).collect();
-    let mut relations = Vec::new();
-    for relation in seq(snapshot.facts.get("relations")) {
-        let source = text(relation, "source").and_then(|token| ids.get(token)).copied();
-        let Some(kind) = text(relation, "kind") else { continue };
-        let raw_targets = seq(relation.get("targets"));
-        let targets = raw_targets
-            .iter()
-            .filter_map(|value| value.as_str().and_then(|token| ids.get(token)))
-            .copied()
-            .collect::<Vec<_>>();
-        let confirmed = text(relation, "certainty") == Some("confirmed");
-        let state = text(relation, "state");
-        let enumerated = relation
-            .get("enumeration")
-            .is_none_or(|value| value.as_str() == Some("enumerated"));
-        let empty_known = raw_targets.is_empty() && relation.get("total").and_then(integer) == Some(0);
-        let absent = state == Some("absent") && confirmed && empty_known;
-        let complete = (state == Some("complete") || absent)
-            && targets.len() == raw_targets.len()
-            && zero_offset(relation.get("offset"), empty_known)
-            && total_equals(relation.get("total"), targets.len())
-            && exact_positions(relation.get("positions"), targets.len(), empty_known);
-        // A reported endpoint may be usable even when enumeration was partial.
-        // Failed probes and missing endpoints contribute no printing constraint.
-        if matches!(kind, "flows_to" | "flows_from") && !(confirmed
-            && matches!(state, Some("complete" | "partial")) && !targets.is_empty()) { continue; }
-        // A provider without label lookup contributes no competing
-        // endpoint. Test the original targets before scope filtering so
-        // an unresolved real link can still veto visual grouping.
-        if matches!(kind, "labelled_by" | "labels") && state == Some("unsupported")
-            && raw_targets.is_empty() && total_equals(relation.get("total"), 0)
-            && source.is_some_and(|id| {
-                owned_visual_label(context, id).is_some()
-                    || context.projection.node(id).and_then(|node| node.parent)
-                        .and_then(|parent| owned_visual_label(context, parent)) == Some(id)
-            })
-        {
-            continue;
+impl super::SourceRelations {
+    pub(super) fn from_context(context: &GeometricContext<'_>) -> Self {
+        if let Some(snapshot) = context.facts {
+            return Self::capture(snapshot);
         }
-        if kind == "parent" {
-            if let Some(report) = source.and_then(|id| states.get_mut(&id)) {
-                let reliable = confirmed
-                    && matches!(state, Some("complete" | "absent"))
-                    && enumerated
-                    && zero_offset(relation.get("offset"), false)
-                    && total_equals(relation.get("total"), raw_targets.len())
-                    && exact_positions(relation.get("positions"), raw_targets.len(), false);
-                if !reliable {
-                    report.uncertain = true;
-                } else if raw_targets.is_empty() {
-                    report.roots = true;
-                } else {
-                    report.parents.extend(targets.iter().copied());
-                    report.missing_parent |= targets.len() != raw_targets.len();
-                }
-            }
-        } else if kind == "children" {
-            // A sampled children relation can have unavailable slots. Its
-            // confirmed targets still establish ownership for those slots;
-            // collection-level coverage remains in Relation::complete.
-            let reliable = confirmed && matches!(state, Some("complete" | "partial"));
-            for target in &targets {
-                let report = states.get_mut(target).expect("known source");
-                match (reliable, source) {
-                    (true, Some(source)) => {
-                        report.parents.insert(source);
-                    }
-                    (true, None) => report.missing_parent = true,
-                    _ => report.uncertain = true,
-                }
-            }
+        let mut graph = Self::default();
+        for &id in &context.projection.source_order {
+            let Some(node) = context.projection.node(id) else { continue };
+            graph.parent_reports.insert(node.id, ParentReport::Semantic(node.parent));
         }
-        if let Some(source) = source {
-            relations.push(Relation {
-                source,
-                property: text(relation, "property").unwrap_or_default().to_owned(),
-                kind: kind.to_owned(),
-                targets,
-                complete,
-                confirmed,
-            });
-        }
+        graph
     }
-    let parents = states
-        .into_iter()
-        .map(|(id, state)| {
-            let report = if state.parents.len() > 1
-                || state.roots && (!state.parents.is_empty() || state.missing_parent)
-                || state.missing_parent && !state.parents.is_empty()
-            {
-                ParentReport::Conflict
-            } else if let Some(parent) = state.parents.into_iter().next() {
-                // A partial read on another relationship is not evidence of a
-                // different parent when a captured edge is already confirmed.
-                ParentReport::Confirmed(parent)
-            } else if state.roots && !state.uncertain {
-                ParentReport::Root
-            } else {
-                ParentReport::Unknown
-            };
-            (id, report)
-        })
-        .collect();
-    (relations, parents)
+
+    pub(crate) fn capture(snapshot: &crate::facts::FactSnapshot) -> Self {
+        let nodes = snapshot
+            .observation
+            .get("nodes")
+            .and_then(Value::as_map)
+            .unwrap_or_default();
+        let ids: HashMap<_, _> = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, (token, _))| (token.as_str(), NodeId(index)))
+            .collect();
+        let mut states: HashMap<_, ParentState> = ids.values().map(|id| (*id, ParentState::default())).collect();
+        let mut graph = Self::default();
+        for relation in seq(snapshot.facts.get("relations")) {
+            let source = text(relation, "source").and_then(|token| ids.get(token)).copied();
+            let Some(kind) = text(relation, "kind") else { continue };
+            let raw_targets = seq(relation.get("targets"));
+            let targets = raw_targets
+                .iter()
+                .filter_map(|value| value.as_str().and_then(|token| ids.get(token)))
+                .copied()
+                .collect::<Vec<_>>();
+            let confirmed = text(relation, "certainty") == Some("confirmed");
+            let state = text(relation, "state");
+            let enumerated = relation
+                .get("enumeration")
+                .is_none_or(|value| value.as_str() == Some("enumerated"));
+            let empty_known = raw_targets.is_empty() && relation.get("total").and_then(integer) == Some(0);
+            let absent = state == Some("absent") && confirmed && empty_known;
+            let complete = (state == Some("complete") || absent)
+                && targets.len() == raw_targets.len()
+                && zero_offset(relation.get("offset"), empty_known)
+                && total_equals(relation.get("total"), targets.len())
+                && exact_positions(relation.get("positions"), targets.len(), empty_known);
+            // A reported endpoint may be usable even when enumeration was partial.
+            // Failed probes and missing endpoints contribute no printing constraint.
+            if matches!(kind, "flows_to" | "flows_from") && !(confirmed
+                && matches!(state, Some("complete" | "partial")) && !targets.is_empty()) { continue; }
+            let unsupported = matches!(kind, "labelled_by" | "labels") && state == Some("unsupported")
+                && raw_targets.is_empty() && total_equals(relation.get("total"), 0);
+            if kind == "parent" {
+                if let Some(report) = source.and_then(|id| states.get_mut(&id)) {
+                    let reliable = confirmed
+                        && matches!(state, Some("complete" | "absent"))
+                        && enumerated
+                        && zero_offset(relation.get("offset"), false)
+                        && total_equals(relation.get("total"), raw_targets.len())
+                        && exact_positions(relation.get("positions"), raw_targets.len(), false);
+                    if !reliable {
+                        report.uncertain = true;
+                    } else if raw_targets.is_empty() {
+                        report.roots = true;
+                    } else {
+                        report.parents.extend(targets.iter().copied());
+                        report.missing_parent |= targets.len() != raw_targets.len();
+                    }
+                }
+            } else if kind == "children" {
+                // A sampled children relation can have unavailable slots. Its
+                // confirmed targets still establish ownership for those slots;
+                // collection-level coverage remains in Relation::complete.
+                let reliable = confirmed && matches!(state, Some("complete" | "partial"));
+                for target in &targets {
+                    let report = states.get_mut(target).expect("known source");
+                    match (reliable, source) {
+                        (true, Some(source)) => {
+                            report.parents.insert(source);
+                        }
+                        (true, None) => report.missing_parent = true,
+                        _ => report.uncertain = true,
+                    }
+                }
+            }
+            if let Some(source) = source {
+                graph.push(Relation {
+                    source,
+                    property: text(relation, "property").unwrap_or_default().to_owned(),
+                    kind: kind.to_owned(),
+                    targets,
+                    complete,
+                    confirmed,
+                }, unsupported);
+            }
+        }
+        graph.parent_reports = states
+            .into_iter()
+            .map(|(id, state)| {
+                let report = if state.parents.len() > 1
+                    || state.roots && (!state.parents.is_empty() || state.missing_parent)
+                    || state.missing_parent && !state.parents.is_empty()
+                {
+                    ParentReport::Conflict
+                } else if let Some(parent) = state.parents.into_iter().next() {
+                    // A partial read on another relationship is not evidence of a
+                    // different parent when a captured edge is already confirmed.
+                    ParentReport::Confirmed(parent)
+                } else if state.roots && !state.uncertain {
+                    ParentReport::Root
+                } else {
+                    ParentReport::Unknown
+                };
+                (id, report)
+            })
+            .collect();
+        graph
+    }
 }
 
 pub(super) fn original_parent(plan: &GeometricPlan, id: NodeId) -> (Option<NodeId>, bool) {
-    match plan.parent_reports.get(&id) {
+    match plan.native.parent_reports.get(&id) {
         Some(ParentReport::Confirmed(id)) => (Some(*id), true),
         Some(ParentReport::Root) => (None, true),
         Some(ParentReport::Semantic(id)) => (*id, true),
@@ -362,10 +349,10 @@ pub(super) fn reading_scopes(plan: &GeometricPlan, context: &GeometricContext<'_
     // Given the first boundary and the point where the walk became uncertain,
     // the original parent graph determines the entire sequence of boundaries.
     // Keep that pair per source without copying a long chain for every child.
-    let mut scopes = HashMap::with_capacity(plan.parent_reports.len());
+    let mut scopes = HashMap::with_capacity(plan.native.parent_reports.len());
     let mut path: Vec<(NodeId, bool)> = Vec::new();
     let mut visiting = HashMap::new();
-    for &source in plan.parent_reports.keys().chain(&plan.target_refs) {
+    for &source in plan.native.parent_reports.keys().chain(&plan.target_refs) {
         if scopes.contains_key(&source) { continue; }
         let mut current = source;
         let mut scope = loop {
@@ -440,6 +427,9 @@ pub(super) enum ReadingDirection { LeftToRight, RightToLeft, Source }
 /// to keep the source order when no direction was explicitly supplied.
 pub(super) fn directions(context: &GeometricContext<'_>) -> HashMap<NodeId, ReadingDirection> {
     let mut known = HashMap::new();
+    // No comparison is possible for a single source. Its complete document
+    // may be several MiB and is not needed to place a second item.
+    if context.projection.source_order.len() < 2 { return known; }
     let mut pending: Vec<_> = context.projection.roots.iter().map(|&id| (id, None)).collect();
     let mut seen = HashSet::new();
     while let Some((id, inherited)) = pending.pop() {
@@ -483,10 +473,28 @@ pub(super) fn row_direction(plan: &GeometricPlan, sources: impl Iterator<Item = 
     agreed.unwrap_or(ReadingDirection::LeftToRight)
 }
 
+// Generated from exactly the same intervals as the full Unicode check.
+// A negative page saves a binary search per ordinary document character.
+const RTL_PAGES: [bool; 0x1100] = {
+    let mut pages = [false; 0x1100];
+    let mut i = 0;
+    while i < RTL_RANGES.len() {
+        let (start, end) = RTL_RANGES[i];
+        let mut page = start >> 8;
+        while page <= end >> 8 {
+            pages[page as usize] = true;
+            page += 1;
+        }
+        i += 1;
+    }
+    pages
+};
+
 pub(super) fn rtl(value: &str) -> bool {
+    if value.is_ascii() { return false; }
     value.chars().any(|character| {
         let code = character as u32;
-        RTL_RANGES
+        RTL_PAGES[(code >> 8) as usize] && RTL_RANGES
             .binary_search_by(|&(start, end)| {
                 if code < start {
                     std::cmp::Ordering::Greater
@@ -506,6 +514,17 @@ mod tests {
     use crate::{facts::FactSnapshot, geometry::Geometry, projection::{Projection, ProjectionOptions}, wire::decode_json};
 
     #[test]
+    fn direction_hint_agrees_with_all_unicode_rtl_intervals() {
+        let mut ranges = RTL_RANGES.iter().peekable();
+        for c in char::MIN..=char::MAX {
+            let code = c as u32;
+            while ranges.peek().is_some_and(|(_, last)| *last < code) { ranges.next(); }
+            let expected = ranges.peek().is_some_and(|(start, _)| *start <= code);
+            assert_eq!(rtl(c.encode_utf8(&mut [0; 4])), expected, "{code:x}");
+        }
+    }
+
+    #[test]
     fn reading_scope_keeps_explicit_boundaries_and_local_parent_uncertainty() {
         let source = decode_json(br#"{"ref":"0","role":"window","children":[
             {"ref":"1","role":"group","children":[]},
@@ -516,7 +535,7 @@ mod tests {
         let aliases = (0..7).map(|id| (id.to_string(), NodeId(id))).collect();
         let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let mut plan = GeometricPlan::seed(&context, true).unwrap();
         let scope = |plan: &GeometricPlan, id| reading_scope(plan, &context, NodeId(id));
         assert_eq!(scope(&plan, 0), scope(&plan, 1));
@@ -526,8 +545,8 @@ mod tests {
 
         // Captured edges can contain a conflicting cycle. A descendant has
         // the same unresolved scope as its entry point into that cycle.
-        plan.parent_reports.insert(NodeId(2), ParentReport::Confirmed(NodeId(5)));
-        plan.parent_reports.insert(NodeId(5), ParentReport::Confirmed(NodeId(2)));
+        std::sync::Arc::make_mut(&mut plan.native).parent_reports.insert(NodeId(2), ParentReport::Confirmed(NodeId(5)));
+        std::sync::Arc::make_mut(&mut plan.native).parent_reports.insert(NodeId(5), ParentReport::Confirmed(NodeId(2)));
         plan.reading_scopes = reading_scopes(&plan, &context);
         assert_eq!(scope(&plan, 2), scope(&plan, 4));
         assert_eq!(scope(&plan, 5), scope(&plan, 6));
@@ -535,7 +554,7 @@ mod tests {
         assert!(!scope(&plan, 4).resolved());
         assert!(scope(&plan, 1).resolved());
 
-        plan.parent_reports.insert(NodeId(2), ParentReport::Unknown);
+        std::sync::Arc::make_mut(&mut plan.native).parent_reports.insert(NodeId(2), ParentReport::Unknown);
         plan.reading_scopes = reading_scopes(&plan, &context);
         assert_eq!(scope(&plan, 2), scope(&plan, 4));
         assert_ne!(scope(&plan, 4), scope(&plan, 6));
@@ -551,7 +570,7 @@ mod tests {
         let aliases = (0..3).map(|id| (id.to_string(), NodeId(id))).collect();
         let projection = Projection::prepare(source, &aliases, ProjectionOptions::default()).unwrap();
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None };
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None };
         let plan = GeometricPlan::seed(&context, true).unwrap();
         assert_eq!(source_partition(&plan, &context, NodeId(1)), Some(NodeId(0)));
         assert_eq!(source_partition(&plan, &context, NodeId(2)), Some(NodeId(0)));
@@ -574,8 +593,8 @@ mod tests {
             metadata: Value::Null, query: Value::Null,
         };
         let geometry = Geometry::new();
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None };
-        let (relations, _) = capture(&context);
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), shapes: None };
+        let relations = super::super::SourceRelations::from_context(&context).relations;
         assert_eq!(relations.len(), 1);
         assert_eq!(relations[0].targets, [NodeId(1)]);
         assert!(!relations[0].complete);
@@ -601,8 +620,9 @@ mod tests {
             metadata: Value::Null,
             query: Value::Null,
         };
-        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), atoms: None };
-        let (relations, parents) = capture(&context);
+        let context = GeometricContext { projection: &projection, geometry: &geometry, facts: Some(&snapshot), shapes: None };
+        let graph = super::super::SourceRelations::from_context(&context);
+        let (relations, parents) = (graph.relations, graph.parent_reports);
         assert!(matches!(parents[&NodeId(1)], ParentReport::Confirmed(NodeId(0))));
         assert!(matches!(parents[&NodeId(2)], ParentReport::Unknown));
         assert!(relations.iter().all(|relation| !relation.complete));

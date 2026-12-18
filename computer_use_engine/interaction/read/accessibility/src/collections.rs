@@ -122,7 +122,7 @@ pub(crate) struct CollectionPrefixPlan {
 #[derive(Debug)]
 pub(crate) struct CollectionDetailField {
     pub(crate) reference: NodeId,
-    pub(crate) slot: Slot,
+    pub(crate) key: &'static str,
 }
 
 #[derive(Debug)]
@@ -187,6 +187,24 @@ pub(crate) struct TablePlan {
 }
 
 impl TablePlan {
+    // In the expanded layout each original cell is rendered with its own
+    // explicit, verified extent. A complete rectangle with no native titles
+    // needs no second, generated list of the same column numbers. Keep the
+    // guide for positional records, gaps, spans and independent headers.
+    pub(crate) fn columns_described_locally(&self) -> bool {
+        self.layout == "rows"
+            && !self.partial && self.columns.is_empty()
+            && self.headings.iter().all(Option::is_none)
+            && self.column_labels.iter().all(Option::is_none)
+            && self.column_count == Some(self.column_indices.len())
+            && !self.column_indices.is_empty()
+            && self.rows.iter().all(|row| {
+                row.cells.len() == self.column_indices.len() && row.cells.iter().enumerate().all(|(index, cell)| {
+                    cell.column == index && cell.column_span == 1 && cell.row_span == 1 && !cell.partial
+                })
+            })
+    }
+
     // When the provider did not finish the table, only use the implicit row
     // coordinates of a complete, contiguous prefix of single-cell records.
     fn has_complete_outline_records(&self) -> bool {
@@ -288,7 +306,7 @@ fn path_prefix(left: &[Value], right: &[&str]) -> bool {
 struct Source<'a> {
     interface: &'a GeometricPlan,
     projection: &'a Projection,
-    atoms: &'a AtomPlan,
+    inline: HashSet<NodeId>,
     native: &'a Value,
     nodes: &'a [(String, Value)],
     aliases: HashMap<&'a str, NodeId>,
@@ -302,7 +320,7 @@ impl<'a> Source<'a> {
     fn new(
         interface: &'a GeometricPlan,
         projection: &'a Projection,
-        atoms: &'a AtomPlan,
+        demand: &crate::content::DisplayDemand,
         native: &'a FactSnapshot,
     ) -> Self {
         let facts = items(native.facts.get("nodes"));
@@ -313,13 +331,7 @@ impl<'a> Source<'a> {
             .unwrap_or_default();
         let mut aliases = HashMap::new();
         let mut original_tokens = HashMap::new();
-        for (&id, reference) in &atoms.source_references {
-            if !projection
-                .by_reference(reference)
-                .is_some_and(|node| node.id == id)
-            {
-                continue;
-            }
+        for &id in &projection.source_order {
             if let Some((token, _)) = nodes.get(id.0) {
                 aliases.insert(token.as_str(), id);
                 original_tokens.insert(id, token.as_str());
@@ -328,7 +340,7 @@ impl<'a> Source<'a> {
         Self {
             interface,
             projection,
-            atoms,
+            inline: demand.inline.keys().copied().filter(|&id| !demand.full(id)).collect(),
             native,
             nodes,
             aliases,
@@ -343,8 +355,9 @@ impl<'a> Source<'a> {
         self.projection.node(reference)
     }
 
-    fn atom(&self, reference: NodeId) -> Option<&'a Atom> {
-        self.atoms.atoms.get(&reference)
+    fn projected(&self, id: NodeId) -> Option<&'a ProjectionNode> {
+        if self.inline.contains(&id) || self.interface.source_block(id).is_none() { return None; }
+        self.node(id)
     }
 
     fn native_node(&self, reference: NodeId) -> Option<&'a Value> {
@@ -499,7 +512,7 @@ impl<'a> Source<'a> {
         let mut forward = HashSet::new();
         let mut unread = HashSet::new();
         let mut other = HashSet::new();
-        for edge in self.interface.relations.iter().filter(|edge| edge.confirmed) {
+        for edge in self.interface.native.relations.iter().filter(|edge| edge.confirmed) {
             match edge.kind.as_str() {
                 "children" => {
                     for &id in &edge.targets {
@@ -528,11 +541,11 @@ impl<'a> Source<'a> {
     fn member(&self, child: NodeId, parent: NodeId) -> bool {
         use crate::geometric::ParentReport;
         if self.scope(child) != self.scope(parent)
-            || self.atom(child).is_none_or(|atom| atom.parent != Some(parent))
+            || self.projected(child).is_none_or(|node| node.parent != Some(parent))
         {
             return false;
         }
-        match self.interface.parent_reports.get(&child) {
+        match self.interface.native.parent_reports.get(&child) {
             Some(ParentReport::Confirmed(id) | ParentReport::Semantic(Some(id))) => *id == parent,
             Some(ParentReport::Root | ParentReport::Semantic(None)) => false,
             Some(ParentReport::Conflict) => self.unread_parents
@@ -556,8 +569,12 @@ impl<'a> Source<'a> {
         let mut seen = HashSet::new();
         references
             .into_iter()
-            .filter_map(|id| self.atom(id))
-            .flat_map(|atom| atom.actions.iter().map(|action| action.source))
+            .filter(|&id| self.projected(id).is_some_and(|node| {
+                items(node.field("actions")).iter().any(|action| {
+                    action.get("available") != Some(&Value::Bool(false))
+                        && text(action, "kind") != Some("scroll_into_view")
+                })
+            }))
             .filter(|reference| seen.insert(*reference))
             .collect()
     }
@@ -572,7 +589,7 @@ impl<'a> Source<'a> {
             .collect();
         while let Some((child, parent, depth)) = pending.pop() {
             if !seen.insert(child)
-                || self.atom(child)?.parent != Some(parent)
+                || self.projected(child)?.parent != Some(parent)
                 || self.scope(child) != self.scope(reference)
                 || self.interface.projected_parents.get(&child) != Some(&parent)
             {
@@ -591,13 +608,8 @@ impl<'a> Source<'a> {
     }
 
     fn unread_index(&self, id: NodeId) -> Option<(u64, u64, &'static str)> {
-        let node = self.node(id)?;
-        let atom = self.atom(id)?;
-        let [slot] = atom.slots.as_slice() else { return None };
-        if role(node) != "row" || !node.children.is_empty() || slot.key != "index"
-            || !atom.states.is_empty() || !atom.actions.is_empty() || atom.actions_unavailable
-            || atom.coverage.partial() || atom.coverage.unexpanded_menu || !atom.declarations.is_empty()
-        {
+        let node = self.projected(id)?;
+        if role(node) != "row" || !node.children.is_empty() || node.partial_children() {
             return None;
         }
         let token = self.original_tokens.get(&id)?;
@@ -610,14 +622,14 @@ impl<'a> Source<'a> {
             _ => return None,
         };
         if failures.next().is_some() { return None; }
-        Some((atom.reference.parse().ok()?, u64::try_from(slot.value.as_i128()?).ok()?, reason))
+        Some((node.reference.parse().ok()?, u64::try_from(node.field("index")?.as_i128()?).ok()?, reason))
     }
 
     fn unread_structure(&self, reference: NodeId) -> bool {
         let mut pending = vec![reference];
         let mut seen = HashSet::new();
         while let Some(current) = pending.pop() {
-            if !seen.insert(current) || self.atom(current).is_none() {
+            if !seen.insert(current) || self.projected(current).is_none() {
                 continue;
             }
             if let Some(node) = self.node(current) {
@@ -695,7 +707,7 @@ fn cell(
     source: &Source<'_>, reference: NodeId, row_ref: NodeId,
     CellExtent { row, column, row_span, column_span }: CellExtent,
 ) -> Option<TableCellPlan> {
-    if source.atom(reference)?.parent != Some(row_ref) || source.scope(reference) != source.scope(row_ref) {
+    if source.projected(reference)?.parent != Some(row_ref) || source.scope(reference) != source.scope(row_ref) {
         return None;
     }
     let node = source.node(reference)?;
@@ -704,8 +716,8 @@ fn cell(
     let members = std::iter::once(reference).chain(descendants.iter().copied());
     let action_refs = source.actions(members.clone());
     let partial = members
-        .filter_map(|id| source.atom(id))
-        .any(|atom| atom.coverage.partial());
+        .filter_map(|id| source.projected(id))
+        .any(ProjectionNode::partial_children);
     let inline_chain = presentation::passive_cell_chain(source, reference, &descendants);
     Some(TableCellPlan {
         reference,
@@ -727,9 +739,9 @@ fn row(source: &Source<'_>, reference: NodeId, table: NodeId, indexed: bool) -> 
     if !data_row && !(indexed && matches!(text(native, "role"), None | Some("unknown" | "group"))) {
         return None;
     }
-    let atom = source.atom(reference)?;
+    let member = source.projected(reference)?;
     if indexed && !source.member(reference, table)
-        || atom.parent != Some(table)
+        || member.parent != Some(table)
         || source.scope(reference) != source.scope(table)
         || !source.children_match(reference, false)
     {
@@ -764,7 +776,7 @@ fn record(
     cells: Vec<TableCellPlan>,
     extra_members: Vec<(NodeId, usize)>,
 ) -> Option<TableRowPlan> {
-    let atom = source.atom(reference)?;
+    let member = source.projected(reference)?;
     let first = cells.first()?;
     if cells.iter().any(|cell| cell.row != first.row)
         || cells.windows(2).any(|pair| pair[0].column > pair[1].column)
@@ -772,8 +784,8 @@ fn record(
         return None;
     }
     let position = |field| source.count(reference, field);
-    let partial = atom.coverage.partial() || cells.iter().any(|cell| cell.partial)
-        || extra_members.iter().filter_map(|(id, _)| source.atom(*id)).any(|atom| atom.coverage.partial());
+    let partial = member.partial_children() || cells.iter().any(|cell| cell.partial)
+        || extra_members.iter().filter_map(|(id, _)| source.projected(*id)).any(ProjectionNode::partial_children);
     Some(TableRowPlan {
         reference,
         index: position("index"),
@@ -813,18 +825,21 @@ fn compact_cells(source: &Source<'_>, rows: &[TableRowPlan]) -> bool {
             for reference in
                 std::iter::once(cell.reference).chain(cell.descendant_refs.iter().copied())
             {
-                let Some(atom) = source.atom(reference) else {
-                    return false;
-                };
-                for slot in &atom.slots {
-                    if let Some(value) = slot.value.as_str() {
-                        if value.contains(['\r', '\n']) {
-                            return false;
-                        }
-                        size += value.chars().count();
+                let Some(node) = source.projected(reference) else { return false };
+                // A bounded source estimate determines suitability for a
+                // compact row. Verbosity, action aliases and later sharing
+                // cannot turn the same native grid into a different layout.
+                for key in ["name", "description", "value", "help", "placeholder", "controlValue",
+                    "documentText", "selectedText", "url", "fullDescription", "valueDescription", "rangeDescription"]
+                {
+                    if let Some(value) = node.field(key).and_then(Value::as_str) {
+                        if value.len() > 1280 || value.contains(['\r', '\n']) { return false; }
+                        size += value.chars().take(321).count();
                     }
                 }
-                size += atom.actions.len() * 24 + atom.states.len() * 12 + 12;
+                let states = ["selected", "focused", "editable", "busy", "invalid", "readOnly", "modal"]
+                    .iter().filter(|key| node.field(key) == Some(&Value::Bool(true))).count();
+                size += items(node.field("actions")).len().min(14) * 24 + states * 12 + 12;
             }
             if size > 320 {
                 return false;
@@ -877,7 +892,7 @@ fn columns(
         .iter()
         .filter_map(|column| {
             let reference = source.projection.by_reference(&column.reference)?.id;
-            source.atom(reference)?;
+            source.projected(reference)?;
             let index = usize::try_from(column.column.checked_sub(1)?).ok()?;
             let cell_refs = column
                 .targets
@@ -1098,8 +1113,7 @@ fn table(
         return Err("cell extents exceed the reported logical table size");
     }
     let selected: HashSet<_> = planned.iter().copied().collect();
-    let atom = source.atom(reference).ok_or(IDENTITY)?;
-    let partial = atom.coverage.partial()
+    let partial = source.projected(reference).ok_or(IDENTITY)?.partial_children()
         || spatial && children.len() > selected.len() + 1
         || rows.len() < row_refs.len()
         || rows.iter().any(|row| row.partial)
@@ -1153,33 +1167,51 @@ fn table(
         detail_fields: Vec::new(),
         outline_level_runs: Vec::new(),
     };
-    presentation::share_prefixes(&mut plan, source);
-    presentation::select_outline_layout(&mut plan, source.atoms);
+    presentation::columns(&mut plan, source);
+    presentation::select_outline_layout(&mut plan, source);
     if plan.layout == "table" {
-        presentation::defer_matching_row_extents(&mut plan, source.atoms);
+        presentation::defer_matching_row_extents(&mut plan, source);
     }
     Ok(plan)
 }
 
-pub(crate) fn prepare(
-    interface: &GeometricPlan,
-    projection: &Projection,
-    atoms: &AtomPlan,
-    native: &FactSnapshot,
-    geometry: &Geometry,
-) -> Result<CollectionDocument> {
+/// Native membership and exact detail destinations are fixed before any
+/// display record exists. Keep the source indices for prefix and exception
+/// checks, then release them together.
+pub(crate) struct CollectionSelection<'a> {
+    document: CollectionDocument,
+    source: Option<Source<'a>>,
+}
+
+impl CollectionSelection<'_> {
+    pub(crate) fn finish(mut self, atoms: &AtomPlan, geometry: &Geometry) -> Result<CollectionDocument> {
+        if let Some(source) = &self.source {
+            for plan in self.document.tables.values_mut() {
+                presentation::share_prefixes(plan, atoms);
+                representation::select_row_representatives(plan, atoms, source, geometry);
+            }
+        }
+        validate(&self.document)?;
+        Ok(self.document)
+    }
+}
+
+pub(crate) fn select<'a>(
+    interface: &'a GeometricPlan, projection: &'a Projection, demand: &mut crate::content::DisplayDemand,
+    native: &'a FactSnapshot, geometry: &Geometry,
+) -> CollectionSelection<'a> {
     let mut document = CollectionDocument::default();
     let structured: HashSet<_> = interface.geometric_patterns.iter()
         .filter(|plan| matches!(plan.kind, "grid" | "cards" | "logical-cells"))
         .map(|plan| plan.owner_ref).collect();
     let targets: Vec<_> = interface.target_refs.iter().copied().filter(|id| {
         projection.node(*id).is_some_and(|node| matches!(role(node), "table" | "outline" | "grid"))
-            && !structured.contains(id) && atoms.atoms.contains_key(id)
+            && !structured.contains(id) && demand.full(*id)
     }).collect();
     if targets.is_empty() && !interface.geometric_patterns.iter().any(|p| p.kind == "logical-cells") {
-        return Ok(document);
+        return CollectionSelection { document, source: None };
     }
-    let source = Source::new(interface, projection, atoms, native);
+    let source = Source::new(interface, projection, demand, native);
     for pattern in interface.geometric_patterns.iter().filter(|p| p.kind == "logical-cells") {
         if let Some(block) = interface.block(pattern.owner).into_iter()
             .flat_map(|block| &block.children).filter_map(|&id| interface.block(id))
@@ -1221,8 +1253,8 @@ pub(crate) fn prepare(
         match viewport::prepare(&source, reference, geometry)
             .map_or_else(|| table(&source, reference, &outlines, &grids, geometry), Ok)
         {
-            Ok(mut plan) => {
-                representation::select_row_representatives(&mut plan, &source, geometry);
+            Ok(plan) => {
+                demand.collection_details.extend(plan.detail_fields.iter().map(|field| (field.reference, field.key)));
                 if let Some(group) = bands::sort_headers(&source, &plan, geometry) {
                     document.column_header_groups.insert(group);
                 }
@@ -1234,8 +1266,8 @@ pub(crate) fn prepare(
                 .push(CollectionRejection { reference, reason }),
         }
     }
-    validate(&document)?;
-    Ok(document)
+    projection.work.count(projection.root, "collection_detail_fields", demand.collection_details.len());
+    CollectionSelection { document, source: Some(source) }
 }
 
 fn column_refs(plan: &TablePlan, index: usize, single_span: bool) -> Vec<NodeId> {
@@ -1247,10 +1279,7 @@ fn column_refs(plan: &TablePlan, index: usize, single_span: bool) -> Vec<NodeId>
         .collect()
 }
 
-fn validate_prefix(prefix: Option<&CollectionPrefixPlan>, references: &[NodeId]) -> Result<()> {
-    let Some(prefix) = prefix else {
-        return Ok(());
-    };
+fn validate_prefix(prefix: &CollectionPrefixPlan, references: &[NodeId]) -> Result<()> {
     if prefix.member_refs != references
         || !prefix
             .members
@@ -1379,7 +1408,7 @@ fn validate(document: &CollectionDocument) -> Result<()> {
             return Err(DETAIL);
         }
         for field in &plan.detail_fields {
-            let key = field.slot.key.as_str();
+            let key = field.key;
             if !seen_details.insert((field.reference, key))
                 || !member_set.contains(&field.reference)
                 || record_extents && key != "rowRange"
@@ -1387,12 +1416,6 @@ fn validate(document: &CollectionDocument) -> Result<()> {
                     key,
                     "index" | "disclosureLevel" | "rowRange" | "columnRange"
                 )
-                || field.slot.facts.is_empty()
-                || field.slot.facts.iter().any(|fact| {
-                    fact.key.source != field.reference
-                        || fact.key.attribute != key
-                        || !presentation::typed_equal(&fact.value, &field.slot.value)
-                })
             {
                 return Err(DETAIL);
             }
@@ -1435,16 +1458,13 @@ fn validate(document: &CollectionDocument) -> Result<()> {
         {
             return Err(CollectionError("A table lacks its captured heading sources"));
         }
-        validate_prefix(
-            plan.row_prefix.as_ref(),
-            &plan
-                .rows
-                .iter()
-                .map(|row| row.reference)
-                .collect::<Vec<_>>(),
-        )?;
+        if let Some(prefix) = &plan.row_prefix {
+            validate_prefix(prefix, &plan.rows.iter().map(|row| row.reference).collect::<Vec<_>>())?;
+        }
         for (&index, prefix) in plan.column_indices.iter().zip(&plan.column_prefixes) {
-            validate_prefix(prefix.as_ref(), &column_refs(plan, index, false))?;
+            if let Some(prefix) = prefix {
+                validate_prefix(prefix, &column_refs(plan, index, false))?;
+            }
         }
         for column in &plan.columns {
             if column_refs(plan, column.index, true) != column.cell_refs

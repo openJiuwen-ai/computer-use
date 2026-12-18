@@ -222,6 +222,8 @@ pub(crate) fn collect_values(raw: &Value, semantic: bool, trace: bool) -> Result
         "macos" => "macos.ax",
         "windows" => "windows.uia",
         "linux" => "linux.atspi",
+        "android" => "android.accessibility",
+        "ios" => "ios.xcui",
         _ => unreachable!("platform admitted by WireValues"),
     };
     let raw_nodes = array(required(raw, "nodes")?)?;
@@ -279,7 +281,8 @@ pub(crate) fn collect_values(raw: &Value, semantic: bool, trace: bool) -> Result
         let mut requested = Vec::new();
         let mut ordinals = trace.then(Vec::new);
         let mut action_catalogue = map([
-            ("state", text("unavailable")), ("items", Value::Seq(Vec::new())),
+            ("state", text(if matches!(platform, "android" | "ios") { "not_read" } else { "unavailable" })),
+            ("items", Value::Seq(Vec::new())),
             ("detail", text("Action catalogue was not read")),
         ]);
         for (index, raw_property) in array(raw_properties)?.iter().enumerate() {
@@ -309,7 +312,7 @@ pub(crate) fn collect_values(raw: &Value, semantic: bool, trace: bool) -> Result
                 action_catalogue = actions(value.clone(), &property.read, details)?;
             } else {
                 let provider = match key {
-                    Value::Text(name) => name.clone(),
+                    Value::Text(name) => name.as_str().to_owned(),
                     Value::Int(number) => number.to_string(),
                     Value::BigInt(number) => number.clone(),
                     _ => return Err(FactsError::Invalid("invalid property key")),
@@ -397,6 +400,9 @@ pub(crate) fn collect_values(raw: &Value, semantic: bool, trace: bool) -> Result
     }
     if let Some(token) = details.get("change_token") {
         set(&mut facts, "changeToken", token.clone());
+    }
+    if let Some(profile) = details.get("mobile_snapshot") {
+        set(&mut facts, "mobileSnapshot", profile.clone());
     }
     Ok(Query { facts, interval, kinds, properties, provider_ordinals, has_semantic_urls: wire.has_semantic_urls })
 }

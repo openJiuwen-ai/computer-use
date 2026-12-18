@@ -1,6 +1,29 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 #[test]
+fn sharing_empty_descriptions_is_independent_of_preview_aliases() {
+    for refs in [["0", "1", "2"], ["9999", "10000", "220000"]] {
+        let children = refs[1..].iter().map(|id| node(id, "button", vec![], &[
+            ("name", value("Go")), ("valueDescription", value("")),
+        ])).collect();
+        let root = node(refs[0], "window", children, &[]);
+        let evidence = CompressionEvidence {
+            complete_descriptions: [NodeId(1), NodeId(2)].into_iter().map(|source| FactKey {
+                source, attribute: "valueDescription".to_owned(),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut projection = Projection::prepare(root, &aliases(&refs), ProjectionOptions {
+            compact: true, public_api: true, ..Default::default()
+        }).unwrap();
+        projection.share_empty_descriptions(&evidence).unwrap();
+        let scope = projection.node(NodeId(0)).unwrap();
+        assert_eq!(scope.shared_descriptions.len(), 1, "{refs:?}");
+        assert_eq!(scope.shared_descriptions[0].facts.len(), 2);
+    }
+}
+
+#[test]
 fn owned_multiline_value_preserves_a_published_caption_and_its_source() {
     let body = value("{\"editor.tabSize\":2}\n");
     let references = aliases(&["0", "1", "2"]);
@@ -78,7 +101,8 @@ fn derived_button_caption(values: &[&str], boundary: &str) -> (Projection, Compr
     let aliases = (0..=values.len()).map(|index| (index.to_string(), NodeId(index))).collect();
     let mut projection = Projection::prepare(node("0", "group", children, &fields), &aliases, options).unwrap();
     if boundary == "targeted" {
-        projection.targets.push(("1".into(), vec!["0".into()]));
+        projection.sources.labels.by_target.insert(NodeId(0), vec![NodeId(1)]);
+        projection.sources.labels.by_label.insert(NodeId(1), vec![NodeId(0)]);
     }
     projection.adopt(NodeId(0), &parts, "name", " ", true).unwrap();
     (projection, evidence)

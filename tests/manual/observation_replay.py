@@ -187,7 +187,7 @@ class WindowReplay:
         Path(record).write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
 
 
-async def replay(frames, *, facts=False, capabilities=(), timings=False):
+async def replay(frames, *, facts=False, capabilities=(), timings=False, history_budget=None):
     """Run the normal worker and apply the reference client's text history policy in order."""
     from computer_use_mcp.session import ExecutionSession
     from openjiuwen.core.foundation.llm import ToolMessage
@@ -196,6 +196,10 @@ async def replay(frames, *, facts=False, capabilities=(), timings=False):
 
     if isinstance(capabilities, str):
         raise TypeError("Expected a sequence of driver capability names")
+    if history_budget is not None and (type(history_budget) is not int or history_budget < 0):
+        raise ValueError("Expected a nonnegative history character budget")
+    history_options = {"budget": history_budget} if history_budget is not None else {}
+    positions = {}
     features = list(capabilities)
     if any(type(name) is not str or not name for name in features):
         raise ValueError("Expected nonempty driver capability names")
@@ -226,9 +230,18 @@ async def replay(frames, *, facts=False, capabilities=(), timings=False):
                 remember_observations(message, reply)
                 messages.append(message)
                 compact_observations(messages)
-                trim_tool_text(messages)
+                trim_tool_text(messages, **history_options)
                 if timings:
                     row["timings_ns"].update(execute=elapsed, history=perf_counter_ns() - started)
+                # Opaque IDs are execution-local. Report their stable frame and
+                # block positions so independent replay runs remain comparable.
+                row["context"] = []
+                for item in metadata.get("observationContext", ()):
+                    row["context"].append({
+                        "index": item["index"], "mode": item["mode"],
+                        "requires": [positions.get(key) for key in item["requires"]],
+                    })
+                    positions[item["id"]] = [index, item["index"]]
                 row.update(
                     blocks=blocks,
                     observed=metadata.get("observationBlocks", []),
@@ -247,12 +260,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--facts", action="store_true", help="Include per-object provider and delivery evidence")
     parser.add_argument("--timings", action="store_true", help="Measure nested worker stages, execution and history in ns")
+    parser.add_argument("--history-budget", type=int, help="Test a specific reference-client character budget")
     parser.add_argument(
         "--capability", action="append", default=[], metavar="NAME",
         help="Repeat for the features advertised by the sampled driver. Default assumes no capabilities.",
     )
     args = parser.parse_args()
-    rows = asyncio.run(replay(args.frames, facts=args.facts, capabilities=args.capability, timings=args.timings))
+    rows = asyncio.run(replay(
+        args.frames, facts=args.facts, capabilities=args.capability, timings=args.timings,
+        history_budget=args.history_budget,
+    ))
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(rows, output, ensure_ascii=False, indent=2)
         output.write("\n")

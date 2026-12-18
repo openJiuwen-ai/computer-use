@@ -27,6 +27,7 @@ pub(crate) struct Anchor {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Alignment {
+    pub(crate) row_visits: usize,
     pub(crate) rows: Vec<RowBand>,
     pub(crate) anchors: Vec<Anchor>,
     pub(crate) scale: f64,
@@ -136,6 +137,9 @@ fn x_key(x: f64) -> u64 {
 }
 
 struct OpenRow<'a> {
+    // Coincident singletons have identical distances to any next item. They
+    // can veto a unique assignment, but none can win against its twin.
+    tied: bool,
     extent: RowExtent,
     horizontal: BTreeMap<u64, &'a LayoutItem>,
     centers: Vec<f64>,
@@ -143,7 +147,7 @@ struct OpenRow<'a> {
 
 impl<'a> OpenRow<'a> {
     fn new(item: &'a LayoutItem) -> Self {
-        Self { extent: RowExtent::new(&item.bounds),
+        Self { tied: false, extent: RowExtent::new(&item.bounds),
             horizontal: BTreeMap::from([(x_key(item.bounds.x), item)]), centers: vec![item.bounds.center().1] }
     }
 
@@ -166,7 +170,7 @@ impl<'a> OpenRow<'a> {
     }
 }
 
-fn rows(items: &[LayoutItem]) -> Vec<RowBand> {
+fn rows(items: &[LayoutItem], visits: &mut usize) -> Vec<RowBand> {
     let mut ordered: Vec<_> = items.iter().collect();
     ordered.sort_by(|a, b| {
         cmp(a.bounds.center().1, b.bounds.center().1)
@@ -187,18 +191,22 @@ fn rows(items: &[LayoutItem]) -> Vec<RowBand> {
 
     let mut groups = Vec::<OpenRow<'_>>::new();
     let mut active = Vec::<(usize, f64)>::new();
+    let mut singletons = HashMap::<[u64; 4], usize>::new();
+    let mut separate = Vec::new();
     for (item, min_top) in ordered.into_iter().zip(suffix_top) {
         // Compatibility requires a common vertical intersection. Retire
         // a band only if none of the remaining rectangles can meet it.
         active.retain(|&(_, bottom)| bottom > min_top);
         let mut selected = None;
         for (index, &(group_id, _)) in active.iter().enumerate() {
+            *visits += 1;
             let Some(bucket) = groups[group_id].distance(item) else {
                 continue;
             };
+            let winner = (!groups[group_id].tied).then_some(index);
             match selected {
-                None => selected = Some((bucket, Some(index))),
-                Some((best, _)) if bucket < best => selected = Some((bucket, Some(index))),
+                None => selected = Some((bucket, winner)),
+                Some((best, _)) if bucket < best => selected = Some((bucket, winner)),
                 Some((best, _)) if bucket == best => selected = Some((best, None)),
                 _ => {}
             }
@@ -208,6 +216,16 @@ fn rows(items: &[LayoutItem]) -> Vec<RowBand> {
             groups[*group_id].insert(item);
             *bottom = bottom.min(item.bounds.bottom());
         } else {
+            let bounds = &item.bounds;
+            let key = [bounds.x, bounds.y, bounds.width, bounds.height].map(x_key);
+            if let Some(group) = singletons.get(&key).map(|&i| &mut groups[i]) {
+                if group.horizontal.len() == 1 {
+                    group.tied = true;
+                    separate.push(RowBand { members: vec![item.key], bounds: bounds.clone() });
+                    continue;
+                }
+            }
+            singletons.insert(key, groups.len());
             active.push((groups.len(), item.bounds.bottom()));
             groups.push(OpenRow::new(item));
         }
@@ -219,6 +237,7 @@ fn rows(items: &[LayoutItem]) -> Vec<RowBand> {
             bounds: union(group.horizontal.values().map(|item| Some(item.bounds.clone()))).unwrap(),
         })
         .collect();
+    result.extend(separate);
     result.sort_by(|a, b| {
         cmp(a.bounds.center().1, b.bounds.center().1)
             .then_with(|| cmp(a.bounds.y, b.bounds.y))
@@ -279,18 +298,7 @@ fn unambiguous_members<'a>(
         .collect();
     candidates
         .sort_by(|a, b| cmp(a.bounds.y, b.bounds.y).then_with(|| a.key.cmp(&b.key)));
-    let mut active = Vec::<&LayoutItem>::new();
-    let mut conflicting = HashSet::new();
-    for item in &candidates {
-        active.retain(|previous| previous.bounds.bottom() > item.bounds.y);
-        for previous in &active {
-            let overlap = previous.bounds.bottom().min(item.bounds.bottom()) - item.bounds.y;
-            if overlap > 0.25 * previous.bounds.height.min(item.bounds.height) {
-                conflicting.extend([previous.key, item.key]);
-            }
-        }
-        active.push(item);
-    }
+    let conflicting = vertical_conflicts(&candidates);
     candidates.retain(|item| !conflicting.contains(&item.key));
     candidates.sort_by(|a, b| {
         row_of[&a.key]
@@ -299,6 +307,101 @@ fn unambiguous_members<'a>(
             .then_with(|| a.key.cmp(&b.key))
     });
     candidates
+}
+
+/// For a pair ordered by top, overlap must exceed either quarter height.
+/// Preserve the original subtraction order even at fractional thresholds:
+/// bottom - top > q and bottom > top + q can differ after rounding.
+fn vertical_conflicts(items: &[&LayoutItem]) -> HashSet<BlockId> {
+    let mut conflicts = HashSet::new();
+    if items.len() < 2 { return conflicts; }
+    // A positive declared height can still round to zero in this coordinate
+    // space. Such a box has zero measured overlap with every other box.
+    let measurable = |item: &&LayoutItem| item.bounds.bottom() > item.bounds.y;
+    let mut later = items.iter().copied().enumerate().filter(|(_, item)| measurable(item)).peekable();
+    let mut pending = Vec::<&LayoutItem>::new();
+    let mut bottom = f64::NEG_INFINITY;
+    for (i, item) in items.iter().copied().enumerate().filter(|(_, item)| measurable(item)) {
+        let b = &item.bounds;
+        let quarter = b.height * 0.25;
+        // An earlier item's own threshold covers a consecutive range of
+        // later tops. Each covered item is consumed once across all ranges.
+        if later.peek().is_some_and(|(j, _)| *j == i) { later.next(); }
+        while let Some(&(_, other)) = later.peek() {
+            if b.bottom() - other.bounds.y <= quarter { break; }
+            conflicts.extend([item.key, other.key]);
+            later.next();
+        }
+        // Test the current threshold against all earlier bottoms. Unmarked
+        // earlier items have increasing bottoms: a containing item would
+        // already have marked this one. Each pending item is popped once.
+        if bottom - b.y > quarter {
+            conflicts.insert(item.key);
+            while pending.last().is_some_and(|prev| prev.bounds.bottom() - b.y > quarter) {
+                conflicts.insert(pending.pop().expect("pending item").key);
+            }
+        }
+        if !conflicts.contains(&item.key) { pending.push(item); }
+        bottom = bottom.max(b.bottom());
+    }
+    conflicts
+}
+
+#[test]
+fn overlap_threshold_keeps_both_endpoints_at_fractional_boundaries() {
+    fn check(pairs: &[(f64, f64)]) {
+        let mut items: Vec<_> = pairs.iter().enumerate().map(|(i, &(y, height))| LayoutItem {
+            key: BlockId(i), bounds: Box { space: "s".into(), x: 0., y, width: 1., height },
+        }).collect();
+        items.sort_by(|a, b| cmp(a.bounds.y, b.bounds.y));
+        let actual = vertical_conflicts(&items.iter().collect::<Vec<_>>());
+        let mut expected = HashSet::new();
+        for (i, a) in items.iter().enumerate() {
+            for b in &items[i + 1..] {
+                if a.bounds.bottom().min(b.bounds.bottom()) - b.bounds.y > 0.25 * a.bounds.height.min(b.bounds.height) {
+                    expected.extend([a.key, b.key]);
+                }
+            }
+        }
+        assert_eq!(actual, expected, "{pairs:?}");
+    }
+    check(&[(0.1, 0.2), (0.2775, 0.09)]);
+    for y in [-1e15, -17.3, -0.1, 0., 0.1, 15.4, 1e15] {
+        for h in [0.01_f64, 0.2, 0.69, 3.33, 15., 1e6] {
+            for k in [0.09, 0.2, 1.1, 3.33, 5., 1e5] {
+                let end = y + h;
+                let next = end - h.min(k) * 0.25;
+                check(&[(y, h), (next, k)]);
+                check(&[(y, h), (y - h, h), (next, k), (end, k), (next - k, k), (end + k, h)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn overlap_extrema_agree_with_all_pairs_including_containment_and_equal_edges() {
+    for start in [-256., 0., 1.25, 1024.] {
+        for n in 1..=32 {
+            let items: Vec<_> = (0..64).map(|i| LayoutItem {
+                key: BlockId(i),
+                bounds: Box {
+                    space: "s".into(), x: 0., y: start + i as f64 * 3., width: 10.,
+                    height: ((i * 13 + n) % n + 1) as f64,
+                },
+            }).collect();
+            let actual = vertical_conflicts(&items.iter().collect::<Vec<_>>());
+            let mut expected = HashSet::new();
+            for (i, first) in items.iter().enumerate() {
+                for second in &items[i + 1..] {
+                    let (a, b) = (&first.bounds, &second.bounds);
+                    if a.bottom().min(b.bottom()) - b.y > 0.25 * a.height.min(b.height) {
+                        expected.extend([first.key, second.key]);
+                    }
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+    }
 }
 
 fn corridor(
@@ -397,6 +500,7 @@ pub(crate) fn analyze(items: &[LayoutItem]) -> Option<Alignment> {
             })
             .collect();
         return Some(Alignment {
+            row_visits: 0,
             rows,
             anchors: Vec::new(),
             scale: items[0].bounds.height,
@@ -404,16 +508,34 @@ pub(crate) fn analyze(items: &[LayoutItem]) -> Option<Alignment> {
         });
     }
     let scale = median(items.iter().map(|item| item.bounds.height));
-    let rows = rows(items);
+    let mut row_visits = 0;
+    let rows = rows(items, &mut row_visits);
     let by_key: HashMap<_, _> = items.iter().map(|item| (item.key, item)).collect();
     let ordered = rows
         .iter()
         .flat_map(|row| row.members.iter().map(|id| by_key[id].clone()))
         .collect();
     Some(Alignment {
+        row_visits,
         anchors: anchors(items, &rows, scale),
         scale,
         rows,
         items: ordered,
     })
+}
+
+#[test]
+fn coincident_rows_next_to_an_independent_band_do_not_form_all_pairs() {
+    let mut items: Vec<_> = (0..1024).map(|i| LayoutItem {
+        key: BlockId(i),
+        bounds: Box { space: "s".into(), x: 0., y: 0., width: 20., height: 20. },
+    }).collect();
+    let mut side = items[0].clone();
+    side.key = BlockId(1024);
+    side.bounds.x = 60.;
+    items.push(side);
+    let alignment = analyze(&items).unwrap();
+    assert_eq!(alignment.rows.len(), items.len());
+    assert!(alignment.rows.iter().all(|r| r.members.len() == 1));
+    assert!(alignment.row_visits <= items.len() * 2, "visits {}", alignment.row_visits);
 }

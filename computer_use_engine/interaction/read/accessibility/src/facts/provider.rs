@@ -1,8 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! UIA and AT-SPI declarations for the shared capture builder.
+//! Provider declarations for the shared capture builder.
 
 mod linux;
+pub(super) mod mobile;
 mod windows;
 
 use super::{any, integer, is_bool, is_text, macos, map, nonnegative, number, path, set, text, Builder, Value};
@@ -52,6 +53,8 @@ fn rules(backend: &str) -> &'static Provider {
     match backend {
         "windows" => &WINDOWS,
         "linux" => &LINUX,
+        "android" => &mobile::ANDROID,
+        "ios" => &mobile::IOS,
         _ => unreachable!("portable provider"),
     }
 }
@@ -71,6 +74,8 @@ fn role(backend: &str, raw: &str) -> String {
     if backend == "windows" {
         let name = raw.strip_prefix("ControlType.").unwrap_or(raw);
         macos::lookup(WINDOWS.roles, name).map_or_else(|| macos::standard_role(name), str::to_owned)
+    } else if matches!(backend, "android" | "ios") {
+        macos::lookup(rules(backend).roles, raw).unwrap_or("unknown").to_owned()
     } else {
         macos::lookup(LINUX.roles, &raw.to_lowercase()).unwrap_or("unknown").to_owned()
     }
@@ -92,7 +97,7 @@ fn role_fields(node: &mut Builder<'_>, provider: &Provider) {
                 ("linux", "file chooser") => "file_chooser",
                 ("linux", "font chooser") => "font_chooser",
                 ("linux", "color chooser") => "color_chooser",
-                ("linux", "password text") => {
+                ("linux", "password text") | ("ios", "secureTextField") => {
                     node.put(provider.role, &["states", "protected"], Value::Bool(true), is_bool);
                     "password"
                 }
@@ -146,9 +151,14 @@ fn item_status_disagrees(node: &Builder<'_>, value: &Value) -> bool {
 pub(super) fn fields(node: &mut Builder<'_>) {
     let provider = rules(node.backend);
     role_fields(node, provider);
+    let extra_protection = node.mobile.is_some() && mobile::additional_protection(node);
+    if extra_protection {
+        let name = if node.backend == "android" { "isPassword" } else { "elementType" };
+        node.put(name, &["states", "protected"], Value::Bool(true), is_bool);
+    }
     let requested = node.row.get("requestedFields").and_then(Value::as_seq).unwrap_or_default();
     for name in requested.iter().filter_map(Value::as_str) {
-        if node.has_method(name) || provider.discarded.contains(&name) {
+        if node.has_method(name) || provider.discarded.contains(&name) || extra_protection && name == "isPassword" {
             continue;
         }
         if name == provider.role {
@@ -156,6 +166,13 @@ pub(super) fn fields(node: &mut Builder<'_>) {
             continue;
         }
         let value = node.values.get(name);
+        if node.backend == "android" && name == "contentDescription"
+            && value.and_then(Value::as_str).is_none_or(str::is_empty)
+            && node.values.get("text").and_then(Value::as_str).is_some()
+        {
+            node.paths.insert(name.to_owned(), path(&["name"]));
+            continue;
+        }
         if let Some(field) = macos::lookup(provider.text, name) {
             put_field(node, name, &[field], value, is_text);
         } else if let Some(field) = macos::lookup(provider.states, name) {
@@ -241,12 +258,21 @@ pub(crate) fn reference_scope(value: &Value) -> bool {
 }
 
 fn special(node: &mut Builder<'_>, name: &str, value: &Value) -> bool {
+    if matches!(node.backend, "android" | "ios") {
+        return mobile::field(node, name, value);
+    }
     match name {
         "UIA.ReferenceScopeEvidence" if node.backend == "windows" && reference_scope(value)
             && node.row.get("fieldStatus").and_then(|status| status.get(name)).is_none() =>
             node.supplement(name, value, Some("observation_scope"), false),
         "Value.Value" => {
             let keys = ["control_value", "value"];
+            // A reported null still identifies the requested field. Preserve
+            // its status on that field even though there is no scalar to put.
+            if matches!(value, Value::Null) {
+                node.put(name, &keys, Value::Null, any);
+                return true;
+            }
             if let Some(extra) = node.extra(value, &path(&keys)) {
                 if extra.scalar() {
                     let typed = extra.typed_diagnostic_value();
@@ -495,6 +521,7 @@ pub(super) fn actions(node: &mut Builder<'_>) {
     match node.backend {
         "windows" => windows_actions(node),
         "linux" => linux_actions(node),
+        "android" | "ios" => (),
         _ => unreachable!("portable provider"),
     }
 }

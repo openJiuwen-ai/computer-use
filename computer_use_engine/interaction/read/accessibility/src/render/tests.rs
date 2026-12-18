@@ -41,7 +41,7 @@ fn incremental_viewport_notes_follow_their_rendered_root_and_keep_other_suffixes
     };
 
     let mut snapshot = RenderedSnapshot::default();
-    let context = Value::Seq(vec![Value::Seq(vec![Value::Text("0".to_owned()), Value::Text("related".to_owned())])]);
+    let context = Value::Seq(vec![Value::Seq(vec![Value::text("0".to_owned()), Value::text("related".to_owned())])]);
     fallback::append_scoped(&mut snapshot.parts, RenderedSection {
         text: format!("1 scroll area\n{}", note.text()),
         viewport_root: Some(("1".to_owned(), 0)),
@@ -130,7 +130,7 @@ fn preserves_full_and_incremental_rendering_boundaries() {
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../tests/native/accessibility/render.rs"));
 
 fn v(value: &str) -> Value {
-    Value::Text(value.to_owned())
+    Value::text(value.to_owned())
 }
 
 fn map(items: &[(&str, Value)]) -> Value {
@@ -358,12 +358,12 @@ fn geometric_row_preserves_independent_target_and_region_context() {
     )
     .unwrap();
     let geometry = HashMap::new();
-    let evidence = atoms.layout_evidence();
+    let evidence = crate::geometric::layout_inputs(&projection);
     let context = GeometricContext {
         projection: &projection,
         geometry: &geometry,
         facts: None,
-        atoms: Some(&evidence),
+        shapes: Some(&evidence),
     };
     let mut plan = GeometricPlan::seed(&context, true).unwrap();
     let toolbar = plan.source_block(NodeId(1)).unwrap();
@@ -421,7 +421,7 @@ fn geometric_writer_compacts_offscreen_indexed_leaves_with_no_other_payload() {
     let projection = Projection::prepare(root, &ids, Default::default()).unwrap();
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, captured_details: true, ..Default::default() }).unwrap();
     let geometry = Default::default();
-    let plan = GeometricPlan::seed(&GeometricContext { projection: &projection, geometry: &geometry, facts: None, atoms: None }, true).unwrap().freeze().unwrap();
+    let plan = GeometricPlan::seed(&GeometricContext { projection: &projection, geometry: &geometry, facts: None, shapes: None }, true).unwrap().freeze().unwrap();
     let outside = (2..=10).map(NodeId).collect();
     let mut options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
     options.outside_viewport = Some(&outside);
@@ -459,7 +459,7 @@ fn geometric_writer_shares_unavailable_actions_without_changing_individual_facts
     let atoms = plan_atoms(&projection, &AtomOptions { compact: true, ..Default::default() }).unwrap();
     let geometry = Default::default();
     let plan = GeometricPlan::seed(&GeometricContext {
-        projection: &projection, geometry: &geometry, facts: None, atoms: None,
+        projection: &projection, geometry: &geometry, facts: None, shapes: None,
     }, true).unwrap().freeze().unwrap();
     let options = WriterOptions::from_plans(&plan, &atoms, None, None, None, None).unwrap();
     let section = render_geometric(&plan, &projection, &atoms, &options, &mut Default::default()).unwrap().section;
@@ -479,7 +479,7 @@ fn atom_finalization_uses_complete_captions_for_same_url_peers() {
     use super::super::facts::FactSnapshot;
     use super::super::numbering::NodeId;
     use super::super::projection::{CompressionEvidence, FactKey, Projection, ProjectionOptions};
-    use super::atoms::{finalize_atoms, plan_atoms, AtomFinalizeOptions, AtomOptions};
+    use super::atoms::{finalize_atoms, AtomFinalizeOptions, AtomOptions};
 
     let url = "https://example.test/destination";
     let link = |reference| {
@@ -570,14 +570,6 @@ fn atom_finalization_uses_complete_captions_for_same_url_peers() {
                 ])]),
             ));
         }
-        let mut atoms = plan_atoms(
-            &projection,
-            &AtomOptions {
-                compact: true,
-                ..AtomOptions::default()
-            },
-        )
-        .unwrap();
         let options = AtomFinalizeOptions {
             compact: true,
             snapshot: Some(&snapshot),
@@ -586,6 +578,10 @@ fn atom_finalization_uses_complete_captions_for_same_url_peers() {
             tokens: &tokens,
             ..AtomFinalizeOptions::default()
         };
+        let config = AtomOptions { compact: true, ..Default::default() };
+        let mut budget = Default::default();
+        let fields = super::atoms::select_fields(&projection, &config, Default::default(), &options, &mut budget).unwrap();
+        let mut atoms = super::atoms::selected_atoms(&projection, &config, fields, &mut budget).unwrap();
         finalize_atoms(&mut atoms, &projection, &options).unwrap();
         for id in [NodeId(1), NodeId(2)] {
             assert_eq!(atoms.atoms[&id].slots.iter().any(|slot| slot.key == "url"), conflicting);
@@ -594,7 +590,10 @@ fn atom_finalization_uses_complete_captions_for_same_url_peers() {
             assert!(atoms.deferred_native_urls.is_empty());
         } else {
             assert_eq!(atoms.deferred_native_urls.len(), 2);
-            assert_eq!(atoms.deferred_native_url_peers.len(), 1);
+            // URL, path and scope remain accountable. Peer evidence belongs
+            // only to an explicitly traced view and must not repeat the text.
+            assert!(atoms.deferred_native_url_peers.is_empty());
+            assert!(atoms.deferred_native_urls.iter().all(|item| item.get("caption").is_none()));
         }
     }
 }
@@ -834,7 +833,7 @@ fn visual_grid_shares_prefix_and_unavailable_actions_but_keeps_individual_facts(
             projection: &p,
             geometry: &g,
             facts: None,
-            atoms: None,
+            shapes: None,
         },
         true,
     )

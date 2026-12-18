@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::facts::FactSnapshot;
+use crate::value::{positions, TextValue};
 
 pub(crate) type SlotKey = (NodeId, String);
 
@@ -16,7 +17,7 @@ pub(crate) struct TextSliceField {
     pub native_path: Vec<&'static str>,
     pub scope: NodeId,
     pub capture: [String; 3],
-    pub value: String,
+    pub value: TextValue,
     bare: bool,
     input: bool,
     multiline: bool,
@@ -63,7 +64,7 @@ impl TextSlicePlan {
     }
 
     pub(crate) fn destination(&self) -> Value {
-        let text = |value: &str| Value::Text(value.to_owned());
+        let text = |value: &str| Value::text(value.to_owned());
         let path = |field: &TextSliceField| Value::Seq(field.native_path.iter().map(|name| text(name)).collect());
         let fragments = self.fragments.iter().map(|fragment| Value::Map(vec![
             ("start".to_owned(), Value::Int(fragment.start as i64)),
@@ -72,7 +73,7 @@ impl TextSlicePlan {
         ])).collect();
         Value::Map([
             ("ref", text(&self.source.reference)), ("native", text(&self.source.native_token)),
-            ("field", text(&self.source.slot)), ("path", path(&self.source)), ("value", text(&self.source.value)),
+            ("field", text(&self.source.slot)), ("path", path(&self.source)), ("value", Value::Text(self.source.value.clone())),
             ("anchor", text(&self.anchor.reference)), ("anchorNative", text(&self.anchor.native_token)),
             ("anchorField", text(&self.anchor.slot)), ("anchorPath", path(&self.anchor)),
             ("start", Value::Int(self.start_utf16 as i64)), ("end", Value::Int(self.end_utf16 as i64)),
@@ -80,7 +81,7 @@ impl TextSlicePlan {
             ("scope", Value::Seq(self.source.capture.iter().map(|part| text(part)).collect())),
             ("bare", Value::Bool(self.source.bare)),
             ("mode", text(if self.mode == TextSliceMode::Same { "same" } else { "excerpt" })),
-            ("fragments", Value::Seq(fragments)), ("statement", Value::Text(self.statement())),
+            ("fragments", Value::Seq(fragments)), ("statement", Value::text(self.statement())),
         ].into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
     }
 }
@@ -269,7 +270,9 @@ fn capture_fields(
             } else {
                 continue;
             };
-            let Some(value) = value.and_then(Value::as_str).filter(|value| !value.is_empty()) else { continue };
+            let Some(Value::Text(payload)) = value else { continue };
+            let value = payload.as_str();
+            if value.is_empty() { continue; }
             let Some(slot) = atom.slots.iter().find(|slot| slot.key == key) else { continue };
             if key == "name" && atom.slots.iter().any(|slot| slot.key == "placeholder")
                 && native.get("placeholder").and_then(Value::as_str) == Some(value)
@@ -279,6 +282,9 @@ fn capture_fields(
             {
                 document.placeholder_matches.insert(id);
             }
+            if request.excluded_slots.contains(&(id, key.to_owned()))
+                || request.disclosure.is_some_and(|plan| plan.get(id, key).is_some())
+            { continue; }
             // A text input is always literal. Its complete value can still explain
             // the same value on a direct display child. Paragraph boundaries are
             // meaningful here, so never infer a range from rendered lines.
@@ -293,8 +299,7 @@ fn capture_fields(
                 || (input || multiline) && key != "value" || input && source.children.is_empty() && !selected
                 || key == "value" && (source.field("protected") == Some(&Value::Bool(true))
                     || native.get("text").is_some_and(|text| !crate::disclosure::covers_character_count(text, value)))
-                || request.excluded_slots.contains(&(id, key.to_owned()))
-                || request.disclosure.is_some_and(|plan| plan.get(id, key).is_some()) || slot.facts.is_empty()
+                || slot.facts.is_empty()
                 || slot.facts.iter().any(|fact| {
                     fact.key.source != id || fact.key.attribute != key || fact.value.as_str() != Some(value)
                 })
@@ -311,7 +316,7 @@ fn capture_fields(
                 id, reference: atom.reference.clone(), slot: key.to_owned(), native_token: token.clone(),
                 native_path: path.to_vec(), scope: source.scope,
                 capture: [sources.session.to_owned(), sources.capture.to_owned(), scope.reference.clone()],
-                value: value.to_owned(), bare: slot.label.is_none(), input, multiline,
+                value: payload.clone(), bare: slot.label.is_none(), input, multiline,
             });
         }
     }
@@ -362,9 +367,10 @@ fn fragments(value: &str, mut ranges: Vec<(usize, usize)>) -> Vec<SliceFragment>
             merged.push((start, end));
         }
     }
-    let bytes = value.char_indices().map(|(index, _)| index).chain([value.len()]).collect::<Vec<_>>();
+    let endpoints = merged.iter().flat_map(|&(start, end)| [start, end]);
+    let Some(bytes) = positions::locate(value, value.chars().count(), false, endpoints) else { return Vec::new() };
     merged.into_iter().map(|(start, end)| {
-        SliceFragment { start, end, text: value[bytes[start]..bytes[end]].to_owned() }
+        SliceFragment { start, end, text: value[bytes[&start].byte..bytes[&end].byte].to_owned() }
     }).collect()
 }
 
@@ -437,7 +443,35 @@ fn fragment_signature(plan: &TextSlicePlan) -> Vec<String> {
     plan.fragments.iter().map(|fragment| fragment.text.clone()).collect()
 }
 
-fn distinguish(plans: &mut [TextSlicePlan]) -> HashSet<usize> {
+// In lexical order, the common prefix of two values is the minimum
+// adjacent prefix between them. Keep the distinct running minima on each
+// side. This visits every *different* boundary the pairwise rule needed,
+// including a proper prefix and duplicates, with two scans after sorting.
+// Per value the number of positions is bounded by its character count + 1.
+fn difference_positions<'a>(
+    indexes: &mut [usize], text: impl Fn(usize) -> &'a str, mut emit: impl FnMut(usize, usize),
+) -> usize {
+    indexes.sort_unstable_by_key(|&i| text(i));
+    let mut active = Vec::new();
+    let mut checks = 0;
+    for _ in 0..2 {
+        active.clear();
+        for pair in indexes.windows(2) {
+            let (first, second) = (text(pair[0]), text(pair[1]));
+            checks += 1;
+            if first != second {
+                let difference = first.chars().zip(second.chars()).take_while(|(a, b)| a == b).count();
+                while active.last().is_some_and(|&end| end >= difference) { active.pop(); }
+                active.push(difference);
+            }
+            for &at in &active { emit(pair[1], at); }
+        }
+        indexes.reverse();
+    }
+    checks
+}
+
+fn distinguish(plans: &mut [TextSlicePlan], projection: &Projection) -> HashSet<usize> {
     let mut collisions = HashMap::new();
     let mut groups = Vec::new();
     for (index, plan) in plans.iter().enumerate() {
@@ -447,31 +481,24 @@ fn distinguish(plans: &mut [TextSlicePlan]) -> HashSet<usize> {
         }
     }
     let mut rejected = HashSet::new();
-    for indexes in groups {
-        if indexes.iter().map(|index| &plans[*index].source.value).collect::<HashSet<_>>().len() < 2 {
-            continue;
-        }
-        let mut ranges: HashMap<_, Vec<_>> = indexes.iter().map(|&index| {
-            (index, plans[index].fragments.iter().map(|fragment| (fragment.start, fragment.end)).collect())
-        }).collect();
-        for (offset, &left) in indexes.iter().enumerate() {
-            for &right in &indexes[offset + 1..] {
-                let first = &plans[left].source.value;
-                let second = &plans[right].source.value;
-                if first == second {
-                    continue;
-                }
-                let difference = first.chars().zip(second.chars()).take_while(|(left, right)| left == right).count();
-                for index in [left, right] {
-                    let length = plans[index].source.value.chars().count();
-                    ranges.get_mut(&index).unwrap().push(difference_range(difference, length));
-                }
-            }
-        }
+    for mut indexes in groups {
+        if indexes.len() < 2 { continue; }
+        projection.work.maximum(projection.root, "slice_collision_max", indexes.len());
+        let mut ranges = HashMap::new();
+        let checks = difference_positions(&mut indexes, |index| plans[index].source.value.as_str(), |index, at| {
+            let (length, parts) = ranges.entry(index).or_insert_with(|| {
+                let plan = &plans[index];
+                let parts: Vec<_> = plan.fragments.iter().map(|part| (part.start, part.end)).collect();
+                (plan.source.value.chars().count(), parts)
+            });
+            parts.push(difference_range(at, *length));
+        });
+        projection.work.count(projection.root, "slice_prefix_checks", checks);
+        if ranges.is_empty() { continue; } // all entries were identical
         let mut signatures = HashMap::new();
         for &index in &indexes {
             let plan = &mut plans[index];
-            plan.fragments = fragments(&plan.source.value, ranges.remove(&index).unwrap());
+            plan.fragments = fragments(&plan.source.value, ranges.remove(&index).unwrap().1);
             signatures.entry(fragment_signature(plan)).or_insert_with(HashSet::new).insert(plan.source.value.clone());
         }
         for index in indexes {
@@ -552,7 +579,7 @@ fn choose(
             current = sources.parents.get(&parent).copied();
         }
     }
-    let rejected = distinguish(&mut selected);
+    let rejected = distinguish(&mut selected, projection);
     for (index, mut plan) in selected.into_iter().enumerate() {
         if rejected.contains(&index) {
             continue;
@@ -595,26 +622,27 @@ fn validate(document: &TextSliceDocument, sources: &Sources<'_>) -> Result<()> {
                 return Err(SharingError("same text reuse requires equal complete values"));
             }
         } else {
-            let raw: Vec<_> = plan.anchor.value.encode_utf16().collect();
-            if plan.start_utf16 >= plan.end_utf16
-                || raw.get(plan.start_utf16..plan.end_utf16).and_then(|range| String::from_utf16(range).ok()).as_deref()
-                    != Some(plan.source.value.as_str())
+            let span = positions::locate(&plan.anchor.value, 0, true, [plan.start_utf16, plan.end_utf16]);
+            if plan.start_utf16 >= plan.end_utf16 || span.is_none_or(|bytes| {
+                plan.anchor.value[bytes[&plan.start_utf16].byte..bytes[&plan.end_utf16].byte] != *plan.source.value
+            })
             {
                 return Err(SharingError("text slice range does not restore the original scalar"));
             }
             let mut previous = None;
-            let bytes = plan.source.value.char_indices().map(|(index, _)| index)
-                .chain([plan.source.value.len()]).collect::<Vec<_>>();
+            let length = plan.source.value.chars().count();
+            let endpoints = plan.fragments.iter().flat_map(|part| [part.start, part.end]);
+            let bytes = positions::locate(&plan.source.value, length, false, endpoints)
+                .ok_or(SharingError("invalid original source spans"))?;
             for fragment in &plan.fragments {
                 if fragment.start >= fragment.end || previous.is_some_and(|end| fragment.start <= end)
-                    || bytes.get(fragment.start).zip(bytes.get(fragment.end))
-                        .is_none_or(|(&start, &end)| plan.source.value[start..end] != fragment.text)
+                    || plan.source.value[bytes[&fragment.start].byte..bytes[&fragment.end].byte] != fragment.text
                 {
                     return Err(SharingError("text excerpts must preserve ordered original source spans"));
                 }
                 previous = Some(fragment.end);
             }
-            if plan.fragments.len() < 2 || plan.fragments[0].start != 0 || previous != Some(bytes.len() - 1) {
+            if plan.fragments.len() < 2 || plan.fragments[0].start != 0 || previous != Some(length) {
                 return Err(SharingError("partial text reuse requires distinct first and last excerpts"));
             }
             visible.entry((anchor.clone(), fragment_signature(plan))).or_default().insert(plan.source.value.as_str());
@@ -638,4 +666,38 @@ pub(crate) fn plan_text_slices(request: TextSliceRequest<'_>) -> Result<TextSlic
     choose(fields, &sources, request.projection, &mut document);
     validate(&document, &sources)?;
     Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(strings: &[&str]) {
+        let mut order: Vec<_> = (0..strings.len()).rev().collect();
+        let mut actual = vec![HashSet::new(); strings.len()];
+        let checks = difference_positions(&mut order, |i| strings[i], |i, at| { actual[i].insert(at); });
+        assert_eq!(checks, 2 * strings.len().saturating_sub(1));
+        for (i, current) in strings.iter().enumerate() {
+            let expected = strings.iter().filter(|&other| current != other).map(|other| {
+                current.chars().zip(other.chars()).take_while(|(a, b)| a == b).count()
+            }).collect::<HashSet<_>>();
+            assert_eq!(actual[i], expected, "{strings:?}");
+        }
+    }
+
+    #[test]
+    fn ordered_prefixes_restore_every_pairwise_difference_without_expanding_pairs() {
+        let values = ["", "空", "空a", "空aa", "空ab", "空🧑", "空🧑‍💻", "é", "e\u{301}", "אב"];
+        for mask in 0..1 << values.len() {
+            let set: Vec<_> = values.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
+                .flat_map(|(_, &text)| [text, text]).collect();
+            check(&set);
+        }
+        let pressure: Vec<_> = (0..1024).map(|i| format!("同一标题🧑{i}")).collect();
+        let mut indexes: Vec<_> = (0..pressure.len()).collect();
+        let mut boundaries = 0;
+        let checks = difference_positions(&mut indexes, |i| &pressure[i], |_, _| boundaries += 1);
+        assert_eq!(checks, 2046);
+        assert!(boundaries <= 8 * pressure.len());
+    }
 }

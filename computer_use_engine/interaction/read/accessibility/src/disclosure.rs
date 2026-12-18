@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use super::{facts::FactSnapshot, numbering::NodeId, projection::Projection, value::Value};
 
 pub(crate) mod coverage;
+use crate::value::positions;
 
 const TEXT_FIELDS: [&str; 5] = ["name", "description", "value", "controlValue", "documentText"];
 const EDITING_PATHS: [&str; 8] = [
@@ -50,7 +51,7 @@ pub(crate) struct CapturedTextField {
     pub(crate) attribute: String,
     pub(crate) native_field: String,
     pub(crate) partial: bool,
-    pub(crate) value: String,
+    pub(crate) value: crate::value::TextValue,
     pub(crate) native_token: String,
     pub(crate) capture: [String; 3],
     pub(crate) required_ranges: Vec<(usize, usize)>,
@@ -108,7 +109,8 @@ fn has_value(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null | Value::Bool(false) | Value::Int(0)) => false,
         Some(Value::Float(value)) => *value != 0.0,
-        Some(Value::Text(value) | Value::BigInt(value)) => !value.is_empty(),
+        Some(Value::Text(value)) => !value.is_empty(),
+        Some(Value::BigInt(value)) => !value.is_empty(),
         Some(Value::Seq(value)) => !value.is_empty(),
         Some(Value::Map(value)) => !value.is_empty(),
         Some(Value::Bytes(value)) => !value.is_empty(),
@@ -176,15 +178,11 @@ fn protected_context(projection: &Projection, reference: NodeId) -> bool {
     false
 }
 
-fn offsets(value: &str) -> Vec<usize> {
-    value.char_indices().map(|(index, _)| index).chain([value.len()]).collect()
-}
-
 fn editing_ranges(
     native: &Value,
     path: &[Value],
     value: &str,
-    offsets: &[usize],
+    chars: usize,
     projected: &super::projection::ProjectionNode,
     record: &Value,
     issues: &[&[Value]],
@@ -214,35 +212,25 @@ fn editing_ranges(
             .then(Vec::new);
     }
     if !content_path(path, text) { return None; }
-    let chars = offsets.len() - 1;
-    let units = match text.get("unit").and_then(Value::as_str) {
-        Some("unicode_codepoint") => None,
-        Some("utf16_code_unit") => {
-            let mut position = 0;
-            let mut boundaries = Vec::with_capacity(chars + 1);
-            boundaries.push(0);
-            for character in value.chars() {
-                position += character.len_utf16();
-                boundaries.push(position);
-            }
-            Some(boundaries)
-        }
+    let utf16 = match text.get("unit").and_then(Value::as_str) {
+        Some("unicode_codepoint") => false,
+        Some("utf16_code_unit") => true,
         _ => return None,
     };
-    let locate = |bound: &Value| {
-        let position = usize::try_from(bound.as_i64()?).ok()?;
-        if let Some(units) = &units { units.binary_search(&position).ok() }
-        else { (position <= chars).then_some(position) }
-    };
+    let spans = selections.iter().chain(caret).map(|span| {
+        let endpoint = |key| usize::try_from(span.get(key)?.as_i64()?).ok();
+        Some((endpoint("start")?, endpoint("end")?, span.get("text")))
+    }).collect::<Option<Vec<_>>>()?;
+    let endpoints = spans.iter().flat_map(|&(start, end, _)| [start, end]);
+    let positions = positions::locate(value, chars, utf16, endpoints)?;
     let mut ranges = Vec::new();
-    for span in selections.iter().chain(caret) {
-        let start = locate(span.get("start")?)?;
-        let end = locate(span.get("end")?)?;
+    for (start, end, captured) in spans {
         if start > end { return None; }
-        if let Some(captured) = span.get("text").filter(|value| !matches!(value, Value::Null)) {
-            if captured.as_str() != Some(&value[offsets[start]..offsets[end]]) { return None; }
+        let (start, end) = (positions[&start], positions[&end]);
+        if let Some(captured) = captured.filter(|value| !matches!(value, Value::Null)) {
+            if captured.as_str() != Some(&value[start.byte..end.byte]) { return None; }
         }
-        let (left, right) = context_range(start, end, chars);
+        let (left, right) = context_range(start.character, end.character, chars);
         if left < right { ranges.push((left, right)); }
     }
     Some(ranges)
@@ -268,16 +256,16 @@ fn context_range(start: usize, end: usize, chars: usize) -> (usize, usize) {
 }
 
 fn literal_range(
-    value: &str, offsets: &[usize], policy: DisclosurePolicy, literal: &str,
+    value: &str, chars: usize, policy: DisclosurePolicy, literal: &str,
 ) -> Option<(usize, usize)> {
-    let chars = offsets.len() - 1;
+    if literal.len() > policy.head_characters.saturating_mul(4) { return None; }
     let byte = value.find(literal)?;
-    let start = offsets.binary_search(&byte).ok()?;
-    let end = offsets.binary_search(&(byte + literal.len())).ok()?;
+    let start = value[..byte].chars().count();
+    let end = start + literal.chars().count();
     // The extra context is bounded by the same head and tail allowance
     // as the ordinary excerpt. Never expand an oversized search string.
     if end <= policy.head_characters || end - start > policy.head_characters
-        || value[offsets[chars - policy.tail_characters]..].contains(literal)
+        || value[positions::byte_at(value, chars, chars - policy.tail_characters)?..].contains(literal)
     {
         return None;
     }
@@ -285,22 +273,20 @@ fn literal_range(
 }
 
 fn excerpt(
-    source: CapturedTextField, offsets: &[usize], policy: DisclosurePolicy, until_text: Option<&str>,
+    source: CapturedTextField, chars: usize, policy: DisclosurePolicy, until_text: Option<&str>,
 ) -> Option<TextExcerpt> {
-    let chars = offsets.len() - 1;
     if chars < policy.minimum_characters || chars <= policy.head_characters.saturating_add(policy.tail_characters) {
         return None;
     }
-    let extra = until_text.and_then(|literal| literal_range(&source.value, offsets, policy, literal));
-    let choose = |context| choose_fragments(&source, offsets, policy, context);
+    let extra = until_text.and_then(|literal| literal_range(&source.value, chars, policy, literal));
+    let choose = |context| choose_fragments(&source, chars, policy, context);
     let (fragments, shown, saved) = extra.and_then(|span| choose(Some(span))).or_else(|| choose(None))?;
     Some(TextExcerpt { source, fragments, total: chars, shown, estimated_saved_units: saved })
 }
 
 fn choose_fragments(
-    source: &CapturedTextField, offsets: &[usize], policy: DisclosurePolicy, context: Option<(usize, usize)>,
+    source: &CapturedTextField, chars: usize, policy: DisclosurePolicy, context: Option<(usize, usize)>,
 ) -> Option<(Vec<TextFragment>, usize, usize)> {
-    let chars = offsets.len() - 1;
     let mut spans = source.required_ranges.clone();
     if let Some(range) = context { spans.push(range); }
     if policy.head_characters != 0 { spans.push((0, policy.head_characters)); }
@@ -317,12 +303,12 @@ fn choose_fragments(
     }
     let mut shortened_cost = policy.notice_characters.div_ceil(4);
     let mut shown = 0;
-    let mut fragments = Vec::new();
-    for (start, end) in combined {
-        let text = &source.value[offsets[start]..offsets[end]];
-        shortened_cost = shortened_cost.saturating_add(text.len().div_ceil(4));
+    let endpoints = combined.iter().flat_map(|&(a, b)| [a, b]);
+    let positions = positions::locate(&source.value, chars, false, endpoints)?;
+    for &(start, end) in &combined {
+        let bytes = positions[&end].byte - positions[&start].byte;
+        shortened_cost = shortened_cost.saturating_add(bytes.div_ceil(4));
         shown += end - start;
-        fragments.push(TextFragment { start, end, text: text.to_owned() });
     }
     let full_cost = source.value.len().div_ceil(4);
     let saved = full_cost.checked_sub(shortened_cost)?;
@@ -331,6 +317,10 @@ fn choose_fragments(
     {
         return None;
     }
+    let fragments = combined.into_iter().map(|(start, end)| {
+        let text = &source.value[positions[&start].byte..positions[&end].byte];
+        TextFragment { start, end, text: text.to_owned() }
+    }).collect();
     Some((fragments, shown, saved))
 }
 
@@ -423,10 +413,11 @@ pub(crate) fn plan(
         for attribute in TEXT_FIELDS {
             let editing = editor && matches!(attribute, "value" | "controlValue" | "documentText");
             if !passive && !editing || if editing { label } else { protected } { continue; }
-            let Some(value) = projected.field(attribute).and_then(Value::as_str) else { continue };
+            let Some(Value::Text(payload)) = projected.field(attribute) else { continue };
+            let value = payload.as_str();
             if value.len() < policy.minimum_characters { continue; }
-            let offsets = offsets(value);
-            if offsets.len() - 1 < policy.minimum_characters { continue; }
+            let chars = value.chars().count();
+            if chars < policy.minimum_characters { continue; }
             let partial = editing && projected.field("_partialTextValues").and_then(|items| items.get(attribute)).is_some();
             let matches = fields.get(reference.as_str()).into_iter().flatten().filter_map(|(key, normalized)| {
                 let get_text = |name: &str| normalized.get(name).and_then(Value::as_str);
@@ -451,7 +442,7 @@ pub(crate) fn plan(
             let Some((key, path)) = matches.next() else { continue };
             if matches.next().is_some() { continue; }
             let required_ranges = if editing {
-                let Some(ranges) = editing_ranges(native, path, value, &offsets, projected, record, owned_issues)
+                let Some(ranges) = editing_ranges(native, path, value, chars, projected, record, owned_issues)
                     else { continue };
                 ranges
             } else {
@@ -459,10 +450,17 @@ pub(crate) fn plan(
             };
             let source = CapturedTextField {
                 reference: reference.clone(), attribute: attribute.to_owned(), native_field: key.to_owned(), partial,
-                value: value.to_owned(), native_token: token.to_owned(), capture: [backend, session, capture_id].map(str::to_owned),
+                value: payload.clone(), native_token: token.to_owned(), capture: [backend, session, capture_id].map(str::to_owned),
                 required_ranges,
             };
-            if let Some(excerpt) = excerpt(source, &offsets, policy, until_text) {
+            if let Some(excerpt) = excerpt(source, chars, policy, until_text) {
+                if projection.work.enabled() {
+                    let owner_copy = usize::from(excerpt.source.value.as_ptr() != value.as_ptr()) * value.len();
+                    let copied = excerpt.fragments.iter().map(|part| part.text.len()).sum::<usize>();
+                    projection.work.count(projection.root, "excerpt_source_bytes", value.len());
+                    projection.work.count(projection.root, "excerpt_copied_bytes", copied + owner_copy);
+                    projection.work.count(projection.root, "excerpt_endpoints", excerpt.fragments.len() * 2);
+                }
                 // Retain one matching fragment. Only the delivered text decides whether to stop.
                 if until_text.is_some_and(|literal| excerpt.fragments.iter().any(|part| part.text.contains(literal))) {
                     until_text = None;
@@ -482,7 +480,7 @@ mod tests {
         Value::Map(fields.iter().map(|(key, value)| ((*key).to_owned(), value.clone())).collect())
     }
 
-    fn text(value: &str) -> Value { Value::Text(value.to_owned()) }
+    fn text(value: &str) -> Value { Value::text(value.to_owned()) }
 
     #[test]
     fn complete_field_requires_one_captured_detail_proof() {
@@ -535,13 +533,13 @@ mod tests {
     #[test]
     fn retains_codepoint_boundaries_and_required_utf16_context() {
         let value = "你a😀b".repeat(800);
-        let offsets = offsets(&value);
+        let chars = value.chars().count();
         let source = CapturedTextField {
             reference: "4".into(), attribute: "value".into(), native_field: "control_value.value".into(),
             native_token: "source".into(), capture: ["macos".into(), "session".into(), "capture".into()],
-            value, partial: false, required_ranges: vec![(1281, 1441)],
+            value: value.into(), partial: false, required_ranges: vec![(1281, 1441)],
         };
-        let excerpt = excerpt(source, &offsets, DisclosurePolicy::default(), None).unwrap();
+        let excerpt = excerpt(source, chars, DisclosurePolicy::default(), None).unwrap();
         assert_eq!(excerpt.total, 3200);
         assert_eq!(excerpt.shown, 640);
         assert_eq!(excerpt.fragments[1].start, 1281);

@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-//! Alias-dependent display roots and source accounting over acquired facts.
+//! Source semantics over acquired facts, with structured, rebindable references.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +13,9 @@ use super::{
     render::text::{json, JsonFormat, TextError},
     value::Value,
 };
+
+pub(crate) mod bindings;
+use bindings::{Annotation, Recipe};
 
 type Record = Vec<(String, Value)>;
 type Result<T> = std::result::Result<T, ReadError>;
@@ -32,7 +35,7 @@ fn missing(name: &str) -> ReadError {
     ReadError(format!("semantic projection requires {name}"))
 }
 
-fn text(value: impl Into<String>) -> Value {
+fn text(value: impl Into<crate::value::TextValue>) -> Value {
     Value::Text(value.into())
 }
 
@@ -537,6 +540,8 @@ struct Document {
 /// Metadata slots and field decisions belong to the native capture. The
 /// preview and final presentation still each construct their numbered output.
 pub(crate) struct ProjectionSources {
+    bounds: OnceLock<crate::geometry::BoundsIndex>,
+    pub(crate) work: crate::work::Work,
     field_sources: Vec<Option<usize>>,
     diagnostic_fields: Vec<Option<usize>>,
     disputed_states: Vec<Option<usize>>,
@@ -556,6 +561,8 @@ impl ProjectionSources {
             slots
         };
         Self {
+            bounds: OnceLock::new(),
+            work: Default::default(),
             field_sources: index("field_sources"),
             diagnostic_fields: index("diagnostic_fields"),
             disputed_states: snapshot.metadata.get("disputed_states")
@@ -563,6 +570,15 @@ impl ProjectionSources {
             capabilities: index("operation_capabilities"),
             fields: (0..ordinals.len()).map(|_| OnceLock::new()).collect(),
         }
+    }
+
+    pub(crate) fn measured_bounds(&self) -> Option<&crate::geometry::BoundsIndex> { self.bounds.get() }
+
+    pub(crate) fn bounds(&self, snapshot: &FactSnapshot) -> &crate::geometry::BoundsIndex {
+        self.bounds.get_or_init(|| {
+            self.work.capture("geometry_builds");
+            crate::geometry::collect_bounds(&snapshot.observation)
+        })
     }
 
     /// Query one acquired control without numbering or projecting the view.
@@ -767,7 +783,7 @@ impl<'a> Groups<'a> {
         Ok(())
     }
 
-    fn render(&self, output: &mut Vec<Value>) -> Result<()> {
+    fn grouped(&self, mut emit: impl FnMut(Vec<u128>, String) -> Result<()>) -> Result<()> {
         let mut indices = HashMap::new();
         let mut shared = Vec::<(Vec<u128>, &str, Vec<Value>)>::new();
         for (name, label, refs) in self.groups.iter().filter(|(_, _, refs)| !refs.is_empty()) {
@@ -795,14 +811,14 @@ impl<'a> Groups<'a> {
                     .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
                     && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
                 {
-                    name
+                    name.into()
                 } else {
                     json(&text(name), JsonFormat::Plain).map_err(format_error)?
                 }
             } else {
                 "Properties ".to_owned() + &json(&Value::Seq(fields), JsonFormat::Plain).map_err(format_error)?
             };
-            output.push(text(format!("{} {name}: {label}", reference_set(&refs))));
+            emit(refs, format!("{name}: {label}"))?;
         }
         Ok(())
     }
@@ -945,6 +961,14 @@ fn make_node<'a>(
             Some(key)
         } else if key == "role_detail" && !distinct_subrole {
             Some("subrole")
+        } else if matches!(key, "states.accessibility_focused" | "states.virtualized") {
+            // A snapshot-only item can be recycled without a live resolver.
+            // A false flag adds no visible state. Keep both polarities in the
+            // original facts, including desktop collection metadata.
+            let snapshot = metadata.capabilities.and_then(|caps| caps.get("observationOnly")) == Some(&Value::Bool(true));
+            let reader_focus = key == "states.accessibility_focused";
+            (flag(Some(original)) && source.complete(key) && (reader_focus || snapshot))
+                .then_some(if reader_focus { "accessibilityFocused" } else { "virtualized" })
         } else if let Some((name, integer)) = known_field(key) {
             (!integer || safe_integer(Some(original)).is_some()).then_some(name)
         } else if (matches!(key, "states.selectable" | "states.focusable" | "states.editable") || read_only(key).is_some())
@@ -1027,6 +1051,9 @@ fn make_node<'a>(
             Some(document.field)
         } else if let Some(kind) = value_kind(key) {
             let field = if primary == Some(key) { "value" } else { kind };
+            if let Some(token) = one_field(original, "element").and_then(Value::as_str) {
+                projection.element_fields.push((source.token, field, token));
+            }
             value = Cow::Owned(value_text(original, aliases)?);
             if field == "value" {
                 if matches!(original, Value::Int(_) | Value::BigInt(_) | Value::Float(_)) {
@@ -1175,7 +1202,7 @@ fn make_node<'a>(
     }
     let mut actions = Vec::new();
     for action in seq(source.original.get("actions")) {
-        let Some(key) = action.get("key").filter(|item| *item != &Value::Null) else {
+        let Some(key) = action.get("key").or_else(|| action.get("reported_key")).filter(|item| *item != &Value::Null) else {
             continue;
         };
         let mut record = vec![
@@ -1201,13 +1228,28 @@ fn make_node<'a>(
         actions.push(Value::Map(record));
     }
     put(&mut node, "actions", Value::Seq(actions));
-    if string(required(source.row, "actions")?, "state")? != "complete" {
+    let catalogue = required(source.row, "actions")?;
+    if string(catalogue, "state")? != "complete" {
         put(&mut node, "actionsUnavailable", Value::Bool(true));
+        if metadata.capabilities.and_then(|caps| caps.get("observationOnly")) == Some(&Value::Bool(true))
+            && catalogue.get("state").and_then(Value::as_str) == Some("not_read")
+            && seq(catalogue.get("items")).is_empty()
+        {
+            put(&mut node, "_catalogueNotRequested", Value::Bool(true));
+        }
     }
     let mut partial_values = Vec::new();
     for (key, status) in entries(Some(source.statuses)) {
         let label = status_label(status)?;
         projection.grouped.append(key, &label, reference);
+        if matches!(role, Some("checkbox" | "switch" | "radio_button"))
+            && primary.is_none() && value_kind(key).is_some()
+            && status.get("state").and_then(Value::as_str) != Some("unsupported")
+        {
+            // An unsupported pattern is not a failed second read. Other
+            // statuses remain visible, including a requested but unread value.
+            put(&mut node, "valueExpected", Value::Bool(true));
+        }
         if key == "states.selected" && source.values.get(key).is_none() && flag(get(&node, "selectable")) {
             put(&mut node, "selectionReport", map([("reason", required(status, "state")?.clone())]));
         }
@@ -1272,7 +1314,7 @@ struct Projection<'a> {
     text_refs: Ledger<'a>,
     value_fields: Record,
     grouped: Groups<'a>,
-    annotations: Vec<Value>,
+    element_fields: Vec<(&'a str, &'static str, &'a str)>,
 }
 
 struct Node {
@@ -1285,7 +1327,7 @@ struct Node {
 /// source AXChildren relation, including a confirmed zero count, stays intact.
 fn place_window_content(
     snapshot: &FactSnapshot, root: &str, nodes: &mut [Node], indices: &HashMap<&str, usize>,
-    ordinals: &HashMap<String, NodeId>,
+    ordinals: &HashMap<String, NodeId>, sources: &ProjectionSources,
 ) {
     let Some(native) = snapshot.observation.get("nodes").and_then(Value::as_map) else { return };
     let mut witnessed = HashMap::new();
@@ -1320,7 +1362,7 @@ fn place_window_content(
     // Unlabelled icons can have identical roles and entirely different screen
     // positions. Give their real element numbers with window-relative AX
     // geometry, independent of screenshot scaling or a composite's origin.
-    let (geometry, _) = super::geometry::collect_bounds(&snapshot.observation);
+    let geometry = &sources.bounds(snapshot).layout;
     let Some(origin) = ordinals.get(root).and_then(|id| geometry.get(id)) else { return };
     let mut seen = HashSet::new();
     while let Some(index) = pending.pop() {
@@ -1534,8 +1576,8 @@ fn forest_root(
     root: usize,
     nodes: &mut [Node],
     visited: &mut [Visit],
-    aliases: &Aliases,
-    annotations: &mut Vec<Value>,
+    ordinals: &HashMap<String, NodeId>,
+    annotations: &mut Vec<Annotation>,
 ) -> Result<Value> {
     visited[root] = Visit::Active;
     let mut stack = vec![(root, 0)];
@@ -1552,12 +1594,8 @@ fn forest_root(
                 Visit::Active => "cycle",
                 Visit::Placed => "shared",
             };
-            let node = &mut nodes[*index];
-            annotations.push(text(format!(
-                "{} contains {} ({reason})",
-                alias(aliases, &node.token)?,
-                alias(aliases, &nodes[child].token)?
-            )));
+            let id = |index: usize| ordinals.get(&nodes[index].token).copied().ok_or_else(|| missing("edge member"));
+            annotations.push(Annotation::Edge(id(*index)?, id(child)?, reason));
             if reason != "unread" {
                 put(
                     nodes[*index].record.as_mut().ok_or_else(|| missing("active node"))?,
@@ -1607,7 +1645,7 @@ pub(crate) fn project_numbered(
     numbers: &PartAliases,
     scope_kind: &Value,
     driver_features: &Value,
-) -> Result<Value> {
+) -> Result<(Value, Recipe)> {
     if *scope_kind != Value::Null
         && !matches!(
             scope_kind.as_str(),
@@ -1646,6 +1684,7 @@ pub(crate) fn project_numbered(
     let explicit_text: HashSet<_> = entries(snapshot.metadata.get("text_read_fields")).iter()
         .map(|(token, _)| token.as_str()).collect();
     let mut projection = Projection::default();
+    let mut recipe = Recipe::default();
     let mut nodes = Vec::with_capacity(native.len());
     let mut indices = HashMap::<&str, usize>::with_capacity(native.len());
     let mut display = Vec::new();
@@ -1702,7 +1741,7 @@ pub(crate) fn project_numbered(
         &aliases,
     )?;
     for root in &requested_roots {
-        place_window_content(snapshot, root, &mut nodes, &indices, ordinals);
+        place_window_content(snapshot, root, &mut nodes, &indices, ordinals, sources);
     }
     let contexts = related_contexts(&extra, &aliases)?;
     let mut visited = nodes
@@ -1736,42 +1775,45 @@ pub(crate) fn project_numbered(
             if let Some(context) = contexts.get(token) {
                 root_contexts.push((reference.to_owned(), Value::Seq(context.clone())));
             } else if !unread_set.contains(token) {
-                projection.annotations.push(text(format!(
-                    "{reference} has no expanded containment path from the requested roots"
-                )));
+                recipe.notes.push(Annotation::Detached(*ordinals.get(token).ok_or_else(|| missing("root"))?));
             }
         }
         roots.push(forest_root(
             index,
             &mut nodes,
             &mut visited,
-            &aliases,
-            &mut projection.annotations,
+            ordinals,
+            &mut recipe.notes,
         )?);
     }
-    projection.grouped.render(&mut projection.annotations)?;
-    if !unread.is_empty() {
-        let values = unread
-            .iter()
-            .map(|token| alias(&aliases, token))
-            .collect::<Result<Vec<_>>>()?;
-        projection
-            .annotations
-            .push(text(format!("Uncollected: {}", values.join(", "))));
+    for (owner, field, target) in projection.element_fields {
+        recipe.element_fields.entry(*ordinals.get(owner).ok_or_else(|| missing("value owner"))?)
+            .or_default().push((field, *ordinals.get(target).ok_or_else(|| missing("value target"))?));
     }
+    if !projection.grouped.groups.is_empty() {
+        let ids: HashMap<_, _> = numbers.ordered().iter().map(|&(id, number)| (number as u128, id)).collect();
+        projection.grouped.grouped(|references, label| {
+            let members = references.into_iter().map(|number| ids.get(&number).copied()
+                .ok_or_else(|| missing("annotation source"))).collect::<Result<_>>()?;
+            recipe.notes.push(Annotation::Group(members, label));
+            Ok(())
+        })?;
+    }
+    if !unread.is_empty() {
+        let values = unread.iter().map(|token| ordinals.get(*token).copied()
+            .ok_or_else(|| missing("unread source"))).collect::<Result<_>>()?;
+        recipe.notes.push(Annotation::Unread(values));
+    }
+    let mut annotations = recipe.annotations(numbers)?;
     for reason in seq(snapshot.facts.get("stopReasons")) {
-        projection
-            .annotations
-            .push(text(format!("Collection: {}", literal(reason)?)));
+        annotations.push(text(format!("Collection: {}", literal(reason)?)));
     }
     if let Some(spaces) = snapshot
         .observation
         .get("coordinate_spaces")
         .filter(|value| truth(Some(value)))
     {
-        projection
-            .annotations
-            .push(text(format!("Coordinate spaces: {}", literal(spaces)?)));
+        annotations.push(text(format!("Coordinate spaces: {}", literal(spaces)?)));
     }
     let mut seen_features = HashSet::new();
     let features = seq(Some(driver_features))
@@ -1780,17 +1822,17 @@ pub(crate) fn project_numbered(
         .cloned()
         .collect();
 
-    Ok(map([
+    Ok((map([
         ("roots", Value::Seq(roots)),
         ("refs", Value::Map(refs)),
-        ("annotations", Value::Seq(projection.annotations)),
+        ("annotations", Value::Seq(annotations)),
         ("fields", Value::Seq(projection.fields.rows)),
         ("text_refs", Value::Seq(projection.text_refs.rows)),
         ("scope_kind", scope_kind.clone()),
         ("root_contexts", Value::Map(root_contexts)),
         ("value_fields", Value::Map(projection.value_fields)),
         ("driver_features", Value::Seq(features)),
-    ]))
+    ]), recipe))
 }
 
 #[cfg(test)]
@@ -1861,7 +1903,7 @@ mod tests {
         let ordinals = tokens.iter().enumerate().map(|(index, token)| (token.clone(), NodeId(index))).collect();
         let aliases = acquisition_aliases(&mut session, &part).unwrap();
         let sources = ProjectionSources::new(snapshot, &ordinals);
-        project_numbered(snapshot, &part, &ordinals, &sources, &aliases, &text("window"), &words(&[])).unwrap()
+        project_numbered(snapshot, &part, &ordinals, &sources, &aliases, &text("window"), &words(&[])).unwrap().0
     }
 
     #[test]
@@ -1891,7 +1933,10 @@ mod tests {
             if key != "other" { groups.append(key, "same", &reference); }
         }
         let mut output = Vec::new();
-        groups.render(&mut output).unwrap();
+        groups.grouped(|members, label| {
+            output.push(text(format!("{} {label}", reference_set(&members))));
+            Ok(())
+        }).unwrap();
         assert_eq!(output, [text("0 other: same"), text(r#"10–12 Properties ["first","second"]: same"#)]);
         assert_eq!(groups.groups.last().unwrap().2.last().unwrap().as_ptr(), reference.as_ptr());
     }

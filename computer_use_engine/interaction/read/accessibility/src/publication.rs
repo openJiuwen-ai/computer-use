@@ -310,6 +310,10 @@ pub(crate) fn retain_bindings<'a>(
     target: Binding<'a>,
     include_public_pages: bool,
 ) -> Result<RetainedBindings<'a>> {
+    if capture.query.get("mobileSnapshot").is_some() {
+        // Local detail uses the immutable captured source, never an execution binding.
+        return Ok(RetainedBindings { elements: Vec::new(), pages: Vec::new() });
+    }
     let facts = &capture.facts;
     let native = index(&capture.observation, "nodes")?;
     let containers = index(&capture.metadata, "input_containers")?;

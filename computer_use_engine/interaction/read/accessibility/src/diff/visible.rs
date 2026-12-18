@@ -476,7 +476,12 @@ pub(crate) fn prepare(
                 // Keep the addressable command tail separate from the
                 // optional proof that a visible row member has not changed.
                 signature: printed.omitted_action_keys.as_deref().map_or_else(String::new, |digest| hex(*digest)),
-                content: controls.remove(reference.as_str()).unwrap_or_default(),
+                // A private icon has no line of its own. Keep a typed digest
+                // separate from row-control fingerprints and command tails.
+                content: match section.decorations.get(reference) {
+                    Some((owner, glyph)) => format!("icon:{}", key(&format!("{owner}/{glyph}"))),
+                    None => controls.remove(reference.as_str()).unwrap_or_default(),
+                },
                 action_catalogue_complete: node
                     .field("actions")
                     .map(|_| !super::truth(node.field("actionsUnavailable"))),

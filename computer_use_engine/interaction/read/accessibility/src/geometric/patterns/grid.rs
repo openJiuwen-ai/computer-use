@@ -130,7 +130,7 @@ fn segment(
     let Some(alignment) = analyze(&items) else {
         return Ok(None);
     };
-    let Some(columns) = project_columns(&alignment) else {
+    let Some(columns) = project_columns(&alignment, Some(context.projection)) else {
         return Ok(None);
     };
     if columns.rows.len() < 2

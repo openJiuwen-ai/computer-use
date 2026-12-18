@@ -20,7 +20,7 @@ use super::{
     disclosure::groups::WindowContext,
     facts::{query::{self, Query}, FactsError, FactsFailureKind},
     legacy::LegacySnapshot,
-    numbering::{PartAliases, SessionAliases},
+    numbering::{NodeId, PartAliases, SessionAliases},
     projection::ProjectionOptions,
     publication::{self, loading, lookup, menu, progress, recovery, view, Binding, CapturedText, Continuation, ExpectedPage, PublicationError},
     render::details::DetailSource,
@@ -101,7 +101,7 @@ pub(super) fn value_to_py(py: Python<'_>, value: &Value) -> PyResult<Py<PyAny>> 
         Value::Int(value) => value.into_py_any(py),
         Value::BigInt(value) => Ok(py.get_type::<PyInt>().call1((value,))?.unbind().into_any()),
         Value::Float(value) => value.into_py_any(py),
-        Value::Text(value) => value.into_py_any(py),
+        Value::Text(value) => value.as_str().into_py_any(py),
         Value::Bytes(value) => Ok(PyBytes::new(py, value).unbind().into_any()),
         Value::Seq(values) => {
             let values = values.iter().map(|value| value_to_py(py, value)).collect::<PyResult<Vec<_>>>()?;
@@ -131,7 +131,7 @@ pub(super) fn value_from_py(value: &Bound<'_, PyAny>) -> PyResult<Value> {
         return value.extract().map(Value::Float);
     }
     if let Ok(text) = value.cast::<PyString>() {
-        return text.extract().map(Value::Text);
+        return text.extract().map(Value::text);
     }
     if let Ok(bytes) = value.cast::<PyBytes>() {
         return Ok(Value::Bytes(bytes.as_bytes().to_vec()));
@@ -168,6 +168,9 @@ fn run_delivery<T>(
     callback: Option<&Py<PyAny>>, deliver: impl FnOnce(&mut DeliveryBudget<'_>) -> PyResult<T>,
 ) -> PyResult<T> {
     let Some(callback) = callback else { return deliver(&mut DeliveryBudget::default()) };
+    // A cached rendering and a short branch may not reach a single batch.
+    // Inspect the original caller's budget before consuming either view.
+    checkpoint(Some(callback)).map_err(|error| error.0)?;
     let mut error = None;
     let mut poll = || {
         checkpoint(Some(callback)).map_err(|BoundaryError(cause)| {
@@ -194,8 +197,9 @@ struct NativeReadReferences(SessionAliases);
 #[pymethods]
 impl NativeReadReferences {
     #[new]
-    fn new(session: String) -> Self {
-        Self(SessionAliases::new(session))
+    #[pyo3(signature = (session, first=0))]
+    fn new(session: String, first: u32) -> Self {
+        Self(SessionAliases::new(session).starting_at(first))
     }
 
     #[getter]
@@ -358,7 +362,7 @@ impl NativeReadFrame {
                 }
             }
             let capture = ReadCapture::from_query(query, semantic, scope_kind, features).map_err(capture_error)?;
-            Ok(NativeReadCapture { capture })
+            Ok(NativeReadCapture { capture, last: Default::default() })
         })
     }
 }
@@ -464,6 +468,40 @@ fn open_read_envelope(
 #[derive(Clone)]
 pub(super) struct NativeReadCapture {
     pub(super) capture: Arc<ReadCapture>,
+    // Keep only one completed presentation. Neither NumberedReadCapture
+    // nor delivery history is reachable from the pure Rust result.
+    last: Arc<std::sync::Mutex<Option<CompletedView>>>,
+}
+
+#[derive(Eq, PartialEq)]
+struct ViewInputs {
+    options: ProjectionOptions,
+    window: Option<Window>,
+    recovery_prefix: usize,
+    until_text: Option<String>,
+}
+
+struct CompletedView {
+    aliases: PartAliases,
+    inputs: ViewInputs,
+    result: NativePrepared,
+}
+
+impl CompletedView {
+    /// Explain the first differing dependency for traces. Equality of all
+    /// inputs, including any future options, is the authority for reuse.
+    fn miss(&self, inputs: &ViewInputs) -> &'static str {
+        let previous = &self.inputs;
+        if previous.options.compact != inputs.options.compact { "preparation_miss_compact" }
+        else if previous.options.public_api != inputs.options.public_api { "preparation_miss_public_api" }
+        else if previous.options.share_descriptions != inputs.options.share_descriptions { "preparation_miss_descriptions" }
+        else if previous.options.trace != inputs.options.trace { "preparation_miss_trace" }
+        else if previous.options != inputs.options { "preparation_miss_projection" }
+        else if previous.window != inputs.window { "preparation_miss_window" }
+        else if previous.recovery_prefix != inputs.recovery_prefix { "preparation_miss_recovery" }
+        else if previous.until_text != inputs.until_text { "preparation_miss_literal" }
+        else { "preparation_miss_aliases" }
+    }
 }
 
 #[pymethods]
@@ -503,15 +541,27 @@ impl NativeReadCapture {
     #[getter]
     fn node_count(&self) -> usize { self.capture.tokens().len() }
 
+    #[pyo3(signature = (details=false))]
+    fn read_work(&self, py: Python<'_>, details: bool) -> PyResult<Py<PyAny>> {
+        value_to_py(py, &self.capture.work.report(self.capture.tokens(), details))
+    }
+
+    fn read_evidence(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        value_to_py(py, &self.capture.source_evidence())
+    }
+
     fn contains_observed(&self, token: &str) -> bool {
-        records(&self.capture.snapshot.facts, "nodes").iter().any(|node| {
-            text(node, "node") == Some(token) && node.get("observed").and_then(Value::as_bool) == Some(true)
-        })
+        self.capture.report(token).is_some_and(|report| report.observed)
     }
 
     #[getter]
     fn observed(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         value_to_py(py, self.capture.snapshot.facts.get("observed").unwrap_or(&Value::Null))
+    }
+
+    #[getter]
+    fn stop_reasons(&self) -> Vec<&str> {
+        records(&self.capture.snapshot.query, "stopReasons").iter().filter_map(Value::as_str).collect()
     }
 
     #[getter]
@@ -580,7 +630,7 @@ impl NativeReadCapture {
                 ("actions".into(), row.get("actions").cloned().unwrap_or(Value::Null)),
             ])
         }).collect();
-        let mut evidence: Vec<_> = ["session", "platform", "surface", "observed", "roots", "relations"]
+        let mut evidence: Vec<_> = ["session", "platform", "surface", "observed", "roots", "relations", "mobileSnapshot"]
             .into_iter().filter_map(|key| query.get(key).cloned().map(|value| (key.into(), value))).collect();
         evidence.push(("nodes".into(), Value::Seq(nodes)));
         value_to_py(py, &Value::Map(evidence))
@@ -682,8 +732,10 @@ impl NativeReadCapture {
         }
         let aliases = PartAliases::from_native(&self.capture.part(), &aliases)
             .ok_or_else(|| PyValueError::new_err("Invalid native read alias inventory"))?;
-        let semantic = py.detach(|| self.capture.project(&aliases)).map_err(capture_error)?;
-        Ok(NumberedReadCapture { capture: self.clone(), aliases, semantic: Arc::new(semantic) })
+        py.detach(|| self.capture.bound(&aliases)).map_err(capture_error)?;
+        Ok(NumberedReadCapture {
+            capture: self.clone(), aliases, publication: Default::default(), detail_aliases: Default::default(),
+        })
     }
 }
 
@@ -691,7 +743,18 @@ impl NativeReadCapture {
 pub(super) struct NumberedReadCapture {
     pub(super) capture: NativeReadCapture,
     aliases: PartAliases,
-    pub(super) semantic: Arc<SemanticTree>,
+    publication: std::sync::OnceLock<Arc<SemanticTree>>,
+    detail_aliases: std::sync::OnceLock<HashMap<String, NodeId>>,
+}
+
+impl NumberedReadCapture {
+    fn semantic(&self) -> PyResult<&Arc<SemanticTree>> {
+        if self.publication.get().is_none() {
+            let bound = self.capture.capture.bound(&self.aliases).map_err(capture_error)?;
+            let _ = self.publication.set(bound);
+        }
+        Ok(self.publication.get().expect("bound publication"))
+    }
 }
 
 #[pymethods]
@@ -701,12 +764,16 @@ impl NumberedReadCapture {
 
     #[getter]
     fn refs(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        value_to_py(py, self.semantic.get("refs").unwrap_or(&Value::Null))
+        let result = PyDict::new(py);
+        for &(id, number) in self.aliases.ordered() {
+            result.set_item(number.to_string(), &self.capture.capture.tokens()[id.0])?;
+        }
+        Ok(result.into_any().unbind())
     }
 
-    fn delivery_coverage(&self) -> (Vec<(&str, Option<&str>)>, Vec<&str>) {
-        let coverage = view::delivery_coverage(&self.capture.capture.snapshot, &self.semantic);
-        (coverage.parents, coverage.complete)
+    fn delivery_coverage(&self) -> PyResult<(Vec<(&str, Option<&str>)>, Vec<&str>)> {
+        let coverage = view::delivery_coverage(&self.capture.capture.snapshot, self.semantic()?);
+        Ok((coverage.parents, coverage.complete))
     }
 
     fn retained_bindings(
@@ -714,7 +781,7 @@ impl NumberedReadCapture {
     ) -> PyResult<(Vec<Py<PyDict>>, Vec<Py<PyDict>>)> {
         let source = &self.capture.capture.snapshot;
         let binding = target(&binding);
-        let retained = publication::retain_bindings(source, &self.semantic, binding, include_public_pages)
+        let retained = publication::retain_bindings(source, self.semantic()?, binding, include_public_pages)
             .map_err(publication_error)?;
         let observed = retained.elements.first().map(|item| value_to_py(py, item.observed)).transpose()?;
         let mut elements = Vec::with_capacity(retained.elements.len());
@@ -768,13 +835,16 @@ impl NumberedReadCapture {
     fn element_details(&self, reference: &str, scope: &Bound<'_, PyAny>) -> PyResult<String> {
         let scope = value_from_py(scope)?;
         let scope = scope.as_seq().ok_or_else(|| PyTypeError::new_err("Native element scope must be a sequence"))?;
-        let snapshot = &self.capture.capture.snapshot;
-        let references = self.semantic.get("refs").and_then(Value::as_map).unwrap_or_default().iter()
-            .filter_map(|(reference, token)| token.as_str().map(|token| (reference.as_str(), token)));
-        let source = DetailSource::new(self.capture.backend(), self.capture.session(), self.capture.id(),
-            scope, &snapshot.facts, records(&snapshot.observation, "issues"), references)
-            .map_err(|error| PyValueError::new_err(format!("Native captured detail source: {error:?}")))?
-            .with_typed_alternatives(snapshot.metadata.get("issue_alternatives"));
+        let capture = &self.capture.capture;
+        let ids = self.detail_aliases.get_or_init(|| {
+            capture.work.capture("detail_alias_builds");
+            capture.display_index(&self.aliases)
+        });
+        let id = ids.get(reference).ok_or_else(|| PyValueError::new_err(
+            r#"Native captured element detail: Invalid("element was not recorded")"#,
+        ))?;
+        let source = DetailSource::for_element(capture, &self.aliases, *id, reference, scope)
+            .map_err(|error| PyValueError::new_err(format!("Native captured detail source: {error:?}")))?;
         source.element_source(reference).map_err(|error| PyValueError::new_err(format!("Native captured element detail: {error:?}")))
     }
 
@@ -783,8 +853,8 @@ impl NumberedReadCapture {
         &self, py: Python<'_>, checkpoint: Option<Py<PyAny>>, observer: Option<Py<PyAny>>,
     ) -> PyResult<Vec<&str>> {
         let mut events = Vec::new();
-        let visible = py.detach(|| self.capture.capture.preview_projected_traced_checked(
-            &self.aliases, &self.semantic, observer.as_ref().map(|_| &mut events),
+        let visible = py.detach(|| self.capture.capture.preview_checked(
+            &self.aliases, observer.as_ref().map(|_| &mut events),
             || self::checkpoint(checkpoint.as_ref()),
         ));
         if let Some(observer) = observer {
@@ -803,36 +873,78 @@ impl NumberedReadCapture {
         compact: bool, public_api: bool, share_descriptions: bool, trace: bool,
         until_text: Option<&Bound<'_, PyString>>,
     ) -> PyResult<NativePrepared> {
-        let window = window.map(|(window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed)| {
-            WindowContext { window_ref, current, modal, confirmed_blockers, directory_complete, scope_confirmed }
-        });
         let geometric = compact && public_api;
-        // A lone Python surrogate cannot occur in a captured Rust string.
-        let until_text = until_text.and_then(|text| text.to_str().ok());
+        let inputs = ViewInputs {
+            options: ProjectionOptions {
+                compact, public_api, share_descriptions, trace, defer_visual_composition: geometric,
+                ..ProjectionOptions::default()
+            },
+            window, recovery_prefix,
+            // A lone Python surrogate cannot occur in a captured Rust string.
+            until_text: until_text.and_then(|text| text.to_str().ok()).map(str::to_owned),
+        };
+        self::checkpoint(checkpoint.as_ref()).map_err(|error| error.0)?;
+        let existing = {
+            let slot = self.capture.last.lock().unwrap_or_else(|error| error.into_inner());
+            let work = &self.capture.capture.work;
+            match slot.as_ref() {
+                Some(view) if view.inputs == inputs && view.aliases == self.aliases => Some(view.result.clone()),
+                missed => {
+                    if work.enabled() {
+                        work.capture(missed.map_or("preparation_miss_cold", |view| view.miss(&inputs)));
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(result) = existing {
+            self::checkpoint(checkpoint.as_ref()).map_err(|error| error.0)?;
+            self.capture.capture.work.capture("preparation_hits");
+            return Ok(result);
+        }
+        let window = inputs.window.as_ref().map(|(reference, current, modal, blockers, directory, confirmed)| {
+            WindowContext {
+                window_ref: *reference, current: *current, modal: *modal, confirmed_blockers: blockers.clone(),
+                directory_complete: *directory, scope_confirmed: *confirmed,
+            }
+        });
+        let semantic = self.semantic()?;
         let prepared = py.detach(|| {
-            let prepared = self.capture.capture.prepare_projected_checked(
-                &self.aliases, Arc::clone(&self.semantic),
-                ProjectionOptions {
-                    compact, public_api, share_descriptions, trace, defer_visual_composition: geometric,
-                    ..ProjectionOptions::default()
-                },
+            let prepared = self.capture.capture.prepare_bound_checked(
+                &self.aliases, Arc::clone(semantic), inputs.options.clone(),
                 || self::checkpoint(checkpoint.as_ref()),
             ).map_err(|error| error.0)?;
             if geometric {
-                CompactSnapshot::prepare(prepared, window.as_ref(), recovery_prefix, until_text)
-                    .map(PreparedRead::Compact).map_err(compact_error)
+                run_delivery(checkpoint.as_ref(), |budget| {
+                    CompactSnapshot::prepare_checked(
+                        prepared, window.as_ref(), recovery_prefix, inputs.until_text.as_deref(), budget,
+                    ).map(PreparedRead::Compact).map_err(compact_error)
+                })
             } else {
                 Ok(PreparedRead::Legacy(LegacySnapshot::new(prepared)))
             }
         })?;
-        Ok(NativePrepared { prepared, recovery_prefix, compact, public_api, public_render: Default::default() })
+        self::checkpoint(checkpoint.as_ref()).map_err(|error| error.0)?;
+        let completed = match &prepared {
+            PreparedRead::Compact(view) => view.roots.iter().all(|root| matches!(root, CompactBranch::Projected(_))),
+            PreparedRead::Legacy(view) => !view.has_uncompressed_preparation(),
+        };
+        let result = NativePrepared {
+            prepared: Arc::new(prepared), recovery_prefix, compact, public_api, public_render: Default::default(),
+        };
+        if completed {
+            let entry = CompletedView { aliases: self.aliases.clone(), inputs, result: result.clone() };
+            *self.capture.last.lock().unwrap_or_else(|error| error.into_inner()) = Some(entry);
+        }
+        Ok(result)
     }
 }
 
 #[pyclass(frozen, module = "computer_use.interaction.read.accessibility._ax_read")]
+#[derive(Clone)]
 pub(super) struct NativePrepared {
-    prepared: PreparedRead,
-    public_render: std::sync::OnceLock<delivery::NativeRendered>,
+    prepared: Arc<PreparedRead>,
+    public_render: Arc<std::sync::OnceLock<delivery::NativeRendered>>,
     recovery_prefix: usize,
     compact: bool,
     public_api: bool,
@@ -846,7 +958,7 @@ enum PreparedRead {
 impl NativePrepared {
     fn model_render(&self, budget: &mut crate::delivery_budget::DeliveryBudget<'_>) -> PyResult<&delivery::NativeRendered> {
         if self.public_render.get().is_none() {
-            let rendered = match &self.prepared {
+            let rendered = match self.prepared.as_ref() {
                 PreparedRead::Compact(compact) => delivery::render(compact, false, budget)?,
                 PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, false, budget)?,
             };
@@ -860,28 +972,28 @@ impl NativePrepared {
 impl NativePrepared {
     /// Debug only. Normal publication and comparison never export this data.
     fn presentation_evidence(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(snapshot) => value_to_py(py, &delivery::evidence::presentation(snapshot)),
             PreparedRead::Legacy(_) => Ok(py.None()),
         }
     }
 
     fn normalization_evidence(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(snapshot) => value_to_py(py, &delivery::evidence::normalization(snapshot)),
             PreparedRead::Legacy(_) => Ok(py.None()),
         }
     }
 
     fn has_uncompressed_preparation(&self) -> bool {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(compact) => compact.roots.iter().any(|branch| matches!(branch, CompactBranch::Uncompressed(_))),
             PreparedRead::Legacy(legacy) => legacy.has_uncompressed_preparation(),
         }
     }
 
     fn refs(&self) -> PyResult<Vec<&str>> {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(compact) => compact.visible_refs().map_err(compact_error),
             PreparedRead::Legacy(legacy) => legacy.visible_refs().map_err(|error| capture_error(error.into())),
         }
@@ -889,7 +1001,7 @@ impl NativePrepared {
 
     #[pyo3(signature = (labels, layout = None))]
     fn visual_names(&self, labels: Vec<String>, layout: Option<view::VisualLayout>) -> Vec<String> {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(compact) => view::visual_names(
                 compact.prepared_capture(), labels, Some(compact), layout.as_ref(),
             ),
@@ -898,7 +1010,7 @@ impl NativePrepared {
     }
 
     fn recovery_units(&self) -> usize {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(compact) => compact.projected_roots().flat_map(|root| &root.groups.groups)
                 .map(|group| group.recovery_units).max().unwrap_or(self.recovery_prefix),
             PreparedRead::Legacy(_) => self.recovery_prefix,
@@ -909,7 +1021,7 @@ impl NativePrepared {
     fn comparison(
         &self, py: Python<'_>, scope: Vec<Option<String>>, indent: i64, details: bool, checkpoint: Option<Py<PyAny>>, used_note_lines: usize,
     ) -> PyResult<delivery::NativeCurrent> {
-        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
+        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match self.prepared.as_ref() {
             PreparedRead::Compact(compact) if !details => delivery::public_comparison(compact, scope, indent, self.model_render(budget)?, used_note_lines, budget),
             PreparedRead::Compact(compact) => delivery::comparison(compact, scope, indent, details, budget),
             PreparedRead::Legacy(legacy) if !details && !legacy.has_uncompressed_preparation() => {
@@ -923,7 +1035,7 @@ impl NativePrepared {
 
     #[pyo3(signature = (details, checkpoint=None))]
     fn render(&self, py: Python<'_>, details: bool, checkpoint: Option<Py<PyAny>>) -> PyResult<delivery::NativeRendered> {
-        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match &self.prepared {
+        py.detach(|| run_delivery(checkpoint.as_ref(), |budget| match self.prepared.as_ref() {
             _ if !details => Ok(self.model_render(budget)?.clone()),
             PreparedRead::Compact(compact) => delivery::render(compact, details, budget),
             PreparedRead::Legacy(legacy) => delivery::legacy_render(legacy, details, budget),
@@ -931,7 +1043,7 @@ impl NativePrepared {
     }
 
     fn inline_child_refs(&self) -> PyResult<Vec<&str>> {
-        match &self.prepared {
+        match self.prepared.as_ref() {
             PreparedRead::Compact(compact) => delivery::inline_child_refs(compact),
             PreparedRead::Legacy(legacy) => delivery::legacy_inline_child_refs(legacy),
         }

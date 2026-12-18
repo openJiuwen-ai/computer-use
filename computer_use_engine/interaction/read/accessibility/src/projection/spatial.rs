@@ -18,7 +18,7 @@ mod tests;
 
 const REGIONS: &[&str] = &["group", "webArea", "document", "scrollArea", "window", "splitGroup"];
 const FORM_FIELDS: &[&str] = &["textField", "textArea", "comboBox", "popUpButton", "checkBox", "radioButton", "switch"];
-const COLLECTIONS: &[&str] = &["list", "outline", "table", "row", "cell", "column"];
+pub(super) const COLLECTIONS: &[&str] = &["list", "outline", "table", "row", "cell", "column"];
 const TABLE_FIELDS: &[&str] = &[
     "rowRange", "columnRange", "rowCount", "columnCount", "index", "cellPosition", "selectedChildCount",
     "cellRow", "cellColumn", "cellRowSpan", "cellColumnSpan",
@@ -67,7 +67,7 @@ fn available_region(node: &ProjectionNode) -> Result<bool> {
         && !matches!(field(fields, "subrole").and_then(Value::as_str), Some("dialog" | "systemDialog")))
 }
 
-fn logical_structure(fields: &Fields) -> bool {
+pub(super) fn logical_structure(fields: &Fields) -> bool {
     let role = role(fields);
     COLLECTIONS.contains(&role)
         || matches!(role, "menu" | "menuBar" | "menuItem" | "menuBarItem")
@@ -75,66 +75,62 @@ fn logical_structure(fields: &Fields) -> bool {
             .any(|name| field(fields, name).is_some())
 }
 
-fn native_path_matches(
-    projection: &Projection,
-    node: NodeId,
-    predicate: impl Fn(&Fields) -> bool,
-) -> Result<bool> {
-    let mut current = Some(node);
-    while let Some(id) = current {
-        let node = projection.node(id).ok_or(ProjectionError::Invalid("unknown spatial source"))?;
-        if predicate(&node.native_fields) {
-            return Ok(true);
-        }
-        current = node.parent;
-    }
-    Ok(false)
-}
-
 fn visible_source_path(projection: &Projection, id: NodeId) -> Result<bool> {
-    Ok(!native_path_matches(projection, id, hidden)?)
+    projection.anchor(id).map(|a| a.visible_path).ok_or(ProjectionError::Invalid("unknown spatial source"))
 }
 
-fn source_region(projection: &Projection, parent: NodeId, leaf: NodeId) -> Result<Option<Vec<NodeId>>> {
-    if parent == leaf {
-        return Ok(Some(Vec::new()));
-    }
-    let leaf = projection.node(leaf).ok_or(ProjectionError::Invalid("unknown spatial child"))?;
-    let mut current = leaf.parent;
-    let mut regions = Vec::new();
-    while let Some(id) = current {
-        if id == parent {
-            return Ok(Some(regions));
-        }
-        let node = projection.node(id).ok_or(ProjectionError::Invalid("unknown spatial ancestor"))?;
-        if !complete_visible(&node.native_fields, &node.native_children)? {
-            return Ok(None);
-        }
-        if node.native_children.len() > 1 {
-            regions.push(id);
-        }
-        current = node.parent;
-    }
-    Ok(None)
+fn blocking(node: &ProjectionNode) -> Result<Vec<&str>> {
+    let Some(value) = node.field("blockedBy") else { return Ok(Vec::new()) };
+    let values = value.as_seq().ok_or(ProjectionError::Invalid("spatial blocking path must be ordered"))?;
+    values.iter().map(|value| {
+        value.as_str().ok_or(ProjectionError::Invalid("spatial blocking reference must be text"))
+    }).collect()
 }
 
 fn same_blocking(left: &ProjectionNode, right: &ProjectionNode) -> Result<bool> {
-    fn blocking(node: &ProjectionNode) -> Result<String> {
-        node.field("blockedBy").map(|value| {
-            let values = value.as_seq().ok_or(ProjectionError::Invalid("spatial blocking path must be ordered"))?;
-            let refs = values.iter().map(|value| {
-                value.as_str().ok_or(ProjectionError::Invalid("spatial blocking reference must be text"))
-            }).collect::<Result<Vec<_>>>()?;
-            Ok(refs.join(","))
-        }).transpose().map(Option::unwrap_or_default)
-    }
     Ok(blocking(left)? == blocking(right)?)
 }
 
-fn parallel_regions(projection: &Projection, id: NodeId, geometry: &Geometry) -> Result<Vec<NodeId>> {
+// A platform may expose a full-window view around only one of two panes.
+// While the native path is intact, find the first real pane on that arm.
+// Only a branching parent calls this function, and each walk ends at the
+// next branch. No descendant is promoted or rebound by this inspection.
+fn pane_source(
+    projection: &Projection, parent: &ProjectionNode, mut id: NodeId, geometry: &Geometry,
+    evidence: &CompressionEvidence,
+) -> Result<NodeId> {
+    let Some(viewport) = geometry.get(&parent.id) else { return Ok(id) };
+    loop {
+        let group = projection.display_node(id)?;
+        let [child] = group.children.as_slice() else { break };
+        if role(&group.fields) != "group" || group.scope != parent.scope { break; }
+        let transparent_bounds = match geometry.get(&id) {
+            Some(area) => area == viewport,
+            None => evidence.spatial.get(id.0).is_some_and(|report| {
+                report.shape == crate::geometry::Shape::Missing && !report.excluded()
+            }),
+        };
+        if !transparent_bounds || !same_blocking(parent, group)?
+            || !evidence.reports.get(id.0).is_some_and(|report| report.passive())
+            || projection.keep(id) || projection.options.focused == Some(id)
+            || evidence.semantic_regions.contains(&id) || evidence.incomplete_children.contains(&id)
+            || evidence.contested_sources.contains(&id) || evidence.independent_endpoints.contains(&id)
+            || !super::rules::anonymous(group, false)?
+        {
+            break;
+        }
+        projection.work.count(projection.root, "region_wrapper_visits", 1);
+        id = *child;
+    }
+    Ok(id)
+}
+
+fn parallel_regions(
+    projection: &Projection, id: NodeId, geometry: &Geometry, native: Option<&CompressionEvidence>,
+) -> Result<Vec<NodeId>> {
     let parent = projection.display_node(id)?;
-    if !available_region(parent)? || !visible_source_path(projection, id)?
-        || native_path_matches(projection, id, |fields| COLLECTIONS.contains(&role(fields)))?
+    if parent.children.len() < 2 || !available_region(parent)? || !visible_source_path(projection, id)?
+        || projection.anchor(id).is_some_and(|anchor| anchor.in_collection)
     {
         return Ok(Vec::new());
     }
@@ -143,6 +139,10 @@ fn parallel_regions(projection: &Projection, id: NodeId, geometry: &Geometry) ->
     let mut space = None;
     let mut partition = None;
     for &child_id in &parent.children {
+        let child_id = match native {
+            Some(evidence) => pane_source(projection, parent, child_id, geometry, evidence)?,
+            None => child_id,
+        };
         let child = projection.display_node(child_id)?;
         if child.scope != parent.scope || !same_blocking(parent, child)?
             || !complete_visible(&child.fields, &child.children)? || !visible_source_path(projection, child_id)?
@@ -164,7 +164,7 @@ fn parallel_regions(projection: &Projection, id: NodeId, geometry: &Geometry) ->
         } else {
             space = Some(&box_.space);
         }
-        let Some(source) = source_region(projection, id, child_id)? else { return Ok(Vec::new()) };
+        let Some(source) = projection.source_partition(id, child_id) else { return Ok(Vec::new()) };
         if let Some(partition) = &partition {
             if *partition != source {
                 return Ok(Vec::new());
@@ -217,7 +217,7 @@ fn add_context(projection: &mut Projection, id: NodeId, values: &[Value]) -> Res
 }
 
 fn reference(projection: &Projection, id: NodeId) -> Result<Value> {
-    Ok(Value::Text(projection.display_node(id)?.reference.clone()))
+    Ok(Value::text(projection.display_node(id)?.reference.clone()))
 }
 
 fn event(
@@ -228,25 +228,28 @@ fn event(
 ) -> Result<()> {
     let mut change = vec![
         ("sourceRef".to_owned(), reference(projection, source)?),
-        ("kind".to_owned(), Value::Text(kind.to_owned())),
+        ("kind".to_owned(), Value::text(kind.to_owned())),
     ];
     change.extend(fields.into_iter().map(|(name, value)| (name.to_owned(), value)));
     projection.changes.push(Value::Map(change));
     Ok(())
 }
 
-fn describe_regions(projection: &mut Projection, geometry: &Geometry, protect: bool) -> Result<()> {
+fn describe_regions(projection: &mut Projection, geometry: &Geometry, native: Option<&CompressionEvidence>) -> Result<()> {
     for parent in projection.visible_order()? {
-        let ordered = parallel_regions(projection, parent, geometry)?;
+        let ordered = parallel_regions(projection, parent, geometry, native)?;
         for (index, &child) in ordered.iter().enumerate() {
-            if protect && !any(&projection.display_node(child)?.fields, &["preserveGroup"]) {
+            if native.is_some() {
+                projection.sources.anchors[projection.indexes[&child]].boundary = true;
+            }
+            if native.is_some() && !any(&projection.display_node(child)?.fields, &["preserveGroup"]) {
                 annotate(projection, child, "preserveGroup", Value::Bool(true))?;
                 let sources = ordered.iter().map(|&id| reference(projection, id)).collect::<Result<Vec<_>>>()?;
                 event(projection, child, "spatial-region", [("geometrySources", Value::Seq(sources))])?;
             }
-            if !any(&projection.display_node(child)?.fields, &["name", "description"]) {
+            if !any(&projection.display_node(child)?.fields, &["name", "description", "spatialPosition"]) {
                 let position = if index == 0 { "left" } else if index == ordered.len() - 1 { "right" } else { "middle" };
-                let position = Value::Text(position.to_owned());
+                let position = Value::text(position.to_owned());
                 annotate(projection, child, "spatialPosition", position.clone())?;
                 event(projection, child, "spatial-position", [("position", position)])?;
             }
@@ -255,9 +258,11 @@ fn describe_regions(projection: &mut Projection, geometry: &Geometry, protect: b
     Ok(())
 }
 
-pub(super) fn protect_regions(projection: &mut Projection, geometry: &Geometry) -> Result<()> {
+pub(super) fn protect_regions(
+    projection: &mut Projection, geometry: &Geometry, evidence: &CompressionEvidence,
+) -> Result<()> {
     if projection.options.compact {
-        describe_regions(projection, geometry, true)?;
+        describe_regions(projection, geometry, Some(evidence))?;
     }
     Ok(())
 }
@@ -306,10 +311,30 @@ pub(super) fn organize(projection: &mut Projection, geometry: &Geometry, evidenc
     projection.run_rule("associate_spatial_labels", |projection| association::associate_labels(projection, geometry, evidence))?;
     if !projection.options.defer_visual_composition {
         projection.run_rule("group_spatial_rows", |projection| rows::group_rows(projection, geometry))?;
-    }
-    projection.run_rule("describe_spatial_regions", |projection| describe_regions(projection, geometry, false))?;
-    if !projection.options.defer_visual_composition {
+        projection.run_rule("describe_spatial_regions", |projection| describe_regions(projection, geometry, None))?;
         projection.run_rule("mark_visual_chains", |projection| mark_visual_chains(projection, geometry))?;
     }
     Ok(())
+}
+
+pub(super) fn numbering_order(projection: &Projection, geometry: &Geometry) -> Result<Vec<NodeId>> {
+    let mut pending: Vec<_> = projection.roots.iter().rev().copied().collect();
+    let mut output = Vec::with_capacity(projection.display_order.len());
+    while let Some(id) = pending.pop() {
+        if projection.numbering_captions.contains(&id) { continue; }
+        output.push(id);
+        let children = &projection.display_node(id)?.children;
+        let filtered;
+        let visible = if children.len() >= 4 && !projection.numbering_captions.is_empty() {
+            filtered = children.iter().copied().filter(|id| !projection.numbering_captions.contains(id)).collect::<Vec<_>>();
+            &filtered
+        } else { children };
+        let groups = rows::ordered_groups(projection, id, visible, geometry)?;
+        if groups.is_empty() {
+            pending.extend(visible.iter().rev().copied());
+        } else {
+            pending.extend(groups.into_iter().flatten().rev());
+        }
+    }
+    Ok(output)
 }

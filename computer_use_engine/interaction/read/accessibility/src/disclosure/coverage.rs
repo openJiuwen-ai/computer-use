@@ -168,8 +168,8 @@ mod tests {
 
     fn node(reference: &str, role: &str, children: Vec<Value>, inspected: Option<i64>) -> Value {
         let mut data = vec![
-            ("ref".to_owned(), Value::Text(reference.to_owned())),
-            ("role".to_owned(), Value::Text(role.to_owned())),
+            ("ref".to_owned(), Value::text(reference.to_owned())),
+            ("role".to_owned(), Value::text(role.to_owned())),
             ("children".to_owned(), Value::Seq(children)),
         ];
         if let Some(inspected) = inspected {
@@ -177,7 +177,7 @@ mod tests {
                 ("childrenStart".to_owned(), Value::Int(0)),
                 ("childrenEnd".to_owned(), Value::Int(inspected)),
                 ("childCount".to_owned(), Value::Int(20)),
-                ("partialReason".to_owned(), Value::Text("gap".to_owned())),
+                ("partialReason".to_owned(), Value::text("gap".to_owned())),
             ]);
         }
         Value::Map(data)

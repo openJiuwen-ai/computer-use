@@ -27,6 +27,7 @@ impl IndexedLeaf<'_> {
             && self.atom.role == after.atom.role
             && self.atom.source_description == after.atom.source_description
             && self.atom.actions_unavailable == after.atom.actions_unavailable
+            && self.atom.catalogue_notice == after.atom.catalogue_notice
             && self.scroll_into_view == after.scroll_into_view
             && self.captioned == after.captioned
     }
@@ -151,7 +152,7 @@ impl<'a> Writer<'a> {
         context: &LayoutContext,
     ) {
         let context = Rc::clone(context);
-        if first.captioned && first.atom.actions_unavailable {
+        if first.captioned && first.atom.catalogue_notice {
             self.shared_actions_unavailable.extend(run.iter().filter_map(|&key| self.plan.block(key)?.primary_ref));
         }
         self.defer(move |writer| {
@@ -159,7 +160,7 @@ impl<'a> Writer<'a> {
             let index_label = if writer.atoms.shared_index_basis && !first.captioned {
                 "Indices"
             } else { "Indices (0-based)" };
-            let actions = if first.atom.actions_unavailable { "; Action list: incomplete" } else { "" };
+            let actions = if first.atom.catalogue_notice { "; Action list: incomplete" } else { "" };
             let scroll = if first.scroll_into_view { "; Scroll into view reported" } else { "" };
             let heading = format!(
                 "{}Elements [{role}]: {}–{}; {index_label} {}–{} respectively{actions}{scroll}",
@@ -229,7 +230,7 @@ impl<'a> Writer<'a> {
                 });
                 groups[index].1.push(source);
             };
-            if atom.actions_unavailable && atom.actions.is_empty() && !evidence.boundary
+            if atom.catalogue_notice && atom.actions.is_empty() && !evidence.boundary
                 && !self.shared_actions_unavailable.contains(&source)
                 && !self.indexed_leaf(key).is_some_and(|leaf| !leaf.captioned)
             {

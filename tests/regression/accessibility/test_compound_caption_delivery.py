@@ -32,7 +32,7 @@ def uia_node(token, role, name, box, parent, children, **fields):
     }
 
 
-def wrapper(engine, platform, action="empty", *, description=None, help_text=None, name="Save", offset=0):
+def wrapper_frame(platform, action="empty", *, description=None, help_text=None, name="Save", offset=0):
     raw = observation(platform)
     command = "AXPress" if platform == "macos" else "Invoke.Invoke"
     root = raw["nodes"][0]
@@ -64,7 +64,11 @@ def wrapper(engine, platform, action="empty", *, description=None, help_text=Non
                 if value is not None:
                     item["properties"].append(property_row(item["source"], key, provider_value(value)))
         raw["nodes"].append(item)
-    return document(engine, raw)
+    return raw
+
+
+def wrapper(engine, platform, action="empty", **fields):
+    return document(engine, wrapper_frame(platform, action, **fields))
 
 
 @pytest.mark.parametrize("platform,command", [("macos", "AXPress"), ("windows", "Invoke.Invoke")])

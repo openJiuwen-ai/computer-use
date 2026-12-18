@@ -16,16 +16,24 @@ enum ReferenceKey {
 /// Each native session and allocator namespace owns a separate instance.
 pub(crate) struct SessionAliases {
     session: String,
+    first: usize,
     known: HashMap<ReferenceKey, usize>,
 }
 
 impl SessionAliases {
     pub(crate) fn new(session: String) -> Self {
-        Self { session, known: HashMap::new() }
+        Self { session, first: 0, known: HashMap::new() }
+    }
+
+    /// Snapshot-only providers discard the previous token map while moving
+    /// the visible numbering range forward on each new capture.
+    pub(super) fn starting_at(mut self, first: u32) -> Self {
+        self.first = first as usize;
+        self
     }
 
     fn reference(&mut self, key: ReferenceKey) -> usize {
-        let next = self.known.len();
+        let next = self.first + self.known.len();
         *self.known.entry(key).or_insert(next)
     }
 
@@ -66,7 +74,7 @@ pub(crate) enum NumberingError<E> {
     Preview(E),
 }
 
-#[derive(Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PartAliases {
     ordered: Vec<(NodeId, usize)>,
     by_node: HashMap<NodeId, usize>,

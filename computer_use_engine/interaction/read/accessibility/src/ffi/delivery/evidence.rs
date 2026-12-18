@@ -4,11 +4,12 @@
 //! normalized presentation facts, not raw provider property indexes. Keep
 //! references instead of copying text, and flatten layout to avoid recursion.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use super::{map, text};
 use crate::{
     compact::{CompactRoot, CompactSnapshot},
+    content::MemberMode,
     numbering::NodeId,
     projection::ElisionKind,
     render::atoms::DispositionKind,
@@ -16,11 +17,12 @@ use crate::{
 };
 
 pub(in crate::ffi) fn presentation(snapshot: &CompactSnapshot) -> Value {
+    let trace = snapshot.prepared_capture().options.trace;
     Value::Seq(
         snapshot
             .roots
             .iter()
-            .map(|branch| branch.projected().map(root_evidence).unwrap_or(Value::Null))
+            .map(|branch| branch.projected().map(|root| root_evidence(root, trace)).unwrap_or(Value::Null))
             .collect(),
     )
 }
@@ -65,7 +67,7 @@ pub(in crate::ffi) fn normalization(snapshot: &CompactSnapshot) -> Value {
     ])
 }
 
-fn root_evidence(root: &CompactRoot) -> Value {
+fn root_evidence(root: &CompactRoot, trace: bool) -> Value {
     let projection = &root.projection;
     let reference = |id: NodeId| {
         projection
@@ -73,7 +75,7 @@ fn root_evidence(root: &CompactRoot) -> Value {
             .map_or(Value::Null, |node| text(&node.reference))
     };
     let refs = |ids: &[NodeId]| Value::Seq(ids.iter().copied().map(reference).collect());
-    let stages = if projection.options.trace {
+    let stages = if trace {
         Value::Seq(
             projection
                 .stages
@@ -106,11 +108,6 @@ fn root_evidence(root: &CompactRoot) -> Value {
         let owners = ids.iter().map(|id| *outline.get(id).unwrap_or(id));
         Value::Seq(owners.filter(|id| seen.insert(*id)).map(reference).collect())
     };
-    let resolved: HashMap<_, _> = projection
-        .resolved_elisions
-        .iter()
-        .map(|(source, destinations)| (*source, destinations.as_slice()))
-        .collect();
     let mut elisions: Vec<_> = projection
         .elisions
         .iter()
@@ -129,9 +126,7 @@ fn root_evidence(root: &CompactRoot) -> Value {
                 ("destinations", refs(&item.destinations)),
                 (
                     "resolved",
-                    resolved
-                        .get(&item.source)
-                        .map_or(Value::Null, |ids| final_refs(ids)),
+                    item.resolved().map_or(Value::Null, final_refs),
                 ),
                 (
                     "evidence",
@@ -163,12 +158,20 @@ fn root_evidence(root: &CompactRoot) -> Value {
             ),
         ]));
     }
+    // Trace the final destination when a field consumes a member. The
+    // member's provisional dispositions are no longer independent claims.
+    let composed: HashSet<_> = root.fields.fields.iter().flat_map(|field| &field.members)
+        .filter(|member| matches!(member.mode, MemberMode::DisplayText | MemberMode::Decoration))
+        .map(|member| member.source).collect();
     let fields = root
         .atoms
         .order
         .iter()
         .filter_map(|id| root.atoms.atoms.get(id))
         .flat_map(|atom| &atom.dispositions)
+        .filter(|row| !composed.contains(&row.fact.key.source))
+        .chain(root.fields.fields.iter().flat_map(|field| &field.dispositions)
+            .filter(|row| composed.contains(&row.fact.key.source)))
         .map(|row| {
             map([
                 ("source", reference(row.fact.key.source)),
@@ -216,8 +219,58 @@ fn root_evidence(root: &CompactRoot) -> Value {
             ),
         ]));
     }
+    let sources = projection.source_order.iter().filter_map(|&id| {
+        let anchor = projection.anchor(id)?;
+        let node = projection.node(id)?;
+        Some(map([
+            ("source", reference(id)),
+            ("parent", node.parent.map_or(Value::Null, reference)),
+            ("scope", reference(node.scope)),
+            ("region", reference(anchor.region)),
+            ("positional", Value::Bool(anchor.positional)),
+            ("text", Value::Bool(anchor.text)),
+            ("independent", Value::Bool(anchor.independent)),
+            ("boundary", Value::Bool(anchor.boundary)),
+        ]))
+    }).collect();
+    let links = &projection.sources.labels;
+    let edges = links.edges.iter().map(|edge| {
+        map([
+            ("label", reference(edge.label)),
+            ("target", reference(edge.target)),
+            ("from_title", Value::Bool(edge.from_title)),
+            ("from_label", Value::Bool(edge.from_label)),
+            ("complete", Value::Bool(edge.complete)),
+            ("local", Value::Bool(edge.local)),
+            ("same_region", Value::Bool(edge.same_region)),
+            ("position", text(edge.position.name())),
+            ("shared", Value::Bool(!links.exclusive(edge.label, edge.target))),
+            ("separate", Value::Bool(links.separate.contains(&edge.label))),
+        ])
+    }).collect();
+    let labels = root.fields.fields.iter().flat_map(|field| {
+        field.members.iter().filter_map(move |member| {
+            let kind = match member.mode {
+                MemberMode::Decoration => "decoration",
+                MemberMode::DisplayText => "display-text",
+                MemberMode::CaptionReference => "caption-reference",
+                _ => return None,
+            };
+            Some(map([
+                ("source", reference(member.source)),
+                ("owner", reference(field.target)),
+                ("kind", text(kind)),
+            ]))
+        })
+    }).collect();
     map([
         ("root", reference(projection.root)),
+        ("sources", Value::Seq(sources)),
+        ("label_edges", Value::Seq(edges)),
+        ("url_peers", if trace {
+            Value::Seq(root.atoms.deferred_native_url_peers.iter().map(|peers| refs(peers)).collect())
+        } else { Value::Null }),
+        ("labels", Value::Seq(labels)),
         ("stages", stages),
         ("elisions", Value::Seq(elisions)),
         ("fields", Value::Seq(fields)),

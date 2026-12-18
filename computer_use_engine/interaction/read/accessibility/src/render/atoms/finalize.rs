@@ -13,9 +13,10 @@ use crate::{
     value::Value,
 };
 
-use super::{AtomPlan, ClaimKind, DispositionKind, FactKey, Fields, Placement, Result, Slot, TextError};
+use super::{AtomPlan, FactKey, Fields, Placement, Result, TextError};
 
 mod urls;
+pub(super) use urls::{select_urls, UrlPlan};
 pub(crate) use urls::{plan_urls, Caption as UrlCaption};
 
 #[derive(Default)]
@@ -32,114 +33,16 @@ pub(crate) struct AtomFinalizeOptions<'a> {
     pub(crate) tokens: &'a [String],
 }
 
-fn share_wrapper_title(
-    atoms: &mut AtomPlan,
-    projection: &Projection,
-    target: NodeId,
-    options: &AtomFinalizeOptions<'_>,
-) {
-    let (Some(control), Some(evidence)) = (projection.node(target), options.evidence) else { return };
-    let Some(wrapper) = control.parent.and_then(|id| projection.node(id)) else { return };
-    if !projection.wrapper_title(wrapper, control, evidence) {
-        return;
-    }
-    // Only a fully rendered caption on this same compound line can stand
-    // in for the wrapper's title. Neither the wrapper nor its role moves.
-    for id in [target, wrapper.id] {
-        if !atoms.atoms.get(&id).is_some_and(|atom| atom.slots.iter().any(|slot| {
-            slot.key == "name" && slot.placement == Placement::Caption && !slot.has_preview()
-                && slot.protection.is_none()
-        })) || options.disclosure.is_some_and(|plan| plan.get(id, "name").is_some()) {
-            return;
-        }
-    }
-    let atom = atoms.atoms.get_mut(&wrapper.id).expect("validated compound wrapper");
-    atom.slots.retain(|slot| slot.key != "name");
-    for item in atom.dispositions.iter_mut().filter(|item| item.slot == "name" && item.target == wrapper.id) {
-        item.kind = DispositionKind::Equivalent;
-        item.target = target;
-        for claim in atom.claims.iter_mut().filter(|claim| claim.fact == item.fact.key) {
-            claim.kind = ClaimKind::Equivalent;
-            claim.target = target;
-        }
-    }
-}
-
-fn share_field_labels(atoms: &mut AtomPlan, projection: &Projection, options: &AtomFinalizeOptions<'_>) -> Result<()> {
-    let Some(interface) = options.interface.filter(|interface| interface.enabled) else {
-        return Ok(());
-    };
-    if !options.compact || !options.public_api || !options.share_descriptions || options.subtree {
-        return Ok(());
-    }
-    let mut applicable = HashMap::new();
-    let mut pending: Vec<_> = interface.roots.iter().rev().map(|id| (*id, Vec::new())).collect();
-    while let Some((id, mut labels)) = pending.pop() {
-        let block = interface.block(id).ok_or(TextError::Invalid("field label block"))?;
-        if let Some(target) = block.field_target_ref.filter(|_| block.layout == "compound-control") {
-            share_wrapper_title(atoms, projection, target, options);
-        }
-        if block.kind == "window" {
-            labels.clear();
-        }
-        if let Some(label) = block.label_ref.filter(|id| {
-            block.kind == "field" && atoms.atoms.contains_key(id) && interface.ref_locations.contains_key(id)
-        }) {
-            labels.push(label);
-        }
-        for source in &block.source_refs {
-            applicable.insert(*source, labels.clone());
-        }
-        pending.extend(block.children.iter().rev().map(|id| (*id, labels.clone())));
-    }
-    for id in &atoms.order {
-        let atom = atoms.atoms.get_mut(id).ok_or(TextError::Invalid("field label atom"))?;
-        let label = atom
-            .slots
-            .iter()
-            .find(|slot| slot.key == "visualLabelRef")
-            .and_then(|slot| slot.value.as_seq())
-            .and_then(|values| {
-                let [label] = values else { return None };
-                projection.by_reference(label.as_str()?)
-            });
-        let Some(label) = label else { continue };
-        if label.id == *id
-            || !applicable.get(id).is_some_and(|labels| labels.contains(&label.id))
-            || projection.node(*id).is_none_or(|node| node.scope != label.scope)
-        {
-            continue;
-        }
-        atom.slots.retain(|slot| slot.key != "visualLabelRef");
-        for item in atom
-            .dispositions
-            .iter_mut()
-            .filter(|item| item.slot == "visualLabelRef" && item.target == *id)
-        {
-            item.slot = "field-label-context".to_owned();
-            item.kind = DispositionKind::Equivalent;
-        }
-        for item in atom
-            .claims
-            .iter_mut()
-            .filter(|item| item.fact.source == *id && item.fact.attribute == "visualLabelRef")
-        {
-            item.kind = ClaimKind::Equivalent;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn complete_slot(
+pub(super) fn complete_field(
     projection: &Projection,
     id: NodeId,
-    slot: &Slot,
+    field: &str,
     evidence: Option<&CompressionEvidence>,
 ) -> bool {
     let Some(evidence) = evidence else { return false };
     projection
         .node(id)
-        .and_then(|node| node.provenance.iter().find(|(key, _)| key == &slot.key))
+        .and_then(|node| node.provenance.iter().find(|(key, _)| key == field))
         .is_some_and(|(_, presented)| {
             !presented.parts.is_empty()
                 && presented.parts.iter().all(|part| {
@@ -170,7 +73,7 @@ fn field_size(value: &str) -> usize {
         || value.starts_with(['<', '+', '~', '|'])
         || value.contains("(partial:")
         || value.contains("(showing ")
-        || value.contains("+menu") || value.starts_with("same text as element ");
+        || value.starts_with("same text as element ");
     if quote {
         quoted_size(value)
     } else {
@@ -217,13 +120,13 @@ fn finalize_text_slots(atoms: &mut AtomPlan, projection: &Projection, options: &
             // A fully displayed fragment is still a fragment. Only a complete
             // source can stand in for another item's matching caption.
             slot.complete_caption = matches!(slot.key.as_str(), "name" | "description")
-                && complete_slot(projection, *id, slot, options.evidence);
+                && complete_field(projection, *id, &slot.key, options.evidence);
             if slot.placement == Placement::Block
                 && !slot.has_preview()
                 && options
                     .disclosure
                     .is_none_or(|disclosure| disclosure.get(*id, &slot.key).is_none())
-                && complete_slot(projection, *id, slot, options.evidence)
+                && complete_field(projection, *id, &slot.key, options.evidence)
                 && slot
                     .value
                     .as_str()
@@ -273,16 +176,12 @@ pub(crate) fn finalize_atoms(
     projection: &Projection,
     options: &AtomFinalizeOptions<'_>,
 ) -> Result<()> {
-    share_field_labels(atoms, projection, options)?;
     finalize_text_slots(atoms, projection, options)?;
     if let Some(evidence) = options.evidence {
         record_folded_captions(atoms, projection, evidence);
     }
-    urls::finalize_urls(atoms, projection, options)?;
-    // Four marks amortize the in-band legend, even on rows with no other fields.
-    atoms.compact_menu = atoms.captured_details && options.compact
-        && atoms.atoms.values().filter(|atom| super::plain_menu(atom)).take(4).count() == 4;
-    atoms.shared_index_basis = atoms
+    let deferred_indices = atoms.demand.collection_details.iter().filter(|(_, key)| *key == "index").take(3).count();
+    atoms.shared_index_basis = deferred_indices + atoms
         .atoms
         .values()
         .flat_map(|atom| &atom.slots)

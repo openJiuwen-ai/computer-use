@@ -3,12 +3,14 @@
 //! A read retains one fact owner and one index of native identities across its
 //! acquisition, preview, and formally numbered presentation.
 
-use std::{collections::HashMap, sync::{Arc, OnceLock}};
+use std::{collections::HashMap, sync::{Arc, Mutex, OnceLock}};
+
+mod analysis;
 
 use super::{
     capabilities::{operation_capabilities, input_containers},
     facts::{self, FactSnapshot, FactsError},
-    geometry::{collect_bounds, Geometry},
+    geometry::Geometry,
     numbering::{acquisition_aliases, NodeId, NumberingError, Part, PartAliases, SessionAliases},
     projection::{branch_members, BranchError, CompressionEvidence, Projection, ProjectionError, ProjectionEvent, ProjectionOptions},
     render::fallback::{FailureStage, PresentationFailure},
@@ -49,6 +51,8 @@ impl From<ProjectionError> for CaptureError {
 
 pub(crate) struct ReadCapture {
     pub(crate) snapshot: FactSnapshot,
+    pub(crate) work: crate::work::Work,
+    pub(crate) reports: Arc<[facts::reports::SourceReport]>,
     session: String,
     surface: Option<String>,
     scope_kind: Option<String>,
@@ -56,9 +60,12 @@ pub(crate) struct ReadCapture {
     ordinals: HashMap<String, NodeId>,
     source_order: Vec<NodeId>,
     features: Vec<String>,
-    geometry: OnceLock<(Arc<Geometry>, Geometry)>,
     compression_evidence: OnceLock<Arc<CompressionEvidence>>,
     projection_sources: ProjectionSources,
+    pub(crate) detail_index: OnceLock<crate::render::details::DetailIndex>,
+    bindings: Mutex<Option<(PartAliases, Arc<SemanticTree>)>>,
+    recipe: OnceLock<semantic::bindings::Recipe>,
+    analysis: analysis::Analysis,
 }
 
 pub(crate) struct PreparedCapture {
@@ -70,9 +77,11 @@ pub(crate) struct PreparedCapture {
     pub(crate) evidence: Arc<CompressionEvidence>,
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedBranch {
-    pub(crate) members: Vec<NodeId>,
+    pub(crate) members: Arc<[NodeId]>,
     pub(crate) projection: Result<Arc<Projection>, FailedPreparation>,
+    pub(crate) layout: Arc<OnceLock<Arc<crate::geometric::GeometricPlan>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +204,7 @@ impl ReadCapture {
             .ok_or(CaptureError::Invalid("missing native session"))?.to_owned();
         let surface = match snapshot.metadata.get("surface") {
             None | Some(Value::Null) => None,
-            Some(Value::Text(value)) => Some(value.clone()),
+            Some(Value::Text(value)) => Some(value.as_str().to_owned()),
             _ => return Err(CaptureError::Invalid("invalid observed surface")),
         };
         let native = snapshot.observation.get("nodes").and_then(Value::as_map)
@@ -206,18 +215,40 @@ impl ReadCapture {
             .map(|name| ordinals.get(name).copied().ok_or(CaptureError::Invalid("unknown native identity")))
             .collect::<Result<_, _>>()?;
         let tokens = native.iter().map(|(name, _)| name.clone()).collect();
-        let projection_sources = ProjectionSources::new(&snapshot, &ordinals);
+        let reports = facts::reports::collect(&snapshot, &ordinals);
+        let mut projection_sources = ProjectionSources::new(&snapshot, &ordinals);
+        let work = if snapshot.metadata.get("provider_inputs").is_some() {
+            let observed = snapshot.facts.get("nodes").and_then(Value::as_seq).unwrap_or_default().iter()
+                .filter(|row| row.get("observed").and_then(Value::as_bool) == Some(true)).count();
+            crate::work::Work::traced(observed)
+        } else {
+            crate::work::Work::default()
+        };
+        projection_sources.work = work.clone();
         Ok(Arc::new(Self {
-            snapshot, session, surface, scope_kind, tokens, ordinals, source_order, features,
-            geometry: OnceLock::new(),
+            snapshot, work, reports, session, surface, scope_kind, tokens, ordinals, source_order, features,
             compression_evidence: OnceLock::new(),
-            projection_sources,
+            projection_sources, detail_index: OnceLock::new(),
+            bindings: Mutex::default(), recipe: OnceLock::new(),
+            analysis: Default::default(),
         }))
     }
 
     pub(crate) fn observed_node(&self, token: &str) -> Option<&Value> {
         let id = self.ordinals.get(token)?;
         self.snapshot.observation.get("nodes")?.as_map()?.get(id.0).map(|(_, node)| node)
+    }
+
+    pub(crate) fn report(&self, token: &str) -> Option<&facts::reports::SourceReport> {
+        self.reports.get(self.ordinals.get(token)?.0)
+    }
+
+    pub(crate) fn source_evidence(&self) -> Value {
+        if self.snapshot.metadata.get("provider_inputs").is_none() { return Value::Null; }
+        let bounds = self.projection_sources.measured_bounds();
+        Value::Map(self.tokens.iter().zip(self.reports.iter()).enumerate().map(|(i, (token, report))| {
+            (token.clone(), report.diagnostic(bounds.and_then(|index| index.status.get(i))))
+        }).collect())
     }
 
     pub(crate) fn control_states(&self, token: &str) -> Option<Value> {
@@ -243,22 +274,46 @@ impl ReadCapture {
     }
 
     pub(crate) fn project(&self, aliases: &PartAliases) -> Result<SemanticTree, CaptureError> {
-        let scope = self.scope_kind.clone().map_or(Value::Null, Value::Text);
-        let features = Value::Seq(self.features.iter().cloned().map(Value::Text).collect());
-        Ok(semantic::project_numbered(
+        self.work.capture("semantic_builds");
+        let scope = self.scope_kind.clone().map_or(Value::Null, Value::text);
+        let features = Value::Seq(self.features.iter().cloned().map(Value::text).collect());
+        let (tree, recipe) = semantic::project_numbered(
             &self.snapshot, &self.part(), &self.ordinals, &self.projection_sources, aliases, &scope, &features,
-        )?.into())
+        )?;
+        let _ = self.recipe.set(recipe);
+        Ok(tree.into())
     }
 
-    fn bounds(&self) -> &(Arc<Geometry>,Geometry) {
-        self.geometry.get_or_init(|| {
-            let (visible,remaining) = collect_bounds(&self.snapshot.observation);
-            (Arc::new(visible),remaining)
-        })
+    /// Keep the provisional tree movable until a public view actually needs
+    /// it. A newly assigned display map changes structured reference fields
+    /// only. This lock is never held across a callback or a budget check.
+    pub(crate) fn bound(&self, aliases: &PartAliases) -> Result<Arc<SemanticTree>, CaptureError> {
+        let mut cache = self.bindings.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((old, semantic)) = cache.as_mut() {
+            if old != aliases {
+                let recipe = self.recipe.get().ok_or(CaptureError::Invalid("missing binding recipe"))?;
+                let mapper = semantic::bindings::Rebind::new(old, aliases, recipe);
+                if Arc::strong_count(semantic) > 1 { self.work.capture("live_publication_bindings"); }
+                if let Err(error) = mapper.semantic(Arc::make_mut(semantic)) {
+                    *cache = None;
+                    return Err(error.into());
+                }
+                self.work.capture("alias_bindings");
+                old.clone_from(aliases);
+            }
+            return Ok(Arc::clone(semantic));
+        }
+        let semantic = Arc::new(self.project(aliases)?);
+        *cache = Some((aliases.clone(), Arc::clone(&semantic)));
+        Ok(semantic)
     }
 
-    pub(crate) fn geometry(&self) -> &Arc<Geometry> { &self.bounds().0 }
-    pub(crate) fn other_bounds(&self) -> &Geometry { &self.bounds().1 }
+    pub(crate) fn bounds(&self) -> &crate::geometry::BoundsIndex {
+        self.projection_sources.bounds(&self.snapshot)
+    }
+
+    pub(crate) fn geometry(&self) -> &Arc<Geometry> { &self.bounds().layout }
+    pub(crate) fn other_bounds(&self) -> &Geometry { &self.bounds().excluded }
 
     // Evidence resolves every display reference back to this capture's
     // NodeId. Renumbering changes the presentation, but not the evidence
@@ -269,11 +324,20 @@ impl ReadCapture {
         if let Some(evidence) = self.compression_evidence.get() {
             return Ok(Arc::clone(evidence));
         }
-        let evidence = Arc::new(CompressionEvidence::capture(&self.snapshot, semantic, ids)?);
+        let mut evidence = CompressionEvidence::capture(&self.snapshot, semantic, ids)?;
+        evidence.reports = Arc::clone(&self.reports);
+        evidence.spatial = Arc::clone(&self.bounds().status);
+        self.work.capture("native_relation_builds");
+        evidence.native = Some(Arc::new(crate::geometric::SourceRelations::capture(&self.snapshot)));
+        let evidence = Arc::new(evidence);
         Ok(Arc::clone(self.compression_evidence.get_or_init(|| evidence)))
     }
 
     pub(crate) fn tokens(&self) -> &[String] { &self.tokens }
+
+    pub(crate) fn ordinal(&self, token: &str) -> Option<NodeId> {
+        self.ordinals.get(token).copied()
+    }
 
     pub(crate) fn prepare(
         self: &Arc<Self>, aliases: &PartAliases, options: ProjectionOptions,
@@ -284,88 +348,11 @@ impl ReadCapture {
     pub(crate) fn prepare_checked<E: From<CaptureError>>(
         self: &Arc<Self>, aliases: &PartAliases, options: ProjectionOptions, checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<PreparedCapture, E> {
-        let semantic = Arc::new(self.project(aliases).map_err(E::from)?);
-        self.prepare_projected_checked(aliases, semantic, options, checkpoint)
+        let semantic = self.bound(aliases).map_err(E::from)?;
+        self.prepare_bound_checked(aliases, semantic, options, checkpoint)
     }
 
-    pub(super) fn prepare_projected_checked<E: From<CaptureError>>(
-        self: &Arc<Self>, aliases: &PartAliases, semantic: Arc<SemanticTree>, options: ProjectionOptions,
-        mut checkpoint: impl FnMut() -> Result<(), E>,
-    ) -> Result<PreparedCapture, E> {
-        checkpoint()?;
-        let ids = self.display_index(aliases);
-        let evidence = self.evidence(&semantic, &ids)
-            .map_err(CaptureError::from).map_err(E::from)?;
-        let geometry = Arc::clone(self.geometry());
-        let roots = semantic.get("roots").and_then(Value::as_seq)
-            .ok_or(CaptureError::Invalid("missing semantic roots"))?;
-        let mut branches = Vec::with_capacity(roots.len());
-        for root in roots {
-            let members = match branch_members(root, &ids, &mut checkpoint) {
-                Ok(members) => members,
-                Err(BranchError::Source(error)) => return Err(CaptureError::from(error).into()),
-                Err(BranchError::Budget(error)) => return Err(error),
-            };
-            let projection = match prepare_root(root, &ids, options.clone(), &evidence, &geometry) {
-                Ok(projection) => Ok(Arc::new(projection)),
-                Err(error) => {
-                    let failure = projection_failure(error).map_err(CaptureError::from)?;
-                    let references = members.iter().map(|id| aliases.alias(*id).map(|reference| reference.to_string())
-                        .ok_or(CaptureError::Invalid("prepared branch source alias")))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Err(FailedPreparation { references, failure })
-                }
-            };
-            branches.push(PreparedBranch { members, projection });
-        }
-        checkpoint()?;
-        Ok(PreparedCapture { capture: Arc::clone(self), options, semantic, branches, geometry, evidence })
-    }
-
-    pub(super) fn preview_projected_checked<E: From<CaptureError>>(
-        &self, aliases: &PartAliases, semantic: &Value, checkpoint: impl FnMut() -> Result<(), E>,
-    ) -> Result<Vec<NodeId>, E> {
-        self.preview_projected_traced_checked(aliases, semantic, None, checkpoint)
-    }
-
-    pub(super) fn preview_projected_traced_checked<E: From<CaptureError>>(
-        &self, aliases: &PartAliases, semantic: &Value, mut trace: Option<&mut Vec<ProjectionEvent>>,
-        mut checkpoint: impl FnMut() -> Result<(), E>,
-    ) -> Result<Vec<NodeId>, E> {
-        checkpoint()?;
-        let ids = self.display_index(aliases);
-        let roots = semantic.get("roots").and_then(Value::as_seq)
-            .ok_or(CaptureError::Invalid("missing semantic roots"))?;
-        let options = ProjectionOptions { compact: true, ..ProjectionOptions::default() };
-        let mut evidence = None;
-        let mut order = Vec::new();
-        for root in roots {
-            let members = match branch_members(root, &ids, &mut checkpoint) {
-                Ok(members) => members,
-                Err(BranchError::Source(error)) => return Err(CaptureError::from(error).into()),
-                Err(BranchError::Budget(error)) => return Err(error),
-            };
-            let evidence = evidence.get_or_insert_with(|| self.evidence(semantic, &ids));
-            // Legacy numbering uses the uncompressed source order for a branch
-            // whose presentation fails, then continues with any later branches.
-            let projected = evidence.as_ref().map_err(Clone::clone).and_then(|evidence| {
-                self.project_preview_root(root, &ids, options.clone(), evidence, trace.as_deref_mut())
-            }).and_then(|projection| projection.visible_order());
-            let visible = match projected {
-                Ok(visible) => visible,
-                Err(error @ ProjectionError::Unsupported(_)) => return Err(CaptureError::from(error).into()),
-                Err(_) => members,
-            };
-            for batch in visible.chunks(128) {
-                checkpoint()?;
-                order.extend_from_slice(batch);
-            }
-        }
-        checkpoint()?;
-        Ok(order)
-    }
-
-    fn project_preview_root(
+    fn project_root(
         &self, root: &Value, ids: &HashMap<String, NodeId>, options: ProjectionOptions,
         evidence: &CompressionEvidence, mut trace: Option<&mut Vec<ProjectionEvent>>,
     ) -> Result<Projection, ProjectionError> {
@@ -384,7 +371,7 @@ impl ReadCapture {
             })?;
             ProjectionEvent::scope(trace, "CompressionPipeline", |trace| {
                 let mut projection = ProjectionEvent::scope(trace, "build_presentation_ir", |_| {
-                    Projection::build_presentation_ir(input, ids)
+                    Projection::build_presentation_ir(input, ids, self.work.clone())
                 })?;
                 if let Some(trace) = trace.as_deref_mut() {
                     projection.compress_with_lifecycle(evidence, geometry, trace)?;
@@ -414,15 +401,6 @@ fn projection_failure(error: ProjectionError) -> Result<PresentationFailure, Pro
         error @ ProjectionError::Unsupported(_) => return Err(error),
     };
     Ok(PresentationFailure { error: kind, detail, stage: FailureStage::Preparation })
-}
-
-fn prepare_root(
-    root: &Value, ids: &HashMap<String, NodeId>, options: ProjectionOptions,
-    evidence: &CompressionEvidence, geometry: &Geometry,
-) -> Result<Projection, ProjectionError> {
-    let mut projection = Projection::prepare(root, ids, options)?;
-    projection.compress(evidence, geometry)?;
-    Ok(projection)
 }
 
 #[cfg(test)]
@@ -496,7 +474,7 @@ mod tests {
             panic!("both source branches must remain in order");
         };
         let failure = failed.projection.as_ref().err().expect("source-preserving preparation failure");
-        assert_eq!(failed.members, [NodeId(1), NodeId(0)]);
+        assert_eq!(*failed.members, [NodeId(1), NodeId(0)]);
         assert_eq!(failure.references, ["1", "0"]);
         assert_eq!(failure.failure.error, "KeyError");
         assert_eq!(failure.failure.detail, "'role'");
@@ -715,7 +693,7 @@ mod tests {
         let CompactBranch::Projected(root) = &mut compact.roots[0] else {
             panic!("original root should have a geometric projection");
         };
-        root.interface.roots.push(BlockId(usize::MAX));
+        Arc::make_mut(&mut root.interface).roots.push(BlockId(usize::MAX));
         let mut fallback = compact.render(&mut Default::default()).unwrap();
         let [RenderedPart::Section(section), ..] = &fallback.body.parts[..] else {
             panic!("uncompressed root section was not retained");

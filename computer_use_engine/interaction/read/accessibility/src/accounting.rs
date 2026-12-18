@@ -14,7 +14,7 @@ use super::{
     projection::Projection,
     render::{
         atoms::{policy, AtomPlan, Claim, ClaimKind},
-        details::DetailSource,
+        details::render_issues,
         lines::reference_set,
         text::{json, JsonFormat},
         TextError,
@@ -88,7 +88,7 @@ pub(crate) struct AccountingPlan {
     pub(crate) uncovered: Vec<&'static str>,
 }
 
-fn text(value: impl Into<String>) -> Value { Value::Text(value.into()) }
+fn text(value: impl Into<crate::value::TextValue>) -> Value { Value::Text(value.into()) }
 
 fn map<K: Into<String>>(items: impl IntoIterator<Item = (K, Value)>) -> Value {
     Value::Map(items.into_iter().map(|(key, value)| (key.into(), value)).collect())
@@ -119,7 +119,8 @@ fn exact(a: &Value, b: &Value) -> bool {
 
 fn scalar(value: &Value) -> String {
     match value {
-        Value::Text(value) | Value::BigInt(value) => value.clone(),
+        Value::Text(value) => value.as_str().to_owned(),
+        Value::BigInt(value) => value.clone(),
         Value::Int(value) => value.to_string(),
         Value::Float(value) => super::value::decimal::float(*value, true),
         Value::Bool(value) => if *value { "True".into() } else { "False".into() },
@@ -208,7 +209,7 @@ fn claim_kind(part: &AccountingPart<'_>, claim: &Claim) -> &'static str {
     let source = claim.target;
     let attribute = claim.fact.attribute.as_str();
     if part.collections.is_some_and(|collections| collections.tables.values().any(|table|
-        table.detail_fields.iter().any(|item| item.reference == source && item.slot.key == attribute)))
+        table.detail_fields.iter().any(|item| item.reference == source && item.key == attribute)))
     {
         "details"
     } else if part.groups.is_some_and(|groups| groups.groups.iter().any(|group|
@@ -543,7 +544,7 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
                 rendered[index].push(format!("\t{reference} {field_name}: {}", quoted(&excerpt.source.value)?));
                 records.push(map([
                     ("ref", text(reference)), ("field", text(field_name)), ("attribute", text(&excerpt.source.attribute)),
-                    ("value", text(&excerpt.source.value)), ("ranges", Value::Seq(excerpt.fragments.iter().map(|item|
+                    ("value", Value::Text(excerpt.source.value.clone())), ("ranges", Value::Seq(excerpt.fragments.iter().map(|item|
                         Value::Seq(vec![Value::Int(item.start as i64), Value::Int(item.end as i64)])).collect())),
                     ("native", text(sources.token(owner)?)),
                     ("visibility", text("details")), ("representation", text(descriptions[index])), ("target", text(reference)),
@@ -603,11 +604,10 @@ pub(crate) fn plan(request: &AccountingRequest<'_>) -> Result<AccountingPlan> {
     }
     let issues = seq(request.snapshot.observation.get("issues"));
     if !issues.is_empty() {
-        let native = DetailSource::new(
-            sources.capture("backend")?, sources.capture("session")?, sources.capture("id")?, &[],
-            &request.snapshot.facts, issues, sources.refs.iter().map(|(reference, token)| (*reference, *token)),
-        )?.with_typed_alternatives(request.snapshot.metadata.get("issue_alternatives"));
-        let (rendered, records) = native.read_issues(None)?;
+        let (rendered, records) = render_issues(
+            sources.capture("session")?, sources.capture("id")?, request.snapshot.metadata.get("issue_alternatives"),
+            None, issues.iter().enumerate(), |token| sources.aliases.get(token).copied().map(text),
+        )?;
         if !rendered.is_empty() { output.diagnostic_prefixes.push(rendered); }
         for record in records {
             let Value::Map(mut record) = record else { return Err(TextError::Invalid("native issue record")); };

@@ -110,17 +110,16 @@ def described_tool(engine, label="Remove", name="Operation:Remove\nTarget:none",
     return document(engine, raw)
 
 
-def test_command_description_equal_to_the_first_named_value_is_already_visible(native_read):
+def test_multiline_command_keeps_its_readable_description_and_full_callable_name(native_read):
     before = described_tool(native_read)
     literal = r'"Operation:Remove\nTarget:none"'
-    assert f"Secondary Actions: [name: {literal}]" in before[1].text
-    assert before[1].text.count("Remove") == 1
+    assert f"Secondary Actions: Remove [name: {literal}]" in before[1].text
     assert literal in CapturedElementDetails.from_document(before[1])(2).text
     for label in ("Detach", "", "move"):
         after = described_tool(native_read, label)
         assert before[0].refs == after[0].refs
         assert literal in delta(before, after)
-        assert f"[name: {literal}]" in delta(after, before)
+        assert f"Remove [name: {literal}]" in delta(after, before)
     assert f"Remove [name: {literal}]" in described_tool(native_read, other="Remove")[1].text
     assert "Remove [name:" in described_tool(native_read, name="Operation:Remove now\nTarget:none")[1].text
     assert "Remove [name:" in described_tool(native_read, name="Operation:Add\nTarget:Remove")[1].text

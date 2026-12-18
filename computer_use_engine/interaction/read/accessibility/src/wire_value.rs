@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use super::value::Value;
 use super::wire::{WireError, WireResult};
 
+mod mobile;
 mod url;
 mod windows_pool;
 use url::resolve_url;
@@ -153,7 +154,7 @@ impl<'a> WireValues<'a> {
             &["metadataValues", "readMetadata", "propertyPool"])?;
         let platform = raw.get("platform").and_then(Value::as_str).unwrap_or("");
         if raw.get("kind").and_then(Value::as_str) != Some("observation")
-            || !matches!(platform, "macos" | "windows" | "linux")
+            || !matches!(platform, "macos" | "windows" | "linux" | "android" | "ios")
         {
             return Err(WireError::Invalid("driver observation: unsupported transport format"));
         }
@@ -240,6 +241,7 @@ impl<'a> WireValues<'a> {
         }
         text(details.get("observation_id").unwrap())?;
         text(details.get("surface").unwrap_or(&Value::Null))?;
+        mobile::validate(platform, details, rows)?;
         wire.open_windows_pools()?;
         Ok(wire)
     }
@@ -364,38 +366,38 @@ impl<'a> WireValues<'a> {
             }
         }
         if native_type == "CFDate" && matches!(data, Value::Int(_) | Value::BigInt(_) | Value::Float(_)) {
-            return Ok(map([("nativeType", Value::Text("CFDate".to_owned())), ("absoluteTime", data)]));
+            return Ok(map([("nativeType", Value::text("CFDate".to_owned())), ("absoluteTime", data)]));
         }
         let metadata = Value::Map(metadata);
         if native_type == "CFURL" {
             if let (Some(data_text), Some(base)) = (data.as_str(), metadata.get("base").and_then(Value::as_str)) {
                 self.has_semantic_urls = true;
                 if self.semantic_values {
-                    return resolve_url(base, data_text).map(Value::Text);
+                    return resolve_url(base, data_text).map(Value::text);
                 }
                 return Ok(data);
             }
         }
         if let Value::Bytes(data) = data {
             if matches!(metadata.get("string_encoding").and_then(Value::as_str), Some("utf-16le" | "utf-16-le")) {
-                return decode_utf16(&data).map(Value::Text);
+                return decode_utf16(&data).map(Value::text);
             }
             return Ok(map([
-                ("nativeType", Value::Text(native_type.to_owned())),
-                ("base64", Value::Text(encode_base64(&data))),
+                ("nativeType", Value::text(native_type.to_owned())),
+                ("base64", Value::text(encode_base64(&data))),
             ]));
         }
         if let Some(raw_bytes) = raw_bytes {
             if matches!(metadata.get("raw_encoding").and_then(Value::as_str), Some("utf-16le" | "utf-16-le")) {
-                return decode_utf16(&raw_bytes).map(Value::Text);
+                return decode_utf16(&raw_bytes).map(Value::text);
             }
         }
         if let Value::Float(number) = data {
             if !number.is_finite() {
                 let name = if number.is_nan() { "NaN" } else if number.is_sign_positive() { "+Infinity" } else { "-Infinity" };
                 return Ok(map([
-                    ("nativeType", Value::Text(native_type.to_owned())),
-                    ("value", Value::Text(name.to_owned())),
+                    ("nativeType", Value::text(native_type.to_owned())),
+                    ("value", Value::text(name.to_owned())),
                 ]));
             }
         }
@@ -450,11 +452,11 @@ impl<'a> WireValues<'a> {
         if pairs.iter().all(|(key, _)| key.as_str().is_some_and(|key| keys.insert(key))) {
             return Ok(Value::Map(pairs.into_iter().map(|(key, value)| {
                 let Value::Text(key) = key else { unreachable!() };
-                (key, value)
+                (key.into(), value)
             }).collect()));
         }
         let pairs = Value::Seq(pairs.into_iter().map(|(key, value)| Value::Seq(vec![key, value])).collect());
-        Ok(map([("nativeType", Value::Text(native_type.to_owned())), (tag, pairs)]))
+        Ok(map([("nativeType", Value::text(native_type.to_owned())), (tag, pairs)]))
     }
 
     fn item(&mut self, raw: &Value, depth: usize) -> WireResult<Value> {
@@ -695,7 +697,8 @@ impl<'a> WireValues<'a> {
 
 fn owned_size(value: &Value) -> usize {
     let children = match value {
-        Value::Text(text) | Value::BigInt(text) => text.len(),
+        Value::Text(text) => text.len(),
+        Value::BigInt(text) => text.len(),
         Value::Bytes(data) => data.len(),
         Value::Seq(items) => items.iter().map(owned_size).sum(),
         Value::Map(fields) => fields.iter().map(|(key, value)| {
@@ -815,7 +818,7 @@ mod tests {
         let reference = decode_json(br#"{"metadataValue":0}"#).unwrap();
         let bad_reference = decode_json(br#"{"metadataValue":2}"#).unwrap();
         let before = wire.remaining;
-        let names = Value::Seq(vec![Value::Text("AXTitle".to_owned())]);
+        let names = Value::Seq(vec![Value::text("AXTitle".to_owned())]);
         assert_eq!(wire.metadata_value(&reference, 94), Ok(names.clone()));
         assert_eq!(wire.metadata_value(&reference, 94), Ok(names));
         assert_eq!(wire.metadata_value(&reference, 95), Err(BUDGET_ERROR));
@@ -889,9 +892,9 @@ mod tests {
         let input = decode_json(br#"{"nativeType":"CFURL","data":"../item%20one","metadata":[["base",{"nativeType":"CFURL","data":"file:///tmp/parent/"}]]}"#).unwrap();
         let mut query = WireValues::new(&raw, false).unwrap();
         let mut semantic = WireValues::new(&raw, true).unwrap();
-        assert_eq!(query.value(&input, 0), Ok(Value::Text("../item%20one".to_owned())));
+        assert_eq!(query.value(&input, 0), Ok(Value::text("../item%20one".to_owned())));
         assert!(query.has_semantic_urls);
-        assert_eq!(semantic.value(&input, 0), Ok(Value::Text("file:///tmp/item%20one".to_owned())));
+        assert_eq!(semantic.value(&input, 0), Ok(Value::text("file:///tmp/item%20one".to_owned())));
         assert_eq!(
             resolve_url("https://example.test/base/", "item"),
             Ok("https://example.test/base/item".to_owned())

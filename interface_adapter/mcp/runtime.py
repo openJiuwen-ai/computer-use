@@ -388,7 +388,8 @@ class Runtime:
 
     def publish_observation(self, run, observation, reserved):
         gap = observation.get("presentationGap")
-        text = gap or self.presenter.text(observation)
+        context = {}
+        text = gap or self.presenter.text(observation, context=context)
         delivery = observation.get("imageDelivery")
         # Reserve only the minimum retrieval instructions. emit_image can
         # then try the real caption, including any context the body supplies.
@@ -427,8 +428,10 @@ class Runtime:
             else:
                 if "capturedAfterAction" in observation:
                     mark["capturedAfterAction"] = observation["capturedAfterAction"]
+                if context:
+                    mark["context"] = {key: context[key] for key in ("id", "mode", "requires")}
                 run.setdefault("publishedObservations", {})[id(run["output"].content[-1])] = (text, mark)
-                self.presenter.delivered(observation)
+                self.presenter.delivered(observation, context=context)
                 run["deliveredObservations"].append(observation.get("sourceState", observation["state"]))
         elif deferred and name is not None:
             run.setdefault("missedCaptures", []).append((self._next_captured_observation, name))
@@ -1285,6 +1288,12 @@ class Runtime:
 
         meta = result["_meta"]["computer-use"]
         meta["observationBlocks"] = marks(run.get("publishedObservations", {}))
+        contexts = []
+        for mark in meta["observationBlocks"]:
+            if context := mark.pop("context", None):
+                contexts.append({"index": mark["index"], "sha256": mark["sha256"], **context})
+        if contexts:
+            meta["observationContext"] = contexts
         if omitted := run.get("omittedObservations"):
             meta["omittedObservationBlocks"] = marks(omitted)
         completed = self.executor.take_activity_reports()

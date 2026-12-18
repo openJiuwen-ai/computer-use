@@ -79,7 +79,7 @@
         // Separately fail only that root's terminal formatting after successful preparation.
         let mut terminal = normal(&after);
         let [_, CompactBranch::Projected(related)] = terminal.roots.as_mut_slice() else { panic!("two prepared roots") };
-        related.interface.roots.push(BlockId(usize::MAX));
+        std::sync::Arc::make_mut(&mut related.interface).roots.push(BlockId(usize::MAX));
 
         let recovered = normal(&after);
         for (failed, comparison, preparation_failed) in

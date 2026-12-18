@@ -32,6 +32,7 @@ mod unicode_tables {
 mod value;
 mod wire;
 mod wire_value;
+mod work;
 
 use pyo3::prelude::*;
 

@@ -104,9 +104,11 @@ def test_changed_column_keeps_the_owner_and_the_editor_without_unrelated_values(
     editor = f"{ids['edit1']} text field Value: Juniper"
     original = before[1].text
     assert original.index(owner) < original.index(editor) < original.index("Field 1-1")
+    assert f"Column 1: {owner}" in original
+    assert f'Column 3: {ids["c12"]} "65"' in original
     for change, amount in [(delta(before, after), "350"), (delta(after, before), "65")]:
         assert owner in change and change.count(editor) == 1 and "AXConfirm" not in change
-        assert f'{ids["c12"]} "{amount}"' in change
+        assert f'Column 3: {ids["c12"]} "{amount}"' in change
         assert "Field 1-1" not in change and "Field 1-3" not in change and "Alder" not in change
     renamed = delta(before, editable_records(native_read, title="Cedar", amount="350"))
     assert renamed.count("Cedar, Actions: AXConfirm") == 1 and "Juniper" not in renamed and "350" in renamed
@@ -162,7 +164,7 @@ def test_short_first_cell_has_the_same_owner_as_a_long_one_when_another_value_ch
     assert before[0].refs == after[0].refs
     for change, amount in [(delta(before, after), "350"), (delta(after, before), "65")]:
         assert f'{ids["edit1"]} text field Value: Juniper' in change and "Alder" not in change
-        assert f'{ids["c12"]} "{amount}"' in change
+        assert f'Column 3: {ids["c12"]} "{amount}"' in change
         assert "Field 1-1" not in change and "Field 1-3" not in change and "AXConfirm" not in change
 
 

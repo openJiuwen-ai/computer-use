@@ -204,6 +204,11 @@ def observation_facts(raw, snapshot, prepared, *, document=None):
     Pass the actual single-tree DisplayDocument when it has a scope or a text prefix.
     This function never promotes a comparison to the presenter's delivered baseline.
     """
+    # Sampling is deliberately before the auditor's own details and layout queries.
+    measure = getattr(snapshot.capture, "read_work", None)
+    work = measure() if measure is not None else None
+    inspect_sources = getattr(snapshot.capture, "read_evidence", None)
+    reports = inspect_sources() if inspect_sources is not None else None
     if document is None:
         document = DisplayDocument.tree(prepared)
     (part,) = (item for item in document.parts if isinstance(item, DisplayTree))
@@ -266,6 +271,7 @@ def observation_facts(raw, snapshot, prepared, *, document=None):
                 "role": view.get("role"),
                 "states": view.get("states"),
                 "bounds": view.get("geometry", {}).get("bounds"),
+                "source_report": reports.get(token) if reports is not None else None,
                 "parent_ref": record.get("parent"),
                 "prepared_target": ref in targets,
                 "body_record": bool(record) if records is not None else None,
@@ -282,6 +288,7 @@ def observation_facts(raw, snapshot, prepared, *, document=None):
         "roots": list(snapshot.roots),
         "scope": list(part.scope),
         "projection": projection,
+        "work": work,
         "nodes": nodes,
         "shared": shared,
         "unavailable": unavailable,

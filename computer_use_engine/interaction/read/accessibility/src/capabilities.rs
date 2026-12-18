@@ -178,10 +178,18 @@ pub(crate) fn operation_capabilities(
         let conflict = conflicts.get(node).copied().unwrap_or_default();
         let capabilities = if platform == "macos" {
             observed_capabilities(row, features, scope_kind, conflict)?
+        } else if matches!(platform, "android" | "ios") {
+            // The v1 profile only accepts offline observations. A declared
+            // action belongs to the source and grants no live SDK binding.
+            Capabilities::all(Support::Unavailable)
         } else {
             portable::capabilities(platform, row, features, scope_kind, conflict)?
         };
-        output.push((node.to_owned(), capabilities.record()));
+        let mut record = capabilities.record();
+        if matches!(platform, "android" | "ios") {
+            if let Value::Map(fields) = &mut record { fields.push(("observationOnly".into(), Value::Bool(true))); }
+        }
+        output.push((node.to_owned(), record));
     }
     Some(Value::Map(output))
 }
@@ -193,7 +201,8 @@ pub(crate) fn input_containers(platform: &str, rows: &[Value]) -> Option<Value> 
     let mut output = Vec::with_capacity(rows.len());
     for row in rows {
         let node = row.get("node")?.as_str()?;
-        output.push((node.to_owned(), Value::Bool(portable::input_container(platform, row)?)));
+        let container = !matches!(platform, "android" | "ios") && portable::input_container(platform, row)?;
+        output.push((node.to_owned(), Value::Bool(container)));
     }
     Some(Value::Map(output))
 }

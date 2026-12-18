@@ -59,7 +59,7 @@ pub(super) fn reported(source: &Source<'_>, owner: NodeId) -> Vec<ReportedMember
                 continue;
             };
             let contained = source.member(id, owner) || unit == "cells"
-                && source.atom(id).and_then(|atom| atom.parent)
+                && source.projected(id).and_then(|node| node.parent)
                     .is_some_and(|row| source.member(id, row) && source.member(row, owner));
             if contained && seen.insert(id) {
                 members.push(id);
@@ -203,7 +203,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
             })
         })
         .collect();
-    let partial = source.atom(reference)?.coverage.partial() || projected.len() < rows.len();
+    let partial = source.projected(reference)?.partial_children() || projected.len() < rows.len();
     let mut reports = reported(source, reference);
     reports.retain(|set| set.kind != "rows" || set.partial
         || !set.members.iter().copied().eq(projected.iter().map(|row| row.reference)));
@@ -244,7 +244,7 @@ pub(super) fn prepare(source: &Source<'_>, reference: NodeId, geometry: &Geometr
         detail_fields: Vec::new(),
         outline_level_runs: Vec::new(),
     };
-    presentation::share_prefixes(&mut plan, source);
-    presentation::defer_matching_row_extents(&mut plan, source.atoms);
+    presentation::columns(&mut plan, source);
+    presentation::defer_matching_row_extents(&mut plan, source);
     Some(plan)
 }

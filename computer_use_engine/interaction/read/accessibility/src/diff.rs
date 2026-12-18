@@ -280,6 +280,7 @@ pub(crate) struct TreeDelta {
     pub note_changes: NoteChanges,
     pub action_catalogue_completed: HashSet<String>,
     pub action_tail_changed: HashSet<String>,
+    pub changed_icons: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -432,6 +433,7 @@ struct WorkingDelta<'a> {
     note_changes: NoteChanges,
     action_catalogue_completed: HashSet<&'a str>,
     action_tail_changed: HashSet<&'a str>,
+    changed_icons: HashSet<&'a str>,
 }
 
 impl WorkingDelta<'_> {
@@ -460,6 +462,7 @@ impl WorkingDelta<'_> {
         delta.reading_changed = self.reading_changed;
         delta.action_catalogue_completed = self.action_catalogue_completed.into_iter().map(str::to_owned).collect();
         delta.action_tail_changed = self.action_tail_changed.into_iter().map(str::to_owned).collect();
+        delta.changed_icons = self.changed_icons.into_iter().map(str::to_owned).collect();
         delta
     }
 }
@@ -649,6 +652,7 @@ fn compare<'a>(
         unchanged_control_groups: HashSet::new(),
         hunks: None, shared_context: Vec::new(), unreported_status: Vec::new(), renumbered: Vec::new(),
         viewport_columns_changed, viewport_notes, action_catalogue_completed, action_tail_changed: Default::default(),
+        changed_icons: Default::default(),
         reading_changed: before.reading_predecessors.keys().chain(after.reading_predecessors.keys())
             .filter(|id| before.reading_predecessors.get(*id) != after.reading_predecessors.get(*id))
             .cloned().collect(),
@@ -678,6 +682,7 @@ fn compare_visible<'a>(
     let mut action_catalogue_completed = HashSet::new();
     let mut action_tail_changed = HashSet::new();
     let mut unchanged_control_groups = HashSet::new();
+    let mut changed_icons = HashSet::new();
     let (previous_refs, current_refs) = refs;
     // A display alias belongs to a native binding for the session. Match only
     // unique bindings in this scope, including after restoring a detached baseline.
@@ -695,6 +700,10 @@ fn compare_visible<'a>(
             // matching visible digest proves this group can be left out.
             if !node.content.is_empty() && prior.content == node.content {
                 unchanged_control_groups.insert(id.to_owned());
+            }
+            if node.content.starts_with("icon:") && prior.content.starts_with("icon:") && prior.content != node.content {
+                changes.insert(id, Change::Modified);
+                changed_icons.insert(id);
             }
             if prior.coverage != node.coverage {
                 changes.insert(id, Change::Modified);
@@ -729,16 +738,6 @@ fn compare_visible<'a>(
     let mut missing: Vec<_> = before.nodes.iter().map(|n| n.reference.as_str())
         .filter(|id| !new.contains_key(id) && !paired.contains(id)).collect();
     let mut hunks = visible::between(lines.0, lines.1);
-    // A new or retired command legend is explanatory text. Keep the original
-    // physical row numbers when describing changes to the controls below it.
-    if !hunks.is_empty() {
-        let hint = visible::key(crate::render::atoms::MENU_HINT);
-        hunks.retain_mut(|hunk| {
-            if lines.0[hunk.previous.clone()].first() == Some(&hint) { hunk.previous.start += 1; }
-            if lines.1[hunk.current.clone()].first() == Some(&hint) { hunk.current.start += 1; }
-            !hunk.previous.is_empty() || !hunk.current.is_empty()
-        });
-    }
     let shared_context = visible::declaration_changes(&mut hunks, before, &after.shared, refs);
     for id in &missing {
         let mut parent = before.nodes[old[id]].parent.as_deref();
@@ -758,7 +757,7 @@ fn compare_visible<'a>(
         } else {
             visible::unreported_status(before, after, current_refs)
         },
-        hunks: Some(hunks), shared_context, unchanged_control_groups, renumbered, reading_changed: Default::default(),
+        hunks: Some(hunks), shared_context, unchanged_control_groups, changed_icons, renumbered, reading_changed: Default::default(),
         note_changes: compare_model_notes(&before.model_notes, display),
         layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
     }

@@ -15,6 +15,7 @@ use super::{
 
 pub(crate) mod readable;
 pub(crate) mod record;
+mod captions;
 
 const REQUIRED_CAPABILITIES: [&str; 4] = ["click", "typeText", "replaceText", "focus"];
 const INDEPENDENT: [&str; 8] = [
@@ -43,6 +44,97 @@ pub(crate) enum MemberMode {
     ActionSource,
     Composed,
     CaptionReference,
+    DisplayText,
+    Decoration,
+}
+
+/// Only proven, local, non-interactive leaves can be rendered by an owner.
+/// Keep the complete layout membership for comparison, coverage and details.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineSource {
+    pub(crate) owner: NodeId,
+    pub(crate) mode: MemberMode,
+}
+
+#[derive(Default)]
+pub(crate) struct DisplayDemand {
+    pub(crate) audit: usize,
+    pub(crate) inline: HashMap<NodeId, InlineSource>,
+    pub(crate) recovery_records: bool,
+    pub(crate) labelled_in_context: HashSet<NodeId>,
+    pub(crate) collection_details: HashSet<(NodeId, &'static str)>,
+}
+
+impl DisplayDemand {
+    pub(crate) fn select(
+        projection: &Projection, interface: &GeometricPlan, evidence: &CompressionEvidence, recovery_records: bool,
+    ) -> Result<Self> {
+        let mut result = Self { recovery_records, ..Self::default() };
+        for key in interface.active_ids() {
+            let field = block(interface, key)?;
+            let (Some(owner), Some(label)) = (field.field_target_ref, field.label_ref) else { continue };
+            if !field.member_roles.contains(&(label, "label")) { continue; }
+            let Some(mode) = captions::select(
+                node(projection, owner)?, node(projection, label)?, field, interface,
+                projection.options.focused, Some(evidence),
+            ) else { continue };
+            result.inline.insert(label, InlineSource { owner, mode });
+        }
+        if interface.enabled && projection.options.compact && projection.options.public_api
+            && projection.options.share_descriptions && projection.options.subtree.is_none()
+        {
+            result.select_label_context(projection, interface)?;
+        }
+        projection.work.count(projection.root, "inline_sources", result.inline.len());
+        projection.work.count(projection.root, "recovery_atoms", if recovery_records { result.inline.len() } else { 0 });
+        Ok(result)
+    }
+
+    /// Resolve the visual label against the enclosing field while the path
+    /// is active. A label in another window or sibling field remains explicit.
+    /// Do not allocate a label list for every ancestor or a throwaway slot.
+    fn select_label_context(&mut self, projection: &Projection, interface: &GeometricPlan) -> Result<()> {
+        enum Step { Enter(BlockId, Option<BlockId>), Restore(NodeId, Option<Option<BlockId>>) }
+        let mut labels = HashMap::new();
+        let mut pending: Vec<_> = interface.roots.iter().rev().map(|&id| Step::Enter(id, None)).collect();
+        while let Some(step) = pending.pop() {
+            let (id, mut window) = match step {
+                Step::Enter(id, window) => (id, window),
+                Step::Restore(label, old) => {
+                    if let Some(old) = old { labels.insert(label, old); } else { labels.remove(&label); }
+                    continue;
+                }
+            };
+            let current = block(interface, id)?;
+            if current.kind == "window" { window = Some(id); }
+            if let Some(label) = current.label_ref.filter(|id| {
+                current.kind == "field" && interface.ref_locations.contains_key(id)
+                    && (self.full(*id) || self.inline.get(id)
+                        .is_some_and(|source| Some(source.owner) == current.field_target_ref))
+            }) {
+                pending.push(Step::Restore(label, labels.insert(label, window)));
+            }
+            if !labels.is_empty() {
+                for &source in &current.source_refs {
+                    let member = node(projection, source)?;
+                    if let Some(label) = member.field("visualLabelRef").and_then(Value::as_str)
+                        .and_then(|reference| projection.by_reference(reference))
+                    {
+                        if label.id != source && label.scope == member.scope && labels.get(&label.id) == Some(&window) {
+                            self.labelled_in_context.insert(source);
+                        }
+                    }
+                }
+            }
+            pending.extend(current.children.iter().rev().map(|&child| Step::Enter(child, window)));
+        }
+        projection.work.count(projection.root, "contextual_labels", self.labelled_in_context.len());
+        Ok(())
+    }
+
+    pub(crate) fn full(&self, id: NodeId) -> bool {
+        self.recovery_records || !self.inline.contains_key(&id)
+    }
 }
 
 #[derive(Debug)]
@@ -102,7 +194,7 @@ fn block(interface: &GeometricPlan, id: BlockId) -> Result<&Block> {
 }
 
 fn require_source(projection: &Projection, interface: &GeometricPlan, atoms: &AtomPlan) -> Result<()> {
-    if atoms.order != interface.target_refs { return Err(ContentError::MismatchedSource); }
+    if !atoms.covers(&interface.target_refs) { return Err(ContentError::MismatchedSource); }
     for id in &atoms.order {
         if atom(atoms, *id)?.reference != node(projection, *id)?.reference {
             return Err(ContentError::MismatchedSource);
@@ -272,9 +364,14 @@ pub(crate) fn plan_fields(
         let roles: HashMap<_, _> = field.member_roles.iter().copied().collect();
         for source in members(interface, field)? {
             if source == target_id { continue; }
-            let member = atom(atoms, source)?;
             let member_node = node(projection, source)?;
             let relation = roles.get(&source).copied();
+            if let Some(display) = atoms.demand.inline.get(&source) {
+                if display.owner != target_id || relation != Some("label") { return Err(ContentError::MismatchedSource); }
+                captions::contribute(&mut plan, projection, member_node, display.mode, atoms.demand.audit)?;
+                continue;
+            }
+            let member = atom(atoms, source)?;
             let duplicate = if captured_details && relation == Some("label") {
                 duplicate_caption(member, member_node, target, target_node, field, interface, atoms.focused, evidence)
             } else { &[] };
@@ -345,7 +442,7 @@ mod tests {
             let aliases = (0..3).map(|id| (id.to_string(), NodeId(id))).collect();
             let projection = Projection::prepare(decode_json(fixture.as_bytes()).unwrap(), &aliases, Default::default()).unwrap();
             let atoms = plan_atoms(&projection, &Default::default()).unwrap();
-            let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, atoms: None };
+            let context = GeometricContext { projection: &projection, geometry: &HashMap::new(), facts: None, shapes: None };
             let mut interface = GeometricPlan::seed(&context, true).unwrap();
             let label = interface.source_block(NodeId(1)).unwrap();
             let target = interface.source_block(NodeId(2)).unwrap();

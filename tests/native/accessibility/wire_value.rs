@@ -12,19 +12,19 @@
         }"#).unwrap();
         assert_eq!(
             wire.value(&input, 0),
-            Ok(Value::Text("A\u{fffd}B".to_owned()))
+            Ok(Value::text("A\u{fffd}B".to_owned()))
         );
         assert_eq!(input.get("raw").and_then(Value::as_str), Some("QQAA2EIA"));
         let bstr = decode_json(br#"{
             "nativeType":"BSTR","data":{"bytes":"QQAA3EIA"},
             "metadata":[["string_encoding",{"nativeType":"BSTR","data":"utf-16le"}]]
         }"#).unwrap();
-        assert_eq!(wire.value(&bstr, 0), Ok(Value::Text("A\u{fffd}B".to_owned())));
+        assert_eq!(wire.value(&bstr, 0), Ok(Value::text("A\u{fffd}B".to_owned())));
         let paired = decode_json(br#"{
             "nativeType":"CFString","data":"preview","raw":"PdgA3g==",
             "metadata":[["raw_encoding",{"nativeType":"CFString","data":"utf-16-le"}]]
         }"#).unwrap();
-        assert_eq!(wire.value(&paired, 0), Ok(Value::Text("😀".to_owned())));
+        assert_eq!(wire.value(&paired, 0), Ok(Value::text("😀".to_owned())));
         assert_eq!(
             decode_utf16(&[b'A']),
             Err(WireError::Invalid("driver observation: invalid UTF-16 bytes"))
@@ -161,7 +161,7 @@
         assert_ne!(plain, with_details);
         assert_eq!(ordinary.read_info(Some(&explicit), false).as_deref(), Ok(&with_details));
         let Value::Seq(entries) = raw.get_mut("metadataValues").unwrap() else { panic!() };
-        entries[1] = map([("data", Value::Text("x".repeat(64 * 1024))), ("nativeType", Value::Text("CFString".into()))]);
+        entries[1] = map([("data", Value::text("x".repeat(64 * 1024))), ("nativeType", Value::Text("CFString".into()))]);
         let mut large = WireValues::new(&raw, false).unwrap();
         let full = large.read_info(Some(&issue), false).unwrap().into_owned();
         for _ in 0..2 {

@@ -228,12 +228,23 @@ def test_native_root_lifecycle_keeps_the_originating_control_and_budget(native_r
     assert preview_events[0].path[-2:] == ("PreviewSnapshot", "PrepareSnapshotRoots")
     assert preview_events[0].call_id == control.call_id
     assert preview_events[0].path in budget_checks
+    # The public preparation already completed the compatible projection.
+    # Its preview still pays the budget, but has no traversal to report.
+    assert not any("CompressionTraversal" in event.path for event in events)
+
+    events.clear()
+    budget_checks.clear()
+    cold = _capture(extension, "Unprepared fixture")
+    number_snapshots((cold,), DisplayReferences("session"), _control=control)
     rules = [
         event for event in events
         if event.path[-2:] == ("CompressionTraversal", "promote_description")
     ]
     assert [event.phase for event in rules] == ["enter", "exit"]
     assert all(event.call_id == control.call_id and event.timestamp.endswith("Z") for event in rules)
+    # NumberSnapshotsPipeline selects the nonempty branch for both snapshots.
+    assert all(event.attempt == control.attempt and event.branch == preview_events[0].branch for event in rules)
+    assert preview_events[0].path in budget_checks
     events.clear()
     checks = 0
 
