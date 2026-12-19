@@ -109,7 +109,7 @@ async def test_mismatched_input_agreement_retires_connection(capability):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("kind", ["click", "scroll", "drag", "drag_begin", "drag_end", "paste", "openMenu"])
+@pytest.mark.parametrize("kind", ["click", "scroll", "drag", "drag_begin", "drag_end", "paste", "openMenu", "focus"])
 @pytest.mark.parametrize("available", [True, False])
 @pytest.mark.parametrize("target", [APP, ELEMENT])
 async def test_window_input_observes_capture_only_after_desktop_contract_agreement(kind, available, target):

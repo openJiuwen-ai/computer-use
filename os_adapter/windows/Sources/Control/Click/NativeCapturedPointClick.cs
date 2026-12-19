@@ -15,11 +15,13 @@ namespace ComputerUse.Windows
         internal const string EmptyEditor = "IAccessible.accDoDefaultAction";
         internal readonly string Name;
         internal readonly Action Invoke;
+        internal readonly Action<Action<string>> Prepare;
 
-        internal NativeCapturedAction(string name, Action invoke)
+        internal NativeCapturedAction(string name, Action invoke, Action<Action<string>> prepare = null)
         {
             Name = name;
             Invoke = invoke;
+            Prepare = prepare;
         }
     }
 
@@ -65,24 +67,65 @@ namespace ComputerUse.Windows
             var click = receiver.DefaultClick(r);
             if (click == null || click.Name != contract.Action)
                 throw new Failure("input_unavailable", "the original control lost its verified click action");
-            // Querying the accessibility provider runs application code. Check the capture and
-            // the retained child lifetime/point again immediately before invoking its callback.
-            receiver.Refresh(r);
-            op.CheckOwnership();
-            op.Click.BeginCall(r, "UIA", 1);
+            var effects = new List<object>();
             try
             {
+                if (op.DirectedInput && click.Prepare != null)
+                {
+                    op.CheckOwnership();
+                    NativePreparationEffect focus = null;
+                    bool prepared = false;
+                    try
+                    {
+                        click.Prepare(mechanism => {
+                            r.Effect = true;
+                            if (focus == null) focus = op.Click.Preparing("localDocumentFocus");
+                            effects.Add(Wire.Obj("stage", "preparation", "device",
+                                                 mechanism == "SetWindowPos" ? "application" : "focus",
+                                                 "transport", mechanism == "LegacyIAccessible.Select" ? "accessibility" : "process",
+                                                 "mechanism", mechanism, "state", "possible"));
+                            r.Check();
+                            op.CheckOwnership();
+                        });
+                        prepared = true;
+                    }
+                    catch (Failure error)
+                    {
+                        if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                        r.Check();
+                    }
+                    if (focus != null)
+                    {
+                        if (prepared)
+                        {
+                            focus.Dispatch = "dispatched";
+                            focus.Observation = "confirmed";
+                            foreach (var effect in effects) Wire.Object(effect)["state"] = "invoked";
+                        }
+                        // Activation can change the document and its layout.
+                        // Re-resolve the action on the retained control only.
+                        op.CheckOwnership();
+                        receiver.Refresh(r);
+                        click = receiver.DefaultClick(r);
+                        if (click == null || click.Name != contract.Action)
+                            throw new Failure("input_unavailable", "the original editor action changed after local activation");
+                    }
+                }
+                receiver.Refresh(r);
+                op.CheckOwnership();
+                op.Click.BeginCall(r, "UIA", 1);
+                var input = Wire.Obj("stage", "input", "device", "element", "transport", "accessibility",
+                                     "mechanism", click.Name, "state", "possible");
+                effects.Add(input);
                 click.Invoke();
                 op.Click.Completed();
+                input["state"] = "invoked";
                 receipt["detail"] = "The control at the verified point returned from its primary click action.";
             }
             finally
             {
                 receipt["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
-                    "clipboardRestoration", "notUsed", "effects", new[] {
-                        Wire.Obj("stage", "input", "device", "element", "transport", "accessibility",
-                                 "mechanism", click.Name, "state", op.Click.CallInFlight ? "possible" : "invoked")
-                    });
+                                              "clipboardRestoration", "notUsed", "effects", effects);
             }
         }
     }

@@ -177,7 +177,16 @@ namespace ComputerUse.Windows
                 if (editor.PastePayload(text, r) != payload)
                     throw new Failure("input_unavailable", "the editor changed its paragraph mode before paste");
                 transaction.Validate(r);
-                advanced = editor.ObservePaste(r);
+                try { advanced = editor.ObservePaste(r); }
+                catch (Failure error)
+                {
+                    // Observation is optional. Recheck the actual recipient
+                    // and publication before submitting even without a probe.
+                    if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                    receiver.Validate(r);
+                    operation.CheckOwnership();
+                    transaction.Validate(r);
+                }
             }
 
             internal void Prepare() { PrepareReader(transaction, receiver, r); }
@@ -186,7 +195,15 @@ namespace ComputerUse.Windows
             internal string Observe()
             {
                 // A procedure may reply before consuming the temporary text.
-                observed = advanced != null && advanced();
+                try { observed = advanced != null && advanced(); }
+                catch (Failure error)
+                {
+                    // A read-only probe cannot retroactively reject an
+                    // acknowledged paste. Still report cancellation and
+                    // actual transport, target or ownership failures.
+                    r.Check();
+                    if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                }
                 string message = Key == null ? "WM_PASTE" : "the addressed Ctrl+V";
                 return observed
                     ? "The editor acknowledged " + message + " and reported a change. Verify the resulting text."

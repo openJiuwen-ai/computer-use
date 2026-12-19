@@ -200,7 +200,6 @@ namespace ComputerUse.Windows
             CheckPressQueue(entered);
             if (localEntry && !wheel && !DirectedQueueState.WaitForButtonOwner(thread, StateKey))
                 throw new Failure("input_unavailable", "the held mouse button has no separate foreground capture");
-            if (!wheel || localEntry) NativeClientPoint.RequirePressSource(original.Handle);
         }
 
         void CheckPressQueue(bool entered)

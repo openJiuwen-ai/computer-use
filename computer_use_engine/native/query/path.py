@@ -48,6 +48,11 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
             await asyncio.sleep(min(delay, remaining() / 1000))
 
 
+def _rendered_role(description, expected):
+    """Match Windows UIA's published role label as well as its canonical control type."""
+    return isinstance(description, str) and "".join(description.split()).casefold() == expected.casefold()
+
+
 class TargetQuery(NativeGraph):
     failure_target = "element path"
     fields_for_path = (
@@ -86,7 +91,10 @@ class TargetQuery(NativeGraph):
                 continue
             if "role" in condition:
                 role = field_value(self.platform, node, "role")
-                if role is UNKNOWN or role_name(self.platform, role) != condition["role"]:
+                if (role is UNKNOWN or role_name(self.platform, role) != condition["role"]) and not (
+                    self.platform == "windows"
+                    and _rendered_role(field_value(self.platform, node, "roleDescription"), condition["role"])
+                ):
                     continue
             if "identifier" in condition and field_value(self.platform, node, "identifier") != condition["identifier"]:
                 continue
@@ -124,6 +132,13 @@ class TargetQuery(NativeGraph):
             if key not in condition:
                 continue
             value = await self._name(token) if key == "name" else await self._field(token, key)
+            if (
+                key == "role"
+                and self.platform == "windows"
+                and (value is UNKNOWN or role_name(self.platform, value) != condition[key])
+                and _rendered_role(await self._field(token, "roleDescription"), condition[key])
+            ):
+                continue
             if value is UNKNOWN:
                 unknown = True
                 continue
@@ -283,6 +298,12 @@ class TargetQuery(NativeGraph):
                 if "identifier" in path[0]:
                     fields.append("identifier")
                 self.fields = tuple(fields)
+        if (
+            self.platform == "windows"
+            and "roleDescription" not in self.fields
+            and any("role" in step for step in path)
+        ):
+            self.fields = (*self.fields, "roleDescription")
         selected = self.root.node
         anchors = [selected]
         for step, condition in enumerate(path):

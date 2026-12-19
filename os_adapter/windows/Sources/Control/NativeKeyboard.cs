@@ -177,17 +177,43 @@ namespace ComputerUse.Windows
                 return NativeWindowKeyboard.Inspect(provider as INativeWindowKeyboardProvider, operation, target, within, r);
             var state = provider.Read(target, within, r);
             r.Check();
-            bool supported = target["node"] == null || state.Focusable == true || state.Focused || state.LocalFocus;
+            // A covered document can focus its own editor without activating
+            // the desktop. Bind that preparation to the original Element.
+            INativeWindowKeyboardReceiver local = null;
+            var windows = provider as INativeWindowKeyboardProvider;
+            if (operation.DirectedInput && inputKind == "focus" && windows != null &&
+                target["node"] != null && !state.Foreground && !state.Ready)
+            {
+                try
+                {
+                    var candidate = windows.ResolveKeyboard(target, within, inputKind, null, r);
+                    var activation = candidate as INativeWindowActivation;
+                    if (activation != null && activation.RequiresActivation)
+                    {
+                        candidate.Validate(r);
+                        local = candidate;
+                    }
+                }
+                catch (Failure error)
+                {
+                    r.Check();
+                    if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                }
+            }
+            bool supported = local != null || target["node"] == null || state.Focusable == true || state.Focused || state.LocalFocus;
             var contract = new NativeInputContract { Id = "primitive:" + Guid.NewGuid().ToString("N"),
                                                      Unit = Unit(operation),
                                                      Target = new Dictionary<string, object>(target),
                                                      Within = (string[])within.Clone(),
-                                                     Role = state.Role,
+                                                     Role = state.Role, WindowKeyboard = local,
                                                      Supported = supported,
                                                      Text = false };
             operation.Contracts.Add(contract.Id, contract);
             var pending = new List<string>();
-            if (state.Enabled != true)
+            // A provider's disabled hint can rule out its SetFocus route.
+            // The directed receiver independently checks its window and
+            // must still establish focus on the original editor.
+            if (state.Enabled != true && local == null)
                 pending.Add("enabled");
             if (!state.Foreground && !state.LocalFocus)
                 pending.Add("receiver");
@@ -195,8 +221,8 @@ namespace ComputerUse.Windows
                 pending.Add("receiver");
             const string globalInput = "no";
             bool ready = supported && state.Ready;
-            bool canFocusHere = state.Foreground && state.Focusable == true;
-            string[] preparations = !supported || state.Enabled != true ? new string[0]
+            bool canFocusHere = local != null || state.Foreground && state.Focusable == true;
+            string[] preparations = !supported || state.Enabled != true && local == null ? new string[0]
                 : ready ? (inputKind == "focus" ? new[] { "background" } : new string[0])
                 : canFocusHere ? new[] { "background" } : new string[0];
             var primitive = Wire.Obj("id", contract.Id, "unit", contract.Unit, "channel", "keyboard", "globalInput", globalInput, "supported",
@@ -359,7 +385,9 @@ namespace ComputerUse.Windows
                 {
                     if ((bool)command["foreground"] || contract.Unit != "prepare_receiver")
                         throw new Failure("input_unavailable", "object focus does not activate another window");
-                    if (preparationPipeline.Run(contract, r, preparation))
+                    if (contract.WindowKeyboard != null)
+                        NativeWindowKeyboard.Execute(operation, contract, r, result, preparation);
+                    else if (preparationPipeline.Run(contract, r, preparation))
                     {
                         result["confirmation"] = "confirmed";
                         result["detail"] = "The selected receiver is ready for keyboard input.";

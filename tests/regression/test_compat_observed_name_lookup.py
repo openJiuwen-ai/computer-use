@@ -798,3 +798,22 @@ def test_captured_lookup_requires_original_session_surface_and_root(binding_chan
     admitted = ObservedTargetQuery(captured, target, lambda: 1000, ())
     for attr in ("nodes", "edges", "node_sources", "edge_sources"):
         assert getattr(admitted, attr) is getattr(captured, attr)
+
+
+@pytest.mark.parametrize("label", ["editor", "code", "编辑"])
+def test_windows_rendered_role_and_control_type_both_address_the_original_element(label):
+    async def run():
+        facts = platform_facts("windows")
+        node = next(node for node in facts["nodes"] if node["node"] == "button")
+        node["values"].update(ControlType="ControlType.Edit", LocalizedControlType=label)
+        node["requestedFields"] = list(node["values"])
+        target = Binding("session", "instance", "window", "surface", "root")
+        for role in (label, "textField"):
+            port = SimpleNamespace(platform="windows", capabilities=(), query_nodes=AsyncMock(return_value=facts))
+            live = TargetQuery(port, "lease", target, lambda: 1000)
+            snapshot = ObservedTargetQuery(capture_lookup_facts(facts), target, lambda: 1000, ())
+            for query in (live, snapshot):
+                assert (await query.resolve([{"role": role, "name": "Save"}])).node == "button"
+            assert "LocalizedControlType" in port.query_nodes.await_args.args[2]
+
+    asyncio.run(run())

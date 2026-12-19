@@ -19,21 +19,6 @@ namespace ComputerUse.Windows
             return Native.WpfSource(handle) && Native.GetAncestor(handle, 2) != Native.GetForegroundWindow();
         }
 
-        internal static void RequirePressSource(IntPtr handle)
-        {
-            if (!Native.WpfSource(handle) || NeedsCapturedEntry(handle)) return;
-            // HwndMouseInputProvider won't activate the mouse from an
-            // addressed button message while another source owns the cursor.
-            uint pid;
-            var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
-            Native.POINT point;
-            if (!Native.GetGUIThreadInfo(Native.GetWindowThreadProcessId(handle, out pid), ref gui) ||
-                gui.Capture == handle || !Native.GetCursorPos(out point)) return;
-            var hovered = Native.WindowFromPoint(point);
-            if (hovered == IntPtr.Zero || hovered == handle) return;
-            throw new Failure("input_unavailable", "the WPF mouse source requires capture or the cursor over its window");
-        }
-
         internal static Native.POINT Client(IntPtr handle, Native.POINT screen)
         {
             if (!ScreenToClient(handle, ref screen))

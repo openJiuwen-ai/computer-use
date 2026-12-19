@@ -191,6 +191,12 @@ namespace ComputerUse.Windows
                 // The same local evidence that permits directed text also
                 // satisfies focus(). Do not call a provider's SetFocus to
                 // discover whether a shared host retained this editor.
+                // UIA's desktop focus is the user's foreground window. A
+                // document can retain a windowless focused editor locally.
+                if (!state.LocalFocus && receiver.Element.Native.CurrentHasKeyboardFocus != 0 &&
+                    NativeReadStore.Runtime(receiver.Element) == receiver.Runtime &&
+                    (local == IntPtr.Zero || local == handle || local == inputOwner))
+                    state.LocalFocus = true;
                 if (!state.LocalFocus && (local == IntPtr.Zero || local == inputOwner))
                     state.LocalFocus = NativeWindowLocalEditor.Find(store, inputOwner, receiver, r) != null;
             }

@@ -8,7 +8,8 @@ using System.Threading;
 namespace ComputerUse.Windows
 {
     internal sealed class VirtualKeyboardTests : INativeKeyboardProvider, INativeWindowKeyboardProvider,
-                                                 INativeWindowKeyboardReceiver, INativeVirtualKeyboardProvider
+                                                 INativeWindowKeyboardReceiver, INativeVirtualKeyboardProvider,
+                                                 INativeWindowActivation
     {
         readonly Dictionary<string, object> target = Wire.Obj("session", "s", "instance", "app", "rootWindow", "root",
                                                                "node", null, "surface", "window", "capture", null);
@@ -31,6 +32,9 @@ namespace ComputerUse.Windows
 
         internal static void Run()
         {
+            new VirtualKeyboardTests().BackgroundFocus();
+            new VirtualKeyboardTests { providerEnabled = false }.BackgroundFocus();
+            new VirtualKeyboardTests { providerEnabled = null }.BackgroundFocus();
             new VirtualKeyboardTests().Exercise(false);
             new VirtualKeyboardTests().Exercise(true);
             new VirtualKeyboardTests { mismatch = true }.Exercise(false);
@@ -73,6 +77,34 @@ namespace ComputerUse.Windows
                   Equals(progress["planned"], 2) && Equals(progress["acceptedAtLeast"], lost ? 0 : cut == "up" ? 2 : 1) &&
                   Equals(progress["moreMayHaveRun"], lost) && Wire.Array(progress["held"]).Length == (held ? 1 : 0));
         }
+
+        bool focusOnly;
+        bool? providerEnabled = true;
+        int releases;
+
+        void BackgroundFocus()
+        {
+            focusOnly = true;
+            target["node"] = "editor";
+            var intent = Wire.Obj("kind", "focus", "parameters", Wire.Obj());
+            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var offer = Wire.Object(Inspect(op).Single());
+            Check(Wire.Array(offer["preparationOptions"]).SequenceEqual(new object[] { "background" }));
+            Check(!Wire.Array(offer["pending"]).Contains("enabled"));
+            var result = Execute(op, offer, true);
+            Check(active && releases == 1 && events.Count == 0 && !op.Dispatched &&
+                  Equals(result["confirmation"], "confirmed"));
+        }
+
+        public bool RequiresActivation { get { return focusOnly; } }
+        public void Activate(NativeWindowKey key, Request r, Action<string> entering)
+        {
+            Check(focusOnly && !active && key == null);
+            entering("WM_ACTIVATE");
+            entering("LegacyIAccessible.Select");
+            active = true;
+        }
+        public void FinishInput() { releases++; }
 
         void ColdSelection()
         {
@@ -197,7 +229,7 @@ namespace ComputerUse.Windows
                                                               KeyboardSession session, Request r)
         {
             resolutions++;
-            if (!active) throw new Failure("input_unavailable", "no active local recipient");
+            if (!active && !focusOnly) throw new Failure("input_unavailable", "no active local recipient");
             return this;
         }
         public void Validate(Request r) { CheckRecipient(r); }
@@ -219,7 +251,10 @@ namespace ComputerUse.Windows
             if (afterSend != null) afterSend(message);
         }
         public NativeKeyboardState Read(Dictionary<string, object> t, string[] w, Request r, bool text = false)
-        { throw new NotSupportedException(); }
+        {
+            Check(focusOnly);
+            return new NativeKeyboardState { Enabled = providerEnabled, Focusable = true, LocalFocus = active };
+        }
         public void RequireFullSelection(Request r) { throw new NotSupportedException(); }
         public void RequireIdle(NativeKeyEvent[] keys, Request r) { throw new NotSupportedException(); }
         public void Focus(NativeKeyboardState state, Request r) { throw new NotSupportedException(); }

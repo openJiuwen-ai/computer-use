@@ -264,7 +264,7 @@ namespace ComputerUse.Windows
                 if (virtualInput && (Wire.Str(p, "virtualInput") != "v1" || !writable || installation || global ||
                     target["surface"] == null || writer == null ||
                     !virtualKeyboard && !NativeDragRequest.IsHeld(kind) &&
-                        !new[] { "click", "scroll", "drag", "paste", "openMenu" }.Contains(kind) ||
+                        !new[] { "click", "scroll", "drag", "paste", "openMenu", "focus" }.Contains(kind) ||
                     !writer.Capabilities.Contains(virtualKeyboard ? "nativeVirtualInputV1" : "nativeDirectedInputV1")))
                     throw new Failure("invalid_request", "virtual input requires an addressed window operation");
                 bool intentEvidence = p.ContainsKey("intentEvidence");

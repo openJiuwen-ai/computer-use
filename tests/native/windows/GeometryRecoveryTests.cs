@@ -24,7 +24,10 @@ namespace ComputerUse.Windows
         {
             var covered = new NativeElementHit(NativeElementHitKind.OutsideScope);
             Check(covered.AllowsLocalPoint(null, true), "A covering window cannot veto the original client point.");
-            Check(!covered.AllowsLocalPoint(false, true), "A known sibling still owns its point.");
+            Check(covered.AllowsLocalPoint(false, true), "Overlapping UIA bounds cannot veto an addressed point.");
+            Check(!covered.AllowsLocalPoint(false, true, otherAction: true),
+                  "A different actionable peer cannot receive the original gesture.");
+            Check(!covered.AllowsLocalPoint(false, false), "Do not redirect to a different native receiver.");
             Check(!covered.AllowsLocalPoint(null, false), "No fallback to an unrelated HWND.");
             Check(!new NativeElementHit(NativeElementHitKind.OtherControl).AllowsLocalPoint(null, true),
                   "A competing control in the same window wins over incomplete local evidence.");

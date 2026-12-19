@@ -1178,7 +1178,20 @@ def browser_hit(matrix, app, hwnd, token, variant):
     if variant.endswith("-replace"):
         field = app.element("Search field")
         assert observe() == [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-        if variant in ("redirect-replace", "shrink-replace"):
+        if variant == "shrink-replace":
+            # The page shrinks the first selection once, without changing
+            # editors. A second, addressed selection must replace all eight
+            # characters. Assert the text and the untouched adjacent field.
+            matrix.call("replace", lambda: field.type_text("替换ok", replace=True))
+            check_queue()
+            wait_until(lambda: observe() == [2, 1, 1, 4, 0, 4, 0, 0, 1, 0])
+            entry = matrix.report["cases"][-1]
+            entry["after"] = observe()
+            attempt = entry["attempts"][-1]
+            assert attempt["input_progress"]["accepted_at_least"] == 4
+            assert any(e["mechanism"] == "Ctrl+A" for e in attempt["actual"]["effects"])
+            return
+        if variant == "redirect-replace":
             try:
                 field.type_text("替换ok", replace=True)
             except ComputerUseError as error:
@@ -1189,7 +1202,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
                 assert attempt["dispatch"] == "notDispatched" and attempt["cleanup"] == "complete"
                 assert matrix.report["interrupted"]["progress"]["accepted_at_least"] == 0
             else:
-                raise AssertionError("replacement continued after the editor changed its own selection")
+                raise AssertionError("replacement continued after focus moved to another editor")
             check_queue()
             time.sleep(0.5)
             assert observe() == [1, 1, 1, 0, 0, 0, 0, 0, 1, 0]
@@ -1197,6 +1210,7 @@ def browser_hit(matrix, app, hwnd, token, variant):
         for name, text, state in (
             ("replace", "替换ok", [2, 1, 1, 4, 0, 4, 0, 0, 0, 0]),
             ("clear", "", [0, 1, 1, 4, 1, 5, 1, 1, 0, 0]),
+            ("replace-empty", "替换ok", [2, 1, 1, 8, 1, 9, 1, 1, 0, 0]),
         ):
             matrix.call(name, lambda t=text: field.type_text(t, replace=True))
             check_queue()
@@ -1206,22 +1220,20 @@ def browser_hit(matrix, app, hwnd, token, variant):
             attempt = entry["attempts"][-1]
             assert attempt["input_progress"]["accepted_at_least"] == (4 if text else 2)
             assert attempt["input_progress"]["unit"] == ("utf16" if text else "keyEvent")
-            assert any(e["mechanism"] == "TextRange.Select" for e in attempt["actual"]["effects"])
+            assert any(e["mechanism"] in ("TextRange.Select", "Ctrl+A") for e in attempt["actual"]["effects"])
         return
     if variant == "paste-cancel":
         formats = user.CountClipboardFormats()
         field = app.element("Search field")
-        try:
-            result = field.paste("粘贴🐟")
-        except ComputerUseError as error:
-            matrix.report["cancelledPaste"] = {"code": error.code, "effect": error.effect, "detail": error.detail}
-        else:
-            matrix.report["cancelledPaste"] = {"status": result.status}
+        result = matrix.call("cancelled-paste", lambda: field.paste("粘贴🐟"))
         check_queue()
         assert user.CountClipboardFormats() == formats
         wait_until(lambda: observe() == [1, 0, 0, 1, 1, 1, 1, 0])
-        receipt = matrix.report["cancelledPaste"]
-        assert receipt.get("code") == "execution_unknown" and receipt.get("effect") != "none", receipt
+        # The page received and cancelled one paste. The absence of a
+        # value change cannot retract the dispatch or trigger a replay.
+        receipt = result.impact["attempts"][-1]
+        assert receipt["dispatch"] == "dispatched" and receipt["cleanup"] == "complete"
+        assert receipt["actual"]["clipboard_restoration"] == "restored"
         return
     if variant == "occupied":
         # Never seed over a user's copy. An already populated desktop is

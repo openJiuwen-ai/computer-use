@@ -646,9 +646,16 @@ namespace ComputerUse.Windows
         sealed class CapturedCheckBoxProbe : INativeCapturedClick
         {
             internal int Inspections;
+            internal bool Editor, Prepared;
+            internal int Invocations;
             public NativeCapturedAction DefaultClick(Request r)
             {
                 Inspections++;
+                if (Editor)
+                    return new NativeCapturedAction(NativeCapturedAction.EmptyEditor, () => {
+                        Require(Prepared, "A cold editor's default action needs local focus preparation");
+                        Invocations++;
+                    }, begin => { begin("WM_ACTIVATE"); begin("LegacyIAccessible.Select"); Prepared = true; });
                 return new NativeCapturedAction(NativeClickAction.LegacyDefault, () => {});
             }
             public bool DoubleClicks { get { return true; } }
@@ -677,6 +684,24 @@ namespace ComputerUse.Windows
                         Equals(e["mechanism"], NativeClickAction.LegacyDefault) && Equals(e["state"], "invoked")),
                     "A captured control activation must record its actual input mechanism");
             }
+            receiver.Editor = true;
+            var cold = new NativeWriteOperation(capture, Wire.Obj("kind", "click", "parameters", Wire.Obj()), true, true,
+                                                virtualInput: true);
+            var offer = NativeCapturedPointClick.Offer(cold, mouse, request);
+            Require(!receiver.Prepared, "Read-only inspection must leave the document inactive");
+            var result = Wire.Obj();
+            NativeCapturedPointClick.Execute(cold, cold.Contracts[(string)offer["id"]], request, result);
+            Require(receiver.Invocations == 1 && Wire.Array(Wire.Object(result["impact"])["effects"]).Length == 3,
+                    "Local activation, editor focus and one editor click must have distinct receipts");
+            var pending = new NativeClickProgress();
+            var focus = pending.Preparing("localDocumentFocus");
+            focus.Dispatch = "dispatched";
+            focus.Observation = "confirmed";
+            var evidence = pending.Evidence(capture, "windows.msaa.emptyEditorClick", "routeUnavailable");
+            var preparation = Wire.Object(Wire.Array(evidence["preparationEvidence"]).Single());
+            Require(Equals(preparation["effect"], "contextOnly") && Equals(preparation["continuation"], "withinScope") &&
+                    Equals(Wire.Object(evidence["continuation"])["kind"], "reselectWithinScope"),
+                    "A confirmed local focus change cannot veto a window click when the editor loses its default action");
         }
 
         static void CheckGlobalWindowClick(int accepted, string expected)

@@ -61,7 +61,7 @@ namespace ComputerUse.Windows
             probe.Expect(0xb1, 0x303);
             probe.fullSelection = false;
             probe.Dispatch("replace", "other");
-            probe.Expect(0xb1);
+            probe.Expect(0xb1, 0x100, 0x101, 0x102, 0x102, 0x102, 0x102, 0x102);
             probe.fullSelection = true;
             probe.Dispatch("key", "BackSpace");
             probe.Expect(0x100, 0x102, 0x101);
@@ -203,7 +203,7 @@ namespace ComputerUse.Windows
             var unicode = probe.Dispatch("insert", "\U0001F600Y");
             AssertProgress(unicode, "utf16", 3, 3, false, null);
             probe.Expect(0x102, 0x102, 0x102);
-            Check(probe.progress.SequenceEqual(new[] { 2 }));
+            Check(probe.progress.SequenceEqual(new[] { 2, 3 }));
             Check(TextBoundary.Starts("ascii") == null);
             Check(TextBoundary.Starts("\r\nx").SequenceEqual(new[] { true, false, true }));
             Check(TextBoundary.Starts("\U0001f469\u200d\U0001f4bbZ").SequenceEqual(
@@ -487,7 +487,7 @@ namespace ComputerUse.Windows
         public bool RequiresActivation { get { return activation != null; } }
         public void Activate(NativeWindowKey key, Request request, Action<string> entering)
         {
-            Check(inspected && messages.Count == 0 && opened == 0);
+            Check(inspected && opened == closed && (opened == 0 || !fullSelection));
             opened++;
             if (activation == "reserved") throw new Failure("input_unavailable", "recipient changed before preparation");
             if (activation != "reuse") entering("WM_ACTIVATE");
@@ -498,7 +498,7 @@ namespace ComputerUse.Windows
 
         public void FinishInput()
         {
-            Check(opened == 1);
+            Check(opened == closed + 1);
             closed++;
             if (activation == "cleanup") throw new Failure("execution_unknown", "unconfirmed handoff");
         }
@@ -514,6 +514,11 @@ namespace ComputerUse.Windows
 
         static void RangeReplacement()
         {
+            var takenOver = new WindowKeyboardTests { activation = "range", fullSelection = false, revokeAfter = 1 };
+            takenOver.Dispatch("replace", "XY");
+            takenOver.Expect(0x100, 0x101);
+            Check(takenOver.closed == 2);
+
             foreach (string text in new[] { "", "XY" })
             {
                 var editor = new WindowKeyboardTests { activation = "range" };
@@ -531,8 +536,11 @@ namespace ComputerUse.Windows
                     Equals(e["transport"], "accessibility") && Equals(e["state"], "invoked")) == 1);
                 var changed = new WindowKeyboardTests { activation = "range", fullSelection = false };
                 changed.Dispatch("replace", text);
-                Check(changed.selections == 1 && changed.closed == 1);
-                changed.Expect();
+                Check(changed.selections == 1 && changed.closed == 3);
+                if (text == "") changed.Expect(0x100, 0x101, 0x100, 0x101);
+                else changed.Expect(0x100, 0x101, 0x102, 0x102);
+                Check(changed.values[0] == 'A' && changed.values[1] == 'A');
+                if (text != "") Check(changed.reserved.Modifiers == 2 && changed.reserved.Code == 'A');
             }
         }
 
@@ -614,6 +622,8 @@ namespace ComputerUse.Windows
             var cold = new WindowKeyboardTests { WindowOnly = true };
             cold.Dispatch("key", "ctrl+n", true);
             cold.Expect(0x100, 0x101);
+            cold.Dispatch("insert", "abc", true);
+            cold.Expect(0x102, 0x102, 0x102);
             cold.Dispatch("key", "F2", true);
             cold.Expect(0x100, 0x101);
             var target = Wire.Obj("node", null, "surface", "window", "capture", null);
@@ -720,7 +730,7 @@ namespace ComputerUse.Windows
                 session.Document.Observe(inspected && values.Count >= changeDocumentAfter ? 0x200000011UL : 0x100000011UL);
             if (!continuingElement && values.Count == probeAfter) throw new InputProbeUnavailable();
         }
-        public Action ObserveEdit(Request r)
+        public Action ObserveEdit(Request r, bool final)
         {
             return () => {
                 r.Check();

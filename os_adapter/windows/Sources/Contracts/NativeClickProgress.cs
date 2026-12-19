@@ -124,7 +124,11 @@ namespace ComputerUse.Windows
                 // Proven zero insertion cannot manufacture content effects or
                 // disable an independent route after this preparation failed.
                 bool unchanged = p.Dispatch == "notDispatched";
-                bool contextOnly = unchanged || p.Kind == "foreground";
+                // TAKEFOCUS may invalidate the empty editor's default action.
+                // It does not send a click. Allow the original point to be
+                // resolved again when this preparation was confirmed.
+                bool contextOnly = unchanged || p.Kind == "foreground" ||
+                    p.Kind == "localDocumentFocus" && p.Observation == "confirmed";
                 preparation.Add(Wire.Obj(
                     "kind", p.Kind == "foreground" ? "activation" : p.Kind == "shellMenu" ? "windowSelection"
                             : p.Kind == "scrollIntoView" || p.Kind == "localMouseEntry" ? "pointerPreparation" : "keyboardPreparation",

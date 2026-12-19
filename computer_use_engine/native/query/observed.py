@@ -43,9 +43,10 @@ class CapturedLookupFacts:
 
 def lookup_fields(platform):
     properties = PROPERTIES[platform]
-    return frozenset(
-        properties[key] for key in (*TargetQuery.fields_for_path, "windowContentScope") if key in properties
-    )
+    fields = (*TargetQuery.fields_for_path, "windowContentScope")
+    if platform == "windows":
+        fields += ("roleDescription",)
+    return frozenset(properties[key] for key in fields if key in properties)
 
 
 def capture_lookup_facts(facts):

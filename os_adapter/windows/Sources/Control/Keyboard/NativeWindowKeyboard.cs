@@ -24,11 +24,11 @@ namespace ComputerUse.Windows
                   bool queued, Action entering);
     }
 
-    // Some shared hosts acknowledge WM_CHAR before processing the
-    // application edit. Only a following scalar needs this handoff.
+    // Shared hosts can acknowledge WM_CHAR before processing the edit.
+    // The final refresh is observational only, never a reason to retry.
     internal interface INativeWindowTextContinuation
     {
-        Action ObserveEdit(Request request);
+        Action ObserveEdit(Request request, bool final);
     }
 
     // Windowless document ranges use the editor's own selection and a
@@ -279,6 +279,39 @@ namespace ComputerUse.Windows
             return receiver.ResolveKey(chord[0].Code, r);
         }
 
+        // Use a separate reservation to keep Ctrl out of the payload. A
+        // possibly delivered DOWN always owes an UP on the original HWND,
+        // including when the user takes over before the next character.
+        static void SelectByKey(INativeWindowKeyboardReceiver receiver, NativeWriteOperation op, Request r,
+                                Action<NativeWindowKey> activate, Action entered)
+        {
+            var pair = (INativeWindowKeyboardPair)receiver;
+            var select = new NativeWindowKey { Code = 'A', Modifiers = 2, Data = pair.KeyData('A'), Characters = "" };
+            activate(select);
+            pair.Reserve(select, r);
+            bool down = false;
+            try
+            {
+                receiver.Send(select.DownMessage, select.Code, select.Data, () => receiver.CheckRecipient(r), () => {
+                    r.Check();
+                    op.CheckOwnership();
+                    return (int)Math.Max(1, Math.Min(MessageBudgetMs, r.Deadline - Wire.Now));
+                }, false, () => { down = true; entered(); });
+            }
+            finally
+            {
+                if (down)
+                {
+                    try
+                    {
+                        receiver.Send(select.UpMessage, select.Code, select.Data | unchecked((int)0xc0000000),
+                                      () => { }, () => 100, false, () => { });
+                    }
+                    catch { op.Cleanup = "unknown"; throw; }
+                }
+            }
+        }
+
         internal static void Execute(NativeWriteOperation op, NativeInputContract contract, Request r,
                                      Dictionary<string, object> result, List<string> preparation,
                                      NativePaste.Directed paste = null)
@@ -338,7 +371,8 @@ namespace ComputerUse.Windows
                 return;
             }
             receiver.Validate(r);
-            var activation = op.VirtualKeyboard || paste != null ? receiver as INativeWindowActivation : null;
+            bool focusOnly = contract.Unit == "prepare_receiver";
+            var activation = op.VirtualKeyboard || paste != null || focusOnly ? receiver as INativeWindowActivation : null;
             var range = contract.Replacement ? receiver as INativeWindowRangeReplacement : null;
             bool useRange = range != null && range.UsesTextRange;
             bool preparing = false, prepared = false;
@@ -399,36 +433,82 @@ namespace ComputerUse.Windows
                 upPending = false;
                 result["dispatch"] = "dispatched";
             };
+            Action finishActivation = () => {
+                if (!preparing) return;
+                preparing = false;
+                try { activation.FinishInput(); }
+                catch (Exception error)
+                {
+                    releaseError = new Failure("execution_unknown", "document input cleanup: " + error.Message);
+                    op.RetireWorker(releaseError.Message);
+                }
+            };
+            bool selectionKey = false, selectionKeyDone = false;
             Action selectAll = () => {
                 Action entered = () => {
                     r.Effect = true;
                     op.SelectionPreparationStarted = true;
                     preparation.Add("selection");
                 };
-                if (useRange)
+                try
                 {
-                    range.SelectAll(r, () => {
-                        r.Check();
-                        op.CheckOwnership();
-                        entered();
-                    });
+                    if (useRange)
+                    {
+                        range.SelectAll(r, () => {
+                            r.Check();
+                            op.CheckOwnership();
+                            entered();
+                        });
+                    }
+                    else
+                    {
+                        receiver.Send(0x00b1, 0, -1, () => receiver.CheckRecipient(r), () => {
+                            r.Check();
+                            op.CheckOwnership();
+                            return (int)Math.Max(1, Math.Min(MessageBudgetMs, r.Deadline - Wire.Now));
+                        }, false, entered);
+                    }
+                    selectionDone = true;
+                    receiver.RequireFullSelection(r);
+                    return;
                 }
-                else
+                catch (Failure error)
                 {
-                    receiver.Send(0x00b1, 0, -1, () => receiver.CheckRecipient(r), () => {
-                        r.Check();
-                        op.CheckOwnership();
-                        return (int)Math.Max(1, Math.Min(MessageBudgetMs, r.Deadline - Wire.Now));
-                    }, false, entered);
+                    if (error.Code != "input_unavailable" || error is InputTakenOver ||
+                        !op.VirtualKeyboard || !(receiver is INativeWindowKeyboardPair)) throw;
                 }
-                selectionDone = true;
-                receiver.RequireFullSelection(r);
+                // Selection is preparation, not the edit. An absent range or
+                // an unreadable selection must not veto the addressed payload.
+                // Isolate Ctrl from the subsequent text (or Delete) reservation.
+                r.Check();
+                op.CheckOwnership();
+                receiver.Validate(r);
+                finishActivation();
+                if (releaseError != null) throw releaseError;
+                SelectByKey(receiver, op, r, activate, () => {
+                    selectionKey = r.Effect = op.SelectionPreparationStarted = true;
+                    preparation.Add("selection shortcut");
+                });
+                selectionKeyDone = true;
+                finishActivation();
+                if (releaseError != null) throw releaseError;
+                r.Check();
+                op.CheckOwnership();
+                receiver.Validate(r);
+                activate(key);
             };
             try
             {
                 string text = paste == null && contract.Text ? (string)Wire.Object(op.Intent["parameters"])["text"] : null;
                 bool clearRange = useRange && text.Length == 0;
-                if (text != null && !clearRange)
+                if (focusOnly)
+                {
+                    activate(null);
+                    if (!prepared) throw new Failure("input_unavailable", "the local editor focus route changed");
+                    result["confirmation"] = "confirmed";
+                    result["detail"] = "The selected document editor has local keyboard focus.";
+                }
+                else if (text != null && !clearRange)
                 {
                     var starts = op.VirtualKeyboard ? TextBoundary.Starts(text) : null;
                     // A voluntary stop after the first UTF-16 unit should
@@ -468,13 +548,15 @@ namespace ComputerUse.Windows
                         }
                         Action progress = null;
                         var next = starts != null && scalarEnd < text.Length && !starts[scalarEnd] ? continuationCheck : r;
-                        if (continuation != null && scalarEnd < text.Length)
-                            progress = continuation.ObserveEdit(next);
+                        bool final = scalarEnd == text.Length;
+                        if (continuation != null)
+                            progress = continuation.ObserveEdit(next, final);
                         while (i < scalarEnd)
                         {
                             send(0x0102, text[i++], 1);
                             continuingElement = op.VirtualKeyboard;
                         }
+                        if (final) finished = true;
                         if (progress != null)
                         {
                             try { progress(); }
@@ -484,8 +566,11 @@ namespace ComputerUse.Windows
                                 // Refresh the original recipient before continuing,
                                 // without replaying the accepted prefix.
                                 next.Check();
-                                op.CheckOwnership();
-                                receiver.Validate(next);
+                                if (!final)
+                                {
+                                    op.CheckOwnership();
+                                    receiver.Validate(next);
+                                }
                             }
                         }
                     }
@@ -506,13 +591,13 @@ namespace ComputerUse.Windows
                         if (!key.CharacterOnly)
                         {
                             activate(key);
+                            if (clearRange) selectAll();
                             var pair = receiver as INativeWindowKeyboardPair;
                             if (pair != null)
                             {
                                 op.CheckOwnership();
                                 pair.Reserve(key, r);
                             }
-                            if (clearRange) selectAll();
                             if (paste != null) paste.Publish();
                             send(key.DownMessage, key.Code, key.Data);
                         }
@@ -522,9 +607,10 @@ namespace ComputerUse.Windows
                     }
                 }
                 finished = true;
-                result["detail"] = paste != null ? paste.Observe() : !attempted ? "Empty text required no input." : key != null && key.Queued
-                    ? "The original window's input queue accepted the key messages."
-                    : "Dispatched the addressed keyboard messages. Read the window to verify their effect.";
+                if (!focusOnly)
+                    result["detail"] = paste != null ? paste.Observe() : !attempted ? "Empty text required no input." :
+                        key != null && key.Queued ? "The original window's input queue accepted the key messages." :
+                        "Dispatched the addressed keyboard messages. Read the window to verify their effect.";
                 r.Check();
             }
             catch (Exception error)
@@ -551,17 +637,9 @@ namespace ComputerUse.Windows
                 // Release the clipboard while the same input owner still
                 // holds its independent backup and this call's reservation.
                 if (paste != null) paste.Close(preparation);
-                if (preparing)
-                {
-                    if (focus.Count != 0) op.InputRevoked = true;
-                    try { activation.FinishInput(); }
-                    catch (Exception error)
-                    {
-                        releaseError = new Failure("execution_unknown", "document input cleanup: " + error.Message);
-                        op.RetireWorker(releaseError.Message);
-                    }
-                }
-                if (attempted || stopped is InputTakenOver || preparing)
+                if (focus.Count != 0) op.InputRevoked = true;
+                finishActivation();
+                if (!focusOnly && (attempted || stopped is InputTakenOver || prepared || focus.Count != 0 || selectionKey))
                     InputProgress.Record(op, result, unitName, planned, completed, pending, stopped ?? releaseError, cleanup == "possible");
                 var effects = new List<object>();
                 for (int i = 0; i < focus.Count; i++)
@@ -574,6 +652,7 @@ namespace ComputerUse.Windows
                                          "transport", useRange ? "accessibility" : "process",
                                          "mechanism", useRange ? "TextRange.Select" : "EM_SETSEL",
                                          "state", selectionDone ? "invoked" : "possible"));
+                if (selectionKey) effects.Add(Effect("preparation", "keyboard", "Ctrl+A", selectionKeyDone ? "invoked" : "possible"));
                 if (attempted) effects.Add(Effect("input", "keyboard", key != null && key.Queued ? "PostMessageW" :
                                                   key != null && key.Mechanism != null ? key.Mechanism :
                                                   key != null && key.EditCommand == 0x304 ? "WM_UNDO" :

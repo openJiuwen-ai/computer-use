@@ -41,7 +41,6 @@ namespace ComputerUse.Windows
             bool element = endpoint.TryGetValue("recipient", out raw);
             receiver = NativeClientPoint.Receiver(root, screen, request, skipDisabled: !element);
             pair = new DirectedInputClient(send, null, root, receiver);
-            NativeClientPoint.RequirePressSource(receiver.Handle);
             if (element)
             {
                 var expected = Wire.Object(raw);
@@ -108,7 +107,6 @@ namespace ComputerUse.Windows
             {
                 RequireDesktop();
                 bool up = (value.Flags & 4) != 0, down = (value.Flags & 2) != 0;
-                if (down) NativeClientPoint.RequirePressSource(receiver.Handle);
                 var currentFrame = Native.Bounds(root.Handle);
                 if (!up && currentFrame.Size != frame.Size)
                     throw new Failure("snapshot_expired", "the directed drag window resized during input");

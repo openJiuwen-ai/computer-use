@@ -42,7 +42,7 @@ namespace ComputerUse.Windows
                 throw new Exception("paste lost the selection or rejected a valid insert");
             foreach (var mode in new[] { "success", "unconfirmed", "removed", "reader", "occupied", "replaced", "changedAfterReader", "busy", "changed", "loss", "timeout", "cancelled", "cleanup", "empty", "closed", "publish", "startup", "dispose" })
                 new WindowPasteTests { mode = mode }.Exercise();
-            foreach (var scenario in new[] { "paste", "reuse", "redirect", "lost", "interrupted", "up", "legacy" })
+            foreach (var scenario in new[] { "paste", "reuse", "unreadable", "noProbe", "redirect", "lost", "interrupted", "up", "legacy" })
                 new WindowPasteTests { mode = scenario }.DocumentPaste();
         }
 
@@ -73,10 +73,12 @@ namespace ComputerUse.Windows
             try
             {
                 NativePaste.SendDirected(this, op, contract, new Request(CancellationToken.None, 2000, true), result, new List<string>());
-                Check(mode == "paste" || mode == "reuse");
+                Check(mode == "paste" || mode == "reuse" || mode == "unreadable" || mode == "noProbe");
+                if (mode == "unreadable" || mode == "noProbe") Check(((string)result["detail"]).Contains("unconfirmed"));
             }
             catch (Failure error)
             {
+                Check(mode != "unreadable" && mode != "noProbe");
                 Check(error.Code == (mode == "interrupted" || mode == "up" ? "execution_unknown" : "input_unavailable"));
             }
             if (mode == "legacy") { Check(events.Count == 0 && !op.Dispatched); return; }
@@ -192,9 +194,11 @@ namespace ComputerUse.Windows
         public Func<bool> ObservePaste(Request r)
         {
             Check(changed && !events.Contains("paste"));
+            if (mode == "noProbe") throw new Failure("input_unavailable", "no pre-paste observation");
             return () => {
                 Check(events.Last() == (document ? "up" : "paste") && !events.Contains("restore"));
                 events.Add("observed");
+                if (mode == "unreadable") throw new Failure("input_unavailable", "no editor rectangle");
                 if (mode == "removed") throw new Failure("execution_unknown", "paste only removed the selection");
                 return mode != "unconfirmed";
             };

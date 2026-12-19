@@ -86,7 +86,28 @@ namespace ComputerUse.Windows
                 return new NativeCapturedAction(NativeCapturedAction.EmptyEditor, () => {
                     hit.accDoDefaultAction(0);
                     Native.NoteVisualInput();
-                });
+                }, entering => PrepareEditorClick(editor, provider, r, entering));
+            }
+
+            void PrepareEditorClick(UiaElement editor, IntPtr provider, Request r, Action<string> entering)
+            {
+                // An inactive renderer may acknowledge its default action
+                // while leaving the editor outside the local focus chain.
+                if (receiver.Handle != root.Handle || !DirectedActivation.CanPrepare(root)) return;
+                var document = NativeWindowDocument.ForEditor(source.windows, root, editor, capturedIdentity, provider, r);
+                if (document == null) return;
+                var activation = new DirectedInputClient(source.pair, (string)target["surface"], root, root);
+                try
+                {
+                    activation.Activate(null, r, () => entering("WM_ACTIVATE"));
+                    if (activation.Repositioned) entering("SetWindowPos");
+                    document.Activated(false, null, r, activation, entering);
+                }
+                finally
+                {
+                    if (!activation.Cancel(r))
+                        throw new Failure("execution_unknown", "the click preparation did not release its queue");
+                }
             }
 
             static NativeCapturedAction InvokeButton(UiaElement button)
@@ -181,13 +202,15 @@ namespace ComputerUse.Windows
         // No caption, application name or cached element ordinal participates.
         internal static bool LocalElementHit(UiaElement element, string identity, UiaElement owner, NativePointerPoint point, Request r)
         {
-            return LocalElementHit(element, identity, owner, ref point, null, r, editorSurface: false) == true;
+            bool otherAction;
+            return LocalElementHit(element, identity, owner, ref point, null, r, false, out otherAction) == true;
         }
 
         static bool? LocalElementHit(UiaElement element, string identity, UiaElement owner,
                                      ref NativePointerPoint point, IEnumerable<NativePointerPoint> alternatives, Request r,
-                                    bool editorSurface)
+                                    bool editorSurface, out bool otherAction)
         {
+            otherAction = false;
             if (owner == null || String.IsNullOrEmpty(identity)) return null;
             var primary = point;
             var candidates = new List<NativePointerPoint> { primary };
@@ -233,7 +256,15 @@ namespace ComputerUse.Windows
                                 Equals(sibling.GetCurrentPropertyValue(SelectionItemPattern.IsSelectedProperty, true), true);
                         }
                         else if (CompetingControl(sibling))
+                        {
+                            // A container overlapping the branch is weak
+                            // evidence. A distinct direct peer with its own
+                            // action at this point is a different recipient.
+                            if (depth == 0 && !String.IsNullOrEmpty(runtime) && Covers(sibling, primary) &&
+                                NativeUiaActions.HasCachedActivationPattern(sibling))
+                                otherAction = true;
                             candidates.RemoveAll(p => Covers(sibling, p));
+                        }
                     }
                     if (found == null) return incomplete();
                     if (!tabContent) candidates.RemoveAll(p => !Covers(found, p));
@@ -262,7 +293,12 @@ namespace ComputerUse.Windows
                                     if (CompetingControl(part)) candidates.RemoveAll(p => Covers(part, p));
                                 }
                             }
-                            else if (CompetingControl(nested)) candidates.RemoveAll(p => Covers(nested, p));
+                            else if (CompetingControl(nested))
+                            {
+                                if (Covers(nested, primary) && NativeUiaActions.HasCachedActivationPattern(nested))
+                                    otherAction = true;
+                                candidates.RemoveAll(p => Covers(nested, p));
+                            }
                         }
                         if (candidates.Count == 0) return false;
                         point = candidates[0];

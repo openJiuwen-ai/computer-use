@@ -292,7 +292,7 @@ unit_contracts = {
 
 held_drag_intents = ("drag_begin", "drag_move", "drag_end")
 virtual_keyboard_intents = ("key", "insert", "replace")
-directed_input_intents = ("click", "scroll", "drag", *held_drag_intents, "paste", "openMenu")
+directed_input_intents = ("click", "scroll", "drag", *held_drag_intents, "paste", "openMenu", "focus")
 _intent = obj(dict(
     kind=enum("read", "reopen", *intent_kinds, *held_drag_intents),
     parameters=unknown(), globalInput=boolean().optional(),
