@@ -4,6 +4,40 @@ using System.Collections.Generic;
 
 namespace ComputerUse.Windows
 {
+    // null denotes a client receiver. HTNOWHERE (0) is a real result,
+    // distinct from a frame probe that has not returned a hit code.
+    internal static class PointerFrame
+    {
+        internal const int Pending = int.MinValue;
+
+        // MapWindowPoints returns a signed displacement, not a BOOL.
+        internal static bool Mapped(int offset, int lastError)
+        {
+            return offset != 0 || lastError == 0;
+        }
+
+        // Non-client edges carry a hit code. A captured drag continues
+        // with client-coordinate MOVE/UP and the remaining button state.
+        internal static uint Message(uint down, uint up, bool first, bool end, int? hit, out int state)
+        {
+            uint message = first ? down : end ? up : 0x200u;
+            state = hit.HasValue ? (hit == Pending ? 0 : hit.Value) : end ? 0 : 1;
+            return hit.HasValue ? message - 0x160u : message;
+        }
+
+        internal static int? Refresh(int? before, int? current)
+        {
+            if (before.HasValue && current.HasValue)
+            {
+                if (current == Pending) return before;
+                if (before == Pending) return current;
+            }
+            if (before != current)
+                throw new Failure("input_unavailable", "the addressed window region changed");
+            return current;
+        }
+    }
+
     internal interface INativePointerDelivery
     {
         PointerDelivery Delivery { get; }
@@ -14,7 +48,19 @@ namespace ComputerUse.Windows
         // The transport belongs to the reservation. Per-step observations
         // are consumed by Record, including across a held drag's calls.
         internal bool QueuedButtons;
+        internal bool QueuedFrame;
+
+        // Some single-surface windows defer the button transition until
+        // their queue pumps. Sending directly can leave capture held even
+        // after both procedures return. The receiver still validates the
+        // background root, child topology and local capture requirements.
+        internal static bool PreferQueue(uint button, bool single, string mode)
+        {
+            return single && button == 0x201 && mode != "0";
+        }
+
         bool moved, queueEdge, queueRelease, sentMove;
+        internal string NestedCancellation;
         string point;
 
         internal static bool Queued(object receiver)
@@ -25,6 +71,13 @@ namespace ComputerUse.Windows
 
         internal void DragCommand(string op)
         {
+            // The non-client path posts every event, even when the
+            // application subsequently handles MOVE/UP in a captured child.
+            if (QueuedFrame)
+            {
+                queueEdge = true;
+                return;
+            }
             if (!QueuedButtons) return;
             if (op == "move") sentMove = moved = true;
             else if (op == "press" || op == "up")
@@ -60,6 +113,12 @@ namespace ComputerUse.Windows
         internal void Record(List<object> effects)
         {
             queueEdge = queueRelease = sentMove = false;
+            if (NestedCancellation != null)
+            {
+                effects.Add(Wire.Obj("stage", "cleanup", "device", "keyboard", "transport", "process",
+                                     "mechanism", "PostMessageW(cancel nested drag)", "state", NestedCancellation));
+                NestedCancellation = null;
+            }
             if (point != null)
             {
                 // Keep the entry preparation first and the addressed input

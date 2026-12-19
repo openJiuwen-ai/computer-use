@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -90,8 +91,52 @@ def command_palette(hwnd):
     return current
 
 
-def cold_editor(matrix):
-    """Start the SDK only after the editor has lost its desktop focus."""
+def console_host(matrix):
+    """A console can accept queued keys without exposing a GUI thread."""
+    token = matrix.title.replace(" ", "")
+    paste = matrix.report["scenario"] == "conhost-paste"
+    reply = matrix.folder / "reported.txt"
+    script = matrix.folder / "echo_line.py"
+    script.write_text(
+        "import ctypes, sys, time\n"
+        "from pathlib import Path\n"
+        "ctypes.windll.kernel32.SetConsoleTitleW(sys.argv[1])\n"
+        "line = input('Read one test line: ')\n"
+        "if sys.argv[3] == 'paste':\n"
+        "    line += '|' + input('Second test line: ')\n"
+        "Path(sys.argv[2]).write_text(line, encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    process = subprocess.Popen(
+        ["conhost.exe", sys.executable, "-I", "-B", script, token, reply, "paste" if paste else "keys"],
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+    hwnd = locate_owned(token)
+    pid = window_pid(hwnd)
+
+    def close():
+        if verify_owned(hwnd, pid, token):
+            user.PostMessageW(hwnd, 0x10, 0, 0)
+        process.wait(5)
+
+    matrix.stack.callback(close)
+    arrange(hwnd)
+    app = matrix.computer.app(window_title=caption(hwnd))
+    with matrix.cover(hwnd):
+        matrix.call("image", lambda: app.read(view="image"), read=True)
+        matrix.call("type", lambda: app.type_text("ABC72"))
+        for key in ("BackSpace", "3", "Return"):
+            matrix.call(key, lambda key=key: app.press_key(key))
+        if paste:
+            matrix.call("paste", lambda: app.paste("demo42"))
+            matrix.call("submit", lambda: app.press_key("Return"))
+        expected = "ABC73|demo42" if paste else "ABC73"
+        wait_for(lambda: reply.exists() and reply.read_text(encoding="utf-8") == expected)
+        matrix.report["line"] = reply.read_text(encoding="utf-8")
+
+
+def portable_editor(matrix):
     portable = Path(os.environ["CUA_TEST_NOTEPADPP"])
     folder = matrix.folder / "portable"
     folder.mkdir()
@@ -107,6 +152,261 @@ def cold_editor(matrix):
     assert verify_owned(hwnd, process.pid, second.name)
     arrange(hwnd)
     user.SetForegroundWindow(wt.HWND(hwnd))
+    return hwnd, process, second
+
+
+def packaged_catalogue(matrix):
+    """Read only. Leave Windows Calculator open on the dedicated desktop."""
+    identifier = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    entries = [
+        app for app in matrix.computer.list_apps()
+        if app.is_running and (app.identifier or "").casefold() == identifier.casefold()
+    ]
+    assert entries, "This scenario needs a running packaged Calculator"
+    # The first list can show the identifier while the next one already
+    # knows the localized display name. Both must address the same windows.
+    expected = {app.id for app in entries}
+    windows = matrix.computer.list_windows(app_name=entries[0].identifier).windows
+    assert expected == {item.app_id for item in windows}
+    first = {(item.app_id, item.window_ref) for item in windows}
+    again = matrix.computer.list_windows(app_name=entries[0].identifier.swapcase()).windows
+    assert first == {(item.app_id, item.window_ref) for item in again}
+    matrix.report["catalogue"] = sorted(first)
+
+
+def calculator_point(matrix):
+    """A plain screenshot click should invoke one verified button inside a shared window."""
+    import re
+    from io import BytesIO
+
+    import comtypes.client
+    from PIL import Image
+
+    identifier = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+
+    def windows():
+        rows = matrix.computer.list_windows(app_name=identifier).windows
+        return {(row.app_id, row.window_ref) for row in rows}
+
+    previous = windows()
+    foreground = desktop()[0]
+    subprocess.run(["calc.exe"], timeout=8, check=True)
+    wait_for(lambda: desktop()[0] != foreground and caption(desktop()[0]) in ("计算器", "Calculator"))
+    hwnd = desktop()[0]
+    pid = window_pid(hwnd)
+    title = caption(hwnd)
+    (new,) = wait_for(lambda: windows() - previous)
+    app_id, window = new
+    app = matrix.computer.app(app_id)
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
+    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    root = client.ElementFromHandle(hwnd)
+
+    def field(name):
+        condition = client.CreatePropertyCondition(uia.UIA_AutomationIdPropertyId, name)
+        return root.FindFirst(uia.TreeScope_Descendants, condition)
+
+    def number():
+        return re.sub(r"\D", "", field("CalculatorResults").CurrentName)
+
+    wait_for(lambda: field("num6Button"))
+    assert verify_owned(hwnd, pid, title) and desktop()[0] == hwnd and number() == "0"
+    try:
+        arrange(hwnd)
+        frame = wt.RECT()
+        assert ctypes.windll.dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 9, ctypes.byref(frame), ctypes.sizeof(frame)) == 0
+        with matrix.cover(hwnd):
+            image = matrix.call("read", lambda: app.read(view="image", window=window), read=True)
+            width, height = Image.open(BytesIO(image.screenshot)).size
+            assert (width, height) == (frame.right - frame.left, frame.bottom - frame.top)
+            box = field("num6Button").CurrentBoundingRectangle
+            point = ((box.left + box.right) // 2 - frame.left, (box.top + box.bottom) // 2 - frame.top)
+            assert verify_owned(hwnd, pid, title) and windows() - previous == {new}
+            matrix.call(
+                "button-at-point", lambda: app.click(at=point, window=window), lambda: wait_for(lambda: number() == "6")
+            )
+            matrix.report["display"] = number()
+    finally:
+        if verify_owned(hwnd, pid, title) and windows() - previous == {new}:
+            user.PostMessageW(hwnd, 16, 0, 0)
+
+
+def reopen_tool(matrix):
+    """A retained working window can be a tool window for taskbar purposes."""
+    hwnd, process, second = portable_editor(matrix)
+    handle = wt.HWND(hwnd)
+    with matrix.cover(hwnd):
+        assert verify_owned(hwnd, process.pid, second.name)
+        rows = matrix.computer.list_windows(app_name="notepad++").windows
+        original, = [row for row in rows if row.title == caption(hwnd)]
+        app = matrix.computer.app(original.app_id)
+        style = user.GetWindowLongW(handle, -20)
+        user.SetWindowLongW(handle, -20, style | 0x80)  # WS_EX_TOOLWINDOW
+        try:
+            assert user.GetWindowLongW(handle, -20) & 0x80
+            user.ShowWindow(handle, 0)
+            wait_for(lambda: not user.IsWindowVisible(handle))
+            matrix.call("reopen", app.reopen)
+            wait_for(lambda: user.IsWindowVisible(handle) and not user.IsIconic(handle))
+            assert verify_owned(hwnd, process.pid, second.name)
+            rows = matrix.computer.list_windows(app_name="notepad++").windows
+            assert any(row.window_ref == original.window_ref and row.app_id == original.app_id for row in rows)
+        finally:
+            if window_pid(hwnd) == process.pid:
+                user.SetWindowLongW(handle, -20, style)
+
+
+def native_menu(matrix):
+    """Captured menu bar pixels can be above the window's client origin."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    hwnd, process, second = portable_editor(matrix)
+    user.GetMenu.argtypes, user.GetMenu.restype = [wt.HWND], wt.HMENU
+    user.GetMenuItemRect.argtypes = [wt.HWND, wt.HMENU, wt.UINT, ctypes.POINTER(wt.RECT)]
+    bar = user.GetMenu(hwnd)
+    rect, frame = wt.RECT(), wt.RECT()
+    assert bar and user.GetMenuItemRect(hwnd, bar, 0, ctypes.byref(rect))
+    assert ctypes.windll.dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 9, ctypes.byref(frame), ctypes.sizeof(frame)) == 0
+    center = wt.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+    with matrix.cover(hwnd):
+        assert verify_owned(hwnd, process.pid, second.name)
+        app = matrix.computer.app(window_title=caption(hwnd))
+        image = matrix.call("image", lambda: app.read(view="image"), read=True)
+        width, height = Image.open(BytesIO(image.screenshot)).size
+        point = (
+            round((center.x - frame.left) * width / (frame.right - frame.left)),
+            round((center.y - frame.top) * height / (frame.bottom - frame.top)),
+        )
+        assert user.ScreenToClient(wt.HWND(hwnd), ctypes.byref(center)) and center.y < 0
+        if matrix.report["scenario"].endswith("-drag"):
+            assert user.GetMenuItemRect(hwnd, bar, 1, ctypes.byref(rect))
+            end = (
+                round(((rect.left + rect.right) // 2 - frame.left) * width / (frame.right - frame.left)),
+                round(((rect.top + rect.bottom) // 2 - frame.top) * height / (frame.bottom - frame.top)),
+            )
+            matrix.call("menu-drag", lambda: app.drag(point, end))
+            assert verify_owned(hwnd, process.pid, second.name)
+            return
+        force = matrix.report["scenario"].endswith("-pointer")
+        matrix.call("menu", lambda: app.click(at=point, force_pointer=force))
+        wait_for(lambda: any(value == "#32768" for value in menu_windows(process.pid)))
+        matrix.report.update(clientY=center.y, opened=True)
+        matrix.call("dismiss", lambda: app.press_key("Escape"))
+
+
+def native_menu_element(matrix):
+    """Exercise the same menu as an Element, including on the active frame."""
+    from computer_use import ClickOption
+
+    hwnd, process, file = portable_editor(matrix)
+    user.GetMenu.argtypes, user.GetMenu.restype = [wt.HWND], wt.HMENU
+    user.GetMenuStringW.argtypes = [wt.HMENU, wt.UINT, wt.LPWSTR, ctypes.c_int, wt.UINT]
+    label = ctypes.create_unicode_buffer(512)
+    assert user.GetMenuStringW(user.GetMenu(hwnd), 0, label, len(label), 0x400)
+    name = label.value.replace("&", "")
+    assert name and verify_owned(hwnd, process.pid, file.name)
+    if matrix.report["scenario"] == "native-menu-first":
+        with matrix.cover(hwnd):
+            rows = matrix.computer.list_windows(app_name="notepad++")
+            (target,) = [row for row in rows.windows if row.title == caption(hwnd)]
+            assert verify_owned(hwnd, process.pid, file.name)
+            app = matrix.computer.app(target.app_id)
+            matrix.call(
+                "first-name", lambda: app.element([{"role": "menuItem", "name": name}]).open_menu(),
+                lambda: wait_for(lambda: "#32768" in menu_windows(process.pid)),
+            )
+            matrix.call(
+                "dismiss", lambda: app.press_key("Escape"),
+                lambda: wait_for(lambda: "#32768" not in menu_windows(process.pid)),
+            )
+        return
+    app = matrix.computer.app(window_title=caption(hwnd))
+    menu = app.element([{"role": "menuItem", "name": name}])
+    if matrix.report["scenario"].endswith("-right"):
+        with matrix.cover(hwnd):
+            matrix.call("menu-right", lambda: menu.click(ClickOption(button="right")))
+        return
+
+    # Native menu tracking can temporarily use the active application's
+    # own focus and capture. No foreground switch or global input is needed.
+    wait_for(lambda: desktop()[0] == hwnd)
+    initial = matrix.report["initial"] = desktop()
+    assert "#32768" not in menu_windows(process.pid)
+    opening = menu.open_menu if matrix.report["scenario"].endswith("-open") else menu.click
+    for step, action, opened in (("open", opening, True), ("dismiss", lambda: app.press_key("Escape"), False)):
+        assert verify_owned(hwnd, process.pid, file.name)
+        receipt = action()
+        attempts = receipt.impact["attempts"]
+        matrix.report["cases"].append({
+            "name": step, "status": receipt.status,
+            "attempts": json.loads(json.dumps(attempts, default=dict)),
+            "decisions": json.loads(json.dumps(receipt.impact.get("decisions", ()), default=dict)),
+        })
+        assert attempts and receipt.status in ("dispatched", "verified")
+        for attempt in attempts:
+            assert not attempt["foreground_requested"] and attempt["declared_global_input"] == "no"
+            changes = attempt["actual"]["desktop_changes"]
+            assert changes["global_input"] == changes["cursor"] == "no"
+        wait_for(lambda state=opened: ("#32768" in menu_windows(process.pid)) == state)
+        assert desktop()[0] == hwnd and desktop()[2:] == initial[2:]
+    wait_for(lambda: desktop() == initial)
+    matrix.report["final"] = desktop()
+
+
+def menu_windows(pid):
+    names = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def add(handle, _):
+        if user.IsWindowVisible(wt.HWND(handle)) and window_pid(handle) == pid:
+            name = ctypes.create_unicode_buffer(256)
+            user.GetClassNameW(handle, name, len(name))
+            names.append(name.value)
+        return True
+
+    user.EnumWindows(add, 0)
+    return names
+
+
+def disabled_editor(matrix):
+    """A disabled child remains the addressed window, even when it ignores input."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    hwnd, process, second = portable_editor(matrix)
+    (editor,) = [h for h, name in children(hwnd).items() if name == "Scintilla"]
+    assert window_pid(editor) == process.pid and user.IsWindowEnabled(wt.HWND(editor))
+    frame, point = wt.RECT(), wt.POINT(80, 10)
+    assert user.ClientToScreen(wt.HWND(editor), ctypes.byref(point))
+    assert ctypes.windll.dwmapi.DwmGetWindowAttribute(wt.HWND(hwnd), 9, ctypes.byref(frame), ctypes.sizeof(frame)) == 0
+    with matrix.cover(hwnd):
+        assert verify_owned(hwnd, process.pid, second.name)
+        app = matrix.computer.app(window_title=caption(hwnd))
+        image = matrix.call("image", lambda: app.read(view="image"), read=True)
+        width, height = Image.open(BytesIO(image.screenshot)).size
+        at = (
+            round((point.x - frame.left) * width / (frame.right - frame.left)),
+            round((point.y - frame.top) * height / (frame.bottom - frame.top)),
+        )
+        user.EnableWindow(wt.HWND(editor), False)
+        try:
+            assert not user.IsWindowEnabled(wt.HWND(editor))
+            click = matrix.call("disabled-click", lambda: app.click(at=at, force_pointer=True))
+            assert click.status == "dispatched" and click.impact.attempts[-1].transport.submitted == 2
+            wheel = matrix.call("disabled-wheel", lambda: app.scroll("down", at=at, pages=1))
+            assert wheel.status == "dispatched"
+        finally:
+            if window_pid(editor) == process.pid:
+                user.EnableWindow(wt.HWND(editor), True)
+        assert verify_owned(hwnd, process.pid, second.name)
+
+
+def cold_editor(matrix):
+    """Start the SDK only after the editor has lost its desktop focus."""
+    hwnd, process, second = portable_editor(matrix)
     (editor,) = [h for h, name in children(hwnd).items() if name == "Scintilla"]
     wait_for(lambda: desktop()[:2] == [hwnd, editor])
 
@@ -385,10 +685,38 @@ def dismiss_office_startup(hwnd, pid, token):
         wait_for(lambda closed=popup: user.GetLastActivePopup(hwnd) != closed or user.IsWindowEnabled(wt.HWND(hwnd)))
 
 
+def saved_office_values(path):
+    """Read only the test document on disk, independently of the running editor."""
+    import zipfile
+    from xml.etree import ElementTree
+
+    with zipfile.ZipFile(path) as package:
+        def xml(name):
+            return ElementTree.fromstring(package.read(name))
+
+        def text(node):
+            return "".join(part.text or "" for part in node.findall(".//{*}t"))
+
+        if path.suffix == ".docx":
+            return [text(node) for node in xml("word/document.xml").findall(".//{*}body/{*}p")]
+        values = {}
+        strings = []
+        if "xl/sharedStrings.xml" in package.namelist():
+            strings = [text(node) for node in xml("xl/sharedStrings.xml").findall("{*}si")]
+        for cell in xml("xl/worksheets/sheet1.xml").findall(".//{*}c"):
+            value = cell.findtext("{*}v")
+            if cell.get("t") == "s":
+                value = strings[int(value)]
+            elif cell.get("t") == "inlineStr":
+                value = text(cell)
+            values[cell.get("r")] = value
+        return [values.get("A1"), values.get("B1")]
+
+
 def office(matrix):
     client = com_client(matrix)
     scenario = matrix.report["scenario"]
-    name = scenario.removesuffix("-history")
+    name = scenario.removesuffix("-history").removesuffix("-save")
     progid = {
         "word": "Word.Application",
         "excel": "Excel.Application",
@@ -449,6 +777,16 @@ def office(matrix):
     else:
         document.Content.Text = "original"
         document.Range(0, 8).Select()
+    if scenario.endswith("-save"):
+        path = matrix.folder / (token + (".xlsx" if sheet else ".docx"))
+        assert not path.exists()
+        document.SaveAs(str(path), 51 if sheet else 12)
+        matrix.report["diskBefore"] = saved_office_values(path)
+        assert matrix.report["diskBefore"] == ([None, "untouched"] if sheet else ["original"])
+        if sheet:
+            grid.Range("A1").Select()
+        else:
+            document.Range(0, 8).Select()
     arrange(hwnd)
     user.SetForegroundWindow(wt.HWND(hwnd))
     wait_for(lambda: desktop()[0] == hwnd)
@@ -494,23 +832,53 @@ def office(matrix):
                 lambda: wait_for(lambda: read() == expected + "\r附录Text\r"),
             )
         assert verify_owned(hwnd, pid, token)
+        if scenario.endswith("-save"):
+            from hashlib import sha256
+            from zipfile import BadZipFile
+
+            expected_file = ["test42", "untouched"] if sheet else [payload, "附录Text"]
+
+            def persisted():
+                try:
+                    values = saved_office_values(path)
+                except (OSError, BadZipFile):
+                    return False
+                matrix.report["diskAfter"] = values
+                return values == expected_file
+
+            matrix.call("save", lambda: app.press_key("ctrl+s"), lambda: wait_for(persisted))
+            matrix.report["fileDigest"] = sha256(path.read_bytes()).hexdigest()
+            return
         if not scenario.endswith("-history"):
             return
         before = read()
-        # A missing accelerator is not a refusal. Record the document
-        # independently of the dispatch receipt, including ignored keys.
-        undo = [None, "untouched"] if sheet else payload + "\r\r"
+        # The document owns undo grouping. A text undo can remove more
+        # than the last call. Require an earlier prefix or the initial text,
+        # followed by an exact redo. The adjacent cell must never change.
+        def matches_history(key, observed):
+            if key == "ctrl+y":
+                return observed == before
+            if sheet:
+                return observed == [None, "untouched"]
+            return observed == "original\r" or (
+                observed.endswith("\r") and len(observed) < len(before) and before.startswith(observed[:-1])
+            )
+
         previous = before
-        for key, expected in (("ctrl+z", undo), ("ctrl+y", before)):
+        for key in ("ctrl+z", "ctrl+y"):
             matrix.call("unbound-" + key, lambda key=key: app.press_key(key))
             time.sleep(0.35)
             observed = read()
-            assert verify_owned(hwnd, pid, token) and observed in (before, undo)
             matrix.report["cases"][-1].update(
-                after=observed, effectObserved=observed != previous and observed == expected
+                after=observed, effectObserved=observed != previous and matches_history(key, observed)
             )
+            assert verify_owned(hwnd, pid, token) and (observed == previous or matches_history(key, observed))
             previous = observed
         assert observed == before
+        # An application can preserve the keyboard HWND after deactivation
+        # while its shortcut processing needs a live local focus. Check both
+        # history transitions before exercising any explicit global control.
+        assert all(item["effectObserved"] for item in matrix.report["cases"][-2:]), "directed undo/redo had no effect"
 
     # Isolate the agent's explicit decision from the covered measurements.
     # Only activate this single disposable document if the guard still owns
@@ -522,16 +890,21 @@ def office(matrix):
     user.SetForegroundWindow(wt.HWND(hwnd))
     wait_for(lambda: desktop()[0] == hwnd)
     history = matrix.report["globalControls"] = []
-    for key, expected in (("ctrl+z", undo), ("ctrl+y", before)):
+    for key in ("ctrl+z", "ctrl+y"):
         assert owns_document()
         foreground, focus, *_ = desktop()
         assert foreground == hwnd and focus and children(hwnd).get(focus) == matrix.report["focusClass"]
         assert matrix.report["focusClass"] and desktop()[:2] == [hwnd, focus]
         result = matrix.computer.press_key(key)
         (attempt,) = result.impact["attempts"]
+        control = {"key": key, "status": result.status, "route": attempt["route"], "verified": False}
+        history.append(control)
         assert attempt["route"] == "global_input" and attempt["actual"]["desktop_changes"]["global_input"] == "yes"
-        wait_for(lambda expected=expected: read() == expected)
-        history.append({"key": key, "status": result.status, "route": attempt["route"], "verified": True})
+        try:
+            wait_for(lambda key=key: matches_history(key, read()))
+        finally:
+            control.update(expected=before if key == "ctrl+y" else "previous edit", observed=matrix.report.get("state"))
+        control["verified"] = True
 
 
 def explorer(matrix):
@@ -644,7 +1017,23 @@ def explorer(matrix):
 if __name__ == "__main__":
     main(
         {
+            "conhost": console_host,
+            "conhost-paste": console_host,
+            "packaged-catalogue": packaged_catalogue,
+            "calculator-point": calculator_point,
             "explorer": explorer,
+            "native-menu": native_menu,
+            "native-menu-no-map": native_menu,
+            "native-menu-element-right": native_menu_element,
+            "native-menu-first": native_menu_element,
+            "native-menu-front-open": native_menu_element,
+            "native-menu-front-click": native_menu_element,
+            "reopen-tool": reopen_tool,
+            "native-menu-pointer": native_menu,
+            "native-menu-drag": native_menu,
+            "disabled-editor": disabled_editor,
+            "editor-no-screen-conversion": disabled_editor,
+            "editor-no-window-map": disabled_editor,
             "notepad": text_editor,
             "notepad-tabs": notepad_tabs,
             "notepadpp-cold": cold_editor,
@@ -655,5 +1044,7 @@ if __name__ == "__main__":
             "wps-cell": office,
             "wps-text-history": office,
             "wps-cell-history": office,
+            "wps-text-save": office,
+            "wps-cell-save": office,
         }
     )

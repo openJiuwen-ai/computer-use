@@ -154,6 +154,15 @@ namespace ComputerUse.Windows
                 if (line.StartsWith("\uFEFF", StringComparison.Ordinal))
                     throw new FormatException("UTF-8 BOM is not allowed");
                 var p = Wire.Object(Wire.Serializer().DeserializeObject(line));
+                if (p.ContainsKey("inputGuard"))
+                {
+                    object guardSession, guardVersion;
+                    if (hello && native is NativeIsolatedRuntime && p.Count == 3 &&
+                        p.TryGetValue("session", out guardSession) && Equals(guardSession, session) &&
+                        p.TryGetValue("version", out guardVersion) && Equals(guardVersion, version))
+                        DirectedInputGuard.Bind(p["inputGuard"] as string);
+                    return;
+                }
                 if (p.ContainsKey("preview"))
                 {
                     var runtime = native as NativeIsolatedRuntime;
@@ -292,7 +301,8 @@ namespace ComputerUse.Windows
             try
             {
                 r.Check();
-                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "execute", "finish", "finishForegroundReturn", "dragState" }.Contains(method))
+                if (!new[] { "begin", "locatePoint", "inspect", "capture", "prepareObservation", "reopenApplication",
+                             "execute", "finish", "finishForegroundReturn", "dragState" }.Contains(method))
                     throw new Failure("invalid_request", "method '" + method + "' is not supported by protocol 6");
                 var result = native.Perform(method, p, r);
                 // Units journal cancellation after possible dispatch in their

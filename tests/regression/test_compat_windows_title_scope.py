@@ -113,6 +113,26 @@ def test_title_discovery_uses_bounded_native_directory_operations():
     assert not controller.port.calls.retired
 
 
+@pytest.mark.parametrize("window", [None, "a", "b"])
+def test_first_key_binds_unique_title_without_an_explicit_read(window):
+    controller, ordinary, _ = fixture(("a",))
+    controller.port.calls.limit = lambda _: nullcontext()
+    app = computer_for_controller(controller).app(window_title=TITLE)
+    controller.interfaces.keyboard = AsyncMock(return_value=None)
+    selected = ref(ordinary, window) if window else None
+    if window == "b":
+        with pytest.raises(ComputerUseError) as wrong:
+            app.press_key("ctrl+a", window=selected)
+        assert wrong.value.code == "stale_target"
+        controller.interfaces.keyboard.assert_not_called()
+    else:
+        app.press_key("ctrl+a", window=selected)
+        app.press_key("ctrl+s")
+        assert [c.args[0].identity.window for c in controller.interfaces.keyboard.await_args_list] == ["a", "a"]
+    assert controller.reader.directory._query.await_count == 2
+    controller.interfaces.read.assert_not_called()
+
+
 def test_title_discovery_is_lazy_and_retains_exact_scope_after_caption_change():
     controller, prior, facts = fixture(("a",))
     app = computer_for_controller(controller).app(window_title=TITLE)
@@ -171,10 +191,9 @@ def test_title_discovery_is_lazy_and_retains_exact_scope_after_caption_change():
         (("a", "b"), False, "ambiguous_target"),
         ((), True, "element_not_found"),
         ((), False, "observation_incomplete"),
-        (("a",), False, "observation_incomplete"),
     ],
 )
-def test_title_discovery_never_expands_content_without_a_unique_complete_match(windows, complete, code):
+def test_title_discovery_never_expands_content_without_a_unique_match(windows, complete, code):
     controller, _, _ = fixture(windows, complete=complete)
     app = computer_for_controller(controller).app(window_title=TITLE)
     with pytest.raises(ComputerUseError) as rejected:
@@ -182,6 +201,21 @@ def test_title_discovery_never_expands_content_without_a_unique_complete_match(w
     assert rejected.value.code == code
     controller.interfaces.read.assert_not_awaited()
     assert controller.reader.directory._query.await_count == 1
+
+
+@pytest.mark.parametrize("duplicate", [True, False])
+def test_single_exact_caption_can_be_rechecked_when_other_window_queries_failed(duplicate):
+    controller, _, facts = fixture(("a",), complete=False)
+    app = computer_for_controller(controller).app(window_title=TITLE)
+    if duplicate:
+        facts["surfaces"][1]["title"] = TITLE
+        with pytest.raises(ComputerUseError) as exc:
+            app.read()
+        assert exc.value.code == "ambiguous_target"
+        controller.interfaces.read.assert_not_awaited()
+    else:
+        assert app.read() == "scoped observation"
+        assert controller.interfaces.read.await_args.args[0].identity.window == "a"
 
 
 def test_title_read_has_no_popup_or_desktop_pixels_when_the_window_image_fails():

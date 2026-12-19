@@ -11,6 +11,7 @@ namespace ComputerUse.Windows
         internal object Native;
         internal string Role, Label, ContainingViewport;
         internal bool? Enabled, LocatorEnabled, Scrollable;
+        internal bool HasPattern;
         internal double? Percent, ViewSize;
     }
 
@@ -43,7 +44,7 @@ namespace ComputerUse.Windows
             Wire.Keys(p, "direction,pages");
             if (!new[] { "up", "down", "left", "right" }.Contains(Wire.Str(p, "direction")))
                 throw new Failure("invalid_request", "invalid scroll direction");
-            Wire.Num(p, "pages", 0.00001, 100);
+            Wire.Num(p, "pages", double.Epsilon, 9007199254740991d);
         }
 
         internal static double FractionalPosition(NativeScrollState state, string direction, double pages)
@@ -66,18 +67,11 @@ namespace ComputerUse.Windows
             if (plan == null) return wheel;
             // Resolve the viewport before any wheel dispatch. A pattern query
             // failure does not invalidate independent HWND coordinates.
-            object sampled = null;
-            try { sampled = NativePointerProperty.Read(() => Inspect(op, target, within, r, plan.WindowPoint), r); }
-            catch (Failure error)
-            {
-                if (error.Code != "input_unavailable" || r.Dispatched || r.Effect) throw;
-                r.Check();
-            }
+            object sampled = NativePointerProperty.Optional(() => Inspect(op, target, within, r, plan.WindowPoint), r);
             var original = op.UnavailableScrollPattern;
             if (sampled != null)
             {
                 var unit = Wire.Object(Wire.Array(Wire.Object(sampled)["primitives"])[0]);
-                if (Equals(unit["readiness"], "yes") && original == null) return sampled;
                 // A missing fractional metric invalidates only the pattern.
                 // Retain its viewport identity for every addressed wheel page.
                 if (original == null) original = op.Contracts[(string)unit["id"]];
@@ -87,7 +81,12 @@ namespace ComputerUse.Windows
                 string direction = Wire.Str(Wire.Object(op.Intent["parameters"]), "direction");
                 plan.CheckScrollViewport = request => RequireWheelViewport(original, direction, request);
             }
-            return wheel;
+            if (sampled == null) return wheel;
+            var facts = Wire.Object(sampled);
+            var pointer = Wire.Object(wheel);
+            facts["primitives"] = Wire.Array(facts["primitives"]).Concat(Wire.Array(pointer["primitives"])).ToArray();
+            facts["input"] = pointer["input"];
+            return facts;
         }
 
         NativeScrollState Read(NativeInputContract contract, string direction, bool position, Request request)
@@ -111,10 +110,11 @@ namespace ComputerUse.Windows
             bool needsPosition = Convert.ToDouble(p["pages"]) % 1 != 0;
             var state = point == null ? provider.Read(target, within, (string)p["direction"], needsPosition, r)
                 : ((INativeWindowViewport)point).ReadViewport((string)p["direction"], needsPosition, r);
-            if (operation.UnavailableScrollPattern != null &&
+            if (operation.UnavailableScrollPattern != null && state.ContainingViewport != null &&
+                operation.UnavailableScrollPattern.ContainingViewport != null &&
                 operation.UnavailableScrollPattern.ContainingViewport != state.ContainingViewport)
                 throw new Failure("stale_target", "the original scroll viewport changed before fallback");
-            bool available = state.Scrollable == true;
+            bool available = state.HasPattern || state.Scrollable == true;
             if (available && needsPosition)
             {
                 try
@@ -149,8 +149,7 @@ namespace ComputerUse.Windows
                                              available                  ? "yes"
                                              : state.Scrollable == null ? "unknown"
                                                                         : "no",
-                                             "readiness", available && state.Enabled == true ? "yes" : "no", "pending",
-                                             state.Enabled == true ? new string[0] : new[] { "enabled" },
+                                             "readiness", available ? "yes" : "no", "pending", new string[0],
                                              "backgroundPreparation", "no", "preparationOptions", new string[0]) },
                             "input",
                             Wire.Obj("foregroundSurface", null, "keyboardSurface", null, "focusedNode", null,
@@ -161,18 +160,30 @@ namespace ComputerUse.Windows
 
         internal void RequireWheelViewport(NativeInputContract original, string direction, Request request)
         {
-            var current = Read(original, direction, false, request);
-            if (current.ContainingViewport != original.ContainingViewport)
+            NativeScrollState current;
+            try
+            {
+                current = Read(original, direction, false, request);
+            }
+            catch (Exception error)
+            {
+                request.Check();
+                if (!NativePointerProperty.ProbeFailure(error)) throw;
+                return; // WindowPoint.Refresh checks the retained point before each wheel dispatch.
+            }
+            if (current != null && current.ContainingViewport != null &&
+                current.ContainingViewport != original.ContainingViewport)
                 throw new Failure("stale_target", "the addressed item changed scroll viewports before wheel delivery");
         }
 
         static void Check(NativeScrollState state, NativeInputContract contract)
         {
+            if (contract.ContainingViewport != null && state.ContainingViewport == null)
+                throw new Failure("input_unavailable", "the original scroll pattern cannot identify its viewport");
             if (contract.ContainingViewport != state.ContainingViewport)
                 throw new Failure("stale_target", "the original scroll item no longer belongs to the selected viewport");
-            if (state.Enabled != true || state.Scrollable != true)
-                throw new Failure("input_unavailable",
-                                  "the addressed control no longer supports enabled scrolling in this direction");
+            if (!state.HasPattern && state.Scrollable != true)
+                throw new Failure("input_unavailable", "the addressed scroll pattern is no longer available");
         }
 
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r)
@@ -242,7 +253,7 @@ namespace ComputerUse.Windows
                     result["detail"] += " Provider calls returned for " + completed + " page(s).";
                 if (inFlight)
                     result["detail"] += " The effect of the last scroll call is unconfirmed.";
-                if (!operation.InputRevoked && !operation.Dispatched && (string)result["errorCode"] == "input_unavailable")
+                if (operation.RouteUnavailable(error, (string)result["errorCode"]))
                 {
                     operation.UnavailableScrollPattern = contract;
                     result["retryReason"] = "routeUnavailable";

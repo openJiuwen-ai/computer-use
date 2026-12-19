@@ -88,7 +88,8 @@ async def bind_window_title(controller, app):
             matches.append((application, window))
     if len(matches) > 1:
         raise local_failure("several running Windows windows have this exact caption", "ambiguous_target")
-    if applications.get("windowTitle") != {"title": title, "complete": True}:
+    caption = applications.get("windowTitle") or {}
+    if caption.get("title") != title or not matches and not caption.get("complete"):
         raise local_failure("the Win32 window caption catalogue is incomplete", "observation_incomplete")
     if not matches:
         raise local_failure("no running Windows window has this exact caption", "element_not_found")
@@ -101,6 +102,10 @@ async def bind_window_title(controller, app):
     )), None)
     if item is None or directory["session"] != applications["session"]:
         raise local_failure("the matched window changed during title discovery", "stale_target")
+    # Gaps reading other captions do not erase an exact match. Recheck
+    # its owner, title and window identity and preserve positive conflicts.
+    if any(peer["title"] == title and peer["window"] != item["window"] for peer in directory["surfaces"]):
+        raise local_failure("several windows of the selected application have this exact caption", "ambiguous_target")
     # pylint: disable-next=protected-access
     if app._title_window_ref is not None:
         return
@@ -117,12 +122,12 @@ async def bind_window_title(controller, app):
     app._title_window_ref = ref
 
 
-async def request_scope(controller, app, ref, *, discover_title=False):
+async def request_scope(controller, app, ref):
     if getattr(app, "_window_title", None) is not None:
         # pylint: disable-next=protected-access
         if app._title_window_ref is None:
-            if not discover_title or ref is not None:
-                raise local_failure("read the exact titled window before using its references", "stale_target")
+            # The selector supplies an address even on the first write.
+            # Resolve it once, then check any explicit reference against it.
             await bind_window_title(controller, app)
         # pylint: disable-next=protected-access
         if ref is not None and ref != app._title_window_ref:

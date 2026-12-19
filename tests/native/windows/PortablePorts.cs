@@ -104,6 +104,8 @@ namespace ComputerUse.Windows
 {
     internal sealed class NativeApplicationLaunch
     {
+        internal object Reopen(System.Collections.Generic.Dictionary<string, object> target, Request r)
+        { throw new System.NotSupportedException(); }
         internal void Require(string id) { throw new System.NotSupportedException(); }
         internal object Execute(NativeWriteOperation op, System.Collections.Generic.Dictionary<string, object> target,
             System.Collections.Generic.Dictionary<string, object> command, Request r) { throw new System.NotSupportedException(); }

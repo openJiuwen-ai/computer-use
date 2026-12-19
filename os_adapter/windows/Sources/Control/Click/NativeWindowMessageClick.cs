@@ -29,7 +29,7 @@ namespace ComputerUse.Windows
                 for (int i = 0; i < count; i++)
                 {
                     op.CheckOwnership();
-                    receiver.Refresh(r);
+                    NativeWindowPoint.RefreshPoint(contract, r, i == 0);
                     // Send may take local capture and deliver an approach MOVE
                     // before its requested-input callback.
                     op.CheckOwnership();

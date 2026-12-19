@@ -7,8 +7,9 @@ using System.Threading;
 
 namespace ComputerUse.Windows
 {
-    internal sealed partial class NativeClipboardWin32
+    internal sealed partial class NativeClipboardWin32 : INativeClipboardSequence
     {
+        public uint Sequence { get { return GetClipboardSequenceNumber(); } }
         sealed class SavedFormat
         {
             internal uint Format;

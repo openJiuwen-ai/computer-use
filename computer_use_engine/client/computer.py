@@ -70,9 +70,19 @@ def observation_state(state=None, *, document=None):
     )
 
 
-def _text(text, paste=False):
+def _text(text, paste=False, *, controller=None):
     try:
-        (validate_paste_text if paste else validate_text)(text)
+        if paste:
+            validate_paste_text(text)
+        else:
+            platform = getattr(getattr(controller, "transport", None), "platform", None)
+            windows = platform == "windows" or platform is None and sys.platform == "win32"
+            validate_text(text, windows=windows)
+            if windows:
+                # One Return character per line break, including CRLF. Keep
+                # native UTF-16 progress aligned with the bound input payload.
+                return text.replace("\r\n", "\r").replace("\n", "\r")
+        return text
     except Exception as error:
         raise local_failure(str(error)) from error
 
@@ -81,7 +91,8 @@ def _key(key, controller):
     platform = getattr(controller.transport, "platform", None)
     try:
         macos = platform == "macos" or (platform is None and sys.platform == "darwin")
-        return normalize_key(key, macos=macos)
+        windows = platform == "windows" or (platform is None and sys.platform == "win32")
+        return normalize_key(key, macos=macos, windows=windows)
     except Exception as error:
         raise local_failure(str(error)) from error
 
@@ -255,7 +266,7 @@ class Computer:
     @synchronous
     def type_text(self, text):
         """Type into the OS's current receiver, without selecting or focusing one."""
-        _text(text)
+        text = _text(text, controller=self._controller)
         return self._global_input("insert", {"text": text})
 
     @synchronous
@@ -297,6 +308,7 @@ class DragGesture:
         self._session_identity = self._transport.session_identity
         self._released = False
         self._release_result = None
+        self._release_failure = None
         self._app, self._window = app, window
 
     @synchronous
@@ -387,10 +399,14 @@ class DragGesture:
                     move_impact = action.get("impact")
                     if move_impact is not None:
                         suffix_impact = error.impact
-                        error.impact = move_impact if suffix_impact is None else freeze_result({
-                            **suffix_impact,
-                            "attempts": (*move_impact["attempts"], *suffix_impact["attempts"]),
-                        })
+                        if suffix_impact is None:
+                            error.impact = move_impact
+                        else:
+                            combined = dict(suffix_impact)
+                            combined["attempts"] = (*move_impact["attempts"], *suffix_impact["attempts"])
+                            if "decisions" in move_impact:
+                                combined["decisions"] = (*move_impact["decisions"], *suffix_impact.get("decisions", ()))
+                            error.impact = freeze_result(combined)
             self._publish_feedback(error.drag_feedback, target, window, error=error)
             raise
         # Presentation is outside the operation try: a host delivery failure
@@ -407,10 +423,29 @@ class DragGesture:
 
     @synchronous
     async def release(self):
-        """Release this hold. A confirmed release is not dispatched twice."""
+        """Release once, preserving the original delivery or its uncertainty."""
+        if self._release_failure is not None:
+            error = ComputerUseError(self._release_failure)
+            vars(error).update(self._release_failure)
+            raise error
         if not self._released:
+            windows = getattr(getattr(self._controller, "port", None), "platform", None) == "windows"
             with self._retain_session():
-                self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
+                try:
+                    self._release_result = await self._send_input("drag_end", {"gestureId": self._gesture_id})
+                except ComputerUseError as error:
+                    # Windows owns cleanup after UP entry. A second drag_end
+                    # (including on close) could hide the original outcome
+                    # behind an empty receipt. A proven zero remains eligible.
+                    attempts = (error.impact or {}).get("attempts", ())
+                    if windows and any(
+                        not a.get("preparation_only") and a.get("dispatch") in ("unknown", "dispatched", "partial")
+                        for a in attempts
+                    ):
+                        self._release_failure = vars(error).copy()
+                        self._released = True
+                        self._executor.forget_held_drag(self._controller, self._gesture_id)
+                    raise
             self._released = True
             self._executor.forget_held_drag(self._controller, self._gesture_id)
         return self._release_result
@@ -426,6 +461,8 @@ class DragGesture:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
+        if self._release_failure is not None:
+            return
         try:
             self.release()
         except BaseException as cleanup_error:
@@ -525,7 +562,7 @@ class App:
 
     @_app_operation
     def reopen(self):
-        """Ask this running macOS app to open a window in the background."""
+        """Request a window from this running app or restore its retained Windows window in the background."""
         if self._window_title is not None:
             raise local_failure("reopen requires an application scope")
         return operation(lambda: self._controller.run(ReopenApplication(self)))
@@ -540,8 +577,9 @@ class App:
     def element(self, target, *, timeout_ms=3000, window=None, fresh=False):
         """Locate a name/path in the latest observation, or explicitly query fresh facts.
 
-        Numbers always retain their original binding; fresh only controls
-        name/path lookup. A bare name that AX cannot find may resolve to an
+        Windows can also resolve the first name or path on a running App
+        before its first read. Numbers always retain their original binding.
+        Fresh only controls name/path lookup. A bare name that AX cannot find may resolve to an
         exact OCR label from the current visual observation on the same window;
         that handle is pointer-only. Reads and subsequent input still use their
         own rules.
@@ -883,7 +921,7 @@ class App:
     @_app_operation
     def type_text(self, text, *, window=None):
         _window(window)
-        _text(text)
+        text = _text(text, controller=self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "type_text", dict(text=text), window)))
 
     @_app_operation
@@ -1015,7 +1053,7 @@ class Element:
 
     @synchronous
     def type_text(self, text, *, replace=False):
-        _text(text)
+        text = _text(text, controller=self._controller)
         # pylint: disable-next=unidiomatic-typecheck
         if type(replace) is not bool:
             raise local_failure("replace must be a bool")

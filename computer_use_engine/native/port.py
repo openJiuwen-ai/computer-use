@@ -81,6 +81,7 @@ class NativePort(Protocol):
         receiver: SelectedReceiver | None = None,
         basis: tuple[SelectionDependency, ...] = (),
         current_receiver: bool = False,
+        minimum: bool = False,
     ) -> Facts:
         pass
 

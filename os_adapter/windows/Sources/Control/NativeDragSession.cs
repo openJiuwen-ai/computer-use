@@ -29,6 +29,23 @@ namespace ComputerUse.Windows
             internal Exception Error;
             internal readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
         }
+        // The gesture and an independent, short-lived directed operation can
+        // overlap. Dispose the underlying desktop mutex on its acquiring thread
+        // only after both scopes end, including takeover while a write runs.
+        sealed class SharedLease : IDisposable
+        {
+            readonly IDisposable owned;
+            int references = 1;
+            internal SharedLease(IDisposable owned) { this.owned = owned; }
+            internal SharedLease Retain() { references++; return this; }
+            public void Dispose()
+            {
+                // Failed cleanup is still owed. A later cleanup attempt may
+                // retry disposal, never the already accepted button release.
+                if (references == 1) owned.Dispose();
+                references--;
+            }
+        }
         sealed class Held
         {
             internal string Id, Reason;
@@ -36,8 +53,8 @@ namespace ComputerUse.Windows
             internal double Deadline, RetryAfter;
             internal NativePointerPoint Point;
             internal NativeCaptureGeometry Canvas;
-            internal IDisposable Lease;
-            internal bool Pressed, Uncertain, Closing, Started, UncertainAppUp, CaptureUnknown;
+            internal SharedLease Lease;
+            internal bool Pressed, Uncertain, Closing, Started, UncertainUp, CaptureUnknown;
             internal INativeDragInput Input;
             internal Dictionary<string, object> Scope;
             internal string ReleaseDispatch;
@@ -52,14 +69,19 @@ namespace ComputerUse.Windows
         CancellationTokenSource active;
         INativeDragInput input;
         Held held, ended;
+        readonly Func<Dictionary<string, object>, Dictionary<string, object>, bool> independent;
+        volatile SharedLease companion;
+        double companionUntil;
         bool stopping;
         internal static double Uptime { get { return Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency; } }
 
         internal NativeDragSession(Func<INativeDragInput> createInput,
-            Func<Dictionary<string, object>, Request, INativeDragInput> createAppInput = null)
+            Func<Dictionary<string, object>, Request, INativeDragInput> createAppInput = null,
+            Func<Dictionary<string, object>, Dictionary<string, object>, bool> independent = null)
         {
             this.createInput = createInput;
             this.createAppInput = createAppInput;
+            this.independent = independent;
             thread = new Thread(Loop) { IsBackground = true, Name = "Computer Use held input owner" };
             thread.Start();
             if (!ready.Wait(2000))
@@ -101,7 +123,7 @@ namespace ComputerUse.Windows
                 while (!queue.IsCompleted)
                 {
                     Work work;
-                    int wait = held == null || held.UncertainAppUp || !held.Pressed && !held.Uncertain ? 100
+                    int wait = held == null || held.UncertainUp || !held.Pressed && !held.Uncertain ? 100
                         : (int)Math.Max(1, Math.Min(100, Math.Max(held.Deadline, held.RetryAfter) - Uptime));
                     bool scheduled = queue.TryTake(out work, wait);
                     if (held != null && !held.Closing)
@@ -115,13 +137,18 @@ namespace ComputerUse.Windows
                         catch (Exception error) { work.Error = error; }
                         finally { work.Done.Set(); }
                     }
-                    if (held != null && !held.UncertainAppUp && Uptime >= held.Deadline && Uptime >= held.RetryAfter)
+                    if (held != null && !held.UncertainUp && Uptime >= held.Deadline && Uptime >= held.RetryAfter)
                         Release("expired");
+                    if (companion != null && Uptime >= companionUntil)
+                        try { ReturnCompanion(); }
+                        catch { companionUntil = Uptime + 250; }
                 }
             }
             finally
             {
                 queue.CompleteAdding();
+                try { ReturnCompanion(); }
+                catch { /* Process shutdown will release any abandoned mutex. */ }
                 if (input != null) Release("connection_closed");
                 // A failed UP remains unconfirmed; disposing the lease is
                 // process shutdown containment, not evidence of a release.
@@ -158,9 +185,33 @@ namespace ComputerUse.Windows
             return staged || kind == "drag" && !global && createAppInput != null;
         }
 
-        public bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request)
+        public bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request,
+                          Dictionary<string, object> target = null)
         {
-            return (bool)Invoke(() => AdmitCore(kind, parameters, global), request);
+            return (bool)Invoke(() => {
+                if (!global && target != null && held != null && held.Scope != null && independent != null &&
+                    kind != "drag" && !NativeDragRequest.IsHeld(kind) && companion == null &&
+                    !held.Closing && held.Pressed && Uptime < held.Deadline && independent(held.Scope, target))
+                {
+                    request.Check();
+                    companionUntil = Uptime + Math.Max(1, request.Deadline - Wire.Now);
+                    companion = held.Lease.Retain();
+                    return true;
+                }
+                return AdmitCore(kind, parameters, global);
+            }, request);
+        }
+
+        void ReturnCompanion()
+        {
+            var current = companion;
+            if (current != null) current.Dispose();
+            companion = null;
+        }
+        internal void EndCompanion()
+        {
+            if (companion == null || stopping) return;
+            Invoke(() => { ReturnCompanion(); return null; }, new Request(CancellationToken.None, 750));
         }
 
         public object State(Dictionary<string, object> parameters, Request request)
@@ -198,10 +249,10 @@ namespace ComputerUse.Windows
 
         // Only called on the owner thread; failed cleanup keeps the lease and
         // forbids movement until a later explicit/automatic cleanup succeeds.
-        bool Release(string reason, Request request = null)
+        bool Release(string reason, Request request = null, NativeSystemInput cleanup = null)
         {
             if (held == null) return true;
-            if (held.UncertainAppUp) return false; // An unacknowledged addressed UP is never replayed.
+            if (held.UncertainUp) return false; // An unacknowledged UP is never replayed.
             if (TakeoverPending()) held.Reason = "user_takeover";
             else if (!held.Closing) held.Reason = reason;
             held.Closing = true;
@@ -210,13 +261,22 @@ namespace ComputerUse.Windows
             bool cancel = owner != null && (!needsUp || held.Reason != "explicit_release" && held.Reason != "expired");
             if (needsUp && !cancel)
             {
+                bool submitting = false;
                 try
                 {
                     held.Input.RequireDesktop();
                     // An explicit UP is part of this request. Only an automatic
                     // release without a caller has its own cleanup allowance.
                     var release = request ?? new Request(CancellationToken.None, 1000);
-                    if (held.Input.Send(new[] { new NativePointerEvent(4, held.Point.X, held.Point.Y) }, release) != 1)
+                    var events = new[] { new NativePointerEvent(4, held.Point.X, held.Point.Y) };
+                    submitting = true;
+                    int sent = held.Scope != null ? held.Input.Send(events, release)
+                        : (cleanup ?? release.SystemInput).Send(request == null ? "cleanup" : "input", 1,
+                            () => held.Input.Send(events, release));
+                    if (sent < 0 || sent > 1)
+                        throw new Failure("execution_unknown", "invalid release event count");
+                    submitting = false;
+                    if (sent != 1)
                     {
                         held.RetryAfter = Uptime + 250;
                         return false;
@@ -230,7 +290,7 @@ namespace ComputerUse.Windows
                 catch (NativeAppDragUncertain)
                 {
                     held.Uncertain = true;
-                    held.UncertainAppUp = held.Scope != null;
+                    held.UncertainUp = true;
                     held.RetryAfter = Uptime + 250;
                     // Release delivery remains unknown. A separate owner
                     // can still confirm cancellation of the reservation,
@@ -262,6 +322,17 @@ namespace ComputerUse.Windows
                 {
                     held.Uncertain = true;
                     held.RetryAfter = Uptime + 250;
+                    if (submitting && held.Scope == null)
+                    {
+                        // The provider may have committed UP before losing
+                        // its reply. Retire our lease without a second UP.
+                        held.UncertainUp = true;
+                        try { held.Lease.Dispose(); }
+                        catch { return false; }
+                        held.Lease = null;
+                        ended = held;
+                        held = null;
+                    }
                     return false;
                 }
             }
@@ -274,7 +345,7 @@ namespace ComputerUse.Windows
                 try { if (owner != null && !owner.CancelPair()) held.CaptureUnknown = true; }
                 catch
                 {
-                    held.Uncertain = held.UncertainAppUp = true;
+                    held.Uncertain = held.UncertainUp = true;
                     return false;
                 }
                 held.ReleaseDispatch = "notDispatched";
@@ -336,7 +407,11 @@ namespace ComputerUse.Windows
                 bool pressing = Array.Exists(events, e => (e.Flags & 2) != 0);
                 if (pressing) held.Uncertain = true;
                 int count;
-                try { count = held.Input.Send(events, r); }
+                try
+                {
+                    count = directed ? held.Input.Send(events, r)
+                        : r.SystemInput.Send("input", events.Length, () => held.Input.Send(events, r));
+                }
                 catch (DirectedNotSent)
                 {
                     inFlight = false;
@@ -376,7 +451,7 @@ namespace ComputerUse.Windows
                         selected.RequireIdle(r);
                         var canvas = selected.Screen(new[] { point }, r);
                         held = new Held { Id = value.Id, Point = point, Timeout = value.Timeout,
-                                          Deadline = Uptime + value.Timeout, Canvas = canvas, Lease = lease, Input = selected,
+                                          Deadline = Uptime + value.Timeout, Canvas = canvas, Lease = new SharedLease(lease), Input = selected,
                                           Scope = directed ? new Dictionary<string, object>(target) : null };
                     }
                     catch { lease.Dispose(); throw; }
@@ -419,6 +494,8 @@ namespace ComputerUse.Windows
                 if (kind == "drag_end" || single)
                 {
                     var ending = held ?? current;
+                    if (held == null && ending.UncertainUp)
+                        throw new Failure("execution_unknown", "the earlier release was not acknowledged; no second UP was sent");
                     bool completed = true;
                     if (held != null)
                     {
@@ -438,6 +515,7 @@ namespace ComputerUse.Windows
                     if (!completed)
                     {
                         inFlight = ending.Uncertain;
+                        if (!directed && ending.UncertainUp) receipt["cleanup"] = "failed";
                         throw new Failure("execution_unknown", "mouse-up or input lease cleanup was not confirmed");
                     }
                 }
@@ -460,7 +538,9 @@ namespace ComputerUse.Windows
                 {
                     var closing = held;
                     bool needsUp = closing.Pressed || closing.Uncertain;
-                    bool clean = Release(error is InputTakenOver ? "user_takeover" : failure != null && failure.Code == "cancelled" ? "cancelled" : "operation_failed");
+                    bool clean = Release(error is InputTakenOver ? "user_takeover" :
+                        failure != null && failure.Code == "cancelled" ? "cancelled" : "operation_failed",
+                        cleanup: r.SystemInput);
                     bool released = needsUp && clean && closing.ReleaseDispatch == "dispatched";
                     receipt["cleanup"] = clean ? "complete" : "failed";
                     if (directed && released) { cleanupDispatched = true; receipt["dispatch"] = "partial"; }
@@ -493,6 +573,7 @@ namespace ComputerUse.Windows
                 receipt["preparation"] = new[] { "localMouseEntry" };
             }
             receipt["impact"] = Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
+            if (!directed) r.SystemInput.Include(receipt);
             return receipt;
         }
 
@@ -500,7 +581,7 @@ namespace ComputerUse.Windows
         {
             lock (cancellationGate) if (active != null) active.Cancel();
             if (stopping) return;
-            if (!(bool)Invoke(() => Release(reason), new Request(CancellationToken.None, 1500)))
+            if (!(bool)Invoke(() => { ReturnCompanion(); return Release(reason); }, new Request(CancellationToken.None, 1500)))
                 throw new Failure("execution_unknown", "held mouse-up or input lease cleanup was not confirmed");
         }
         public void Dispose()

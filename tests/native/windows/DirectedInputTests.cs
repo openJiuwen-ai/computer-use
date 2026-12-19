@@ -19,10 +19,12 @@ namespace ComputerUse.Windows
             internal bool RevokeOnRefresh;
             public void CancelPair() { Cancelled++; }
             internal readonly List<uint> Events = new List<uint>();
+            internal readonly List<bool> ResolveChild = new List<bool>();
             internal Action<uint> After;
-            public void Refresh(Request request)
+            public void Refresh(Request request, bool resolveChild)
             {
                 request.Check();
+                ResolveChild.Add(resolveChild);
                 if (RevokeOnRefresh) Owner = false;
             }
             public bool DoubleClicks { get { return true; } }
@@ -60,6 +62,27 @@ namespace ComputerUse.Windows
             Check(stop != 0 || !op.Click.HasRequestedInput && !r.Dispatched, "phantom mouse input");
             Check(point.Cancelled == (stop == 1 || stop == 3 ? 1 : 0),
                   "an interrupted DOWN was completed as a click or cancelled twice");
+        }
+
+        static void PointReceiver(bool wheel, bool element)
+        {
+            var point = new Point();
+            var op = Op(point, wheel ? "scroll" : "click", wheel ? Wire.Obj("pages", 2, "direction", "down")
+                                                                  : Wire.Obj("count", 2));
+            var request = new Request(CancellationToken.None, 2000);
+            var contract = new NativeInputContract {
+                Target = Wire.Obj("node", element ? "button" : null, "capture", element ? null : "image"),
+                WindowPoint = point
+            };
+            if (wheel) NativeWindowWheel.Execute(op, contract, request, Wire.Obj());
+            else
+            {
+                op.Click.StartAttempt();
+                NativeWindowMessageClick.Execute(op, contract, request, Wire.Obj());
+            }
+            Check(point.ResolveChild.SequenceEqual(new[] { !element, false }) &&
+                  point.Events.Count == (wheel ? 2 : 4),
+                  "only the first message at a window image point may resolve the current child");
         }
 
         static void RevokeBeforePreparation(bool wheel)
@@ -169,6 +192,38 @@ namespace ComputerUse.Windows
 
         static void QueuedClickReceipt()
         {
+            int state;
+            Check(PointerFrame.Mapped(0, 0) && PointerFrame.Mapped(-1, 0) && PointerFrame.Mapped(3, 5) &&
+                  !PointerFrame.Mapped(0, 5), "A zero pixel mapping can succeed, including at a shared screen origin.");
+            Check(PointerFrame.Message(0x201, 0x202, true, false, 5, out state) == 0xa1 && state == 5 &&
+                  PointerFrame.Message(0x201, 0x202, false, false, 5, out state) == 0xa0 && state == 5 &&
+                  PointerFrame.Message(0x201, 0x202, false, true, 5, out state) == 0xa2 && state == 5,
+                  "A non-client MOVE must not terminate or restart the same button sequence.");
+            Check(PointerFrame.Message(0x201, 0x202, false, false, null, out state) == 0x200 && state == 1 &&
+                  PointerFrame.Message(0x201, 0x202, false, true, null, out state) == 0x202 && state == 0,
+                  "Only the remaining suffix uses client coordinates when the original window takes capture.");
+            Check(PointerFrame.Message(0x209, 0x208, true, false, PointerFrame.Pending, out state) == 0xa9 && state == 0 &&
+                  PointerFrame.Message(0x204, 0x205, false, true, 5, out state) == 0xa5 && state == 5,
+                  "A frame gesture retains middle double-click, right release and unresolved hit semantics.");
+            Check(PointerFrame.Refresh(PointerFrame.Pending, 2) == 2 &&
+                  PointerFrame.Refresh(5, PointerFrame.Pending) == 5 &&
+                  PointerFrame.Refresh(0, PointerFrame.Pending) == 0,
+                  "a timed-out non-client hit test must retain or acquire an independent frame hit");
+            foreach (int? changed in new int?[] { null, 20, 0 })
+            {
+                try
+                {
+                    PointerFrame.Refresh(2, changed);
+                    throw new Exception("a confirmed different region cannot receive an old frame press");
+                }
+                catch (Failure failure) { if (failure.Code != "input_unavailable") throw; }
+            }
+            Check(PointerDelivery.PreferQueue(0x201, true, null) &&
+                  PointerDelivery.PreferQueue(0x201, true, "1") &&
+                  !PointerDelivery.PreferQueue(0x201, true, "0") &&
+                  !PointerDelivery.PreferQueue(0x201, false, null) &&
+                  !PointerDelivery.PreferQueue(0x204, true, null),
+                  "a single background surface must be able to pump the original button pair by default");
             var point = new Point();
             point.Delivery.QueuedButtons = true;
             var op = Op(point, "click", Wire.Obj());
@@ -211,13 +266,33 @@ namespace ComputerUse.Windows
             use.DragCommand("up");
             Check(PointerDelivery.DragMechanism(point, sent) == sent + " + " + released,
                   "a single drag lost one of its transports");
+            use.Record(effects);
+            use.QueuedFrame = true;
+            foreach (var operation in new[] { "press", "move", "move", "up" })
+            {
+                use.DragCommand(operation);
+                Check(PointerDelivery.DragMechanism(point, sent) == "PostMessageW",
+                      "a frame " + operation + " claimed a synchronous or duplicate client event");
+                use.Record(effects);
+            }
         }
 
         internal static void Run()
         {
+            foreach (bool wheel in new[] { false, true })
+                foreach (bool element in new[] { false, true }) PointReceiver(wheel, element);
             MessagePointReceipts();
             QueuedClickReceipt();
             QueuedDragReceipts();
+            var local = new Failure("input_unavailable", "queue changed during reservation");
+            var before = DirectedNotSent.FromOwner(local, "press", false, true) as DirectedNotSent;
+            Check(before != null && before.PointPosted == true && before.Code == local.Code,
+                  "an owner-side failure before DOWN lost its zero-dispatch proof or marker");
+            Check(DirectedNotSent.FromOwner(local, "press", true, false) == local &&
+                  DirectedNotSent.FromOwner(local, "up", false, false) == local &&
+                  DirectedNotSent.FromOwner(local, "move", false, false) == local &&
+                  DirectedNotSent.FromOwner(new InputTakenOver(), "press", false, false) is InputTakenOver,
+                  "an unresolved delivery or revoked owner was marked as a retryable press");
             DirectedDeadline.BeforeWrite(new Request(CancellationToken.None, 1000));
             try { DirectedDeadline.BeforeWrite(new Request(CancellationToken.None, -1)); throw new Exception("late write"); }
             catch (DirectedNotSent e) { if (e.Code != "deadline_exceeded") throw; }
@@ -244,11 +319,91 @@ namespace ComputerUse.Windows
             UnknownRelease();
             var editor = new IntPtr(17);
             var other = new IntPtr(18);
+            // A foreground event arrived before the real switch. The next
+            // operation starts after it, then the editor signals local activation.
+            IntPtr current = editor;
+            var history = new ForegroundHistory(() => current);
+            long baseline, count;
+            history.Sample(out count);
+            current = other;
+            history.Sample(out baseline);
+            Check(history.Sample(out count) == other && count == baseline, "late event revoked a new operation");
+            current = IntPtr.Zero;
+            history.Sample(out count);
+            Check(count == baseline, "a missing observation is not an ownership transition");
+            current = editor;
+            history.Sample(out count);
+            current = other;
+            history.Sample(out count);
+            Check(count == baseline + 2, "a real change and return was lost");
+            uint? activity = 1;
+            bool pressed = false;
+            var watch = history.Observe(editor, () => activity, () => pressed);
+            current = new IntPtr(19);
+            activity = 2;
+            Check(watch(), "user typing in a different foreground window revoked the editor");
+            current = editor;
+            history.Sample(out count);
+            activity = null;
+            Check(watch(), "missing activity or a programmatic activation was treated as user input");
+            activity = 3;
+            Check(!watch(), "new activity while the user has the target was ignored");
+            current = other;
+            Check(!watch(), "a real takeover was forgotten after leaving the editor");
+            watch = history.Observe(editor, () => activity, () => pressed);
+            pressed = true;
+            history.Sample(out count);
+            pressed = false;
+            Check(!watch(), "a user press on the target between dispatches was lost");
+            var movement = new PointerEntry();
+            Check(!movement.Observe(false, false, 0, 0) && !movement.Observe(false, true, 4, 5) &&
+                  !movement.Observe(false, false, 0, 0) && !movement.Observe(false, true, 4, 5) &&
+                  movement.Observe(false, true, 6, 5) && !movement.Observe(false, true, 6, 5) &&
+                  movement.Observe(false, true, 4, 5) && new PointerEntry().Observe(true, false, 0, 0),
+                  "only a real press or observed movement should transfer a held pointer");
+            int checkedOwner = 0;
+            var busyQueue = PointerEntry.TryCapture<object>(
+                () => { throw new Failure("input_unavailable", "cannot borrow this queue"); },
+                () => checkedOwner++);
+            Check(busyQueue == null && checkedOwner == 1, "an optional capture consumed the original address");
+            Check(PointerEntry.TryCapture<object>(() => null, () => checkedOwner++) == null && checkedOwner == 2,
+                  "a queue that cannot associate needs the same final target check");
+            foreach (Failure terminal in new Failure[] { new InputTakenOver(),
+                new Failure("cancelled", "stop"), new Failure("execution_unknown", "cleanup pending"),
+                new Failure("stale_target", "window closed"), new DirectedNotSent("input_unavailable", "peer closed") })
+            {
+                bool stopped = false;
+                try { PointerEntry.TryCapture<object>(() => { throw terminal; }, () => checkedOwner++); }
+                catch (Failure error) { stopped = error == terminal; }
+                Check(stopped && checkedOwner == 2, "a terminal failure fell through to an unsafe press");
+            }
+            var nested = new DragCaptureTransfer(editor, 4);
+            nested.Changed(8, other, 99, 3);
+            Check(!nested.Owns(other, 4, 3), "a parallel queue became a drag cleanup target");
+            nested.Changed(9, editor, 4, 1);
+            nested.Changed(8, other, 4, 3);
+            Check(nested.Owns(other, 4, 3) && !nested.Owns(other, 4, 4) && !nested.Owns(other, 5, 3),
+                  "the in-flight drag must own exactly one capture lifetime");
+            nested.Changed(9, other, 4, 3);
+            nested.Changed(8, other, 4, 3);
+            Check(!nested.Owns(other, 4, 3), "a new capture on the same HWND became a cancellation target");
+            var late = new DragCaptureTransfer(editor, 4);
+            late.Changed(8, other, 4, 3);
+            Check(!late.Owns(other, 4, 3), "a later capture without the original release was attributed to MOVE");
             Check(!QueueRecipient.Conflicts(editor, IntPtr.Zero, IntPtr.Zero) &&
                   !QueueRecipient.Conflicts(editor, editor, other) &&
                    QueueRecipient.Conflicts(editor, other, editor) &&
                    QueueRecipient.Conflicts(editor, IntPtr.Zero, other),
                   "an empty inactive focus overruled a retained editor or live focus lost priority");
+            Check(!QueueRecipient.Conflicts(other, editor, editor, other) &&
+                   QueueRecipient.Conflicts(editor, editor, editor, other),
+                   "a modal menu lost the application key to the editor behind it");
+            Check(!QueueRecipient.PointerConflict(null, false, IntPtr.Zero) &&
+                  !QueueRecipient.PointerConflict(null, false, editor) &&
+                  !QueueRecipient.PointerConflict(editor, false, editor) &&
+                  QueueRecipient.PointerConflict(other, false, editor) &&
+                  QueueRecipient.PointerConflict(IntPtr.Zero, true, IntPtr.Zero),
+                  "an unavailable queue dropped an addressed mouse pair, or a conflicting capture was ignored");
             Click(0); Click(1); Click(2); Click(3); Click(5);
             var p = new Point();
             p.After = message => p.Owner = false;

@@ -2,6 +2,7 @@
 
 """A Windows supervisor can own input cleanup for a disposable SDK client."""
 
+import asyncio
 import os
 import re
 import subprocess
@@ -28,15 +29,69 @@ def _supervised_drivers(reserve):
         _provider.reset(token)
 
 
-async def _prepare_driver(environment):
+class _GuardReservation:
+    """One driver, at most one published owner. A pending reservation has no sender."""
+
+    def __init__(self, reserve):
+        self.reserve = reserve
+        self.endpoint = self.release = self.publish = None
+        self.bound = self.closed = False
+        self.task = asyncio.create_task(self._acquire())
+
+    async def _acquire(self):
+        try:
+            endpoint, release = await self.reserve()
+        except (OSError, RuntimeError, subprocess.TimeoutExpired):
+            return
+        if self.closed or not endpoint:
+            if release:
+                release()
+            return
+        self.endpoint, self.release = endpoint, release
+        if self.publish is not None:
+            self._publish()
+
+    def _publish(self):
+        # From this point even a failed write may have reached the driver.
+        self.bound = True
+        publish, self.publish = self.publish, None
+        try:
+            publish(self.endpoint)
+        except (OSError, RuntimeError):
+            pass  # Retire this owner with its original driver.
+
+    def bind(self, publish, *, retry):
+        if self.closed or self.bound:
+            return
+        self.publish = publish
+        if self.endpoint:
+            self._publish()
+        elif retry and self.task.done():
+            self.task = asyncio.create_task(self._acquire())
+
+    def __call__(self):
+        if not self.closed:
+            self.closed, self.publish = True, None
+            self.task.cancel()
+            if self.release:
+                self.release()
+
+
+async def _prepare_driver(environment, wait=0.05):
     reserve = _provider.get()
     if reserve is None or _ENDPOINT in environment:
         return None
-    endpoint, release = await reserve()
-    # An unavailable supervisor must not cause a silent switch to a
-    # disposable owner. Only the directed channel interprets this value.
-    environment[_ENDPOINT] = endpoint or "unavailable"
-    return release
+    reservation = _GuardReservation(reserve)
+    try:
+        # Keep the original environment handshake for prompt replies. A slow
+        # supervisor cannot use the caller's entire budget before even hello.
+        await asyncio.wait((reservation.task,), timeout=wait)
+        environment[_ENDPOINT] = reservation.endpoint or "pending"
+        reservation.bound = bool(reservation.endpoint)
+        return reservation
+    except BaseException:
+        reservation()
+        raise
 
 
 def _start():

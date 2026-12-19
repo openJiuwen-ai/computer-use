@@ -72,7 +72,7 @@ class Computer:
     def document(topic: Literal["compile"]) -> str: ...
     # Discover application IDs, names and running state; print the returned list.
     def list_apps(self) -> list[AppInfo]: ...
-    # macOS: visible-window metadata across matching instances, without reading window contents.
+    # macOS and Windows drivers with window catalogue support list matching instances and window metadata.
     def list_windows(self, *, app_name: str) -> WindowCatalogue: ...
 
     # Select by application reference or name/path/bundle selector; first App.read may launch an installed app.
@@ -155,7 +155,7 @@ class App:
     def point(self, at: Point, *, window: int | None = None) -> Target: ...
     # macOS/Windows: request normal close of this window; does not choose save/discard.
     def close_window(self, window: int) -> ActionResult: ...
-    # On macOS, request a window in the background for a running app that has none.
+    # On macOS request a window. On Windows restore the bound instance's hidden or minimized window.
     def reopen(self) -> ActionResult: ...
 
     # Element refs belong to this App and stay bound across reads.
@@ -512,21 +512,22 @@ vN; prefer that AX reference.
 
 ## Using the API
 
-Reuse known bindings and stay within the task's read scope. On macOS, resolve an
+Reuse known bindings and stay within the task's read scope. On macOS and Windows, resolve an
 unknown named window or same-name instance with list_windows before reading its body.
 Choose by title, or app_is_foreground when requested, then select row.app_id and use
 window=row.window_ref. stop_reasons marks an incomplete catalogue; missing metadata
 and unlisted hidden windows do not establish absence. On Windows, a title-bound App
 continues to read only its bound window; separate confirmation windows need their own
 task-authorized scope. window_lifecycle="closed" confirms closure.
-On Windows, do not call computer.list_windows: that catalogue API is macOS-only.
-Use the window references in App reads and action feedback; select window=ref
+Older Windows drivers may lack the catalogue. Window references in App reads
+and action feedback also work. Select window=ref
 when the App reports multiple windows without a unique current window.
 
-type_text accepts a single line. Use paste for multiline text, tabs, or literal text
-where paste behavior fits; it inserts at the current selection. Windows Computer.paste
-leaves its clipboard payload in place: confirm the effect before publishing another.
+Windows type_text also accepts line breaks as Return characters. Use paste for literal
+multiline content or tabs where paste behavior fits. It inserts at the current selection.
+Windows Computer.paste leaves its clipboard payload in place. Check the effect before publishing another.
 Keys include 'super+a', 'Return', 'Escape'; modifiers are super, ctrl, alt, shift.
+Windows accepts Enter, Esc, Del, Ins, Win and case-insensitive chords such as Ctrl+Shift+N.
 On macOS, '+' and '?' can be final keys, such as 'super++'. Click toggles only when the
 observed state differs from the requested state. Use app.read(menu_path=['Edit'], window=ref)
 with exact visible menu titles. Choose an enabled item and use

@@ -18,7 +18,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ActOnElement, ResolveElement, UIKeyboard, UIPointer
 from computer_use.interaction.query.pipeline import FindElementPipeline
 from computer_use.interaction.requests import ExecuteAction
-from computer_use.native.contracts import Binding, Intent, Knowledge
+from computer_use.native.contracts import Binding, HostPolicy, Intent, Knowledge
 from computer_use.native.lifecycle import CallLifecycle
 from computer_use.pipeline import Control, Pipeline, Repeat, Scope, Select, Sequence
 from computer_use.session.events import set_action_handler, set_observation_handler
@@ -117,6 +117,16 @@ class InteractionBehaviorTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ComputerUseError):
             await self.controller.run(ActOnElement(self.ui, snapshot, "replace", {"text": "abc"}))
         self.engine.assert_not_awaited()
+
+    async def test_windows_replacement_inspects_the_original_node_despite_a_container_hint(self):
+        self.controller.transport.platform = "windows"
+        self.controller.port.policy = HostPolicy()
+        snapshot = dict(self.snapshot, container=True)
+        await self.controller.run(ActOnElement(self.ui, snapshot, "replace", {"text": "abc"}))
+        self.engine.assert_awaited_once()
+        args, options = self.engine.call_args
+        self.assertEqual(args, (Intent("replace", {"text": "abc"}), self.target))
+        self.assertFalse(options.get("forward_current"))
 
     async def test_keyboard_refresh_precedes_single_dispatch(self):
         order = []

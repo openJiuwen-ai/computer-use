@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.model import (
     PlannedUnit,
@@ -112,20 +113,27 @@ def test_windows_container_text_uses_the_pinned_receivers_own_contract(kind, sta
 @pytest.mark.parametrize(("refreshed", "expected"), [
     ("editor", True), ("sibling", False), (None, False),
 ])
-def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_missing(refreshed, expected):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_missing(refreshed, expected, platform):
     container = Binding("session", "instance", "root", "surface", "container")
     editor = replace(container, node="editor")
     intent = Intent("key", {"key": "Down"})
-    unit = Primitive("key", "key_sequence", Channel.KEYBOARD, Knowledge.YES, readiness=Knowledge.YES)
+    unit = Primitive("key", "key_sequence", Channel.KEYBOARD, Knowledge.YES, readiness=Knowledge.YES,
+                     global_input=Knowledge.NO, preparation_options=(),
+                     mechanism_family="windowMessages" if platform == "windows" else None)
     confirmed = CurrentReceiverEvidence("confirmed", editor.node, (container.node,))
     original = Facts(container, "observation", "container", Knowledge.YES, Knowledge.YES, Knowledge.YES, (), (),
-                     platform="macos", input=InputContext(current_receiver=confirmed))
+                     platform=platform, input=InputContext(current_receiver=confirmed))
     recipient = replace(original, binding=editor, primitives=(unit,), input=InputContext(keyboard_surface=editor.surface))
     confirmations = []
 
     async def inspect(_operation, target, _budget, **scope):
         if not scope.get("current_receiver"):
             assert target == editor
+            if platform == "windows":
+                assert scope["within"] == (container.node,)
+                if not scope.get("minimum"):
+                    raise local_failure("optional receiver probe failed", "observation_incomplete")
             return recipient
         assert target == container
         confirmations.append(target)
@@ -136,11 +144,13 @@ def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_mi
         return replace(original, input=InputContext(current_receiver=current))
 
     native = SimpleNamespace(
-        platform="macos", policy=HostPolicy(), capabilities={"nativeCurrentReceiver", "nativeActuators"},
+        platform=platform, policy=HostPolicy(), capabilities={"nativeCurrentReceiver", "nativeActuators"},
         begin=AsyncMock(return_value=OpenedOperation("operation", replace(container, node=None))),
         inspect=inspect, finish=AsyncMock(return_value=Cleanup.COMPLETE),
         execute=AsyncMock(return_value=StepResult(editor, Dispatch.DISPATCHED, "sent once")),
     )
+    if platform == "windows":
+        native.capabilities.update({"nativeDirectedFallbackV1", "nativeDispatchEvidenceV1"})
     native.calls = CallLifecycle(native)
 
     async def write():

@@ -33,6 +33,11 @@ namespace ComputerUse.Windows
         string Restore();
     }
 
+    internal interface INativeClipboardSequence
+    {
+        uint Sequence { get; }
+    }
+
     internal static class ClipboardSnapshotIdentity
     {
         internal static bool Matches(uint published, uint current, IntPtr publisher, IntPtr owner, bool alive)

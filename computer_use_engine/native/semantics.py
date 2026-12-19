@@ -488,11 +488,13 @@ def action_for_intent(
         # These are actual UIA pattern methods, not actions inferred from a
         # control type. A selectable item's ordinary click selects it; Invoke
         # may instead open the item. Other actions remain explicitly callable.
-        if not complete:
-            return None
+        # Completeness is about omitted methods, not the meaning of a
+        # published UIA method. Repeated implementations keep that meaning.
         normalized = role_name(platform, role)
         if intent == "openMenu":
-            names = ("ExpandCollapse.Expand",) if normalized in ("comboBox", "menuButton", "menuItem") else ()
+            # Match the negotiated native menu offers. Expanding a tree
+            # branch is a different action. An absent role is not a conflict.
+            names = () if role in ("TreeItem", "ControlType.TreeItem") else ("ExpandCollapse.Expand",)
         elif intent == "click":
             if normalized in ("comboBox", "menuItem"):
                 names = ("ExpandCollapse.Expand", "Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select")
@@ -512,7 +514,7 @@ def action_for_intent(
             return None
         for name in names:
             if name in actions:
-                return name if sum(action == name for action in actions) == 1 else None
+                return name
         return None
     if platform == "linux":
         # AT-SPI names are provider-defined, not positional default-action IDs.
@@ -806,6 +808,9 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
             return {key: "unavailable" for key in caps}
     values = control_values(platform, node)
     if values["enabled"] is False:
+        if platform == "windows" and "nativeDirectedFallbackV1" in driver_features:
+            # Keep IsEnabled as observation. The directed route can still dispatch.
+            return caps
         return {key: "unavailable" for key in caps}
     raw_role = field_value(platform, node, "role")
     role = UNKNOWN if raw_role is UNKNOWN else role_name(platform, raw_role)
@@ -903,10 +908,17 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
                 and (not editable_group or "nativeVirtualInputV1" in driver_features)
             ):
                 caps["replaceText"] = "available"
+        # A provider's edit restrictions apply to its patterns. It cannot
+        # report the outcome of delivering input to the addressed receiver.
+        restricted = (
+            "unknown"
+            if "nativeDirectedFallbackV1" in driver_features and "nativeVirtualInputV1" in driver_features
+            else "unavailable"
+        )
         if values.get("textReadOnly") is True:
-            caps["typeText"] = "unavailable"
+            caps["typeText"] = restricted
         if values["readOnly"] is True:
-            caps["typeText"] = caps["replaceText"] = "unavailable"
+            caps["typeText"] = caps["replaceText"] = restricted
         else:
             supports_value_replacement = (
                 True

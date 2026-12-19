@@ -5,11 +5,6 @@ using System.Diagnostics;
 
 namespace ComputerUse.Windows
 {
-    internal sealed class NativeWindowEnded : Failure
-    {
-        internal NativeWindowEnded(string detail) : base("stale_target", detail) { }
-    }
-
     // Retained native window lifetime, shared by read and execute. No legacy
     // observation, input receiver or control strategy is stored here.
     internal sealed class Window
@@ -52,24 +47,21 @@ namespace ComputerUse.Windows
 
         internal void Validate()
         {
+            Native.RequireWindowEvents(Pid, Started);
             uint observedPid = Native.PID(Handle);
             if (!Native.IsWindow(Handle) || Native.Generation(Handle) != Generation ||
                 observedPid != 0 && observedPid != Pid)
                 throw new NativeWindowEnded("the selected window closed or was replaced; no other document was selected");
+            NativeProcessLifetime.Require(Pid, Started);
+            // A missing PID is a failed lookup. Retry against this same
+            // handle after checking the original process, never another HWND.
+            if (observedPid != 0) return;
+            observedPid = Native.PID(Handle);
+            if (!Native.IsWindow(Handle) || Native.Generation(Handle) != Generation ||
+                observedPid != 0 && observedPid != Pid)
+                throw new NativeWindowEnded("the selected window closed or was replaced during the process query");
             if (observedPid == 0)
-                throw new Failure("stale_target", "the selected window's native process could not be verified");
-            try
-            {
-                NativeProcessLifetime.Require(Pid, Started);
-            }
-            catch (NativeWindowEnded)
-            {
-                throw;
-            }
-            catch
-            {
-                throw new Failure("stale_target", "the selected application process could not be verified");
-            }
+                throw new Failure("observation_incomplete", "the selected window's process remains unavailable after refresh");
         }
     }
 }

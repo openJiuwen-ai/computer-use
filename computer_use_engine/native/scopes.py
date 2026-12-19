@@ -101,6 +101,8 @@ class PendingApplicationLaunch:
     session: str
     installation: str
     selectors: tuple[str, ...]
+    path: str | None = None
+    identifier: str | None = None
 
 
 @dataclass(frozen=True)

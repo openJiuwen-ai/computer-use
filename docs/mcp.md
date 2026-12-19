@@ -115,7 +115,7 @@ macOS 和 Windows 的 App 和 Element 优先在后台执行。对象点击、滚
 - 开始会话时，如果失活窗口没有可用的键盘接收者，驱动可以请窗口自行恢复局部焦点。对直接托管的 Scintilla 编辑器，仅在窗口实际选中原视图、控件确认焦点且文档未更换时才继续。窗口可能不支持恢复。准备失败也可能已改变应用内焦点。
 - 同一 Scintilla 视图可以切换文档。驱动以编辑器报告的文档标识核对原目标，允许在稳定的标签页内编辑。发现标识改变后停止，已发前缀不会重放。跨进程核对和派发之间仍有时间间隔。
 - Windows 的 `app.press_key("ctrl+n")` 和 `element.press_key("ctrl+n")` 无需菜单公开快捷键。没有匹配的命令时，驱动可在独立的后台队列中同步投递主键和修饰状态。缺少子控件焦点记录时，App 还可以把普通键和组合键交给原窗口。Element 始终限定在原控件。收到 `dispatched` 后可读取窗口核对实际效果。要让系统处理 Alt+Tab 这类桌面快捷键，需显式调用 `computer.press_key`。
-- Windows 原生菜单栏的系统代理可能通过桌面按键展开菜单。识别出这种机制时，对象操作会跳过该动作。核实目标和未派发回执后，可显式调用 `computer.click(target=菜单项)`，再确认当前菜单与焦点。提供独立后台动作的菜单仍可使用 `open_menu()`。
+- Windows 原生菜单支持 `item.open_menu()` 和普通 `item.click()`。SDK 可以向原窗口的菜单循环发送导航键，按所有者、菜单句柄和位置定位菜单项。按快捷键打开的菜单也可以继续操作。可能触发桌面按键的系统代理只影响该代理动作。强制指针、右键和双击保留原手势。需要全局操作时先核对已有回执和菜单状态，再显式调用 `computer.click(target=菜单项)`。
 - 无可用路线时，先检查错误、准备影响和界面，再决定是否显式调用 `computer` 方法。`computer.click(target=p)` 可以复用相同的元素或应用截图点。已部分派发或效果未知时，先核实实际变化，避免重复操作。
 
 在 Windows 上，查看每次尝试的 `result.impact["attempts"][i]["actual"]`。
@@ -155,9 +155,12 @@ with Computer() as computer:
 已有元素和图像定位值保留原绑定。名称和路径可复用最近交付的观察，使用 `app.element(name, fresh=True)`
 明确现场查询。
 
-macOS 可用 `computer.list_windows(app_name=display_name)` 按准确显示名查找同名实例的窗口。
+macOS 和支持窗口目录的 Windows 驱动可用 `computer.list_windows(app_name=display_name)` 按显示名查找同名实例的窗口。
 从 `catalogue.windows` 选择后调用 `computer.app(row.app_id).read(window=row.window_ref)`。
 Windows 可用 `computer.app(window_title=title)` 绑定完整标题对应的唯一窗口。
+Windows 上的 `app.reopen()` 可恢复已绑定实例的隐藏或最小化窗口。若有多个候选，先按窗口引用消歧。
+Windows 支持 `Enter`、`Esc` 和 `Ctrl+Shift+N` 等按键写法。每个换行在 `type_text` 中按一个回车字符派发。
+若要原样插入多行文本和制表符，使用 `paste`。收到派发回执后先观察原目标，再决定下一步操作。
 macOS 和 Windows 支持 `app.close_window(ref)`，保存确认由调用方处理。
 
 **Windows 应用启动。** 首次显式调用 `app.read()` 时，SDK 先查找正在运行的窗口。需要启动时，可用当前用户

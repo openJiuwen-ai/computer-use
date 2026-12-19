@@ -23,7 +23,7 @@ namespace ComputerUse.Windows
 
         // Never search the desktop or choose a sibling by appearance or tab
         // order. The WPF source resolves its own active focus scope.
-        UiaElement LocalTextBox(NativeWindowRecord window, bool focused, Request r, bool inserting = false)
+        UiaElement LocalTextBox(NativeWindowRecord window, bool focused, Request r)
         {
             var handle = window.Native.Handle;
             var root = UiaElement.FromHandle(handle);
@@ -39,12 +39,6 @@ namespace ComputerUse.Windows
             {
                 r.Check();
                 var box = UiaClient.Wrap(UiaClient.Call(() => matches.GetElement(i)));
-                if (inserting && focused && box != null &&
-                    Equals(NativeUiaBoundary.Property(box, AutomationElement.FrameworkIdProperty, r), "WPF") &&
-                    Equals(NativeUiaBoundary.Property(box, AutomationElement.ClassNameProperty, r), "Button") &&
-                    Equals(NativeUiaBoundary.Property(box, AutomationElement.ControlTypeProperty, r), ControlType.Button) &&
-                    Equals(NativeUiaBoundary.Property(box, AutomationElement.HasKeyboardFocusProperty, r), true))
-                    throw new Failure("input_unavailable", "the window's local keyboard receiver is a button");
                 if (!WpfTextBox(box, r) || store.NativeHandle(box, r) != handle || !store.Within(box, window, r))
                     continue;
                 if (!focused || Equals(NativeUiaBoundary.Property(box, AutomationElement.HasKeyboardFocusProperty, r), true))
@@ -82,13 +76,11 @@ namespace ComputerUse.Windows
                 // for any key, including plain Return and function keys.
                 if (!DirectedActivation.NeedsFocus(handle) ||
                     node == null && LocalTextBox(window, false, r) == null) return null;
-                if (key == "Tab") RequirePlainQueueKey();
                 return new KeyboardOffer { Restore = (request, trace) => {
                     NativeUiaBoundary.SameWindow(window, boundary.Validate(target, within, request), request);
                     NativeInputAccess.RequireWindow(handle);
                     if (!Native.WpfSource(handle) || !DirectedActivation.NeedsFocus(handle))
                         throw new Failure("input_unavailable", "the WPF source changed before local focus preparation");
-                    if (key == "Tab") RequirePlainQueueKey();
                     // A local focus notification lets HwndKeyboardInputProvider
                     // restore its own logical element. No SetFocus, desktop
                     // activation, simulated Tab or content in this step.

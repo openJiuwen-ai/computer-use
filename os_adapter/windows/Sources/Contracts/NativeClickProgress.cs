@@ -116,6 +116,21 @@ namespace ComputerUse.Windows
             ContinuationCompatible = false;
         }
 
+        // Focus/hover may have changed even when the acknowledgement was
+        // lost. Keep that uncertainty in dispatch and observations. These
+        // preparations alone cannot enter DOWN, Invoke or menu selection.
+        static bool LocalContext(NativePreparationEffect p)
+        {
+            return p.Kind == "localDocumentFocus" || p.Kind == "localMenuFocus" ||
+                   p.Kind == "localMouseEntry" || p.Kind == "returnMenu";
+        }
+
+        internal void CheckPreparation()
+        {
+            if (AttemptPreparation.Any(p => p.Cleanup != "complete" || p.Observation == "unknown" && !LocalContext(p)))
+                RequireObservation();
+        }
+
         internal Dictionary<string, object> Evidence(Dictionary<string, object> target, string family, object retryReason)
         {
             var preparation = new List<object>();
@@ -124,17 +139,14 @@ namespace ComputerUse.Windows
                 // Proven zero insertion cannot manufacture content effects or
                 // disable an independent route after this preparation failed.
                 bool unchanged = p.Dispatch == "notDispatched";
-                // TAKEFOCUS may invalidate the empty editor's default action.
-                // It does not send a click. Allow the original point to be
-                // resolved again when this preparation was confirmed.
-                bool contextOnly = unchanged || p.Kind == "foreground" ||
-                    p.Kind == "localDocumentFocus" && p.Observation == "confirmed";
+                bool local = LocalContext(p) && ContinuationCompatible && p.Cleanup == "complete";
+                bool contextOnly = unchanged || local || p.Kind == "foreground";
                 preparation.Add(Wire.Obj(
                     "kind", p.Kind == "foreground" ? "activation" : p.Kind == "shellMenu" ? "windowSelection"
                             : p.Kind == "scrollIntoView" || p.Kind == "localMouseEntry" ? "pointerPreparation" : "keyboardPreparation",
                     "scope", new Dictionary<string, object>(target), "dispatch", p.Dispatch,
                     "effect", contextOnly ? "contextOnly" : p.Observation == "unknown" ? "unknown" : "contentPossible",
-                    "continuation", unchanged || contextOnly && p.Observation != "unknown" ? "withinScope"
+                    "continuation", unchanged || local || contextOnly && p.Observation != "unknown" ? "withinScope"
                                     : p.Observation == "confirmed" ? "sameCandidate" : "observe",
                     "observations", new[] { p.Kind + ":" + p.Observation },
                     "wait", p.Observation == "confirmed" ? "satisfied"

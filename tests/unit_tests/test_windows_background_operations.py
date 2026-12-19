@@ -135,14 +135,41 @@ def test_postwrite_desktop_evidence_cannot_erase_a_transient_change():
             }
         )
 
-    before = {"dispatch": "dispatched", "actual": actual_impact(impact("yes"))}
+    before = {"dispatch": "dispatched", "cleanup": "unknown", "actual": actual_impact(impact("yes"))}
     delta = ForegroundReturnReceipt(impact("no"), (), Cleanup("complete"))
-    merged = merge_return({"attempts": (before,)}, delta)["attempts"][0]
+    merged = merge_return({"attempts": (before,)}, delta, separate_cleanup=True)["attempts"][0]
     assert merged["dispatch"] == "dispatched"
+    assert merged["cleanup"] == "unknown"
     assert merged["actual"]["foreground_changed"] == "yes"
     assert merged["actual"]["desktop_changes"]["keyboard_focus"] == "yes"
     assert merged["actual"]["desktop_changes"]["global_input"] == "no"
     assert merged["actual"]["desktop_changes"]["cursor"] == "no"
+
+
+@pytest.mark.anyio
+async def test_lost_postwrite_session_preserves_input_cleanup_in_error_and_public_receipt(monkeypatch):
+    from types import SimpleNamespace
+
+    from computer_use.interaction.write.request import foreground_return
+    from computer_use.native.foreground_return import ForegroundReturn
+
+    port = SimpleNamespace(calls=SimpleNamespace(retired=True), connection=SimpleNamespace(session_identity=(1, "s")))
+    attempt = {"dispatch": "dispatched", "cleanup": "complete", "route": "native_action"}
+    receipt = {"status": "dispatched", "target": "Edit", "detail": "opened", "impact": {"attempts": (attempt,)}}
+    owner = ForegroundReturn(port, "op", (1, "s"), receipt)
+    delivered = []
+    monkeypatch.setattr(foreground_return, "action_completed", delivered.append)
+
+    with pytest.raises(ComputerUseError) as caught:
+        await foreground_return.complete_return(owner, None, None, separate_cleanup=True)
+    error = caught.value
+    assert error.scope_cleanup == "unknown" and error.action_receipt["status"] == "dispatched"
+    (published,) = delivered
+    assert published["scope_cleanup"] == "unknown"
+    for impact in (error.impact, error.action_receipt["impact"], published["impact"]):
+        (item,) = impact["attempts"]
+        assert (item["dispatch"], item["cleanup"]) == ("dispatched", "complete")
+        assert item["actual"]["foreground_restoration"] == "unknown"
 
 
 def test_screenshot_scroll_accepts_an_addressed_viewport_but_never_a_desktop_element():

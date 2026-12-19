@@ -8,6 +8,7 @@ using System.Windows.Automation;
 namespace ComputerUse.Windows
 {
     internal sealed partial class NativeUiaKeyboard : INativeKeyboardProvider,
+                                                      INativeAddressedFocus,
                                                       INativeKeyboardTextProvider,
                                                       INativeAppInsertProvider
     {
@@ -19,6 +20,7 @@ namespace ComputerUse.Windows
         {
             internal NativeWindowRecord Window;
             internal NativeNodeRecord Node, Editor;
+            internal bool InheritedWindow;
             internal Dictionary<string, object> Binding;
             internal string[] Within;
         }
@@ -153,7 +155,8 @@ namespace ComputerUse.Windows
             }
 
             var handle = window.Native.Handle;
-            var inputOwner = receiver == null ? handle : store.NativeHandle(receiver.Element, r);
+            var inputOwner = receiver == null ? handle :
+                store.NativeHandle(receiver.Element, r, out ((Target)state.Native).InheritedWindow);
             // UIA callbacks may run arbitrary application code. Recheck retained
             // identity after them, then sample the native queue immediately last.
             ValidateTarget((Target)state.Native, r);
@@ -213,6 +216,45 @@ namespace ComputerUse.Windows
             r.Check();
             NativeDesktopState.RequireInput();
             r.Check();
+        }
+
+        public NativeFocusCall ResolveFocus(Dictionary<string, object> target, string[] within, Request r)
+        {
+            var identity = boundary.Address(target, within, r);
+            var root = identity.Window.Native;
+            var node = identity.Node;
+            if (node == null) throw new Failure("invalid_request", "focus requires a specific control");
+            var host = store.NativeHandle(node.Element, r);
+            bool dedicated = Native.Inside(root.Handle, host) && OwnWindow(node, host, r);
+            if (dedicated)
+            {
+                var recipient = root.BindReceiver(host);
+                NativeInputAccess.RequireWindow(host);
+                recipient.Validate();
+                if (NativeWindowKeyboardFocus.Sample(root.Handle) == host)
+                    return new NativeFocusCall();
+                // A child can handle a local focus notification without
+                // activating the real desktop. This does not prove queue focus.
+                if (Native.GetForegroundWindow() != root.Handle)
+                    return new NativeFocusCall { Mechanism = "WM_SETFOCUS", Send = () => {
+                        UIntPtr ignored;
+                        if (Native.SendMessageTimeoutRaw(host, 7, IntPtr.Zero, IntPtr.Zero, 1 | 2 | 32,
+                            (uint)Math.Max(1, Math.Min(250, r.Deadline - Wire.Now)), out ignored) == IntPtr.Zero)
+                            throw new Failure("execution_unknown", "no acknowledgement for the local focus notification");
+                    } };
+            }
+            // UIA providers can activate their host. Only invoke that method
+            // on the caller's original, already-foreground interaction window.
+            if (Native.GetForegroundWindow() != root.Handle)
+                throw new Failure("input_unavailable", "the covered control has no dedicated local focus address");
+            var role = NativeObjectValueObservation.Property(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.ControlTypeProperty, r), r);
+            if (Equals(role, ControlType.MenuItem) && NativeMenuBarHit.UsesDesktopKeys(root.Handle, node.Element, r))
+                throw new Failure("input_unavailable", "system menu focus needs desktop input");
+            NativeUiaBoundary.SameWindow(identity.Window, boundary.Validate(target, within, r), r);
+            if (Native.GetForegroundWindow() != root.Handle)
+                throw new Failure("input_unavailable", "the original receiver lost desktop focus");
+            return new NativeFocusCall { Mechanism = "UIA.SetFocus", Send = () => node.Element.SetFocus() };
         }
 
         public void Focus(NativeKeyboardState state, Request r)

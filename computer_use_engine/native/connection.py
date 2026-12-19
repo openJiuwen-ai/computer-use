@@ -23,6 +23,7 @@ from computer_use.errors import ComputerUseError
 from computer_use.native import driver_exec
 from computer_use.interaction.read.accessibility.frame import NativeReadFrame
 from computer_use.native.preview import get_preview_handler, read_previews
+from computer_use.native.windows_process import start_windows_driver
 from computer_use.paths import installed_backend_unavailable_reason, native_driver
 from computer_use.protocol.captures import capture_metadata
 from computer_use.protocol.execution import (
@@ -48,6 +49,21 @@ from computer_use.protocol.session import (
 from computer_use.runtime_provenance import startup_provenance
 
 requestCleanupGraceMs, driverTerminationGraceMs = 750, 1000
+
+
+async def _confirmed_windows_exit(child, watcher):
+    """An EOF by itself never retires the owner. Check its original process handle."""
+    if watcher is None:
+        return False
+    if child.returncode is None and child.poll() is None:
+        return False
+    if not watcher.done():
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+    child.close_pipes()
+    return True
+
+
 _MAX_FRAME_BYTES = 64 * 1024 * 1024
 _OPERATION_DECODERS = {
     "prepareObservation": decode_observation_preparation_request,
@@ -114,6 +130,8 @@ class Connection:
         self._stderr_reader = None
         self._preview_transport = None
         self._child_uses_eof = False
+        self._windows_watcher = None
+        self._input_guard = None
         self._retained_session = ContextVar("computer_use_retained_native_session", default=None)
         self._picker_windows = None
         self._picker_setup = None
@@ -255,15 +273,8 @@ class Connection:
                 if default_path is not None:
                     from computer_use.windows_guard import _prepare_driver
 
-                    try:
-                        async with asyncio.timeout_at(deadline / 1000 if deadline is not None else None):
-                            release_guard = await _prepare_driver(env)
-                    except TimeoutError as error:
-                        raise local_failure(
-                            "request budget exhausted waiting for the Windows input supervisor before dispatch",
-                            "execution_failed",
-                            "connection",
-                        ) from error
+                    wait = 0.05 if deadline is None else min(0.05, max(0, deadline - _now()) / 20000)
+                    release_guard = await _prepare_driver(env, wait)
                 env.pop("COMPUTER_USE_PREVIEW_FD", None)
                 env.pop("COMPUTER_USE_LIFETIME_FD", None)
                 program = [command, *driver.get("args", [])]
@@ -279,7 +290,8 @@ class Connection:
                     *driver.get("args", []),
                 ]
                 options = dict(pass_fds=tuple(fd for fd in (write_fd, lifetime) if fd >= 0))
-            child = await asyncio.create_subprocess_exec(
+            start = start_windows_driver if windows else asyncio.create_subprocess_exec
+            child = await start(
                 *program,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -306,8 +318,22 @@ class Connection:
             self._preview_transport = transport
             self._track(read_previews(reader, preview))
         watcher = self._track_child(child, command, provenance)
+        if windows:
+            self._windows_watcher = watcher
         if release_guard is not None:
+            self._input_guard = release_guard
             watcher.add_done_callback(lambda _: release_guard())
+
+    def _bind_guard(self, method, params):
+        if self._input_guard is None or "nativeDeferredInputGuardV1" not in self.capabilities:
+            return
+        child, session = self._child, self.session
+
+        def publish(endpoint):
+            if self._child is child and self.session == session:
+                self._write({"version": self.protocol_version, "session": session, "inputGuard": endpoint})
+
+        self._input_guard.bind(publish, retry=method == "begin" and params.get("mode") == "write")
 
     def _track_child(self, child, command, provenance):
         diagnostic(
@@ -574,6 +600,7 @@ class Connection:
             remaining()
             await self._connect(deadline)
             await self._negotiate(remaining())
+            self._bind_guard(method, params)
         except asyncio.CancelledError:
             self.close(RuntimeError("connection request cancelled before dispatch"))
             raise
@@ -714,6 +741,14 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
+        # A scoped Windows begin binds the original target, it submits no
+        # input. BoundContracts and UnitReadinessV2 above let the driver
+        # answer with exact units even if an older feature name is absent.
+        # Keep global, installation and unbound protocol requirements.
+        inspect_bound_window = (
+            self.platform == "windows" and method == "begin" and params.get("mode") == "write"
+            and not raw_global and params.get("target", {}).get("surface") is not None
+        )
         missing_action_intents = (
             True
             if (
@@ -725,7 +760,7 @@ class Connection:
             )
             else False
         )
-        if missing_action_intents:
+        if missing_action_intents and not inspect_bound_window:
             raise local_failure(
                 "backend does not provide nativeActionIntents",
                 "unsupported_operation",
@@ -737,7 +772,7 @@ class Connection:
             and (not raw_global)
             and ("nativeKeyboardIntents" not in self.capabilities)
         )
-        if requires_keyboard_contract and (
+        if requires_keyboard_contract and not inspect_bound_window and (
             not (keyboard_intent == "focus" and "nativeFocusIntentV1" in self.capabilities)
         ):
             raise local_failure(
@@ -748,7 +783,7 @@ class Connection:
                 method,
             )
         text_intent = method == "begin" and params.get("intent", {}).get("kind") in ("insert", "paste")
-        if text_intent and "nativeTextInput" not in self._hello["capabilities"] and not raw_global:
+        if text_intent and "nativeTextInput" not in self.capabilities and not raw_global and not inspect_bound_window:
             raise local_failure(
                 "backend does not provide nativeTextInput",
                 "unsupported_operation",
@@ -765,7 +800,7 @@ class Connection:
             )
             else False
         )
-        if missing_window_scope:
+        if missing_window_scope and not inspect_bound_window:
             raise local_failure(
                 "backend does not provide nativeWindowScope",
                 "unsupported_operation",
@@ -810,6 +845,7 @@ class Connection:
         if (
             method == "execute"
             and params.get("command", {}).get("kind") == "native_scroll"
+            and self.platform != "windows"
             and not {"nativeScroll", "nativeScrollPattern"} & set(self._hello["capabilities"])
         ):
             raise local_failure(
@@ -849,7 +885,7 @@ class Connection:
             )
         if method == "begin" and params.get("mode") == "write" and params.get("target", {}).get("capture") is not None:
             capability = "nativeDesktopInput" if params["target"].get("surface") is None else "nativePointer"
-            if capability not in self._hello["capabilities"]:
+            if capability not in self.capabilities and not inspect_bound_window:
                 raise local_failure(
                     "backend does not provide " + capability,
                     "unsupported_operation",
@@ -865,9 +901,13 @@ class Connection:
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
         diagnostic_params = params
-        if method == "begin" and params.get("virtualInput") == "v1":
+        if method == "begin" and (
+            params.get("virtualInput") == "v1" or self.platform == "windows"
+            and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste")
+        ):
             # Diagnostic sinks need the intent kind, never the input text
-            # or chord. Keep the original validated command on the wire.
+            # or chord, including legacy and explicitly global operations.
+            # Keep the original validated command on the wire.
             diagnostic_params = {**params, "intent": {**params["intent"], "parameters": {"redacted": True}}}
         diagnostic(
             dict(
@@ -1148,6 +1188,8 @@ class Connection:
             self._picker_setup.set_result({"status": "failed", "reason": str(error)})
         self._generation += 1
         child_value, pending_value, uses_eof = self._child, self._pending, self._child_uses_eof
+        watcher, self._windows_watcher = self._windows_watcher, None
+        self._input_guard = None
         stderr_reader = self._stderr_reader if self._picker_windows is not None else None
         self._stderr_reader = None
         if pending_value is not None:
@@ -1224,6 +1266,8 @@ class Connection:
                     try:
                         await asyncio.wait_for(child_value.wait(), grace)
                     except TimeoutError:
+                        if await _confirmed_windows_exit(child_value, watcher):
+                            return
                         if child_value.returncode is None:
                             diagnostic(
                                 dict(
@@ -1236,7 +1280,11 @@ class Connection:
                                 child_value.kill()
                             except ProcessLookupError:
                                 _LOG.debug("Cancellation could not be delivered to the driver.", exc_info=True)
-                        await child_value.wait()
+                        if watcher is None:
+                            await child_value.wait()
+                        else:
+                            while not watcher.done() and not await _confirmed_windows_exit(child_value, watcher):
+                                await asyncio.wait((watcher,), timeout=0.1)
                     else:
                         # Preserve the exact picker's final receipts even if the
                         # app exit is observed before its stderr reaches the host.

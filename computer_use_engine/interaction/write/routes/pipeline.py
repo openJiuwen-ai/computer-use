@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
+from computer_use.interaction.write.dispatch import address
 from computer_use.interaction.write.model import ResolvedWrite, RoutePlan
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.routes.selection.model import SelectionRequest
@@ -52,9 +53,33 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
         # attempt and dispatch state.
         view = self.state.view()
         target, spec = resolved.target, resolved.bound.spec
+        self.state.planning = "selection"
+        self.state.windows = target.facts.platform == "windows"
         request = SelectionRequest(
             target.facts, spec.intent, self.native.policy, view.history, target.needs_editing_evidence
         )
+        decision = None
+        if self.state.windows:
+            if target.facts.binding == spec.target:
+                if self.state.minimum and not target.facts.primitives:
+                    self.state.address_issue = target.facts.address_issue
+                if spec.intent.kind == "insert" and not any(
+                    offer.unit == "native_text_edit" for offer in target.facts.primitives
+                ):
+                    self.state.selection_issue = target.facts.selection_issue
+            decision = {
+                "stage": "selection", "intent": spec.intent.kind, "address": address(spec.target),
+                "reason": "noCandidate", "minimum": self.state.minimum,
+                "candidates": tuple(
+                    {"route": p.click.route_family if p.click is not None else p.unit, "unit": p.unit,
+                         "admission": p.click.admission if p.click is not None else None,
+                         "global_input": p.global_input.value, "preparation": p.preparation_options,
+                         "mechanism": p.mechanism_family, "supported": p.supported.value,
+                         "readiness": p.readiness.value, "pending": p.pending}
+                    for p in target.facts.primitives
+                ),
+            }
+            self.state.decisions.append(decision)
         try:
             command = super()._run(request, control)
         except ComputerUseError as unavailable:
@@ -71,10 +96,25 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
                     unavailable.code == "input_unavailable" and not target.needs_editing_evidence
                     and target.facts.enabled != Knowledge.NO
                 ):
-                    raise failure(
+                    previous = failure(
                         last.error_code, target.facts.target_label, last.detail, view.dispatched, view.preparation
-                    ) from unavailable
+                    )
+                    if self.state.windows:
+                        # An earlier preparation may have an uncertain outcome
+                        # even when the requested input definitely never ran.
+                        # Let the Gate see this pass's actual selection gap.
+                        self.state.exhaustion_error = previous
+                        raise
+                    raise previous from unavailable
             raise
+        self.state.planning = ""
+        if decision is not None:
+            choice = command.primitive
+            decision.update(
+                reason="prepare" if command.prepare else "selected",
+                route=choice.click.route_family if choice.click is not None else choice.unit,
+                mechanism=choice.mechanism_family,
+            )
         return RoutePlan(resolved, command.primitive, command.prepare, command.foreground, command.click_selection)
 
     async def _arun(self, resolved: ResolvedWrite, control: Control) -> RoutePlan:

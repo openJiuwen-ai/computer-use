@@ -32,6 +32,18 @@ namespace ComputerUse.Windows
                     return result;
                 }
                 var state = ReadInitialTargetPass.Run(plan, r, provider);
+                // A second default action on an open submenu would close it.
+                // Confirm the live state of the original object, independently
+                // of whether it was expanded during inspection.
+                if (operation.DispatchEvidence && plan.Contract.ActionIntent == "openMenu" &&
+                    NativeClickAction.MenuOpen(state))
+                {
+                    r.Check();
+                    result["confirmation"] = "confirmed";
+                    result["satisfiedIntent"] = "openMenu";
+                    result["detail"] = "The original menu is already open.";
+                    return result;
+                }
                 if (plan.Evidence == NativeObjectEvidenceRequirement.ValueReplacement &&
                     state.TextValueKnown && String.Equals(state.TextValue, plan.Text, StringComparison.Ordinal))
                 {
@@ -54,13 +66,21 @@ namespace ComputerUse.Windows
                 SendNativeUnitPass.Run(mutate, result);
                 if (operation.ClickV1)
                     operation.Click.Completed();
-                result["detail"] = "Native object operation returned.";
+                result["detail"] = plan.Contract.Action == "Window.Close"
+                    ? "A close request was sent to the original window. Check for a save prompt."
+                    : "Native object operation returned.";
                 if (unit == "native_value_replace")
                     ObserveObjectEffectPass.Run(plan, state, r, result, provider);
                 r.Check();
             }
             catch (Exception error)
             {
+                if (error is DirectedNotSent && !operation.ClickV1)
+                {
+                    r.Dispatched = operation.Dispatched = false;
+                    r.Effect = operation.SelectionPreparationStarted;
+                    result["dispatch"] = "notDispatched";
+                }
                 if (operation.ClickV1 && operation.Click.CallInFlight)
                     operation.Click.Unknown();
                 BuildObjectFailurePass.Run(error, operation, result);

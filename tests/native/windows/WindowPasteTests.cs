@@ -40,14 +40,23 @@ namespace ComputerUse.Windows
                 NativePaste.MissingInsertion(collapsed, 3, collapsed, 3) ||
                 NativePaste.MissingInsertion(selection, null, collapsed, 3))
                 throw new Exception("paste lost the selection or rejected a valid insert");
-            foreach (var mode in new[] { "success", "unconfirmed", "removed", "reader", "occupied", "replaced", "changedAfterReader", "busy", "changed", "loss", "timeout", "cancelled", "cleanup", "empty", "closed", "publish", "startup", "dispose" })
+            if (!NativePasteCommand.Matches("&Paste\tCtrl+V") ||
+                !NativePasteCommand.Matches("粘贴(&P)\tCtrl-V") ||
+                NativePasteCommand.Matches("Paste Special\tCtrl+V") ||
+                NativePasteCommand.Matches("Paste\tCtrl+Shift+V") ||
+                NativePasteCommand.Matches("Paste") ||
+                NativePasteCommand.Matches("Delete\tCtrl+V"))
+                throw new Exception("a paste command needs a matching verb and key binding");
+            foreach (var mode in new[] { "success", "unconfirmed", "removed", "reader", "occupied", "replaced", "changedAfterReader", "busy", "changed", "loss", "timeout", "cancelled", "cleanup", "empty", "closed", "publish", "startup", "dispose", "menu", "withdrawn" })
                 new WindowPasteTests { mode = mode }.Exercise();
-            foreach (var scenario in new[] { "paste", "reuse", "unreadable", "noProbe", "redirect", "lost", "interrupted", "up", "legacy" })
+            foreach (var scenario in new[] { "paste", "reuse", "unreadable", "noProbe", "redirect", "lost", "interrupted",
+                                             "up", "legacy", "readerDenied", "preTimeout", "postTimeout" })
                 new WindowPasteTests { mode = scenario }.DocumentPaste();
         }
 
         void Check(bool ok) { if (!ok) throw new Exception("directed paste progress: " + mode + " " + String.Join(",", events)); }
         bool document;
+        public bool EditPaste { get { return !document; } }
         public bool RequiresActivation { get { return document; } }
         public NativeWindowKey PasteKey(Request request)
         {
@@ -73,12 +82,14 @@ namespace ComputerUse.Windows
             try
             {
                 NativePaste.SendDirected(this, op, contract, new Request(CancellationToken.None, 2000, true), result, new List<string>());
-                Check(mode == "paste" || mode == "reuse" || mode == "unreadable" || mode == "noProbe");
-                if (mode == "unreadable" || mode == "noProbe") Check(((string)result["detail"]).Contains("unconfirmed"));
+                bool uncertain = mode == "unreadable" || mode == "noProbe" || mode == "preTimeout" || mode == "postTimeout";
+                Check(mode == "paste" || mode == "reuse" || mode == "readerDenied" || uncertain);
+                if (uncertain) Check(((string)result["detail"]).Contains("unconfirmed"));
             }
             catch (Failure error)
             {
-                Check(mode != "unreadable" && mode != "noProbe");
+                Check(mode != "unreadable" && mode != "noProbe" && mode != "preTimeout" &&
+                      mode != "postTimeout" && mode != "readerDenied");
                 Check(error.Code == (mode == "interrupted" || mode == "up" ? "execution_unknown" : "input_unavailable"));
             }
             if (mode == "legacy") { Check(events.Count == 0 && !op.Dispatched); return; }
@@ -99,18 +110,23 @@ namespace ComputerUse.Windows
         {
             var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "paste", "parameters",
-                Wire.Obj("text", mode == "empty" ? "" : "one\ntwo")), intentEvidence: true);
+                Wire.Obj("text", mode == "empty" ? "" : "one\ntwo")), intentEvidence: true)
+                { DispatchEvidence = mode == "occupied" || mode == "changedAfterReader" };
             var request = new Request(CancellationToken.None, 2000, true);
             var contract = new NativeInputContract { WindowKeyboard = this, Unit = "clipboard_paste" };
+            if (mode == "menu" || mode == "withdrawn")
+                contract.PasteCommand = new NativePasteCommand(513, () => changed && mode == "menu");
             var result = Wire.Obj("dispatch", "notDispatched");
             try
             {
                 NativePaste.SendDirected(this, op, contract, request, result, new List<string>());
-                Check(mode == "success" || mode == "unconfirmed" || mode == "reader" || mode == "loss" || mode == "cleanup" || mode == "empty" || mode == "dispose");
+                Check(mode == "success" || mode == "unconfirmed" || mode == "reader" || mode == "occupied" ||
+                    mode == "loss" || mode == "cleanup" || mode == "empty" || mode == "dispose" ||
+                    mode == "menu" || mode == "withdrawn");
             }
             catch (Failure error)
             {
-                Check((mode == "busy" || mode == "occupied" || mode == "replaced") && error.Code == "input_unavailable" ||
+                Check((mode == "busy" || mode == "replaced") && error.Code == "input_unavailable" ||
                       (mode == "changed" || mode == "changedAfterReader") && error.Code == "input_unavailable" ||
                       mode == "cancelled" && error.Code == "cancelled" ||
                       (mode == "timeout" || mode == "removed") && error.Code == "execution_unknown" ||
@@ -118,7 +134,9 @@ namespace ComputerUse.Windows
                       mode == "publish" && error.Code == "input_unavailable" ||
                       mode == "startup" && error.Code == "execution_unknown");
             }
-            bool sent = mode == "unconfirmed" || mode == "removed" || mode == "success" || mode == "reader" || mode == "loss" || mode == "timeout" || mode == "cleanup" || mode == "dispose";
+            bool sent = mode == "unconfirmed" || mode == "removed" || mode == "success" || mode == "reader" ||
+                mode == "occupied" || mode == "loss" || mode == "timeout" || mode == "cleanup" || mode == "dispose" ||
+                mode == "menu" || mode == "withdrawn";
             Check(events.Count(s => s == "paste") == (sent ? 1 : 0) && op.Dispatched == sent);
             Check(Equals(result["dispatch"], !sent ? "notDispatched" : mode == "timeout" ? "unknown" : "dispatched"));
             if (mode == "empty") { Check(events.Count == 0); return; }
@@ -134,6 +152,20 @@ namespace ComputerUse.Windows
             if (pending) Check(events.IndexOf("paste") < events.IndexOf("wait") && events.IndexOf("wait") < events.IndexOf("restore"));
             Check(events[0] == "protect");
             var impact = Wire.Object(result["impact"]);
+            if (mode == "menu" || mode == "withdrawn")
+            {
+                string name = mode == "menu" ? "WM_SYSCOMMAND(Paste)" : "WM_PASTE";
+                var effect = Wire.Array(impact["effects"]).Select(Wire.Object).Single(e => Equals(e["stage"], "input"));
+                Check(Equals(effect["mechanism"], name) && ((string)result["detail"]).Contains(name));
+            }
+            if (op.DispatchEvidence)
+            {
+                var samples = Wire.Array(impact["clipboardProgress"]).Select(Wire.Object).ToArray();
+                Check(Equals(samples.First()["phase"], "publish") && Equals(samples.Last()["phase"], "restore") &&
+                    samples.All(s => !s.ContainsKey("text")) &&
+                    Equals(samples.Last()["status"], mode == "occupied" ? "restored" : "ownershipLost"));
+            }
+            else Check(!impact.ContainsKey("clipboardProgress"));
             Check(Equals(impact["clipboardRestoration"], !changed ? "notUsed" : mode == "cleanup" ? "failed" :
                          mode == "loss" || mode == "changed" || mode == "changedAfterReader" ? "ownershipLost" : "restored"));
             Check((op.Cleanup == "failed") == (mode == "cleanup" || mode == "dispose"));
@@ -163,6 +195,7 @@ namespace ComputerUse.Windows
         public bool ReaderAvailable(Request request)
         {
             request.Check();
+            if (mode == "readerDenied") throw new Failure("permission_required", "reader metadata unavailable");
             Check(changed && !events.Contains("paste"));
             if (mode == "occupied" && lateReader) return false;
             if ((mode == "reader" || mode == "occupied" || mode == "replaced") &&
@@ -195,10 +228,12 @@ namespace ComputerUse.Windows
         {
             Check(changed && !events.Contains("paste"));
             if (mode == "noProbe") throw new Failure("input_unavailable", "no pre-paste observation");
+            if (mode == "preTimeout") throw new TimeoutException("observation only");
             return () => {
                 Check(events.Last() == (document ? "up" : "paste") && !events.Contains("restore"));
                 events.Add("observed");
                 if (mode == "unreadable") throw new Failure("input_unavailable", "no editor rectangle");
+                if (mode == "postTimeout") throw new TimeoutException("observation after dispatch");
                 if (mode == "removed") throw new Failure("execution_unknown", "paste only removed the selection");
                 return mode != "unconfirmed";
             };
@@ -230,7 +265,8 @@ namespace ComputerUse.Windows
                     throw new Failure("execution_unknown", "early exit");
                 return;
             }
-            Check(message == 0x302 && !queued && changed);
+            Check(!queued && changed && data == 0);
+            Check(mode == "menu" ? message == 0x112 && value == 513 : message == 0x302 && value == 0);
             if (mode == "reader")
                 Check(lateReader && events.Count(e => e == "rechecked") == 2 && events.Last() == "available");
             entering();

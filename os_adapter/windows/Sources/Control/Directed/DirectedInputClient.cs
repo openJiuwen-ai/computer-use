@@ -19,6 +19,7 @@ namespace ComputerUse.Windows
         DirectedInputPeer inputOwner, driver;
         EventWaitHandle handoff;
         internal bool TakenOver { get { return handoff != null && handoff.WaitOne(0); } }
+        NativeWindowKey keyReceipt;
         internal static string SignalName(string id)
         {
             return @"Local\ComputerUse.DragHandoff." + Guid.ParseExact(id, "N").ToString("N");
@@ -53,7 +54,9 @@ namespace ComputerUse.Windows
                             "started", window.Started.ToString());
         }
 
-        Dictionary<string, object> Open(string kind, int duration)
+        // A one-shot pair starts at reservation in the owner. Its outer
+        // bound must also allow for launch and the initial pipe round trip.
+        Dictionary<string, object> Open(string kind, int duration = DirectedReservation.SetupMs + DirectedReservation.PairMs)
         {
             return Wire.Obj("op", "reserve", "kind", kind, "root", Identity(root), "source", Identity(receiver),
                             "expires", NativeDragSession.Uptime + duration);
@@ -89,22 +92,35 @@ namespace ComputerUse.Windows
             if (show) HandoffEffect = "possible";
             if (prepare) EntryEffect = "possible";
             request.Effect = true;
-            SendEvent(Wire.Obj("op", "prepare"), 500, request);
-            if (show) HandoffEffect = "invoked";
-            if (prepare) EntryEffect = "invoked";
+            var prepared = SendEvent(Wire.Obj("op", "prepare"), 500, request);
+            if (show && Wire.Bool(Wire.Object(prepared), "shown")) HandoffEffect = "invoked";
+            if (prepare) EntryEffect = Wire.Str(Wire.Object(prepared), "entryEffect");
             if (entry != null)
             {
-                entry.Dispatch = "dispatched";
-                entry.Observation = "confirmed";
+                entry.Dispatch = EntryEffect == "invoked" ? "dispatched" :
+                    EntryEffect == "notInvoked" ? "notDispatched" : "unknown";
+                entry.Observation = EntryEffect == "invoked" ? "confirmed" :
+                    EntryEffect == "notInvoked" ? "unavailable" : "unknown";
             }
         }
 
-        internal void Mouse(uint press, NativePointerPoint point, Request request, PointerDelivery use, int heldMs = 0,
-                            bool single = true)
+        static void Anchor(Dictionary<string, object> command, NativePointerPoint point, System.Drawing.Rectangle frame)
         {
-            var command = Open(heldMs == 0 ? "click" : "drag", heldMs == 0 ? 4000 : heldMs + 2000);
-            command["press"] = (int)press; command["x"] = point.X; command["y"] = point.Y;
-            if (single && press == 0x201 && Environment.GetEnvironmentVariable("COMPUTER_USE_WINDOWS_QUEUED_POINTER") == "1")
+            command["x"] = point.X;
+            command["y"] = point.Y;
+            command["frame"] = Wire.Obj("x", frame.X, "y", frame.Y, "width", frame.Width, "height", frame.Height);
+        }
+        internal void Mouse(uint press, NativePointerPoint point, Request request, PointerDelivery use,
+                            System.Drawing.Rectangle frame, int heldMs = 0,
+                            bool single = true, int? frameHit = null)
+        {
+            var command = heldMs == 0 ? Open("click") : Open("drag", heldMs + 2000);
+            command["press"] = (int)press;
+            Anchor(command, point, frame);
+            use.QueuedFrame = frameHit.HasValue;
+            if (frameHit.HasValue) command["frameHit"] = frameHit.Value;
+            else if (PointerDelivery.PreferQueue(
+                press, single, Environment.GetEnvironmentVariable("COMPUTER_USE_WINDOWS_QUEUED_POINTER")))
                 command["queuedButtons"] = true;
             // A brief entry and exit can fall entirely between driver
             // samples. Retain the owner's handoff decision for this pair.
@@ -113,23 +129,27 @@ namespace ComputerUse.Windows
             try { ReservePointer(command, request, use); }
             finally { if (!reserved) Finish(); }
         }
-        internal void Wheel(NativePointerPoint point, int delta, uint message, Request request, PointerDelivery use)
+        internal void Wheel(NativePointerPoint point, int delta, uint message, Request request, PointerDelivery use,
+                            System.Drawing.Rectangle frame)
         {
-            var command = Open("wheel", 4000);
+            var command = Open("wheel");
             if (message == 0x20e) command["horizontal"] = true;
             command["delta"] = delta;
-            command["x"] = point.X;
-            command["y"] = point.Y;
+            Anchor(command, point, frame);
             ReservePointer(command, request, use);
         }
-        internal void BeginMenu(Request request, Action entering)
+        internal void BeginMenu(NativeMenuItem item, Request request, Action entering)
         {
-            Post(Open("menu", 60000), 500, request);
+            var command = Open("menu", 60000);
+            if (!item.Top)
+                command["popup"] = Wire.Obj("site", item.Site.ToInt64().ToString(), "menu", item.Menu.ToInt64().ToString());
+            Post(command, 500, request);
             reserved = true;
             PrepareActivation(request, entering);
         }
 
         internal bool Repositioned { get; private set; }
+        internal string MenuFocus { get; private set; }
 
         void PrepareActivation(Request request, Action entering)
         {
@@ -141,6 +161,7 @@ namespace ComputerUse.Windows
                 var effects = Wire.Object(Post(Wire.Obj("op", "prepare"), 500, request));
                 changed = Wire.Bool(effects, "activated");
                 Repositioned = Wire.Bool(effects, "repositioned");
+                MenuFocus = effects["menuFocus"] as string;
             }
             catch (DirectedNotSent) { changed = false; throw; }
             finally { if (changed) entering(); }
@@ -166,6 +187,14 @@ namespace ComputerUse.Windows
         }
 
         internal string ClipboardSession { get { CheckActivation(); return id; } }
+        internal string PasteSession
+        {
+            get {
+                if (!reserved || keyReceipt == null || !keyReceipt.TemporaryPaste)
+                    throw new Failure("input_unavailable", "the addressed paste reservation ended");
+                return id;
+            }
+        }
 
         internal void Activate(NativeWindowKey key, Request request, Action entering)
         {
@@ -187,24 +216,37 @@ namespace ComputerUse.Windows
 
         Dictionary<string, object> KeyCommand(NativeWindowKey key, string kind)
         {
-            var command = Open(kind, 4000);
+            var command = Open(kind);
             command["code"] = (int)key.Code; command["data"] = key.Data; command["queued"] = key.Queued;
             command["modifiers"] = key.Modifiers;
+            command["accelerator"] = key.Accelerator;
+            keyReceipt = key;
             return command;
         }
         internal void Keyboard(NativeWindowKey key, Request request)
         {
-            Post(KeyCommand(key, "key"), 500, request);
+            Post(KeyCommand(key, key.TemporaryPaste ? "pasteKey" : "key"), 500, request);
             reserved = true;
         }
-        void SendEvent(Dictionary<string, object> command, int timeout, Request request)
+        object SendEvent(Dictionary<string, object> command, int timeout, Request request)
         {
-            if (delivery == null) { Post(command, timeout, request); return; }
+            if (delivery == null)
+            {
+                var reply = Post(command, timeout, request);
+                if (keyReceipt != null && Equals(command["op"], "press") && !(reply is bool))
+                {
+                    var mode = Wire.Object(reply);
+                    keyReceipt.ModifierDelivery = Wire.Str(mode, "modifierDelivery");
+                    keyReceipt.Queued = Wire.Bool(mode, "posted");
+                }
+                return reply;
+            }
             try
             {
                 if (handoff != null) delivery.DragCommand((string)command["op"]);
                 var result = Post(command, timeout, request);
                 if (!Equals(result, true) && Wire.Bool(Wire.Object(result), "point")) delivery.MessagePoint(true);
+                return result;
             }
             catch (Exception error)
             {
@@ -219,13 +261,18 @@ namespace ComputerUse.Windows
 
         internal void Press(int timeout, Request request)
         {
-            root.Validate(); receiver.Validate();
+            try { root.Validate(); receiver.Validate(); }
+            catch (Failure failure)
+            {
+                if (failure is InputTakenOver) throw;
+                throw new DirectedNotSent(failure.Code, failure.Message) { PointPosted = false };
+            }
             SendEvent(Wire.Obj("op", "press"), timeout, request);
         }
         internal void Up(int timeout, Request request)
         {
             SendEvent(Wire.Obj("op", "up"), timeout, request);
-            if (!document) reserved = false;
+            if (!document && (keyReceipt == null || !keyReceipt.TemporaryPaste)) reserved = false;
         }
         internal void Continue(NativePointerPoint point, bool up, Request request)
         {
@@ -235,7 +282,14 @@ namespace ComputerUse.Windows
         internal bool Cancel(Request request)
         {
             if (!reserved) return true;
-            try { return Equals(Post(Wire.Obj("op", "cancel"), 500, request), true); }
+            try
+            {
+                var response = Post(Wire.Obj("op", "cancel"), 500, request);
+                if (response is bool) return (bool)response;
+                var evidence = Wire.Object(response);
+                if (delivery != null) delivery.NestedCancellation = Wire.Str(evidence, "nestedCancellation");
+                return Wire.Bool(evidence, "confirmed");
+            }
             finally { Finish(); }
         }
     }

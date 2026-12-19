@@ -44,32 +44,48 @@ namespace ComputerUse.Windows
             {
                 if (!DirectedActivation.CanPrepare(window, menu: true)) return false;
             }
-            else if (menuOwner == null || parent.Native.CurrentControlType != ControlType.Menu.Id ||
+            else if (parent.Native.CurrentControlType != ControlType.Menu.Id ||
                      site == IntPtr.Zero || Native.Class(site) != "#32768") return false;
             r.Check();
             var b = node.Element.Native.CurrentBoundingRectangle;
             var item = NativeMenuItem.Find(site, top, new Native.RECT {
                 Left = b.left, Top = b.top, Right = b.right, Bottom = b.bottom
             });
-            if (item == null || item.Popup != IntPtr.Zero || !top && !menuOwner.MenuContains(item, r)) return false;
+            if (item == null || item.Popup != IntPtr.Zero || !top && !CanContinueMenu(window, item, r)) return false;
             state.Actions = new[] { item.Opens ? NativeClickAction.ShowMenu : NativeClickAction.SelectMenu };
-            state.DispatchMenu = (op, request, result) => DispatchMenu(node, item, op, request, result);
+            state.DispatchMenu = (op, request, result) => DispatchMenu(window, node.Surface, item, op, request, result);
             return true;
         }
 
-        void DispatchMenu(NativeNodeRecord node, NativeMenuItem item, NativeWriteOperation op, Request r,
+        bool CanContinueMenu(Window window, NativeMenuItem item, Request r)
+        {
+            // The application may have opened this menu in response to a
+            // shortcut. A previous reservation is only one source of proof.
+            return menuOwner != null && menuOwner.MenuContains(item, r) ||
+                   DirectedMenu.ExistingOwner(window, item.Site, item.Menu) != null;
+        }
+
+        internal NativeCapturedAction CapturedMenu(Window root, string surface, NativeMenuItem item, Request r)
+        {
+            if (pair == null || item == null || item.Popup != IntPtr.Zero) return null;
+            if (item.Top ? !DirectedActivation.CanPrepare(root, menu: true) :
+                !CanContinueMenu(root, item, r)) return null;
+            return new NativeCapturedAction(item.Opens ? NativeClickAction.ShowMenu : NativeClickAction.SelectMenu,
+                (op, request, result) => DispatchMenu(root, surface, item, op, request, result));
+        }
+
+        void DispatchMenu(Window root, string surface, NativeMenuItem item, NativeWriteOperation op, Request r,
                           Dictionary<string, object> result)
         {
             bool keep = false, entered = false, submitted = false, completed = false;
             try
             {
                 op.CheckOwnership();
-                if (item.Top)
+                if (item.Top || menuOwner == null || !menuOwner.MenuContains(item, r))
                 {
-                    var root = node.Window.Native;
-                    menuOwner = new DirectedInputClient(pair, node.Surface, root, root);
+                    menuOwner = new DirectedInputClient(pair, surface, root, root);
                     NativePreparationEffect focus = null;
-                    menuOwner.BeginMenu(r, () => {
+                    menuOwner.BeginMenu(item, r, () => {
                         // The preparation reply is already in flight or
                         // received. Preserve it even on immediate takeover.
                         r.Effect = entered = true;
@@ -94,8 +110,7 @@ namespace ComputerUse.Windows
                 if (op.ClickV1) op.Click.Completed();
                 result["dispatch"] = "dispatched";
                 completed = true;
-                result["detail"] = keep ? "The original application opened the selected native menu."
-                                        : "The original native menu accepted the selection.";
+                result["detail"] = "Sent the selection to the original native menu loop.";
                 Native.NoteVisualInput();
                 r.Check();
             }
@@ -105,6 +120,8 @@ namespace ComputerUse.Windows
                 if (entered) effects.Add(MenuEffect("preparation", "focus", "WM_ACTIVATE", submitted));
                 if (entered && menuOwner != null && menuOwner.Repositioned)
                     effects.Add(MenuEffect("preparation", "application", "SetWindowPos", true));
+                if (entered && menuOwner != null && menuOwner.MenuFocus != null)
+                    effects.Add(MenuEffect("preparation", "focus", "WM_SETFOCUS", menuOwner.MenuFocus == "invoked"));
                 if (submitted) effects.Add(MenuEffect("input", "keyboard", "Win32.Menu", completed));
                 if ((!keep || !completed) && menuOwner != null)
                 {

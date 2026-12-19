@@ -12,7 +12,10 @@ namespace ComputerUse.Windows
         internal bool Supported, Text, Replacement;
         internal bool ExplicitAction;
         internal bool FixedClickChoice;
-        internal bool RequireCollapsedExpansion;
+        internal bool ExpansionClick
+        {
+            get { return FixedClickChoice && (Action == "ExpandCollapse.Expand" || Action == "ExpandCollapse.Collapse"); }
+        }
         internal Dictionary<string, object> Target;
         internal string[] Within;
         internal NativePointerPlan Pointer;
@@ -20,8 +23,11 @@ namespace ComputerUse.Windows
         internal NativeWindowDrag WindowDrag;
         internal Action<Request> CheckScrollViewport;
         internal INativeWindowKeyboardReceiver WindowKeyboard;
+        internal bool AppAccelerator;
+        internal NativePasteCommand PasteCommand;
         internal INativeWindowKeyboardProvider CommandFallback;
         internal Func<Request, Action> WindowCommand;
+        internal Func<Request, NativeFocusCall> FocusCall;
         internal KeyboardOffer VirtualKeyboard;
         internal string ContainingViewport;
         internal NativeSelectionInsertOffer SelectionInsert;

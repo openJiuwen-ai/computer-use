@@ -143,7 +143,7 @@ async def test_undispatched_keyboard_route_refusal_keeps_unused_setter(shape):
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-@pytest.mark.parametrize("reason", ("route-unavailable", "geometry", "unsupported", "preparation-budget"))
+@pytest.mark.parametrize("reason", ("route-unavailable", "geometry", "unsupported", "prepared"))
 def test_ineligible_keyboard_cannot_erase_independent_setter(shape, reason):
     keys = COLD_KEYS
     attempts = Attempts()
@@ -154,10 +154,23 @@ def test_ineligible_keyboard_cannot_erase_independent_setter(shape, reason):
     elif reason == "unsupported":
         keys = replace(keys, supported=Knowledge.NO)
     else:
-        attempts.preparation_pairs.update(((Actuator("editor-a"), None), (Actuator("editor-b"), None)))
+        attempts.prepared.add((route_key(UnitCommand(keys, TARGET, intent(shape))), False))
 
     command = choose(contextual(shape, VALUE, keys), intent(shape), HostPolicy(), attempts)
     assert command.primitive == VALUE and not command.prepare and not command.foreground
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_unrelated_preparation_history_does_not_retire_the_original_windows_editor(shape):
+    attempts = Attempts()
+    attempts.preparation_pairs.update(((Actuator("editor-a"), None), (Actuator("editor-b"), None)))
+    available = contextual(shape, VALUE, COLD_KEYS)
+    requested = intent(shape)
+    first = choose(available, requested, HostPolicy(), attempts)
+    assert first.primitive.id == "keys" and first.prepare and not first.foreground
+    attempts.prepared.add((route_key(first), False))
+    remaining = choose(available, requested, HostPolicy(), attempts)
+    assert remaining.primitive == VALUE and not remaining.prepare and not remaining.foreground
 
 
 @pytest.mark.parametrize(

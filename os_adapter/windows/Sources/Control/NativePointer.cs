@@ -100,7 +100,20 @@ namespace ComputerUse.Windows
         internal NativePointerPoint[] Points;
         internal string Kind;
         internal uint Down, Up, Wheel;
-        internal int Count, Amount;
+        internal int Count, WheelSign;
+        internal double Pages;
+        internal static int WheelDelta(double page, int sign)
+        {
+            // Match the directed wheel convention of three detents per page.
+            return sign * Math.Max(1, (int)Math.Round(page * 360));
+        }
+        internal IEnumerable<NativePointerEvent> WheelEvents()
+        {
+            // Keep each signed wheel delta representable. The sender checks the
+            // request deadline and records actual input progress at every step.
+            for (double remaining = Pages; remaining > 0; remaining -= 1)
+                yield return new NativePointerEvent(Wheel, data: WheelDelta(Math.Min(1, remaining), WheelSign));
+        }
         internal object DispatchRecipient;
         internal bool NaturalActivation;
         internal int PointCount { get { return CapturedFrame == null ? Points.Length : CapturedFrame.Count; } }
@@ -205,7 +218,7 @@ namespace ComputerUse.Windows
                 Wire.Keys(p, "x,y,direction,pages");
                 if (!new[] { "up", "down", "left", "right" }.Contains(Wire.Str(p, "direction")))
                     throw new Failure("invalid_request", "invalid scroll direction");
-                Wire.Num(p, "pages", 0.00001, 100);
+                Wire.Num(p, "pages", double.Epsilon, 9007199254740991d);
             }
             else if (kind == "drag")
                 Wire.Keys(p, "fromX,fromY,toX,toY");
@@ -257,9 +270,8 @@ namespace ComputerUse.Windows
             {
                 string direction = (string)p["direction"];
                 plan.Wheel = direction == "left" || direction == "right" ? 0x1000u : 0x800u;
-                // Keep the existing Windows API's approximate three-detent page.
-                plan.Amount = (int)Math.Round(120 * Math.Max(1, Convert.ToDouble(p["pages"]) * 3)) *
-                              (direction == "up" || direction == "right" ? 1 : -1);
+                plan.Pages = Convert.ToDouble(p["pages"]);
+                plan.WheelSign = direction == "up" || direction == "right" ? 1 : -1;
             }
 
             return plan;
@@ -567,7 +579,7 @@ namespace ComputerUse.Windows
                         firstDown = started;
                     try
                     {
-                        sent = provider.Send(events);
+                        sent = r.SystemInput.Send("input", events.Length, () => provider.Send(events));
                     }
                     catch
                     {
@@ -608,7 +620,8 @@ namespace ComputerUse.Windows
                 {
                     try
                     {
-                        if (provider.Send(new[] { new NativePointerEvent(plan.Up) }) != 1)
+                        if (r.SystemInput.Send("cleanup", 1,
+                            () => provider.Send(new[] { new NativePointerEvent(plan.Up) })) != 1)
                             operation.Cleanup = "failed";
                     }
                     catch
@@ -684,7 +697,7 @@ namespace ComputerUse.Windows
                                       "mechanism", "SendInput", "state", "possible");
                 if (effects != null) effects.Add(effect);
                 r.Effect = true;
-                int accepted = provider.Send(move);
+                int accepted = r.SystemInput.Send("preparation", move.Length, () => provider.Send(move));
                 if (accepted == 0)
                 {
                     r.Effect = priorEffect;
@@ -792,7 +805,8 @@ namespace ComputerUse.Windows
                     {
                         operation.Indicate(plan.Point(0));
                         PrepareWheelPoint(plan, preparation, r, contract);
-                        Send(operation, plan, new[] { new NativePointerEvent(plan.Wheel, data: plan.Amount) }, r, result, ref down);
+                        foreach (var wheel in plan.WheelEvents())
+                            Send(operation, plan, new[] { wheel }, r, result, ref down);
                     }
                     else
                     {
@@ -842,7 +856,7 @@ namespace ComputerUse.Windows
                                                              : "input_unavailable";
                 result["detail"] =
                     String.IsNullOrWhiteSpace(error.Message) ? "Native pointer operation failed." : error.Message;
-                if (!operation.Dispatched && (string)result["errorCode"] == "input_unavailable")
+                if (operation.RouteUnavailable(error, (string)result["errorCode"]))
                     result["retryReason"] =
                         (string)command["kind"] == "prepare_receiver" ? "preparationUnavailable" : "routeUnavailable";
             }

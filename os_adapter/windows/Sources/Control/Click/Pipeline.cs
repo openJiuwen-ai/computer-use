@@ -105,10 +105,8 @@ namespace ComputerUse.Windows
                                         : failure.Code;
                     result["detail"] =
                         String.IsNullOrWhiteSpace(error.Message) ? "Native click failed." : error.Message;
-                    if (operation.Click.Preparation.Any(p => p.Observation == "unknown" || p.Cleanup != "complete"))
-                        operation.Click.RequireObservation();
-                    if (!operation.InputRevoked && !operation.Click.HasRequestedInput &&
-                        operation.Click.ContinuationCompatible && (string)result["errorCode"] == "input_unavailable")
+                    operation.Click.CheckPreparation();
+                    if (operation.RouteUnavailable(error, (string)result["errorCode"]))
                         result["retryReason"] = phase == "prepare" ? "preparationUnavailable" : "routeUnavailable";
                 }
                 finally

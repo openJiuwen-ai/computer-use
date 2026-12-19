@@ -29,7 +29,7 @@ namespace ComputerUse.Windows
             return new NativeWindowKeyboardFocus();
         }
 
-        static IntPtr Sample(IntPtr root)
+        internal static IntPtr Sample(IntPtr root)
         {
             if (root == IntPtr.Zero) return IntPtr.Zero;
             uint pid;

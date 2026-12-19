@@ -12,38 +12,32 @@ namespace ComputerUse.Windows
     // replacement. It never records keystrokes, clipboard data or window titles.
     internal sealed class NativeDesktopEvents : IDisposable
     {
-        static long activations, focuses;
-        static IntPtr active;
+        static long focuses;
+        static readonly ForegroundHistory history = new ForegroundHistory(Native.GetForegroundWindow);
         // Only the directed owner waits here. The passive event thread
         // never calls the target or changes the queue itself.
         internal static readonly AutoResetEvent DirectedWake = new AutoResetEvent(false);
         internal static readonly AutoResetEvent FrontCaptureEnd = new AutoResetEvent(false);
         internal static readonly AutoResetEvent CaptureStart = new AutoResetEvent(false);
         internal static volatile bool TrackingButton;
+        internal static volatile DragCaptureTransfer PendingMove;
         static readonly Native.EventProc changed = (hook, kind, h, obj, child, tid, time) => {
+            var transfer = PendingMove;
+            if (transfer != null && (kind == 8 || kind == 9))
+                transfer.Changed(kind, h, tid, Native.Generation(h));
             // During the first DOWN the actual capturing child need not
             // be the window which received the button message.
             if (kind == 8) // EVENT_SYSTEM_CAPTURESTART
             {
                 CaptureStart.Set();
-                var token = watchedCapture;
-                if (token != null && token.Thread != 0 && token.Window == IntPtr.Zero &&
-                    !token.Activated && !token.Ended && h != IntPtr.Zero)
-                {
-                    uint pid;
-                    if (Native.GetWindowThreadProcessId(h, out pid) == token.Thread &&
-                        Native.GetAncestor(h, 2) == token.Root)
-                    {
-                        token.Generation = Native.Generation(h);
-                        token.Window = h;
-                    }
-                }
+                CaptureStarted(gestureCapture, h);
+                CaptureStarted(operationCapture, h);
                 return;
             }
             if (kind == 9) // EVENT_SYSTEM_CAPTUREEND
             {
-                var token = watchedCapture;
-                if (token != null && token.Window == h) token.Ended = true;
+                CaptureEnded(gestureCapture, h);
+                CaptureEnded(operationCapture, h);
                 if (TrackingButton && h != IntPtr.Zero && Native.GetAncestor(h, 2) == Native.GetForegroundWindow())
                     FrontCaptureEnd.Set();
                 return;
@@ -52,23 +46,48 @@ namespace ComputerUse.Windows
             {
                 // A background thread can announce its own active HWND after a
                 // local mouse message. Count the desktop owner, not that hint.
-                var foreground = Native.GetForegroundWindow();
-                var token = watchedCapture;
-                if (token != null && !token.Ended && h == token.Root && h == foreground)
-                    token.Activated = true;
-                if (active != foreground)
+                long stamp;
+                var foreground = Foreground(out stamp);
+                if (h == foreground)
                 {
-                    Interlocked.Increment(ref activations);
-                    if (captureHook != IntPtr.Zero) DirectedWake.Set();
+                    Activated(gestureCapture, h);
+                    Activated(operationCapture, h);
                 }
-                active = foreground;
+                if (captureHook != IntPtr.Zero) DirectedWake.Set();
             }
             else if (h != IntPtr.Zero && Native.GetAncestor(h, 2) == Native.GetForegroundWindow())
+            {
                 Interlocked.Increment(ref focuses);
+                // FOREGROUND can precede the new active queue. Wake the
+                // existing owner again to sample its own capture, without
+                // treating the focus notification as evidence of takeover.
+                var token = gestureCapture;
+                if (token != null && !token.Ended && token.Root == Native.GetForegroundWindow()) DirectedWake.Set();
+            }
         };
-        // This process has one active directed pair. Only its current
-        // capture is relevant. The same HWND can lose capture and take it
-        // again for a new interaction without changing its HWND generation.
+        // A click on a second application must not replace the held drag's
+        // capture history. Both the owner and its recovery copy need to see
+        // an END followed by a new interaction on precisely the same HWND.
+        static volatile CaptureToken gestureCapture, operationCapture;
+        static void CaptureStarted(CaptureToken token, IntPtr h)
+        {
+            if (token == null || token.Thread == 0 || token.Window != IntPtr.Zero ||
+                token.Activated || token.Ended || h == IntPtr.Zero) return;
+            uint pid;
+            if (Native.GetWindowThreadProcessId(h, out pid) == token.Thread && Native.GetAncestor(h, 2) == token.Root)
+            {
+                token.Generation = Native.Generation(h);
+                token.Window = h;
+            }
+        }
+        static void CaptureEnded(CaptureToken token, IntPtr h)
+        {
+            if (token != null && token.Window == h) token.Ended = true;
+        }
+        static void Activated(CaptureToken token, IntPtr h)
+        {
+            if (token != null && !token.Ended && h == token.Root) token.Activated = true;
+        }
         internal sealed class CaptureToken
         {
             internal volatile IntPtr Window;
@@ -81,7 +100,6 @@ namespace ComputerUse.Windows
                 return current != IntPtr.Zero && (current != Window || Ended || Native.Generation(current) != Generation);
             }
         }
-        static volatile CaptureToken watchedCapture;
         static System.Windows.Forms.WindowsFormsSynchronizationContext captureEvents;
         static IntPtr foregroundHook, focusHook, captureHook;
         internal static void DrainCapture(double remaining)
@@ -103,16 +121,22 @@ namespace ComputerUse.Windows
                 catch (InvalidOperationException) { /* Pump shutting down. Keep the delivered event recorded. */ }
             }
         }
-        internal static CaptureToken WatchCapture(IntPtr window, IntPtr root, uint thread = 0)
+        internal static CaptureToken WatchCapture(bool held, IntPtr window, IntPtr root, uint thread = 0)
         {
             var token = new CaptureToken { Window = window, Root = root, Thread = thread,
                                            Generation = window == IntPtr.Zero ? 0 : Native.Generation(window),
                                            Activated = foregroundHook == IntPtr.Zero || Native.GetForegroundWindow() == root };
-            watchedCapture = token;
+            if (held) gestureCapture = token;
+            else operationCapture = token;
             return token;
         }
 
-        internal static long Activations { get { return foregroundHook == IntPtr.Zero ? -1 : Interlocked.Read(ref activations); } }
+        internal static IntPtr Foreground(out long stamp)
+        {
+            IntPtr foreground = history.Sample(out stamp);
+            if (foregroundHook == IntPtr.Zero) stamp = -1;
+            return foreground;
+        }
         internal static long Focuses { get { return focusHook == IntPtr.Zero ? -1 : Interlocked.Read(ref focuses); } }
 
         internal static bool PointerDownOn(IntPtr root)
@@ -125,16 +149,7 @@ namespace ComputerUse.Windows
 
         internal static Func<bool> ObserveOwner(IntPtr target)
         {
-            // Ordinary typing and pointer activity in the user's window
-            // do not revoke a background editor. A change and return can.
-            long generation = Activations;
-            var owner = Native.GetForegroundWindow();
-            // Only a foreground target shares the user's current input queue.
-            // Activity in a different application must not interrupt a background edit.
-            uint? activity = target != IntPtr.Zero && owner == target ? NativeDesktopImpact.LastActivity : null;
-            return () => (owner == IntPtr.Zero || Native.GetForegroundWindow() == owner) &&
-                (generation < 0 || Activations == generation) && !PointerDownOn(target) &&
-                (activity == null || NativeDesktopImpact.LastActivity == activity);
+            return history.Observe(target, () => NativeDesktopImpact.LastActivity, () => PointerDownOn(target));
         }
 
         // A background HWND with real capture can receive the user's first
@@ -145,15 +160,14 @@ namespace ComputerUse.Windows
         internal static Func<bool> ObserveHeldOwner(IntPtr target)
         {
             var current = ObserveOwner(target);
+            var entry = new PointerEntry();
             Native.POINT start;
-            bool known = Native.GetCursorPos(out start);
-            bool inside = known && Native.Inside(target, Native.WindowFromPoint(start));
+            entry.Observe(false, Native.GetCursorPos(out start), start.X, start.Y);
             bool lost = false;
             return () => {
                 if (lost) return false;
                 Native.POINT p;
-                lost = !current() || known && Native.GetCursorPos(out p) &&
-                    (!inside || p.X != start.X || p.Y != start.Y) &&
+                lost = !current() || entry.Observe(false, Native.GetCursorPos(out p), p.X, p.Y) &&
                     Native.Inside(target, Native.WindowFromPoint(p));
                 return !lost;
             };
@@ -161,7 +175,6 @@ namespace ComputerUse.Windows
 
         internal static NativeDesktopEvents Observe(bool collectFocus = true, bool trackCapture = false)
         {
-            active = Native.GetForegroundWindow();
             foregroundHook = Native.SetWinEventHook(3, 3, IntPtr.Zero, changed, 0, 0, 0);
             if (collectFocus) focusHook = Native.SetWinEventHook(0x8005, 0x8005, IntPtr.Zero, changed, 0, 0, 0);
             if (trackCapture) captureHook = Native.SetWinEventHook(8, 9, IntPtr.Zero, changed, 0, 0, 0);
@@ -175,7 +188,7 @@ namespace ComputerUse.Windows
             if (focusHook != IntPtr.Zero) Native.UnhookWinEvent(focusHook);
             if (captureHook != IntPtr.Zero) Native.UnhookWinEvent(captureHook);
             foregroundHook = focusHook = captureHook = IntPtr.Zero;
-            watchedCapture = null;
+            gestureCapture = operationCapture = null;
             if (captureEvents != null) { captureEvents.Dispose(); captureEvents = null; }
         }
     }
@@ -201,8 +214,9 @@ namespace ComputerUse.Windows
 
         sealed class Sample
         {
-            internal readonly long Activations = NativeDesktopEvents.Activations, Focuses = NativeDesktopEvents.Focuses;
-            internal readonly IntPtr Foreground = Native.GetForegroundWindow();
+            internal readonly double Time = Wire.Now;
+            internal readonly long Activations, Focuses = NativeDesktopEvents.Focuses;
+            internal readonly IntPtr Foreground;
             internal readonly IntPtr? Above;
             internal readonly long Generation, AboveGeneration;
             internal readonly long GlobalEvents = Interlocked.Read(ref Native.GlobalEvents);
@@ -214,6 +228,7 @@ namespace ComputerUse.Windows
 
             internal Sample(IntPtr target, bool directed)
             {
+                Foreground = NativeDesktopEvents.Foreground(out Activations);
                 Generation = Native.Generation(Foreground);
                 Above = NativeTargetLayer.Above(target, h => Native.GetWindow(h, 3), Native.IsWindow,
                                                 Native.IsWindowVisible, DesktopDecorationWindow.IsDecoration,
@@ -235,12 +250,15 @@ namespace ComputerUse.Windows
         readonly Sample start;
         readonly string kind;
         readonly bool measureCapture;
-        bool changed, focus, cursor, order, clipboard, activity, beforeInput, synchronousActivation;
+        readonly bool evidence;
+        Sample before;
+        bool changed, foregroundMissing, focus, cursor, order, clipboard, activity, beforeInput, synchronousActivation;
         bool captureChanged, captureMissing, clipChanged, clipMissing, orderMissing;
         internal bool Executed { get; private set; }
 
-        internal NativeDesktopImpact(IntPtr target, string kind, bool measureCapture)
+        internal NativeDesktopImpact(IntPtr target, string kind, bool measureCapture, bool evidence)
         {
+            this.evidence = evidence;
             this.target = target;
             this.kind = kind;
             this.measureCapture = measureCapture;
@@ -257,7 +275,9 @@ namespace ComputerUse.Windows
         Sample Update()
         {
             var end = new Sample(target, measureCapture);
-            changed |= start.Foreground != end.Foreground || start.Generation != end.Generation ||
+            bool observed = start.Foreground != IntPtr.Zero && end.Foreground != IntPtr.Zero;
+            foregroundMissing |= !observed;
+            changed |= observed && (start.Foreground != end.Foreground || start.Generation != end.Generation) ||
                 start.Activations >= 0 && end.Activations > start.Activations;
             focus |= start.Focuses >= 0 && end.Focuses > start.Focuses ||
                 start.Queue.HasValue && end.Queue.HasValue && start.Queue.Value.Focus != end.Queue.Value.Focus;
@@ -282,7 +302,7 @@ namespace ComputerUse.Windows
 
         internal void BeforeExecute()
         {
-            Update();
+            before = Update();
             beforeInput = !changed && !focus && !cursor && !activity && start.Foreground != IntPtr.Zero;
         }
 
@@ -291,9 +311,22 @@ namespace ComputerUse.Windows
             return seen ? "yes" : observed ? "no" : "unknown";
         }
 
-        void Measure(Dictionary<string, object> impact, Sample end)
+        object Observation(Sample sample, string stage)
         {
-            bool known = start.Activations >= 0 && end.Activations >= 0 &&
+            string relation = sample.Foreground == IntPtr.Zero || target == IntPtr.Zero ? "unknown" :
+                sample.Foreground == target ? "target" : "other";
+            return Wire.Obj("source", "desktop", "stage", stage, "timeMs", sample.Time,
+                            "foreground", relation, "activations", sample.Activations < 0 ? null : (object)sample.Activations,
+                            "focusKnown", sample.Queue.HasValue, "activityKnown", sample.Activity.HasValue);
+        }
+
+        void Measure(Dictionary<string, object> impact, Sample end, bool finish = false)
+        {
+            if (evidence)
+                impact["observations"] = finish || before == null
+                    ? new[] { Observation(start, "start"), Observation(end, "finish") }
+                    : new[] { Observation(start, "start"), Observation(before, "before"), Observation(end, "after") };
+            bool known = !foregroundMissing && start.Activations >= 0 && end.Activations >= 0 &&
                 start.Foreground != IntPtr.Zero && end.Foreground != IntPtr.Zero;
             impact["foregroundChanged"] = Evidence(changed || Equals(impact["foregroundChanged"], "yes"), known);
             impact["foregroundRestoration"] = changed ? "retained" : known ? "notNeeded" : "unknown";
@@ -370,7 +403,7 @@ namespace ComputerUse.Windows
         {
             var impact = Empty("complete");
             var end = Update();
-            Measure(impact, end);
+            Measure(impact, end, true);
             if (OwnsActivation(end) && !request.Token.IsCancellationRequested && Wire.Now < request.Deadline &&
                 OwnsActivation(Update()))
             {
@@ -388,13 +421,13 @@ namespace ComputerUse.Windows
                     Thread.Sleep(2);
                     end = Update();
                 }
-                Measure(impact, end);
+                Measure(impact, end, true);
                 bool returned = end.Foreground == start.Foreground && end.Generation == start.Generation;
                 impact["foregroundRestoration"] = returned ? "restored" :
                     activity || cursor || (end.Foreground != target && end.Foreground != IntPtr.Zero)
                     ? "ownershipLost" : "failed";
             }
-            else if (changed && (activity || cursor || end.Foreground != target))
+            else if (synchronousActivation && changed && (activity || cursor || end.Foreground != target))
                 impact["foregroundRestoration"] = "ownershipLost";
             return Wire.Obj("impact", impact, "preparation", new string[0], "cleanup", "complete");
         }

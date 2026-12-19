@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 def create(*, state: WriteRunState) -> Callable[[BoundWrite, Control], ResolutionInput]:
     def resolution_input(bound: BoundWrite, _: object) -> ResolutionInput:
         """Capture the current route history and retained evidence for one resolution attempt."""
-        return ResolutionInput(bound, state.view().history, state.memory)
+        return ResolutionInput(bound, state.view().history, state.memory, state.minimum)
 
     return resolution_input
 

@@ -125,6 +125,14 @@ class WriteRunState:
     last_route_failure: StepResult | None = None
     in_flight: bool = False
     selections: list[ClickSelectionDecision] = field(default_factory=list)
+    windows: bool = False
+    minimum: bool = False
+    planning: str = ""
+    address_issue: str | None = None
+    selection_issue: str | None = None
+    exhaustion_error: ComputerUseError | None = None
+    terminated: bool = False
+    decisions: list[Record] = field(default_factory=list)
 
     def view(self) -> ProgressView:
         """Snapshot effects and route history for selection and Gate decisions."""
@@ -137,7 +145,7 @@ class WriteRunState:
             a.click_refresh,
             a.failed_steps,
             frozenset(a.preparation_pairs),
-            frozenset(a.refreshed_click_routes),
+            frozenset(a.refreshed_routes),
         )
         return ProgressView(
             history,
@@ -216,7 +224,7 @@ class WriteRunState:
                 self.dispatched,
                 self.preparation,
             )
-        if not preparation_pair_available(command, self.attempts):
+        if not preparation_pair_available(command, self.attempts, facts):
             raise failure(
                 "input_unavailable",
                 facts.target_label,
@@ -237,7 +245,7 @@ class WriteRunState:
                 self.attempts.failed_steps[route] = len(self.steps)
             if decision.action == "precondition_changed":
                 self.attempts.precondition_changes += 1
-                self.attempts.refreshed_click_routes.add(route)
+                self.attempts.refreshed_routes.add(route)
                 same_candidate = step.click.continuation.kind == "sameCandidateRefresh"
                 self.attempts.click_refresh = ClickRefresh(route, same_candidate)
                 if same_candidate:
@@ -261,6 +269,7 @@ class WriteRunState:
         if decision.action == "precondition_changed":
             route = route_key(command)
             self.attempts.precondition_changes += 1
+            self.attempts.refreshed_routes.add(route)
             self.attempts.prepared = {p for p in self.attempts.prepared if p[0] != route}
             self.attempts.background_unavailable.discard(route)
         elif decision.action == "route_unavailable":
@@ -280,6 +289,11 @@ class WriteRunState:
                 # native unit later establishes the same receiver.
                 if not command.foreground:
                     self.attempts.background_unavailable.add(route)
+                    # For explicit element.focus(), the local focus operation
+                    # is itself the requested mechanism. A failed preparation
+                    # for a different input cannot exhaust its delivery route.
+                    if self.windows and command.intent.kind == "focus" and route.mechanism_family == "localFocus":
+                        self.attempts.unavailable.add(route)
         if decision.error is not None:
             raise decision.error
 
@@ -313,10 +327,46 @@ def _receipt_has_requested_input(step: StepResult) -> bool:
     )
 
 
-def _route_refusal_permits_recovery(step: StepResult, progress: ProgressView) -> bool:
+def interruption(step: StepResult) -> str | None:
+    """A revocation is independent of the last failed transport or preparation."""
+    if getattr(step.impact, "revocation_reason", None):
+        return "userTakeover"
+    reason = step.input_progress.stop_reason if step.input_progress else None
+    if reason in ("userTakeover", "deadline", "cancelled"):
+        return reason
+    return step.error_code if step.error_code in ("cancelled", "deadline_exceeded") else None
+
+
+def _route_refusal_permits_recovery(step: StepResult, progress: ProgressView, facts: Facts) -> bool:
     """Original-target preparation may continue; requested input cannot replay."""
+    evidence = step.input_progress
+    zero = False
+    if facts.platform == "windows":
+        # This is a decoded terminal receipt, never a transport exception.
+        # Legacy drivers also report an explicit dispatch/cleanup pair. A
+        # retry hint and the optional prefix extension are not prerequisites
+        # for trying a different route after an unequivocal zero.
+        if evidence is not None and (
+            evidence.stop_reason not in ("unavailable", "transport", "recipientChanged", "observation")
+            or evidence.held
+            or evidence.accepted_at_least or evidence.more_may_have_run
+        ):
+            return False
+        if evidence is not None:
+            # A typed empty prefix describes the requested input even when
+            # an observation or preparation reports execution_unknown.
+            # recipientChanged can refer to a child. Inspect again against
+            # the original binding, which still has to pass identity checks.
+            zero = step.retry_reason is None and step.error_code not in (
+                "invalid_request", "ambiguous_target", "deadline_exceeded", "cancelled",
+            ) and (step.error_code != "stale_target" or evidence.stop_reason == "recipientChanged")
+        else:
+            zero = step.error_code in (
+                "input_unavailable", "observation_incomplete", "observation_unavailable", "unsupported_operation",
+                "permission_required", "blocked_by_modal", "execution_failed",
+            ) and step.retry_reason is None
     return (
-        step.retry_reason == "routeUnavailable"
+        (step.retry_reason == "routeUnavailable" or zero)
         and step.dispatch == progress.dispatched == Dispatch.NOT_DISPATCHED
         and step.cleanup == Cleanup.COMPLETE
         and not progress.requested_input_possible
@@ -336,6 +386,13 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     command, step = cast("UnitCommand", outcome.command), cast("StepResult", outcome.step)
     facts = outcome.resolved.target.facts
     intent = outcome.resolved.bound.spec.intent
+    if facts.platform == "windows" and step.dispatch == Dispatch.NOT_DISPATCHED and interruption(step):
+        return WriteDecision(
+            "stop", action=interruption(step), error=failure(
+                step.error_code or "input_unavailable", facts.target_label, step.detail,
+                progress.dispatched, progress.preparation,
+            ),
+        )
     if command.primitive.click is not None:
         click = step.click
         if (
@@ -354,7 +411,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             and click.permits_replanning
         )
         if can_replan and step.retry_reason == "preconditionChanged":
-            if route_key(command) not in progress.history.refreshed_click_routes:
+            if route_key(command) not in progress.history.refreshed_routes:
                 return WriteDecision("reinspect", action="precondition_changed")
             if click.continuation.kind == "reselectWithinScope":
                 # The sampled precondition was unstable in this mode. A different
@@ -363,7 +420,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
         if can_replan and click.continuation.kind == "reselectWithinScope":
             if step.retry_reason == "preparationUnavailable":
                 return WriteDecision("next_route", action="preparation_unavailable")
-            if step.retry_reason == "routeUnavailable":
+            if _route_refusal_permits_recovery(step, progress, facts):
                 return WriteDecision("next_route", action="route_unavailable")
         if step.dispatch != Dispatch.DISPATCHED or step.error_code is not None:
             return WriteDecision(
@@ -381,7 +438,9 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
         # A late transport qualification can discover HID in a previously
         # unknown candidate. Preserve an independent route only when every
         # preparation effect is accounted for and no requested input was possible.
-        if _permission_refusal_permits_reselection(step, progress):
+        if _permission_refusal_permits_reselection(step, progress) or (
+            facts.platform == "windows" and _route_refusal_permits_recovery(step, progress, facts)
+        ):
             return WriteDecision("next_route", action="route_unavailable")
         return WriteDecision(
             "stop",
@@ -393,6 +452,22 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
                 progress.preparation,
             ),
         )
+    # The public request itself is focus(). A directed notification can
+    # have entered the original recipient without proof of the resulting
+    # queue focus. This cannot be repeated as mere preparation for a key.
+    if (
+        command.prepare and intent.kind == "focus" and facts.platform == "windows"
+        and step.dispatch != Dispatch.NOT_DISPATCHED
+    ):
+        if step.dispatch == Dispatch.DISPATCHED and step.error_code is None and step.cleanup == Cleanup.COMPLETE:
+            return WriteDecision("complete", receipt={
+                "target": facts.target_label, "detail": step.detail,
+                "status": "verified" if step.confirmation == Confirmation.CONFIRMED else "dispatched",
+            })
+        return WriteDecision("stop", error=failure(
+            step.error_code or "execution_unknown", facts.target_label, step.detail,
+            progress.dispatched, progress.preparation, minimum_effect="possible",
+        ))
     if command.prepare and (progress.requested_input_possible or _receipt_has_requested_input(step)):
         return WriteDecision(
             "stop",
@@ -426,13 +501,21 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
                     minimum_effect="possible",
                 ),
             )
+        if facts.platform == "windows":
+            if route_key(command) not in progress.history.refreshed_routes:
+                return WriteDecision("reinspect", action="precondition_changed")
+            # A changed precondition is a zero-dispatch, clean receipt. Only
+            # this mechanism has consumed its opportunity to requalify.
+            return WriteDecision("next_route", action="route_unavailable")
         if progress.history.precondition_changes < 1:
             return WriteDecision("reinspect", action="precondition_changed")
     if command.prepare:
         if step.dispatch != Dispatch.NOT_DISPATCHED:
             return WriteDecision("stop", error=ValueError("Preparation unexpectedly dispatched the requested input"))
         if step.error_code is not None:
-            if step.error_code == "input_unavailable" and _route_refusal_permits_recovery(step, progress):
+            if (facts.platform == "windows" or step.error_code == "input_unavailable") and (
+                _route_refusal_permits_recovery(step, progress, facts)
+            ):
                 return WriteDecision("next_route", action="route_unavailable")
             if step.retry_reason == "preparationUnavailable":
                 return WriteDecision("next_route", action="preparation_unavailable")
@@ -449,7 +532,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
             return WriteDecision("complete", receipt=receipt)
         return WriteDecision("reinspect")
     if step.dispatch in (Dispatch.UNKNOWN, Dispatch.PARTIAL) or step.error_code is not None:
-        if _route_refusal_permits_recovery(step, progress):
+        if _route_refusal_permits_recovery(step, progress, facts):
             return WriteDecision("next_route", action="route_unavailable")
         return WriteDecision(
             "stop",

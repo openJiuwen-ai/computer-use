@@ -10,7 +10,7 @@ from computer_use.interaction.write.impact import actual_impact
 from computer_use.session.events import action_completed
 
 
-def merge_return(impact, delta):
+def merge_return(impact, delta, *, separate_cleanup):
     """Enrich the dispatched attempt; selection and earlier attempts are already final."""
     if not impact or not impact.get("attempts"):
         return impact
@@ -37,6 +37,11 @@ def merge_return(impact, delta):
         "clipboard_restoration": actual.get("clipboard_restoration", "unknown"),
         "omitted_effects": omitted,
     }
+    if observed.get("observations"):
+        final["observations"] = (
+            *actual.get("observations", ()),
+            *(item for item in observed["observations"] if item["stage"] == "finish"),
+        )
     desktop = actual.get("desktop_changes") or {}
     later = observed.get("desktop_changes") or {}
     if desktop or later:
@@ -45,13 +50,18 @@ def merge_return(impact, delta):
                       if state in (desktop.get(key, "unknown"), later.get(key, "unknown")))
             for key in dict.fromkeys((*desktop, *later))
         }
-    attempt = {**last, "actual": final, "cleanup": delta.cleanup.value if delta else "unknown"}
+    attempt = {**last, "actual": final}
+    # Windows reports paired input cleanup before the read. Its later
+    # foreground handoff can neither confirm nor undo that receipt.
+    # macOS finishes the click's cleanup in the handoff itself.
+    if not separate_cleanup:
+        attempt["cleanup"] = delta.cleanup.value if delta else "unknown"
     if delta and delta.preparation:
         attempt["preparation"] = (*(last.get("preparation") or ()), *delta.preparation)
     return {**impact, "attempts": (*earlier, attempt)}
 
 
-async def complete_return(owner, outcome, primary):
+async def complete_return(owner, outcome, primary, *, separate_cleanup=False):
     """Always retire unconfirmed cleanup on the owning generation and preserve accepted input."""
     if owner.operation is None:
         return
@@ -72,7 +82,7 @@ async def complete_return(owner, outcome, primary):
         if accepted is not None:
             receipt = dict(accepted)
     original_impact = receipt.get("impact") if receipt is not None else getattr(primary, "impact", None)
-    impact = merge_return(original_impact, delta)
+    impact = merge_return(original_impact, delta, separate_cleanup=separate_cleanup)
     failure = primary
     if fault is not None and failure is None:
         failure = fault if isinstance(fault, asyncio.CancelledError) else ComputerUseError({

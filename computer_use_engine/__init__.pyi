@@ -322,6 +322,11 @@ class ActualInputImpact:
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Additional observations are present on negotiated Windows receipts.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
 
 class InputProgress:
     unit: Literal["utf16", "keyEvent", "command"]
@@ -344,12 +349,14 @@ class InputAttempt:
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
-    mechanism_family: Literal["virtualRuntime", "documentCommand"] | None
+    mechanism_family: Literal["virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus"] | None
     input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 class ActionImpact:
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 class ObservationError:
     code: str

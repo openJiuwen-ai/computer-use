@@ -99,11 +99,19 @@ internal static class WindowsSharedWindow
             value == editor ? "search" : value == neighbor ? "neighbor" :
             value == primary ? "primary" : value == secondary ? "secondary" : value.GetType().Name;
         int rightDown = 0, rightUp = 0, downMask = 0, upMask = 0;
+        int tabDown = 0, tabUp = 0, tabMask = -1, tabReleaseMask = -1;
+        string tabFrom = null;
         int newDown = 0, newUp = 0, redoDown = 0, redoUp = 0;
         string downReceiver = null, upReceiver = null;
         host.AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler((s, e) => {
             if (e.Key == Key.N && e.KeyboardDevice.Modifiers == ModifierKeys.Control) newDown++;
             if (e.Key == Key.Y && e.KeyboardDevice.Modifiers == ModifierKeys.Control) redoDown++;
+            if (e.Key == Key.Tab)
+            {
+                tabDown++;
+                tabFrom = recipient(e.OriginalSource);
+                tabMask = (int)e.KeyboardDevice.Modifiers;
+            }
             if (e.Key != Key.Right) return;
             rightDown++;
             downReceiver = recipient(e.OriginalSource);
@@ -112,6 +120,11 @@ internal static class WindowsSharedWindow
         host.AddHandler(Keyboard.PreviewKeyUpEvent, new KeyEventHandler((s, e) => {
             if (e.Key == Key.N && e.KeyboardDevice.Modifiers == ModifierKeys.Control) newUp++;
             if (e.Key == Key.Y && e.KeyboardDevice.Modifiers == ModifierKeys.Control) redoUp++;
+            if (e.Key == Key.Tab)
+            {
+                tabUp++;
+                tabReleaseMask = (int)e.KeyboardDevice.Modifiers;
+            }
             if (e.Key != Key.Right) return;
             rightUp++;
             upReceiver = recipient(e.OriginalSource);
@@ -176,6 +189,7 @@ internal static class WindowsSharedWindow
                 selection = new[] { editor.SelectionStart, editor.SelectionLength }, editor.CanUndo, editor.CanRedo, redoEnabled = redo.IsEnabled,
                 neighborSelection = new[] { neighbor.SelectionStart, neighbor.SelectionLength },
                 recipient = recipient(Keyboard.FocusedElement), rightDown, rightUp, downMask, upMask,
+                tabDown, tabUp, tabMask, tabReleaseMask, tabFrom,
                 downReceiver, upReceiver, newDown, newUp, redoDown, redoUp, horizontal,
                 siblingText = other.Text, inner = view.VerticalOffset, outer = outer.VerticalOffset,
                 searchFocus = editor.IsFocused, keyboardFocus = editor.IsKeyboardFocused

@@ -46,7 +46,29 @@ def failure_effect_lines(failure: Mapping[str, Any]) -> list[str]:
                 lines.append("Requested input was not dispatched.")
                 effect += " (preparation or cleanup)"
     lines.append(f"Effect: {effect}")
+    decisions = (impact or {}).get("decisions")
+    if decisions:
+        final = decisions[-1]
+        lines.append(f"Stopped at {final['stage']} ({final['address']}, {final['reason']}).")
+        if final.get("address_issue"):
+            lines.append(f"Original address unavailable ({final['address_issue']}).")
+        if final.get("selection_issue") == "ancestorWindow":
+            lines.append("The element shares its ancestor's window and has no separate Edit address.")
+        if final.get("remaining"):
+            lines.append("Unresolved mechanisms: " + ", ".join(final["remaining"]) + ".")
+        if not attempts and effect == "none" and receipt is None and final.get("dispatch") == "notDispatched":
+            lines.append("Requested input was not dispatched.")
     for attempt in attempts:
+        for counts in (attempt.get("actual") or {}).get("system_input", ()):
+            detail = (
+                f"SendInput {counts['stage']} accepted {counts['accepted']}/{counts['offered']} events"
+                f" ({counts['returned']}/{counts['entered']} calls returned)."
+            )
+            if counts["uncertain"]:
+                detail += " Additional input is unknown."
+            if counts["last_error"] is not None:
+                detail += f" Windows error {counts['last_error']}."
+            lines.append(detail)
         progress = attempt.get("input_progress")
         if progress is not None:
             detail = (

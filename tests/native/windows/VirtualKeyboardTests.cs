@@ -9,7 +9,7 @@ namespace ComputerUse.Windows
 {
     internal sealed class VirtualKeyboardTests : INativeKeyboardProvider, INativeWindowKeyboardProvider,
                                                  INativeWindowKeyboardReceiver, INativeVirtualKeyboardProvider,
-                                                 INativeWindowActivation
+                                                 INativeWindowActivation, INativeAddressedFocus
     {
         readonly Dictionary<string, object> target = Wire.Obj("session", "s", "instance", "app", "rootWindow", "root",
                                                                "node", null, "surface", "window", "capture", null);
@@ -35,6 +35,9 @@ namespace ComputerUse.Windows
             new VirtualKeyboardTests().BackgroundFocus();
             new VirtualKeyboardTests { providerEnabled = false }.BackgroundFocus();
             new VirtualKeyboardTests { providerEnabled = null }.BackgroundFocus();
+            new VirtualKeyboardTests { failFocusProbe = true }.BackgroundFocus();
+            new VirtualKeyboardTests().AddressedFocus(false);
+            new VirtualKeyboardTests().AddressedFocus(true);
             new VirtualKeyboardTests().Exercise(false);
             new VirtualKeyboardTests().Exercise(true);
             new VirtualKeyboardTests { mismatch = true }.Exercise(false);
@@ -78,7 +81,32 @@ namespace ComputerUse.Windows
                   Equals(progress["moreMayHaveRun"], lost) && Wire.Array(progress["held"]).Length == (held ? 1 : 0));
         }
 
-        bool focusOnly;
+        bool focusOnly, failFocusProbe;
+        int focusNotifications;
+
+        public NativeFocusCall ResolveFocus(Dictionary<string, object> t, string[] w, Request r)
+        {
+            Check(Equals(t["node"], "child") && w.Length == 0);
+            return new NativeFocusCall { Mechanism = "WM_SETFOCUS", Send = () => {
+                focusNotifications++;
+                if (fail) throw new Failure("execution_unknown", "no reply");
+            } };
+        }
+
+        void AddressedFocus(bool loseReply)
+        {
+            fail = loseReply;
+            target["node"] = "child";
+            request.MinimumInput = true;
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "focus", "parameters", Wire.Obj()),
+                                             virtualInput: true) { DispatchEvidence = true };
+            var offer = Wire.Object(Inspect(op).Single());
+            Check(Equals(offer["mechanismFamily"], "localFocus"));
+            var result = Execute(op, offer, true);
+            Check(focusNotifications == 1 && op.Dispatched && !active && result["retryReason"] == null &&
+                Equals(result["dispatch"], loseReply ? "unknown" : "dispatched") &&
+                Equals(result["confirmation"], "unavailable"));
+        }
         bool? providerEnabled = true;
         int releases;
 
@@ -179,12 +207,14 @@ namespace ComputerUse.Windows
             fail = loseReply;
             var setup = Execute(op, first, true);
             Check(restores == 1 && request.Effect && !request.Dispatched && events.Count == 0 &&
-                  Equals(setup["dispatch"], "notDispatched") && setup["retryReason"] == null);
+                  Equals(setup["dispatch"], "notDispatched") &&
+                  Equals(setup["retryReason"], mismatch ? "preparationUnavailable" : null));
             var effect = Wire.Object(Wire.Array(Wire.Object(setup["impact"])["effects"]).Single());
             Check(Equals(effect["state"], fail ? "possible" : "invoked"));
             if (fail || mismatch)
             {
-                Check(op.InputTerminated && Equals(setup["errorCode"], fail ? "execution_unknown" : "input_unavailable"));
+                Check(!op.InputRevoked && Equals(setup["errorCode"], fail ? "execution_unknown" : "input_unavailable"));
+                Check(!op.Dispatched);
                 return;
             }
             Check(!op.InputTerminated);
@@ -253,6 +283,7 @@ namespace ComputerUse.Windows
         public NativeKeyboardState Read(Dictionary<string, object> t, string[] w, Request r, bool text = false)
         {
             Check(focusOnly);
+            if (failFocusProbe) throw new Failure("observation_incomplete", "unavailable UIA focus information");
             return new NativeKeyboardState { Enabled = providerEnabled, Focusable = true, LocalFocus = active };
         }
         public void RequireFullSelection(Request r) { throw new NotSupportedException(); }

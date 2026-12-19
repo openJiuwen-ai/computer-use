@@ -370,6 +370,26 @@ def test_replace_with_a_ready_value_requires_local_evidence_to_prefer_keyboard(t
     assert choice.primitive.id == expected
 
 
+@pytest.mark.parametrize("equivalence", ["elementClick", "fallbackOnly"])
+def test_windows_button_keeps_equivalent_patterns_in_provider_order(equivalence):
+    from computer_use.native.contracts import HostPolicy
+
+    facts = button()
+    actions = tuple(
+        replace(facts.primitives[0], id=method, action=method,
+                click=ClickOffer("windows.uia." + method, "semantic", "object_action", "ready",
+                                 equivalence=equivalence))
+        for method in ("LegacyIAccessible.DoDefaultAction", "Invoke.Invoke")
+    )
+    facts = replace(facts, platform="windows", native_role="ControlType.Button", action_intent_offers=True,
+                    primitives=actions)
+    history, policy, intent = Attempts(), HostPolicy(), Intent("click", {})
+    choice = choose(facts, intent, policy, history)
+    assert choice.primitive == actions[0]
+    history.unavailable.add(route_key(choice))
+    assert choose(facts, intent, policy, history).primitive == actions[1]
+
+
 @pytest.mark.parametrize("modern", [False, True])
 @pytest.mark.parametrize("equivalence", ["elementClick", "fallbackOnly"])
 def test_windows_click_keeps_legacy_physical_requirements_local_to_the_offer(modern, equivalence):
@@ -390,9 +410,6 @@ def test_windows_click_keeps_legacy_physical_requirements_local_to_the_offer(mod
     intent = Intent("click", {})
     for allowed in (False, True):
         policy = HostPolicy(allow_global_input=allowed)
-        if modern:
-            assert choose(facts, intent, policy, Attempts()).primitive == action
-        else:
-            with pytest.raises(ComputerUseError) as caught:
-                choose(facts, intent, policy, Attempts())
-            assert caught.value.code == "input_unavailable"
+        # Even a legacy desktop offer cannot veto an independent Win32
+        # object action on the exact same binding.
+        assert choose(facts, intent, policy, Attempts()).primitive == action

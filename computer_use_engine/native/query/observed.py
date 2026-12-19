@@ -45,7 +45,7 @@ def lookup_fields(platform):
     properties = PROPERTIES[platform]
     fields = (*TargetQuery.fields_for_path, "windowContentScope")
     if platform == "windows":
-        fields += ("roleDescription",)
+        fields += ("roleDescription", "acceleratorKey")
     return frozenset(properties[key] for key in fields if key in properties)
 
 

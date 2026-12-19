@@ -67,13 +67,43 @@ def test_writable_document_group_keeps_its_keyboard_binding(extra, direct):
     assert caps["replaceText"] != "available"
 
 
-def port_for(*, platform="windows", capability=True, echo=True):
+def test_disabled_hint_leaves_directed_input_unknown_and_keeps_the_native_fact():
+    node = {
+        "values": {"ControlType": "ControlType.Button", "IsEnabled": False},
+        "fieldStatus": {},
+        "actions": {"state": "partial", "items": [{"name": "Invoke.Invoke"}] * 2},
+    }
+    features = ("nativeActionIntents", "nativeDirectedFallbackV1")
+    assert set(control_capabilities("windows", node, features).values()) == {"unknown"}
+    assert node["values"]["IsEnabled"] is False
+    assert control_capabilities("windows", node, features, scope_kind="applicationContent")["click"] == "unavailable"
+    node["values"]["IsEnabled"] = True
+    assert control_capabilities("windows", node, features)["click"] == "available"
+
+
+@pytest.mark.parametrize("field", ["Value.IsReadOnly", "Text.IsReadOnly"])
+def test_readonly_hint_limits_native_editing_but_does_not_hide_directed_typing(field):
+    node = {
+        "values": {"ControlType": "ControlType.Edit", field: True},
+        "fieldStatus": {},
+        "actions": {"state": "complete", "items": []},
+    }
+    features = ("nativeTextInput", "nativeVirtualInputV1")
+    assert control_capabilities("windows", node, features)["typeText"] == "unavailable"
+    caps = control_capabilities("windows", node, (*features, "nativeDirectedFallbackV1"))
+    assert caps["typeText"] == caps["replaceText"] == "unknown"
+    assert node["values"][field] is True
+
+
+def port_for(*, platform="windows", capability=True, echo=True, dispatch_echo=True):
     async def request(method, parameters, options):
         assert method == "begin"
         decode_begin(parameters)
         reply = {"operation": "op", "target": parameters["target"], "remainingMs": 1000}
         if ("virtualInput" in parameters) == echo:
             reply["virtualInput"] = "v1"
+        if "dispatchEvidence" in parameters and dispatch_echo:
+            reply["dispatchEvidence"] = parameters["dispatchEvidence"]
         return decode_execution_result(method, reply)
 
     return ConnectionPort(
@@ -86,6 +116,138 @@ def port_for(*, platform="windows", capability=True, echo=True):
         ),
         HostPolicy(),
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("platform,advertise,echo", [
+    ("windows", True, True), ("windows", True, False), ("windows", False, True), ("macos", True, True),
+])
+async def test_dispatch_evidence_is_negotiated_only_on_windows(platform, advertise, echo):
+    port = port_for(platform=platform, dispatch_echo=echo)
+    if advertise:
+        port.connection.capabilities.add("nativeDispatchEvidenceV1")
+    if not echo:
+        with pytest.raises(ValueError, match="dispatch evidence"):
+            await port.begin(Intent("key", {"key": "Tab"}), APP, 1000)
+        assert port.calls.retired
+        return
+    await port.begin(Intent("key", {"key": "Tab"}), APP, 1000)
+    request = port.connection.request.await_args.args[1]
+    assert request.get("dispatchEvidence") == ("v1" if platform == "windows" and advertise else None)
+
+
+def test_global_system_input_keeps_failed_prefix_and_cleanup_separate():
+    from computer_use.interaction.global_input import primitive_impact
+
+    wire = reply()
+    del wire["inputProgress"]
+    wire["target"] = {"session": "test", "global": True}
+    wire["impact"] = {
+        "coverage": "partial",
+        "effects": [],
+        "foregroundChanged": "unknown",
+        "clipboardRestoration": "notUsed",
+        "systemInput": [
+            {
+                "stage": "input",
+                "entered": 2,
+                "returned": 1,
+                "offered": 8,
+                "accepted": 4,
+                "uncertain": True,
+                "lastError": None,
+            },
+            {
+                "stage": "cleanup",
+                "entered": 1,
+                "returned": 1,
+                "offered": 1,
+                "accepted": 0,
+                "uncertain": False,
+                "lastError": 5,
+            },
+        ],
+    }
+    result = decode_step_result(decode_execution_result("execute", wire), platform="windows")
+    port = SimpleNamespace(policy=HostPolicy(), platform="windows")
+    evidence = primitive_impact(port, Intent("key", global_input=True), result, entered=True)
+    decision, = evidence["decisions"]
+    assert decision["address"] == "desktop" and decision["route"] == "global_input"
+    assert decision["dispatch"] == result.dispatch.value and decision["cleanup"] == result.cleanup.value
+    main, release = evidence["attempts"][0]["actual"]["system_input"]
+    assert main["accepted"] == 4 and main["uncertain"] and not main["last_error"]
+    assert release["accepted"] == 0 and release["last_error"] == 5
+    error = ComputerUseError(
+        {"code": "execution_unknown", "target": "desktop", "detail": "lost response", "effect": "partial"}
+    )
+    error.impact = evidence
+    for text in (str(error), failure_text(error)):
+        assert "SendInput" in text and "4/8" in text and "0/1" in text and "Windows error 5" in text
+        assert "unknown" in text.lower()
+    wire["impact"]["systemInput"][0]["returned"] = 3
+    with pytest.raises(ValueError):
+        decode_step_result(decode_execution_result("execute", wire), platform="windows")
+
+
+@pytest.mark.parametrize("entered", [True, False])
+def test_held_drag_decisions_preserve_authority_and_zero_submission(entered):
+    from computer_use.interaction.global_input import primitive_impact
+
+    port = SimpleNamespace(platform="windows", policy=HostPolicy())
+    error = ComputerUseError({"code": "input_unavailable", "target": "window", "detail": "no point", "effect": "none"})
+    step = StepResult(APP, Dispatch.NOT_DISPATCHED, "no point", error_code=error.code) if entered else None
+    impact = primitive_impact(port, Intent("drag_begin"), step, error, entered=entered)
+    assert len(impact["attempts"]) == int(entered)
+    decision, = impact["decisions"]
+    assert decision["stage"] == ("execution" if entered else "binding")
+    assert decision["route"] == "app_drag" and decision["address"] == "window"
+    assert decision["dispatch"] == "notDispatched" and decision["error"] == error.code
+
+
+def test_clipboard_progress_is_independent_of_consumption_and_never_contains_payload():
+    from computer_use.interaction.write.impact import actual_impact
+
+    wire = reply()
+    wire["impact"] = {
+        "coverage": "partial", "effects": [], "foregroundChanged": "no", "clipboardRestoration": "ownershipLost",
+        "clipboardProgress": [
+            {"phase": "publish", "status": "published", "timeMs": 6.5, "sequence": 241},
+            {"phase": "reader", "status": "unknown", "timeMs": 156, "sequence": 241},
+            {"phase": "consumer", "status": "unknown", "timeMs": 186, "sequence": None},
+            {"phase": "restore", "status": "ownershipLost", "timeMs": 211, "sequence": 245},
+        ],
+    }
+    result = decode_step_result(decode_execution_result("execute", wire), platform="windows")
+    impact = actual_impact(result.impact)
+    phases = impact["clipboard_progress"]
+    assert [p["phase"] for p in phases] == ["publish", "reader", "consumer", "restore"]
+    assert phases[0]["time_ms"] == 6.5 and phases[2]["sequence"] is None
+    assert phases[-1]["status"] == impact["clipboard_restoration"] == "ownershipLost"
+    wire["impact"]["clipboardProgress"][0]["text"] = "payload"
+    with pytest.raises(ValueError):
+        decode_execution_result("execute", wire)
+
+
+def test_revocation_evidence_preserves_order_and_skips_unavailable_values():
+    from computer_use.interaction.write.impact import actual_impact
+
+    wire = reply()
+    sample = {
+        "stage": "start", "timeMs": 0.125, "foreground": "unknown", "activations": None, "focusKnown": False,
+        "source": "desktop", "activityKnown": False,
+    }
+    wire["impact"] = {
+        "coverage": "partial", "effects": [], "foregroundChanged": "yes", "clipboardRestoration": "notUsed",
+        "observations": [sample, {**sample, "stage": "after", "timeMs": 1, "foreground": "target", "activations": 3}],
+        "revocationReason": "pointerDownOnTarget",
+    }
+    step = decode_step_result(decode_execution_result("execute", wire), platform="windows")
+    actual = actual_impact(step.impact)
+    assert actual["revocation_reason"] == "pointerDownOnTarget"
+    first, last = actual["observations"]
+    assert first["activations"] is None and first["focus_known"] is False
+    assert first["time_ms"] < last["time_ms"] and last["foreground"] == "target"
+    assert step.input_progress.accepted_at_least == 1
 
 
 @pytest.mark.anyio
@@ -157,14 +319,15 @@ def test_never_attach_virtual_input_to_global_or_read():
         )
 
 
-def test_native_editor_proof_identifies_only_the_original_control():
+@pytest.mark.parametrize("source", ["nativeEditor", "nativeWindow"])
+def test_native_editor_proof_identifies_only_the_original_control(source):
     payload = input_context(encode_target(ELEMENT), 1)
     payload.update(nativeRole="Pane", primitives=[])
-    proof = {"state": "confirmed", "ancestors": [], "source": "nativeEditor", "node": ELEMENT.node}
+    proof = {"state": "confirmed", "ancestors": [], "source": source, "node": ELEMENT.node}
     payload["input"]["currentReceiver"] = proof
     result = decode_execution_result("inspect", payload)
     current = decode_context(result["input"]).current_receiver
-    assert current.source == "nativeEditor" and current.node == ELEMENT.node
+    assert current.source == source and current.node == ELEMENT.node
     assert result["nativeRole"] == "Pane" and not result["primitives"]
     for invalid in (
         {"state": "absent", "node": None},

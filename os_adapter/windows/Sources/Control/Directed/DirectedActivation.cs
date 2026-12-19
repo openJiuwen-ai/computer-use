@@ -17,6 +17,7 @@ namespace ComputerUse.Windows
         readonly uint thread;
         readonly bool menu;
         bool prepared;
+        internal string MenuFocus { get; private set; }
 
         internal DirectedActivation(Window root, uint thread, bool menu = false)
         {
@@ -27,16 +28,18 @@ namespace ComputerUse.Windows
 
         // A locally active window can still be completely behind the user's
         // foreground. Do not borrow its queue during capture or a menu loop.
-        static bool BackgroundQueue(IntPtr handle, uint thread, out Native.GUI q)
+        static bool PreparationQueue(IntPtr handle, uint thread, out Native.GUI q, bool menu = false)
         {
             q = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
             uint pid;
             var front = Native.GetForegroundWindow();
-            return thread != 0 && front != IntPtr.Zero && front != handle &&
-                   Native.GetWindowThreadProcessId(front, out pid) != thread &&
-                   Native.GenerationTrackingAvailable && Native.IsWindowEnabled(handle) && Native.IsWindowVisible(handle) &&
-                   Native.GetGUIThreadInfo(thread, ref q) && q.MenuOwner == IntPtr.Zero &&
-                   q.MoveSize == IntPtr.Zero && q.Capture == IntPtr.Zero && q.Active != front;
+            if (thread == 0 || front == IntPtr.Zero || !Native.IsWindowEnabled(handle) || !Native.IsWindowVisible(handle) ||
+                !Native.GetGUIThreadInfo(thread, ref q) || q.MenuOwner != IntPtr.Zero ||
+                q.MoveSize != IntPtr.Zero || q.Capture != IntPtr.Zero) return false;
+            // The requested frame can already be the foreground. Address
+            // its own HMENU directly without borrowing any input queue.
+            if (front == handle) return menu && q.Active == handle;
+            return Native.GetWindowThreadProcessId(front, out pid) != thread && q.Active != front;
         }
 
         // Another frame of this application may own the same background
@@ -60,7 +63,7 @@ namespace ComputerUse.Windows
         {
             uint pid;
             uint thread = Native.GetWindowThreadProcessId(handle, out pid);
-            if (!BackgroundQueue(handle, thread, out q)) return false;
+            if (!PreparationQueue(handle, thread, out q)) return false;
             if (q.Active != IntPtr.Zero && q.Active != handle)
                 return SiblingOwnsFocus(q, thread, pid) &&
                        (!requireNoCaret || q.Caret == IntPtr.Zero || Native.Inside(q.Active, q.Caret));
@@ -71,7 +74,7 @@ namespace ComputerUse.Windows
         {
             uint pid;
             uint thread = Native.GetWindowThreadProcessId(root.Handle, out pid);
-            if (!BackgroundQueue(root.Handle, thread, out q) || pid != root.Pid ||
+            if (!PreparationQueue(root.Handle, thread, out q, menu) || pid != root.Pid ||
                 expectedThread != 0 && thread != expectedThread || Native.IsIconic(root.Handle))
                 return false;
             if (q.Active != IntPtr.Zero && q.Active != root.Handle)
@@ -145,8 +148,22 @@ namespace ComputerUse.Windows
                 throw new Failure("input_unavailable", "the background queue is no longer available");
             prepared = true;
             bool repositioned = false;
-            if (q.Active != root.Handle || q.Focus == IntPtr.Zero)
+            if (q.Active != root.Handle || q.Focus == IntPtr.Zero && (!menu || Native.GetForegroundWindow() != root.Handle))
                 repositioned = Notify(root, q.Active, timeout, entering, validate);
+            // Some native frames leave their child editor unselected after
+            // WM_ACTIVATE. A local focus notification lets the application
+            // choose it. Never displace a live receiver or require a reply
+            // before addressing the independent menu command.
+            if (menu && NeedsFocus(root.Handle, true, out q) && q.Focus == IntPtr.Zero &&
+                q.Active == IntPtr.Zero && q.Caret == IntPtr.Zero)
+            {
+                root.Validate();
+                entering();
+                UIntPtr ignored;
+                MenuFocus = Native.SendMessageTimeoutRaw(root.Handle, 7, IntPtr.Zero, IntPtr.Zero, 1 | 2 | 32,
+                    (uint)Math.Max(1, Math.Min(100, timeout)), out ignored) == IntPtr.Zero ? "possible" : "invoked";
+                validate();
+            }
             Check();
             return repositioned;
         }
@@ -156,7 +173,8 @@ namespace ComputerUse.Windows
             root.Validate();
             Native.GUI q;
             if (!prepared || !Available(root, thread, menu, out q) ||
-                q.Active != root.Handle || q.Focus == IntPtr.Zero)
+                (menu ? q.Active != IntPtr.Zero && q.Active != root.Handle :
+                        q.Active != root.Handle || q.Focus == IntPtr.Zero))
                 throw new Failure("input_unavailable", "the original window did not retain local keyboard focus");
         }
     }

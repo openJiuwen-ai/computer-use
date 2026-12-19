@@ -96,7 +96,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     primary = error
                     raise
                 finally:
-                    await complete_return(owner, outcome, primary)
+                    # Retain the original contract even if the read retired the session.
+                    await complete_return(owner, outcome, primary, separate_cleanup=windows)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
         session_identity = self.controller.transport.session_identity

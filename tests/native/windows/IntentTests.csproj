@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(NativeSources)/Objects/NativeObservationScope.cs" />
+    <Compile Include="$(NativeSources)/Windowing/NativeProcessLifetime.cs" />
     <Compile Include="$(NativeSources)/Control/NativeGlobalPointer.cs" />
     <Compile Include="$(NativeSources)/Control/NativeWindowPoint.cs;$(NativeSources)/Control/NativeWindowWheel.cs;$(NativeSources)/Control/NativeWindowDrag.cs" />
     <Compile Include="$(NativeSources)/Control/Keyboard/NativeWindowKeyboard.cs" />

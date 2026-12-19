@@ -163,7 +163,7 @@ class AttemptView:
     click_refresh: ClickRefresh | None = None
     failed_steps: Mapping[RouteKey, int] = field(default_factory=dict)
     preparation_pairs: frozenset[ReceiverPair] = frozenset()
-    refreshed_click_routes: frozenset[RouteKey] = frozenset()
+    refreshed_routes: frozenset[RouteKey] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "failed_steps", MappingProxyType(dict(self.failed_steps)))
@@ -182,6 +182,7 @@ class ResolutionInput:
     bound: BoundWrite
     history: AttemptView
     memory: ResolutionMemory
+    minimum: bool = False
 
 
 @dataclass(frozen=True)

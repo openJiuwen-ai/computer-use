@@ -9,7 +9,8 @@ namespace ComputerUse.Windows
     // only the persistent input pair, never operation journals or observations.
     internal interface INativeHeldDrag
     {
-        bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request);
+        bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request,
+                   Dictionary<string, object> target = null);
         object Execute(string kind, Dictionary<string, object> parameters,
                        Dictionary<string, object> target, Request request);
         object State(Dictionary<string, object> parameters, Request request);
@@ -53,6 +54,13 @@ namespace ComputerUse.Windows
     }
     internal sealed class NativeAppDragPosition
     {
+        internal static int Translate(int coordinate, int from, int to)
+        {
+            long projected = (long)coordinate + to - from;
+            if (projected < Int32.MinValue || projected > Int32.MaxValue)
+                throw new Failure("snapshot_expired", "translated point exceeds native coordinates");
+            return (int)projected;
+        }
         NativePointerPoint screen;
         int rootX, rootY;
         // Conservative cleanup can precede the first prepared DOWN message.
@@ -60,7 +68,7 @@ namespace ComputerUse.Windows
         { rootX = x; rootY = y; screen = initial; }
         internal NativePointerPoint Resume(int x, int y)
         {
-            screen = new NativePointerPoint(screen.X + x - rootX, screen.Y + y - rootY);
+            screen = new NativePointerPoint(Translate(screen.X, rootX, x), Translate(screen.Y, rootY, y));
             rootX = x; rootY = y;
             return screen;
         }

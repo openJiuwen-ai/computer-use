@@ -5,17 +5,59 @@
 import asyncio
 import os
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from computer_use import ComputerUseError, windows_guard
+from computer_use import windows_guard
 from computer_use.native import connection
 from computer_use_mcp.windows_input import GuardClient, WorkerGuards
 
 KEY = "COMPUTER_USE_WINDOWS_INPUT_GUARD"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("already_exited", [True, False])
+async def test_missing_windows_exit_notification_retires_only_the_original_child(monkeypatch, already_exited):
+    # POWER, CPython 3.11.15: all three pipes at EOF and the actual handle
+    # signalled exit 0, but Process.wait() and returncode remained pending.
+    monkeypatch.setattr(connection, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(connection, "driverTerminationGraceMs", 10)
+    monkeypatch.setattr(connection.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(connection, "startup_provenance", lambda command: {})
+    child = Mock(returncode=None, pid=1337, wait=asyncio.Event().wait)
+    process = child
+    process.poll.side_effect = lambda: 0 if already_exited or child.kill.called else None
+    child.stdout.read = child.stderr.read = asyncio.Event().wait
+    driver = connection.Connection(lambda: None, {"command": __file__})
+    monkeypatch.setattr(connection, "start_windows_driver", AsyncMock(return_value=child))
+    monkeypatch.setattr(
+        connection.asyncio, "create_subprocess_exec",
+        AsyncMock(side_effect=AssertionError("the IOCP process watcher can strand event loop shutdown")),
+    )
+    released = []
+
+    def track(child, *args):
+        task = driver._track(driver._watch(child))
+        task.add_done_callback(lambda _: released.append(process.poll()))
+        return task
+
+    monkeypatch.setattr(driver, "_track_child", track)
+    await driver._connect()
+    driver.close()
+    try:
+        await asyncio.wait_for(driver.wait_closed(), 0.5)
+        assert released == [0]
+        assert child.kill.call_count == int(not already_exited)
+        child.close_pipes.assert_called_once()
+        assert not driver._readers
+    finally:
+        for task in (*driver._readers, driver._retiring):
+            if task:
+                task.cancel()
 
 
 @pytest.mark.anyio
@@ -70,8 +112,9 @@ async def test_guard_startup_failure_is_local_to_directed_input(monkeypatch):
     client = GuardClient(lambda request: supervisor.handle(request, client.receive))
     env = {}
     with windows_guard._supervised_drivers(client.reserve):
-        await windows_guard._prepare_driver(env)
-    assert env == {KEY: "unavailable"}
+        reservation = await windows_guard._prepare_driver(env)
+    assert env == {KEY: "pending"}
+    reservation()
     await supervisor.close()
 
 
@@ -107,7 +150,7 @@ async def test_supervised_driver_releases_on_exit_or_failed_launch(monkeypatch, 
     monkeypatch.setattr(connection, "startup_provenance", lambda command: {})
     monkeypatch.setattr(connection.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
     spawn = AsyncMock(side_effect=OSError("launch") if fails else None)
-    monkeypatch.setattr(connection.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(connection, "start_windows_driver", spawn)
     driver = connection.Connection(lambda: None)
     exited = asyncio.get_running_loop().create_future()
     monkeypatch.setattr(driver, "_track_child", lambda child, command, origin: exited)
@@ -126,7 +169,8 @@ async def test_supervised_driver_releases_on_exit_or_failed_launch(monkeypatch, 
 
 
 @pytest.mark.anyio
-async def test_guard_wait_shares_the_original_native_connection_deadline(monkeypatch):
+@pytest.mark.parametrize("legacy, disconnected", [(False, False), (False, True), (True, False)])
+async def test_slow_guard_allows_reads_and_only_binds_its_own_live_driver(monkeypatch, legacy, disconnected):
     sent = []
     client = GuardClient(sent.append)
     monkeypatch.delenv(KEY, raising=False)
@@ -134,13 +178,81 @@ async def test_guard_wait_shares_the_original_native_connection_deadline(monkeyp
     monkeypatch.setattr(connection, "native_driver", lambda: {"command": __file__})
     monkeypatch.setattr(connection, "startup_provenance", lambda command: {})
     driver = connection.Connection(lambda: None)
-    with (
-        windows_guard._supervised_drivers(client.reserve),
-        pytest.raises(ComputerUseError, match="budget exhausted"),
-    ):
-        await asyncio.wait_for(driver._connect(connection._now() + 20), 0.6)
-    assert driver._child is None and not client.pending
+    monkeypatch.setattr(connection.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    launch = AsyncMock(return_value=Mock())
+    monkeypatch.setattr(connection, "start_windows_driver", launch)
+    exited = asyncio.get_running_loop().create_future()
+    monkeypatch.setattr(driver, "_track_child", lambda child, command, origin: exited)
+    writes = []
+    monkeypatch.setattr(driver, "_write", writes.append)
+    with windows_guard._supervised_drivers(client.reserve):
+        await asyncio.wait_for(driver._connect(connection._now() + 20), 0.3)
+        assert launch.await_args.kwargs["env"][KEY] == "pending"
+    driver._hello = {"session": "original", "capabilities": [] if legacy else ["nativeDeferredInputGuardV1"]}
+    assert (await driver.request(None, {}, {"timeoutMs": 50}))["session"] == "original"
+    if disconnected:
+        driver._child = Mock()
+    endpoint = "37:" + "c" * 32
+    client.receive({"inputGuard": 1, "endpoint": endpoint})
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert writes == ([] if legacy or disconnected else [
+        {"version": driver.protocol_version, "session": "original", "inputGuard": endpoint}
+    ])
+    exited.set_result(None)
+    await asyncio.sleep(0)
     assert sent == [{"reserveInputGuard": 1}, {"releaseInputGuard": 1}]
+    assert not client.pending
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows overlapped pipes and process handles")
+@pytest.mark.anyio
+async def test_windows_close_keeps_exit_wait_and_pipe_reads_independent(monkeypatch):
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=AssertionError("unexpected waiter")))
+    child = await connection.start_windows_driver(
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data); sys.stderr.write('diagnostic')",
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    # Timing out one caller cannot cancel the underlying process handle.
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(child.wait(), 0.01)
+        data = b"driver frame\n" * 50000
+        child.stdin.write(data)
+        child.stdin.close()
+        output, diagnostic, code = await asyncio.wait_for(
+            asyncio.gather(child.stdout.read(), child.stderr.read(), child.wait()), 10,
+        )
+        assert (output, diagnostic, code, child.poll()) == (data, b"diagnostic", 0, 0)
+        assert await child.wait() == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.close_pipes()
+
+
+@pytest.mark.anyio
+async def test_failed_guard_can_retry_before_first_binding_and_only_once():
+    endpoint = "123:" + "a" * 32
+    releases, bound = [], []
+    reserve = AsyncMock(side_effect=[(None, None), (endpoint, lambda: releases.append(1))])
+    with windows_guard._supervised_drivers(reserve):
+        reservation = await windows_guard._prepare_driver({})
+    reservation.bind(bound.append, retry=False)
+    assert reserve.await_count == 1 and not bound
+    for _ in range(3):
+        reservation.bind(bound.append, retry=True)
+        await asyncio.sleep(0)
+    assert reserve.await_count == 2 and bound == [endpoint]
+    reservation()
+    reservation()
+    assert releases == [1]
 
 
 @pytest.mark.anyio

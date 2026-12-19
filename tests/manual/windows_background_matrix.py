@@ -74,6 +74,23 @@ def desktop():
     return [user.GetForegroundWindow(), gui.focus, cursor.x, cursor.y]
 
 
+def input_state(hwnds):
+    """Observe control keys, capture and clipboard activity without reading typed text or clipboard data."""
+    def capture(thread):
+        info = GuiThread(size=ctypes.sizeof(GuiThread))
+        if thread is None or not user.GetGUIThreadInfo(thread, ctypes.byref(info)):
+            return None
+        return info.capture or 0
+
+    keys = (1, 2, 4, 16, 17, 18, 91, 92)
+    return {
+        "foregroundCapture": capture(0),
+        "targetCapture": [capture(user.GetWindowThreadProcessId(wt.HWND(hwnd), None) or None) for hwnd in hwnds],
+        "buttonsAndModifiers": [key for key in keys if user.GetAsyncKeyState(key) & 0x8000],
+        "clipboardSequence": user.GetClipboardSequenceNumber() & 0xFFFFFFFF,
+    }
+
+
 def background_queue(hwnd, expected_thread=None):
     thread = user.GetWindowThreadProcessId(wt.HWND(hwnd), None)
     assert thread and (expected_thread is None or thread == expected_thread)
@@ -177,6 +194,7 @@ class Matrix:
         stop = threading.Event()
         watch = self.folder / "watch-focus"
         watch.touch()
+        changes = self.report["inputState"] = [{"sample": 0, "phase": "before", "state": input_state(hwnds)}]
 
         def type_continuously():
             try:
@@ -188,6 +206,9 @@ class Matrix:
                         raise AssertionError((self.phase, foreground_identity(now[0], hwnds), baseline, now))
                     sample = samples[self.samples % len(samples)]
                     self.samples += 1
+                    state = input_state(hwnds)
+                    if state != changes[-1]["state"]:
+                        changes.append({"sample": self.samples, "phase": self.phase, "state": state})
                     covering = covering_window(sample)
                     if covering != front:
                         hit = foreground_identity(covering, hwnds)
@@ -213,7 +234,11 @@ class Matrix:
             stop.set()
             worker.join(3)
             final = desktop()
-            wait_until(lambda: len(window_text(editor)) >= len(self.sent) or bool(self.errors))
+            changes.append({"sample": self.samples, "phase": "after", "state": input_state(hwnds)})
+            try:
+                wait_until(lambda: len(window_text(editor)) >= len(self.sent) or bool(self.errors))
+            except AssertionError:
+                self.errors.append("foreground readback timed out")
             received = window_text(editor)
             lost = self.folder / "lost-focus"
             focus_loss = len(lost.read_text().splitlines()) if lost.exists() else 0
@@ -235,7 +260,7 @@ class Matrix:
     def call(self, name, operation, verify=None, *, refusal=False, read=False):
         assert not self.errors, self.errors
         self.phase = name
-        entry = {"name": name}
+        entry = {"name": name, "read": read, "expectedRefusal": refusal}
         self.report["cases"].append(entry)
         before = len(self.sent)
         started = time.perf_counter()
@@ -243,6 +268,9 @@ class Matrix:
             result = operation()
         except ComputerUseError as error:
             entry.update(error=error.code, effect=error.effect, reason=error.detail)
+            if getattr(error, "impact", None):
+                for field in ("attempts", "decisions"):
+                    entry[field] = json.loads(json.dumps(error.impact.get(field, ()), default=dict))
             if not refusal or error.code not in ("input_unavailable", "stale_target") or error.effect != "none":
                 raise
             result = None
@@ -262,9 +290,14 @@ class Matrix:
                 status=result.status,
                 observation=result.observation_status,
                 attempts=json.loads(json.dumps(result.impact["attempts"], default=dict)),
+                decisions=json.loads(json.dumps(result.impact.get("decisions", ()), default=dict)),
             )
             assert result.status in ("dispatched", "verified"), entry
-            assert result.impact["global_input_allowed"] and entry["attempts"], entry
+            already_open = (
+                result.status == "verified" and name == "reopen" and entry["decisions"]
+                and entry["decisions"][-1]["reason"] == "alreadyOpen"
+            )
+            assert result.impact["global_input_allowed"] and (entry["attempts"] or already_open), entry
             for attempt in entry["attempts"]:
                 assert attempt["declared_global_input"] != "yes" and not attempt["foreground_requested"], entry
                 actual = attempt["actual"]
@@ -277,8 +310,15 @@ class Matrix:
                 if name in ("forced", "pointer-right", "pointer-drag", "image-wheel", "right", "element-wheel"):
                     drag = name == "pointer-drag"
                     assert attempt["preparation"] == (["dragHandoff"] if drag else []) + ["localMouseEntry"], entry
-                    handoff = [("preparation", "dragHandoff", "invoked")] if drag else []
-                    assert effects == handoff + [
+                    if drag:
+                        # The handoff prompt can time out before the drag. Its visibility is independent
+                        # of the input receipt and the target's press, release and click counters below.
+                        assert effects and effects[0] in (
+                            ("preparation", "dragHandoff", "invoked"),
+                            ("preparation", "dragHandoff", "possible"),
+                        ), entry
+                        effects = effects[1:]
+                    assert effects == [
                         ("preparation", "SetCapture + WM_MOUSEMOVE", "invoked"),
                         ("preparation", "PostThreadMessageW(WM_MOUSEMOVE)", "invoked"),
                         ("input", "SendMessageTimeoutW", "invoked"),
@@ -336,9 +376,30 @@ def wpf(matrix):
                 assert (state["text"], state["neighbor"]) == ("one two", "neighbor")
                 matrix.report["cases"][-1]["after"] = state
             return
-        if matrix.report["quiet"]:
-            with foreground_modifier(matrix, 0x10):
-                matrix.call("inactive-shift-tab-conflict", lambda: app.press_key("Tab"), refusal=True)
+        if matrix.report["scenario"] in ("wpf-tab-app", "wpf-tab-element"):
+            # A valid Tab changes the logical focus. Exercise it on a fresh
+            # window so the original editing scenario can still test its caret.
+            element = matrix.report["scenario"] == "wpf-tab-element"
+            if element:
+                matrix.call(
+                    "prepare", lambda: app.type_text("AX"), lambda: read_json(path, lambda s: s["neighbor"] == "neighborAX")
+                )
+            receiver = app.element("Neighbor field") if element else app
+            with foreground_modifier(matrix, 0x10) if matrix.report["quiet"] else nullcontext():
+                matrix.call("tab", lambda: receiver.press_key("Tab"))
+                state = read_json(path, lambda s: s["tabUp"] == 1)
+                matrix.report["tab"] = state
+                assert state["tabDown"] == 1 and state["tabFrom"] == "neighbor"
+                assert state["tabMask"] == state["tabReleaseMask"] == 0
+                assert state["recipient"] == "Button"
+            # The resulting button may ignore text. App still addresses this
+            # live window, without switching back to the previous field.
+            sent = matrix.call("after-tab", lambda: app.type_text("BY"))
+            assert not any(step["reason"] == "inspectAddress" for step in sent.impact["decisions"])
+            state = read_json(path)
+            assert state["text"] == "one two" and state["neighbor"] == ("neighborAX" if element else "neighbor")
+            matrix.report["state"] = state
+            return
         # Only the original WPF source knows that Neighbor field was last.
         # The SDK must not choose the first edit or leak the first character.
         queue = background_queue(initial["hwnd"])
@@ -373,7 +434,6 @@ def wpf(matrix):
         caret("next-word", app, "ctrl+Right", 10)
         if matrix.report["quiet"]:
             with foreground_modifier(matrix, 0x10):
-                matrix.call("local-shift-tab-conflict", lambda: neighbor.press_key("Tab"), refusal=True)
                 caret("local-shift-arrow", app, "Left", 9)
                 caret("local-shift-home", neighbor, "Home", 0)
                 caret("local-document-end", neighbor, "ctrl+End", 10)
@@ -744,14 +804,136 @@ def transient_windows(report):
         assert report["expired"] and not worker.is_alive()
 
 
+def crowded_catalogue(matrix):
+    """The read response budget of an unrelated app must not hide a later target."""
+    binary = build(
+        matrix.folder, "WindowsNativeMenu", ["System.Windows.Forms", "System.Web.Extensions", "System.Drawing"]
+    )
+    matrix.start(binary, matrix.folder, matrix.title, "win32")
+    path = matrix.folder / "state"
+    initial = read_json(path)
+    ready, done = threading.Event(), threading.Event()
+
+    def fill():
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        api.CreateWindowExW.argtypes = [
+            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wt.HWND, wt.HMENU, wt.HINSTANCE, ctypes.c_void_p,
+        ]
+        api.CreateWindowExW.restype = wt.HWND
+        api.DestroyWindow.argtypes = [wt.HWND]
+        api.GetWindow.argtypes, api.GetWindow.restype = [wt.HWND, wt.UINT], wt.HWND
+        handles = set()
+        try:
+            for _ in range(513):
+                # Tiny non-activating tool windows, off-screen and without taskbar entries.
+                h = api.CreateWindowExW(0x08000080, "STATIC", "CUA catalogue test", 0x90000000, -30000, -30000,
+                                        1, 1, None, None, None, None)
+                assert h
+                handles.add(h)
+            current = initial["hwnd"]
+            seen = set()
+            while current and current not in seen:
+                seen.add(current)
+                current = api.GetWindow(current, 3)
+            matrix.report["precedingWindows"] = len(seen & handles)
+            assert len(seen & handles) == 513
+            ready.set()
+            msg = wt.MSG()
+            while not done.wait(0.005):
+                while api.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    api.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            for h in handles:
+                api.DestroyWindow(h)
+
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(fill)
+        try:
+            assert ready.wait(12)
+            with matrix.cover(initial["hwnd"]):
+                rows = matrix.call("catalogue", lambda: matrix.computer.list_windows(app_name=binary.stem), read=True)
+                matrix.report["matchCount"] = len(rows.windows)
+                row, = [x for x in rows.windows if x.title == matrix.title]
+                app = matrix.computer.app(row.app_id)
+                matrix.call("bound-read", lambda: app.read(window=row.window_ref, view="tree"), read=True)
+                matrix.call("exact-click", app.element("Apply format").click,
+                            lambda: read_json(path, lambda data: data["pressed"] == 1))
+        finally:
+            done.set()
+            worker.result(8)
+
+
+FIRST_RESERVATION = ("win32-slow-owner", "win32-slow-reserve", "win32-owner-unavailable")
+
+
+def delay_first_reservation(code, phase, marker):
+    """Delay only the first idle owner. No key may have been submitted yet."""
+    trigger = 'output.WriteLine(Wire.Json(Wire.Obj("ready", true)));'
+    pause = "Thread.Sleep(4800);"
+    if phase == "win32-slow-reserve":
+        trigger = "active = new DirectedPair(command, beforeButton: BeforeButton);"
+        pause = "Thread.Sleep(4270);"
+    elif phase == "win32-owner-unavailable":
+        pause = '''output.WriteLine(Wire.Json(Wire.Obj("ready", false)));
+                output.Flush();
+                Thread.Sleep(2700);
+                return 0;'''
+    assert code.count(trigger) == 1
+    path = str(marker).replace('"', '""')
+    return code.replace(
+        trigger,
+        f'''if (!System.IO.File.Exists(@"{path}"))
+            {{
+                System.IO.File.WriteAllText(@"{path}", "waiting");
+                {pause}
+            }}
+            {trigger}''',
+    )
+
+
 def win32(matrix):
-    name = "WindowsMenuFlow" if matrix.report["scenario"] == "forms-menu" else "WindowsNativeMenu"
-    binary = build(matrix.folder, name, ["System.Windows.Forms", "System.Web.Extensions", "System.Drawing"])
     scenario = matrix.report["scenario"]
-    process = matrix.start(binary, matrix.folder, matrix.title, *([scenario] if name == "WindowsNativeMenu" else []))
+    name = "WindowsMenuFlow" if scenario in ("forms-menu", "forms-point") else "WindowsNativeMenu"
+    binary = build(matrix.folder, name, ["System.Windows.Forms", "System.Web.Extensions", "System.Drawing"])
+    fixture = "menu-traverse" if scenario in ("menu-disabled", "menu-existing") else scenario
+    parent_command = scenario in ("menu-parent", "menu-parent-key", "menu-back-key")
+    if parent_command:
+        fixture = "menu-parent"
+    process = matrix.start(binary, matrix.folder, matrix.title, fixture)
     path = matrix.folder / "state"
     initial = read_json(path)
     app = matrix.computer.app(binary.stem)
+    if scenario in FIRST_RESERVATION:
+        handle = initial["editor"]
+        user.SendMessageW(handle, 0xB1, 3, 3)
+        with matrix.cover(initial["hwnd"]):
+            try:
+                matrix.call("first-key", lambda: app.element([{"identifier": "301"}]).press_key("5"))
+            finally:
+                matrix.report["editorAfter"] = window_text(handle)
+            assert (matrix.folder / "owner.pending").is_file()
+            assert matrix.report["editorAfter"] == "abc5"
+            attempts = matrix.report["cases"][-1]["attempts"]
+            if scenario == "win32-owner-unavailable":
+                # No input was possible before the negative acknowledgement.
+                assert [a["dispatch"] for a in attempts] == ["notDispatched", "dispatched"], attempts
+            else:
+                # A fallback can type here but miss application accelerators.
+                assert [(a["route"], a["dispatch"]) for a in attempts] == [("key_sequence", "dispatched")], attempts
+            assert all(a["cleanup"] == "complete" for a in attempts), attempts
+        return
+    if scenario == "forms-point":
+        with matrix.cover(initial["hwnd"]):
+            image = matrix.call("image", lambda: app.read(view="image"), read=True).screenshot
+            point = marker(image, (226, 113, 27))
+            matrix.call("button", lambda: app.click(at=point))
+            try:
+                read_json(path, lambda s: s["saves"] == 1)
+            finally:
+                matrix.report["state"] = read_json(path)
+            assert matrix.report["state"]["saves"] == 1
+        return
     if matrix.report["scenario"] == "menu-global":
         return global_menu(matrix, process, app, path, initial["hwnd"])
     if matrix.report["scenario"] == "win32":
@@ -768,6 +950,12 @@ def win32(matrix):
         matrix.report["foregroundSelection"] = selection
         user.SendMessageW(handle, 0xB1, 0, 0)
     with matrix.cover(initial["hwnd"]):
+        if scenario == "menu-first":
+            matrix.call(
+                "first-name", lambda: app.element("File actions").open_menu(),
+                lambda: read_json(path, lambda facts: facts["menuOpen"] and facts["opens"] == 1),
+            )
+            return
         with transient_windows(matrix.report) if scenario == "menu-transient" else nullcontext():
             before = matrix.call("read", lambda: app.read(view="both"), read=True)
         (matrix.folder / "owned-tree").write_text(str(before.text), encoding="utf-8")
@@ -794,31 +982,67 @@ def win32(matrix):
                 "button", app.element("Apply format").click, lambda: read_json(path, lambda s: s["pressed"] == 1)
             )
         else:
+            # A menu opened by a shortcut or another session has no
+            # reservation in this client's directed input owner.
+            opener = app
+            if scenario == "menu-existing":
+                other = matrix.stack.enter_context(Computer())
+                opener = other.app(binary.stem)
+                opener.read(view="tree")
+            file_item = opener.element("File actions")
             matrix.call(
-                "open",
-                app.element("File actions").click if scenario == "menu-traverse" else app.element("File actions").open_menu,
+                "open", file_item.click if scenario == "menu-traverse" else file_item.open_menu,
                 lambda: read_json(path, lambda s: s["menuOpen"] and s["opens"] == 1),
             )
             if name == "WindowsNativeMenu":
                 # The legacy edit supplement has already run in this worker.
                 # The same tree must still contain the active USER popup.
                 assert "Export options" in app.read(view="tree").text
-            matrix.call(
-                "submenu",
-                app.element("Export options").open_menu,
-                lambda: read_json(path, lambda s: s["submenus"] == 1),
-            )
+            if scenario in ("menu-keyboard", "menu-hybrid", "menu-parent-key"):
+                matrix.call(
+                    "expand-by-key", lambda: app.press_key("Right"),
+                    lambda: read_json(path, lambda s: s["menuOpen"] and s["submenus"] == 1),
+                )
+            else:
+                matrix.call(
+                    "submenu",
+                    app.element("Export options").open_menu,
+                    lambda: read_json(path, lambda s: s["submenus"] == 1),
+                )
+            if scenario == "menu-back-key":
+                matrix.call(
+                    "back", lambda: app.press_key("Left"),
+                    lambda: read_json(path, lambda s: s["menuOpen"] and not s["submenuOpen"]),
+                )
+            if scenario == "menu-keyboard":
+                matrix.call(
+                    "select-by-key", lambda: app.press_key("Return"),
+                    lambda: read_json(path, lambda s: not s["menuOpen"] and s["popup"] != 0),
+                )
+                final = matrix.report["state"] = read_json(path)
+                assert final["opens"] == final["submenus"] == 1 and not final["unexpected"] and not final["edits"]
+                assert final["command"] == 503
+                return
             if name == "WindowsMenuFlow":
                 # The MSAA default action toggles this submenu. Reopening
                 # must not collapse it or dispatch an unqualified Invoke.
-                matrix.call("already-open", app.element("Export options").open_menu, refusal=True)
+                reopened = matrix.call("already-open", app.element("Export options").open_menu)
+                assert reopened.status == "verified"
+                assert all(a["dispatch"] == "notDispatched" for a in reopened.impact["attempts"])
                 assert read_json(path)["submenuOpen"]
-            if scenario == "menu-traverse":
-                matrix.call("disabled", app.element("Unavailable copy").click, refusal=True)
-                assert read_json(path)["menuOpen"] and not read_json(path)["unexpected"]
+            if scenario == "menu-disabled":
+                # This is a real selection request. Let the owned menu loop
+                # handle the disabled item. Never issue a WM_COMMAND directly.
+                result = matrix.call("disabled", app.element("Unavailable copy").click)
+                assert result.status == "dispatched"
+                state = read_json(path, lambda s: s["disabledHighlight"] > 0 and not s["menuOpen"])
+                matrix.report["disabled"] = state
+                assert state["opens"] == state["submenus"] == 1
+                assert not state["unexpected"] and not state["popup"] and not state["saves"]
+                return
             # A user can leave a nested popup and select a sibling
             # command of its still-open parent without re-entering File.
-            retained = app.element("Save from parent" if scenario == "menu-parent" else "Save a copy")
+            retained = app.element("Save from parent" if parent_command else "Save a copy")
             matrix.call(
                 "select", retained.click, lambda: read_json(path, lambda s: not s["menuOpen"] and s["popup"] != 0)
             )
@@ -830,10 +1054,14 @@ def win32(matrix):
                 lambda: read_json(path, lambda s: s["saves"] == 1 and s["saved"] == "报告.txt" and not s["popup"]),
             )
             matrix.call("closed-submenu", retained.click, refusal=True)
+            if name == "WindowsMenuFlow":
+                last = matrix.report["cases"][-1]["decisions"][-1]
+                assert last["reason"] == "stale_target" or last.get("address_issue") == "noMenuSurface"
             assert read_json(path)["saves"] == 1 and not read_json(path)["popup"]
             if name == "WindowsNativeMenu":
                 final = read_json(path)
                 assert final["opens"] == final["submenus"] == 1 and not final["unexpected"] and not final["edits"]
+                assert final["command"] == (508 if parent_command else 503)
         matrix.report["state"] = read_json(path)
 
 
@@ -858,12 +1086,14 @@ def qt(matrix):
         covered = app.element("Covered action")
         matrix.call("overlap", lambda: covered.click(ClickOption(button="right")), refusal=True)
         matrix.call("overlap-drag", lambda: app.drag(covered, primary), refusal=True)
+        assert not matrix.report["cases"][-1]["decisions"][-1]["remaining"]
         matrix.call("overlap-held", lambda: app.begin_drag(covered), refusal=True)
         search = app.element("Search field")
         neighbor = app.element("Neighbor field")
         matrix.call("edit", search.click, lambda: read_json(path, lambda s: s["focused"]))
         matrix.call("local-focus", search.focus, lambda: read_json(path, lambda s: s["focused"]))
         matrix.call("wrong-focus", neighbor.focus, refusal=True)
+        assert not matrix.report["cases"][-1]["decisions"][-1]["remaining"]
         matrix.call("text", lambda: app.type_text("test"), lambda: read_json(path, lambda s: s["text"] == "test"))
         matrix.call("neighbor", lambda: neighbor.type_text("wrong"), refusal=True)
         matrix.call(
@@ -986,8 +1216,13 @@ def wpf_handoff(matrix):
     p = wt.POINT(*info["nextButton"])
     app = matrix.computer.app(window_title=matrix.title)
     with matrix.cover(hwnd, info["sibling"]):
-        image = matrix.call("read", lambda: app.read(view="image"), read=True).screenshot
-        held = app.begin_drag(marker(image, (226, 113, 27)), timeout=15)
+        if matrix.report["scenario"] == "wpf-delayed-frame":
+            # Isolate handoff timing from the availability of compositor pixels.
+            start = matrix.call("lookup", lambda: app.element([{"identifier": "cuaPrimary"}]), read=True)
+        else:
+            image = matrix.call("read", lambda: app.read(view="image"), read=True).screenshot
+            start = marker(image, (226, 113, 27))
+        held = app.begin_drag(start, timeout=15)
         read_json(path, lambda state: state["presses"] == 1 and state["captured"])
         tip = locate_window(lambda title: title == "ComputerUse.DragHandoff.v1")
         assert tip and held.status()["state"] == "holding"
@@ -1078,10 +1313,29 @@ def wpf_drag_response(matrix):
 
 def stall_handoff(code, scenario):
     """Only modify the disposable SDK test copy, keeping the target unchanged."""
+    if scenario == "wpf-delayed-frame":
+        # Keep the first frame just outside the old 300 ms cutoff, regardless
+        # of how much time WinForms initialization took on this machine.
+        changes = (
+            ("double showUntil;", "double showUntil, earliestFrame;"),
+            ("thread.Start();", "earliestFrame = NativeDragSession.Uptime + 360; thread.Start();"),
+            (
+                "if (stop.IsSet || NativeDragSession.Uptime",
+                (
+                    "if (!shown) Thread.Sleep((int)Math.Max(0, earliestFrame - NativeDragSession.Uptime));\n"
+                    "                if (stop.IsSet || NativeDragSession.Uptime"
+                ),
+            ),
+        )
+        for original, replacement in changes:
+            assert code.count(original) == 1
+            code = code.replace(original, replacement)
+        return code
     trigger = "using (var surface = new DesktopDecorationWindow"
     if scenario == "wpf-stalled-exit":
-        trigger = "shown = true;\n                            ready.Set();"
-        replacement = trigger + "\n                            Thread.Sleep(4200);"
+        trigger = "ready.Set();"
+        signal = code.index(trigger, code.index("shown = true;")) + len(trigger)
+        return code[:signal] + " Thread.Sleep(4200);" + code[signal:]
     else:
         delay = 760 if scenario == "wpf-slow-entry" else 4200
         replacement = f"Thread.Sleep({delay});\n                " + trigger
@@ -1091,31 +1345,32 @@ def stall_handoff(code, scenario):
 
 def wpf_handoff_deadline(matrix):
     scenario = matrix.report["scenario"]
-    if scenario == "wpf-slow-entry":
-        wpf_handoff(matrix)
-        return
     process = matrix.start(build_wpf(matrix, "WindowsSharedWindow"), matrix.folder, matrix.title)
     path = matrix.folder / "state"
     info = read_json(path)
     hwnd = info["hwnd"]
     app = matrix.computer.app(window_title=matrix.title)
-    after_press = scenario == "wpf-stalled-exit"
+    slow = scenario == "wpf-slow-entry"
     with matrix.cover(hwnd, info["sibling"]):
         image = matrix.call("read", lambda: app.read(view="image"), read=True).screenshot
+        # A delayed notice cannot veto an addressable press. Check the
+        # receiver before release, even if cleanup will time out afterwards.
+        held = app.begin_drag(marker(image, (226, 113, 27)), timeout=15)
+        read_json(path, lambda state: state["presses"] == 1 and state["captured"])
+        assert held.status()["state"] == "holding"
         try:
-            held = app.begin_drag(marker(image, (226, 113, 27)), timeout=15)
-            assert after_press, "A stalled notice must prevent DOWN"
-            read_json(path, lambda state: state["presses"] == 1 and state["captured"])
-            held.release()
+            result = held.release()
         except ComputerUseError as error:
+            assert not slow
             attempt = error.impact["attempts"][-1]
             matrix.report.update(
                 code=error.code, effect=error.effect, dispatch=attempt["dispatch"], cleanup=attempt["cleanup"]
             )
+            assert attempt["cleanup"] in ("failed", "unknown")
+            assert attempt["dispatch"] != "notDispatched"
         else:
-            raise AssertionError("A hung handoff must not report a normal end")
-        # Sample while the test thread would still be blocked. A late window
-        # must not take input after a rejected or interrupted SDK operation.
+            assert slow and result.status == "dispatched"
+        # A late notice must not intercept input once the pair has ended.
         time.sleep(0.35)
         final = read_json(path)
         matrix.report.update(
@@ -1126,9 +1381,7 @@ def wpf_handoff_deadline(matrix):
         )
         assert window_pid(hwnd) == process.pid
         assert not matrix.report["visible"] and not final["captured"]
-        assert final["presses"] == final["releases"] == int(after_press)
-        assert matrix.report["cleanup"] in ("failed", "unknown"), matrix.report
-        assert (matrix.report["dispatch"] == "notDispatched") != after_press
+        assert final["presses"] == final["releases"] == 1 and not final["adjacent"]
 
 
 def browser_values(hwnd, token):
@@ -1747,6 +2000,7 @@ def grid_editor(matrix):
             lambda: read_json(path, lambda s: s["editor"] and s["editValue"] == "old"),
         )
         matrix.call("wrong-cell", lambda: neighbor.type_text("wrong"), refusal=True)
+        assert matrix.report["cases"][-1]["decisions"][-1]["address_issue"] == "sharedReceiver"
         matrix.call(
             "replace",
             lambda: first.type_text("42", replace=True),
@@ -1766,6 +2020,7 @@ def grid_editor(matrix):
             lambda: read_json(path, lambda s: s["row"] == 1 and s["editValue"] == "sibling"),
         )
         matrix.call("old-cell", lambda: first.type_text("wrong"), refusal=True)
+        assert matrix.report["cases"][-1]["decisions"][-1]["address_issue"] == "sharedReceiver"
         matrix.call(
             "new-cell",
             lambda: sibling.type_text("新值", replace=True),
@@ -1820,23 +2075,38 @@ def activation(matrix):
 
 
 SCENARIOS = {
+    "crowded": crowded_catalogue,
     "grid": grid_editor,
     "activation": activation,
     "takeover": activation,
     "search": search_form,
     "forms-menu": win32,
+    "forms-point": win32,
     "win32": win32,
+    "win32-slow-owner": win32,
+    "win32-slow-reserve": win32,
+    "win32-owner-unavailable": win32,
     "menu": win32,
     "menu-global": win32,
     "menu-focus": win32,
     "menu-transient": win32,
     "menu-parent": win32,
     "menu-traverse": win32,
+    "menu-disabled": win32,
+    "menu-existing": win32,
+    "menu-keyboard": win32,
+    "menu-hybrid": win32,
+    "menu-parent-key": win32,
+    "menu-back-key": win32,
+    "menu-first": win32,
     "wpf": wpf,
     "wpf-chords": wpf,
+    "wpf-tab-app": wpf,
+    "wpf-tab-element": wpf,
     "wpf-horizontal": wpf,
     "wpf-return": wpf,
     "wpf-handoff": wpf_handoff,
+    "wpf-delayed-frame": wpf_handoff,
     "wpf-slow-down": wpf_drag_response,
     "wpf-slow-up": wpf_drag_response,
     "wpf-timeout-down": wpf_drag_response,
@@ -1919,6 +2189,28 @@ SCENARIOS = {
 }
 
 
+def client_conversion_fault(source, scenario):
+    """Remove one coordinate provider or both in a private driver copy."""
+    if scenario != "editor-no-window-map":
+        legacy = '[DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr window, ref Native.POINT point);'
+        assert source.count(legacy) == 1
+        source = source.replace(
+            legacy, "static bool ScreenToClient(IntPtr window, ref Native.POINT p) { return false; }"
+        )
+    if scenario != "editor-no-screen-conversion" and "MapWindowPoints" in source:
+        mapping = '[DllImport("user32.dll", SetLastError = true)] static extern int MapWindowPoints('
+        start = source.index(mapping)
+        end = source.index(";", start) + 1
+        source = source[:start] + (
+            "static int MapWindowPoints(IntPtr from, IntPtr to, ref Native.POINT point, uint count) "
+            "{ point.X = 34567; return 0; }"
+        ) + source[end:]
+        source = source.replace(
+            "PointerFrame.Mapped(offset, Marshal.GetLastWin32Error())", "PointerFrame.Mapped(offset, 5)"
+        )
+    return source
+
+
 def main(scenarios=SCENARIOS):
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
@@ -1944,7 +2236,18 @@ def main(scenarios=SCENARIOS):
     report["payload"] = "test42" if args.ascii else "test搜索"
     try:
         with ExitStack() as stack:
-            if scenarios[args.scenario] is wpf_handoff_deadline:
+            if args.scenario in FIRST_RESERVATION:
+                build_copy = probe_driver(
+                    "Runtime/Directed/DirectedInputHost.cs",
+                    lambda code: delay_first_reservation(code, args.scenario, folder / "owner.pending"),
+                )
+                report["testDriverSHA256"] = hashlib.sha256(stack.enter_context(build_copy).read_bytes()).hexdigest()
+            if args.scenario in ("native-menu-no-map", "editor-no-screen-conversion", "editor-no-window-map"):
+                build_copy = probe_driver(
+                    "Control/NativeClientPoint.cs", lambda code: client_conversion_fault(code, args.scenario)
+                )
+                report["testDriverSHA256"] = hashlib.sha256(stack.enter_context(build_copy).read_bytes()).hexdigest()
+            if scenarios[args.scenario] is wpf_handoff_deadline or args.scenario == "wpf-delayed-frame":
                 build_copy = probe_driver(
                     "Control/Directed/DirectedDragHandoff.cs", lambda code: stall_handoff(code, args.scenario)
                 )

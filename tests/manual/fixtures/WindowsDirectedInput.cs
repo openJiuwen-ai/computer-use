@@ -256,7 +256,7 @@ internal sealed class WindowsDirectedInput : Form, IMessageFilter
     bool Surface { get { return mode.StartsWith("surface", StringComparison.Ordinal); } }
     readonly ManualResetEvent consume = new ManualResetEvent(false);
     bool EmptyAtStart { get { return mode == "paste-blocked" || mode == "paste-empty"; } }
-    bool down, switched, observing, notified, earlyFocus;
+    bool down, switched, observing, notified, earlyFocus, alreadyReleased;
     int lost;
 
     static void Reply(object result)
@@ -360,7 +360,7 @@ internal sealed class WindowsDirectedInput : Form, IMessageFilter
                 if (command == "release") ReleaseCapture();
                 if (command == "end") observing = false;
                 var marker = PointToScreen(new Point(100, 80));
-                Reply(new { events, trace, down, earlyFocus, continued, frontAtReturn, buttonAtReturn, claimed, fired, moves,
+                Reply(new { events, trace, down, earlyFocus, alreadyReleased, continued, frontAtReturn, buttonAtReturn, claimed, fired, moves,
                             x = marker.X, y = marker.Y, ctrl = GetKeyState(17) < 0, shift = GetKeyState(16) < 0,
                             alt = GetKeyState(18) < 0, arrow = GetKeyState(39) < 0, length = field == null ? 0 : field.TextLength,
                             selection = mode == "key-modifiers" ? new[] { field.SelectionStart, field.SelectionLength } : null,
@@ -399,9 +399,12 @@ internal sealed class WindowsDirectedInput : Form, IMessageFilter
                 SetFocus(a.Handle);
                 earlyFocus = GetFocus() == a.Handle;
             }
-            if (mode.StartsWith("activation-late-", StringComparison.Ordinal)) Thread.Sleep(30);
+            // Allow the foreground transition and the following F24 input to
+            // be observed separately before this test drops the old capture.
+            if (mode.StartsWith("activation-late-", StringComparison.Ordinal)) Thread.Sleep(80);
             // The empty interval alone cannot tell the sender whether
             // this activation ends the drag or starts a new interaction.
+            alreadyReleased = GetCapture() == IntPtr.Zero;
             down = false;
             ReleaseCapture();
             if (mode == "activation-capture" || mode == "activation-vacant" || mode == "activation-late-vacant")

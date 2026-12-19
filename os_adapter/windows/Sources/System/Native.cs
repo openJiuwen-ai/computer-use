@@ -143,7 +143,13 @@ namespace ComputerUse.Windows
         internal static uint SendInput(uint count, INPUT[] inputs, int size, bool globalInputAllowed)
         {
             NativeGlobalInput.Require(globalInputAllowed);
+            SetLastError(0);
             uint sent = SendInputRaw(count, inputs, size);
+            if (sent != count)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 0) NativeSystemInput.LastError = error;
+            }
             if (sent > 0)
             {
                 Interlocked.Add(ref GlobalEvents, sent);
@@ -194,6 +200,13 @@ namespace ComputerUse.Windows
         internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
         [DllImport("user32.dll")]
         internal static extern IntPtr GetWindowDpiAwarenessContext(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern uint GetDpiForWindow(IntPtr h);
+        internal static int WindowDpi(IntPtr handle)
+        {
+            try { return (int)GetDpiForWindow(handle); }
+            catch (EntryPointNotFoundException) { return 0; }
+        }
         [DllImport("dwmapi.dll")]
         internal static extern int DwmGetWindowAttribute(IntPtr h, uint attr, out int value, int size);
         [DllImport("user32.dll")]
@@ -204,6 +217,16 @@ namespace ComputerUse.Windows
         static readonly Dictionary<IntPtr, long> generations = new Dictionary<IntPtr, long>();
         internal static volatile bool GenerationTrackingAvailable;
         static EventProc destroy;
+        static volatile NativeWindowEvents windowEvents;
+        internal static void RequireWindowEvents(uint pid, long started)
+        {
+            if (GenerationTrackingAvailable) return;
+            var current = windowEvents;
+            if (current == null || !current.Observe(pid, started))
+                throw new Failure("observation_incomplete",
+                    "Cannot retain this window identity. Desktop destroy and create events and the original " +
+                    "process's window event subscription are unavailable. A matching HWND alone is inconclusive.");
+        }
         internal static void InitializeDpiAwareness()
         {
             try
@@ -234,6 +257,12 @@ namespace ComputerUse.Windows
                                         };
                                         var subscription =
                                             SetWinEventHook(0x8001, 0x8001, IntPtr.Zero, destroy, 0, 0, 0);
+                                        // Reuse also requires a new CREATE. IsWindow still detects a
+                                        // closed address even in the absence of DESTROY notifications.
+                                        if (subscription == IntPtr.Zero)
+                                            subscription = SetWinEventHook(0x8000, 0x8000, IntPtr.Zero, destroy, 0, 0, 0);
+                                        if (subscription == IntPtr.Zero)
+                                            windowEvents = new NativeWindowEvents(destroy);
                                         GenerationTrackingAvailable = subscription != IntPtr.Zero;
                                         using (trackWindowKeyboard ? NativeWindowKeyboardFocus.Observe() : null)
                                         using (NativeDesktopEvents.Observe(!trackWindowKeyboard, trackCapture))
@@ -247,6 +276,9 @@ namespace ComputerUse.Windows
                                             finally
                                             {
                                                 GenerationTrackingAvailable = false;
+                                                var scoped = windowEvents;
+                                                windowEvents = null;
+                                                if (scoped != null) scoped.Dispose();
                                                 if (subscription != IntPtr.Zero)
                                                     UnhookWinEvent(subscription);
                                             }

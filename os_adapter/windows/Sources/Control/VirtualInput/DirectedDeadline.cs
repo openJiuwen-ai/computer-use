@@ -14,6 +14,21 @@ namespace ComputerUse.Windows
         internal bool? PointPosted;
         internal DirectedNotSent(string code, string detail) : base(code, detail) { }
 
+        internal static Failure FromOwner(Failure failure, string operation, bool entered, bool pointPosted)
+        {
+            var refused = failure as DirectedNotSent;
+            if (refused == null)
+            {
+                // Only the actual sender knows that it did not cross the
+                // first business input boundary. A missing IPC reply has
+                // no such proof. An UP or MOVE already has a pending DOWN.
+                if (operation != "press" || entered || failure is InputTakenOver) return failure;
+                refused = new DirectedNotSent(failure.Code, failure.Message);
+            }
+            refused.PointPosted = pointPosted;
+            return refused;
+        }
+
         internal static DirectedNotSent FromWire(Dictionary<string, object> reply)
         {
             var error = new DirectedNotSent(Wire.Str(reply, "code"), Wire.Str(reply, "detail"));

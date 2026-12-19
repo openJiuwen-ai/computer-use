@@ -25,12 +25,13 @@ namespace ComputerUse.Windows
             foreach (object raw in capturesCheckpoint)
                 captures.Retain(NativePointerCapture.Restore(raw, session));
             workerCaptures = captures;
-            var pointerProvider = new NativeWindowsPointer(reader.Store, captures, globalInputAllowed, heldDrag.Pair);
+            var objects = new NativeUiaObjects(reader.Store, heldDrag.Pair);
+            var pointerProvider = new NativeWindowsPointer(reader.Store, captures, globalInputAllowed, heldDrag.Pair, objects);
             var pointer = new NativePointer(pointerProvider);
             var clipboard = new NativeWindowsClipboard(heldDrag.Pair);
             var keyboard = new NativeKeyboard(new NativeUiaKeyboard(reader.Store, pair: heldDrag.Pair), clipboard);
             var desktopKeyboard = new NativeKeyboard(new NativeDesktopKeyboard(globalInputAllowed), clipboard);
-            var execution = new NativeExecution(new NativeUiaObjects(reader.Store, heldDrag.Pair), keyboard, pointer,
+            var execution = new NativeExecution(objects, keyboard, pointer,
                                                 new NativeScroll(new NativeUiaScroll(reader.Store)), desktopKeyboard,
                                                 new NativeUiaCurrentReceiver(reader.Store), heldDrag,
                                                 new NativeAppDragEndpoints(reader.Store, pointerProvider));

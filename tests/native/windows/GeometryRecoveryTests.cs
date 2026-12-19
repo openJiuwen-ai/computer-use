@@ -42,6 +42,20 @@ namespace ComputerUse.Windows
             Check(NativeElementHit.SelectPoint(primary, new[] { edge }, query, () => false, true).Point.X == primary.X,
                   "A point search must respect its existing budget.");
             var request = new Request(CancellationToken.None, 5000);
+            int probes = 0;
+            var located = NativePointerProperty.Location(
+                () => { throw new COMException("box", unchecked((int)0x80004005)); },
+                () => { probes++; return primary; }, request);
+            Check(located.X == primary.X && probes == 1,
+                  "A missing bounding box cannot hide the same element's own clickable point.");
+            located = NativePointerProperty.Location(() => edge, () => { probes++; return null; }, request);
+            Check(located.X == edge.X && probes == 1, "A working center does not require extra UIA probes.");
+            try
+            {
+                NativePointerProperty.Location(() => null, () => null, request);
+                Check(false, "Missing geometry must not invent a screen point.");
+            }
+            catch (Failure e) { Check(e.Code == "observation_incomplete", "Keep the original address failure."); }
             object failure = NativePointerProperty.Read(() => { throw new COMException("optional", unchecked((int)0x80004005)); }, request);
             Check(failure == null && NativePointerClickAdmission.RequiresEnabledHit(failure),
                   "A failed optional enabled property needs an independent positive physical hit.");

@@ -23,10 +23,12 @@ namespace ComputerUse.Windows
         {
             readonly NativeReadStore store;
             readonly NativeWindowRecord window;
-            internal Tree(NativeReadStore store, NativeWindowRecord window)
+            readonly bool addressed;
+            internal Tree(NativeReadStore store, NativeWindowRecord window, bool addressed)
             {
                 this.store = store;
                 this.window = window;
+                this.addressed = addressed;
             }
 
             static T Query<T>(Request r, Func<T> query)
@@ -51,7 +53,15 @@ namespace ComputerUse.Windows
 
             public object Focused(Request r)
             {
-                return Query(r, () => UiaElement.FocusedElement);
+                return Query(r, () => {
+                    // UIA's desktop focus normally belongs to the covering
+                    // application. Only walk a recipient of this window.
+                    IntPtr root = window.Native.Handle;
+                    if (!addressed || Native.GetForegroundWindow() == root)
+                        return UiaElement.FocusedElement;
+                    var local = NativeWindowKeyboardFocus.Resolve(root);
+                    return local == IntPtr.Zero ? null : UiaElement.FromHandle(local);
+                });
             }
 
             public object Parent(object element, Request r)
@@ -89,7 +99,7 @@ namespace ComputerUse.Windows
             catch (ElementNotAvailableException) { r.Check(); return IntPtr.Zero; }
         }
 
-        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r, bool local)
+        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r, bool local, bool addressed)
         {
             var window = boundary.Validate(scope, new string[0], r);
             var node = store.Node((string)scope["node"], (string)scope["surface"], r);
@@ -106,7 +116,16 @@ namespace ComputerUse.Windows
                 return new NativeCurrentReceiverEvidence("confirmed", node.Id, source: "nativeEditor",
                                                          editorDocument: document);
             }
-            return CurrentReceiverPath.Read(node.Element, node.Id, new Tree(store, node.Window), r, check);
+            var current = CurrentReceiverPath.Read(node.Element, node.Id, new Tree(store, node.Window, addressed), r, check);
+            if (!addressed || current.State == "confirmed" || current.State == "conflict") return current;
+
+            // Missing focus cannot invalidate the container's *own* receiver.
+            // A shared ancestor HWND alone cannot identify this object.
+            var handle = store.NativeHandle(node.Element, r);
+            if (handle == IntPtr.Zero || !Native.Inside(window.Native.Handle, handle) ||
+                !NativeUiaKeyboard.OwnWindow(node, handle, r)) return current;
+            check();
+            return new NativeCurrentReceiverEvidence("confirmed", node.Id, source: "nativeWindow");
         }
     }
 }

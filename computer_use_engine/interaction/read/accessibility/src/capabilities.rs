@@ -223,6 +223,36 @@ mod tests {
     }
 
     #[test]
+    fn windows_observation_preserves_directed_candidates() {
+        let features = ["nativeActionIntents", "nativeDirectedFallbackV1"].map(str::to_owned);
+        let button = |enabled| row(&format!(r#"{{
+            "node":"f","values":{{"ControlType":"ControlType.Button","IsEnabled":{enabled}}},
+            "fieldStatus":{{}},"actions":{{"state":"partial","items":[{{"name":"Invoke.Invoke"}},{{"name":"Invoke.Invoke"}}]}}
+        }}"#));
+        let disabled = button(false);
+        let status = portable::capabilities("windows", &disabled, &features, None).unwrap();
+        assert_eq!(status.record(), Capabilities::all(Support::Unknown).record());
+        let outside = portable::capabilities("windows", &disabled, &features, Some("applicationContent")).unwrap();
+        assert_eq!(outside.click, Support::Unavailable);
+        let enabled = portable::capabilities("windows", &button(true), &features, None).unwrap();
+        assert_eq!(enabled.click, Support::Available);
+        for field in ["Value.IsReadOnly", "Text.IsReadOnly"] {
+            let editor = row(&format!(r#"{{
+                "node":"e","values":{{"ControlType":"ControlType.Edit","{field}":true}},
+                "fieldStatus":{{}},"actions":{{"state":"complete","items":[]}}
+            }}"#));
+            let features = ["nativeTextInput", "nativeVirtualInputV1"].map(str::to_owned);
+            let legacy = portable::capabilities("windows", &editor, &features, None).unwrap();
+            assert_eq!(legacy.type_text, Support::Unavailable);
+            let mut directed = features.to_vec();
+            directed.push("nativeDirectedFallbackV1".to_owned());
+            let caps = portable::capabilities("windows", &editor, &directed, None).unwrap();
+            assert_eq!(caps.type_text, Support::Unknown);
+            assert_eq!(caps.replace_text, Support::Unknown);
+        }
+    }
+
+    #[test]
     fn windows_group_requires_its_own_writable_range_to_keep_keyboard_input() {
         let features = ["nativeTextInput"].map(str::to_owned);
         for (kind, focus, writable, extra, status, direct) in [

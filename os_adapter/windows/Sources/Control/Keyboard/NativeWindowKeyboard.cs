@@ -24,6 +24,17 @@ namespace ComputerUse.Windows
                   bool queued, Action entering);
     }
 
+    internal interface INativeAddressedKeyboardProvider
+    {
+        INativeWindowKeyboardReceiver Address(Dictionary<string, object> target, string[] within,
+                                              string kind, bool pasteChord, Request request);
+    }
+
+    internal interface INativeWindowUnicodeText
+    {
+        bool AcceptsUnicodeText(Request request);
+    }
+
     // Shared hosts can acknowledge WM_CHAR before processing the edit.
     // The final refresh is observational only, never a reason to retry.
     internal interface INativeWindowTextContinuation
@@ -41,9 +52,15 @@ namespace ComputerUse.Windows
 
     internal interface INativeWindowPasteReceiver
     {
+        bool EditPaste { get; }
         NativeWindowKey PasteKey(Request request);
         string PastePayload(string text, Request request);
         Func<bool> ObservePaste(Request request);
+    }
+
+    internal interface INativeWindowPasteMenu
+    {
+        NativePasteCommand FindPasteCommand(Request request);
     }
 
     internal interface INativeWindowSelectionInsert
@@ -81,8 +98,8 @@ namespace ComputerUse.Windows
     {
         internal ushort Code;
         internal int Data, Modifiers;
-        internal string Characters, Mechanism;
-        internal bool Queued, CharacterOnly, TemporaryPaste;
+        internal string Characters, Mechanism, ModifierDelivery;
+        internal bool Queued, CharacterOnly, TemporaryPaste, Accelerator;
         internal uint EditCommand;
         internal uint DownMessage { get { return QueueModifiers.SystemKey(Modifiers) ? 0x104u : 0x100u; } }
         internal uint UpMessage { get { return DownMessage + 1; } }
@@ -115,8 +132,15 @@ namespace ComputerUse.Windows
         {
             string kind = (string)op.Intent["kind"];
             string reason = null;
+            InputAddressUnavailable addressIssue = null;
             var units = new List<object>();
             var prepared = op.VirtualKeyboard ? op.Keyboard.Prepared : null;
+            var addressed = provider as INativeAddressedKeyboardProvider;
+            bool direct = r.MinimumInput && op.DispatchEvidence && op.DirectedInput && addressed != null;
+            bool independentPaste = kind == "paste" && op.DispatchEvidence && op.DirectedInput && addressed != null;
+            bool preferMessage = false;
+            bool usesPasteKey = false;
+            NativePasteCommand menu = null;
             INativeWindowKeyboardReceiver windowShortcut = null;
             try
             {
@@ -125,18 +149,15 @@ namespace ComputerUse.Windows
                 bool app = target["node"] == null && NativeWriteOperation.Same(op.Original, target);
                 var commands = provider as INativeWindowCommands;
                 Func<Request, Action> command = null;
-                if (kind == "key" && app && commands != null && prepared == null)
+                if (!direct && kind == "key" && app && commands != null && prepared == null)
                 {
                     // Accelerator discovery is a read-only optimization. The
                     // normal keyboard route validates the target independently.
-                    try { command = commands.Command(target, within, Wire.Str(Wire.Object(op.Intent["parameters"]), "key"), r); }
-                    catch (Failure error)
-                    {
-                        r.Check();
-                        if (error.Code != "input_unavailable") throw;
-                    }
+                    command = NativePointerProperty.Optional(() => commands.Command(target, within,
+                        Wire.Str(Wire.Object(op.Intent["parameters"]), "key"), r), r);
                 }
-                var receiver = prepared ?? (app ? op.WindowKeyboardReceiver : null);
+                var receiver = direct ? addressed.Address(target, within, kind, false, r) :
+                                        prepared ?? (app ? op.WindowKeyboardReceiver : null);
                 NativeWindowKey shortcut = null;
                 if (command == null)
                 {
@@ -152,25 +173,58 @@ namespace ComputerUse.Windows
                 {
                     var editor = receiver as INativeWindowPasteReceiver;
                     if (editor == null) throw new Failure("input_unavailable", "the original editor has no addressed paste route");
-                    if (editor.PasteKey(r) != null && !op.DirectedInput)
+                    usesPasteKey = editor.PasteKey(r) != null;
+                    preferMessage = editor.EditPaste;
+                    var commandsOnFrame = receiver as INativeWindowPasteMenu;
+                    if (independentPaste && app && !usesPasteKey && !preferMessage && commandsOnFrame != null)
+                    {
+                        menu = NativePointerProperty.Optional(() => commandsOnFrame.FindPasteCommand(r), r);
+                        preferMessage = menu != null;
+                    }
+                    if (usesPasteKey && !op.DirectedInput)
                         throw new Failure("input_unavailable", "a local paste chord needs the directed input owner");
                     editor.PastePayload(Wire.Str(Wire.Object(op.Intent["parameters"]), "text", true), r);
                 }
                 var pair = receiver as INativeWindowKeyboardPair;
-                if (command == null && pair != null && pair.WindowOnly)
+                if (direct || independentPaste)
+                    units.Add(Declare(op, target, within, receiver, null, null,
+                        family: usesPasteKey ? "pasteKey" : "windowMessages", pasteCommand: menu));
+                else if (command == null && pair != null && pair.WindowOnly)
                     windowShortcut = receiver;
                 else
                     units.Add(Declare(op, target, within, receiver, command, null, shortcut, provider));
             }
-            catch (Failure error)
+            catch (Exception error)
             {
                 r.Check();
-                if (error.Code != "input_unavailable") throw;
-                reason = error.Message;
+                // A missing keyboard address can still leave a selection
+                // editor, a value setter, a paste chord or a virtual route.
+                if (op.InputTerminated || !NativePointerProperty.ProbeFailure(error)) throw;
+                reason = error is Failure ? error.Message : "The keyboard receiver query failed.";
+                if (direct && kind != "paste") addressIssue = error as InputAddressUnavailable;
             }
 
             var extension = provider as INativeVirtualKeyboardProvider;
-            if (op.VirtualKeyboard && units.Count == 0 && (prepared == null || kind == "key") && extension != null)
+            // Standard edit controls implement WM_PASTE. A host (including
+            // a child HWND) may only process a chord in its input loop.
+            // Order the two addresses without running either while probing.
+            if (independentPaste && !usesPasteKey)
+            {
+                var chord = NativePointerProperty.Optional(() =>
+                {
+                    var candidate = addressed.Address(target, within, kind, true, r);
+                    candidate.Validate(r);
+                    var editor = candidate as INativeWindowPasteReceiver;
+                    return editor != null && editor.PasteKey(r) != null ? candidate : null;
+                }, r);
+                if (chord != null)
+                {
+                    units.Insert(preferMessage ? units.Count : 0,
+                        Declare(op, target, within, chord, null, null, family: "pasteKey"));
+                    reason = null;
+                }
+            }
+            if (!direct && op.VirtualKeyboard && units.Count == 0 && (prepared == null || kind == "key") && extension != null)
             {
                 try
                 {
@@ -186,11 +240,11 @@ namespace ComputerUse.Windows
                         reason = null;
                     }
                 }
-                catch (Failure error)
+                catch (Exception error)
                 {
                     r.Check();
-                    if (error.Code != "input_unavailable") throw;
-                    reason = error.Message;
+                    if (op.InputTerminated || !NativePointerProperty.ProbeFailure(error)) throw;
+                    reason = error is Failure ? error.Message : "The optional keyboard query failed.";
                 }
             }
             // A cold window can restore its own editor. If it cannot, a
@@ -208,18 +262,22 @@ namespace ComputerUse.Windows
                                                    "selectionKnown", "unknown", "geometryCurrent", "unknown",
                                                    "windowRoute", units.Count == 0 ? "unknown" : "yes"));
             if (reason != null) facts["unavailableReason"] = reason;
+            if (addressIssue != null && units.Count == 0) facts["addressIssue"] = addressIssue.Issue;
             return facts;
         }
 
         static object Declare(NativeWriteOperation op, Dictionary<string, object> target, string[] within,
                               INativeWindowKeyboardReceiver receiver, Func<Request, Action> command, KeyboardOffer offer,
-                              NativeWindowKey shortcut = null, INativeWindowKeyboardProvider provider = null)
+                              NativeWindowKey shortcut = null, INativeWindowKeyboardProvider provider = null,
+                              string family = null, NativePasteCommand pasteCommand = null)
         {
             string kind = (string)op.Intent["kind"];
             var contract = new NativeInputContract {
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = kind == "paste" ? "clipboard_paste" : "key_sequence",
                 Supported = true, Target = new Dictionary<string, object>(target), Within = (string[])within.Clone(),
                 WindowKeyboard = receiver, WindowCommand = command, VirtualKeyboard = offer,
+                AppAccelerator = shortcut != null && shortcut.Accelerator && target["node"] == null,
+                PasteCommand = pasteCommand,
                 CommandFallback = command == null ? null : provider,
                 Text = kind != "key", Replacement = kind == "replace"
             };
@@ -230,7 +288,8 @@ namespace ComputerUse.Windows
                                 "pending", prepare ? new[] { "receiver" } : new string[0],
                                 "backgroundPreparation", prepare ? "yes" : "no",
                                 "preparationOptions", prepare ? new[] { "background" } : new string[0]);
-            if (offer != null && offer.Document != null || op.VirtualKeyboard && shortcut != null && shortcut.Mechanism != null)
+            if (family != null) unit["mechanismFamily"] = family;
+            else if (offer != null && offer.Document != null || op.VirtualKeyboard && shortcut != null && shortcut.Mechanism != null)
                 unit["mechanismFamily"] = "documentCommand";
             else if (prepare || op.VirtualKeyboard && op.Keyboard.Prepared != null) unit["mechanismFamily"] = "virtualRuntime";
             if (contract.Text && (op.IntentEvidence || op.ExactEditor) && target["node"] != null)
@@ -271,10 +330,10 @@ namespace ComputerUse.Windows
             // modifier state. Never synthesize text for an unknown shortcut.
             if (op.VirtualKeyboard && pair != null && key != null && !key.Plain)
                 return new NativeWindowKey {
-                    Code = key.Code, Modifiers = key.Modifiers, Characters = "",
+                    Code = key.Code, Modifiers = key.Modifiers, Characters = "", Accelerator = true,
                     Data = pair.KeyData(key.Code) | (QueueModifiers.SystemKey(key.Modifiers) ? 1 << 29 : 0)
                 };
-            if (chord.Length != 2 || chord[0].Code == 91)
+            if (chord.Length != 2 || chord[0].Code == 91 && (!op.VirtualKeyboard || pair == null))
                 throw new Failure("input_unavailable", "the recipient cannot isolate this key sequence; use computer.press_key for global input");
             return receiver.ResolveKey(chord[0].Code, r);
         }
@@ -403,6 +462,7 @@ namespace ComputerUse.Windows
             Request continuationCheck = r;
             int completed = 0, planned = 0;
             string unitName = "command";
+            bool unicodeEntered = false;
             Exception stopped = null;
             NativeWindowKey key = null;
             string cleanup = null;
@@ -424,6 +484,7 @@ namespace ComputerUse.Windows
                 }, key != null && key.Queued, () => {
                     r.Effect = r.Dispatched = op.Dispatched = true;
                     attempted = pending = true;
+                    if (message == 0x0109) unicodeEntered = true;
                     result["dispatch"] = "unknown";
                     if (key != null && message == key.DownMessage) down = true;
                     if (release) { down = false; upPending = true; }
@@ -447,7 +508,7 @@ namespace ComputerUse.Windows
             Action selectAll = () => {
                 Action entered = () => {
                     r.Effect = true;
-                    op.SelectionPreparationStarted = true;
+                    op.BeginSelection();
                     preparation.Add("selection");
                 };
                 try
@@ -468,6 +529,7 @@ namespace ComputerUse.Windows
                             return (int)Math.Max(1, Math.Min(MessageBudgetMs, r.Deadline - Wire.Now));
                         }, false, entered);
                     }
+                    op.SelectionReturned();
                     selectionDone = true;
                     receiver.RequireFullSelection(r);
                     return;
@@ -486,9 +548,11 @@ namespace ComputerUse.Windows
                 finishActivation();
                 if (releaseError != null) throw releaseError;
                 SelectByKey(receiver, op, r, activate, () => {
-                    selectionKey = r.Effect = op.SelectionPreparationStarted = true;
+                    op.BeginSelection();
+                    selectionKey = r.Effect = true;
                     preparation.Add("selection shortcut");
                 });
+                op.SelectionReturned();
                 selectionKeyDone = true;
                 finishActivation();
                 if (releaseError != null) throw releaseError;
@@ -510,6 +574,16 @@ namespace ComputerUse.Windows
                 }
                 else if (text != null && !clearRange)
                 {
+                    // Some controls filter WM_CHAR control characters but
+                    // implement WM_UNICHAR. Probe once, before selection. A
+                    // typed newline must not become a Submit/Return command.
+                    bool unicodeBreaks = false;
+                    var unicodeText = receiver as INativeWindowUnicodeText;
+                    if (unicodeText != null && (text.IndexOf('\r') >= 0 || text.IndexOf('\n') >= 0))
+                    {
+                        try { unicodeBreaks = unicodeText.AcceptsUnicodeText(r); }
+                        catch (InputProbeUnavailable) { r.Check(); }
+                    }
                     var starts = op.VirtualKeyboard ? TextBoundary.Starts(text) : null;
                     // A voluntary stop after the first UTF-16 unit should
                     // yield at the next text element. Keep identity checks
@@ -553,7 +627,8 @@ namespace ComputerUse.Windows
                             progress = continuation.ObserveEdit(next, final);
                         while (i < scalarEnd)
                         {
-                            send(0x0102, text[i++], 1);
+                            char unit = text[i++];
+                            send(unicodeBreaks && (unit == '\r' || unit == '\n') ? 0x0109u : 0x0102u, unit, 1);
                             continuingElement = op.VirtualKeyboard;
                         }
                         if (final) finished = true;
@@ -637,7 +712,6 @@ namespace ComputerUse.Windows
                 // Release the clipboard while the same input owner still
                 // holds its independent backup and this call's reservation.
                 if (paste != null) paste.Close(preparation);
-                if (focus.Count != 0) op.InputRevoked = true;
                 finishActivation();
                 if (!focusOnly && (attempted || stopped is InputTakenOver || prepared || focus.Count != 0 || selectionKey))
                     InputProgress.Record(op, result, unitName, planned, completed, pending, stopped ?? releaseError, cleanup == "possible");
@@ -653,17 +727,21 @@ namespace ComputerUse.Windows
                                          "mechanism", useRange ? "TextRange.Select" : "EM_SETSEL",
                                          "state", selectionDone ? "invoked" : "possible"));
                 if (selectionKey) effects.Add(Effect("preparation", "keyboard", "Ctrl+A", selectionKeyDone ? "invoked" : "possible"));
+                if (key != null && key.ModifierDelivery != null)
+                    effects.Add(Effect("preparation", "keyboard", key.ModifierDelivery, "invoked"));
                 if (attempted) effects.Add(Effect("input", "keyboard", key != null && key.Queued ? "PostMessageW" :
                                                   key != null && key.Mechanism != null ? key.Mechanism :
                                                   key != null && key.EditCommand == 0x304 ? "WM_UNDO" :
                                                   key != null && key.EditCommand == 0x454 ? "EM_REDO" :
-                                                  key != null && key.CharacterOnly ? "WM_CHAR(control)" : "SendMessageTimeoutW",
+                                                  key != null && key.CharacterOnly ? "WM_CHAR(control)" :
+                                                  unicodeEntered ? "SendMessageTimeoutW (WM_UNICHAR)" : "SendMessageTimeoutW",
                                                   completed > 0 ? "invoked" : "possible"));
                 if (cleanup != null) effects.Add(Effect("cleanup", "keyboard", key.UpMessage == 0x105 ? "WM_SYSKEYUP" : "WM_KEYUP", cleanup));
                 if (paste != null) paste.RecordRestoration(effects);
                 if (releaseError != null) effects.Add(Effect("cleanup", "keyboard", "document input cleanup", "possible"));
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",
                                             "clipboardRestoration", paste == null ? "notUsed" : paste.Restoration);
+                if (paste != null) paste.Report(result);
             }
             if (releaseError != null) throw releaseError;
         }

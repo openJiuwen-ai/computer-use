@@ -7,6 +7,31 @@ using System.Text;
 namespace ComputerUse.Windows
 {
     // A selected paste unit never becomes typing, global input or a second paste attempt.
+    // A system menu may expose paste even if this frame has no edit
+    // control or usable modifier state. Only a plain paste verb WITH
+    // the advertised shortcut qualifies. No ID or window class is assumed.
+    internal sealed class NativePasteCommand
+    {
+        internal readonly int Id;
+        internal readonly Func<bool> Current;
+
+        internal NativePasteCommand(int id, Func<bool> current) { Id = id; Current = current; }
+
+        internal static bool Matches(string caption)
+        {
+            string[] parts = caption.Split('\t');
+            if (parts.Length != 2) return false;
+            string chord = parts[1].Trim().Replace(" ", "").ToUpperInvariant();
+            if (chord != "CTRL+V" && chord != "CTRL-V") return false;
+            string verb = parts[0].Trim();
+            if (verb.EndsWith("(&P)", StringComparison.OrdinalIgnoreCase))
+                verb = verb.Substring(0, verb.Length - 4).TrimEnd();
+            verb = verb.Replace("&", "");
+            return String.Equals(verb, "Paste", StringComparison.OrdinalIgnoreCase) ||
+                verb == "粘贴" || verb == "貼上" || verb == "粘貼";
+        }
+    }
+
     internal static class NativePaste
     {
         // WM_PASTE can acknowledge without reading the clipboard. Only a
@@ -47,27 +72,45 @@ namespace ComputerUse.Windows
             }
         }
 
-        static void PrepareReader(INativeClipboardTransaction publication, INativeWindowKeyboardReceiver receiver, Request r)
+        static bool PrepareReader(INativeClipboardTransaction publication, INativeWindowKeyboardReceiver receiver, Request r)
         {
             // Publication wakes other readers. Check across a short interval
             // and again after the recipient queries, which can run callbacks.
             // Only preparation can repeat. Paste is issued at most once.
-            double until = Math.Min(r.Deadline, Wire.Now + 150);
+            double until = Math.Min(r.Deadline - 500, Wire.Now + 150);
             bool previous = false;
-            while (true)
+            while (Wire.Now < until)
             {
-                bool available = publication.ReaderAvailable(r);
+                bool available;
+                try { available = publication.ReaderAvailable(r); }
+                catch (Exception e)
+                {
+                    r.Check();
+                    if (!NativePointerProperty.ProbeFailure(e)) throw;
+                    break;
+                }
                 if (available && previous)
                 {
                     receiver.CheckRecipient(r);
-                    if (publication.ReaderAvailable(r)) return;
+                    try { if (publication.ReaderAvailable(r)) return true; }
+                    catch (Exception e)
+                    {
+                        r.Check();
+                        if (!NativePointerProperty.ProbeFailure(e)) throw;
+                        break;
+                    }
                     available = false;
                 }
                 previous = available;
-                if (Wire.Now + 5 >= until)
-                    throw new Failure("input_unavailable", "the published clipboard is still busy; no paste sent");
+                if (Wire.Now + 5 >= until) break;
                 r.Wait(5);
             }
+            // A competing reader at sampling time says nothing about the
+            // application's own OpenClipboard call. A new writer, on the
+            // other hand, would make the operation paste different data.
+            receiver.CheckRecipient(r);
+            publication.Validate(r);
+            return false;
         }
 
         internal static void SendDirected(INativeClipboardProvider clipboard, NativeWriteOperation operation,
@@ -96,10 +139,23 @@ namespace ComputerUse.Windows
                 return;
             }
             bool pending = false;
+            string mechanism = "WM_PASTE";
             try
             {
                 transfer.Publish();
-                receiver.Send(0x0302, 0, 0, transfer.Prepare,
+                Action check = transfer.Prepare;
+                var menu = contract.PasteCommand;
+                if (menu != null)
+                {
+                    // A clipboard reader can pump the target's message loop.
+                    // Re-resolve the exact menu after that wait. A withdrawn
+                    // optimization leaves the ordinary message available.
+                    transfer.Prepare();
+                    check = transfer.Check;
+                    if (!menu.Current()) menu = null;
+                    else mechanism = "WM_SYSCOMMAND(Paste)";
+                }
+                receiver.Send(menu == null ? 0x0302u : 0x0112u, menu == null ? 0 : menu.Id, 0, check,
                               () => (int)Math.Max(1, Math.Min(500, r.Deadline - Wire.Now)), false, () => {
                     transfer.Check();
                     operation.CheckOwnership();
@@ -109,7 +165,7 @@ namespace ComputerUse.Windows
                 });
                 pending = false;
                 result["dispatch"] = "dispatched";
-                result["detail"] = transfer.Observe();
+                result["detail"] = transfer.Observe(mechanism);
                 r.Check();
             }
             finally
@@ -118,10 +174,11 @@ namespace ComputerUse.Windows
                 var effects = new List<object>();
                 transfer.RecordPublication(effects);
                 if (operation.Dispatched)
-                    effects.Add(Effect("input", "keyboard", "process", "WM_PASTE", pending ? "possible" : "invoked"));
+                    effects.Add(Effect("input", "keyboard", "process", mechanism, pending ? "possible" : "invoked"));
                 transfer.RecordRestoration(effects);
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects,
                                             "foregroundChanged", "unknown", "clipboardRestoration", transfer.Restoration);
+                transfer.Report(result);
             }
         }
 
@@ -143,6 +200,22 @@ namespace ComputerUse.Windows
             Func<bool> advanced;
             bool changed, observed;
             internal string Restoration = "notUsed";
+            readonly double started = Wire.Now;
+            readonly List<object> samples = new List<object>();
+
+            void Sample(string phase, string status)
+            {
+                if (!operation.DispatchEvidence || samples.Count >= 6) return;
+                var sequence = transaction as INativeClipboardSequence;
+                uint code = sequence == null ? 0 : sequence.Sequence;
+                samples.Add(Wire.Obj("phase", phase, "status", status, "timeMs", Math.Max(0, Wire.Now - started),
+                                     "sequence", code == 0 ? null : (object)code));
+            }
+
+            internal void Report(Dictionary<string, object> result)
+            {
+                if (samples.Count != 0) Wire.Object(result["impact"])["clipboardProgress"] = samples.ToArray();
+            }
 
             internal Directed(INativeClipboardProvider clipboard, NativeWriteOperation operation,
                               INativeWindowKeyboardReceiver receiver, INativeWindowPasteReceiver editor, string text, Request r)
@@ -172,39 +245,45 @@ namespace ComputerUse.Windows
                 }
                 receiver.CheckRecipient(r);
                 operation.CheckOwnership();
+                Sample("publish", "entered");
                 transaction.PublishTemporary(payload, r);
+                Sample("publish", "published");
                 receiver.Validate(r);
                 if (editor.PastePayload(text, r) != payload)
                     throw new Failure("input_unavailable", "the editor changed its paragraph mode before paste");
                 transaction.Validate(r);
                 try { advanced = editor.ObservePaste(r); }
-                catch (Failure error)
+                catch (Exception error)
                 {
                     // Observation is optional. Recheck the actual recipient
                     // and publication before submitting even without a probe.
-                    if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                    r.Check();
+                    if (!NativePointerProperty.ProbeFailure(error)) throw;
                     receiver.Validate(r);
                     operation.CheckOwnership();
                     transaction.Validate(r);
                 }
             }
 
-            internal void Prepare() { PrepareReader(transaction, receiver, r); }
+            internal void Prepare()
+            {
+                Sample("reader", PrepareReader(transaction, receiver, r) ? "available" : "unknown");
+            }
             internal void Check() { transaction.Validate(r); }
 
-            internal string Observe()
+            internal string Observe(string mechanism = "WM_PASTE")
             {
                 // A procedure may reply before consuming the temporary text.
                 try { observed = advanced != null && advanced(); }
-                catch (Failure error)
+                catch (Exception error)
                 {
                     // A read-only probe cannot retroactively reject an
                     // acknowledged paste. Still report cancellation and
                     // actual transport, target or ownership failures.
                     r.Check();
-                    if (error.Code != "input_unavailable" || error is InputTakenOver) throw;
+                    if (!NativePointerProperty.ProbeFailure(error)) throw;
                 }
-                string message = Key == null ? "WM_PASTE" : "the addressed Ctrl+V";
+                string message = Key == null ? mechanism : "the addressed Ctrl+V";
                 return observed
                     ? "The editor acknowledged " + message + " and reported a change. Verify the resulting text."
                     : "The editor acknowledged " + message + ". Clipboard consumption is unconfirmed. Check the resulting text before retrying.";
@@ -217,6 +296,7 @@ namespace ComputerUse.Windows
                 if (changed)
                 {
                     preparation.Add("clipboard");
+                    Sample("consumer", observed ? "changeObserved" : operation.Dispatched ? "unknown" : "notSent");
                     // Do not swap back the user's data while the original
                     // procedure can still be consuming the temporary text.
                     if (operation.Dispatched && !observed && backup != null)
@@ -226,6 +306,7 @@ namespace ComputerUse.Windows
                     }
                     try { Restoration = transaction.Restore(); }
                     catch (Exception) { Restoration = "failed"; }
+                    Sample("restore", Restoration);
                     if (Restoration == "failed") operation.RetireWorker("clipboard restoration was not confirmed");
                 }
                 try { publication.Dispose(); }

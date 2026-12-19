@@ -441,6 +441,18 @@ def publish(
         )
         captured = captured_lookup.window if content_available else None
         captured_image = getattr(owner, "_image", None) if screenshot is not None else None
+        # A partial Windows read can still identify its window even when UIA
+        # could not report focus or a tree. Retain it for explicit name/path
+        # queries only. This grants neither default input nor a new tree.
+        returned_windows = captured_query_windows
+        if directory and directory.get("platform") == "windows" and captured_image is not None:
+            visible = captured_query_windows.union(captured_image.identities)
+            if len(visible) == 1 and not captured_lookup.menu_only and captured_lookup.application_content is None:
+                sole = next(iter(visible))
+                member = instance_state.members.get(sole.window)
+                if member is not None and WindowIdentity.of(member) == sole and captured_lookup.window in (None, sole):
+                    captured_lookup = replace(captured_lookup, window=sole)
+                    returned_windows = visible
         native_session = (directory or instance_state.directory or {}).get("session")
         instance_state.observation_generation += 1
         generation = instance_state.observation_generation
@@ -545,7 +557,7 @@ def publish(
         from computer_use.session.lookup_continuation import retain_lookup_continuation
 
         retain_lookup_continuation(
-            instance_state, captured_lookup, captured_query_windows, generation, native_session,
+            instance_state, captured_lookup, returned_windows, generation, native_session,
             sources=captured_name_sources,
         )
     return cast("Observation", result)

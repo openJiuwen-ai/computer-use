@@ -132,7 +132,7 @@ current_receiver = obj(
         state=enum("confirmed", "absent", "unavailable", "conflict"),
         node=nullable_id,
         ancestors=array(identity, max=128),
-        source=enum("nativeEditor").optional(),
+        source=enum("nativeEditor", "nativeWindow").optional(),
         detail=string().optional(),
     )
 )
@@ -265,6 +265,24 @@ input_impact = obj(
             "inputActivity": knowledge, "globalInput": knowledge, "capture": knowledge.optional(),
             "cursorClip": knowledge.optional(),
         }).optional(),
+        observations=array(obj({
+            "stage": enum("start", "before", "after", "finish"), "timeMs": number(min=0),
+            "source": enum("desktop"), "foreground": enum("target", "other", "unknown"),
+            "activations": number(integer=True, min=0).nullable(), "focusKnown": boolean(), "activityKnown": boolean(),
+        }), max=4).optional(),
+        revocationReason=string(min=1, max=96).optional(),
+        systemInput=array(obj({
+            "stage": enum("preparation", "input", "cleanup"), "entered": number(integer=True, min=1),
+            "returned": number(integer=True, min=0), "offered": number(integer=True, min=1),
+            "accepted": number(integer=True, min=0), "uncertain": boolean(),
+            "lastError": number(integer=True).nullable(),
+        }), min=1, max=3).optional(),
+        clipboardProgress=array(obj({
+            "phase": enum("publish", "reader", "consumer", "restore"),
+            "status": enum("entered", "published", "available", "changeObserved", "unknown", "notSent",
+                        "notUsed", "restored", "ownershipLost", "failed"),
+            "timeMs": number(min=0), "sequence": number(integer=True, min=1, max=4294967295).nullable(),
+        }), min=1, max=6).optional(),
         clipboardRestoration=enum("notUsed", "restored", "ownershipLost", "failed", "unknown"),
         foregroundRestoration=enum(
             "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
@@ -306,6 +324,7 @@ _begin = obj(
         intentEvidence=enum("v1").optional(),
         actionIntentOffers=enum("v1").optional(),
         virtualInput=enum("v1").optional(),
+        dispatchEvidence=enum("v1").optional(),
         activityScope=identity.optional(),
     )
 )
@@ -365,6 +384,8 @@ def decode_begin(value):
         target = result["target"]
         if mode != "write" or any(target.get(key) is None for key in ("instance", "rootWindow", "surface")):
             raise ValueError("protocol: an App held drag requires an exact window binding")
+    if "dispatchEvidence" in result and mode != "write":
+        raise ValueError("protocol: dispatch evidence requires a write operation")
     if "virtualInput" in result and (
         mode != "write" or result["target"].get("surface") is None
         or intent["kind"] not in (*virtual_keyboard_intents, *directed_input_intents)
@@ -508,6 +529,7 @@ _inspect_queries = {
             receiver=receiver.optional(),
             basis=selection_basis.optional(),
             currentReceiver=boolean().optional(),
+            minimum=boolean().optional(),
         )
     ),
     "nodes": obj(
@@ -567,6 +589,11 @@ def decode_inspect_query(value):
         raise ValueError("protocol: Windows launch lookup requires a single application selector")
     if "profile" in result and "includeAccessibility" in result:
         raise ValueError("protocol: surface profile and legacy accessibility flag cannot be combined")
+    if "minimum" in result and (
+        result["minimum"] is not True
+        or any(key in result for key in ("actuator", "receiver", "basis", "currentReceiver"))
+    ):
+        raise ValueError("protocol: invalid original-address inspection")
     if "currentReceiver" in result and (
         result["currentReceiver"] is not True or any(key in result for key in ("actuator", "receiver", "basis"))
     ):
@@ -621,10 +648,9 @@ def validate_primitive_contract(unit, channel, supported, readiness, pending, ac
         raise ValueError("protocol: native unit cannot implement the declared channel")
     if len(set(pending)) != len(pending) or not set(pending) <= set(pending_conditions):
         raise ValueError("protocol: invalid or duplicate native readiness condition")
-    invalid_pending = (
-        True if readiness == "yes" and pending or supported == "yes" and readiness != "yes" and not pending else False
-    )
-    if invalid_pending:
+    # An unknown readiness verdict need not identify a concrete missing
+    # precondition. Admission is local to the addressed mechanism.
+    if readiness == "yes" and pending or supported == "yes" and readiness == "no" and not pending:
         raise ValueError("protocol: native readiness and pending conditions disagree")
     if (unit == "native_action") != (action is not None):
         raise ValueError("protocol: inconsistent native action declaration")
@@ -752,6 +778,7 @@ _schemas = {
             intentEvidence=enum("v1").optional(),
             actionIntentOffers=enum("v1").optional(),
             virtualInput=enum("v1").optional(),
+            dispatchEvidence=enum("v1").optional(),
             appChangeBaseline=app_change.nullable().optional(),
             windowVisibilityPrepared=boolean().optional(),
         )
@@ -772,6 +799,8 @@ _schemas = {
             actionsComplete=boolean().optional(),
             applicationMenu=boolean().optional(),
             unavailableReason=identity.optional(),
+            addressIssue=enum("otherControl", "sharedReceiver", "noMenuSurface").optional(),
+            selectionIssue=enum("ancestorWindow").optional(),
             within=array(identity, max=16).optional(),
             actuator=actuator.nullable().optional(),
             basis=selection_basis.optional(),
@@ -824,6 +853,7 @@ _schemas = {
             "kind": enum("applicationReopen"),
             "binding": application_binding,
             "dispatch": enum("notDispatched", "dispatched"),
+            "impact": input_impact.optional(),
         }
     ),
     "prepareObservation": obj(
@@ -1015,7 +1045,7 @@ def decode_execution_result(method, value, *, retain_observation=False):
             if len(set(ancestors)) != len(ancestors) or node in ancestors:
                 raise ValueError("protocol: current receiver ancestry must be a distinct path")
             if "source" in current and (current["state"] != "confirmed" or ancestors or node != result["binding"]["node"]):
-                raise ValueError("protocol: an exact editor must be the original receiver scope")
+                raise ValueError("protocol: an exact native address must be the original receiver scope")
             if current["state"] == "confirmed":
                 scope = result["binding"]["node"]
                 if (

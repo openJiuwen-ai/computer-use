@@ -39,6 +39,10 @@ namespace ComputerUse.Windows
             public PointerDelivery Delivery { get { return delivery; } }
             Request currentRequest;
             NativePointerPoint location;
+            System.Drawing.Rectangle anchor;
+            readonly bool direct;
+            int? frameHit;
+            NativeMenuItem menuItem;
             internal NativePointerPoint Location { get { return location; } }
             internal Window Receiver { get { return receiver; } }
 
@@ -51,31 +55,43 @@ namespace ComputerUse.Windows
                 this.pixel = pixel;
                 this.wheel = wheel;
                 this.single = single;
+                direct = r.MinimumInput;
                 Refresh(r);
             }
             public bool DoubleClicks { get { return (GetClassLongPtr(receiver.Handle, -26).ToUInt64() & 8) != 0; } }
 
-            public void Refresh(Request r)
+            public void Refresh(Request r, bool resolveChild = false)
             {
-                var window = new NativeUiaBoundary(source.windows).Validate(target, within, r).Native;
-                if (!Native.IsWindowVisible(window.Handle) || Native.IsIconic(window.Handle))
-                    throw new Failure("input_unavailable", "window-directed mouse input requires a visible client area");
-                if (!Native.GenerationTrackingAvailable)
-                    throw new Failure("input_unavailable", "the original mouse recipient lifetime cannot be tracked");
+                Resolve(r, true, resolveChild);
+            }
+            void Resolve(Request r, bool resample, bool resolveChild)
+            {
+                var boundary = new NativeUiaBoundary(source.windows);
+                var window = (direct && pixel != null ? boundary.Address(target, within, r).Window :
+                              boundary.Validate(target, within, r)).Native;
                 if (root != null)
                 {
                     root.Validate();
-                    receiver.Validate();
                     if (root.Handle != window.Handle || root.Generation != window.Generation)
                         throw new Failure("input_unavailable", "the original click interaction window changed");
                 }
                 var frame = Native.Bounds(window.Handle);
                 var point = source.Locate(target, pixel, r, directed: true);
                 var screen = new Native.POINT { X = point.X, Y = point.Y };
-                var hit = NativeClientPoint.Receiver(window, screen, r);
-                if (receiver != null && (hit.Handle != receiver.Handle || hit.Generation != receiver.Generation))
+                // The element itself can be in the menu bar or title bar.
+                // Both an image point and a freshly bound UIA point use the
+                // whole original frame. Only client points need child routing.
+                var region = NativeClientPoint.FrameHit(window.Handle, screen, (int)(r.Deadline - Wire.Now));
+                if (root != null && (!resolveChild || (region == PointerFrame.Pending && frameHit.HasValue)))
+                    region = PointerFrame.Refresh(frameHit, region);
+                var hit = region.HasValue ? window : NativeClientPoint.Receiver(window, screen, r);
+                // Validate the current hit below. The old child can have been
+                // destroyed without invalidating the retained top-level window.
+                bool changed = receiver != null && (hit.Handle != receiver.Handle ||
+                    hit.Generation != receiver.Generation || hit.Pid != receiver.Pid || hit.Started != receiver.Started);
+                if (changed && !resolveChild)
                     throw new Failure("input_unavailable", "the client point now belongs to a different control");
-                if (target["node"] != null)
+                if (target["node"] != null && !region.HasValue)
                 {
                     var node = source.windows.Node((string)target["node"], (string)target["surface"], r);
                     // The client HWND is already checked for real input
@@ -92,7 +108,7 @@ namespace ComputerUse.Windows
                             // Only an element has alternative interior points.
                             // Filter them against a single live snapshot per
                             // level and keep the original receiving HWND.
-                            var box = source.ElementBounds(node, r);
+                            var box = NativePointerProperty.Optional(() => source.ElementBounds(node, r), r);
                             var alternatives = NativeElementHit.Alternatives(point, new[] { box });
                             bool embedded = owner != null && Native.BackgroundDocumentSource(hit.Handle);
                             var provider = source.windows.NativeHandle(node.Element, r);
@@ -113,9 +129,14 @@ namespace ComputerUse.Windows
                             var local = LocalElementHit(node.Element, node.Runtime, owner, ref point, alternatives, r,
                                                         !wheel, out otherAction);
                             bool moved = screen.X != point.X || screen.Y != point.Y;
-                            if (!moved && !desktop.AllowsLocalPoint(local, sameSurface && box != null &&
-                                    NativePointerCapture.Contains(box, point), otherAction))
+                            if (!moved && !desktop.AllowsLocalPoint(local, sameSurface &&
+                                    (box == null || NativePointerCapture.Contains(box, point)), otherAction))
+                            {
+                                if (otherAction || desktop.Kind == NativeElementHitKind.OtherControl)
+                                    throw new InputAddressUnavailable("otherControl",
+                                        "the sampled points hit a different control in the selected window");
                                 throw new Failure("input_unavailable", "no client point belongs to the selected UIA element");
+                            }
                             if (moved)
                             {
                                 screen = new Native.POINT { X = point.X, Y = point.Y };
@@ -127,24 +148,48 @@ namespace ComputerUse.Windows
                     }
                 }
                 if (Native.Bounds(window.Handle) != frame)
-                    throw new Failure("input_unavailable", "the window moved during client point resolution");
+                {
+                    // Resolve geometry, original element hit and child as a
+                    // unit. No input has been sent by this lookup.
+                    if (!resample) throw new Failure("input_unavailable", "unstable window geometry during point resolution");
+                    Resolve(r, false, resolveChild);
+                    return;
+                }
+                anchor = frame;
                 NativeInputAccess.RequireWindow(hit.Handle);
                 hit.Validate();
-                var client = NativeClientPoint.Client(hit.Handle, screen);
-                NativeClientPoint.Pack(client.X, client.Y);
+                var encoded = region.HasValue || wheel ? screen : NativeClientPoint.Client(hit.Handle, screen);
+                NativeClientPoint.Pack(encoded.X, encoded.Y);
+                frameHit = region;
                 currentRequest = r;
                 location = point;
                 root = window;
                 receiver = hit;
-                if (capturedSource != null && !CommandSource(capturedSource.Handle))
+                if (changed)
+                {
+                    // A fresh hit must earn its own action. No UIA identity
+                    // or invocation from the former child crosses this edge.
+                    capturedControl = null;
+                    capturedSource = null;
+                    capturedIdentity = capturedDocument = null;
+                }
+                if (!resolveChild && capturedSource != null && !CommandSource(capturedSource.Handle))
                     throw new Failure("input_unavailable", "the captured command left the original receiving surface");
                 r.Check();
             }
 
             public NativeCapturedAction DefaultClick(Request r)
             {
-                // These HWND button controls treat the entire checkbox client as one target.
-                // Custom drawing surfaces keep their coordinate route and do not need a UIA provider.
+                if (frameHit.HasValue || Native.Class(root.Handle) == "#32768")
+                {
+                    if (source.objects == null || target["capture"] == null || frameHit.HasValue && frameHit != 5)
+                        return null;
+                    var item = NativeMenuItem.At(root.Handle, frameHit.HasValue,
+                                                 new Native.POINT { X = location.X, Y = location.Y });
+                    if (menuItem != null && !menuItem.SameCommand(item)) return null;
+                    menuItem = item;
+                    return source.objects.CapturedMenu(root, (string)target["surface"], item, r);
+                }
                 bool embedded = Native.BackgroundDocumentSource(receiver.Handle);
                 if (target["node"] != null)
                 {
@@ -153,14 +198,20 @@ namespace ComputerUse.Windows
                     if (!NativeWindowDocument.EditorRole(node.Element)) return null;
                     return SharedAction(r, true, node);
                 }
-                if (Native.WpfSource(receiver.Handle) || embedded)
-                    return SharedAction(r, embedded, null);
+                if (embedded) return SharedAction(r, true, null);
+                // A checkbox can occupy an entire HWND. Other hosts can
+                // expose several distinct buttons behind a single HWND.
                 string cls = Native.Class(receiver.Handle);
-                if (!String.Equals(cls, "Button", StringComparison.OrdinalIgnoreCase) &&
-                    !cls.StartsWith("WindowsForms10.BUTTON.", StringComparison.OrdinalIgnoreCase))
-                    return null;
-                var activate = NativeUiaObjects.CapturedCheckBox(receiver.Handle, r);
-                return activate == null ? null : new NativeCapturedAction(NativeClickAction.LegacyDefault, activate);
+                if (String.Equals(cls, "Button", StringComparison.OrdinalIgnoreCase) ||
+                    cls.StartsWith("WindowsForms10.BUTTON.", StringComparison.OrdinalIgnoreCase))
+                {
+                    var activate = NativeUiaObjects.CapturedCheckBox(receiver.Handle, r);
+                    if (activate != null) return new NativeCapturedAction(NativeClickAction.LegacyDefault, activate);
+                }
+                // Scope the optional hit test to this receiver. A unique,
+                // revalidated hit is the evidence for Invoke, not the host
+                // framework. Missing UIA leaves the point route intact.
+                return SharedAction(r, false, null);
             }
 
             public string EntryEffect { get { return pair == null ? null : pair.EntryEffect; } }
@@ -182,19 +233,19 @@ namespace ComputerUse.Windows
                     if (buttons != 0)
                     {
                         pair = new DirectedInputClient(source.pair, (string)target["surface"], root, receiver);
-                        pair.Mouse(message, location, currentRequest, delivery, single: single);
+                        pair.Mouse(message, location, currentRequest, delivery, anchor, single: single, frameHit: frameHit);
                     }
                     entering();
                     if (buttons != 0) pair.Press(timeout, currentRequest);
                     else pair.Up(timeout, currentRequest);
                     return;
                 }
-                if (localWheel ||
-                    Native.GetForegroundWindow() != root.Handle && DirectedQueueState.ForegroundModifiers)
+                if (!frameHit.HasValue && (localWheel ||
+                    Native.GetForegroundWindow() != root.Handle && DirectedQueueState.ForegroundModifiers))
                 {
                     NativeClientPoint.Pack(location.X, location.Y);
                     pair = new DirectedInputClient(source.pair, (string)target["surface"], root, receiver);
-                    pair.Wheel(location, buttons >> 16, message, currentRequest, delivery);
+                    pair.Wheel(location, buttons >> 16, message, currentRequest, delivery, anchor);
                     entering();
                     pair.Press(timeout, currentRequest);
                     return;

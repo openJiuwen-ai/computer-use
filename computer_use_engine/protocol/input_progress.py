@@ -4,7 +4,7 @@
 
 from .schema import array, boolean, enum, number, obj
 
-mechanism_family = enum("virtualRuntime", "documentCommand")
+mechanism_family = enum("virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus")
 input_progress = obj(
     {
         "unit": enum("utf16", "keyEvent", "command"),
@@ -28,8 +28,13 @@ input_progress = obj(
 
 
 def validate_mechanism(family, unit, channel, global_input, options, click):
-    if family not in ("virtualRuntime", "documentCommand") or (
-        (unit, channel, global_input) != ("key_sequence", "keyboard", "no")
+    allowed = {
+        "key_sequence": ("virtualRuntime", "documentCommand", "windowMessages"),
+        "clipboard_paste": ("windowMessages", "pasteKey"),
+        "prepare_receiver": ("localFocus",),
+    }
+    if family not in allowed.get(unit, ()) or (
+        (channel, global_input) != ("keyboard", "no")
         or click is not None
         or options is None
         or "foreground" in options
@@ -61,6 +66,7 @@ def validate_progress(progress, dispatch, confirmation, cleanup, retry_reason, e
     if reason is not None and not error_code:
         raise ValueError("protocol: an interrupted input step needs an error")
     if retry_reason is not None and (
-        dispatch != "notDispatched" or cleanup != "complete" or reason not in ("unavailable", "recipientChanged")
+        dispatch != "notDispatched" or cleanup != "complete"
+        or reason not in ("unavailable", "recipientChanged", "transport", "observation")
     ):
         raise ValueError("protocol: interrupted input cannot authorize another attempt")

@@ -126,7 +126,7 @@ On macOS and Windows, App and Element prefer background execution. Clicks, scrol
 - Supported WPF text boxes can select all or move to either document boundary using text ranges. Scintilla editors can use their own navigation, selection and undo commands. Plain Left and Right can move the caret directly when the editor lacks queue focus or a foreground modifier is held. Other unmodified requests that need the Scintilla queue are skipped while a modifier is held. Undo granularity depends on the editor's history. Custom shortcuts may have different bindings.
 - If an inactive window has no known keyboard receiver when a session starts, the driver can ask the window to restore local focus. For directly hosted Scintilla editors, it proceeds only when the window selects the original view, the editor confirms focus and the document still matches. Some hosts cannot restore focus. Even a failed preparation may change focus inside the application.
 - A Scintilla view can switch documents. The driver checks the document identity reported by the editor. You can edit a stable tab even when several are open. A changed identity stops further input without replaying the prefix. There is still a gap between a cross-process check and dispatch.
-- The system proxy for a native Windows menu bar can use desktop keys to expand a menu. Object operations skip that mechanism. After checking the target and confirming that no input was sent, explicitly use `computer.click(target=item)` if appropriate and verify the active menu and focus. Menus with independent background actions still support `open_menu()`.
+- For native Windows menus, use `item.open_menu()` or an ordinary `item.click()`. The SDK can navigate the original window’s menu loop by owner, menu handle and item position, including menus opened by a shortcut. It skips only the system proxy that could generate desktop keys. Forced pointer clicks, right clicks and double clicks retain their gesture. If global input is needed, check the receipt and the current menu state before explicitly calling `computer.click(target=item)`.
 - On Windows, `app.press_key("ctrl+n")` and `element.press_key("ctrl+n")` work without a published accelerator. If no matching command is available, the driver can send the primary key synchronously with its modifiers on a separate background queue. With no known focused child, an App can also send plain keys and shortcuts to the original window. An Element stays bound to its control. After a `dispatched` receipt, read the window to check the effect. To ask the desktop to handle a shortcut such as Alt+Tab, explicitly call `computer.press_key`.
 - If no route can complete the operation, inspect the error, preparation effects and actual state before choosing a `computer` method. Explicit `computer.click(target=p)` accepts the same element or app image point. Check partial or uncertain effects before repeating any input.
 
@@ -169,9 +169,13 @@ run blocking SDK calls in a worker thread.
 Existing Elements and image points retain their bindings. Name and path lookups can reuse the latest delivered
 observation. Use `app.element(name, fresh=True)` for a live lookup.
 
-On macOS, call `computer.list_windows(app_name=display_name)` with the exact display name to find windows across
+On macOS and Windows drivers with catalogue support, call `computer.list_windows(app_name=display_name)` to find windows across
 same-name instances. Select a row from `catalogue.windows` and call `computer.app(row.app_id).read(window=row.window_ref)`.
 On Windows, `computer.app(window_title=title)` binds a unique window by full title.
+Windows `app.reopen()` can restore a hidden or minimized window of the bound instance.
+Windows accepts spellings such as `Enter`, `Esc` and `Ctrl+Shift+N`. Each line break in `type_text`
+sends one Return character. Use `paste` for literal multiline text or tabs. Check the original
+target after dispatch before choosing another action.
 For a new application, the first explicit read requests a nonactivating launch with `SW_SHOWNOACTIVATE` and checks
 for a matching window. The startup summary reports observed foreground changes. An application can ignore the request.
 On macOS and Windows, `app.close_window(ref)` requests normal window closure. The caller handles save prompts.

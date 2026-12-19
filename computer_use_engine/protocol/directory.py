@@ -164,12 +164,17 @@ def decode_directory(value):
         windows = result["windows"]
         identities = {item["window"]["window"] for item in windows}
         foreground = {item["selector"] for item in windows if item["appIsForeground"] is True}
-        if result["platform"] != "macos" or len(identities) != len(windows) or len(foreground) > 1:
+        if result["platform"] not in ("macos", "windows") or len(identities) != len(windows) or len(foreground) > 1:
             raise ValueError("protocol: invalid visible window catalogue")
+        # Windows retains separate identities for the running application and
+        # each of its windows. The latter is the native input binding.
+        prefix = "application:" if result["platform"] == "windows" else "instance:"
         for item in windows:
             surface = item["window"]
             validate_surface(surface)
-            exact_instance = item["selector"].startswith("instance:") and surface["nativeWindow"]
+            exact_instance = item["selector"].startswith(prefix) and surface["nativeWindow"]
+            if result["platform"] == "windows" and not surface["instance"].startswith("instance:"):
+                raise ValueError("protocol: invalid Windows window identity")
             native_metadata = (
                 exact_instance
                 and not surface["accessibility"]

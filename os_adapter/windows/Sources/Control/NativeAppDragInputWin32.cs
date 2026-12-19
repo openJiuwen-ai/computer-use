@@ -16,6 +16,7 @@ namespace ComputerUse.Windows
         readonly PointerDelivery delivery = new PointerDelivery();
         public PointerDelivery Delivery { get { return delivery; } }
         readonly NativePointerPoint origin;
+        readonly int? frameHit;
         readonly NativeAppDragPosition position;
         System.Drawing.Rectangle frame;
         readonly NativeCaptureGeometry canvas = new NativeCaptureGeometry(0, 0, 1, 1, 1);
@@ -31,15 +32,15 @@ namespace ComputerUse.Windows
             sameOwner = NativeDesktopEvents.ObserveHeldOwner(handle);
             Frame(endpoint);
             NativeInputAccess.RequireWindow(handle);
-            if (!Native.IsWindowVisible(handle) || Native.IsIconic(handle) || !Native.IsWindowEnabled(handle))
-                throw new Failure("input_unavailable", "directed drag requires its visible, enabled original window");
             var screen = new Native.POINT { X = (int)Wire.Num(endpoint, "x", Int32.MinValue, Int32.MaxValue),
                                           Y = (int)Wire.Num(endpoint, "y", Int32.MinValue, Int32.MaxValue) };
             origin = new NativePointerPoint(screen.X, screen.Y);
             position = new NativeAppDragPosition(frame.X, frame.Y, origin);
             object raw;
             bool element = endpoint.TryGetValue("recipient", out raw);
-            receiver = NativeClientPoint.Receiver(root, screen, request, skipDisabled: !element);
+            var start = NativeClientPoint.Project(screen, frame, Native.Bounds(handle));
+            frameHit = NativeClientPoint.FrameHit(handle, start, (int)(request.Deadline - Wire.Now));
+            receiver = frameHit.HasValue ? root : NativeClientPoint.Receiver(root, start, request);
             pair = new DirectedInputClient(send, null, root, receiver);
             if (element)
             {
@@ -60,8 +61,8 @@ namespace ComputerUse.Windows
         }
         void RequireFrame()
         {
-            if (Native.Bounds(root.Handle) != frame)
-                throw new Failure("snapshot_expired", "directed window moved during this input step; no new point is selected");
+            if (Native.Bounds(root.Handle).Size != frame.Size)
+                throw new Failure("snapshot_expired", "directed window resized during this input step");
         }
         public NativePointerPoint Resume(Dictionary<string, object> endpoint, Request request)
         {
@@ -76,15 +77,13 @@ namespace ComputerUse.Windows
         public void Reserve(Request request, int duration)
         {
             RequireFrame();
-            pair.Mouse(0x201, origin, request, delivery, duration);
+            pair.Mouse(0x201, origin, request, delivery, frame, duration, frameHit: frameHit);
         }
 
         public IDisposable Acquire(Request request) { return new NativeDesktopLease(request); }
         public void RequireIdle(Request request) { request.Check(); RequireDesktop(); }
         public void RequireDesktop()
         {
-            if (!Native.GenerationTrackingAvailable)
-                throw new Failure("input_unavailable", "original directed recipient lifetime tracking is unavailable");
             try
             {
                 root.Validate(); receiver.Validate();
@@ -110,8 +109,8 @@ namespace ComputerUse.Windows
                 var currentFrame = Native.Bounds(root.Handle);
                 if (!up && currentFrame.Size != frame.Size)
                     throw new Failure("snapshot_expired", "the directed drag window resized during input");
-                var projected = new NativePointerPoint(value.X + currentFrame.X - frame.X,
-                                                       value.Y + currentFrame.Y - frame.Y);
+                var projected = new NativePointerPoint(NativeAppDragPosition.Translate(value.X, frame.X, currentFrame.X),
+                                                       NativeAppDragPosition.Translate(value.Y, frame.Y, currentFrame.Y));
                 var screen = position.MessagePoint(projected, up, currentFrame.X, currentFrame.Y, p => p);
                 try
                 {

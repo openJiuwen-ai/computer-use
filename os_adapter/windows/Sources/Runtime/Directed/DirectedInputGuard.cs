@@ -19,7 +19,9 @@ namespace ComputerUse.Windows
     {
         const string Variable = "COMPUTER_USE_WINDOWS_INPUT_GUARD";
         const string Prefix = "ComputerUse.Input.";
-        internal static string Endpoint { get; private set; }
+        static readonly ManualResetEventSlim bound = new ManualResetEventSlim();
+        static volatile string endpoint;
+        internal static bool Supervised { get { return endpoint != null; } }
 
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
@@ -30,17 +32,45 @@ namespace ComputerUse.Windows
         {
             // Do not propagate the one-use address to applications, UIA
             // workers, capture processes, or a second driver.
-            Endpoint = Environment.GetEnvironmentVariable(Variable);
-            if (Endpoint != null) Environment.SetEnvironmentVariable(Variable, null);
+            endpoint = Environment.GetEnvironmentVariable(Variable);
+            if (Supervised) Environment.SetEnvironmentVariable(Variable, null);
         }
 
-        internal static DirectedInputPeer Connect(int timeout, out StreamReader reader, out StreamWriter writer)
+        static bool Parse(string address, out int pid, out Guid name)
         {
-            var parts = Endpoint.Split(':');
+            pid = 0;
+            name = Guid.Empty;
+            if (String.IsNullOrEmpty(address)) return false;
+            var parts = address.Split(':');
+            return parts.Length == 2 && Int32.TryParse(parts[0], out pid) && pid > 0 &&
+                   Guid.TryParseExact(parts[1], "N", out name);
+        }
+
+        // The driver has exactly one control reader. It can finish an
+        // explicitly deferred launch but can never rebind a live owner.
+        internal static void Bind(string address)
+        {
             int pid;
             Guid name;
-            if (parts.Length != 2 || !Int32.TryParse(parts[0], out pid) || pid <= 0 ||
-                !Guid.TryParseExact(parts[1], "N", out name))
+            if (endpoint != "pending" || !Parse(address, out pid, out name)) return;
+            endpoint = address;
+            bound.Set();
+        }
+
+        internal static DirectedInputPeer Connect(Request request, out StreamReader reader, out StreamWriter writer)
+        {
+            double start = Wire.Now;
+            double until = start + Math.Min(1500, (request.Deadline - start) / 2);
+            while (endpoint == "pending")
+            {
+                DirectedDeadline.BeforeWrite(request);
+                double remaining = until - Wire.Now;
+                if (remaining <= 0) throw new DirectedNotSent("input_unavailable", "input supervisor has not replied");
+                bound.Wait((int)Math.Max(1, Math.Min(20, remaining)));
+            }
+            int pid;
+            Guid name;
+            if (!Parse(endpoint, out pid, out name))
                 throw new IOException("invalid supervised input endpoint");
             var server = new DirectedInputPeer(pid);
             NamedPipeClientStream pipe = null;
@@ -48,7 +78,8 @@ namespace ComputerUse.Windows
             {
                 pipe = new NamedPipeClientStream(".", Prefix + name.ToString("N"), PipeDirection.InOut,
                         PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-                pipe.Connect(timeout);
+                DirectedDeadline.BeforeWrite(request);
+                pipe.Connect((int)Math.Max(1, until - Wire.Now));
                 int actual;
                 if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out actual) || actual != pid || server.HasExited)
                     throw new IOException("input supervisor changed before connection");

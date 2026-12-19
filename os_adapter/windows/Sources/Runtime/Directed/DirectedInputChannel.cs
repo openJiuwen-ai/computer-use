@@ -18,10 +18,46 @@ namespace ComputerUse.Windows
         DirectedInputPeer process;
         StreamWriter writer;
         StreamReader reader;
-        string current;
-        bool persistent, menuPrepared, menuOpen, clipboard, closed;
-        DirectedPair recovery;
-        bool submitted, entered, acknowledged, releasing, borrowed, recovered;
+        // One process, one serialized stream. An unrelated RPC has its own
+        // cleanup and progress, distinct from a drag that spans requests.
+        sealed class Reservation
+        {
+            internal string Current;
+            internal bool MenuPrepared, MenuOpen, Clipboard;
+            internal DirectedPair Recovery;
+            internal bool Submitted, Entered, Acknowledged, Releasing, Borrowed, Recovered;
+
+            internal void Forget()
+            {
+                Current = null;
+                Clipboard = MenuPrepared = MenuOpen = false;
+                var previous = Recovery;
+                Recovery = null;
+                Submitted = Entered = Acknowledged = Releasing = Borrowed = Recovered = false;
+                if (previous != null) previous.CloseRecovery();
+            }
+
+            internal bool FinishRecovered()
+            {
+                bool confirmed = Recovery == null || !Recovery.CaptureUnknown;
+                Forget();
+                return confirmed;
+            }
+
+            internal void Disconnected(int status)
+            {
+                try
+                {
+                    if (status != 0 && Submitted && Recovery != null)
+                        Recovery.Recover(Entered, Acknowledged, Releasing, Borrowed);
+                    Recovered = Current != null;
+                }
+                catch (NativeWindowEnded) { Recovered = true; }
+                finally { if (Recovery != null) Recovery.CloseRecovery(); }
+            }
+        }
+        readonly Reservation gesture = new Reservation(), operation = new Reservation(), menu = new Reservation();
+        bool closed;
         Failure disconnected;
 
         Dictionary<string, object> Receive(int milliseconds)
@@ -32,15 +68,14 @@ namespace ComputerUse.Windows
             return Wire.Object(Wire.Serializer().DeserializeObject(pending.Result));
         }
 
-        void Start(Request request)
+        void Start(Request request, double setupUntil)
         {
             if (process != null) return;
-            if (DirectedInputGuard.Endpoint != null)
+            if (DirectedInputGuard.Supervised)
             {
                 // An explicitly supervised client must not quietly start
                 // an unsupervised owner if its supervisor is unavailable.
-                int wait = (int)Math.Max(1, Math.Min(1500, request.Deadline - Wire.Now));
-                process = DirectedInputGuard.Connect(wait, out reader, out writer);
+                process = DirectedInputGuard.Connect(request, out reader, out writer);
             }
             else
             {
@@ -55,26 +90,26 @@ namespace ComputerUse.Windows
                 reader = child.StandardOutput;
                 writer = new StreamWriter(child.StandardInput.BaseStream, new UTF8Encoding(false)) { AutoFlush = true };
             }
-            int timeout = (int)Math.Max(1, Math.Min(3000, request.Deadline - Wire.Now));
+            int timeout = (int)Math.Max(1, setupUntil - Wire.Now);
             if (!Wire.Bool(Receive(timeout), "ready")) throw new IOException("directed pair owner unavailable");
         }
 
         internal bool HasHeldPair
         {
-            get { lock (gate) return current != null && persistent; }
+            get { lock (gate) return gesture.Current != null; }
         }
         internal bool MenuOpen
         {
-            get { lock (gate) return current != null && menuOpen; }
+            get { lock (gate) return menu.Current != null && menu.MenuOpen; }
         }
 
         internal void EndMenu()
         {
             lock (gate)
             {
-                if (!menuOpen) return;
-                menuOpen = false;
-                EndRequest();
+                if (!menu.MenuOpen) return;
+                menu.MenuOpen = false;
+                Finish(menu);
             }
         }
 
@@ -83,26 +118,10 @@ namespace ComputerUse.Windows
             lock (gate)
             {
                 if (process != null && process.HasExited) Disconnect();
-                return current != null && process == null;
+                return (operation.Current != null || gesture.Current != null || menu.Current != null) && process == null;
             }
         }
 
-        bool FinishRecovered()
-        {
-            bool confirmed = recovery == null || !recovery.CaptureUnknown;
-            Forget();
-            return confirmed;
-        }
-
-        void Forget()
-        {
-            current = null;
-            clipboard = persistent = menuPrepared = menuOpen = false;
-            var previous = recovery;
-            recovery = null;
-            submitted = entered = acknowledged = releasing = borrowed = recovered = false;
-            if (previous != null) previous.CloseRecovery();
-        }
         public object Call(Dictionary<string, object> parameters, Request request)
         {
             Wire.Keys(parameters, "command,timeout");
@@ -113,14 +132,15 @@ namespace ComputerUse.Windows
             lock (gate)
             {
                 if (closed) throw new Failure("input_unavailable", "directed owner closed");
+                var slot = DirectedReservation.Choose(command, operation, gesture, menu, entry => entry.Current);
                 bool finishing = op == "cancel" || op == "endClipboard";
-                if (finishing && id == current && recovered) return FinishRecovered();
+                if (finishing && id == slot.Current && slot.Recovered) return slot.FinishRecovered();
                 if (disconnected != null) throw disconnected;
                 DirectedDeadline.BeforeWrite(request);
                 if (op == "menuContains")
                 {
                     Wire.Keys(command, "op,id,site,menu");
-                    return menuOpen && current == id && recovery.Menu.Contains(
+                    return slot.MenuOpen && slot.Current == id && slot.Recovery.Menu.Contains(
                         new IntPtr(Int64.Parse(Wire.Str(command, "site"))),
                         new IntPtr(Int64.Parse(Wire.Str(command, "menu"))));
                 }
@@ -129,17 +149,17 @@ namespace ComputerUse.Windows
                     Wire.Keys(command, "op,id");
                     // Another operation may already have returned this menu.
                     // Never cancel a replacement pair on a stale worker token.
-                    if (!menuOpen || id != current) return false;
+                    if (!slot.MenuOpen || id != slot.Current) return false;
                     EndMenu();
                     return true;
                 }
                 // The only combined operation is a protected Ctrl+V on
-                // the same document lease. Its cancel closes both resources.
+                // the same addressed lease. Its cancel closes both resources.
                 bool clip = op == "protectClipboard" || op == "confirmClipboard" || op == "endClipboard";
-                bool nested = clip && !finishing && id == current && recovery != null && recovery.Pasting;
+                bool nested = clip && !finishing && id == slot.Current && slot.Recovery != null && slot.Recovery.Pasting;
                 bool opening = op == "reserve" || op == "protectClipboard" && !nested;
-                if (opening && menuOpen) EndMenu();
-                if (opening ? current != null : id != current || !nested && clip != clipboard)
+                if (opening && slot.MenuOpen) EndMenu();
+                if (opening ? slot.Current != null : id != slot.Current || !nested && clip != slot.Clipboard)
                     throw new Failure("stale_target", "directed pair does not belong to the active owner");
                 var shadow = op == "reserve" ? new DirectedPair(command, recoveryOnly: true) : null;
                 Dictionary<string, object> reply;
@@ -149,38 +169,45 @@ namespace ComputerUse.Windows
                     if (disconnected != null) throw disconnected;
                     // The worker still owns its independent snapshot if only
                     // the standby failed. Never start a new standby mid-paste.
-                    if (finishing && process == null && recovered) return FinishRecovered();
+                    if (finishing && process == null && slot.Recovered) return slot.FinishRecovered();
                     if (!opening && process == null)
                         throw new Failure("execution_unknown", "the original directed owner exited");
-                    Start(request);
+                    bool coldReserve = process == null && op == "reserve";
+                    double setupUntil = Math.Min(request.Deadline, Wire.Now +
+                        (coldReserve ? DirectedReservation.SetupMs : DirectedReservation.ReadyMs));
+                    Start(request, setupUntil);
                     DirectedDeadline.BeforeWrite(request);
                     double budget = request.Deadline - Wire.Now;
-                    if (op == "prepare" || op == "press") submitted = true;
+                    if (op == "prepare" || op == "press") slot.Submitted = true;
                     if (op == "menuItem")
                     {
-                        if (recovery == null || recovery.Menu == null || !menuPrepared)
+                        if (slot.Recovery == null || slot.Recovery.Menu == null || !slot.MenuPrepared)
                             throw new Failure("stale_target", "the original menu owner is unavailable");
+                        if (!Wire.Bool(command, "bar"))
+                            slot.Recovery.Menu.TrackSite(new IntPtr(Int64.Parse(Wire.Str(command, "site"))),
+                                                         new IntPtr(Int64.Parse(Wire.Str(command, "menu"))));
                         // If the worker dies during this transition, cancel
                         // it at the request boundary instead of retaining it.
-                        menuOpen = false;
-                        recovery.Menu.Arm();
+                        slot.MenuOpen = false;
+                        slot.Recovery.Menu.Arm();
                     }
-                    if (op == "up" || op == "cancel") releasing = true;
+                    if (op == "up" || op == "cancel") slot.Releasing = true;
                     writer.WriteLine(Wire.Json(Wire.Obj("command", command, "timeout", timeout,
                                                        "until", NativeDragSession.Uptime + budget)));
-                    var until = Wire.Now + Math.Min(2500, Math.Max(1, budget) + 750);
+                    var until = coldReserve ? setupUntil :
+                        Wire.Now + Math.Min(DirectedReservation.ReplyMs, Math.Max(1, budget) + 750);
                     reply = Receive((int)Math.Max(1, until - Wire.Now));
                     if ((op == "press" || op == "prepare") && reply.ContainsKey("beforeButton"))
                     {
-                        if (recovery == null || Wire.Str(reply, "beforeButton") != current)
+                        if (slot.Recovery == null || Wire.Str(reply, "beforeButton") != slot.Current)
                             throw new IOException("unexpected directed queue owner");
                         // Still before DOWN. Return the reason to the same
                         // sender so it can attest that it did not dispatch.
-                        var prepared = Wire.Obj("id", current);
+                        var prepared = Wire.Obj("id", slot.Current);
                         try
                         {
                             request.Check();
-                            recovery.PrepareRecovery();
+                            slot.Recovery.PrepareRecovery();
                             request.Check();
                         }
                         catch (Failure e)
@@ -193,81 +220,83 @@ namespace ComputerUse.Windows
                     }
                     if (op == "press" && reply.ContainsKey("entering"))
                     {
-                        if (Wire.Str(reply, "entering") != current) throw new IOException("unexpected press owner");
-                        entered = true;
-                        borrowed = Wire.Bool(reply, "borrowed");
+                        if (Wire.Str(reply, "entering") != slot.Current) throw new IOException("unexpected press owner");
+                        slot.Entered = true;
+                        slot.Borrowed = Wire.Bool(reply, "borrowed");
                         reply = Receive((int)Math.Max(1, until - Wire.Now));
                     }
                 }
                 catch (Failure) { throw; }
                 catch (Exception error)
                 {
-                    // EOF requests best-effort cancellation in the owner. Do
-                    // not spawn a second sender while delivery is uncertain.
-                    Disconnect();
+                    // A reserve by itself cannot prepare, press or change the
+                    // clipboard. Close the pipe before a fresh attempt. The
+                    // idle peer can only finish its handshake and see EOF.
+                    // A retained pair in any slot still needs its own cleanup.
+                    bool idleReserve = op == "reserve" && operation.Current == null &&
+                        gesture.Current == null && menu.Current == null;
+                    Disconnect(idleReserve);
                     var failure = new Failure(opening ? "input_unavailable" : "execution_unknown",
                         "directed owner unavailable; no event replayed: " + error.Message);
-                    // A startup failure before reserve created no input. A
-                    // failed cleanup or an owner still running is latched by
-                    // Disconnect itself, independently of this request.
-                    if (current != null && !recovered && disconnected == null) disconnected = failure;
+                    // Disconnect latches outstanding cleanup independently
+                    // of the result of this particular exchange.
+                    if (slot.Current != null && !slot.Recovered && disconnected == null) disconnected = failure;
                     throw failure;
                 }
-                if (finishing) Forget();
+                if (finishing) slot.Forget();
                 if (!reply.ContainsKey("ok"))
                 {
                     if (Wire.Bool(reply, "takeover")) throw new InputTakenOver();
                     if (Wire.Bool(reply, "notSent"))
                     {
-                        if (op == "press") entered = false;
-                        if (op == "up") releasing = false;
+                        if (op == "press") slot.Entered = false;
+                        if (op == "up") slot.Releasing = false;
                         throw DirectedNotSent.FromWire(reply);
                     }
                     throw new Failure(Wire.Str(reply, "code"), Wire.Str(reply, "detail"));
                 }
                 if (opening)
                 {
-                    recovery = shadow;
-                    current = id;
-                    clipboard = clip;
+                    slot.Recovery = shadow;
+                    slot.Current = id;
+                    slot.Clipboard = clip;
                     if (clip) return reply["ok"];
-                    if (recovery.Document)
+                    if (slot.Recovery.Document)
                     {
                         // Text goes directly from the UIA worker to the
                         // document. Pin both cleanup peers before activation.
                         using (var self = Process.GetCurrentProcess())
                             return Wire.Obj("owner", process.Id, "driver", self.Id);
                     }
-                    persistent = Wire.Str(command, "kind") == "drag";
                     bool queuedButtons = Wire.Bool(reply, "queuedButtons");
-                    if (persistent || queuedButtons)
+                    if (slot == gesture || queuedButtons)
                         return Wire.Obj("entry", Wire.Bool(reply, "prepare"), "handoff", Wire.Bool(reply, "handoff"),
                                         "queuedButtons", queuedButtons);
                     return Wire.Bool(reply, "prepare");
                 }
                 if (clip) return reply["ok"];
-                if (op == "prepare" && recovery.Menu != null) menuPrepared = true;
+                if (op == "prepare" && slot.Recovery.Menu != null) slot.MenuPrepared = true;
                 if (op == "menuItem")
                 {
                     var popup = new IntPtr(Int64.Parse(Wire.Str(reply, "ok")));
                     if (popup != IntPtr.Zero)
                     {
-                        recovery.Menu.Remember(popup, new IntPtr(Int64.Parse(Wire.Str(command, "sub"))),
+                        slot.Recovery.Menu.Remember(popup, new IntPtr(Int64.Parse(Wire.Str(command, "sub"))),
                                                new IntPtr(Int64.Parse(Wire.Str(command, "site"))));
-                        menuOpen = true;
+                        slot.MenuOpen = true;
                     }
-                    return menuOpen;
+                    return slot.MenuOpen;
                 }
                 if (op == "press")
                 {
-                    acknowledged = true;
-                    borrowed = Wire.Bool(reply, "borrowed");
+                    slot.Acknowledged = true;
+                    slot.Borrowed = Wire.Bool(reply, "borrowed");
                 }
                 // Record the sender's completed step, never a guess made
                 // from the target's state after a crash.
                 if (op == "press" || op == "move")
-                    recovery.RememberCapture(new IntPtr(Int64.Parse(Wire.Str(reply, "capture"))), request.Deadline - Wire.Now);
-                if (op == "up" && !recovery.Document || op == "press" && recovery.Single) Forget();
+                    slot.Recovery.RememberCapture(new IntPtr(Int64.Parse(Wire.Str(reply, "capture"))), request.Deadline - Wire.Now);
+                if (op == "up" && slot.Recovery.EndsOnUp || op == "press" && slot.Recovery.Single) slot.Forget();
                 return reply["ok"];
             }
         }
@@ -276,15 +305,20 @@ namespace ComputerUse.Windows
         {
             lock (gate)
             {
-                if (current == null || persistent || menuOpen) return;
-                // UIA worker death, an unreturned message or a cancelled RPC.
-                // The owner knows whether UP was entered and cannot send it twice.
-                Call(Wire.Obj("command", Wire.Obj("op", clipboard ? "endClipboard" : "cancel", "id", current), "timeout", 500),
-                     new Request(CancellationToken.None, 700));
+                try { Finish(operation); }
+                finally { if (!menu.MenuOpen) Finish(menu); }
             }
         }
 
-        void Disconnect()
+        void Finish(Reservation slot)
+        {
+            if (slot.Current == null) return;
+            // The owner knows whether UP was entered and cannot send it twice.
+            Call(Wire.Obj("command", Wire.Obj("op", slot.Clipboard ? "endClipboard" : "cancel", "id", slot.Current),
+                          "timeout", 500), new Request(CancellationToken.None, 700));
+        }
+
+        void Disconnect(bool idleReserve = false)
         {
             try { if (writer != null) writer.Dispose(); }
             catch (IOException) { }
@@ -293,9 +327,10 @@ namespace ComputerUse.Windows
             {
                 try
                 {
-                    if (!process.WaitForExit(1200))
+                    if (!process.WaitForExit(idleReserve ? 0 : 1200))
                     {
-                        disconnected = new Failure("execution_unknown", "directed owner did not exit within its cleanup allowance");
+                        if (!idleReserve)
+                            disconnected = new Failure("execution_unknown", "directed owner did not exit within its cleanup allowance");
                         return;
                     }
                     int status = process.ExitCode;
@@ -304,17 +339,24 @@ namespace ComputerUse.Windows
                         disconnected = new Failure("execution_unknown", "original input owner could not confirm cleanup");
                         return;
                     }
-                    if (status != 0 && submitted && recovery != null)
-                        recovery.Recover(entered, acknowledged, releasing, borrowed);
-                    recovered = current != null;
+                    try
+                    {
+                        try { operation.Disconnected(status); }
+                        finally { menu.Disconnected(status); }
+                    }
+                    finally { gesture.Disconnected(status); }
                 }
-                catch (NativeWindowEnded) { recovered = true; }
                 catch (Exception e) { disconnected = new Failure("execution_unknown", "directed owner recovery failed: " + e.Message); }
                 finally
                 {
                     process.Dispose();
                     process = null;
-                    if (recovery != null) recovery.CloseRecovery();
+                    if (disconnected != null)
+                    {
+                        if (operation.Recovery != null) operation.Recovery.CloseRecovery();
+                        if (gesture.Recovery != null) gesture.Recovery.CloseRecovery();
+                        if (menu.Recovery != null) menu.Recovery.CloseRecovery();
+                    }
                 }
             }
         }

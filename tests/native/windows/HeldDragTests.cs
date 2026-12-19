@@ -30,7 +30,7 @@ namespace ComputerUse.Windows
         sealed class Input : INativeDragInput
         {
             internal readonly List<NativePointerEvent> Events = new List<NativePointerEvent>();
-            internal bool FailUp, FailDown, ThrowDown, FailMove, FailLease, Desktop = true, BlockNext;
+            internal bool FailUp, ThrowAfterUp, FailDown, ThrowDown, FailMove, FailLease, Desktop = true, BlockNext;
             internal readonly ManualResetEventSlim Entered = new ManualResetEventSlim(false), Continue = new ManualResetEventSlim(false);
             internal int Acquired, Disposed, LeaseThread, Releases;
             internal readonly ManualResetEventSlim Moved = new ManualResetEventSlim(false);
@@ -60,6 +60,7 @@ namespace ComputerUse.Windows
                     if ((value.Flags & 4) != 0 && FailUp || (value.Flags & 2) != 0 && FailDown || (value.Flags & 1) != 0 && FailMove) return 0;
                     lock (Events) Events.Add(value);
                     if ((value.Flags & 4) != 0) Releases++;
+                    if ((value.Flags & 4) != 0 && ThrowAfterUp) throw new Exception("UP lost its reply");
                     if ((value.Flags & 1) != 0) Moved.Set();
                 }
                 return events.Length;
@@ -92,7 +93,10 @@ namespace ComputerUse.Windows
             {
                 string id = Guid.NewGuid().ToString();
                 Require(owner.Admit("drag_begin", Begin(id), true, Request()), "begin must use owner lease");
-                Require(Execute(owner, "drag_begin", Begin(id))["errorCode"] == null, "begin failed");
+                var started = Execute(owner, "drag_begin", Begin(id));
+                Require(started["errorCode"] == null, "begin failed");
+                var submitted = Wire.Object(Wire.Array(Wire.Object(started["impact"])["systemInput"])[0]);
+                Require((int)submitted["accepted"] == input.Events.Count, "the first DOWN lost its accepted prefix");
                 Require(input.Releases == 0 && input.Disposed == 0, "returning from begin released mouse or lease");
                 int count = input.Events.Count;
                 var first = State(owner, id);
@@ -104,8 +108,11 @@ namespace ComputerUse.Windows
                 Require((int)moved["remainingMs"] < (int)first["remainingMs"], "movement renewed deadline");
                 Require(input.Acquired == 1 && input.Events.Count(e => (e.Flags & 2) != 0) == 1, "continuation reacquired lease or pressed again");
                 Require((int)Wire.Object(moved["position"])["x"] == 85, "state did not retain physical position");
-                Execute(owner, "drag_end", Wire.Obj("gestureId", id));
+                var ended = Execute(owner, "drag_end", Wire.Obj("gestureId", id));
+                var up = Wire.Object(Wire.Array(Wire.Object(ended["impact"])["systemInput"])[0]);
+                Require((int)up["accepted"] == 1 && Equals(up["stage"], "input"), "UP belongs to the explicit release");
                 var duplicate = Execute(owner, "drag_end", Wire.Obj("gestureId", id));
+                Require(!Wire.Object(duplicate["impact"]).ContainsKey("systemInput"), "a duplicate release invented input");
                 Require((string)duplicate["dispatch"] == "notDispatched" && (string)duplicate["confirmation"] == "confirmed",
                         "idempotent release claimed a new input dispatch");
                 Require(input.Releases == 1 && input.Disposed == 1 && (string)State(owner, id)["state"] == "released", "release was not paired/idempotent");
@@ -138,6 +145,20 @@ namespace ComputerUse.Windows
         }
         static void Failures()
         {
+            var lost = new Input { ThrowAfterUp = true };
+            using (var owner = new NativeDragSession(() => lost))
+            {
+                string id = Guid.NewGuid().ToString();
+                Execute(owner, "drag_begin", Begin(id));
+                var first = Execute(owner, "drag_end", Wire.Obj("gestureId", id));
+                Require(lost.Releases == 1 && (string)first["dispatch"] == "unknown",
+                        "global UP was repeated after losing its reply");
+                var later = Execute(owner, "drag_end", Wire.Obj("gestureId", id));
+                Require(lost.Releases == 1 && Equals(later["errorCode"], "execution_unknown") &&
+                        Equals(State(owner, id)["state"], "unknown"),
+                        "an unconfirmed global UP was replayed or reported as a successful release");
+            }
+            Require(lost.Releases == 1, "shutdown sent a second release after an unknown UP");
             var input = new Input { FailDown = true };
             using (var owner = new NativeDragSession(() => input))
             {

@@ -174,6 +174,21 @@ class TargetQuery(NativeGraph):
             return False
         return None if UNKNOWN in values or actions["state"] != "complete" else True
 
+    async def _menu_alias(self, token, condition):
+        """UIA views may split a USER menu's label and accelerator at the tab."""
+        name = await self._name(token)
+        if not isinstance(name, str):
+            return False
+        label, _, actual = name.partition("\t")
+        expected, _, shortcut = condition["name"].partition("\t")
+        if not label or label != expected or not (actual or shortcut):
+            return False
+        if shortcut:
+            actual = actual or await self._field(token, "acceleratorKey")
+            if isinstance(actual, str) and actual and actual.strip().casefold() != shortcut.strip().casefold():
+                return False
+        return await self._matches(token, {**condition, "name": name})
+
     @staticmethod
     def _unread_members(edge):
         return (
@@ -304,11 +319,17 @@ class TargetQuery(NativeGraph):
             and any("role" in step for step in path)
         ):
             self.fields = (*self.fields, "roleDescription")
+        if (
+            self.platform == "windows" and "nativeUiaReadV2" in getattr(self.port, "capabilities", ())
+            and any("\t" in step.get("name", "") for step in path) and "acceleratorKey" not in self.fields
+        ):
+            self.fields = (*self.fields, "acceleratorKey")
         selected = self.root.node
         anchors = [selected]
         for step, condition in enumerate(path):
             candidates = [self.root.node] if step == 0 else await self._contents(selected)
             found, visited, incomplete = [], set(), False
+            aliases = {}
             # Native depth limits each collection. The logical search shares
             # the graph's node and time budgets across all of its collections.
             active = set()
@@ -347,6 +368,11 @@ class TargetQuery(NativeGraph):
                 if role == "menu" and self.platform == "windows":
                     menus.add(token)
                 matched = await self._matches(token, condition)
+                if (
+                    matched is False and self.platform == "windows" and role == "menuItem"
+                    and "name" in condition and await self._menu_alias(token, condition)
+                ):
+                    aliases[token] = menus.intersection(active)
                 incomplete |= matched is None
                 if matched is True:
                     # Remember only the exact menu ancestors on this
@@ -378,6 +404,11 @@ class TargetQuery(NativeGraph):
                     "observation_incomplete",
                     f"Path step {step + 1} cannot establish a unique match from the available facts.",
                 )
+            if not found and aliases:
+                if len(aliases) > 1:
+                    self.fail("ambiguous_target", f"Path step {step + 1} matches several menu items.")
+                found.append(next(iter(aliases)))
+                self.menus.update(aliases[found[0]])
             if not found:
                 self.fail("element_not_found", f"No native element matches path step {step + 1}.")
             selected = found[0]

@@ -28,6 +28,7 @@ from computer_use.native.contracts import (
     ClickTransportEvidence,
     Confirmation,
     CurrentReceiverEvidence,
+    DesktopImpact,
     Dispatch,
     Facts,
     GlobalTarget,
@@ -178,7 +179,46 @@ def decode_native_impact(value):
     if value is None:
         return None
     desktop = value.get("desktopChanges")
-    return NativeImpact(
+    detail = {}
+    if any(field in value for field in ("observations", "revocationReason", "clipboardProgress", "systemInput")):
+        detail["observations"] = tuple(
+            {
+                "stage": item["stage"],
+                "time_ms": item["timeMs"],
+                "source": item["source"],
+                "foreground": item["foreground"],
+                "activations": item["activations"],
+                "focus_known": item["focusKnown"],
+                "activity_known": item["activityKnown"],
+            }
+            for item in value.get("observations", ())
+        )
+        detail["revocation_reason"] = value.get("revocationReason")
+        detail["clipboard_progress"] = tuple(
+            {"phase": item["phase"], "status": item["status"], "time_ms": item["timeMs"], "sequence": item["sequence"]}
+            for item in value.get("clipboardProgress", ())
+        )
+        counts = {}
+        for batch in value.get("systemInput", ()):
+            stage, entered, returned = batch["stage"], batch["entered"], batch["returned"]
+            if (
+                stage in counts or returned > entered or entered > batch["offered"]
+                or batch["accepted"] > batch["offered"] - (entered - returned)
+                or returned < entered and not batch["uncertain"]
+            ):
+                raise ValueError("protocol: inconsistent SendInput event counts")
+            counts[stage] = {
+                "stage": stage,
+                "entered": entered,
+                "returned": returned,
+                "offered": batch["offered"],
+                "accepted": batch["accepted"],
+                "uncertain": batch["uncertain"],
+                "last_error": batch["lastError"],
+            }
+        detail["system_input"] = tuple(counts.values())
+    impact_type = DesktopImpact if detail else NativeImpact
+    return impact_type(
         value["coverage"],
         tuple(InputEffect(**item) for item in value["effects"]),
         Knowledge(value["foregroundChanged"]),
@@ -192,6 +232,7 @@ def decode_native_impact(value):
             **({"capture": desktop["capture"]} if "capture" in desktop else {}),
             **({"cursor_clip": desktop["cursorClip"]} if "cursorClip" in desktop else {}),
         },
+        **detail,
     )
 
 
@@ -400,7 +441,12 @@ class ConnectionPort:
         )
         if virtual_input:
             request["virtualInput"] = "v1"
+        if self.platform == "windows" and mode == "write" and "nativeDispatchEvidenceV1" in self.capabilities:
+            request["dispatchEvidence"] = "v1"
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
+        if value.get("dispatchEvidence") != request.get("dispatchEvidence"):
+            self.calls.retired = True
+            raise ValueError("Native begin did not preserve dispatch evidence negotiation")
         if value.get("virtualInput") != request.get("virtualInput"):
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested virtual input contract")
@@ -553,6 +599,7 @@ class ConnectionPort:
         receiver=None,
         basis=(),
         current_receiver=False,
+        minimum=False,
     ):
         self._check(operation)
         launch = isinstance(target, ApplicationBinding)
@@ -564,6 +611,13 @@ class ConnectionPort:
         if invalid_launch:
             raise ValueError("Application launch cannot select an element or editor")
         query = dict(kind="launch") if launch else dict(kind="inputContext", within=list(within))
+        if minimum:
+            if (
+                self.platform != "windows" or "nativeDirectedFallbackV1" not in self.capabilities
+                or launch or target.surface is None or actuator or receiver or basis or current_receiver
+            ):
+                raise ValueError("Address-only inspection requires an original Windows input binding")
+            query["minimum"] = True
         if current_receiver:
             invalid_basis = (
                 True
@@ -756,6 +810,8 @@ class ConnectionPort:
             receiver=receiver,
             application_menu=value.get("applicationMenu"),
             unavailable_reason=value.get("unavailableReason"),
+            address_issue=value.get("addressIssue"),
+            selection_issue=value.get("selectionIssue"),
             action_intent_offers=action_offers,
         )
 
@@ -1158,6 +1214,8 @@ class ConnectionPort:
         )
         if decode_binding(result["binding"]) != target:
             raise ValueError("Application reopen returned a different running instance")
+        if "impact" in result:
+            return {**result, "impact": decode_native_impact(result["impact"])}
         return result
 
     async def prepare_observation(self, operation, target, timeout_ms):
@@ -1263,8 +1321,12 @@ class ConnectionPort:
                 "invalid_request",
                 "execute",
             )
+        # A Windows execute carries the original bound primitive ID. Only
+        # the driver that declared it can execute it. The older catalogue
+        # flags describe discovery, not an extra wire requirement here.
         if (
-            command.intent.kind == "replace"
+            self.platform != "windows"
+            and command.intent.kind == "replace"
             and command.primitive.unit == "key_sequence"
             and "nativeTextReplacement" not in self.capabilities
         ):
@@ -1274,7 +1336,8 @@ class ConnectionPort:
                 "execute",
             )
         if (
-            command.primitive.unit == "pointer_sequence"
+            self.platform != "windows"
+            and command.primitive.unit == "pointer_sequence"
             and command.target.node is not None
             and "nativeElementPointer" not in self.capabilities
         ):

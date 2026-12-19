@@ -76,12 +76,18 @@ namespace ComputerUse.Windows
             foreach (string key in new[] { "window", "pid", "started", "surface" })
                 if (!Equals(start[key], end[key]))
                     throw new Failure("stale_target", "the drag endpoints now belong to different windows");
-            if (!NativeWriteOperation.Same(Wire.Object(start["frame"]), Wire.Object(end["frame"])))
-                throw new Failure("snapshot_expired", "window moved during drag endpoint resolution");
-            if (Equals(start["x"], end["x"]) && Equals(start["y"], end["y"]))
+            // The two lookups may straddle a translation. The endpoint
+            // contracts carry screen coordinates and their own frame origins.
+            var a = Wire.Object(start["frame"]);
+            var b = Wire.Object(end["frame"]);
+            if (!Equals(a["width"], b["width"]) || !Equals(a["height"], b["height"]))
+                throw new Failure("snapshot_expired", "window resized during drag endpoint resolution");
+            int x = NativeAppDragPosition.Translate((int)end["x"], (int)b["x"], (int)a["x"]);
+            int y = NativeAppDragPosition.Translate((int)end["y"], (int)b["y"], (int)a["y"]);
+            if (Equals(start["x"], x) && Equals(start["y"], y))
                 throw new Failure("input_unavailable", "the resolved drag endpoints coincide");
             parameters = Wire.Obj("gestureId", Guid.NewGuid().ToString("D"),
-                                  "x", start["x"], "y", start["y"], "toX", end["x"], "toY", end["y"],
+                                  "x", start["x"], "y", start["y"], "toX", x, "toY", y,
                                   "timeoutMs", Math.Max(1000, Math.Min(60000, (int)(request.Deadline - Wire.Now))));
             return start;
         }

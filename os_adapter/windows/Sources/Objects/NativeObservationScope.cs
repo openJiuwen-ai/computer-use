@@ -38,9 +38,18 @@ namespace ComputerUse.Windows
                 return State == NativeOwnershipState.Confirmed;
             }
         }
+        internal bool ConfirmsOwner(Func<NativeObservationScope> controlView)
+        {
+            if (RestrictInput || State != NativeOwnershipState.Unknown)
+                return Confirmed && !RestrictInput;
+            // The filtered path can independently reach the same HWND.
+            // It cannot overturn a known boundary or prove a negative.
+            var alternate = controlView();
+            return alternate.Confirmed && !alternate.RestrictInput;
+        }
         internal static NativeObservationScope Unknown(string detail)
         {
-            return new NativeObservationScope(NativeOwnershipState.Unknown, detail, true);
+            return new NativeObservationScope(NativeOwnershipState.Unknown, detail);
         }
         internal static NativeObservationScope DeferredRelation
         {
@@ -87,8 +96,7 @@ namespace ComputerUse.Windows
                     handle = tree.Handle(element);
                     if (tree.Inside(handle))
                         return new NativeObservationScope(NativeOwnershipState.Confirmed,
-                                                          "Native HWND belongs to the selected window." + incomplete,
-                                                          incomplete.Length != 0);
+                                                          "Native HWND belongs to the selected window." + incomplete);
                 }
                 catch (Exception error)
                 {
@@ -157,6 +165,28 @@ namespace ComputerUse.Windows
     }
     internal static class NativeObservationIdentity
     {
+        internal static void RequireOriginal(string expected, Func<string> identity, Request request)
+        {
+            request.Check();
+            string current;
+            try
+            {
+                current = identity();
+            }
+            catch (ElementNotAvailableException)
+            {
+                throw new Failure("stale_target", "the retained native UIA object was destroyed");
+            }
+            catch (Exception error)
+            {
+                NativeObservationOwnership.PropagateBoundary(error, request);
+                return; // Node still requires a positive owner on this same object.
+            }
+            request.Check();
+            if (!String.IsNullOrEmpty(expected) && !String.IsNullOrEmpty(current) && current != expected)
+                throw new Failure("stale_target", "native UIA element identity changed");
+        }
+
         // RuntimeId is opaque and reusable. Refreshing a retained input
         // reference requires the native comparison, not a new COM pointer or
         // a same-name/runtime guess. Inconclusive queries retain the old ref.
@@ -168,7 +198,10 @@ namespace ComputerUse.Windows
             {
                 try
                 {
-                    if (previousRuntime() != runtime)
+                    string previous = previousRuntime();
+                    if (String.IsNullOrEmpty(previous))
+                        return NativeObservationIdentityState.Ambiguous;
+                    if (previous != runtime)
                         return NativeObservationIdentityState.Changed;
                 }
                 catch (ElementNotAvailableException)
@@ -240,14 +273,14 @@ namespace ComputerUse.Windows
         }
     }
 
-    // The restriction is fixed when the reference is created. A read refresh
-    // cannot upgrade it; a separately confirmed reference uses another key.
+    // Preserve positive conflicts. Missing RuntimeId prevents identity-based
+    // coalescing, but the original retained COM object can still be addressed.
     internal sealed class NativeObservationAuthority
     {
         internal readonly bool ObservationOnly;
         internal NativeObservationAuthority(NativeObservationScope ownership, string runtime, bool inherited)
         {
-            ObservationOnly = inherited || ownership.RestrictInput || String.IsNullOrEmpty(runtime);
+            ObservationOnly = inherited || ownership.RestrictInput;
         }
         internal string IdentityKey(string surface, string runtime)
         {

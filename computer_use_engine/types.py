@@ -195,6 +195,12 @@ class ActualInputImpact(Protocol):
         "notUsed", "notNeeded", "restored", "ownershipLost", "retained", "unavailable", "failed", "unknown"
     ]
     omitted_effects: int
+    # Optional on older drivers. Windows dispatch evidence lists only
+    # state and timing facts, never text or clipboard contents.
+    observations: tuple[Mapping[str, object], ...]
+    revocation_reason: str | None
+    clipboard_progress: tuple[Mapping[str, object], ...]
+    system_input: tuple[Mapping[str, object], ...]
 
 
 class InputProgress(Protocol):
@@ -221,13 +227,15 @@ class InputAttempt(Protocol):
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
-    mechanism_family: Literal["virtualRuntime", "documentCommand"] | None
+    mechanism_family: Literal["virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus"] | None
     input_progress: InputProgress | None
+    transport: Mapping[str, object]
 
 
 class ActionImpact(Protocol):
     global_input_allowed: bool
     attempts: tuple[InputAttempt, ...]
+    decisions: tuple[Mapping[str, object], ...]
 
 
 class TextPage(Protocol):

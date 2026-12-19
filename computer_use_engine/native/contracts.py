@@ -312,7 +312,7 @@ SelectedReceiver = VirtualReceiver | FocusMember | FocusScope
 
 @dataclass(frozen=True)
 class CurrentReceiverEvidence:
-    """Query-only current focus and its evidenced path to the requested scope.
+    """Current local recipient or the requested scope's own native address.
 
     ``ancestors`` runs from the immediate parent to the requested container,
     inclusive. It says nothing about unrelated children or parents above that
@@ -324,13 +324,13 @@ class CurrentReceiverEvidence:
     node: str | None = None
     ancestors: tuple[str, ...] = ()
     detail: str = ""
-    source: Literal["nativeEditor"] | None = None
+    source: Literal["nativeEditor", "nativeWindow"] | None = None
 
     def __post_init__(self):
         if self.source is not None and (
-            self.source != "nativeEditor" or self.state != "confirmed" or self.ancestors
+            self.source not in ("nativeEditor", "nativeWindow") or self.state != "confirmed" or self.ancestors
         ):
-            raise ValueError("An exact native editor must be its own receiver scope")
+            raise ValueError("An exact native address must be its own receiver scope")
         if self.state not in ("confirmed", "absent", "unavailable", "conflict"):
             raise ValueError("Invalid current receiver evidence state")
         if not isinstance(self.ancestors, tuple) or len(set(self.ancestors)) != len(self.ancestors):
@@ -519,6 +519,16 @@ class NativeImpact:
 
 
 @dataclass(frozen=True)
+class DesktopImpact(NativeImpact):
+    """Additional owner observations, only when negotiated and reported."""
+
+    observations: tuple[Mapping[str, Any], ...] = ()
+    revocation_reason: str | None = None
+    clipboard_progress: tuple[Mapping[str, Any], ...] = ()
+    system_input: tuple[Mapping[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class Primitive:
     """Driver-declared execution unit with its support and readiness evidence."""
 
@@ -549,7 +559,9 @@ class Primitive:
         | None
     ) = None
     satisfies_intent: Literal["openMenu"] | None = None
-    mechanism_family: Literal["virtualRuntime", "documentCommand"] | None = None
+    mechanism_family: (
+        Literal["virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus"] | None
+    ) = None
 
     def __post_init__(self):
         from computer_use.protocol.execution import unit_contracts, validate_preparation_options, validate_text_route
@@ -611,6 +623,8 @@ class Facts:
 
     unavailable_reason: str | None = None
     action_intent_offers: bool = False
+    address_issue: str | None = None
+    selection_issue: str | None = None
 
     def __post_init__(self):
         if len({p.id for p in self.primitives}) != len(self.primitives):

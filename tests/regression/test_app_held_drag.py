@@ -167,6 +167,41 @@ def test_retained_host_cleanup_releases_app_gesture_through_original_directed_di
     assert all(not r.intent.global_input for r in app_inputs(controller))
 
 
+@pytest.mark.parametrize("dispatch", ["unknown", "dispatched", "notDispatched"])
+def test_windows_release_preserves_first_up_even_at_public_close(app_hold, dispatch):
+    computer, controller, app = app_hold
+    controller.port.platform = "windows"
+    gesture = app.begin_drag((10, 20), window=7)
+    previous = controller.run
+    releases = []
+
+    async def run(request):
+        if isinstance(request, AppDragInput) and request.intent.kind == "drag_end":
+            releases.append(request)
+            if len(releases) == 1:
+                failure = ComputerUseError({
+                    "code": "execution_unknown", "target": "App.begin_drag", "detail": "original UP acknowledgment",
+                    "effect": "none" if dispatch == "notDispatched" else "possible",
+                    "impact": {"attempts": [{"route": "app_drag", "dispatch": dispatch, "cleanup": "failed"}]},
+                })
+                failure.scope_cleanup = "unknown"
+                raise failure
+        return await previous(request)
+
+    controller.run = run
+    with pytest.raises(ComputerUseError, match="original UP"):
+        gesture.release()
+    if dispatch == "notDispatched":
+        gesture.release()
+    else:
+        with pytest.raises(ComputerUseError, match="original UP") as repeated:
+            gesture.release()
+        assert repeated.value.impact["attempts"][0]["dispatch"] == dispatch
+        assert repeated.value.scope_cleanup == "unknown"
+    computer.close()
+    assert len(releases) == (2 if dispatch == "notDispatched" else 1)
+
+
 def test_missing_app_capability_never_creates_or_sends_hold(app_hold):
     _, controller, app = app_hold
     controller.port.capabilities = {"nativeGlobalInput", "nativeHeldDragStateV1"}

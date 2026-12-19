@@ -8,10 +8,11 @@ namespace ComputerUse.Windows
     // Keep it independent of capture scaling and screenshot pixel budgets.
     internal sealed class NativeCapturedWindowFrame
     {
-        internal readonly int X, Y, NativeWidth, NativeHeight;
-        internal NativeCapturedWindowFrame(int x, int y, int width, int height)
+        internal readonly int X, Y, NativeWidth, NativeHeight, Dpi;
+        internal NativeCapturedWindowFrame(int x, int y, int width, int height, int dpi = 0)
         {
             X = x; Y = y; NativeWidth = width; NativeHeight = height;
+            Dpi = dpi;
         }
         internal static NativeCapturedWindowFrame From(NativeCaptureGeometry geometry)
         {
@@ -37,11 +38,22 @@ namespace ComputerUse.Windows
                 points[index] = Project(capture, currentWindow, originalPoints[index]);
         }
 
+        // A retained pixel can follow a DPI change when both dimensions
+        // confirm the same scale. Never stretch it to fit an arbitrary resize.
+        static bool Scaled(NativePointerCapture capture, NativeCapturedWindowFrame current)
+        {
+            var box = capture.WindowBounds;
+            return current != null && current.Dpi > 0 && capture.Dpi > 0 && current.Dpi != capture.Dpi &&
+                Math.Abs((long)box.NativeWidth * current.Dpi - (long)current.NativeWidth * capture.Dpi) * 2 <= capture.Dpi &&
+                Math.Abs((long)box.NativeHeight * current.Dpi - (long)current.NativeHeight * capture.Dpi) * 2 <= capture.Dpi;
+        }
+
         internal static void RequireWindow(NativePointerCapture capture, NativeCapturedWindowFrame frozenWindow,
                                            NativeCapturedWindowFrame currentWindow, bool ownedDrag)
         {
             if (ownedDrag)
                 return; // Preserve the original absolute path under its actual mouse grab.
+            if (frozenWindow == null && Scaled(capture, currentWindow)) return;
             var expected = frozenWindow ?? NativeCapturedWindowFrame.From(capture.WindowBounds);
             if (currentWindow == null || currentWindow.NativeWidth != expected.NativeWidth ||
                 currentWindow.NativeHeight != expected.NativeHeight ||
@@ -56,8 +68,15 @@ namespace ComputerUse.Windows
             if (capture.Binding["surface"] == null)
                 return original;
             RequireWindow(capture, null, currentWindow, false);
-            long x = (long)original.X + currentWindow.X - capture.WindowBounds.X;
-            long y = (long)original.Y + currentWindow.Y - capture.WindowBounds.Y;
+            var frame = capture.WindowBounds;
+            long x = (long)original.X - frame.X, y = (long)original.Y - frame.Y;
+            if (Scaled(capture, currentWindow))
+            {
+                x = (long)Math.Floor((double)x * currentWindow.NativeWidth / frame.NativeWidth);
+                y = (long)Math.Floor((double)y * currentWindow.NativeHeight / frame.NativeHeight);
+            }
+            x += currentWindow.X;
+            y += currentWindow.Y;
             if (x < Int32.MinValue || x > Int32.MaxValue || y < Int32.MinValue || y > Int32.MaxValue)
                 throw new Failure("snapshot_expired", "translated window point exceeds physical screen coordinates");
             var translated = new NativePointerPoint((int)x, (int)y);

@@ -40,7 +40,36 @@ Python transport ── begin 能力协商 ── Windows 常驻驱动（本次�
 5. [DirectedPair](../os_adapter/windows/Sources/Control/Directed/DirectedPair.cs) 区分预留、可选准备、按下、移动、松开或取消。预留不发送输入。准备可能改变局部焦点或悬停。进入按下前向常驻驱动交接清理所需的最少信息。只有已绑定的目标可以收消息。松开是否送达无法确定时不会重放。
 6. SDK 分开返回准备、派发、已确认进度、清理和桌面影响。用户可以继续观察目标，判断是否真的点中、改字或滚动。[回执与使用方式](mcp.md#后台输入与回执)给出了字段的含义。
 
+### 路线不可用时如何继续
+
+[公开操作清单](../tests/regression/windows_fixtures/dispatch_matrix.md)列出各操作的原始目标和独立机制。Windows 通过 `nativeWindowCatalogue`、`nativeDirectedFallbackV1` 和 `nativeDispatchEvidenceV1` 分别声明窗口目录、原地址检查和派发证据。旧驱动沿用已支持的路径。新协议字段仅在协商后使用。
+
+[写入流程](../computer_use_engine/interaction/write/pipeline.py)保留调用原意、限定窗口、具体元素或截图引用，用同一个调用期限处理准备、执行和清理。出现局部解析失败、空候选或某个机制确定没有提交时，[决策步骤](../computer_use_engine/interaction/write/passes/write_replan_gate.py)结合已尝试的路线继续处理。相同机制换了候选 ID 也不能重新发送。用户接管、取消或已知原对象销毁时停止新增输入。
+
+例如，按钮没有可读边界时，仍可使用同一对象的 Invoke。只有点位可用时，仍可向原接收者发鼠标消息。短时调用会为直接派发留出时间，直接地址不可用时仍可检查独立对象方法。右键、双击和强制指针不能降成 Invoke。准备失败与输入进入目标后未返回分别记录，后者不能靠重复执行来确认效果。
+
+首次连接时，等待发送进程就绪与首次预留共用原来的 5.5 秒上限，仍受本次调用期限约束。单次键鼠输入的 4 秒配对时间从发送进程接受预留开始计算。预留本身不会发送输入。没有待释放的手势、菜单或操作时，若预留失败，关闭空闲连接后可以继续评估其他路线。已经进入发送阶段的动作仍保留原有的进度与配对清理。
+
+对系统菜单，`open_menu()`、普通点击和按键可连续使用。快捷键或另一会话先打开菜单时，驱动从当前弹窗、所有者线程、菜单句柄和项位置确认接收者。已打开的菜单不必再次激活。原编辑框仍有插入点时，发往应用的导航键由当前菜单循环处理。结束本次按键配对时保留菜单，菜单关闭后应用自行决定下一个接收者。驱动不直接构造命令 ID 执行业务。
+
+查看 `impact["decisions"]` 可以追踪停止阶段、原地址类型、预期机制与尚未解释的缺口。每条证据只解释对应的机制。
+
+| 回执字段 | 已查明的事实 | 对其他输入的影响 |
+|---|---|---|
+| `address_issue = otherControl` | 检查的点位命中另一控件 | 原对象的等价动作仍可独立尝试 |
+| `address_issue = sharedReceiver` | 原元素共用窗口，当前键盘接收者无法指向它 | 其他可寻址的对象操作保持可用 |
+| `selection_issue = ancestorWindow` | 元素借用了祖先窗口，无法按独立 Edit 控件插入 | 仍可恢复原控件的本地焦点或使用按键 |
+| `address_issue = noMenuSurface` | 已收起的子菜单项和父菜单均无可指向的区域，且原对象没有可用命令 | 仅解释这次旧菜单项的零派发，其他菜单仍可使用 |
+
+读取失败本身无法证明上述冲突。短时调用优先检查原地址时，如果该路线明确没有提交，剩余时间仍会用于检查其他机制。工具结果还会保留已提交的前缀和清理事实。写后读取失败不会撤销已经发生的写入。
+
+每次输入的 `attempts[].cleanup` 保留原生执行当时的清理结果。写后观察结束时，前台恢复情况由 `actual.foreground_restoration` 表示。如果这一步无法确认，错误和操作事件还会单列 `scope_cleanup = unknown`。即使两处清理结果不同，已经派发的动作也不应重发。
+
 ### 已运行应用的绑定
+
+在 Windows 上，`computer.app(selector).element("名称")` 可以直接查询运行中的应用。首次调用先协商平台，再查询该实例的窗口和可用控件根，逐窗核对实际匹配。多个控件同名时可以用路径或 `window=` 明确目标。数字引用只指向曾经返回的对象。首次调用 `app.reopen()` 也会让原生驱动检查窗口是否已经最小化。
+
+窗口目录和截图可以在 UIA 首次读取超时时返回。如果只交付了一个可以确认身份的窗口，随后按名称或路径查找元素时，SDK 会在本次查询的预算内补取该窗口的 UIA 根。新取得的焦点、同名窗口或旧数字引用都不能代替这个窗口。单独补取查询根不会改变默认键盘目标、截图坐标或已交付的控件树。
 
 部分受限窗口允许读取进程名，却不允许读取启动时间。过去一处缺失会使整个进程名目录不可用。[Win32 目录](../os_adapter/windows/Sources/Objects/NativeStore.cs)现在在能核实窗口与进程对应关系时保留这个名称，并明确标记应用身份缺失。[应用匹配](../computer_use_engine/native/query/directory.py)可以用它排除不相关的名称，不能仅凭它选择进程。同名冲突、应用标识与启动项解析仍保留相应的不确定性。这项处理不扩大输入权限。
 
@@ -82,12 +111,12 @@ stateDiagram-v2
 
 | 能力 | 驱动实际做的事 | 仍须验证的边界 |
 | --- | --- | --- |
-| 截图点、元素点击 | 普通左键可使用等价的控件主动作。指针路线从原窗口客户区确定接收者，保留指定按钮及次数 | 右键、双击和 `force_pointer=True` 不会改成单次控件调用。框架可自行忽略消息 |
+| 截图点、元素点击 | 普通左键可使用等价的控件主动作。按整窗命中区分客户区、菜单栏和边框。客户区使用 [MapWindowPoints](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-mapwindowpoints) 转换单点，非客户区保留屏幕坐标和命中代码 | 右键、双击和 `force_pointer=True` 保留指定按钮及次数。应用可自行忽略消息 |
 | 拖动与捕获变更 | 每次移动和松开前用 [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo) 读取目标线程的实际捕获，在同一根窗口、进程和接收线程内重新换算坐标。未观察到捕获时保持定向拖动的原接收者。观察到捕获且随后释放时，只在原窗口内重新命中 | 跨线程或弹窗转移没有可验证的原绑定时停止。已有菜单、移动调整或捕获不能被新按下覆盖 |
 | 滚动 | 先使用可核实的视口能力。窗口消息的滚轮坐标采用屏幕坐标，长滚动分段检查接管 | 共享表面可用局部捕获投递横向和纵向滚轮。控件可能忽略滚轮或改变实际滚动距离 |
 | 文字、按键与修饰键 | 复核窗口局部焦点、真实编辑器及文档。单键按下和松开由同一所有者处理。组合键可在原窗口的独立后台队列中投递，带有 Shift、Ctrl、Alt 和 Win 的同步状态 | 排队消息的处理时刻由应用决定。不能用短暂的同步键态模拟所有组合键。输入法合成、系统快捷键和应用自定义绑定不能一概保证 |
 | 整段替换 | 先用控件自身的选区协议。无可用范围或无法确认时，向同一接收者派发 Ctrl+A，再发送正文或清空命令 | 选区和正文分开记录。应用可重映射 Ctrl+A 或再次修改选区，需核对实际文本 |
-| 粘贴 | 窗口可定向接收 `WM_PASTE`。异步文档可在原内容可备份时接收定向 Ctrl+V | 剪贴板仍为系统共享。其他读者可能看到临时内容，用户的新复制优先 |
+| 粘贴 | 支持 `WM_PASTE`、定向 Ctrl+V 和从原窗口菜单核实的粘贴命令。发出后不根据文本是否可见改发第二遍 | 剪贴板仍为系统共享。其他读者可能看到临时内容，用户的新复制优先 |
 | 菜单 | 检查原窗口的菜单、路径与当前展开层级，向原队列发送菜单导航 | 避开会生成桌面按键的代理。系统弹出窗口在调整层级前可能短暂遮挡前台 |
 
 [DirectedQueueState](../os_adapter/windows/Sources/Control/Directed/DirectedQueueState.cs) 在 SDK 自己的无窗口线程上短时关联非前台输入队列。先检查活跃窗口、线程、捕获、物理按键和冲突，成功后再读当前键表。只调整本次操作涉及的高位。[同步状态投影](../os_adapter/windows/Sources/Control/VirtualInput/QueueModifiers.cs)按本次操作设置 Shift、Ctrl、Alt 和 Win，清除不需要的修饰位。前三种修饰键同时置通用位和左键位，Win 使用左键位。清掉对应右键高位，保留切换位和无关键位。无修饰点击、移动和滚轮需要中性修饰状态。不会释放用户在前台按住的键。松开前先清主键，完成后再清借用的修饰位并解除关联。不会恢复一份过期的整表快照。原生编辑框已有非空选区时，设置鼠标高位可能导致按下等待真实拖动，因此该路径只使用定向消息携带的按钮掩码。
@@ -108,7 +137,7 @@ stateDiagram-v2
 
 菜单在派发前消失、只读的命令查询未获答复时，驱动仍可重新核实原接收者并发送按键。若已经开始调用命令，即使返回错误，也不会补发。窗口在准备中确认接收局部焦点通知后，无须再提供标准文本框才能接收 App 按键。键盘布局没有翻译出独立字符时，仍发送按下与释放，省略字符消息。
 
-同一 Scintilla 视图可由多个标签共享。标签数量不能代表文档发生改变。驱动在检查、执行和逐次投递前核对编辑器报告的文档标识，发现改变时停止。控件可写属性缺失时可沿已验证的字符路线投递。明确只读、已禁用或已换目标仍会阻止相应的文本操作。
+同一 Scintilla 视图可由多个标签共享。标签数量不能代表文档发生改变。驱动在检查、执行和逐次投递前核对编辑器报告的文档标识，发现改变时停止。只读、禁用和缺少可写属性会影响对应编辑方法的选择。仍能定位原接收者时，字符和按键投递由应用自行处理。
 
 驱动把主键按下和释放发往同一接收者，保持修饰状态直到主键释放。含 Alt 且不含 Ctrl 的组合使用 [WM_SYSKEYDOWN](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeydown) 和 [WM_SYSKEYUP](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-syskeyup)。`Ctrl+N` 不追加字母 n。应用仍可忽略按键或自行处理，调用方可在收到 `dispatched` 后读取窗口确认。无法隔离修饰状态时，驱动不会只发主键，也不会自动调用全局输入。
 
@@ -156,6 +185,12 @@ stateDiagram-v2
 
 另外，Windows 的 [CreateSyntheticPointerDevice](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createsyntheticpointerdevice) 提供触摸和笔设备模式。[SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 把事件加入系统输入流。这两项接口均不提供为指定 HWND 设置独立 `GetCursorPos` 读数的参数。
 
+### 窗口截图点与子窗口
+
+`App.click(at=…)` 和 `App.scroll(at=…)` 用窗口截图坐标时，目标由原窗口和图上的点确定。应用可能在检查与派发之间重建子窗口。发出第一条指针或滚轮消息前，驱动会复核原窗口身份，在原窗口内按当前几何重新命中接收者。子窗口消失本身不能证明整窗坐标已经失效。
+
+双击的后一次按下和多页滚动的后续消息仍须匹配首次接收者。已绑定的元素和依赖具体控件的等价动作也保留各自的身份检查。应用在原位置放上同名控件时，旧元素引用不能操作新控件。
+
 ### 原窗口截图中位于显示器外的像素
 
 窗口图像可能包含当前显示器无法显示的客户区。对这样的像素，`App.click`、`App.scroll` 和定向拖动先按原图和窗口的当前平移得到坐标，再在原窗口内检查实际接收者。窗口尺寸改变、保留图像外的点、错误的客户区和消息装不下的坐标仍会失败。仅凭屏幕坐标为负不能判定目标无效。元素的可用性与可见性检查保持独立。
@@ -163,6 +198,10 @@ stateDiagram-v2
 [按钮消息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttondown)使用客户区坐标，[滚轮消息](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel)携带有符号的屏幕坐标。此前，窗口定向输入和全局指针共用显示器范围检查，导致图像内的有效像素在确定接收窗口前就被拒绝。[坐标投影](../os_adapter/windows/Sources/Control/NativeCapturedPointerFrame.cs)现在只在依赖物理显示器的路线检查该条件。桌面图像和 `Computer` 全局指针仍只能落在显示器上。该改动不会把窗口移回屏内或把鼠标移到目标位置。
 
 ### 共享窗口表面的处理
+
+验证已绑定的 UIA 元素时，先沿原始视图查找所属窗口。原始父级查询中断时，再从同一元素沿[控件视图](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomation-get_controlviewwalker)查找能确认原窗口的祖先。两种视图的节点范围不同，详见微软的[自动化树概述](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-treeoverview)。如果已经确认元素属于别的窗口，或先前交付的引用仅供观察，不使用控件视图覆盖这个结论。
+
+普通截图点单击会在实际接收窗口内查找覆盖原点的按钮。无须应用或框架名称匹配。同级控件和祖先均支持这一命中、按钮只有一个明确主动作时，驱动才提供 [Invoke](../os_adapter/windows/Sources/Control/Click/NativeCapturedPointClick.cs)。调用前再次核对同一控件与当前命中。查不到或存在歧义时保留坐标路线，右键、双击和强制指针也保留原手势。
 
 [元素命中](../os_adapter/windows/Sources/Control/NativeWindowElementHit.cs)在桌面点落入遮挡窗口时，沿保留的 UIA 身份回到当前接收窗口。选中标签页可以在自动化树中包含正文，标签头矩形只表示标题区域。此时按原目标、同级控件和其余祖先确定候选点。编辑框内部不独立接收输入的布局面板可承载正文，仍须排除其独立子控件。滚轮单独判断滚动区域。同一窗口内明确命中其他独立控件时，优先寻找原元素内部的其他位置。仅有矩形重叠、桌面光标位于其他窗口、缺少可选的 UIA 命中信息时，只要原控件、接收窗口和实时客户区位置仍相符，就向原位置派发。控件命中与事件路由由原应用处理。
 
@@ -183,6 +222,8 @@ Windows 的[系统前台](https://learn.microsoft.com/en-us/windows/win32/api/wi
 
 ### 文档内的输入和替换
 
+应用级组合键使用当前局部接收者。有些应用保留了能接收字符的子窗口，但主窗口的快捷键循环已失去局部焦点。[接收者准备](../os_adapter/windows/Sources/Control/NativeWindowKeyboardWin32.cs)允许原窗口在首次按下前恢复局部焦点，并在准备后重新解析接收者。没有观察到焦点变化时保留可投递地址。明确指定编辑器、文档和元素的操作仍受原绑定约束。回执分别记录 `localFocus` 准备和实际键盘派发。
+
 [文档接收者](../os_adapter/windows/Sources/Control/NativeWindowDocument.cs)把键盘消息接收窗口、无障碍提供程序窗口和具体编辑器分开管理。已实测的网页表面是 Chromium 的窗口和文档组合。其他应用是否满足这些条件取决于它们提供的原生窗口和无障碍能力。无需安装浏览器扩展、打开调试端口或为每个应用编写控件回调。
 
 有些编辑器通过不占屏幕面积的节点接收键盘输入。此时用文档、对象身份和局部焦点确定接收者。`Element.focus()` 可复用已有的局部焦点，或为原文档编辑器准备焦点。编辑节点缺少矩形时，可在所属文档内请求刷新。该位置只用于观察，不参与选择输入目标。Windows 的路径查询支持 UIA 控件类型及树中显示的角色名，例如 `textField` 和 `editor`。多个候选仍需进一步定位。`text-input` 描述输入能力。
@@ -196,6 +237,10 @@ Windows 的[系统前台](https://learn.microsoft.com/en-us/windows/win32/api/wi
 5. 完成或中断后释放本次输入占用，保留应用自己形成的编辑状态。用户接管后的焦点优先。不能恢复已经改变的网页内部选区、撤销栈或业务数据。
 
 ### 原生窗口菜单
+
+`open_menu()` 需要展开菜单。若已确认同一项处于展开状态，回执会标明目标已满足，避免再次点击收起它。灰色项也可以收到菜单导航输入。SDK 核对当前高亮项后交由系统处理 Enter，既不跳过指定项也不强行发送业务命令。仅有离屏标志或缺少边界信息时仍会查找可调用的对象动作。
+
+App 的方向键或快捷键可以改变菜单层级。随后选择菜单项时，驱动核对当前所有者、弹窗句柄、菜单句柄和高亮项。接手已打开的菜单时无需本会话的打开记录。若右方向键已展开子菜单，可以继续按元素选择其子项。若左方向键已经收回子菜单，选择父项时不会再为旧弹窗发送一次 Escape。
 
 [菜单操作](../os_adapter/windows/Sources/Control/Directed/DirectedMenu.cs)在原窗口的菜单栏、可见弹出窗口、菜单项和当前层级之间核对身份。进入时使用 [SC_KEYMENU](https://learn.microsoft.com/en-us/windows/win32/menurc/wm-syscommand)，随后向原窗口队列投递成对的导航键。重新选择父级时只逐层收起已确认属于这一路径的更深弹窗。应用处理命令，SDK 不发送猜测的命令编号。读取时同一个可见子菜单只保留一次，菜单栏入口仍然可用。
 
@@ -214,14 +259,14 @@ Windows 的[系统前台](https://learn.microsoft.com/en-us/windows/win32/api/wi
 
 ## 接管和崩溃
 
-用户继续在另一个前台窗口打字时，后台目标仍有资格接收操作。驱动在请求开始、准备前、按下前、长动作分段和清理时复核归属。原前台切换、用户在目标按下鼠标或前台目标出现新的用户输入时，旧请求让出控制。持按拖动额外检查真实指针是否移入露出的目标。观测是事件与采样的组合，不能承诺保住第一次点击。
+用户继续在另一个前台窗口打字时，后台目标仍有资格接收操作。驱动在请求开始、准备前、按下前、长动作分段和清理时复核归属。前台变化单独记录。用户在目标按下鼠标或目标处于前台且出现新的输入活动时，旧请求让出控制。持按拖动额外检查真实指针是否移入露出的目标。观测是事件与采样的组合，不能承诺保住第一次点击。
 
 ### 处理正在按住的按钮
 
 实机上遇到过这样的情况。SDK 按住按钮 A，用户立即点击按钮 B。应用把用户的松开送到了仍持有捕获的 A。即使驱动一次松开都没有发，A 仍可能执行。只提高采样频率无法消除这类竞争。
 
-- 对后台拖动，[接管提示](../os_adapter/windows/Sources/Control/Directed/DirectedDragHandoff.cs)在按下前显示。提示只覆盖目标客户区，含有色边框和移入接管说明。驱动通过 [SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) 把它放在目标之上、遮挡应用之下，不激活窗口。回执用 `dragHandoff` 记录提示。只有 SDK 还借用了捕获并发送接近移动时，才额外记入 `localMouseEntry`。应用可以在处理按下期间自行取得捕获，等看到捕获再显示提示已经存在竞争。普通点击、滚轮和前台目标的拖动不显示这个提示。
-- 配对对象先持有提示，再启动显示线程。等待显示的上限受原请求、手势剩余时间和 1.5 秒启动预算共同约束。显示前检查连接，取得局部捕获前复核前台归属和原接收者。未能启动时不能发送按下。若取消后窗口线程仍未退出，输入进程报告清理失败并退出，由 Windows 回收它的窗口。驱动保留已经派发或结果不明的事实。
+- 后台拖动准备按下时，驱动尝试在目标客户区显示[接管提示](../os_adapter/windows/Sources/Control/Directed/DirectedDragHandoff.cs)。[SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) 把提示放在目标之上、遮挡应用之下，不激活窗口。首帧绘制有色边框和可接管区域，下一帧再排版文字。应用可以在按下时自行取得捕获，因此等到观察到捕获才开始显示会留下竞争窗口。普通点击、滚轮和前台拖动无需这项准备。
+- 提示首帧可用即继续，最多等待 600 毫秒，并为原请求内的队列准备和接近移动预留 120 毫秒。实机冷启动时，创建窗口和首次绘制曾用时 302–309 毫秒，原先的 300 毫秒上限会提前撤下接管区域。驱动用 `dragHandoff` 记录提示。确认已显示时记为 `invoked`，未确认时记为 `possible`。后者本身不阻止按下。输入所有者独立观察真实指针和用户活动，按下前仍复核接收者与接管状态。实际准备了接近移动时另记 `localMouseEntry`。如果目标不可见或提示未就绪，极快的移入与单击仍可能先到应用。
 - 指针移入或用户按下时提示请求交还。按下先到提示时，通过 [WM_MOUSEACTIVATE](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mouseactivate) 消费这次按下。用户可以等提示消失后继续原操作。SDK 不把用户的第一次点击补发到应用，不接收键盘正文。提示与捕获由同一独立进程持有，取消完成后关闭，进程退出时窗口也随之销毁。
 - 应用可以在按下或松开时同步处理布局和选区。两次边界消息使用与点击相同的 500 毫秒上限。移动消息的上限仍为 100 毫秒。发送前还会取当前命令剩余时间。接收者超时不能证明消息未执行，不能自动再发送一次。
 - 进入后立即离开可能发生在常驻驱动两次采样之间。独立进程将接管决定写入本次手势的独立事件，原连接在状态查询和下一步之前也会检查它。旧动作结束后关闭事件。
@@ -309,6 +354,7 @@ uv run python tests/manual/windows_background_matrix.py results/wpf-move-element
 uv run python tests/manual/windows_background_matrix.py results/wpf-move-tab wpf-move-tab --quiet
 uv run python tests/manual/windows_background_matrix.py results/wpf-entry-press wpf-entry-press --quiet
 uv run python tests/manual/windows_background_matrix.py results/wpf-handoff wpf-handoff
+uv run python tests/manual/windows_background_matrix.py results/wpf-delayed-frame wpf-delayed-frame
 uv run python tests/manual/windows_background_matrix.py results/slow-down wpf-slow-down
 uv run python tests/manual/windows_background_matrix.py results/slow-up wpf-slow-up
 uv run python tests/manual/windows_background_matrix.py results/timeout-down wpf-timeout-down
@@ -316,10 +362,24 @@ uv run python tests/manual/windows_background_matrix.py results/timeout-up wpf-t
 uv run python tests/manual/windows_background_matrix.py results/slow-entry wpf-slow-entry
 uv run python tests/manual/windows_background_matrix.py results/stalled-entry wpf-stalled-entry
 uv run python tests/manual/windows_background_matrix.py results/stalled-exit wpf-stalled-exit
+uv run python tests/manual/windows_background_matrix.py results/slow-owner win32-slow-owner
+uv run python tests/manual/windows_background_matrix.py results/slow-reserve win32-slow-reserve
+uv run python tests/manual/windows_background_matrix.py results/owner-unavailable win32-owner-unavailable
 uv run python tests/manual/windows_background_matrix.py results/chrome-hit chrome-hit
 uv run python tests/manual/windows_background_matrix.py results/edge-hit edge-hit
 uv run python tests/manual/windows_background_matrix.py results/menu-parent menu-parent
 uv run python tests/manual/windows_background_matrix.py results/menu-traverse menu-traverse
+uv run python tests/manual/windows_background_matrix.py results/menu-disabled menu-disabled
+uv run python tests/manual/windows_background_matrix.py results/menu-existing menu-existing
+uv run python tests/manual/windows_background_matrix.py results/menu-keyboard menu-keyboard
+uv run python tests/manual/windows_background_matrix.py results/menu-hybrid menu-hybrid
+uv run python tests/manual/windows_background_matrix.py results/menu-parent-key menu-parent-key
+uv run python tests/manual/windows_background_matrix.py results/menu-back-key menu-back-key
+uv run python tests/manual/windows_background_apps.py results/calculator-point calculator-point
+uv run python tests/manual/windows_background_matrix.py results/menu-first menu-first
+uv run python tests/manual/windows_background_apps.py results/native-menu-first native-menu-first
+uv run python tests/manual/windows_background_apps.py results/wps-text-save wps-text-save
+uv run python tests/manual/windows_background_apps.py results/wps-cell-save wps-cell-save
 uv run python tests/manual/windows_background_matrix.py results/menu-transient menu-transient
 uv run python tests/manual/windows_background_matrix.py results/chrome-tab chrome-tab
 uv run python tests/manual/windows_background_matrix.py results/chrome-cold chrome-cold
@@ -357,7 +417,9 @@ uv run python tests/manual/windows_background_matrix.py results/chrome-aria-repl
 
 `--activation-gap` 在临时测试副本中，等到读取旧捕获后、复核归属前收到捕获结束通知，逐例记录是否命中这个时序。应用主动释放后应报告已交还。慢速或立即重取同一窗口时应报告无法确认旧动作的清理结果，保留新捕获。三种情况都不能追加松开。
 
-`--recycle-read-worker` 在临时目录构建一份 SDK 测试副本。它在持按取图成功后要求更换 UIA 进程，校验进程号确实变化、原手势继续移动且只松开一次。三个提示窗口的延迟用例也在独立副本运行。它们分别延后显示、阻塞启动、阻塞退出，检查派发记录、窗口是否仍可见、捕获是否交还和实际按下与松开次数。测试不会编辑已构建的 SDK 或目标应用。
+`--recycle-read-worker` 在临时目录构建一份 SDK 测试副本。它在持按取图成功后要求更换 UIA 进程，校验进程号确实变化、原手势继续移动且只松开一次。四个提示窗口的延迟用例也在独立副本运行。`wpf-delayed-frame` 用唯一控件标识定位，首帧至少延后至第 360 毫秒，检查用户接管后原按钮未触发、相邻按钮仍可正常点击。另外三个用例分别延后显示、阻塞启动、阻塞退出，检查派发记录、窗口是否仍可见、捕获是否交还和实际按下与松开次数。测试不会编辑已构建的 SDK 或目标应用。
+
+两个 Win32 延迟用例在独立副本中分别延后首次就绪和预留，回执只有原键盘路线的一次派发。另一个用例让首个空闲发送进程明确报告不可用，回执应记录首条路线未发和后续路线派发。三组中遮挡窗口的编辑框都必须从 `abc` 变为 `abc5`，前台继续接收测试文字。
 
 临时剪贴板的故障用例需使用剪贴板为空的专用测试桌面。它只在原内容为空时写入可辨认的测试格式，结束时只清除自己留下的测试数据。
 

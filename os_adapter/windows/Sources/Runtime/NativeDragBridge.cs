@@ -113,8 +113,9 @@ namespace ComputerUse.Windows
                             result = pair(p, request);
                         else if (method == "admit")
                         {
-                            Wire.Keys(p, "kind,parameters,global");
-                            result = owner.Admit(Wire.Str(p, "kind"), Wire.Object(p["parameters"]), Wire.Bool(p, "global"), request);
+                            Wire.Keys(p, "kind,parameters,global", "target");
+                            result = owner.Admit(Wire.Str(p, "kind"), Wire.Object(p["parameters"]), Wire.Bool(p, "global"),
+                                                 request, p.ContainsKey("target") ? Wire.Object(p["target"]) : null);
                         }
                         else if (method == "execute")
                         {
@@ -237,9 +238,12 @@ namespace ComputerUse.Windows
         {
             return Call("pair", parameters, request);
         }
-        public bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request)
+        public bool Admit(string kind, Dictionary<string, object> parameters, bool global, Request request,
+                          Dictionary<string, object> target = null)
         {
-            return (bool)Call("admit", Wire.Obj("kind", kind, "parameters", parameters, "global", global), request);
+            var args = Wire.Obj("kind", kind, "parameters", parameters, "global", global);
+            if (target != null) args["target"] = target;
+            return (bool)Call("admit", args, request);
         }
         public object Execute(string kind, Dictionary<string, object> parameters, Dictionary<string, object> target, Request request)
         {

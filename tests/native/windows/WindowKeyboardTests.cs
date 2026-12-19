@@ -9,12 +9,23 @@ namespace ComputerUse.Windows
 {
     internal sealed class WindowKeyboardTests : INativeWindowKeyboardReceiver, INativeWindowKeyboardProvider,
         INativeWindowShortcut, INativeWindowTextContinuation, INativeWindowActivation, INativeWindowRangeReplacement,
-        INativeWindowKeyboardPair, INativeWindowCommands
+        INativeWindowKeyboardPair, INativeWindowCommands, INativeAddressedKeyboardProvider, INativeWindowPasteReceiver,
+        INativeWindowUnicodeText
     {
         readonly List<uint> messages = new List<uint>();
         readonly List<int> values = new List<int>();
         NativeWindowKey reserved;
         public bool WindowOnly { get; private set; }
+        public bool EditPaste { get; private set; }
+        bool acceptsUnicode, probeUnavailable;
+        bool appAccelerator;
+        int unicodeQueries;
+        public bool AcceptsUnicodeText(Request request)
+        {
+            unicodeQueries++;
+            if (probeUnavailable) throw new InputProbeUnavailable();
+            return acceptsUnicode;
+        }
         bool missingAccelerator, disappearingAccelerator, missingEditorCommand, failedInvoke;
         public Func<Request, Action> Command(Dictionary<string, object> target, string[] within, string chord, Request request)
         {
@@ -45,6 +56,39 @@ namespace ComputerUse.Windows
         bool slowFirstUnit;
         internal static void Run()
         {
+            var fixedWindow = Wire.Obj("node", null, "surface", "original", "capture", null);
+            var onlyAddress = new WindowKeyboardTests { failedInvoke = true, WindowOnly = true };
+            var keyOp = new NativeWriteOperation(fixedWindow,
+                Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+n")),
+                intentEvidence: true, virtualInput: true) { DispatchEvidence = true };
+            var minimum = new Request(CancellationToken.None, 1000) { MinimumInput = true };
+            var shared = Wire.Obj("node", "field", "surface", "original", "capture", null);
+            var sharedOperation = new NativeWriteOperation(shared, keyOp.Intent, intentEvidence: true, virtualInput: true)
+                { DispatchEvidence = true };
+            var sharedFacts = Wire.Object(NativeWindowKeyboard.Inspect(new WindowKeyboardTests { MissingEditor = true },
+                sharedOperation, shared, new string[0], minimum));
+            Check(Equals(sharedFacts["addressIssue"], "sharedReceiver") && !Wire.Array(sharedFacts["primitives"]).Any());
+            var lastFacts = Wire.Object(NativeWindowKeyboard.Inspect(onlyAddress, keyOp, fixedWindow,
+                                                                     new string[0], minimum));
+            var lastContract = keyOp.Contracts.Values.Single();
+            Check(lastContract.WindowCommand == null && lastContract.WindowKeyboard == onlyAddress &&
+                  Equals(Wire.Object(Wire.Array(lastFacts["primitives"]).Single())["mechanismFamily"], "windowMessages"));
+            NativeWindowKeyboard.Execute(keyOp, lastContract, minimum, Wire.Obj(), new List<string>());
+            onlyAddress.Expect(0x100, 0x101);
+            foreach (bool frame in new[] { true, false })
+            foreach (bool edit in new[] { true, false })
+            {
+                var recipient = new WindowKeyboardTests { WindowOnly = frame, EditPaste = edit };
+                var pasteOp = new NativeWriteOperation(fixedWindow,
+                    Wire.Obj("kind", "paste", "parameters", Wire.Obj("text", "sample")), virtualInput: true)
+                    { DispatchEvidence = true };
+                var facts = Wire.Object(NativeWindowKeyboard.Inspect(recipient, pasteOp, fixedWindow,
+                    new string[0], new Request(CancellationToken.None, 2000)));
+                var methods = Wire.Array(facts["primitives"]).Select(Wire.Object)
+                    .Select(candidate => Wire.Str(candidate, "mechanismFamily")).ToArray();
+                Check(methods.SequenceEqual(edit ? new[] { "windowMessages", "pasteKey" }
+                                                  : new[] { "pasteKey", "windowMessages" }));
+            }
             UnboundChords();
             ActivationLifetime();
             RangeReplacement();
@@ -57,6 +101,21 @@ namespace ComputerUse.Windows
             probe.Dispatch("replace", "A\U0001F600");
             probe.Expect(0xb1, 0x102, 0x102, 0x102);
             Check(probe.values.SequenceEqual(new[] { 0, 65, 0xd83d, 0xde00 }));
+            NativeText.Validate("甲\r乙\U0001F600");
+            probe.Dispatch("insert", "甲\r乙\U0001F600");
+            probe.Expect(0x102, 0x102, 0x102, 0x102, 0x102);
+            Check(probe.values.SequenceEqual(new[] { 0x7532, 13, 0x4e59, 0xd83d, 0xde00 }));
+            var lineProbe = new WindowKeyboardTests { acceptsUnicode = true };
+            lineProbe.Dispatch("insert", "sentence");
+            Check(lineProbe.unicodeQueries == 0);
+            var lines = lineProbe.Dispatch("insert", "A\r中\r\U0001F600");
+            lineProbe.Expect(0x102, 0x109, 0x102, 0x109, 0x102, 0x102);
+            AssertProgress(lines, "utf16", 6, 6, false, null);
+            Check(lineProbe.unicodeQueries == 1 && lineProbe.values.SequenceEqual(new[] { 65, 13, 0x4e2d, 13, 0xd83d, 0xde00 }));
+            lineProbe.probeUnavailable = true;
+            lineProbe.Dispatch("insert", "\r");
+            lineProbe.Expect(0x102);
+            Check(lineProbe.unicodeQueries == 2);
             probe.Dispatch("replace", "");
             probe.Expect(0xb1, 0x303);
             probe.fullSelection = false;
@@ -134,6 +193,31 @@ namespace ComputerUse.Windows
             Check(NativeKeys.Accelerator("shift+ctrl+p") == "Ctrl+Shift+P");
             Check(NativeKeys.Accelerator("ctrl+alt+F1") == "Ctrl+Alt+F1");
             Check(NativeKeys.Accelerator("Left") == null);
+            Check(NativeKeys.Chord("ctrl")[0].Code == 17 && NativeKeys.Chord("F24")[0].Code == 135 &&
+                NativeKeys.Chord("Insert")[0].Code == 45);
+            var borrowedControl = DesktopKeyBatch.Owned(NativeKeys.Chord("ctrl+shift+n"), code => code == 17);
+            Check(borrowedControl.Select(e => (int)e.Code).SequenceEqual(new[] { 16, 78, 78, 16 }));
+            Check(borrowedControl.Select(e => e.Up).SequenceEqual(new[] { false, false, true, true }));
+            Check(DesktopKeyBatch.Owned(NativeKeys.Chord("ctrl+v"), code => code == 1).Length == 4);
+            foreach (int conflict in new[] { 18, 78, 91 })
+            {
+                bool blocked = false;
+                try { DesktopKeyBatch.Owned(NativeKeys.Chord("ctrl+n"), code => code == conflict); }
+                catch (Failure e) { blocked = e.Code == "input_unavailable"; }
+                Check(blocked);
+            }
+            var fallback = new DirectedModifiers(QueueModifiers.Control | QueueModifiers.Shift | QueueModifiers.Alt);
+            var edges = new List<int>();
+            fallback.Press(k => false, k => edges.Add(k));
+            try { fallback.Release(k => { edges.Add(-k); if (k == 18) throw new TimeoutException(); }); }
+            catch (TimeoutException) { }
+            fallback.Release(k => edges.Add(-k));
+            Check(edges.SequenceEqual(new[] { 17, 16, 18, -18, -16, -17 }));
+            var projected = new DirectedModifiers(QueueModifiers.Control | QueueModifiers.Super);
+            edges.Clear();
+            projected.Press(k => k == 17, k => edges.Add(k));
+            projected.Release(k => edges.Add(-k));
+            Check(edges.SequenceEqual(new[] { 91, -91 }));
             // Association can copy generic and left/right modifier bits
             // from the covering thread. Preserve every toggle, CapsLock,
             // the mouse, unrelated keys and the primary key.
@@ -342,7 +426,9 @@ namespace ComputerUse.Windows
             var request = new Request(CancellationToken.None, 5000, true);
             var current = new Current();
             var owner = new NativeExecution(null, currentReceiver: current);
+            op.DispatchEvidence = true;
             owner.InspectCurrentReceiver(op, scope, request);
+            Check(op.CanInspectAddress);
             Check(op.ExactEditor);
             op.Bind(scope, new string[0]);
             owner.InspectCurrentReceiver(op, scope, request);
@@ -360,13 +446,26 @@ namespace ComputerUse.Windows
             current.Node = null;
             owner.InspectCurrentReceiver(op, scope, request);
             Check(!op.InputTerminated && !request.Effect);
+
+            // The exact HWND and a current UIA observation can corroborate
+            // the same peer. Incidental changes in evidence are not movement.
+            var addressed = new NativeWriteOperation(root, op.Intent, virtualInput: true) { DispatchEvidence = true };
+            current.Source = "nativeWindow";
+            owner.InspectCurrentReceiver(addressed, scope, request);
+            Check(!addressed.ExactEditor);
+            addressed.Bind(scope, new string[0]);
+            current.Source = null;
+            owner.InspectCurrentReceiver(addressed, scope, request);
+            current.Node = "sibling";
+            try { owner.InspectCurrentReceiver(addressed, scope, request); Check(false); }
+            catch (Failure error) { Check(error.Code == "input_unavailable"); }
         }
 
         sealed class Current : INativeCurrentReceiverProvider
         {
             internal string Source = "nativeEditor", Node;
             internal ulong? Document;
-            public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool local)
+            public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool local, bool addressed)
             { return new NativeCurrentReceiverEvidence("confirmed", Node ?? (string)scope["node"],
                                                        source: Source, editorDocument: Document); }
         }
@@ -600,12 +699,17 @@ namespace ComputerUse.Windows
             {
                 var probe = new WindowKeyboardTests();
                 var result = probe.Dispatch("key", "ctrl+n", app);
+                Check(probe.appAccelerator == app);
                 Check(Equals(result["dispatch"], "dispatched"));
                 probe.Expect(0x100, 0x101);
                 Check(probe.values.SequenceEqual(new[] { 78, 78 }));
                 Check(probe.reserved.Code == 'N' && probe.reserved.Modifiers == 2 && !probe.reserved.Queued);
                 AssertProgress(result, "keyEvent", 2, 2, false, null);
             }
+            var boundEdit = new WindowKeyboardTests { rich = true };
+            boundEdit.Dispatch("key", "ctrl+z", true);
+            Check(!boundEdit.appAccelerator);
+            boundEdit.Expect(0x304);
             var noMenu = new WindowKeyboardTests { missingAccelerator = true };
             noMenu.Dispatch("key", "ctrl+n", true);
             noMenu.Expect(0x100, 0x101);
@@ -647,8 +751,13 @@ namespace ComputerUse.Windows
                   Equals(notifications[0]["mechanism"], "WM_SETFOCUS") && Equals(notifications[1]["mechanism"], "WM_ACTIVATE") &&
                   notifications.All(n => Equals(n["state"], "invoked")));
             Check(op.Keyboard.Prepared == cold && !op.InputTerminated);
+            var singleSuper = new WindowKeyboardTests();
+            singleSuper.Dispatch("key", "super");
+            singleSuper.Expect(256, 257);
+            Check(singleSuper.reserved.Code == 91);
             foreach (var chord in new[] { "ctrl+shift+p", "alt+Left", "super+e", "ctrl+alt+Right", "shift+F2",
-                                          "super+alt+ctrl+shift+F12", "ctrl+/", "ctrl+Tab", "shift+alt+F1" })
+                                          "super+alt+ctrl+shift+F12", "ctrl+/", "ctrl+Tab", "shift+alt+F1",
+                                          "shift+Insert", "ctrl+F24", "ctrl+Return", "ctrl+shift+=" })
             {
                 var key = EditorChord.From(NativeKeys.Chord(chord));
                 Check(NativeKeys.IsPrimary(key.Code));
@@ -696,7 +805,9 @@ namespace ComputerUse.Windows
             if (selectionCommands && kind == "key")
                 Check(Equals(unit["mechanismFamily"], "documentCommand"));
             var result = Wire.Obj();
-            try { NativeWindowKeyboard.Execute(op, op.Contracts[(string)unit["id"]], request, result, new List<string>()); }
+            var contract = op.Contracts[(string)unit["id"]];
+            appAccelerator = contract.AppAccelerator;
+            try { NativeWindowKeyboard.Execute(op, contract, request, result, new List<string>()); }
             catch (Failure error)
             {
                 Check(cancel != null && error.Code == "cancelled" ||
@@ -718,6 +829,19 @@ namespace ComputerUse.Windows
 
         public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> t, string[] w, string k, KeyboardSession active, Request r)
         { session = active; return this; }
+        bool MissingEditor;
+        public INativeWindowKeyboardReceiver Address(Dictionary<string, object> t, string[] w, string k, bool chord, Request r)
+        {
+            if (MissingEditor) throw new InputAddressUnavailable("sharedReceiver", "cannot bind the shared editor");
+            if (k == "paste" && chord) return new WindowKeyboardTests { pasteKey = true, WindowOnly = WindowOnly };
+            Check(r.MinimumInput);
+            return this;
+        }
+        bool pasteKey;
+        public NativeWindowKey PasteKey(Request r)
+        { return pasteKey ? new NativeWindowKey { Code = 'V', Data = 1, Modifiers = 2, Characters = "" } : null; }
+        public string PastePayload(string text, Request r) { return text; }
+        public Func<bool> ObservePaste(Request request) { return null; }
         public void Validate(Request r) { CheckRecipient(r); }
         public void CheckRecipient(Request r, bool continuingElement = false)
         {

@@ -15,7 +15,7 @@ namespace ComputerUse.Windows
             Code = code;
             Up = up;
             Unicode = unicode;
-            Extended = !unicode && (code >= 33 && code <= 46 || code == 91);
+            Extended = !unicode && (code >= 33 && code <= 46 || code == 91 || code == 93);
         }
     }
 
@@ -33,6 +33,18 @@ namespace ComputerUse.Windows
                 return Enabled == true && (LocalFocus || Foreground && WindowRoute && Focused);
             }
         }
+    }
+
+    internal sealed class NativeFocusCall
+    {
+        internal string Mechanism;
+        internal Action Send; // null only when already focused
+    }
+
+    internal interface INativeAddressedFocus
+    {
+        // Resolve and recheck inside the selected native execution step.
+        NativeFocusCall ResolveFocus(Dictionary<string, object> target, string[] within, Request request);
     }
 
     internal interface INativeKeyboardProvider

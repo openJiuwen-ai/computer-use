@@ -78,7 +78,7 @@ def click_options(value: CandidateSet) -> ClickOptions:
             ):
                 refinable_pointer = True
             reason = offer.admission + (": " + offer.reason if offer.reason else "")
-        if reason is None and not admission.ready and not preparation_pair_available(command, history):
+        if reason is None and not admission.ready and not preparation_pair_available(command, history, facts):
             reason = "receiverPreparationAllowance"
         if reason is None and global_input_denied(command, request):
             reason = "explicitGlobalInputRequired" if background_only else "globalInputPermissionRequired"

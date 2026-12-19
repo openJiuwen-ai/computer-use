@@ -79,6 +79,14 @@ def coalesce_menu_matches(instance: InstanceState, matched, targets) -> None:
             del matched[key]
 
 
+async def connected_platform(controller: SessionController) -> str:
+    """Negotiate the platform if the first App operation needs it before discovery."""
+    if controller.transport.platform is None:
+        with controller.port.calls.claim(30000) as remaining:
+            await controller.port.connect(remaining())
+    return controller.transport.platform
+
+
 def validate_session(controller: SessionController, ui: UIHandle) -> None:
     """Validate application session and this Window, never another display primary."""
     if controller.port.calls.retired:
@@ -265,11 +273,15 @@ async def refresh(controller, ui, *, accessibility=True):
     return directory
 
 
-def _inconclusive_scope_refresh(error, root):
+def _inconclusive_scope_refresh(error, root, platform):
     if not isinstance(error, ComputerUseError):
         return True  # The directory claim expired before it supplied a result.
     if error.effect != "none" or error.scope_cleanup is not None:
         return False
+    if platform == "windows" and error.code in (
+        "observation_unavailable", "unsupported_operation", "input_unavailable",
+    ):
+        return True
     if error.code != "observation_incomplete" and not isinstance(error, NativeRequestDeadline):
         return False
     return not isinstance(error, FixedWindowUnconfirmed) or error.binding == root
@@ -280,7 +292,10 @@ async def refresh_input_scope(controller, ui, *, root, accessibility, accepts_di
     try:
         return await refresh(controller, ui, accessibility=accessibility)
     except (ComputerUseError, NativeClaimDeadline) as error:
-        if root is None or controller.port.calls.retired or not _inconclusive_scope_refresh(error, root):
+        if (
+            root is None or controller.port.calls.retired
+            or not _inconclusive_scope_refresh(error, root, getattr(controller.port, "platform", None))
+        ):
             raise
         # The optional catalogue has its own claim. Recovery may consume only the
         # original operation's remaining time and must stay in the original session.

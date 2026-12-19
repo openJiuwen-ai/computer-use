@@ -56,7 +56,11 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 if potential is None
                 else {key: value.value for key, value in asdict(potential).items()},
                 foreground_requested=command.foreground,
-                preparation_only=command.prepare,
+                preparation_only=command.prepare and not (
+                    state.windows and command.intent.kind == "focus"
+                    and (primitive.mechanism_family == "localFocus" or receipt is None
+                         or receipt.dispatch != Dispatch.NOT_DISPATCHED)
+                ),
                 preparation=receipt.preparation if receipt is not None else None,
                 dispatch=(
                     receipt.dispatch.value
@@ -75,4 +79,9 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 else None,
             )
         )
-    return dict(global_input_allowed=policy.allow_global_input, attempts=tuple(attempts))
+        if state.windows and receipt is not None and receipt.click is not None:
+            attempts[-1]["transport"] = asdict(receipt.click.transport_evidence)
+    result = {"global_input_allowed": policy.allow_global_input, "attempts": tuple(attempts)}
+    if state.decisions:
+        result["decisions"] = tuple(state.decisions)
+    return result

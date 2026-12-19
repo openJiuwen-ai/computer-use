@@ -19,6 +19,11 @@ namespace ComputerUse.Windows
                                       KeyboardSession session, Request request);
     }
 
+    internal interface INativeWindowAppReceiver
+    {
+        INativeWindowKeyboardReceiver PrepareApp(string kind, bool accelerator, Request request, KeyboardPreparation trace);
+    }
+
     // A host can acknowledge a focus notification without restoring its
     // editor. Keep separate receipts for the original notification and
     // any subsequent activation, including a lost reply to the latter.
@@ -41,12 +46,26 @@ namespace ComputerUse.Windows
 
         internal void CheckOwnership() { op.CheckOwnership(); }
 
+        internal void Include(Dictionary<string, object> result)
+        {
+            if (Effects.Count == 0) return;
+            object raw;
+            if (!result.TryGetValue("impact", out raw))
+            {
+                result["impact"] = Wire.Obj("coverage", "complete", "effects", Effects,
+                    "foregroundChanged", "unknown", "clipboardRestoration", "notUsed");
+                return;
+            }
+            var impact = Wire.Object(raw);
+            Effects.AddRange(Wire.Array(impact["effects"]));
+            impact["effects"] = Effects;
+        }
+
         internal void Enter(string mechanism)
         {
             request.Check();
             op.CheckOwnership();
             request.Effect = true;
-            op.InputRevoked = true;
             if (last == null) preparation.Add("local keyboard receiver");
             last = Wire.Obj("stage", "preparation", "device", "focus",
                             "transport", "process", "mechanism", mechanism, "state", "possible");
@@ -95,12 +114,11 @@ namespace ComputerUse.Windows
                     if (error.Code != "input_unavailable" || WindowShortcut == null || !trace.Confirmed) throw;
                     pinned = WindowShortcut;
                 }
-                if (pinned == null || !op.InputRevoked || !trace.Confirmed)
+                if (pinned == null || !trace.Confirmed)
                     throw new Failure("input_unavailable", "the window did not establish a local keyboard receiver");
                 pinned.Validate(r);
                 op.CheckOwnership();
                 op.Keyboard.Prepared = pinned;
-                op.InputRevoked = false;
                 result["confirmation"] = "confirmed";
                 result["detail"] = "Restored and checked the original window's local keyboard receiver.";
             }

@@ -8,7 +8,7 @@ using System.Windows.Automation;
 
 namespace ComputerUse.Windows
 {
-    internal sealed partial class NativeUiaKeyboard : INativeWindowKeyboardProvider
+    internal sealed partial class NativeUiaKeyboard : INativeWindowKeyboardProvider, INativeAddressedKeyboardProvider
     {
         [StructLayout(LayoutKind.Sequential)]
         struct ComboInfo
@@ -89,12 +89,123 @@ namespace ComputerUse.Windows
             return info.Editor;
         }
 
+        internal static bool OwnWindow(NativeNodeRecord node, IntPtr handle, Request r)
+        {
+            if (handle == IntPtr.Zero) return false;
+            try
+            {
+                var exact = UiaElement.FromHandle(handle);
+                if (exact == null) return false;
+                if (!String.IsNullOrEmpty(node.Runtime) && NativeReadStore.Runtime(exact) == node.Runtime) return true;
+                return UiaClient.Call(() => UiaClient.Current.CompareElements(node.Element.Native, exact.Native)) != 0;
+            }
+            catch (Exception error)
+            {
+                NativeObservationOwnership.PropagateBoundary(error, r);
+                return false;
+            }
+        }
+
+        // A USER menu loop consumes keys while the editor underneath can
+        // retain both focus and caret. It does not need editor preparation.
+        static bool? OwnsMenu(IntPtr handle)
+        {
+            uint pid;
+            uint thread = Native.GetWindowThreadProcessId(handle, out pid);
+            var gui = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            if (thread == 0 || !Native.GetGUIThreadInfo(thread, ref gui)) return null;
+            return gui.MenuOwner == handle;
+        }
+
+        DirectedReceiver MenuQueue(Dictionary<string, object> binding, string[] within, Window root)
+        {
+            return new DirectedReceiver(this, binding, within, root, root.Handle, null,
+                NativeCharacterWin32.ClassIdentity(root.Handle), false, false, IntPtr.Zero, null, null, null,
+                windowOnly: true, menuQueue: true);
+        }
+
+        public INativeWindowKeyboardReceiver Address(Dictionary<string, object> binding, string[] within,
+                                                      string kind, bool pasteChord, Request r)
+        {
+            var identity = boundary.Address(binding, within, r);
+            var root = identity.Window.Native;
+            var node = identity.Node;
+            if (kind == "key" && node == null && OwnsMenu(root.Handle) == true)
+                return MenuQueue(binding, within, root);
+            var receiver = NativeWindowKeyboardFocus.Sample(root.Handle);
+            NativeWindowLocalEditor local = null;
+            NativeWindowDocument document = null;
+            bool shared = false;
+            if (node == null)
+            {
+                // Current local recipient if known. If the queue query failed,
+                // the application's own window is still an address.
+                if (receiver == IntPtr.Zero) receiver = root.Handle;
+            }
+            else if (node.Element.Accessible != null && node.Element.Accessible.IsCell)
+            {
+                if (!node.Element.Accessible.OwnsEditor(node.Element, receiver))
+                {
+                    if (node.Element.Accessible.OtherCellEditor(node.Element, receiver))
+                        throw new InputAddressUnavailable("sharedReceiver", "the active grid editor belongs to another cell");
+                    throw new Failure("input_unavailable", "the addressed cell does not own this editor");
+                }
+            }
+            else
+            {
+                var host = store.NativeHandle(node.Element, r);
+                if (OwnWindow(node, host, r)) receiver = host;
+                else
+                {
+                    // A shared HWND alone cannot identify which of its
+                    // windowless controls will receive the key.
+                    shared = true;
+                    if (receiver == IntPtr.Zero) receiver = host;
+                    if (host == IntPtr.Zero)
+                        throw new Failure("input_unavailable", "the shared receiver cannot address the original element");
+                    if (!NativeKeyboardRoute.Contains(root.Handle, host, receiver, true) || !ReportsFocus(node, r))
+                    {
+                        // Only the retained editor can supply this missing
+                        // relationship. Do not enumerate or pick its siblings.
+                        if (pair != null && DirectedActivation.CanPrepare(root))
+                            document = NativeWindowDocument.ForEditor(store, root, node.Element, node.Runtime, host, r);
+                        if (document != null) receiver = root.Handle;
+                        else
+                        {
+                            local = NativeWindowLocalEditor.Find(store, host, node, r);
+                            if (local == null || !NativeKeyboardRoute.Contains(root.Handle, host, receiver, true))
+                                throw new InputAddressUnavailable("sharedReceiver",
+                                    "no matching current editor, embedded document or local focus on the retained shared host");
+                        }
+                    }
+                }
+            }
+            if (receiver == IntPtr.Zero || !Native.Inside(root.Handle, receiver))
+                throw new Failure("input_unavailable", "the original local recipient is no longer in this window");
+            return new DirectedReceiver(this, binding, within, root, receiver, node,
+                NativeCharacterWin32.ClassIdentity(receiver), kind != "key", shared, IntPtr.Zero,
+                local, null, document, node == null && receiver == root.Handle, addressed: true,
+                pasteChord: pasteChord && document == null);
+        }
+
+        // A UIA provider can time out while the window's own MSAA client
+        // still positively identifies the retained editor. Use the property
+        // as one source during discovery only. CheckRecipient validates the
+        // selected source again before the requested input.
+        static bool ReportsFocus(NativeNodeRecord node, Request r)
+        {
+            return Equals(NativeObjectValueObservation.Property(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.HasKeyboardFocusProperty, r), r), true);
+        }
+
         public INativeWindowKeyboardReceiver ResolveKeyboard(Dictionary<string, object> binding, string[] within,
                                                               string kind, KeyboardSession session, Request r)
         {
             var window = boundary.Validate(binding, within, r);
             var root = window.Native;
             var node = binding["node"] == null ? null : store.Node((string)binding["node"], (string)binding["surface"], r);
+            if (kind == "key" && node == null && OwnsMenu(root.Handle) == true)
+                return MenuQueue(binding, within, root);
             IntPtr receiver;
             bool shared = false;
             NativeWindowLocalEditor local = null;
@@ -125,8 +236,7 @@ namespace ComputerUse.Windows
             {
                 var raw = NativeUiaBoundary.Property(node.Element, AutomationElement.NativeWindowHandleProperty, r);
                 receiver = raw is int ? new IntPtr((int)raw) : IntPtr.Zero;
-                var exact = receiver == IntPtr.Zero ? null : UiaElement.FromHandle(receiver);
-                shared = exact == null || NativeReadStore.Runtime(exact) != node.Runtime;
+                shared = !OwnWindow(node, receiver, r);
                 if (shared)
                 {
                     receiver = NativeWindowKeyboardFocus.Resolve(root.Handle);
@@ -134,7 +244,7 @@ namespace ComputerUse.Windows
                     if (allowDocument && DirectedActivation.CanPrepare(root))
                         document = NativeWindowDocument.ForEditor(store, root, node.Element, node.Runtime, host, r);
                     if (document != null) receiver = root.Handle;
-                    else if (!Equals(NativeUiaBoundary.Property(node.Element, AutomationElement.HasKeyboardFocusProperty, r), true))
+                    else if (!ReportsFocus(node, r))
                     {
                         local = NativeWindowLocalEditor.Find(store, host, node, r);
                         if (local == null)
@@ -151,11 +261,10 @@ namespace ComputerUse.Windows
             if (windowOnly) receiver = root.Handle;
             if (receiver == IntPtr.Zero || !Native.Inside(root.Handle, receiver))
                 throw new Failure("input_unavailable", "the window has no known local keyboard receiver; address the intended Element or explicitly use Computer for global input");
-            if (!Native.GenerationTrackingAvailable)
-                throw new Failure("input_unavailable", "the original keyboard recipient lifetime cannot be tracked");
             IntPtr combo = IntPtr.Zero;
-            if (!shared && node != null && Equals(NativeUiaBoundary.Property(node.Element, AutomationElement.ControlTypeProperty, r),
-                                                  ControlType.ComboBox))
+            if (!shared && node != null && Equals(NativeObjectValueObservation.Property(
+                () => NativeUiaBoundary.Property(node.Element, AutomationElement.ControlTypeProperty, r), r),
+                ControlType.ComboBox))
             {
                 var editor = ComboEditor(receiver);
                 if (editor != IntPtr.Zero)
@@ -174,7 +283,7 @@ namespace ComputerUse.Windows
             if (!windowOnly && session != null && node == null && receiver == root.Handle && local == null &&
                 Native.WpfSource(receiver) && Native.GetForegroundWindow() != receiver)
             {
-                var focused = LocalTextBox(window, true, r, kind == "insert");
+                var focused = LocalTextBox(window, true, r);
                 if (focused != null) result.PinEditor(focused, r);
             }
             return result;
@@ -182,7 +291,8 @@ namespace ComputerUse.Windows
 
         sealed class DirectedReceiver : INativeWindowKeyboardReceiver, INativeWindowKeyboardPair, INativeWindowSelectionInsert,
                                         INativeWindowPasteReceiver, INativeWindowShortcut, INativeWindowTextContinuation,
-                                        INativeClipboardWindow, INativeWindowActivation, INativeWindowRangeReplacement
+                                        INativeClipboardWindow, INativeWindowActivation, INativeWindowRangeReplacement,
+                                        INativeWindowAppReceiver, INativeWindowUnicodeText, INativeWindowPasteMenu
         {
             readonly NativeUiaKeyboard owner;
             DirectedInputClient pair;
@@ -195,7 +305,7 @@ namespace ComputerUse.Windows
             readonly NativeWindowLocalEditor local;
             readonly NativeWindowDocument document;
             readonly NativeCharacterClassEvidence classes;
-            readonly bool writing, shared, directEditor, wpf;
+            readonly bool writing, shared, directEditor, wpf, addressed, pasteChord, menuQueue;
             readonly KeyboardSession session;
             bool restoredView;
             UiaElement pinnedEditor;
@@ -205,6 +315,14 @@ namespace ComputerUse.Windows
             bool LocalFocusRequired { get { return node == null || shared || Cell; } }
             public bool WindowOnly { get; private set; }
             bool Edit { get { return !shared && (classes.Edit || classes.RichEdit20); } }
+            public bool EditPaste { get { return classes.PreferPasteMessage(shared); } }
+            public NativePasteCommand FindPasteCommand(Request r)
+            {
+                if (node != null || root.Handle != recipient.Handle || document != null || pasteChord) return null;
+                r.Check();
+                root.Validate();
+                return NativeMenuItem.SystemPaste(root.Handle, r);
+            }
             [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
             static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
             [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
@@ -217,12 +335,15 @@ namespace ComputerUse.Windows
                                     Window root, IntPtr receiver, NativeNodeRecord node,
                                     NativeCharacterClassEvidence classes, bool writing, bool shared, IntPtr combo,
                                     NativeWindowLocalEditor local, KeyboardSession session, NativeWindowDocument document,
-                                    bool windowOnly)
+                                    bool windowOnly, bool addressed = false, bool pasteChord = false, bool menuQueue = false)
             {
                 WindowOnly = windowOnly;
+                this.menuQueue = menuQueue;
+                this.addressed = addressed;
+                this.pasteChord = pasteChord;
                 this.document = document;
                 this.session = session;
-                directEditor = session != null && !shared && ScintillaInput.Matches(classes);
+                directEditor = session != null && !shared && classes.DocumentCommands;
                 wpf = session != null && Native.WpfSource(receiver);
                 this.local = local;
                 this.combo = combo;
@@ -251,7 +372,8 @@ namespace ComputerUse.Windows
             public void Validate(Request r)
             {
                 currentRequest = r;
-                var original = owner.boundary.Validate(binding, within, r).Native;
+                var original = addressed ? owner.boundary.Address(binding, within, r).Window.Native :
+                                           owner.boundary.Validate(binding, within, r).Native;
                 if (original.Handle != root.Handle || original.Generation != root.Generation)
                     throw new Failure("stale_target", "the original keyboard window was replaced");
                 recipient.Validate();
@@ -259,8 +381,10 @@ namespace ComputerUse.Windows
                 {
                     if (!shared && !Cell)
                     {
-                        var raw = NativeUiaBoundary.Property(node.Element, AutomationElement.NativeWindowHandleProperty, r);
-                        if (!(raw is int) || new IntPtr((int)raw) != (combo == IntPtr.Zero ? recipient.Handle : combo))
+                        var handle = combo == IntPtr.Zero ? recipient.Handle : combo;
+                        if (addressed ? !OwnWindow(node, handle, r) :
+                            !Equals(NativeUiaBoundary.Property(node.Element, AutomationElement.NativeWindowHandleProperty, r),
+                                    handle.ToInt32()))
                             throw new Failure("input_unavailable", "the original element changed its keyboard HWND");
                     }
                     // ValuePattern writability and UIA's enabled hint apply
@@ -274,12 +398,14 @@ namespace ComputerUse.Windows
 
             bool QueueMatches()
             {
+                if (menuQueue) return OwnsMenu(root.Handle) != false;
                 if (document != null)
                     return document.Active ? Native.Focus(root.Handle) == root.Handle :
                         DirectedActivation.CanPrepare(root);
                 if (restoredView) return Native.Focus(root.Handle) == recipient.Handle;
-                var focus = NativeWindowKeyboardFocus.Resolve(root.Handle);
-                return focus == recipient.Handle || focus == IntPtr.Zero && (local != null || WindowOnly || shared);
+                var focus = addressed ? NativeWindowKeyboardFocus.Sample(root.Handle) :
+                                        NativeWindowKeyboardFocus.Resolve(root.Handle);
+                return focus == recipient.Handle || focus == IntPtr.Zero && (addressed || local != null || WindowOnly || shared);
             }
 
             public void CheckRecipient(Request r, bool continuingElement = false)
@@ -296,10 +422,8 @@ namespace ComputerUse.Windows
                 if (document != null) document.Check(false, r);
                 if (!Native.Inside(root.Handle, recipient.Handle) || (LocalFocusRequired && !QueueMatches()))
                     throw new Failure("input_unavailable", "the original window's local keyboard recipient changed");
-                if (combo != IntPtr.Zero && (ComboEditor(combo) != recipient.Handle || !Native.IsWindowEnabled(combo)))
+                if (combo != IntPtr.Zero && ComboEditor(combo) != recipient.Handle)
                     throw new Failure("input_unavailable", "the selected combination changed its editor");
-                if (!Native.IsWindowEnabled(root.Handle) || !Native.IsWindowEnabled(recipient.Handle))
-                    throw new Failure("input_unavailable", "the keyboard receiver is disabled");
                 var current = NativeCharacterWin32.ClassIdentity(recipient.Handle);
                 if (current.Unicode != classes.Unicode || current.NativeClass != classes.NativeClass || current.RealClass != classes.RealClass)
                     throw new Failure("input_unavailable", "the keyboard receiver changed its native message protocol");
@@ -325,7 +449,7 @@ namespace ComputerUse.Windows
 
             public NativeWindowKey PasteKey(Request request)
             {
-                if (document == null) return null;
+                if (document == null && !pasteChord) return null;
                 IntPtr layout;
                 int data = KeyData('V', out layout);
                 request.Check();
@@ -334,7 +458,7 @@ namespace ComputerUse.Windows
 
             public string PastePayload(string text, Request request)
             {
-                if (!Edit) return text;
+                if (!Edit || addressed) return text;
                 if (!classes.RichEdit20 || text.Length == 0 || !(text.EndsWith("\r") || text.EndsWith("\n")) ||
                     (NativeSelectionInsertWin32.Style(recipient.Handle) & 4) == 0) return text;
                 // RichEdit's rich mode consumes the last paragraph as a fragment terminator.
@@ -343,7 +467,8 @@ namespace ComputerUse.Windows
             }
 
             public Window ClipboardReceiver { get { return recipient; } }
-            public string ClipboardSession { get { return document == null ? null : pair.ClipboardSession; } }
+            public string ClipboardSession { get { return pasteChord ? pair.PasteSession :
+                document == null ? null : pair.ClipboardSession; } }
 
             public Func<bool> ObservePaste(Request r)
             {
@@ -516,6 +641,7 @@ namespace ComputerUse.Windows
 
             public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
             {
+                if (addressed) return null;
                 // A posted key can outlive the projected keyboard state.
                 // A known edit or the queue's own receiver can handle
                 // synchronous navigation and translate the selection using
@@ -582,14 +708,15 @@ namespace ComputerUse.Windows
             {
                 IntPtr layout;
                 int data = KeyData(code, out layout);
+                if (menuQueue) return new NativeWindowKey { Code = code, Data = data, Characters = "", Queued = true };
                 // Keep ordinary document keys, including CHAR and UP,
                 // inside local activation. Even a posted printable key
                 // can edit successfully but lose its release on blur.
                 // Dialog navigation and function keys may need a pump.
-                bool needsQueue = code >= 112 && code <= 123 || document == null &&
+                bool needsQueue = code >= 112 && code <= 135 || document == null &&
                     (!Edit || code == 9 || code == 27 ||
                      code == 13 && (NativeSelectionInsertWin32.Style(recipient.Handle) & 4) == 0);
-                if (needsQueue)
+                if (needsQueue && !addressed)
                 {
                     // Without a matching message loop the same live HWND
                     // can still receive the synchronous key pair.
@@ -617,12 +744,56 @@ namespace ComputerUse.Windows
                 return new NativeWindowKey { Code = code, Data = data, Characters = chars, Modifiers = modifiers };
             }
 
-            public bool RequiresActivation { get { return document != null; } }
+            public INativeWindowKeyboardReceiver PrepareApp(string kind, bool accelerator, Request request,
+                                                             KeyboardPreparation trace)
+            {
+                if (menuQueue || node != null || Wire.Now + 250 >= request.Deadline) return this;
+                // A remembered child can receive WM_CHAR while the frame's
+                // accelerator loop still has no live local focus. Let the
+                // original frame restore that focus once, before any DOWN.
+                // Keep a usable address when preparation has no effect.
+                if (!WindowOnly && (!accelerator || document != null || pinnedEditor != null ||
+                    !DirectedActivation.NeedsFocus(root.Handle, true))) return this;
+                // The root may restore the application's local child without
+                // UIA. No child is picked by class, title or enumeration order.
+                root.Validate();
+                NativeInputAccess.RequireWindow(root.Handle);
+                if (DirectedActivation.NeedsFocus(root.Handle, true))
+                {
+                    try
+                    {
+                        NotifySource(root.Handle, request, trace);
+                        if (Wire.Now + 250 < request.Deadline)
+                            DirectedActivation.RestoreEditor(root, request, trace);
+                    }
+                    catch (Failure error)
+                    {
+                        request.Check();
+                        trace.CheckOwnership();
+                        if (error.Code != "execution_unknown" && !NativePointerProperty.OptionalFailure(error)) throw;
+                        // Only a focus notification was in flight. No key,
+                        // text, paste or selection has been submitted.
+                    }
+                }
+                trace.CheckOwnership();
+                root.Validate();
+                if (!WindowOnly && NativeWindowKeyboardFocus.Sample(root.Handle) == IntPtr.Zero) return this;
+                return owner.Address(binding, within, kind, pasteChord, request);
+            }
+
+            // The paste chord shares the input owner's clipboard backup.
+            // Reserving that owner need not send an activation notification.
+            public bool RequiresActivation { get { return document != null || pasteChord; } }
 
             public void Activate(NativeWindowKey key, Request request, Action<string> entering)
             {
                 CheckRecipient(request);
                 pair = new DirectedInputClient(owner.pair, (string)binding["surface"], root, recipient);
+                if (pasteChord)
+                {
+                    pair.Keyboard(key, request);
+                    return;
+                }
                 pair.Activate(key, request, () => entering("WM_ACTIVATE"));
                 if (pair.Repositioned) entering("SetWindowPos");
                 document.Activated(writing, key, request, pair, entering);
@@ -637,10 +808,24 @@ namespace ComputerUse.Windows
             public void Reserve(NativeWindowKey key, Request request)
             {
                 CheckRecipient(request);
-                if (document != null && document.Active) return;
+                if (pasteChord || document != null && document.Active) return;
                 pair = new DirectedInputClient(owner.pair, (string)binding["surface"], root, recipient);
                 pair.Keyboard(key, request);
                 currentRequest = request;
+            }
+
+            public bool AcceptsUnicodeText(Request request)
+            {
+                // WM_UNICHAR + UNICODE_NOCHAR queries the protocol without
+                // editing the control. Never spend the last send budget on it.
+                request.Check();
+                if (request.Deadline - Wire.Now < 300) return false;
+                recipient.Validate();
+                UIntPtr supported;
+                bool replied = Native.SendMessageTimeoutRaw(recipient.Handle, 0x0109, new IntPtr(0xffff),
+                    IntPtr.Zero, 1 | 2 | 32, 30, out supported) != IntPtr.Zero;
+                request.Check();
+                return replied && supported.ToUInt64() == 1;
             }
 
             public void Send(uint message, int value, int data, Action validate, Func<int> ready,
@@ -677,7 +862,7 @@ namespace ComputerUse.Windows
                     }
                     catch (Failure error)
                     {
-                        if (error.Code == "execution_unknown") entering();
+                        if (error.Code == "execution_unknown" && !(error is DirectedNotSent)) entering();
                         throw;
                     }
                     entering();

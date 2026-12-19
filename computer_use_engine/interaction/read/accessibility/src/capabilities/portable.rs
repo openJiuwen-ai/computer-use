@@ -82,7 +82,8 @@ pub(super) fn input_container(platform: &str, node: &Value) -> Option<bool> {
 }
 
 fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
-    if actions.get("state").and_then(Value::as_str) != Some("complete") {
+    let state = actions.get("state").and_then(Value::as_str);
+    if state != Some("complete") && !(platform == "windows" && state == Some("partial")) {
         return false;
     }
     let rows = actions.get("items").and_then(Value::as_seq).unwrap_or_default();
@@ -97,7 +98,7 @@ fn click(platform: &str, role: Option<&str>, actions: &Value) -> bool {
             Some("menuButton") => &["Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select", "ExpandCollapse.Expand"],
             _ => &["Invoke.Invoke", "Toggle.Toggle", "SelectionItem.Select"],
         };
-        return names.iter().map(|name| count(name)).find(|count| *count > 0) == Some(1);
+        return names.iter().any(|name| count(name) > 0);
     }
     match role {
         Some("button" | "menuButton" | "menuItem" | "link" | "tab") => {
@@ -131,8 +132,12 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
     let outside = windows && states.get("UIA.ReferenceScopeEvidence").is_none()
         && values.get("UIA.ReferenceScopeEvidence").is_some_and(|scope|
             reference_scope(scope) && scope.get("input").and_then(Value::as_str) == Some("observationOnly"));
-    if scope == Some("applicationContent") || enabled == Some(false) || outside {
+    if scope == Some("applicationContent") || outside {
         return Some(Capabilities::all(Unavailable));
+    }
+    if enabled == Some(false) {
+        let status = if windows && has("nativeDirectedFallbackV1") { Unknown } else { Unavailable };
+        return Some(Capabilities::all(status));
     }
     let role_field = if windows { "ControlType" } else { "role" };
     let name = role(platform, get(role_field));
@@ -163,10 +168,12 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
                 result.replace_text = Available;
             }
         }
-        if text_read_only == Some(true) { result.type_text = Unavailable; }
+        let directed = has("nativeDirectedFallbackV1") && has("nativeVirtualInputV1");
+        let restricted = if directed { Unknown } else { Unavailable };
+        if text_read_only == Some(true) { result.type_text = restricted; }
         if read_only == Some(true) {
-            result.type_text = Unavailable;
-            result.replace_text = Unavailable;
+            result.type_text = restricted;
+            result.replace_text = restricted;
         } else if read_only == Some(false) && uses("ValuePatternIdentifiers.Pattern") && has("nativeTextReplacement") {
             result.replace_text = Available;
         }

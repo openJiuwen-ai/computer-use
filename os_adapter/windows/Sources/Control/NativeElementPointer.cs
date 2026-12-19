@@ -39,27 +39,33 @@ namespace ComputerUse.Windows
                 Wire.Keys(xy, "x,y");
                 var image = captures.Get(target);
                 var point = image.Point(Wire.Num(xy, "x", 0, 4096), Wire.Num(xy, "y", 0, 4096));
-                if (new NativePointerLayout().Signature != image.Layout)
+                if (!directed && new NativePointerLayout().Signature != image.Layout)
                     throw new Failure("snapshot_expired", "display layout changed since the image was captured");
                 if (target["surface"] == null)
                     return point;
                 var window = windows.Validate(target, r);
                 var frame = Native.Bounds(window.Native.Handle);
                 return NativeCapturedPointerFrame.Project(image,
-                    new NativeCapturedWindowFrame(frame.X, frame.Y, frame.Width, frame.Height), point, directed);
+                    new NativeCapturedWindowFrame(frame.X, frame.Y, frame.Width, frame.Height,
+                                                  Native.WindowDpi(window.Native.Handle)), point, directed);
             }
             if (target["node"] == null || pixel != null)
                 throw new Failure("invalid_request", "an element location needs an element and no image coordinates");
             var identity = windows.ValidateInputTarget(target, r);
-            object bounds = NativeUiaBoundary.Property(identity.Node.Element, AutomationElement.BoundingRectangleProperty, r);
-            if (!(bounds is Rect) || ((Rect)bounds).IsEmpty || ((Rect)bounds).Width <= 0 || ((Rect)bounds).Height <= 0)
-                throw new Failure("observation_incomplete", "element has no usable bounds");
-            var box = (Rect)bounds;
-            double x = box.X + box.Width / 2, y = box.Y + box.Height / 2;
-            if (Double.IsNaN(x) || Double.IsNaN(y) || x < Int32.MinValue || x > Int32.MaxValue ||
-                y < Int32.MinValue || y > Int32.MaxValue)
-                throw new Failure("observation_incomplete", "element center exceeds the Windows coordinate range");
-            return new NativePointerPoint((int)Math.Floor(x), (int)Math.Floor(y));
+            var element = identity.Node.Element;
+            return NativePointerProperty.Location(() => {
+                object bounds = NativeUiaBoundary.Property(element, AutomationElement.BoundingRectangleProperty, r);
+                if (!(bounds is Rect)) return null;
+                var box = (Rect)bounds;
+                if (box.IsEmpty || box.Width <= 0 || box.Height <= 0) return null;
+                double x = box.X + box.Width / 2, y = box.Y + box.Height / 2;
+                if (Double.IsNaN(x) || Double.IsNaN(y) || x < Int32.MinValue || x > Int32.MaxValue ||
+                    y < Int32.MinValue || y > Int32.MaxValue) return null;
+                return new NativePointerPoint((int)Math.Floor(x), (int)Math.Floor(y));
+            }, () => {
+                NativePointerPoint provided;
+                return element.TryClickablePoint(out provided) ? (NativePointerPoint?)provided : null;
+            }, r);
         }
 
         static bool SameBox(NativeCaptureGeometry a, NativeCaptureGeometry b)

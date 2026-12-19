@@ -24,12 +24,35 @@ namespace ComputerUse.Windows
         readonly List<Window> popups = new List<Window>();
         readonly List<IntPtr> menus = new List<IntPtr>();
         bool started, awaitingEntry;
-        internal DirectedMenu(Window root, uint thread)
+        // A popup can be represented by the frame's UIA tree or by its
+        // own surface. In both cases navigation belongs to the live
+        // owner of that exact popup, never an inferred foreground window.
+        internal static Window ExistingOwner(Window scope, IntPtr site, IntPtr menu)
+        {
+            uint pid;
+            var thread = Native.GetWindowThreadProcessId(site, out pid);
+            if (thread == 0 || pid != scope.Pid || !Native.IsWindowVisible(site) ||
+                Native.Class(site) != "#32768" || menu == IntPtr.Zero || NativeMenuItem.PopupMenu(site) != menu)
+                return null;
+            var owner = Native.GetWindow(site, 4);
+            if (owner == IntPtr.Zero || scope.Handle != site && scope.Handle != owner ||
+                Native.GetWindowThreadProcessId(owner, out pid) != thread || pid != scope.Pid) return null;
+            var q = new Native.GUI { Size = Marshal.SizeOf(typeof(Native.GUI)) };
+            if (Native.GetGUIThreadInfo(thread, ref q) && q.MenuOwner != owner) return null;
+            return scope.Handle == owner ? scope : new Window {
+                Handle = owner, Pid = pid, Started = scope.Started, Generation = Native.Generation(owner)
+            };
+        }
+
+        internal bool Continuing { get { return !started && popups.Count > 0; } }
+
+        internal DirectedMenu(Window root, uint thread, IntPtr site = default(IntPtr), IntPtr menu = default(IntPtr))
         {
             this.root = root;
             this.thread = thread;
             bar = NativeMenuItem.GetMenu(root.Handle);
-            if (bar == IntPtr.Zero) throw new Failure("input_unavailable", "the original menu bar is unavailable");
+            if (site != IntPtr.Zero) Remember(site, menu, root.Handle);
+            else if (bar == IntPtr.Zero) throw new Failure("input_unavailable", "the original menu bar is unavailable");
         }
 
         Native.GUI Queue()
@@ -75,7 +98,7 @@ namespace ComputerUse.Windows
         void CheckLoop()
         {
             var q = Queue();
-            if (!started || q.MenuOwner != root.Handle || q.Active != root.Handle ||
+            if (!started || q.MenuOwner != root.Handle || q.Active != IntPtr.Zero && q.Active != root.Handle ||
                 q.Capture != IntPtr.Zero && q.Capture != root.Handle || q.MoveSize != IntPtr.Zero ||
                 NativeMenuItem.GetMenu(root.Handle) != bar)
                 throw new Failure("input_unavailable", "the original menu loop ended");
@@ -146,8 +169,47 @@ namespace ComputerUse.Windows
 
         internal bool Contains(IntPtr site, IntPtr menu)
         {
+            return menu != IntPtr.Zero && Native.IsWindowVisible(site) && Owns(site, menu) &&
+                   NativeMenuItem.GetMenu(root.Handle) == bar && !Closed;
+        }
+
+        // A keyboard step can change the open path between two item
+        // requests. The reservation belongs to the live loop, not the
+        // list of popups we happened to open by item.
+        internal int TrackSite(IntPtr site, IntPtr menu)
+        {
             int level = Level(site);
-            return level >= 0 && menus[level] == menu && PopupWindow(site) && Native.IsWindowVisible(site);
+            if (level >= 0 && menus[level] == menu) return level;
+            if (!Contains(site, menu))
+                throw new Failure("input_unavailable", "the selected item is outside the original menu");
+            Remember(site, menu, root.Handle);
+            return 0;
+        }
+
+        int RefreshPath(NativeMenuItem item, Action check)
+        {
+            int level = TrackSite(item.Site, item.Menu);
+            // Do not send Escape for a popup already closed by Left.
+            for (int i = level + 1; i < popups.Count; i++)
+            {
+                if (Level(popups[i].Handle) == i && Contains(popups[i].Handle, menus[i])) continue;
+                ForgetAfter(i - 1);
+                break;
+            }
+            // Conversely, Right may have opened a child above the selected
+            // parent command. Escape that exact child before navigating.
+            for (;;)
+            {
+                check();
+                int last = popups.Count - 1;
+                var site = popups[last].Handle;
+                var child = NativeMenuItem.OpenChild(site, menus[last]);
+                if (!PopupWindow(child) || !Native.IsWindowVisible(child) || Level(child) >= 0) break;
+                var menu = NativeMenuItem.PopupMenu(child);
+                if (menu == IntPtr.Zero) break;
+                Remember(child, menu, site);
+            }
+            return level;
         }
 
         void ForgetAfter(int level)
@@ -175,7 +237,7 @@ namespace ComputerUse.Windows
 
         internal void Arm()
         {
-            awaitingEntry = !started;
+            awaitingEntry = !started && popups.Count == 0;
             started = true;
         }
 
@@ -194,9 +256,15 @@ namespace ComputerUse.Windows
             }
             else
             {
-                int level = Level(item.Site);
-                if (level < 0 || menus[level] != item.Menu)
-                    throw new Failure("input_unavailable", "the selected item is outside the original menu");
+                int level = RefreshPath(item, check);
+                if (Continuing)
+                {
+                    check();
+                    Arm();
+                    CheckLoop();
+                    // Menus opened by a pointer may have no highlight yet.
+                    if (item.Highlight() < 0) Key(40);
+                }
                 // A sibling can still be visible in an earlier popup.
                 // Escape only our deeper popups, one confirmed level at
                 // a time. Do not cancel and re-open the application menu.
@@ -236,10 +304,13 @@ namespace ComputerUse.Windows
             if (!item.Opens || !Above(front, item.Site)) front = IntPtr.Zero;
             check();
             CheckLoop();
-            NativeMenuItem.Bind(command);
+            item = NativeMenuItem.Bind(command);
             if (item.Highlight() != item.Index || item.Popup != IntPtr.Zero)
                 throw new Failure("input_unavailable", "menu selection or expansion changed during navigation");
-            if (!item.Opens)
+            // USER owns disabled behavior. Enter on the highlighted item
+            // lets the live menu loop decide, without issuing a WM_COMMAND
+            // or requiring a disabled submenu to expand.
+            if (!item.Opens || item.Disabled)
             {
                 Key(13);
                 Wait(() => Queue().MenuOwner != root.Handle, check);

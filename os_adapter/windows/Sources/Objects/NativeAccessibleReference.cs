@@ -187,6 +187,17 @@ namespace ComputerUse.Windows
             return child != null && Equals(child.get_accRole(Self), Text) ? child : null;
         }
 
+        // A grid can keep the same editor HWND when it advances to a
+        // different cell. Only a current, childless cell and a live editor
+        // inside that grid establish the conflict. A failed query does not.
+        internal bool OtherCellEditor(UiaElement element, IntPtr receiver)
+        {
+            IntPtr grid;
+            return receiver != IntPtr.Zero && IsCell && ReferenceEquals(item, Current(element)) &&
+                item.accChildCount == 0 && WindowFromAccessibleObject(item, out grid) == 0 &&
+                grid != IntPtr.Zero && grid != receiver && Native.Inside(grid, receiver);
+        }
+
         internal bool OwnsEditor(UiaElement element, IntPtr receiver)
         {
             var editor = CellEditor(element);
@@ -247,24 +258,45 @@ namespace ComputerUse.Windows
             return menus == 1;
         }
 
+        // A dismissed submenu can leave a live automation peer. Offscreen
+        // alone is not evidence: a real popup can extend beyond its menu bar.
+        // Consult both providers only after action discovery returned empty.
+        internal bool NoMenuSurface(UiaElement element)
+        {
+            if (!ReferenceEquals(item, Current(element)) || element.Native.CurrentIsOffscreen == 0) return false;
+            var bounds = element.Native.CurrentBoundingRectangle;
+            if (bounds.left != bounds.right || bounds.top != bounds.bottom) return false;
+            var parent = item.accParent as UIA.IAccessible;
+            if (parent == null || !Equals(parent.get_accRole(Self), MenuItem)) return false;
+            int left, top, width, height;
+            item.accLocation(out left, out top, out width, out height, Self);
+            if (width != 0 || height != 0) return false;
+            parent.accLocation(out left, out top, out width, out height, Self);
+            return width == 0 && height == 0;
+        }
+
         // The UIA Invoke proxy can focus the menu before invoking it. Only
         // offer the underlying default action on a visible, live menu peer.
         // A command and a collapsed submenu are distinct capabilities.
-        internal string ActionName(UiaElement element)
+        internal string ActionName(UiaElement element, out bool expanded)
         {
+            expanded = false;
             if (!Equals(item.get_accRole(Self), MenuItem) || element.Accessible != null && !ReferenceEquals(item, Current(element)) ||
                 !Shown(element, item) ||
                 String.IsNullOrWhiteSpace(item.get_accDefaultAction(Self))) return null;
             if (item.accChildCount == 0) return NativeClickAction.LegacyDefault;
             var child = UiaClient.FirstChild(element);
-            if (child == null || child.Native.CurrentControlType != ControlType.MenuItem.Id ||
-                Shown(child, Current(child))) return null;
-            return NativeClickAction.OpenSubmenu;
+            if (child == null || child.Native.CurrentControlType != ControlType.MenuItem.Id) return null;
+            expanded = Shown(child, Current(child));
+            // The legacy action is a toggle. Record the open state separately
+            // so an explicit click is never advertised as an idempotent open.
+            return expanded ? null : NativeClickAction.OpenSubmenu;
         }
 
         internal Action Resolve(UiaElement element, string expected, Request r)
         {
-            if (ActionName(element) != expected)
+            bool expanded;
+            if (ActionName(element, out expanded) != expected)
                 throw new Failure("input_unavailable", "the original menu item or submenu state changed");
             r.Check();
             return () => item.accDoDefaultAction(Self);

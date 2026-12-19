@@ -39,11 +39,11 @@ def eligible_unit_routes(value: CandidateSet) -> EligibleRoutes:
         key = route_key(command)
         if global_input_denied(command, request) or key in attempts.unavailable:
             continue
-        admission = stage_admission(primitive)
+        admission = stage_admission(primitive, facts)
         if admission.ready:
             commands.append(command)
             continue
-        if not preparation_pair_available(command, attempts):
+        if not preparation_pair_available(command, attempts, facts):
             continue
         background = "background" in admission.preparation and key not in attempts.background_unavailable
         if background and (key, False) not in attempts.prepared:

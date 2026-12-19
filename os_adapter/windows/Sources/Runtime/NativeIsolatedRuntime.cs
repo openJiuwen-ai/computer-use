@@ -70,7 +70,7 @@ namespace ComputerUse.Windows
         {
             get {
                 return capabilities.Concat(new[] { "nativeReadIsolation", "nativeWindowReadiness", "nativeWindowPreviewV1",
-                                                   "nativePostwriteForegroundReturn" }).ToArray();
+                                                   "nativePostwriteForegroundReturn", "nativeDeferredInputGuardV1" }).ToArray();
             }
         }
         internal NativeIsolatedRuntime(string session, bool globalInputAllowed, Func<INativeWorkerProcess> createChild = null)
@@ -78,7 +78,7 @@ namespace ComputerUse.Windows
             this.session = session;
             this.globalInputAllowed = globalInputAllowed;
             heldDrag = new NativeDragSession(() => new NativeDragInputWin32(globalInputAllowed),
-                CreateAppDragInput);
+                CreateAppDragInput, IndependentWindows);
             heldBridge = new NativeDragBridge(heldDrag, session, globalInputAllowed, SendPair);
             this.createChild = createChild ?? (() => new NativeChildProcess("--native-worker"));
             try
@@ -122,7 +122,8 @@ namespace ComputerUse.Windows
             {
                 Wire.Keys(parameters, "command,timeout,surface");
                 string surface = Wire.Str(parameters, "surface");
-                if (Wire.Str(command, "kind") == "documentPaste" && (!writing || pasteSurface != surface))
+                string kind = Wire.Str(command, "kind");
+                if ((kind == "documentPaste" || kind == "pasteKey") && (!writing || pasteSurface != surface))
                     throw new Failure("invalid_request", "document paste requires the original clipboard target");
                 if (Wire.Str(command, "kind") == "drag")
                     throw new Failure("invalid_request", "persistent input belongs to the held owner");
@@ -139,6 +140,19 @@ namespace ComputerUse.Windows
                 parameters.Remove("surface");
             }
             return pairs.Call(parameters, request);
+        }
+
+        bool IndependentWindows(Dictionary<string, object> pressed, Dictionary<string, object> next)
+        {
+            string first = Wire.Str(pressed, "surface"), second = Wire.Str(next, "surface");
+            if (first == second || !Equals(pressed["session"], next["session"])) return false;
+            lock (windowGate)
+            {
+                Dictionary<string, object> a, b;
+                return windows.TryGetValue(first, out a) && windows.TryGetValue(second, out b) &&
+                       Convert.ToUInt32(a["pid"]) != Convert.ToUInt32(b["pid"]) &&
+                       Valid(a, generations[first]) && Valid(b, generations[second]);
+            }
         }
 
         INativeDragInput CreateAppDragInput(Dictionary<string, object> endpoint, Request request)
@@ -418,7 +432,7 @@ namespace ComputerUse.Windows
                         handle = new IntPtr(Convert.ToInt64(value["handle"]));
             }
             return new NativeDesktopImpact(handle, Wire.Str(Wire.Object(parameters["intent"]), "kind"),
-                                           parameters.ContainsKey("virtualInput"));
+                                           parameters.ContainsKey("virtualInput"), parameters.ContainsKey("dispatchEvidence"));
         }
 
         object PerformObserved(string method, Dictionary<string, object> parameters, Request request)
@@ -442,10 +456,11 @@ namespace ComputerUse.Windows
                 Wire.Keys(parameters, "operation,afterObservation");
                 parameters = Wire.Obj("operation", operation);
             }
-            if (method == "execute" && impact != null) impact.BeforeExecute();
+            bool observeInput = method == "execute" || method == "reopenApplication";
+            if (observeInput && impact != null) impact.BeforeExecute();
             var result = PerformCore(method, parameters, request);
             if (method == "begin") impact = started;
-            if (method == "execute" && impact != null) impact.Record(Wire.Object(result));
+            if (observeInput && impact != null) impact.Record(Wire.Object(result));
             if (finish)
             {
                 if (retain && impact != null && impact.Executed && Equals(Wire.Object(result)["cleanup"], "complete"))
@@ -465,7 +480,9 @@ namespace ComputerUse.Windows
             if (method == "begin" && pairs.MenuOpen && Equals(parameters["mode"], "write"))
             {
                 var intent = Wire.Str(Wire.Object(parameters["intent"]), "kind");
-                if (NativeBinding.IsGlobal(Wire.Object(parameters["target"])) || intent != "click" && intent != "openMenu")
+                var target = Wire.Object(parameters["target"]);
+                bool appKey = intent == "key" && target.ContainsKey("node") && target["node"] == null;
+                if (NativeBinding.IsGlobal(target) || !appKey && intent != "click" && intent != "openMenu")
                     pairs.EndMenu();
             }
             using (request.Token.Register(() => StopHeldDrag("cancelled")))
@@ -493,7 +510,12 @@ namespace ComputerUse.Windows
                 finally
                 {
                     heldBridge.Revoke();
-                    try { pairs.EndRequest(); }
+                    try
+                    {
+                        pairs.EndRequest();
+                        if (method == "finish" || method == "begin" && operation == null || retired)
+                            heldDrag.EndCompanion();
+                    }
                     catch (Exception error)
                     {
                         retired = true;
@@ -523,7 +545,7 @@ namespace ComputerUse.Windows
                 // one read lease. Drain only their Win32 metadata; the Python
                 // caller finishes this lease before reading trees or pixels.
                 var query = method == "inspect" ? Wire.Object(parameters["query"]) : null;
-                if (query == null || !new[] { "applications", "surfaces" }.Contains(Wire.Str(query, "kind")))
+                if (query == null || !new[] { "applications", "surfaces", "windowCatalogue" }.Contains(Wire.Str(query, "kind")))
                     throw new Failure(
                         "stale_target",
                         "UIA enrichment failed during this read lease");
@@ -531,7 +553,7 @@ namespace ComputerUse.Windows
 
             Start(request);
             bool writeRequest = writing || method == "begin" && Equals(parameters["mode"], "write");
-            if (method == "prepareObservation")
+            if (method == "prepareObservation" || method == "reopenApplication")
                 request.Effect = true; // Lost reply may hide a foreground change, never a content dispatch.
             long id = ++sequence;
             var before = Native.GenerationSnapshot();
@@ -585,7 +607,7 @@ namespace ComputerUse.Windows
             {
                 if (writeRequest)
                 {
-                    request.Effect = method == "execute";
+                    request.Effect = method == "execute" || method == "reopenApplication";
                     CancelChild(id);
 
                     // Let native units release paired keys before terminating.
@@ -675,6 +697,8 @@ namespace ComputerUse.Windows
             }
 
             var result = response["result"];
+            if (method == "reopenApplication")
+                request.Effect = Equals(Wire.Object(result)["dispatch"], "dispatched");
             if (!retired && method == "capture" && response.TryGetValue("captureCheckpoint", out raw) && raw != null)
                 CheckpointCapture(raw, parameters, result);
             if (method == "prepareObservation")

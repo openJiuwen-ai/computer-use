@@ -126,6 +126,36 @@ def test_captured_lookup_does_not_request_live_children():
     query.port.query_relation.assert_not_awaited()
 
 
+def menu_query(*names, kind="MenuItem", accelerator="Ctrl+S"):
+    query = query_with_tail(children("tail"))
+    rows = query.port.query_nodes.return_value["nodes"]
+    for row in rows:
+        row["values"]["Name"] = ""
+        row["requestedFields"].append("Name")
+    for row, name in zip(rows[1:], names, strict=False):
+        row["values"].update(ControlType="ControlType." + kind, Name=name, AcceleratorKey=accelerator)
+        row["requestedFields"].append("AcceleratorKey")
+    return query
+
+
+@pytest.mark.parametrize("native,requested", [("Save", "Save\tCtrl+S"), ("Save\tCtrl+S", "Save")])
+def test_windows_menu_display_name_has_an_optional_shortcut(native, requested):
+    query = menu_query(native)
+    assert asyncio.run(query.resolve([{"name": requested}])).node == "parent"
+
+
+def test_windows_shortcut_never_overrides_exact_or_ambiguous_bindings():
+    path = [{"name": "Save"}]
+    assert asyncio.run(menu_query("Save\tCtrl+S", "Save").resolve(path)).node == "input"
+    with pytest.raises(ComputerUseError) as conflict:
+        asyncio.run(menu_query("Save\tCtrl+S", "Save\tF2").resolve(path))
+    assert conflict.value.code == "ambiguous_target"
+    for query in (menu_query("Save", kind="Button"), menu_query("Save", accelerator="Ctrl+X")):
+        with pytest.raises(ComputerUseError) as missing:
+            asyncio.run(query.resolve([{"name": "Save\tCtrl+S"}]))
+        assert missing.value.code == "element_not_found"
+
+
 @pytest.mark.parametrize(
     "identifier, code", [("", None), ("filter", "ambiguous_target"), (None, "observation_incomplete")]
 )

@@ -73,9 +73,9 @@ internal sealed class WindowsNativeMenu : NativeWindow
     }
 
     string title, saved;
-    int opens, submenus, saves, pressed, edits, unexpected;
+    int opens, submenus, saves, pressed, edits, unexpected, disabledHighlight, command;
     readonly bool focusEditor;
-    bool menuOpen;
+    bool menuOpen, submenuOpen;
     IntPtr file, export, editor, combo;
     Export dialog;
 
@@ -101,7 +101,7 @@ internal sealed class WindowsNativeMenu : NativeWindow
         }
         AppendMenu(export, 0, new IntPtr(503), "Save a copy");
         AppendMenu(file, 16, export, "Export options");
-        if (scenario == "menu-parent") AppendMenu(file, 0, new IntPtr(503), "Save from parent");
+        if (scenario == "menu-parent") AppendMenu(file, 0, new IntPtr(508), "Save from parent");
         AppendMenu(menu, 16, file, "&File actions");
         SetMenu(Handle, menu);
         Child(Handle, 0, "Static", "Original text", 30, 16, 160, 24, 0);
@@ -122,7 +122,13 @@ internal sealed class WindowsNativeMenu : NativeWindow
             return;
         }
         if (m.Msg == 0x117 && m.WParam == file) { opens++; menuOpen = true; }
-        if (m.Msg == 0x117 && m.WParam == export) submenus++;
+        if (m.Msg == 0x117 && m.WParam == export) { submenus++; submenuOpen = true; }
+        if (m.Msg == 0x125 && m.WParam == export) submenuOpen = false;
+        if (m.Msg == 0x11f && m.LParam == export && (m.WParam.ToInt64() & 65535) == 506)
+        {
+            int flags = (int)(m.WParam.ToInt64() >> 16);
+            if ((flags & 0x80) != 0 && (flags & 3) != 0) disabledHighlight++;
+        }
         if (m.Msg == 0x125 && m.WParam == file) menuOpen = false;
         if (m.Msg == 0x111)
         {
@@ -131,7 +137,12 @@ internal sealed class WindowsNativeMenu : NativeWindow
             if (id == 301 && notification == 0x300) edits++;
             if (id == 303 && notification == 0) pressed++;
             if (id >= 504 && id <= 507) unexpected++;
-            if (id == 503 && dialog == null) dialog = new Export(this);
+            if (id == 503 || id == 508)
+            {
+                if (command != 0) unexpected++;
+                command = id;
+                if (dialog == null) dialog = new Export(this);
+            }
         }
         base.WndProc(ref m);
     }
@@ -147,9 +158,10 @@ internal sealed class WindowsNativeMenu : NativeWindow
         timer.Tick += (s, e) => {
             var data = json.Serialize(new {
                 hwnd = window.Handle.ToInt64(), popup = window.dialog == null ? 0 : window.dialog.Handle.ToInt64(),
-                window.opens, window.submenus, window.menuOpen, window.saves, window.saved,
+                window.opens, window.submenus, window.menuOpen, window.submenuOpen, window.command, window.saves, window.saved,
                 editor = ((IntPtr)window.editor).ToInt64(), selection = SendMessage(window.editor, 0xB0, IntPtr.Zero, IntPtr.Zero).ToInt64(),
-                window.pressed, window.edits, window.unexpected, text = Value(window.editor), combo = Value(window.combo)
+                window.pressed, window.edits, window.unexpected, window.disabledHighlight,
+                text = Value(window.editor), combo = Value(window.combo)
             });
             try { File.WriteAllText(Path.Combine(args[0], "state"), data); } catch (IOException) { }
         };

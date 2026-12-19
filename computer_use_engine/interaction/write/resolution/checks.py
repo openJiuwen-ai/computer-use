@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.routes.policy import validate_target
+from computer_use.interaction.write.routes.selection.admission import directed_contract
 from computer_use.native.contracts import Knowledge
 
 if TYPE_CHECKING:
@@ -51,9 +52,12 @@ async def inspect_target(native: NativePort, frame: ResolutionFrame, **scope) ->
 
     facts = await sample()
     boundary = (facts.identity, facts.within_scope)
-    if Knowledge.UNKNOWN in boundary and Knowledge.NO not in boundary and not facts.blocked_by:
-        # Only a read can fill missing identity evidence. Never rebind by name,
-        # widen the scope, or try a dispatch to discover who would receive it.
+    if (
+        Knowledge.UNKNOWN in boundary and Knowledge.NO not in boundary and not facts.blocked_by
+        and not any(directed_contract(facts, unit) for unit in facts.primitives)
+    ):
+        # A new inspection invalidates earlier contracts. Only request it
+        # when no original-address contract can check the endpoint itself.
         facts = await sample()
     validate_target(facts)
     return facts

@@ -17,6 +17,14 @@ namespace ComputerUse.Windows
         {
             get { return StandardClassIndex == 65536 + 4 || StandardClassIndex == 0 && SystemEdit; }
         }
+        internal bool DocumentCommands { get { return ScintillaInput.Matches(this); } }
+        internal bool PreferPasteMessage(bool shared)
+        {
+            // A host shortcut can be consumed before the embedded editor sees
+            // it. Its edit protocol is independent of a typing session. Paste
+            // has its own clipboard owner and no such session.
+            return !shared && (Edit || RichEdit20 || DocumentCommands);
+        }
         internal bool RichEdit20
         {
             get {

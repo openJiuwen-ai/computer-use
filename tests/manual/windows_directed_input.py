@@ -67,6 +67,23 @@ def point():
     return p.x, p.y
 
 
+def use_fixture_window(guard, hwnd):
+    # SetForegroundWindow alone also happens when an application activates
+    # itself. Provide real input activity on the newly focused, owned test
+    # window. The two F24 strokes span the sender's 20 ms observation tick.
+    guard(f"take {hwnd}")
+    api = ctypes.WinDLL("user32")
+    api.GetForegroundWindow.restype, api.GetAsyncKeyState.restype = wt.HWND, ctypes.c_short
+    wait_until(lambda: api.GetForegroundWindow() == hwnd)
+    for _ in range(2):
+        time.sleep(0.027)
+        assert api.GetForegroundWindow() == hwnd and api.GetAsyncKeyState(0x87) >= 0
+        try:
+            api.keybd_event(0x87, 0, 0, 0)
+        finally:
+            api.keybd_event(0x87, 0, 2, 0)
+
+
 @contextmanager
 def input_process(sdk, *, worker=False):
     """Hold a handle to this driver's own input process while the test induces a failure."""
@@ -117,7 +134,7 @@ def interrupt_editor(sdk, app, mode, hwnd, target, guard):
             sdk._executor.call(lambda: sdk._controller.transport._child.kill())
         else:
             assert not guard("end")["lost"]
-            guard(f"take {hwnd}")
+            use_fixture_window(guard, hwnd)
         try:
             operation.result(10)
         except (ComputerUseError, RuntimeError) as exc:
@@ -180,9 +197,11 @@ def yield_to_pointer(target, guard, hwnd, gesture, cursor, tap):
             return cover
         return None
 
-    wait_until(covered)
+    # The guard has moved synchronously. A user can click immediately after
+    # DOWN, without waiting for a second frame or for caption rendering.
     tip = covered()
-    assert tip and guard()["active"] and point() == cursor
+    assert tip, "the original control is exposed during the first drag frame"
+    assert guard()["active"] and point() == cursor
     try:
         assert not any(api.GetAsyncKeyState(k) < 0 for k in (1, 2, 4, 16, 17, 18))
         assert api.SetCursorPos(p.x, p.y)
@@ -380,21 +399,19 @@ def concurrent_button(sdk, app, mode, start, end, target, guard, front, cursor, 
     return data
 
 
-def interrupt_double_click(app, guard, target, start, standby):
+def concurrent_double_click(app, guard, target, start, standby):
     hwnd, active = standby
     with ThreadPoolExecutor(1) as pool:
         operation = pool.submit(app.click, ClickOption(count=2), at=start, force_pointer=True)
         assert target(None)["entering"] == 0x202
-        guard(f"take {hwnd}")
+        use_fixture_window(guard, hwnd)
         wait_until(lambda: active()["focus"])
-        try:
-            operation.result(10)
-        except ComputerUseError as error:
-            assert error.effect != "none"
-        else:
-            raise AssertionError("a double click survived an intervening foreground switch")
+        result = operation.result(10)
+        assert result.status in ("verified", "dispatched")
+        assert all(a["declared_global_input"] == "no" for a in result.impact["attempts"])
     final = target()
-    assert [e["id"] for e in final["events"] if e["id"] != 0x200] == [0x201, 0x202, 0x215], final
+    edges = [e["id"] for e in final["events"] if e["id"] not in (0x200, 0x215)]
+    assert edges in ([0x201, 0x202, 0x203, 0x202], [0x201, 0x202, 0x201, 0x202]), final
     assert active()["focus"] and not final["left"] and not final["capture"]
     return final
 
@@ -581,8 +598,8 @@ def takeover_in_handler(sdk, mode, app, hwnd, target, guard, start, end, front, 
             scope.callback(api.keybd_event, 17, 29, 2, 0)
             api.keybd_event(17, 29, 0, 0)
             wait_until(lambda: api.GetAsyncKeyState(17) < 0 and guard()["ctrl"])
-        guard(f"take {hwnd}")
         try:
+            use_fixture_window(guard, hwnd)
             wait_until(lambda: api.GetForegroundWindow() == hwnd)
             if terminate is not None:
                 terminate()
@@ -776,7 +793,13 @@ def message_positions(app, start, end, target, guard, cursor, mode):
     return {"mode": mode, "events": samples}
 
 
-def exercise(binary, mode, standby=None, *, probe=None):
+def exercise(binary, mode, standby=None, *, probe=None, inside_pointer=False):
+    if mode.startswith("covered-"):
+        return dict(exercise(binary, mode[8:], inside_pointer=True), mode=mode)
+    if mode == "peer-recapture":
+        other = "Independent " + uuid4().hex
+        with window(binary, other, "recapture") as (_, sample):
+            return dict(exercise(binary, "recapture", (other, sample)), mode=mode)
     if mode == "between-clicks" and standby is None:
         with window(binary, "User window " + uuid4().hex, "cover") as recipient:
             return exercise(binary, mode, recipient)
@@ -785,6 +808,8 @@ def exercise(binary, mode, standby=None, *, probe=None):
     fixture = mode.split("-", 1)[1] if changed or mode.startswith("single-") else mode
     if mode == "key-printable":
         fixture = "key-modifiers"
+    if mode == "activation-only":
+        fixture = "takeover"
     cover_mode = "navigation-cover" if mode == "navigation" else "cover"
     with (
         window(binary, title, fixture) as (hwnd, target),
@@ -796,7 +821,7 @@ def exercise(binary, mode, standby=None, *, probe=None):
         origin = cursor = point()
         sdk = Computer()
         try:
-            if mode == "takeover-inside" or mode.startswith("foreground-"):
+            if inside_pointer or mode == "takeover-inside" or mode.startswith("foreground-"):
                 # A stationary real pointer over the covering editor can
                 # trigger MOVE on the old capture when the target activates.
                 api = ctypes.windll.user32
@@ -807,6 +832,14 @@ def exercise(binary, mode, standby=None, *, probe=None):
                 assert not any(api.GetAsyncKeyState(k) < 0 for k in (1, 2, 4, 16, 17, 18))
                 assert api.SetCursorPos(*inside)
                 cursor = inside
+            if mode == "activation-only":
+                api = ctypes.windll.user32
+                bounds = wt.RECT()
+                assert api.GetWindowRect(wt.HWND(hwnd), ctypes.byref(bounds))
+                if bounds.left <= cursor[0] < bounds.right and bounds.top <= cursor[1] < bounds.bottom:
+                    assert not any(api.GetAsyncKeyState(k) < 0 for k in (1, 2, 4, 16, 17, 18))
+                    cursor = (0, 0) if min(bounds.left, bounds.top) > 0 else (api.GetSystemMetrics(0) - 1, 0)
+                    assert api.SetCursorPos(*cursor)
             app = sdk.app(window_title=title)
             if mode == "key-printable":
                 return key_printable(app, target, guard, cursor)
@@ -845,7 +878,7 @@ def exercise(binary, mode, standby=None, *, probe=None):
                 assert point() == cursor
                 return result
             if mode == "between-clicks":
-                final = interrupt_double_click(app, guard, target, start, standby)
+                final = concurrent_double_click(app, guard, target, start, standby)
                 assert point() == cursor
                 return {"mode": mode, "target": hwnd, "after": final}
             if mode in ("late-capture", "busy-capture"):
@@ -858,9 +891,20 @@ def exercise(binary, mode, standby=None, *, probe=None):
             assert guard()["active"] and not guard()["left"]
             if changed:
                 return changed_capture(sdk, gesture, mode, pressed, target, guard, cursor)
-            if mode.startswith(("activation-", "cancel-")):
+            if mode == "activation-only":
                 assert not guard("end")["lost"]
                 guard(f"take {hwnd}")
+                wait_until(lambda: target()["active"])
+                time.sleep(0.08)
+                assert gesture.status()["state"] == "holding" and point() == cursor
+                gesture.release()
+                after = target()
+                assert not after["capture"] and not after["left"] and not after["down"]
+                assert sum(e["id"] == 0x202 for e in after["events"]) == 1
+                return {"mode": mode, "target": hwnd, "before": pressed, "after": after}
+            if mode.startswith(("activation-", "cancel-")):
+                assert not guard("end")["lost"]
+                use_fixture_window(guard, hwnd)
                 wait_until(lambda: target()["active"] and gesture.status()["state"] != "holding")
                 state = gesture.status()
                 after = target()
@@ -869,7 +913,10 @@ def exercise(binary, mode, standby=None, *, probe=None):
                 if mode == "activation-late-focus-same":
                     assert after["earlyFocus"], (state, after)
                 cancels = [e["name"] for e in after["events"] if e["id"] == 0x1F]
-                assert cancels == (["A"] if mode.startswith("cancel-") else []), (state, after)
+                # If the SDK itself released A first, A can still have private
+                # drag state. Never cancel after the app started a new claim.
+                own_release = inside_pointer and mode.endswith("-release") and after["alreadyReleased"]
+                assert cancels == (["A"] if mode.startswith("cancel-") or own_release else []), (state, after)
                 if mode.endswith("-release"):
                     assert not after["capture"] and state["state"] == "released", (state, after)
                     assert state["endReason"] == "user_takeover" and state["releaseDispatch"] == "notDispatched"
@@ -903,11 +950,21 @@ def exercise(binary, mode, standby=None, *, probe=None):
                     "close": close,
                 }
             if mode in ("recapture", "new-receiver"):
+                if standby is not None:
+                    name, sample = standby
+                    peer = sdk.app(window_title=name)
+                    other = marker(peer.read(view="image").screenshot, (30, 144, 255))
+                    assert not sample("begin")["active"]
+                    peer.click(at=other, force_pointer=True)
+                    clicked = sample()
+                    assert not clicked["capture"] and [
+                        e["id"] for e in clicked["events"] if e["id"] in (0x201, 0x202)
+                    ] == [0x201, 0x202], clicked
                 claimed = target("recapture")
                 assert claimed["capture"] and not claimed["down"]
                 assert (claimed["capture"] == pressed["capture"]) == (mode == "recapture")
                 assert not guard("end")["lost"]
-                guard(f"take {hwnd}")
+                use_fixture_window(guard, hwnd)
                 wait_until(lambda: target()["active"] and gesture.status()["state"] == "released")
                 state = gesture.status()
                 assert state["endReason"] == "user_takeover" and state["releaseDispatch"] == "notDispatched"
@@ -937,7 +994,7 @@ def exercise(binary, mode, standby=None, *, probe=None):
                 gesture.release()
             elif mode in ("takeover", "takeover-inside"):
                 assert guard("end")["lost"] == 0
-                guard(f"take {hwnd}")
+                use_fixture_window(guard, hwnd)
                 wait_until(lambda: target()["active"])
             else:
                 # Use only the process object owned by this exact SDK connection.
@@ -1069,6 +1126,7 @@ def main():
         "key-modifiers",
         "key-printable",
         "recapture",
+        "peer-recapture",
         "new-receiver",
         "sender-original",
         "sender-recapture",
@@ -1127,6 +1185,11 @@ def main():
         "pointer-entry",
         "pointer-tap",
         "crash",
+        "activation-only",
+        "covered-activation-capture",
+        "covered-activation-instant-same",
+        "covered-activation-late-focus-same",
+        "covered-activation-late-release",
     ):
         results.append(exercise(binary, mode))
         (output / "result.json").write_text(json.dumps({"cases": results}, indent=2), encoding="utf8")

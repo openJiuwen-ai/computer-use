@@ -33,6 +33,13 @@ internal sealed class WindowsMenuFlow : Form
         main.Controls.Add(original);
         string saved = null;
         int opens = 0, submenus = 0, saves = 0;
+        if (args.Length > 2 && args[2] == "forms-point")
+        {
+            var action = new Button { Text = "Save sample", FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(226, 113, 27), Bounds = new Rectangle(30, 145, 168, 42) };
+            action.Click += (s, e) => saves++;
+            main.Controls.Add(action);
+        }
         file.DropDownOpened += (s, e) => opens++;
         export.DropDownOpened += (s, e) => submenus++;
         SaveDialog popup = null;

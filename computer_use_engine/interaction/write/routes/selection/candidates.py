@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from computer_use.interaction.write.routes.policy import refuse
+from computer_use.interaction.write.routes.selection.admission import directed_contract
 from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
 from computer_use.native.contracts import Binding, Channel, Knowledge
 from computer_use.native.semantics import action_for_intent
@@ -89,7 +90,9 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
         name = intent.parameters.get("action")
         exact = [p for p in candidates if p.action == name]
         matches = exact or [p for p in candidates if p.action_description == name]
-        if len(matches) > 1:
+        if len(matches) > 1 and not (
+            facts.platform == "windows" and len({p.action for p in matches}) == 1
+        ):
             refuse("ambiguous_target", facts, "More than one native action matches this name.")
         if not matches:
             names = sorted({p.action for p in candidates if p.action is not None})
@@ -144,7 +147,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             else:
                 matches = [p for p in facts.primitives if _certified_click(request, p, "elementClick")]
                 fallbacks = [p for p in actions if _certified_click(request, p, "fallbackOnly")]
-                if len(fallbacks) == 1:
+                if len(fallbacks) == 1 or facts.platform == "windows":
                     candidates.extend(fallbacks)
         else:
             matches = [p for p in actions if _certified_click(request, p, "elementClick")]
@@ -158,6 +161,10 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             # Each candidate independently proved this exact gesture on the bound object.
             candidates.extend(matches)
             return CandidateSet(request, tuple(candidates))
+        if facts.platform == "windows":
+            # Certified equivalent offers or the same Windows method on
+            # the same binding can differ in availability or delivery.
+            return CandidateSet(request, (*candidates, *matches))
         if len(matches) > 1 and not candidates:
             refuse("ambiguous_target", facts, "More than one native primitive declares the selected action.")
         # Duplicate action contracts do not invalidate an independent delivery for the same intent.
@@ -180,7 +187,8 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
         elif intent.kind in ("insert", "replace", "paste", "key"):
             candidates = [p for p in candidates if p.unit in ("key_sequence", "clipboard_paste", "prepare_receiver")]
     if (
-        not request.facts.action_intent_offers and _element_intent(request, "click")
+        request.facts.platform != "windows" and not request.facts.action_intent_offers
+        and _element_intent(request, "click")
         and any(_legacy_physical_click_required(p) for p in candidates)
     ):
         candidates = [p for p in candidates if p.channel == Channel.POINTER]
@@ -188,6 +196,17 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
         candidates = [p for p in candidates if p.unit in ("clipboard_paste", "prepare_receiver")]
     if intent.kind == "key":
         candidates = [p for p in candidates if p.unit == "key_sequence"]
+    if request.facts.platform == "windows" and isinstance(request.facts.binding, Binding):
+        # Older text-range offers address the control via queue focus.
+        # Only a positively different receiver invalidates that address.
+        # They also do not promise selection of the entire buffer.
+        bound, context = request.facts.binding, request.facts.input
+        if (
+            intent.kind not in ("insert", "paste")
+            or context.focused_node not in (None, bound.node)
+            or context.keyboard_surface not in (None, bound.surface)
+        ):
+            candidates = [p for p in candidates if p.text_route != "legacyTextRange"]
     return CandidateSet(request, tuple(candidates))
 
 
@@ -220,8 +239,17 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
                 channel_order,
                 1 if primitive.unit == "native_selection" else 0,
                 1 if offer.delivery == "desktop_pointer" else 0,
-                offer.route_family,
+                # The original Windows receiver orders equivalent object
+                # methods. The route family identifies a failure, not a rank.
+                "" if (request.facts.platform == "windows" and request.facts.action_intent_offers
+                       and primitive.unit == "native_action") else offer.route_family,
             )
+        # The original receiver knows which paste mechanism its HWND supports.
+        # A stable tie preserves that preference and retains the other path for
+        # a confirmed pre-dispatch failure. Lexical family order loses edits.
+        if (request.facts.platform == "windows" and primitive.unit == "clipboard_paste"
+                and primitive.mechanism_family in ("windowMessages", "pasteKey")):
+            return (channel_order, 0, 1, "")
         ready_text_keys = (
             intent.kind in ("insert", "replace")
             and primitive.unit == "key_sequence"
@@ -240,7 +268,10 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
     # evidence before it can explain the failure.
     return CandidateSet(
         request,
-        tuple(sorted((p for p in candidates if p.supported == Knowledge.YES or p.click is not None), key=priority)),
+        tuple(sorted((
+            p for p in candidates
+            if p.supported == Knowledge.YES or p.click is not None or directed_contract(request.facts, p)
+        ), key=priority)),
     )
 
 

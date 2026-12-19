@@ -40,24 +40,47 @@ namespace ComputerUse.Windows
 
     internal interface INativeWindowPoint
     {
-        // Resample the original binding, geometry and HWND before each pair.
-        void Refresh(Request request);
+        // Resample the original binding and geometry before each pair.
+        void Refresh(Request request, bool resolveChild = false);
         bool DoubleClicks { get; }
         void Send(uint message, int buttons, int timeout, Action entering);
     }
 
     internal static class NativeWindowPoint
     {
+        internal static void RefreshPoint(NativeInputContract contract, Request request, bool first)
+        {
+            // A screenshot addresses the window and its pixel. The child found
+            // while inspecting it is provisional until input begins. Never
+            // retarget a bound element, the second click or a later wheel page.
+            var target = contract.Target;
+            contract.WindowPoint.Refresh(request, first && target != null &&
+                                         target["capture"] != null && target["node"] == null);
+        }
+
         internal static object Inspect(INativeWindowPointProvider provider, NativeWriteOperation op,
                                        Dictionary<string, object> target, string[] within, Request r)
         {
             bool click = Equals(op.Intent["kind"], "click");
             if (provider == null || (click ? !op.ClickV1 : !Equals(op.Intent["kind"], "scroll")))
                 throw new Failure("input_unavailable", "no negotiated window-directed pointer is available");
-            var receiver = (INativeWindowPoint)NativePointerProperty.Read(
-                () => provider.ResolvePoint(target, within, Wire.Object(op.Intent["parameters"]), r), r);
+            INativeWindowPoint receiver;
+            try
+            {
+                receiver = (INativeWindowPoint)NativePointerProperty.Read(
+                    () => provider.ResolvePoint(target, within, Wire.Object(op.Intent["parameters"]), r), r);
+            }
+            catch (InputAddressUnavailable conflict)
+            {
+                r.Check();
+                if (!r.MinimumInput || !op.DispatchEvidence || op.InputTerminated) throw;
+                var unavailable = Context(target, within, new object[0], "no");
+                unavailable["addressIssue"] = conflict.Issue;
+                unavailable["unavailableReason"] = conflict.Message;
+                return unavailable;
+            }
             if (receiver == null)
-                throw new Failure("input_unavailable", "the original window did not expose an addressable client point");
+                throw new Failure("input_unavailable", "the original window did not expose an addressable point");
             var contract = new NativeInputContract {
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = "pointer_sequence", Supported = true,
                 Target = new Dictionary<string, object>(target), Within = (string[])within.Clone(), WindowPoint = receiver,
@@ -74,15 +97,21 @@ namespace ComputerUse.Windows
                                      "backgroundPreparation", "no");
             if (contract.Click != null) primitive["click"] = contract.Click.WireValue();
             else primitive["preparationOptions"] = new string[0];
-            var captured = contract.Click == null ? null : NativeCapturedPointClick.Offer(op, contract, r);
+            var captured = contract.Click == null || r.MinimumInput ? null : NativeCapturedPointClick.Offer(op, contract, r);
             var offers = captured == null ? new[] { primitive } : new[] { captured, primitive };
-            return Wire.Obj("kind", "inputContext", "binding", contract.Target, "observed", "observation:" + Guid.NewGuid().ToString("N"),
-                            "targetLabel", "Original window client point", "identity", "yes", "withinScope", "yes",
-                            "enabled", "unknown", "blockedBy", new string[0], "within", contract.Within, "primitives", offers,
+            return Context(contract.Target, contract.Within, offers, "yes");
+        }
+
+        static Dictionary<string, object> Context(Dictionary<string, object> target, string[] within,
+                                                  object[] offers, string pointerRoute)
+        {
+            return Wire.Obj("kind", "inputContext", "binding", target, "observed", "observation:" + Guid.NewGuid().ToString("N"),
+                            "targetLabel", "Original window point", "identity", "yes", "withinScope", "yes",
+                            "enabled", "unknown", "blockedBy", new string[0], "within", within, "primitives", offers,
                             "input", Wire.Obj("foregroundSurface", null, "keyboardSurface", null, "focusedNode", null,
                                               "focusAncestors", new string[0], "editor", null, "editorOwner", null,
                                               "selectionKnown", "unknown", "geometryCurrent", "yes", "windowRoute", "yes",
-                                              "pointerRoute", "yes"));
+                                              "pointerRoute", pointerRoute));
         }
 
     }

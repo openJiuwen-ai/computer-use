@@ -146,7 +146,10 @@ namespace ComputerUse.Windows
                 var cache = UiaClient.Cache(new[] {
                     AutomationElement.BoundingRectangleProperty.Id, AutomationElement.IsOffscreenProperty.Id
                 });
-                var elements = UiaClient.Call(() => host.Native.FindAllBuildCache((UIA.TreeScope)4, condition, cache));
+                // A native button can own the receiving HWND itself. Include
+                // that node in the same uniqueness check as child buttons.
+                const UIA.TreeScope subtree = (UIA.TreeScope)(1 | 4); // Element | Descendants
+                var elements = UiaClient.Call(() => host.Native.FindAllBuildCache(subtree, condition, cache));
                 r.Check();
                 UiaElement control = null, groupCandidate = null;
                 bool multipleGroups = false;
@@ -180,7 +183,11 @@ namespace ComputerUse.Windows
                 if (capturedControl != null && (document != capturedDocument || identity != capturedIdentity ||
                     UiaClient.Call(() => UiaClient.Current.CompareElements(capturedControl.Native, control.Native)) == 0))
                     return null;
-                if (!LocalElementHit(control, identity, branch, location, r)) return null;
+                // The receiver itself has no parent edge inside this subtree.
+                // Covers() and the window-local hit already checked its point.
+                bool self = handle == receiver.Handle && !String.IsNullOrEmpty(identity) && identity == document &&
+                    UiaClient.Call(() => UiaClient.Current.CompareElements(host.Native, control.Native)) != 0;
+                if (!self && !LocalElementHit(control, identity, branch, location, r)) return null;
                 var action = control.Native.CurrentControlType == ControlType.Button.Id
                     ? InvokeButton(control) : embedded && handle != receiver.Handle &&
                         NativeWindowDocument.EditorRole(control) ? EmptyEditor(control, handle, r) : null;

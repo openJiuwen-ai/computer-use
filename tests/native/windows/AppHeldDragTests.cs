@@ -88,8 +88,48 @@ namespace ComputerUse.Windows
         static Dictionary<string, object> Send(INativeAppHeldDrag owner, string kind, Dictionary<string, object> p,
             Dictionary<string, object> target = null, Request r = null)
         { return Wire.Object(owner.ExecuteApp(kind, p, target ?? Target(), Wire.Obj(), r ?? R())); }
+        static void IndependentAddress()
+        {
+            var press = Wire.Obj("op", "reserve", "kind", "drag", "id", "gesture");
+            var chord = Wire.Obj("op", "reserve", "kind", "key", "id", "other");
+            var open = Wire.Obj("op", "reserve", "kind", "menu", "id", "popup");
+            Func<Dictionary<string, object>, string> slot = cmd =>
+                DirectedReservation.Choose(cmd, "other", "gesture", "popup", x => x);
+            Check(slot(press) == "gesture" && slot(open) == "popup" && slot(chord) == "other",
+                  "a keyboard reservation replaced a live drag or dismissed a menu");
+            foreach (var op in new[] { "press", "move", "up", "cancel" })
+                foreach (var id in new[] { "other", "gesture", "popup" })
+                    Check(slot(Wire.Obj("op", op, "id", id)) == id, "a transient command consumed another release");
+            var input = new Input();
+            using (var owner = new NativeDragSession(() => null, (endpoint, r) => input,
+                (first, second) => !Equals(first["instance"], second["instance"])))
+            {
+                string id = Guid.NewGuid().ToString();
+                Check(Send(owner, "drag_begin", P(id))["errorCode"] == null, "begin independent test");
+                var other = Target(window: "other");
+                foreach (var candidate in new[] { Target(), other })
+                {
+                    try { owner.Admit("insert", Wire.Obj(), false, R(), candidate); throw new Exception("overlap"); }
+                    catch (Failure blocked) { Check(blocked.Code == "busy", "a shared input queue is occupied"); }
+                }
+                other["instance"] = "another";
+                foreach (string kind in new[] { "key", "insert", "paste", "replace", "action", "scroll", "click" })
+                {
+                    Check(owner.Admit(kind, Wire.Obj(), false, R(), other), "independent window lost " + kind);
+                    owner.EndCompanion();
+                    Check(Equals(State(owner, id)["state"], "holding") && input.Events.Count == 1 &&
+                          input.Releases == 0, "an unrelated operation released the current press");
+                }
+                Check(owner.Admit("key", Wire.Obj(), false, R(), other), "missing interleaved lease");
+                owner.Stop("user_takeover");
+                owner.EndCompanion();
+                Check(input.Releases == 1 && input.Events.Count == 2 && input.Events.Last().Flags == 4,
+                      "an independently borrowed lease lost the single paired release");
+            }
+        }
         internal static void Run()
         {
+            IndependentAddress();
             Input input = new CapturedInput();
             using (var owner = Owner(input))
             {
@@ -251,6 +291,7 @@ namespace ComputerUse.Windows
             StepBudget();
             Coordinates();
             DirectedWindowPixels();
+            MovingEndpoints();
             InitialCleanupPosition();
             Bridge();
             Console.WriteLine("Windows App held owner and coordinate checks passed.");
@@ -342,6 +383,29 @@ namespace ComputerUse.Windows
             var start = capture.Point(20, 30);
             var client = NativeCapturedPointerFrame.Project(capture, moved, start, directed: true);
             Check(client.X == -100 && client.Y == -30, "a directed window pixel was clipped to the display");
+            var snapshot = capture.Checkpoint();
+            snapshot["dpi"] = 96;
+            var restored = NativePointerCapture.Restore(snapshot, "s");
+            Check(Equals(restored.Checkpoint()["dpi"], 96), "the original window DPI was lost at the worker boundary");
+            var scaled = new NativeCapturedWindowFrame(-120, -60, 450, 300, 144);
+            var translated = NativeCapturedPointerFrame.Project(restored, scaled, start, directed: true);
+            Check(translated.X == -90 && translated.Y == -15, "known per-monitor scaling did not preserve the original pixel");
+            snapshot.Remove("dpi");
+            foreach (var old in new[] { capture, NativePointerCapture.Restore(snapshot, "s") })
+            {
+                try
+                {
+                    NativeCapturedPointerFrame.Project(old, scaled, start, directed: true);
+                    Check(false, "a resize without DPI evidence remapped the original pixel");
+                }
+                catch (Failure e) { Check(e.Code == "snapshot_expired", "missing DPI hid the resize"); }
+            }
+            try
+            {
+                NativeCapturedPointerFrame.Project(restored, new NativeCapturedWindowFrame(0, 0, 450, 330, 144), start, true);
+                Check(false, "a simultaneous layout change was treated as a DPI translation");
+            }
+            catch (Failure e) { Check(e.Code == "snapshot_expired", "a nonuniform resize lost its cause"); }
             try
             {
                 NativeCapturedPointerFrame.Project(capture, moved, start);
@@ -398,10 +462,43 @@ namespace ComputerUse.Windows
                     "first cleanup UP used the default origin instead of the retained virtual point");
             }
         }
+        sealed class Moving : INativeAppDragEndpoints
+        {
+            internal int Width = 300;
+            internal string Window = "17";
+            public Dictionary<string, object> Resolve(Dictionary<string, object> target,
+                Dictionary<string, object> p, bool press, Request r)
+            {
+                int x = press ? -160 : 30, y = press ? 40 : 20;
+                return Wire.Obj("surface", "w", "window", press ? "17" : Window, "pid", 3, "started", "1",
+                    "frame", Wire.Obj("x", x, "y", y, "width", press ? 300 : Width, "height", 100),
+                    "x", x + (int)p["x"], "y", y + (int)p["y"]);
+            }
+        }
+
+        static void MovingEndpoints()
+        {
+            var drag = new NativeWindowDrag(Target(), Wire.Obj("kind", "drag", "parameters",
+                Wire.Obj("fromX", 20, "fromY", 30, "toX", 260, "toY", 72)));
+            Dictionary<string, object> p;
+            var endpoint = drag.Resolve(new Moving(), R(), out p);
+            Check((int)p["x"] == -140 && (int)p["y"] == 70 && (int)p["toX"] == 100 &&
+                (int)p["toY"] == 112 && Equals(endpoint["x"], p["x"]),
+                "a translated window must carry both drag points to the last observed frame");
+            try { drag.Resolve(new Moving { Width = 270 }, R(), out p); Check(false, "drag rebound a resized frame"); }
+            catch (Failure e) { Check(e.Code == "snapshot_expired", "resize lost its cause"); }
+            try { drag.Resolve(new Moving { Window = "22" }, R(), out p); Check(false, "drag changed window"); }
+            catch (Failure e) { Check(e.Code == "stale_target", "window replacement lost its cause"); }
+        }
+
         sealed class Endpoints : INativeAppDragEndpoints
         {
+            internal bool Covered;
             public Dictionary<string, object> Resolve(Dictionary<string, object> target, Dictionary<string, object> p, bool press, Request r)
-            { return Wire.Obj("x", p["x"], "y", p["y"]); }
+            {
+                if (press && Covered) throw new InputAddressUnavailable("otherControl", "another control owns the start");
+                return Wire.Obj("x", p["x"], "y", p["y"]);
+            }
         }
         static void Bridge()
         {
@@ -411,9 +508,28 @@ namespace ComputerUse.Windows
             {
                 bridge.Grant(0, R());
                 var proxy = new NativeDragProxy(bridge.Name, session);
-                var writer = new NativeExecution(null, heldDrag: proxy, appDrag: new Endpoints());
+                var endpoints = new Endpoints();
+                var writer = new NativeExecution(null, pointer: new NativePointer(null), heldDrag: proxy, appDrag: endpoints);
                 Check(writer.Capabilities.Contains("nativeAppHeldDragV1"), "qualified endpoint capability missing");
                 var target = Target(session);
+                var drag = new NativeWriteOperation(target, Wire.Obj("kind", "drag", "parameters",
+                    Wire.Obj("fromX", 5, "fromY", 7, "toX", 130, "toY", 10)), virtualInput: true);
+                foreach (bool minimum in new[] { true, false })
+                {
+                    var request = R();
+                    request.MinimumInput = minimum;
+                    writer.Inspect(drag, target, new string[0], request);
+                    Check(drag.Contracts.Count == 1 && drag.Contracts.Values.Single().WindowDrag != null,
+                        "a drag with two image points must retain both endpoints on address inspection");
+                }
+                drag.DispatchEvidence = true;
+                endpoints.Covered = true;
+                var unavailable = Wire.Object(writer.Execute(drag, Wire.Obj("target", target, "kind", "pointer_sequence",
+                    "primitiveId", drag.Contracts.Keys.Single(), "foreground", false), R()));
+                Check(Equals(unavailable["dispatch"], "notDispatched") &&
+                      Equals(unavailable["retryReason"], "routeUnavailable") && input.Events.Count == 0,
+                      "a proven drag conflict needs a zero-input receipt before the owner is called");
+                endpoints.Covered = false;
                 var intent = Wire.Obj("kind", "drag_begin", "parameters", P(id));
                 bool observed = false;
                 var runtime = new NativeRuntime(session, null, writer, null, heldDrag: proxy,

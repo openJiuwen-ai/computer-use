@@ -11,19 +11,55 @@ namespace ComputerUse.Windows
         internal InputTakenOver() : base("input_unavailable", "the user took over during directed input") { }
     }
 
+    // An original address was inspected but it cannot identify the
+    // requested control. This is local to that delivery mechanism.
+    internal sealed class InputAddressUnavailable : Failure
+    {
+        internal readonly string Issue;
+
+        internal InputAddressUnavailable(string issue, string detail) : base("input_unavailable", detail)
+        {
+            Issue = issue;
+        }
+    }
+
     internal sealed class NativeWriteOperation : INativeAppInsertPinOwner
     {
         // One foreground observation covers the entire operation, including
         // preparation, renewed offers and an alternate addressed edit.
         readonly Func<bool> sameOwner;
-        // InputRevoked also guards a pending focus preparation. Only an observed
-        // handoff is permanent, even if the user switches back before the next event.
-        bool ownerLost;
+        internal string RevocationReason { get; private set; }
+        internal bool DispatchEvidence;
+        double slowestProbe;
+        internal double ProbeReserve
+        {
+            get {
+                // Keep one normal key pair (two 250 ms messages) and
+                // measured address inspection time, inside the same lease.
+                return Math.Min(2500, 500 + slowestProbe);
+            }
+        }
+        internal bool UsedAddressReserve;
+        internal bool CanInspectAddress
+        {
+            get {
+                // Bind validates the original receiver token and its ancestor
+                // boundary for direct and normally resolved contracts alike.
+                if (!DispatchEvidence || InputTerminated) return false;
+                string kind = (string)Intent["kind"];
+                return KeyboardIntent(kind) || kind == "paste" || kind == "click" || kind == "scroll" || kind == "focus";
+            }
+        }
+        internal void ObservedProbe(double elapsed)
+        {
+            slowestProbe = Math.Max(slowestProbe, elapsed);
+        }
         internal void CheckOwnership()
         {
-            if (ownerLost || sameOwner != null && !sameOwner())
+            if (InputRevoked || sameOwner != null && !sameOwner())
             {
-                ownerLost = InputRevoked = true;
+                if (!InputRevoked) RevocationReason = ForegroundHistory.Reason(sameOwner) ?? "ownershipChanged";
+                InputRevoked = true;
                 throw new InputTakenOver();
             }
         }
@@ -71,12 +107,12 @@ namespace ComputerUse.Windows
             if (InputTerminated || Selected != null && (receiverScope == null || !VirtualKeyboard) ||
                 receiverScope != null && !Same(receiverScope, scope))
                 throw new Failure("invalid_request", "current receiver lookup must retain its original scope");
-            var evidence = provider.Read(scope, request, VirtualKeyboard);
+            var evidence = provider.Read(scope, request, VirtualKeyboard, DispatchEvidence && VirtualKeyboard);
             if (!VirtualKeyboard) return evidence;
             if (receiverEvidence != null)
             {
                 if (evidence.State != "confirmed" || evidence.Node != receiverEvidence.Node ||
-                    evidence.Source != receiverEvidence.Source)
+                    (evidence.Source == "nativeEditor") != ExactEditor)
                     throw new Failure("input_unavailable", "the original local receiver or its evidence changed");
             }
             else if (evidence.State == "confirmed")
@@ -101,7 +137,19 @@ namespace ComputerUse.Windows
         // Only keyboard operations own preparation and scalar progress.
         internal bool VirtualKeyboard { get { return Keyboard != null; } }
         bool legacyDispatched;
-        internal bool SelectionPreparationStarted, InputRevoked;
+        internal bool SelectionPreparationStarted { get; private set; }
+        bool selectionPending;
+        internal bool InputRevoked;
+        internal void BeginSelection()
+        {
+            SelectionPreparationStarted = selectionPending = true;
+        }
+        internal void SelectionReturned()
+        {
+            // A changed selection is observable preparation. A returned
+            // selection alone did not send any of the replacement text.
+            selectionPending = false;
+        }
         internal readonly bool ClickV1, ClickEquivalence, IntentEvidence, ActionIntentOffers;
         internal readonly NativeClickProgress Click;
         // Legacy units retain their original terminal flag. Negotiated clicks
@@ -120,9 +168,32 @@ namespace ComputerUse.Windows
         internal bool InputTerminated
         {
             get {
-                return WorkerRetirementReason != null || Dispatched || SelectionPreparationStarted || InputRevoked ||
+                return WorkerRetirementReason != null || Dispatched || selectionPending || InputRevoked ||
                        Click != null && (Click.CallInFlight || !Click.ContinuationCompatible) || Cleanup != "complete";
             }
+        }
+
+        // A provider's failure code describes that provider. An addressed
+        // alternative still has its own final identity, access and ownership
+        // checks. Never infer zero submission from an exception's name.
+        internal bool RouteUnavailable(Exception error, string code)
+        {
+            var failure = NativeAppInsertRecipientFailure.FailureForClassification(error);
+            if (failure is InputTakenOver) InputRevoked = true;
+            if (InputTerminated) return false;
+            // A pinned selection edit can lose its mechanism while the
+            // original window still accepts characters. Leave the pin
+            // intact. An independent offer must validate its own address.
+            if (error is NativeAppInsertRecipientFailure && (!DispatchEvidence || failure == null))
+                return false;
+            // The journal above owns submission, not the diagnostic code.
+            // Even execution_unknown can describe an optional preparation
+            // that failed before the input call. Keep lifetime/parameter
+            // errors, cancellation and lease failures terminal.
+            return code == "input_unavailable" || DispatchEvidence &&
+                (code == "unsupported_operation" || code == "observation_incomplete" ||
+                 code == "observation_unavailable" || code == "permission_required" || code == "blocked_by_modal" ||
+                 code == "execution_failed" || code == "execution_unknown");
         }
 
         internal string Cleanup = "complete";

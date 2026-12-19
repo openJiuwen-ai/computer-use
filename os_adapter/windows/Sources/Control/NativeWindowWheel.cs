@@ -24,9 +24,9 @@ namespace ComputerUse.Windows
                     // One page approximates three detents. Split pages so the signed
                     // high word never overflows and each dispatch keeps its viewport.
                     double page = Math.Min(1, remaining);
-                    int delta = sign * Math.Max(1, (int)Math.Round(page * 360));
+                    int delta = NativePointerPlan.WheelDelta(page, sign);
                     if (contract.CheckScrollViewport != null) contract.CheckScrollViewport(request);
-                    contract.WindowPoint.Refresh(request);
+                    NativeWindowPoint.RefreshPoint(contract, request, completed == 0);
                     op.CheckOwnership();
                     int timeout = Math.Max(1, (int)Math.Min(500, request.Deadline - Wire.Now));
                     contract.WindowPoint.Send(message, delta << 16, timeout, () => {
@@ -58,7 +58,7 @@ namespace ComputerUse.Windows
                 receipt["errorCode"] = failure != null ? failure.Code : op.Dispatched ? "execution_unknown" : "input_unavailable";
                 receipt["detail"] = error.Message + " Acknowledged " + completed + " page(s)." +
                                     (pending ? " The next wheel message is unconfirmed." : "");
-                if (!op.InputRevoked && !op.Dispatched && Equals(receipt["errorCode"], "input_unavailable"))
+                if (op.RouteUnavailable(error, (string)receipt["errorCode"]))
                     receipt["retryReason"] = "routeUnavailable";
             }
             finally

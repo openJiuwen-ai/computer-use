@@ -46,9 +46,12 @@ namespace ComputerUse.Windows
         readonly ManualResetEventSlim release = new ManualResetEventSlim();
         readonly ManualResetEventSlim restored = new ManualResetEventSlim();
         readonly ManualResetEventSlim finish = new ManualResetEventSlim();
+        NativeDesktopEvents.CaptureToken relinquish;
+        internal bool ReleasedCapture { get; private set; }
         readonly Thread worker;
         readonly ManualResetEventSlim entered, proceed;
         bool captured;
+        Action capturing;
         readonly bool standby;
         bool balanceBorrowed, balanceChecked;
         internal bool EndStandby(bool balance)
@@ -168,11 +171,12 @@ namespace ComputerUse.Windows
 
         internal static DirectedQueueState Start(Window target, uint thread, int key, int modifiers, double deadline,
                                                  Action approach = null,
-                                                 bool button = false, bool standby = false)
+                                                 bool button = false, bool standby = false, Action capturing = null)
         {
             var lease = new DirectedQueueState(target, thread, key, modifiers, deadline,
                                                enter: approach != null, button: button, standby: standby);
             if (!lease.CanAssociate()) return null;
+            lease.capturing = capturing;
             if (button && !standby)
             {
                 lease.nextButton = new AutoResetEvent(false);
@@ -271,6 +275,7 @@ namespace ComputerUse.Windows
                     // thread even on linked queues. An API return value alone
                     // is not evidence. Check here AND on the target thread.
                     if (GetCapture() != IntPtr.Zero) return;
+                    if (capturing != null) capturing();
                     SetCapture(target.Handle);
                     captured = GetCapture() == target.Handle;
                     if (!captured) return;
@@ -303,6 +308,7 @@ namespace ComputerUse.Windows
                     {
                         try
                         {
+                            ReleaseExposedCapture();
                             if (!Change(false, primaryOnly: true))
                                 throw new Failure("execution_unknown", "directed queue state release was not confirmed");
                             restored.Set();
@@ -455,8 +461,23 @@ namespace ComputerUse.Windows
                 throw new DirectedNotSent("input_unavailable", "directed button state has ended");
         }
 
-        internal void Release()
+        // Activation can enqueue a real mouse move on the still borrowed
+        // capture, even with a stationary pointer. Retire that exact lifetime
+        // on the already linked queue, before it can move into a new child.
+        // Never join a foreground queue, or release a physical interaction.
+        void ReleaseExposedCapture()
         {
+            var token = relinquish;
+            if (token == null || !button || token.Window == IntPtr.Zero || token.Ended ||
+                Native.GetForegroundWindow() != token.Root || token.ReplacedBy(token.Window) ||
+                PhysicalKeyDown(1) || PhysicalKeyDown(2) || PhysicalKeyDown(4) ||
+                GetCapture() != token.Window || token.Ended) return;
+            ReleasedCapture = ReleaseCapture() && GetCapture() == IntPtr.Zero;
+        }
+
+        internal void Release(NativeDesktopEvents.CaptureToken exposed = null)
+        {
+            relinquish = exposed;
             release.Set();
             if (proceed != null) proceed.Set();
             if (!restored.Wait(300)) throw new Failure("execution_unknown", "directed queue release timed out");
