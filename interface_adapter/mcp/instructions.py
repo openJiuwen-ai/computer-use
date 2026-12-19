@@ -7,9 +7,9 @@ Find signatures in the computer-use://experience/catalog{?text} resource or the 
 When asked to save or revise a method, call computer.document("compile"). This SDK method automatically prints the guide.
 """
 
-DESCRIPTION = """Observe and interact with desktop applications through their user interfaces.
+DESCRIPTION = """Observe and interact with desktop or mobile applications through their user interfaces.
 Inspect accessibility trees or screenshots and control the computer through accessibility
-actions or mouse and keyboard input via Python scripts.
+actions or mouse, touch and keyboard input via Python scripts.
 
 To see an app's current accessibility tree, call `read` directly. The method automatically displays the tree.
 
@@ -37,7 +37,7 @@ Use the application list when you need to discover app names or IDs.
 computer.list_apps()
 ```
 
-For precise alignment before releasing, retain an App and read its window, then use
+On desktop, for precise alignment before releasing, retain an App and read its window, then use
 App.begin_drag or Computer.begin_drag followed by gesture.move_and_observe in ordinary Python.
 The tool automatically presents the move, image and sampled native state even when the result
 is assigned to a variable. End the call so the model can inspect that image before deciding the
@@ -139,6 +139,7 @@ class Computer:
     ) -> ActionResult: ...
     # macOS endpoints may be independent retained image points, including different windows.
     def drag(self, start: Point | Element | Target, end: Point | Element | Target) -> ActionResult: ...
+    def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # Capable desktop drivers: start a bounded global left-button hold, with observation between moves.
     # Does not bring a window forward. timeout is an absolute 1..60 second lifetime, not renewed by moves.
     def begin_drag(self, start: Point | Element | Target, *, timeout: float = 30) -> DragGesture: ...
@@ -148,6 +149,15 @@ class Computer:
     def press_key(self, key: str) -> ActionResult: ...
     # macOS/Windows; Linux uses App/Element.paste. Windows leaves the payload on the clipboard.
     def paste(self, text: str) -> ActionResult: ...
+
+class TouchGesture:
+    # Phones only. Each finger has its own timeline in seconds.
+    def finger(self, index: int) -> TouchGesture: ...
+    def down(self, target: Point | Element | Target) -> TouchGesture: ...
+    def move_to(self, target: Point | Element | Target, *, duration: float = 0.3) -> TouchGesture: ...
+    def hold(self, duration: float) -> TouchGesture: ...
+    def up(self) -> TouchGesture: ...
+    def perform(self) -> ActionResult: ...
 
 class DragGesture:
     # Returned by Computer/App.begin_drag; persists across tool calls in this session.
@@ -226,6 +236,7 @@ class App:
     # Scoped drag endpoints must lie in the same captured member window.
     # macOS process-directed dispatch does not establish that the widget moved; observe its actual state.
     def drag(self, start: Point | Target, end: Point | Target, *, window: int | None = None) -> ActionResult: ...
+    def gesture(self, start: Point | Element | Target | None = None) -> TouchGesture: ...
     # Capable macOS/Windows/X11 drivers: window-directed held input; never a global fallback.
     # Directed events do not change system-wide pressed-button state.
     def begin_drag(
@@ -472,6 +483,25 @@ this also applies to composite images on other platforms. Retain points across
 later reads and window translation; they preserve mappings, not frozen UI content. Follow superseded-image
 captions when creating new points. Native detail geometry keeps its declared screen/AX
 space. Never pass screenshot pixel tuples directly to Computer input.
+
+## Touch on iOS, Android and HarmonyOS
+
+Reuse the host's phone connection or device helper when provided. For the standalone HarmonyOS
+adapter, use `from computer_use.devices import harmony_phone as harmony` and
+`phone = harmony.connect(serial)` with the selected HDC device key or wireless IP:port.
+
+Use the connected phone's Computer. Actions run in the foreground. Prefer element.click(),
+element.scroll("down", pages=0.3) or app.drag(start, end) for ordinary input.
+For exact finger travel use app.gesture(start) with elements or pixels of one delivered app
+image. Bare tuples for computer.gesture() use native screen coordinates. Movement follows the
+finger. Keep ordinary paths inside the intended control, away from system gesture edges.
+For a controlled stop use `app.gesture(start).move_to(end, duration=0.3).hold(0.12).perform()`.
+For inertia, move faster and omit the final hold. For a long press use `app.gesture(item).hold(0.8).perform()`.
+All steps are recorded locally. Call perform() once to send the plan and lift all remaining
+contacts. Use up().hold(seconds).down(target) to space taps. For two fingers use g=app.gesture(),
+then g.finger(0).down(a).move_to(b) and g.finger(1).down(c).move_to(d) before g.perform().
+Start and lift together for portability. Check the latest observation for the actual value.
+After a keyboard or layout change, use a fresh image. Reacquire recycled choices by content.
 
 ## Dragging with visual feedback
 

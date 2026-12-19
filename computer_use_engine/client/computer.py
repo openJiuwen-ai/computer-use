@@ -52,6 +52,7 @@ from .execution import on_session, session_executor, synchronous
 from .handles import handle_created
 from .host import global_input_allowed
 from .targets import Target, as_target, check_previewed_click, image_target, retained_window_ref, target_request
+from .touch import touch_gesture
 from .visual import VisualElement
 
 _DRAG_STATE_TIMEOUT_SECONDS = 2
@@ -253,6 +254,11 @@ class Computer:
         if points[0] == points[1]:
             raise local_failure("drag start and end must differ")
         return self._global_input("drag", {}, points)
+
+    @on_session
+    def gesture(self, start=None):
+        """Plan a touchscreen gesture on this device. Input starts only at perform()."""
+        return touch_gesture(self._controller, None, start)
 
     @synchronous
     async def begin_drag(self, start, *, timeout=30):
@@ -919,6 +925,12 @@ class App:
         _window(window)
         key = _key(key, self._controller)
         return operation(lambda: self._controller.run(UIKeyboard(self, "press_key", dict(key=key), window)))
+
+    @_on_bound_app
+    @on_session
+    def gesture(self, start=None):
+        """Plan touches using retained elements or pixels of the delivered app image."""
+        return touch_gesture(self._controller, self, start)
 
     @_on_bound_app
     @synchronous
