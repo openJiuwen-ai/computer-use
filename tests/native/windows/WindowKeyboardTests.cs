@@ -37,8 +37,17 @@ namespace ComputerUse.Windows
             return null;
         }
         public int KeyData(ushort code) { return 1 | 0x31 << 16; }
-        public void Reserve(NativeWindowKey key, Request r) { reserved = key; }
-        int tabPreparations;
+        bool rejectReservation, takeoverOnReserve, failReturn;
+        public void Reserve(NativeWindowKey key, Request r)
+        {
+            if (rejectReservation)
+            {
+                changedOwner = takeoverOnReserve;
+                throw new Failure("input_unavailable", "reservation failed");
+            }
+            reserved = key;
+        }
+        int tabPreparations, focusReturns;
         bool navigationField, synchronousNavigation;
         public Action PrepareTabNavigation(NativeWindowKey key, Request r, KeyboardPreparation trace)
         {
@@ -48,8 +57,11 @@ namespace ComputerUse.Windows
             trace.Enter("LegacyIAccessible.Select");
             trace.Acknowledge();
             return () => {
-                Check(messages.SequenceEqual(new uint[] { 0x100, 0x101 }));
+                focusReturns++;
+                if (rejectReservation) Check(messages.Count == 0);
+                else Check(messages.SequenceEqual(new uint[] { 0x100, 0x101 }));
                 trace.Enter("LegacyIAccessible.Select", cleanup: true);
+                if (failReturn) throw new Failure("execution_unknown", "focus return failed");
                 trace.Acknowledge();
             };
         }
@@ -718,6 +730,33 @@ namespace ComputerUse.Windows
             var frame = new WindowKeyboardTests { navigationField = true };
             var navigation = frame.Dispatch("key", "ctrl+Tab", true);
             frame.Expect(0x100, 0x101);
+            Check(frame.focusReturns == 1);
+            var lostUp = new WindowKeyboardTests { navigationField = true, failOn = 0x101 };
+            var interrupted = lostUp.Dispatch("key", "ctrl+Tab", true);
+            lostUp.Expect(0x100, 0x101);
+            var prefix = Wire.Object(interrupted["inputProgress"]);
+            Check(lostUp.focusReturns == 1 && Equals(prefix["acceptedAtLeast"], 1) &&
+                  Equals(prefix["moreMayHaveRun"], true));
+            using (var cancellation = new CancellationTokenSource())
+            {
+                var cancelled = new WindowKeyboardTests { navigationField = true, cancel = cancellation };
+                var result = cancelled.Dispatch("key", "ctrl+Tab", true);
+                cancelled.Expect(0x100, 0x101);
+                Check(cancelled.focusReturns == 1 && Equals(Wire.Object(result["inputProgress"])["stopReason"], "cancelled"));
+            }
+            foreach (bool takeover in new[] { false, true })
+            foreach (bool fail in new[] { false, true })
+            {
+                var rejected = new WindowKeyboardTests { navigationField = true, rejectReservation = true,
+                    takeoverOnReserve = takeover, failReturn = fail };
+                var failed = rejected.Dispatch("key", "ctrl+Tab", true);
+                rejected.Expect();
+                Check(rejected.tabPreparations == 1 && rejected.focusReturns == (takeover ? 0 : 1));
+                var effects = Wire.Array(Wire.Object(failed["impact"])["effects"]).Select(Wire.Object).ToArray();
+                Check(effects.Length == (takeover ? 1 : 2) && Equals(effects[0]["stage"], "preparation"));
+                if (!takeover) Check(Equals(effects[1]["stage"], "cleanup") &&
+                                     Equals(effects[1]["state"], fail ? "possible" : "invoked"));
+            }
             var stages = Wire.Array(Wire.Object(navigation["impact"])["effects"]).Select(Wire.Object).ToArray();
             Check(Equals(stages.First()["stage"], "preparation") && Equals(stages.First()["device"], "focus") &&
                   stages.Any(e => Equals(e["stage"], "input")) && Equals(stages.Last()["stage"], "cleanup") &&
@@ -874,7 +913,8 @@ namespace ComputerUse.Windows
             try { NativeWindowKeyboard.Execute(op, contract, request, result, new List<string>()); }
             catch (Failure error)
             {
-                Check(cancel != null && error.Code == "cancelled" ||
+                Check(rejectReservation && error.Code == "input_unavailable" && error.Message == "reservation failed" ||
+                      cancel != null && error.Code == "cancelled" ||
                       (changeDocumentAfter >= 0 || switched) && error.Code == "stale_target" ||
                       probeAfter >= 0 && error is InputProbeUnavailable ||
                       failedInvoke && op.Dispatched && error.Code == "input_unavailable" ||

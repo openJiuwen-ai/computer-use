@@ -93,7 +93,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             refuse("input_unavailable", facts, f"Action {intent.action_key!r} is no longer offered on this element.")
         matches = exact or [p for p in candidates if p.action_description == name]
         if len(matches) > 1 and not (
-            facts.platform == "windows" and len({p.action for p in matches}) == 1
+            facts.independent_routes and len({p.action for p in matches}) == 1
         ):
             refuse("ambiguous_target", facts, "More than one native action matches this name.")
         if not matches:
@@ -128,11 +128,11 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
         else False
     )
     if matches_key:
-        # A Windows ScrollPattern offered for a captured window pixel binds
+        # An addressed scroll offered for a captured window pixel binds
         # its live viewport and rechecks it before every page.
         binding = facts.binding
         window_scroll = (
-            intent.kind == "scroll" and not intent.global_input and facts.platform == "windows"
+            intent.kind == "scroll" and not intent.global_input and facts.independent_routes
             and isinstance(binding, Binding) and binding.surface is not None and binding.capture is not None
             and binding.node is None
         )
@@ -153,7 +153,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             else:
                 matches = [p for p in facts.primitives if _certified_click(request, p, "elementClick")]
                 fallbacks = [p for p in actions if _certified_click(request, p, "fallbackOnly")]
-                if len(fallbacks) == 1 or facts.platform == "windows":
+                if len(fallbacks) == 1 or facts.independent_routes:
                     candidates.extend(fallbacks)
         else:
             matches = [p for p in actions if _certified_click(request, p, "elementClick")]
@@ -167,8 +167,8 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
             # Each candidate independently proved this exact gesture on the bound object.
             candidates.extend(matches)
             return CandidateSet(request, tuple(candidates))
-        if facts.platform == "windows":
-            # Certified equivalent offers or the same Windows method on
+        if facts.independent_routes:
+            # Certified equivalent offers or the same native method on
             # the same binding can differ in availability or delivery.
             return CandidateSet(request, (*candidates, *matches))
         if len(matches) > 1 and not candidates:
@@ -192,7 +192,7 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
             candidates = [p for p in candidates if p.channel == Channel.POINTER]
         elif intent.kind in ("insert", "replace", "paste", "key"):
             candidates = [p for p in candidates if p.unit in ("key_sequence", "clipboard_paste", "prepare_receiver")]
-    legacy_clicks = request.facts.platform != "windows" and not request.facts.action_intent_offers
+    legacy_clicks = not request.facts.independent_routes and not request.facts.action_intent_offers
     if (
         legacy_clicks and _element_intent(request, "click")
         and any(_legacy_physical_click_required(p) for p in candidates)
@@ -202,7 +202,7 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
         candidates = [p for p in candidates if p.unit in ("clipboard_paste", "prepare_receiver")]
     if intent.kind == "key":
         candidates = [p for p in candidates if p.unit == "key_sequence"]
-    if request.facts.platform == "windows" and isinstance(request.facts.binding, Binding):
+    if isinstance(request.facts.binding, Binding):
         # Older text-range offers address the control via queue focus.
         # Only a positively different receiver invalidates that address.
         # They also do not promise selection of the entire buffer.
@@ -245,17 +245,10 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
                 channel_order,
                 1 if primitive.unit == "native_selection" else 0,
                 1 if offer.delivery == "desktop_pointer" else 0,
-                # The original Windows receiver orders equivalent object
-                # methods. The route family identifies a failure, not a rank.
-                "" if (request.facts.platform == "windows" and request.facts.action_intent_offers
+                # Equivalent native methods on this binding retain the driver's order.
+                "" if (request.facts.independent_routes and request.facts.action_intent_offers
                        and primitive.unit == "native_action") else offer.route_family,
             )
-        # The original receiver knows which paste mechanism its HWND supports.
-        # A stable tie preserves that preference and retains the other path for
-        # a confirmed pre-dispatch failure. Lexical family order loses edits.
-        if (request.facts.platform == "windows" and primitive.unit == "clipboard_paste"
-                and primitive.mechanism_family in ("windowMessages", "pasteKey")):
-            return (channel_order, 0, 1, "")
         ready_text_keys = (
             intent.kind in ("insert", "replace")
             and primitive.unit == "key_sequence"
@@ -265,8 +258,10 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
         return (
             1 if ready_text_keys else channel_order,
             1 if primitive.unit == "native_value_replace" else 0,
-            1 if primitive.mechanism_family is not None else 0,
-            primitive.mechanism_family or primitive.id,
+            0,
+            # A mechanism identifies failures across refreshes. Lexical
+            # ordering would override the receiver's declared preference.
+            "" if request.facts.independent_routes or primitive.mechanism_family is not None else primitive.id,
         )
 
     # Click admission carries the reason even when a native route is unavailable.

@@ -131,7 +131,7 @@ def _reopen_impact(native, dispatched, allow_global_input):
             "route": "reopen_application", "declared_global_input": "no", "preparation_potential": None,
             "foreground_requested": False, "preparation_only": False, "preparation": (), "dispatch": native["dispatch"],
             "cleanup": "complete", "actual": actual_impact(native["impact"]) if native.get("impact") else None,
-            "mechanism_family": None, "input_progress": None,
+            "mechanism_family": None, "input_progress": None, "transport": {},
         },)
     return {
         "global_input_allowed": allow_global_input, "attempts": attempts,

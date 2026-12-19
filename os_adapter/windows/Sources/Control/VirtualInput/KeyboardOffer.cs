@@ -64,7 +64,8 @@ namespace ComputerUse.Windows
 
         internal void Enter(string mechanism, bool cleanup = false)
         {
-            request.Check();
+            // Focus return has its own bounded UIA scope, even on cancellation.
+            if (!cleanup) request.Check();
             op.CheckOwnership();
             request.Effect = true;
             if (last == null && !preparation.Contains("local keyboard receiver")) preparation.Add("local keyboard receiver");

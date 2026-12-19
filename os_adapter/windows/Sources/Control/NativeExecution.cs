@@ -470,6 +470,7 @@ namespace ComputerUse.Windows
                 state.NoMenuSurface && primitives.Count == 0 && pointerUnavailable != null)
             {
                 result["addressIssue"] = "noMenuSurface";
+                result["actionsComplete"] = true;
                 state.ActionUnavailable = "The original submenu and its item no longer expose a menu surface.";
             }
             var unavailable =

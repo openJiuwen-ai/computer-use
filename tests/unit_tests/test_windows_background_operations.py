@@ -156,12 +156,12 @@ async def test_lost_postwrite_session_preserves_input_cleanup_in_error_and_publi
     port = SimpleNamespace(calls=SimpleNamespace(retired=True), connection=SimpleNamespace(session_identity=(1, "s")))
     attempt = {"dispatch": "dispatched", "cleanup": "complete", "route": "native_action"}
     receipt = {"status": "dispatched", "target": "Edit", "detail": "opened", "impact": {"attempts": (attempt,)}}
-    owner = ForegroundReturn(port, "op", (1, "s"), receipt)
+    owner = ForegroundReturn(port, "op", (1, "s"), receipt, separate_cleanup=True)
     delivered = []
     monkeypatch.setattr(foreground_return, "action_completed", delivered.append)
 
     with pytest.raises(ComputerUseError) as caught:
-        await foreground_return.complete_return(owner, None, None, separate_cleanup=True)
+        await foreground_return.complete_return(owner, None, None)
     error = caught.value
     assert error.scope_cleanup == "unknown" and error.action_receipt["status"] == "dispatched"
     (published,) = delivered
@@ -180,12 +180,12 @@ def test_screenshot_scroll_accepts_an_addressed_viewport_but_never_a_desktop_ele
         "viewport", "native_scroll", Channel.OBJECT, Knowledge.YES, Knowledge.YES, global_input=Knowledge.NO
     )
     image = Binding("s", "a", "w", "surface", capture="image")
-    target = facts(viewport, platform="windows", binding=image)
+    target = facts(viewport, platform="windows", binding=image, independent_routes=True)
     assert choose(target, scroll, HostPolicy(), Attempts()).primitive == viewport
     for other in (
         replace(target, binding=Binding("s", None, None, None, capture="desktop")),
         replace(target, primitives=(replace(viewport, global_input=Knowledge.UNKNOWN),)),
-        replace(target, platform="macos"),
+        replace(target, platform="macos", independent_routes=False),
     ):
         with pytest.raises(ComputerUseError):
             choose(other, scroll, HostPolicy(), Attempts())

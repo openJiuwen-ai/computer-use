@@ -11,7 +11,7 @@ from computer_use.native.contracts import Dispatch
 
 if TYPE_CHECKING:
     from computer_use.interaction.write.progress import WriteRunState
-    from computer_use.native.contracts import HostPolicy, NativeImpact
+    from computer_use.native.contracts import HostPolicy, NativeImpact, StepResult
     from computer_use.protocol.records import Record
 
 
@@ -36,6 +36,11 @@ def actual_impact(impact: NativeImpact) -> Record:
     return actual
 
 
+def transport_evidence(receipt: StepResult | None) -> Record:
+    """Expose only observed transport details, including an empty mapping when absent."""
+    return asdict(receipt.click.transport_evidence) if receipt is not None and receipt.click is not None else {}
+
+
 def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
     """Keep declared effects distinct from what each native invocation reported.
 
@@ -57,8 +62,8 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 else {key: value.value for key, value in asdict(potential).items()},
                 foreground_requested=command.foreground,
                 preparation_only=command.prepare and not (
-                    state.windows and command.intent.kind == "focus"
-                    and (primitive.mechanism_family == "localFocus" or receipt is None
+                    state.independent_routes and command.intent.kind == "focus"
+                    and (primitive.mechanism_family is not None or receipt is None
                          or receipt.dispatch != Dispatch.NOT_DISPATCHED)
                 ),
                 preparation=receipt.preparation if receipt is not None else None,
@@ -74,14 +79,14 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 cleanup=receipt.cleanup.value if receipt is not None else "unknown",
                 actual=actual,
                 mechanism_family=primitive.mechanism_family,
+                transport=transport_evidence(receipt),
                 input_progress=asdict(receipt.input_progress)
                 if receipt is not None and receipt.input_progress is not None
                 else None,
             )
         )
-        if state.windows and receipt is not None and receipt.click is not None:
-            attempts[-1]["transport"] = asdict(receipt.click.transport_evidence)
-    result = {"global_input_allowed": policy.allow_global_input, "attempts": tuple(attempts)}
-    if state.decisions:
-        result["decisions"] = tuple(state.decisions)
-    return result
+    return {
+        "global_input_allowed": policy.allow_global_input,
+        "attempts": tuple(attempts),
+        "decisions": tuple(state.decisions),
+    }

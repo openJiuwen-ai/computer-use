@@ -72,6 +72,9 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
         control.with_branch(cast("UnitCommand", outcome.command).primitive.unit).emit(
             "native_receipt", frozenset({Effect.RESOURCE}), cleanup=step.cleanup.value, dispatch=step.dispatch.value
         )
+        minimum_effect = (
+            "partial" if accepted_prefix(step) else "possible" if state.native_mutation_possible else "none"
+        )
         if outcome.interruption is not None:
             if step.cleanup != Cleanup.COMPLETE or step.dispatch == Dispatch.UNKNOWN:
                 native.calls.retired = True
@@ -82,9 +85,7 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
                 "Input interrupted. Check the target before sending more input.",
                 state.dispatched,
                 state.preparation,
-                minimum_effect=(
-                    "partial" if accepted_prefix(step) else "possible" if state.native_mutation_possible else "none"
-                ),
+                minimum_effect=minimum_effect,
             )
             raise outcome.interruption
         if step.cleanup != Cleanup.COMPLETE:
@@ -96,7 +97,7 @@ def create(*, native: NativePort, state: WriteRunState) -> Callable[[AttemptOutc
                 detail or "Native input cleanup was not confirmed",
                 state.dispatched,
                 state.preparation,
-                minimum_effect="possible" if state.native_mutation_possible else "none",
+                minimum_effect=minimum_effect,
             )
         return outcome
 

@@ -448,7 +448,7 @@ namespace ComputerUse.Windows
             var focus = new List<string>();
             KeyboardPreparation navigation = null;
             Action returnFocus = null;
-            Exception releaseError = null;
+            Exception releaseError = null, focusError = null;
             Action<NativeWindowKey> activate = keyToPrepare => {
                 if (activation == null || !activation.RequiresActivation) return;
                 r.Check();
@@ -717,7 +717,6 @@ namespace ComputerUse.Windows
                     }
                 }
                 finished = true;
-                if (returnFocus != null) returnFocus();
                 if (!focusOnly)
                     result["detail"] = paste != null ? paste.Observe() : !attempted ? "Empty text required no input." :
                         key != null && key.Queued ? "The original window's input queue accepted the key messages." :
@@ -745,12 +744,26 @@ namespace ComputerUse.Windows
             }
             finally
             {
+                // Reservation can fail after the frame took focus. Pair any
+                // pending UP first, then give back only our own temporary focus.
+                if (returnFocus != null)
+                {
+                    try { op.CheckOwnership(); returnFocus(); }
+                    catch (InputTakenOver error) { focusError = error; }
+                    catch (Exception error)
+                    {
+                        focusError = error;
+                        if (op.Cleanup == "complete") op.Cleanup = "failed";
+                    }
+                }
                 // Release the clipboard while the same input owner still
                 // holds its independent backup and this call's reservation.
                 if (paste != null) paste.Close(preparation);
                 finishActivation();
-                if (!focusOnly && (attempted || stopped is InputTakenOver || prepared || focus.Count != 0 || selectionKey))
-                    InputProgress.Record(op, result, unitName, planned, completed, pending, stopped ?? releaseError, cleanup == "possible");
+                if (!focusOnly && (attempted || stopped is InputTakenOver || prepared || focus.Count != 0 ||
+                                   selectionKey || returnFocus != null))
+                    InputProgress.Record(op, result, unitName, planned, completed, pending,
+                                         stopped ?? focusError ?? releaseError, cleanup == "possible");
                 var effects = new List<object>();
                 for (int i = 0; i < focus.Count; i++)
                     effects.Add(Wire.Obj("stage", "preparation", "device", focus[i] == "SetWindowPos" ? "application" : "focus",
@@ -781,6 +794,7 @@ namespace ComputerUse.Windows
                                             "clipboardRestoration", paste == null ? "notUsed" : paste.Restoration);
                 if (paste != null) paste.Report(result);
             }
+            if (focusError != null) throw focusError;
             if (releaseError != null) throw releaseError;
         }
 

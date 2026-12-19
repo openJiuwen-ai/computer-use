@@ -238,6 +238,10 @@ Windows 的[系统前台](https://learn.microsoft.com/en-us/windows/win32/api/wi
 
 ### 原生窗口菜单
 
+右键按指定窗口的鼠标消息派发。一个 UIA 菜单项可能同时出现在主窗口和多个弹窗里，父链却只经过其中一个弹窗。驱动保留各窗口的独立引用，父链未能确认归属时，从原弹窗反查同一运行时标识并比较原对象。窗口关闭或元素被替换后，旧引用失效。
+
+在弹窗截图中单击左键时，驱动从该弹窗查询命中点上的菜单项。唯一命中且派发前仍能确认同一项时，可用 `ExpandCollapse.Expand` 展开折叠的子菜单，用 `Invoke` 执行命令。未能确定等价动作时保留定向指针路线。强制指针、右键和多次点击保留原手势。写后读取跨越多个窗口时，原操作的交还记录保留到交还完成。读取进程更换后，同一窗口的新根引用可用于补读缺失的树，已有截图继续保留。
+
 `open_menu()` 需要展开菜单。若已确认同一项处于展开状态，回执会标明目标已满足，避免再次点击收起它。灰色项也可以收到菜单导航输入。SDK 核对当前高亮项后交由系统处理 Enter，既不跳过指定项也不强行发送业务命令。仅有离屏标志或缺少边界信息时仍会查找可调用的对象动作。
 
 App 的方向键或快捷键可以改变菜单层级。随后选择菜单项时，驱动核对当前所有者、弹窗句柄、菜单句柄和高亮项。接手已打开的菜单时无需本会话的打开记录。若右方向键已展开子菜单，可以继续按元素选择其子项。若左方向键已经收回子菜单，选择父项时不会再为旧弹窗发送一次 Escape。
@@ -378,6 +382,10 @@ uv run python tests/manual/windows_background_matrix.py results/menu-back-key me
 uv run python tests/manual/windows_background_apps.py results/calculator-point calculator-point
 uv run python tests/manual/windows_background_matrix.py results/menu-first menu-first
 uv run python tests/manual/windows_background_apps.py results/native-menu-first native-menu-first
+uv run python tests/manual/windows_background_apps.py results/explorer-menu-point explorer-menu-point
+uv run python tests/manual/windows_background_apps.py results/explorer-menu-click explorer-menu-click
+uv run python tests/manual/windows_background_apps.py results/explorer-menu-open explorer-menu-open
+uv run python tests/manual/windows_background_apps.py results/explorer-menu-expand explorer-menu-expand
 uv run python tests/manual/windows_background_apps.py results/wps-text-save wps-text-save
 uv run python tests/manual/windows_background_apps.py results/wps-cell-save wps-cell-save
 uv run python tests/manual/windows_background_matrix.py results/menu-transient menu-transient

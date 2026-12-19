@@ -468,8 +468,6 @@ class ConnectionPort:
         self._operations[value["operation"]] = (
             self.connection.session_identity, original, version, action_offers, addressed, virtual_input,
         )
-        while len(self._operations) > 8:
-            self._operations.pop(next(iter(self._operations)))
         return OpenedOperation(
             value["operation"], bound, version, value.get("appChangeBaseline"),
             value.get("windowVisibilityPrepared"),
@@ -612,10 +610,10 @@ class ConnectionPort:
             raise ValueError("Application launch cannot select an element or editor")
         query = dict(kind="launch") if launch else dict(kind="inputContext", within=list(within))
         if minimum:
-            supported = self.platform == "windows" and "nativeDirectedFallbackV1" in self.capabilities
+            supported = "nativeDirectedFallbackV1" in self.capabilities
             original_window = not launch and target.surface is not None
             if not supported or not original_window or any((actuator, receiver, basis, current_receiver)):
-                raise ValueError("Address-only inspection requires an original Windows input binding")
+                raise ValueError("Address-only inspection requires an original input binding")
             query["minimum"] = True
         if current_receiver:
             invalid_basis = (
@@ -812,6 +810,11 @@ class ConnectionPort:
             address_issue=value.get("addressIssue"),
             selection_issue=value.get("selectionIssue"),
             action_intent_offers=action_offers,
+            # Bound non-global endpoints predate the optional minimum query.
+            # Do not make that extra query a requirement for using a live offer.
+            independent_routes="nativeDirectedFallbackV1" in self.capabilities or (
+                self.platform == "windows" and "nativeBoundContracts" in self.capabilities
+            ),
         )
 
     # Match NativePort.nodes; the adapter collects these fields into NativeNodeQuery.
@@ -1498,8 +1501,14 @@ class ConnectionPort:
                 budget = current_operation_budget() if self._virtual_input(operation) else None
                 if budget is None or not budget.cancelled():
                     params["afterObservation"] = True
+                    # This contract finishes the input pair now. The later
+                    # desktop handoff has an independent cleanup result.
+                    owner.separate_cleanup = True
         generation = self.connection.session_identity
-        value = await self.connection.request("finish", params, dict(timeoutMs=1000))
+        # A write can span arbitrarily many per-window reads. Keep its
+        # negotiated evidence until the last phase, independent of read count.
+        opened = self._operations.pop(operation)
+        value = await self.connection.request("finish", params, {"timeoutMs": 1000})
         if "foregroundPending" in value:
             if (
                 not params.get("afterObservation")
@@ -1508,13 +1517,18 @@ class ConnectionPort:
             ):
                 raise ValueError("Unexpected native foreground return handoff")
             owner.operation, owner.session = operation, generation
+            self._operations[operation] = opened
         return Cleanup(value["cleanup"])
 
     async def finish_foreground_return(self, operation, timeout_ms):
-        value = await self.connection.request(
-            "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
-        )
-        self._check_capture(operation, value)
+        self._check(operation)
+        try:
+            value = await self.connection.request(
+                "finishForegroundReturn", {"operation": operation}, {"timeoutMs": timeout_ms}
+            )
+            self._check_capture(operation, value)
+        finally:
+            self._operations.pop(operation, None)
         return ForegroundReturnReceipt(
             decode_native_impact(value["impact"]), tuple(value["preparation"]), Cleanup(value["cleanup"])
         )

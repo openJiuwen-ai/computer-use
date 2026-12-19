@@ -11,6 +11,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
 from computer_use.interaction.requests import ComputerInput
+from computer_use.interaction.write.impact import transport_evidence
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Cleanup, Confirmation, Dispatch, GlobalTarget, Intent
@@ -115,6 +116,7 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
     progress = step.input_progress if step is not None else None
     result = {
         "global_input_allowed": port.policy.allow_global_input,
+        "decisions": (),
         "attempts": (
             {
                 "route": route,
@@ -127,6 +129,7 @@ def primitive_impact(port, intent, step=None, error=None, *, entered=False, wind
                 "cleanup": step.cleanup.value if step is not None else "unknown",
                 "actual": actual,
                 "mechanism_family": None,
+                "transport": transport_evidence(step),
                 "input_progress": asdict(progress) if progress is not None else None,
             },
         )

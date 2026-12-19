@@ -17,6 +17,7 @@ from computer_use.protocol.primitives import required_item
 if TYPE_CHECKING:
     from typing import Iterable
 
+    from computer_use.interaction.write.routes.policy import RouteKey
     from computer_use.protocol.records import Record
 
 
@@ -125,9 +126,12 @@ class WriteRunState:
     last_route_failure: StepResult | None = None
     in_flight: bool = False
     selections: list[ClickSelectionDecision] = field(default_factory=list)
-    windows: bool = False
+    independent_routes: bool = False
     minimum: bool = False
     planning: str = ""
+    offered: dict[RouteKey, None] = field(default_factory=dict)
+    checked_address: bool = False
+    actions_complete: bool = False
     address_issue: str | None = None
     selection_issue: str | None = None
     exhaustion_error: ComputerUseError | None = None
@@ -292,7 +296,7 @@ class WriteRunState:
                     # For explicit element.focus(), the local focus operation
                     # is itself the requested mechanism. A failed preparation
                     # for a different input cannot exhaust its delivery route.
-                    if self.windows and command.intent.kind == "focus" and route.mechanism_family == "localFocus":
+                    if command.intent.kind == "focus" and route.mechanism_family is not None:
                         self.attempts.unavailable.add(route)
         if decision.error is not None:
             raise decision.error
@@ -341,7 +345,7 @@ def _route_refusal_permits_recovery(step: StepResult, progress: ProgressView, fa
     """Original-target preparation may continue; requested input cannot replay."""
     evidence = step.input_progress
     zero = False
-    if facts.platform == "windows":
+    if facts.independent_routes:
         # This is a decoded terminal receipt, never a transport exception.
         # Legacy drivers also report an explicit dispatch/cleanup pair. A
         # retry hint and the optional prefix extension are not prerequisites
@@ -384,7 +388,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     command, step = cast("UnitCommand", outcome.command), cast("StepResult", outcome.step)
     facts = outcome.resolved.target.facts
     intent = outcome.resolved.bound.spec.intent
-    if facts.platform == "windows" and step.dispatch == Dispatch.NOT_DISPATCHED and interruption(step):
+    if facts.independent_routes and step.dispatch == Dispatch.NOT_DISPATCHED and interruption(step):
         return WriteDecision(
             "stop", action=interruption(step), error=failure(
                 step.error_code or "input_unavailable", facts.target_label, step.detail,
@@ -437,7 +441,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
         # unknown candidate. Preserve an independent route only when every
         # preparation effect is accounted for and no requested input was possible.
         if _permission_refusal_permits_reselection(step, progress) or (
-            facts.platform == "windows" and _route_refusal_permits_recovery(step, progress, facts)
+            facts.independent_routes and _route_refusal_permits_recovery(step, progress, facts)
         ):
             return WriteDecision("next_route", action="route_unavailable")
         return WriteDecision(
@@ -453,7 +457,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
     # The public request itself is focus(). A directed notification can
     # have entered the original recipient without proof of the resulting
     # queue focus. This cannot be repeated as mere preparation for a key.
-    preparing_focus = command.prepare and intent.kind == "focus" and facts.platform == "windows"
+    preparing_focus = command.prepare and intent.kind == "focus" and facts.independent_routes
     if preparing_focus and step.dispatch != Dispatch.NOT_DISPATCHED:
         if step.dispatch == Dispatch.DISPATCHED and step.error_code is None and step.cleanup == Cleanup.COMPLETE:
             return WriteDecision("complete", receipt={
@@ -497,7 +501,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
                     minimum_effect="possible",
                 ),
             )
-        if facts.platform == "windows":
+        if facts.independent_routes:
             if route_key(command) not in progress.history.refreshed_routes:
                 return WriteDecision("reinspect", action="precondition_changed")
             # A changed precondition is a zero-dispatch, clean receipt. Only
@@ -509,7 +513,7 @@ def classify_write_progress(outcome: AttemptOutcome, progress: ProgressView) -> 
         if step.dispatch != Dispatch.NOT_DISPATCHED:
             return WriteDecision("stop", error=ValueError("Preparation unexpectedly dispatched the requested input"))
         if step.error_code is not None:
-            if (facts.platform == "windows" or step.error_code == "input_unavailable") and (
+            if (facts.independent_routes or step.error_code == "input_unavailable") and (
                 _route_refusal_permits_recovery(step, progress, facts)
             ):
                 return WriteDecision("next_route", action="route_unavailable")

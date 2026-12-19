@@ -176,12 +176,11 @@ class Matrix:
         targets = [bounds(hwnd) for hwnd in hwnds]
         for left, top, right, bottom in targets:
             assert outer[0] <= left < right <= outer[2] and outer[1] <= top < bottom <= outer[3], (targets, outer)
-        samples = [
-            wt.POINT(x, y)
-            for left, top, right, bottom in targets
-            for x in [left + 2, (left + right) // 2, right - 3]
-            for y in [top + 2, (top + bottom) // 2, bottom - 3]
-        ]
+        samples = []
+        for left, top, right, bottom in targets:
+            xs = (left + 2, (left + right) // 2, right - 3)
+            ys = (top + 2, (top + bottom) // 2, bottom - 3)
+            samples.extend(wt.POINT(x, y) for x, y in itertools.product(xs, ys))
 
         def covering_window(point):
             return user.GetAncestor(user.WindowFromPoint(point), 2)
@@ -348,7 +347,7 @@ def build_wpf(matrix, fixture):
 
 
 def wpf(matrix):
-    matrix.start(build_wpf(matrix, "WindowsSharedWindow"), matrix.folder, matrix.title)
+    matrix.start(build_wpf(matrix, "WindowsSharedWindow"), matrix.folder, matrix.title, matrix.report["scenario"])
     path = matrix.folder / "state"
     initial = read_json(path)
     app = matrix.computer.app(window_title=matrix.title)
@@ -365,6 +364,18 @@ def wpf(matrix):
             state = read_json(path, lambda s: s["horizontal"] == 360)
             assert state["wheel"] == state["adjacentWheel"] == 0
             matrix.report["state"] = state
+            return
+        if matrix.report["scenario"] == "wpf-accelerators":
+            # Both buttons advertise a unique accelerator in the same HWND.
+            # Only the one outside the embedded document may be invoked.
+            matrix.call("frame-command", lambda: app.press_key("ctrl+s"))
+            state = read_json(path, lambda s: s["saves"] > 0)
+            assert (state["saves"], state["saveKeys"]) == (1, 0)
+            matrix.call("document-shortcut", lambda: app.press_key("ctrl+n"))
+            state = read_json(path, lambda s: s["newUp"] or s["adjacent"])
+            matrix.report["state"] = state
+            assert (state["adjacent"], state["newDown"], state["newUp"]) == (0, 1, 1)
+            assert (state["saves"], state["saveKeys"]) == (1, 0)
             return
         if matrix.report["scenario"] == "wpf-chords":
             # The host has no Ctrl+N command. Its own preview handlers
@@ -965,7 +976,8 @@ def win32(matrix):
             assert field.read_text().text == "abc"
             matrix.call("all", lambda: field.press_key("ctrl+a"))
             assert user.SendMessageW(handle, 0xB0, 0, 0) == selection
-            expected = "abc"[: selection & 65535] + "native文本" + "abc"[selection >> 16 :]
+            start, end = selection & 65535, selection >> 16
+            expected = "abc"[:start] + "native文本" + "abc"[end:]
             matrix.call(
                 "insert",
                 lambda: field.type_text("native文本"),
@@ -1766,11 +1778,8 @@ def browser_peers(matrix, exe, profile, page, hwnd, token):
 def browser(matrix):
     name, _, variant = matrix.report["scenario"].partition("-")
     install = "Google/Chrome/Application/chrome.exe" if name == "chrome" else "Microsoft/Edge/Application/msedge.exe"
-    exe = next(
-        path
-        for root in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
-        if (path := Path(os.environ[root]) / install).is_file()
-    )
+    paths = (Path(os.environ[root]) / install for root in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"))
+    exe = next(path for path in paths if path.is_file())
     repeat = matrix.report["repeat"]
     cold = variant in ("cold", "cold-image", "cold-key")
     query = {"tab": "hit", "raw": "hit", "occupied": "paste", "app-switch": "slow-switch"}.get(variant, variant)
@@ -1959,12 +1968,8 @@ def browser(matrix):
 
             wait_until(committed)
             assert matrix.report["closed"] == [focus + 1, blur, 1, "a", 1, 0, 0, 1]
-            mechanisms = [
-                effect["mechanism"]
-                for case in matrix.report["cases"]
-                for attempt in case.get("attempts", [])
-                for effect in attempt["actual"]["effects"]
-            ]
+            attempts = itertools.chain.from_iterable(case.get("attempts", []) for case in matrix.report["cases"])
+            mechanisms = [effect["mechanism"] for attempt in attempts for effect in attempt["actual"]["effects"]]
             assert mechanisms.count("WM_ACTIVATE") == 1 and "local keyboard release" not in mechanisms, mechanisms
             assert "LegacyIAccessible.Select" not in mechanisms, mechanisms
             return
@@ -2132,6 +2137,7 @@ SCENARIOS = {
     "menu-first": win32,
     "wpf": wpf,
     "wpf-chords": wpf,
+    "wpf-accelerators": wpf,
     "wpf-tab-app": wpf,
     "wpf-tab-element": wpf,
     "wpf-horizontal": wpf,

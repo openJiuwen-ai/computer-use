@@ -2,9 +2,10 @@
 
 """The addressed input extension has no control names, payloads or native identities."""
 
-from .schema import array, boolean, enum, number, obj
+from .schema import array, boolean, enum, number, obj, string
 
-mechanism_family = enum("virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus")
+# Driver-defined route identity. Unit, channel and preparation carry its semantics.
+mechanism_family = string(max=64, pattern=r"^[a-z][a-zA-Z0-9]*\Z", patternLabel="input mechanism identifier")
 input_progress = obj(
     {
         "unit": enum("utf16", "keyEvent", "command"),
@@ -28,14 +29,11 @@ input_progress = obj(
 
 
 def validate_mechanism(family, unit, channel, global_input, options, click):
-    allowed = {
-        "key_sequence": ("virtualRuntime", "documentCommand", "windowMessages"),
-        "clipboard_paste": ("windowMessages", "pasteKey"),
-        "prepare_receiver": ("localFocus",),
-    }
+    mechanism_family.parse(family)
+    addressed_unit = unit in ("key_sequence", "clipboard_paste", "prepare_receiver")
     keyboard = (channel, global_input) == ("keyboard", "no") and click is None
     background = options is not None and "foreground" not in options
-    if family not in allowed.get(unit, ()) or not keyboard or not background:
+    if not addressed_unit or not keyboard or not background:
         raise ValueError("protocol: an independent input mechanism requires an addressed keyboard contract")
 
 

@@ -111,6 +111,7 @@ async def visible_desktop_image(controller, directory, ui):
 
 class WindowsWindowSource(WindowSource):
     desktop_image = staticmethod(visible_desktop_image)
+    replaceable_tree_roots = True
 
     @staticmethod
     def read_app_root(plan, directory, item, anchor, view):

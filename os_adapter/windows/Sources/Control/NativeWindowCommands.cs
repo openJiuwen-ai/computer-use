@@ -84,7 +84,7 @@ namespace ComputerUse.Windows
                                                                        ControlType.Document.Id);
                     if (root.Native.FindFirst((UIA.TreeScope)4, doc) == null ||
                         !SetNavigationFocus(frame, field, field, trace, false)) return null;
-                    return () => ReturnDocumentFocus(frame, root, field, doc, r, trace);
+                    return () => ReturnDocumentFocus(frame, root, field, doc, trace);
                 }
             }
             catch (Exception error)
@@ -99,7 +99,7 @@ namespace ComputerUse.Windows
         // A tab can remember the temporary field focus. Return it only
         // if still ours, to the current document, never the old one.
         static void ReturnDocumentFocus(Window frame, UiaElement root, UIA.IUIAutomationElement field,
-                                        UIA.IUIAutomationCondition doc, Request r, KeyboardPreparation trace)
+                                        UIA.IUIAutomationCondition doc, KeyboardPreparation trace)
         {
             try
             {
@@ -113,7 +113,6 @@ namespace ComputerUse.Windows
             }
             catch (Exception error)
             {
-                r.Check();
                 if (!(error is NativeWindowEnded || error is ElementNotAvailableException ||
                       error is COMException || NativePointerProperty.ProbeFailure(error))) throw;
             }
@@ -166,7 +165,7 @@ namespace ComputerUse.Windows
             r.Check();
             if (matches == null || matches.Length != 1) return null;
             var element = UiaClient.Wrap(UiaClient.Call(() => matches.GetElement(0)));
-            if (element == null || !store.Within(element, window, r)) return null;
+            if (element == null || !store.Within(element, window, r) || !FrameControl(element, window.Native, r)) return null;
             var role = NativeUiaBoundary.Property(element, AutomationElement.ControlTypeProperty, r);
             if (!Equals(role, ControlType.Button) && !Equals(role, ControlType.MenuItem)) return null;
             if (Equals(role, ControlType.MenuItem) && NativeMenuBarHit.UsesDesktopKeys(window.Native.Handle, element, r))

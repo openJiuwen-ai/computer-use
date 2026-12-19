@@ -290,6 +290,44 @@ async def test_window_input_observes_capture_only_after_desktop_contract_agreeme
 
 
 @pytest.mark.anyio
+async def test_popup_reads_keep_pending_click_until_foreground_return():
+    from contextlib import nullcontext
+
+    from computer_use.native.foreground_return import foreground_return_scope
+
+    port = port_for()
+    port.connection.capabilities.update({"nativePostwriteForegroundReturn", "nativeDirectedInputV1"})
+    port.connection.retain_session = lambda _: nullcontext()
+    tokens = iter(["click", *(f"read{i}" for i in range(10))])
+
+    async def request(method, params, options):
+        if method == "begin":
+            return {"operation": next(tokens), "target": params["target"], "virtualInput": params.get("virtualInput")}
+        if method == "finish":
+            return {"cleanup": "complete", **({"foregroundPending": True} if params.get("afterObservation") else {})}
+        assert method == "finishForegroundReturn" and params["operation"] == "click"
+        changes = dict.fromkeys(("keyboardFocus", "cursor", "clipboard", "inputActivity", "globalInput", "capture"), "no")
+        return {
+            "impact": {
+                "coverage": "complete", "effects": [], "foregroundChanged": "no", "clipboardRestoration": "notUsed",
+                "desktopChanges": {**changes, "targetOrder": "yes"},
+            },
+            "cleanup": "complete", "preparation": [],
+        }
+
+    port.connection.request = request
+    with foreground_return_scope(port) as owner:
+        click = await port.begin(Intent("click", {"button": "right"}), APP, 2000)
+        await port.finish(click.token)
+        assert owner.separate_cleanup
+        for _ in range(10):
+            read = await port.begin_read(APP, 2000)
+            await port.finish(read.token)
+        assert (await owner.finish()).impact.desktop_changes["capture"] == "no"
+    assert not port.calls.retired and not port._operations
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("target", [GLOBAL, Binding("session", None, None, None, capture="desktop")])
 async def test_desktop_click_keeps_global_semantics_with_directed_driver(target):
     port = port_for()
@@ -418,19 +456,46 @@ async def test_accepted_prefix_survives_unknown_tail_and_cannot_replay(dispatch,
 
 
 @pytest.mark.anyio
-async def test_lost_key_up_retains_cleanup_and_key_evidence_in_mcp():
-    raw = reply("unknown", unit="keyEvent", planned=2, moreMayHaveRun=True, stopReason="transport", held=["key"])
-    raw.update(cleanup="unknown", errorCode="execution_unknown")
+@pytest.mark.parametrize("platform", ["windows", "macos", "linux"])
+async def test_public_key_receipt_has_transport_and_decisions_on_every_platform(platform):
+    from computer_use.interaction.global_input import primitive_impact
+
+    step = StepResult(TARGET, Dispatch.DISPATCHED, "Tab")
+    port = RecordingPort([observed(replace(KEYS, global_input=Knowledge.NO), platform=platform)], [step])
+    port.platform = platform
+    receipt = await Engine(port).execute(Intent("key", {"key": "Tab"}), TARGET)
+    direct = primitive_impact(port, Intent("key", {"key": "Tab"}, global_input=True), step, entered=True)
+    for raw in (receipt, {**receipt, "impact": direct}):
+        result = action_result(raw)
+        assert dict(result.impact.attempts[0].transport) == {}
+        if platform == "windows":
+            assert result.impact.decisions[-1].dispatch == "dispatched"
+        else:
+            assert result.impact.decisions == ()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup", ["complete", "unknown", "failed"])
+async def test_lost_key_up_retains_cleanup_and_key_evidence_in_mcp(cleanup):
+    held = [] if cleanup == "complete" else ["key"]
+    raw = reply("unknown", unit="keyEvent", planned=2, moreMayHaveRun=True, stopReason="transport", held=held)
+    raw.update(cleanup=cleanup, errorCode="execution_unknown")
     step = decode_step_result(decode_execution_result("execute", raw), platform="windows")
     port = RecordingPort([observed(replace(KEYS, global_input=Knowledge.NO), platform="windows")], [step])
     with pytest.raises(ComputerUseError) as exc:
         await Engine(port).execute(Intent("key", {"key": "Tab"}), TARGET)
     assert len(port.commands) == 1
-    attempt = failure_evidence(exc.value)["impact"]["attempts"][0]
-    assert attempt["cleanup"] == attempt["dispatch"] == "unknown"
-    assert attempt["input_progress"]["held"] == ["key"]
+    evidence = failure_evidence(exc.value)
+    assert exc.value.effect == evidence["effect"] == "partial"
+    attempt = evidence["impact"]["attempts"][0]
+    assert attempt["cleanup"] == cleanup and attempt["dispatch"] == "unknown"
+    assert attempt["input_progress"]["accepted_at_least"] == 1
+    assert attempt["input_progress"]["more_may_have_run"]
+    assert attempt["input_progress"]["held"] == held
     text = failure_text(exc.value)
-    assert "1/2 keyEvent" in text and "More input may have run" in text and "Input cleanup: unknown." in text
+    assert "1/2 keyEvent" in text and "More input may have run" in text
+    if cleanup != "complete":
+        assert f"Input cleanup: {cleanup}." in text
 
 
 @pytest.mark.parametrize(

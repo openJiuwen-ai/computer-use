@@ -11,9 +11,10 @@ from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.dispatch import address
 from computer_use.interaction.write.model import ResolvedWrite, RoutePlan
 from computer_use.interaction.write.progress import failure
+from computer_use.interaction.write.routes.policy import route_key
 from computer_use.interaction.write.routes.selection.model import SelectionRequest
 from computer_use.interaction.write.routes.selection.pipeline import RouteChoicePipeline
-from computer_use.native.contracts import Knowledge
+from computer_use.native.contracts import Knowledge, UnitCommand
 from computer_use.pipeline import Contract, Pipeline, Select, Sequence
 
 if TYPE_CHECKING:
@@ -54,15 +55,20 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
         view = self.state.view()
         target, spec = resolved.target, resolved.bound.spec
         self.state.planning = "selection"
-        self.state.windows = target.facts.platform == "windows"
+        self.state.independent_routes |= target.facts.independent_routes
         request = SelectionRequest(
             target.facts, spec.intent, self.native.policy, view.history, target.needs_editing_evidence
         )
         decision = None
-        if self.state.windows:
+        if self.state.independent_routes:
             if target.facts.binding == spec.target:
+                if target.facts.receiver is None and target.facts.actuator is None:
+                    for offer in target.facts.primitives:
+                        if offer.supported != Knowledge.NO and offer.global_input != Knowledge.YES:
+                            self.state.offered[route_key(UnitCommand(offer, spec.target, spec.intent))] = None
                 if self.state.minimum and not target.facts.primitives:
                     self.state.address_issue = target.facts.address_issue
+                    self.state.actions_complete = target.facts.actions_complete
                 if spec.intent.kind == "insert" and not any(
                     offer.unit == "native_text_edit" for offer in target.facts.primitives
                 ):
@@ -99,7 +105,7 @@ class RouteSelectionPipeline(Sequence["Any", "Any"]):
                     previous = failure(
                         last.error_code, target.facts.target_label, last.detail, view.dispatched, view.preparation
                     )
-                    if not self.state.windows:
+                    if not self.state.independent_routes:
                         raise previous from unavailable
                     # An earlier preparation may have an uncertain outcome
                     # even when the requested input definitely never ran.

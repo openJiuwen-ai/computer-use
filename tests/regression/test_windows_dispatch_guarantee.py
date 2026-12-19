@@ -449,9 +449,13 @@ async def test_failed_captured_action_reaches_the_point_without_repeating_the_pr
                    click=ClickReceipt((), ClickTransportEvidence("posted", True, True, 2, 2),
                                       ClickContinuation("stop", point, pointer.click.route_family))),
     ]
-    await Engine(port).execute(Intent("click", {"button": "left", "count": 1, "x": 10, "y": 9}), point)
+    intent = Intent("click", {"button": "left", "count": 1, "x": 10, "y": 9})
+    result = action_result(await Engine(port).execute(intent, point))
     assert port.queries == [False, True]
     assert [c.primitive for c in port.commands] == [action, pointer]
+    assert result.impact.attempts[-1].transport["kind"] == "posted"
+    assert result.impact.attempts[-1].transport["submitted"] == 2
+    assert result.impact.decisions[-1]["dispatch"] == "dispatched"
 
 
 @pytest.mark.anyio
@@ -556,7 +560,7 @@ async def test_original_address_has_a_specific_failure_only_after_the_independen
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             self.queries.append(minimum)
             facts = observed(platform="windows", binding=target, unavailable_reason="Original address unavailable")
-            return replace(facts, address_issue=issue) if minimum else facts
+            return replace(facts, address_issue=issue, actions_complete=issue == "noMenuSurface") if minimum else facts
 
     port = ConflictPort(None)
     with pytest.raises(ComputerUseError) as failure:
@@ -593,8 +597,8 @@ def test_original_delivery_obligations_exist_even_without_provider_declarations(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("blocked", ["windowMessages", "pasteKey"])
-async def test_missing_paste_mechanism_is_attributed_separately_from_executed_refusal(blocked):
+@pytest.mark.parametrize("blocked", ["windowMessages", "pasteKey", "independentPaste"])
+async def test_exhausted_driver_does_not_report_an_undeclared_mechanism(blocked):
     class Single(AddressPort):
         capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
 
@@ -614,10 +618,9 @@ async def test_missing_paste_mechanism_is_attributed_separately_from_executed_re
     decisions = evidence["decisions"]
     first = next(d for d in decisions if d["stage"] == "execution")
     assert first["attempt"] == 1 and first["mechanism"] == blocked and first["cleanup"] == "complete"
-    assert decisions[-1]["reason"] == "missingMechanism"
-    assert decisions[-1]["unresolved"] == ["windowMessages" if blocked == "pasteKey" else "pasteKey"]
-    assert decisions[-1]["remaining"] == ["clipboard_paste"]
-    assert decisions[-1]["minimum"] and first["remaining"] == ["clipboard_paste"]
+    assert decisions[-1]["reason"] == "exhausted"
+    assert decisions[-1]["unresolved"] == decisions[-1]["remaining"] == []
+    assert decisions[-1]["minimum"]
 
 
 @pytest.mark.anyio
@@ -701,7 +704,9 @@ async def test_zero_dispatch_precondition_refresh_is_local_to_a_real_mechanism()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("families", [("pasteKey", "windowMessages"), ("windowMessages", "pasteKey")])
+@pytest.mark.parametrize("families", [
+    ("pasteKey", "windowMessages"), ("windowMessages", "pasteKey"), ("zeta", "alpha"),
+])
 async def test_paste_keeps_the_addressed_receivers_preference_and_independent_fallback(families):
     units = [replace(LOCAL, id=family, unit="clipboard_paste", mechanism_family=family) for family in families]
     facts = observed(*units, platform="windows", binding=APP)
@@ -713,12 +718,14 @@ async def test_paste_keeps_the_addressed_receivers_preference_and_independent_fa
             StepResult(APP, Dispatch.DISPATCHED, "sent"),
         ],
     )
-    await Engine(port).execute(Intent("paste", {"text": "sample"}), APP)
+    result = action_result(await Engine(port).execute(Intent("paste", {"text": "sample"}), APP))
     assert tuple(c.primitive.mechanism_family for c in port.commands) == families
+    first = next(d for d in result.impact.decisions if d["stage"] == "execution")
+    assert first["unresolved"] == (families[1],)
 
 
 def test_explicit_paste_chord_is_not_an_arbitrary_keyboard_action():
-    paste = replace(LOCAL, unit="clipboard_paste", mechanism_family="pasteKey")
+    paste = replace(LOCAL, unit="clipboard_paste", mechanism_family="pasteKey", keyboard_editing="paste")
     assert paste.global_input == Knowledge.NO
     with pytest.raises(ValueError):
         replace(paste, unit="key_sequence")
@@ -741,8 +748,10 @@ async def test_windows_menu_expansion_implementations_do_not_consume_one_another
             StepResult(TARGET, Dispatch.DISPATCHED, "opened"),
         ],
     )
-    await Engine(port).execute(Intent("openMenu", {}), TARGET)
+    result = action_result(await Engine(port).execute(Intent("openMenu", {}), TARGET))
     assert [c.primitive.action for c in port.commands] == [expand.action, submenu.action]
+    first = next(d for d in result.impact.decisions if d["stage"] == "execution")
+    assert first["remaining"] == ("native_action",)
 
 
 @pytest.mark.anyio
@@ -750,6 +759,15 @@ async def test_modal_blocks_provider_but_retains_the_requested_app_address():
     port = AddressPort("blocked_by_modal")
     port.capabilities = {"nativeDirectedFallbackV1", "nativeDispatchEvidenceV1"}
     await Engine(port).execute(KEY, APP)
+    assert [c.target for c in port.commands] == [APP]
+
+
+@pytest.mark.anyio
+async def test_independent_address_probe_follows_driver_capability_without_platform_name():
+    port = AddressPort("observation_incomplete")
+    port.platform = None
+    await Engine(port).execute(KEY, APP)
+    assert [minimum for _, minimum, _ in port.queries] == [False, True]
     assert [c.target for c in port.commands] == [APP]
 
 

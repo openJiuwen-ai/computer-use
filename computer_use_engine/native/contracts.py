@@ -564,9 +564,7 @@ class Primitive:
         | None
     ) = None
     satisfies_intent: Literal["openMenu"] | None = None
-    mechanism_family: (
-        Literal["virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus"] | None
-    ) = None
+    mechanism_family: str | None = None
 
     def __post_init__(self):
         from computer_use.protocol.execution import unit_contracts, validate_preparation_options, validate_text_route
@@ -628,6 +626,8 @@ class Facts:
 
     unavailable_reason: str | None = None
     action_intent_offers: bool = False
+    # A bound, directed endpoint is independent of optional provider evidence.
+    independent_routes: bool = False
     address_issue: str | None = None
     selection_issue: str | None = None
 

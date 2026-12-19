@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Windows planning failures and the original operation's delivery obligations."""
+"""Directed planning failures and the original operation's delivery obligations."""
 
 from __future__ import annotations
 
@@ -74,56 +74,39 @@ class DeliveryReview:
     blocked: tuple[str, ...] = ()
     selection_issue: str | None = None
 
-    def address_checked(self, issue: str | None, selection: str | None = None) -> DeliveryReview:
-        # Report the result of a completed original-address inspection.
-        # Never infer failure of the other units, or use this to prune offers.
-        if issue == "noMenuSurface" and self.expected == ("native_action", "pointer_sequence"):
-            # Reported only when the parent and item have lost their popup
-            # surface and neither an action nor a point remains available.
-            return DeliveryReview(self.expected, (), (), issue, self.remaining)
-        unit = {"otherControl": "pointer_sequence", "sharedReceiver": "key_sequence"}.get(issue or "")
-        direct = unit in self.remaining and unit == self.expected[-1]
-        # An inherited HWND rules out only the standalone Edit protocol.
-        # It has no bearing on local editor recovery or addressed key pairs.
-        inherited = selection == "ancestorWindow" and self.expected == ("native_text_edit", "key_sequence")
-        if not direct and not inherited:
-            return self
-        blocked = tuple(
-            step for step in self.remaining if (direct and step == unit) or (inherited and step == "native_text_edit")
-        )
+    def address_checked(self, issue: str | None, selection: str | None, actions_complete: bool) -> DeliveryReview:
+        # Only an independent check of the original address with no offers
+        # supplies an address issue. Provider diagnostics are opaque.
+        unavailable = set()
+        if issue and self.expected:
+            unavailable.add(self.expected[-1])
+            if actions_complete:
+                unavailable.add("native_action")
+        if selection:
+            unavailable.add("native_text_edit")
+        blocked = tuple(unit for unit in self.remaining if unit in unavailable)
         return DeliveryReview(
-            self.expected, tuple(step for step in self.remaining if step not in blocked),
-            () if direct else self.unresolved, issue if direct else None, blocked, selection if inherited else None,
+            self.expected, tuple(unit for unit in self.remaining if unit not in blocked),
+            () if issue else self.unresolved, issue, blocked, selection,
         )
 
 
-def review(intent, target, features, unavailable) -> DeliveryReview:
-    """Recompute obligations from the original binding and actual route history only."""
+def review(intent, target, offered, unavailable) -> DeliveryReview:
+    """Preserve intent obligations without inventing platform mechanisms."""
     expected = deliveries(intent, target)
     if not expected:
         return DeliveryReview((), (), ())
-    direct = expected[-1]
-    # Preparation history is separate. A different receiver or a failed
-    # prepared editor cannot exhaust a direct command on the original target.
-    exhausted = {
-        (key.unit, key.mechanism_family) for key in unavailable
-        if key.target == target and key.intent == intent.kind and key.receiver is None and key.actuator is None
-    }
-    families = ()
-    if "nativeDispatchEvidenceV1" in features:
-        families = {
-            "key_sequence": ("windowMessages",),
-            "clipboard_paste": ("windowMessages", "pasteKey"),
-            "prepare_receiver": ("localFocus",),
-        }.get(direct, ())
-    if families:
-        pending = tuple(family for family in families if (direct, family) not in exhausted)
-    else:
-        pending = () if any(unit == direct for unit, _ in exhausted) else (direct,)
-    remaining = tuple(unit for unit in expected[:-1] if not any(done == unit for done, _ in exhausted))
-    if pending:
-        remaining += (direct,)
-    return DeliveryReview(expected, remaining, pending)
+
+    def pending(unit):
+        # Missing observation leaves the intent open. Use the exact same
+        # identity as selection, including named actions and click families.
+        declared = [key for key in offered if key.unit == unit]
+        if not declared:
+            return (unit,)
+        return tuple(key.mechanism_family or unit for key in declared if key not in unavailable)
+
+    remaining = tuple(unit for unit in expected if pending(unit))
+    return DeliveryReview(expected, remaining, pending(expected[-1]))
 
 
 @dataclass(frozen=True)
@@ -147,6 +130,8 @@ class WriteAttemptPipeline(Sequence):
     async def _arun(self, bound: BoundWrite, control: Control) -> AttemptOutcome | PlanningGap:
         state, spec = self.state, bound.spec
         state.planning = "resolution"
+        state.checked_address |= state.minimum
+        state.actions_complete = False
         state.address_issue = None
         state.selection_issue = None
         state.exhaustion_error = None
@@ -157,7 +142,7 @@ class WriteAttemptPipeline(Sequence):
             # Selection clears planning before execution. A transport error, an
             # unrecorded command or a confirmed obstacle cannot reach this branch.
             features = getattr(self.native, "capabilities", ())
-            if not state.windows or not state.planning:
+            if not state.independent_routes or not state.planning:
                 raise
             if state.in_flight or len(state.steps) != start or state.requested_input_possible:
                 raise
@@ -173,11 +158,13 @@ class WriteAttemptPipeline(Sequence):
             checkable_obstacle = has_evidence and error.code in ("blocked_by_modal", "permission_required")
             if not local_gap and not checkable_obstacle:
                 raise
-            delivery = review(spec.intent, spec.target, features, state.attempts.unavailable)
+            delivery = review(spec.intent, spec.target, state.offered, state.attempts.unavailable)
             if has_evidence:
-                delivery = delivery.address_checked(state.address_issue, state.selection_issue)
+                delivery = delivery.address_checked(state.address_issue, state.selection_issue, state.actions_complete)
+            # The minimum query can discover a different native route even
+            # when every previously declared mechanism was exhausted.
             retry = (
-                bool(delivery.unresolved) and not state.minimum
+                bool(delivery.expected) and not state.checked_address
                 and "nativeDirectedFallbackV1" in features
             )
             detail = error if retry else state.exhaustion_error or error

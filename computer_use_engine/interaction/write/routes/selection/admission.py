@@ -33,7 +33,7 @@ def directed_contract(facts: Facts, primitive: Primitive) -> bool:
     """A concrete scoped endpoint remains callable without a provider's prediction of success."""
     target = facts.binding
     return (
-        facts.platform == "windows"
+        (facts.independent_routes or primitive.text_route == "legacyTextRange")
         and isinstance(target, Binding) and target.surface is not None and not target.is_desktop
         and primitive.global_input == Knowledge.NO and primitive.supported != Knowledge.NO
         and (primitive.click is None or primitive.click.delivery != "desktop_pointer")

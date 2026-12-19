@@ -382,7 +382,7 @@ def test_windows_button_keeps_equivalent_patterns_in_provider_order(equivalence)
         for method in ("LegacyIAccessible.DoDefaultAction", "Invoke.Invoke")
     )
     facts = replace(facts, platform="windows", native_role="ControlType.Button", action_intent_offers=True,
-                    primitives=actions)
+                    independent_routes=True, primitives=actions)
     history, policy, intent = Attempts(), HostPolicy(), Intent("click", {})
     choice = choose(facts, intent, policy, history)
     assert choice.primitive == actions[0]
@@ -405,7 +405,7 @@ def test_windows_click_keeps_legacy_physical_requirements_local_to_the_offer(mod
         pointer, click=ClickOffer("windows.pointer", "pointer", "desktop_pointer", "ready",
                                   preference_profile="physicalRequired"),
     )
-    facts = replace(facts, platform="windows", native_role="ControlType.Button",
+    facts = replace(facts, platform="windows", native_role="ControlType.Button", independent_routes=True,
                     action_intent_offers=modern, primitives=(action, pointer))
     intent = Intent("click", {})
     for allowed in (False, True):

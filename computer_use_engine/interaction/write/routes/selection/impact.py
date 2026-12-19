@@ -25,20 +25,21 @@ def requires_global_input(command: UnitCommand) -> bool:
 
 def background_routes_only(request: SelectionRequest) -> bool:
     """Keep desktop input and foreground preparation out of directed object calls."""
-    if request.facts.platform != "windows":
-        return request.facts.platform == "macos"
+    if request.facts.platform == "macos":
+        return True
+    if not request.facts.independent_routes and request.facts.platform != "windows":
+        return False
     target = request.facts.binding
-    # Windows drivers predating the global-input primitive also use this selector
-    # for an explicit Computer click bound to a desktop capture.
+    # Legacy desktop captures can still enter through the object selector.
     return not (request.intent.global_input and isinstance(target, Binding) and target.is_desktop)
 
 
 def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool:
     policy = request.policy
-    # Older Windows drivers may dispatch these units via SendInput even when
-    # the primitive predates delivery evidence. Keep independent UIA routes.
+    # A raw unit without a scoped delivery declaration can be global.
+    # Object commands qualify separately.
     directed = background_routes_only(request)
-    if directed and request.facts.platform == "windows":
+    if directed and (request.facts.independent_routes or request.facts.platform == "windows"):
         legacy_input = (
             request.intent.kind in ("insert", "replace", "key", "paste", "scroll", "drag")
             and command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")

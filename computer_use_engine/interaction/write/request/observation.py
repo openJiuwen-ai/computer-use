@@ -84,8 +84,8 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         # limit() also covers element scope refresh before native admission.
         with self.controller.port.calls.limit(WRITE_WITH_OBSERVATION_MS):
             port = self.controller.port
-            windows = getattr(port, "platform", None) == "windows"
-            if request.intent.global_input or (not windows and request.intent.kind != "click"):
+            deferred = "nativePostwriteForegroundReturn" in getattr(port, "capabilities", ())
+            if request.intent.global_input or (not deferred and request.intent.kind != "click"):
                 return await self.run_observed(request, control)
             with foreground_return_scope(port) as owner:
                 outcome = None
@@ -98,7 +98,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     raise
                 finally:
                     # Retain the original contract even if the read retired the session.
-                    await complete_return(owner, outcome, primary, separate_cleanup=windows)
+                    await complete_return(owner, outcome, primary)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
         session_identity = self.controller.transport.session_identity

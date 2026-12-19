@@ -52,8 +52,8 @@ def failure_effect_lines(failure: Mapping[str, Any]) -> list[str]:
         lines.append(f"Stopped at {final['stage']} ({final['address']}, {final['reason']}).")
         if final.get("address_issue"):
             lines.append(f"Original address unavailable ({final['address_issue']}).")
-        if final.get("selection_issue") == "ancestorWindow":
-            lines.append("The element shares its ancestor's window and has no separate Edit address.")
+        if final.get("selection_issue"):
+            lines.append(f"Selection address unavailable ({final['selection_issue']}).")
         if final.get("remaining"):
             lines.append("Unresolved mechanisms: " + ", ".join(final["remaining"]) + ".")
         no_input_evidence = not attempts and effect == "none" and receipt is None

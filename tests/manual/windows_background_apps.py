@@ -457,14 +457,11 @@ def text_editor(matrix):
                 }
             )
         )
-        exe = next(
-            p
-            for p in (
-                Path(os.environ["LOCALAPPDATA"]) / "Programs/Microsoft VS Code/Code.exe",
-                Path(os.environ["ProgramFiles"]) / "Microsoft VS Code/Code.exe",
-            )
-            if p.is_file()
+        locations = (
+            Path(os.environ["LOCALAPPDATA"]) / "Programs/Microsoft VS Code/Code.exe",
+            Path(os.environ["ProgramFiles"]) / "Microsoft VS Code/Code.exe",
         )
+        exe = next(path for path in locations if path.is_file())
         process = matrix.start(
             exe,
             "--user-data-dir",
@@ -855,6 +852,7 @@ def office(matrix):
         # The document owns undo grouping. A text undo can remove more
         # than the last call. Require an earlier prefix or the initial text,
         # followed by an exact redo. The adjacent cell must never change.
+
         def matches_history(key, observed):
             if key == "ctrl+y":
                 return observed == before
@@ -907,6 +905,89 @@ def office(matrix):
         control["verified"] = True
 
 
+def explorer_context_menu(matrix, hwnd, folder, ours):
+    """Windows 11 Chinese shell. Exercise the visible popup, not its duplicate in the owner tree."""
+    import re
+    from io import BytesIO
+
+    import comtypes.client
+    from computer_use import ClickOption
+    from PIL import Image
+
+    uia = comtypes.client.GetModule("UIAutomationCore.dll")
+    client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    computer = matrix.computer
+
+    def windows():
+        return computer.list_windows(app_name="explorer").windows
+
+    def menu_point(name):
+        # The same peer may appear under a second, smaller popup.
+        # Only a window containing the actual command can supply the pixels.
+        roots = []
+
+        @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        def collect(window, _):
+            if user.GetWindow(window, 4) == hwnd and user.IsWindowVisible(window):
+                roots.append(window)
+            return True
+
+        user.EnumWindows(collect, 0)
+        condition = client.CreatePropertyCondition(uia.UIA_NamePropertyId, name)
+        for root in roots:
+            item = client.ElementFromHandle(root).FindFirst(uia.TreeScope_Descendants, condition)
+            if not item or item.CurrentIsOffscreen or item.CurrentControlType != uia.UIA_MenuItemControlTypeId:
+                continue
+            box, frame = item.CurrentBoundingRectangle, wt.RECT()
+            assert user.GetWindowRect(wt.HWND(root), ctypes.byref(frame))
+            x, y = (box.left + box.right) // 2, (box.top + box.bottom) // 2
+            if frame.left <= x < frame.right and frame.top <= y < frame.bottom:
+                assert user.GetAncestor(user.WindowFromPoint(wt.POINT(x, y)), 2) == desktop()[0]
+                return x - frame.left, y - frame.top
+        return None
+
+    def command(name):
+        point = wait_for(lambda: menu_point(name))
+        for entry in windows():
+            if entry.app_id != main.app_id or entry.window_ref in seen:
+                continue
+            ref = entry.window_ref
+            observed = app.read(view="both", window=ref)
+            # A suffix match on "新建" would also select "撤消 新建".
+            pattern = r"^\s*(\d+) 菜单\S* (?:\([^\n)]*\) )?" + re.escape(name) + r"(?:,|$)"
+            match = re.search(pattern, observed.text, re.MULTILINE)
+            if match and point[1] < Image.open(BytesIO(observed.screenshot)).height:
+                assert ours() is not None
+                matrix.report.setdefault("commands", []).append({"window": ref, "name": name, "point": point})
+                return app.element(int(match[1]), window=ref), app.point(point, window=ref)
+        raise AssertionError(f"popup command not observed: {name}")
+
+    with matrix.cover(hwnd):
+        before = windows()
+        (main,) = (entry for entry in before if folder.name in (entry.title or ""))
+        app = computer.app(main.app_id)
+        seen = {entry.window_ref for entry in before}
+        initial = set(folder.iterdir())
+        app.read(view="image", window=main.window_ref)
+        assert ours() is not None
+        matrix.call("right", lambda: app.click(ClickOption(button="right"), at=(690, 385), window=main.window_ref))
+        entry, point = command("新建")
+        seen.update(row.window_ref for row in windows())
+        action = matrix.report["scenario"]
+        operations = {
+            "explorer-menu-expand": lambda: entry.perform_action("ExpandCollapse.Expand"),
+            "explorer-menu-open": entry.open_menu,
+            "explorer-menu-click": entry.click,
+            "explorer-menu-point": lambda: app.click(at=point),
+        }
+        matrix.call("new", operations[action])
+        leaf, location = command("文本文档")
+        matrix.call("create", (lambda: app.click(at=location)) if action == "explorer-menu-point" else leaf.click)
+        (created,) = wait_for(lambda: set(folder.iterdir()) - initial)
+        assert created.is_file() and created.suffix.lower() == ".txt" and set(folder.iterdir()) == initial | {created}
+        matrix.report["created"] = created.name
+
+
 def explorer(matrix):
     shell = com_client(matrix).Dispatch("Shell.Application")
     existing = {int(window.HWND) for window in shell.Windows()}
@@ -940,6 +1021,9 @@ def explorer(matrix):
     matrix.stack.callback(close_test_window)
     arrange(hwnd)
     assert ours() is not None
+
+    if matrix.report["scenario"].startswith("explorer-menu-"):
+        return explorer_context_menu(matrix, hwnd, folder, ours)
 
     def selection():
         items = window.Document.SelectedItems()
@@ -1037,6 +1121,10 @@ if __name__ == "__main__":
             "packaged-catalogue": packaged_catalogue,
             "calculator-point": calculator_point,
             "explorer": explorer,
+            "explorer-menu-expand": explorer,
+            "explorer-menu-open": explorer,
+            "explorer-menu-click": explorer,
+            "explorer-menu-point": explorer,
             "explorer-key": explorer,
             "explorer-key-element": explorer,
             "native-menu": native_menu,

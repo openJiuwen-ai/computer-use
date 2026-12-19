@@ -626,10 +626,38 @@ namespace ComputerUse.Windows
             // UI. Follow the live provider parent chain to our native root.
             var observed = ObserveScope(element, window, r);
             if (!observed.ConfirmsOwner(() => NativeObservationOwnership.Read(
-                    element, new ObservationAncestry(window, controlView: true), r)))
+                    element, new ObservationAncestry(window, controlView: true), r)) &&
+                !PublishesMenuItem(window.Native, element, r))
                 return false;
             window.Native.Validate();
             return true;
+        }
+
+        internal static UiaElement PopupRoot(Window window)
+        {
+            const long WsPopup = 0x80000000L;
+            if ((Native.GetWindowLongPtr(window.Handle, -16).ToInt64() & WsPopup) == 0 ||
+                !Native.IsWindowVisible(window.Handle)) return null;
+            var root = UiaElement.FromHandle(window.Handle);
+            return root != null && root.Native.CurrentNativeWindowHandle == window.Handle ? root : null;
+        }
+
+        // A menu can span several popup HWNDs. UIA may publish the same
+        // item under each of them but return only one parent path. Prove
+        // membership from the original live surface in the other direction.
+        static bool PublishesMenuItem(Window window, UiaElement item, Request r)
+        {
+            if (item.Accessible != null || item.Native.CurrentControlType != ControlType.MenuItem.Id) return false;
+            var popup = PopupRoot(window);
+            if (popup == null) return false;
+            var id = item.GetRuntimeId();
+            if (id.Length == 0) return false;
+            var condition = UiaClient.Call(() => UiaClient.Current.CreatePropertyCondition(
+                AutomationElement.RuntimeIdProperty.Id, id));
+            r.Check();
+            var peer = UiaClient.Call(() => popup.Native.FindFirst((NativeUIA.TreeScope)4, condition));
+            r.Check();
+            return peer != null && UiaClient.Call(() => UiaClient.Current.CompareElements(peer, item.Native)) != 0;
         }
         string ObserveRuntime(UiaElement element, Request r, ref NativeObservationScope ownership)
         {

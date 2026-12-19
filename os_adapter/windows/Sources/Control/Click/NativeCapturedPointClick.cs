@@ -14,6 +14,7 @@ namespace ComputerUse.Windows
     {
         internal const string EmptyEditor = "IAccessible.accDoDefaultAction";
         internal readonly string Name;
+        internal readonly bool MenuItem;
         internal readonly Action Invoke;
         internal readonly Action<Action<string>> Prepare;
         internal readonly Action<NativeWriteOperation, Request, Dictionary<string, object>> DispatchMenu;
@@ -24,9 +25,10 @@ namespace ComputerUse.Windows
             DispatchMenu = menu;
         }
 
-        internal NativeCapturedAction(string name, Action invoke, Action<Action<string>> prepare = null)
+        internal NativeCapturedAction(string name, Action invoke, Action<Action<string>> prepare = null, bool menuItem = false)
         {
             Name = name;
+            MenuItem = menuItem;
             Invoke = invoke;
             Prepare = prepare;
         }
@@ -50,7 +52,8 @@ namespace ComputerUse.Windows
             // Element buttons are already offered by the object provider.
             if (action == null || element && action.Name != NativeCapturedAction.EmptyEditor) return null;
             if (action.DispatchMenu != null && !op.DirectedInput) return null;
-            var route = action.DispatchMenu != null ? "windows.menu.capturedItem" : action.Name == NativeCapturedAction.EmptyEditor
+            var route = action.DispatchMenu != null ? "windows.menu.capturedItem" :
+                action.MenuItem ? "windows.uia.capturedMenuItem" : action.Name == NativeCapturedAction.EmptyEditor
                 ? "windows.msaa.emptyEditorClick" : action.Name == NativeClickAction.LegacyDefault
                 ? "windows.uia.capturedCheckBoxDefault" : "windows.uia.capturedButtonInvoke";
             var contract = new NativeInputContract {
@@ -71,8 +74,7 @@ namespace ComputerUse.Windows
                                      Dictionary<string, object> receipt)
         {
             var receiver = (INativeCapturedClick)contract.WindowPoint;
-            // A plain screenshot click can qualify the current button at
-            // its pixel. Keep that receiver through the final check below.
+            // Recheck the original control and its action at this pixel.
             NativeWindowPoint.RefreshPoint(contract, r, contract.Action == "Invoke.Invoke");
             var click = receiver.DefaultClick(r);
             if (click == null || click.Name != contract.Action)

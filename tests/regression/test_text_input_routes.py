@@ -45,6 +45,7 @@ FOCUS = Primitive(
 
 
 def observed(*routes, **changes):
+    changes.setdefault("independent_routes", changes.get("platform") == "windows")
     return replace(
         Facts(
             TARGET,

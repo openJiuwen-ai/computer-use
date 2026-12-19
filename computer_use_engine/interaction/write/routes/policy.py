@@ -46,8 +46,8 @@ ReceiverPair = tuple[SelectedActuator | None, SelectedReceiver | None]
 
 
 def preparation_pair_available(command: UnitCommand, history: RouteHistory, facts: Facts | None = None) -> bool:
-    """Bound legacy preparation without charging an unrelated Windows endpoint."""
-    if facts is not None and facts.platform == "windows" and not command.intent.global_input:
+    """Bound legacy preparation without charging an independently addressed endpoint."""
+    if facts is not None and facts.independent_routes and not command.intent.global_input:
         from computer_use.interaction.write.routes.selection.admission import directed_contract
 
         # History already bounds preparation of this exact address and mode.
@@ -216,7 +216,7 @@ def has_ready_route(
 
 def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, attempts: RouteHistory) -> bool:
     """An exact input contract is ready or offers an unused background preparation."""
-    edit = facts.platform == "windows" and intent.kind in ("insert", "replace", "paste")
+    edit = intent.kind in ("insert", "replace", "paste")
     if not edit and intent.kind not in ("key", "focus"):
         return False
     if facts.actuator is not None or facts.receiver is not None:
@@ -225,9 +225,11 @@ def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, 
     from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
     from computer_use.interaction.write.routes.selection.unit_choice import eligible_unit_routes
 
+    if edit and not any(directed_contract(facts, p) for p in facts.primitives):
+        return False
     unit = "key_sequence" if intent.kind == "key" else "prepare_receiver"
     request = SelectionRequest(facts, intent, policy, attempts)
-    # A Windows driver can address its retained editor directly. Requiring
+    # A driver can address its retained editor directly. Requiring
     # an independent tree walk here used to lose the only callable route.
     primitives = tuple(
         p for p in _candidates(facts, intent, policy)

@@ -5,6 +5,7 @@ using System.IO;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Documents;
@@ -14,6 +15,16 @@ using System.Windows.Threading;
 
 internal static class WindowsSharedWindow
 {
+    sealed class Document : ContentControl
+    {
+        protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); }
+        sealed class Peer : FrameworkElementAutomationPeer
+        {
+            internal Peer(Document owner) : base(owner) { }
+            protected override AutomationControlType GetAutomationControlTypeCore() { return AutomationControlType.Document; }
+        }
+    }
+
     static ScrollViewer View(DependencyObject root)
     {
         if (root is ScrollViewer) return (ScrollViewer)root;
@@ -101,9 +112,10 @@ internal static class WindowsSharedWindow
         int rightDown = 0, rightUp = 0, downMask = 0, upMask = 0;
         int tabDown = 0, tabUp = 0, tabMask = -1, tabReleaseMask = -1;
         string tabFrom = null;
-        int newDown = 0, newUp = 0, redoDown = 0, redoUp = 0;
+        int newDown = 0, newUp = 0, redoDown = 0, redoUp = 0, saveKeys = 0;
         string downReceiver = null, upReceiver = null;
         host.AddHandler(Keyboard.PreviewKeyDownEvent, new KeyEventHandler((s, e) => {
+            if (e.Key == Key.S) saveKeys++;
             if (e.Key == Key.N && e.KeyboardDevice.Modifiers == ModifierKeys.Control) newDown++;
             if (e.Key == Key.Y && e.KeyboardDevice.Modifiers == ModifierKeys.Control) redoDown++;
             if (e.Key == Key.Tab)
@@ -133,6 +145,13 @@ internal static class WindowsSharedWindow
         neighbor.PreviewKeyDown += (s, e) => { if (e.Key == Key.Return) neighborKeys++; };
         var bar = new WrapPanel();
         int saves = 0;
+        if (delay == "wpf-accelerators")
+        {
+            var embedded = new Button { Content = "Document action" };
+            AutomationProperties.SetAcceleratorKey(embedded, "Ctrl+N");
+            embedded.Click += (s, e) => adjacent++;
+            bar.Children.Add(new Document { Content = embedded });
+        }
         host.CommandBindings.Add(new CommandBinding(ApplicationCommands.Save, (s, e) => saves++));
         Bind(host, bar, ApplicationCommands.Save, host, ModifierKeys.Control, Key.S, "Ctrl+S");
         Bind(host, bar, ApplicationCommands.SelectAll, editor, ModifierKeys.Control, Key.A, "Ctrl+A");
@@ -184,7 +203,7 @@ internal static class WindowsSharedWindow
             var json = serializer.Serialize(new {
                 hwnd = new WindowInteropHelper(host).Handle.ToInt64(),
                 sibling = new WindowInteropHelper(sibling).Handle.ToInt64(),
-                clicks, adjacent, right, doubleClicks, submissions, neighborKeys, presses, releases, wheel, adjacentWheel, saves, text = editor.Text, neighbor = neighbor.Text,
+                clicks, adjacent, right, doubleClicks, submissions, neighborKeys, presses, releases, wheel, adjacentWheel, saves, saveKeys, text = editor.Text, neighbor = neighbor.Text,
                 nextButton = new[] { (int)point.X, (int)point.Y }, captured = Mouse.Captured != null,
                 selection = new[] { editor.SelectionStart, editor.SelectionLength }, editor.CanUndo, editor.CanRedo, redoEnabled = redo.IsEnabled,
                 neighborSelection = new[] { neighbor.SelectionStart, neighbor.SelectionLength },

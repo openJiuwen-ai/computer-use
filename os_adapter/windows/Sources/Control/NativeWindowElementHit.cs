@@ -121,6 +121,62 @@ namespace ComputerUse.Windows
                 return new NativeCapturedAction("Invoke.Invoke", () => { invoke.Invoke(); Native.NoteVisualInput(); });
             }
 
+            // WindowFromPoint sees the foreground occluder. Query the popup
+            // that supplied the pixels, even if the receiving child HWND
+            // and the provider's parent HWND are different.
+            UiaElement popupItem;
+            string popupIdentity;
+            NativeCapturedAction PopupAction(Request r)
+            {
+                var popup = NativeReadStore.PopupRoot(root);
+                if (popup == null) return null;
+                var condition = UiaClient.Call(() => UiaClient.Current.CreatePropertyCondition(
+                    AutomationElement.ControlTypeProperty.Id, ControlType.MenuItem.Id));
+                var cache = UiaClient.Cache(new[] {
+                    AutomationElement.BoundingRectangleProperty.Id, AutomationElement.IsOffscreenProperty.Id
+                });
+                var items = UiaClient.Call(() => popup.Native.FindAllBuildCache((UIA.TreeScope)4, condition, cache));
+                r.Check();
+                UiaElement hit = null;
+                foreach (var item in UiaClient.Elements(items))
+                {
+                    r.Check();
+                    if (!Covers(item, location)) continue;
+                    if (hit != null && UiaClient.Call(() => UiaClient.Current.CompareElements(hit.Native, item.Native)) == 0)
+                        return null;
+                    hit = item;
+                }
+                if (hit == null || hit.Native.CurrentIsEnabled == 0 || NativeMenuBarHit.UsesDesktopKeys(root.Handle, hit, r))
+                    return null;
+                string identity = NativeReadStore.Runtime(hit);
+                if (String.IsNullOrEmpty(identity) || popupItem != null && (identity != popupIdentity ||
+                    UiaClient.Call(() => UiaClient.Current.CompareElements(popupItem.Native, hit.Native)) == 0))
+                    return null;
+                var action = MenuAction(hit);
+                if (action == null) return null;
+                popupItem = hit;
+                popupIdentity = identity;
+                return action;
+            }
+
+            static NativeCapturedAction MenuAction(UiaElement hit)
+            {
+                object pattern;
+                if (hit.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pattern))
+                {
+                    var expand = (UIA.IUIAutomationExpandCollapsePattern)pattern;
+                    var state = (ExpandCollapseState)expand.CurrentExpandCollapseState;
+                    if (state == ExpandCollapseState.Collapsed)
+                        return new NativeCapturedAction("ExpandCollapse.Expand",
+                            () => { expand.Expand(); Native.NoteVisualInput(); }, menuItem: true);
+                    if (state != ExpandCollapseState.LeafNode) return null;
+                }
+                if (!hit.TryGetCurrentPattern(InvokePattern.Pattern, out pattern)) return null;
+                var invoke = (UIA.IUIAutomationInvokePattern)pattern;
+                return new NativeCapturedAction("Invoke.Invoke",
+                    () => { invoke.Invoke(); Native.NoteVisualInput(); }, menuItem: true);
+            }
+
             // A single HWND can present many independent logical controls.
             // Never shift an image point or follow a replacement after inspection.
             NativeCapturedAction SharedAction(Request r, bool embedded, NativeNodeRecord requested)

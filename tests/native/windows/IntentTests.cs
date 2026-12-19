@@ -921,7 +921,8 @@ namespace ComputerUse.Windows
             var offers = Wire.Array(facts["primitives"]);
             if (!callable)
             {
-                Require(offers.Length == 0 && Equals(facts["addressIssue"], "noMenuSurface"),
+                Require(offers.Length == 0 && Equals(facts["addressIssue"], "noMenuSurface") &&
+                        Equals(facts["actionsComplete"], true),
                         "the closed submenu has neither an address nor a command");
                 return;
             }

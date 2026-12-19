@@ -51,9 +51,7 @@ def merge_return(impact, delta, *, separate_cleanup):
             for key in dict.fromkeys((*desktop, *later))
         }
     attempt = {**last, "actual": final}
-    # Windows reports paired input cleanup before the read. Its later
-    # foreground handoff can neither confirm nor undo that receipt.
-    # macOS finishes the click's cleanup in the handoff itself.
+    # A later desktop handoff cannot supersede a separate input cleanup.
     if not separate_cleanup:
         attempt["cleanup"] = delta.cleanup.value if delta else "unknown"
     if delta and delta.preparation:
@@ -61,7 +59,7 @@ def merge_return(impact, delta, *, separate_cleanup):
     return {**impact, "attempts": (*earlier, attempt)}
 
 
-async def complete_return(owner, outcome, primary, *, separate_cleanup=False):
+async def complete_return(owner, outcome, primary):
     """Always retire unconfirmed cleanup on the owning generation and preserve accepted input."""
     if owner.operation is None:
         return
@@ -82,7 +80,7 @@ async def complete_return(owner, outcome, primary, *, separate_cleanup=False):
         if accepted is not None:
             receipt = dict(accepted)
     original_impact = receipt.get("impact") if receipt is not None else getattr(primary, "impact", None)
-    impact = merge_return(original_impact, delta, separate_cleanup=separate_cleanup)
+    impact = merge_return(original_impact, delta, separate_cleanup=owner.separate_cleanup)
     failure = primary
     if fault is not None and failure is None:
         failure = fault if isinstance(fault, asyncio.CancelledError) else ComputerUseError({

@@ -61,7 +61,8 @@ class WritePipeline:
     """
 
     def __init__(self, native: NativePort) -> None:
-        self.native, self.state = native, WriteRunState(windows=getattr(native, "platform", None) == "windows")
+        self.native = native
+        self.state = WriteRunState(independent_routes="nativeDirectedFallbackV1" in getattr(native, "capabilities", ()))
         self.completed_receipt: Record | None = None
         self.app_change_baseline = None
         self.app_change_input_baseline = None
@@ -195,13 +196,13 @@ class WritePipeline:
                     self.state.preparation,
                     minimum_effect="possible" if self.state.native_mutation_possible else "none",
                 )
-            if self.state.windows and not self.state.terminated:
+            if self.state.independent_routes and not self.state.terminated:
                 code = getattr(error, "code", "cancelled")
                 stopped = self.state.requested_input_possible or code in (
                     "stale_target", "cancelled", "deadline_exceeded", "invalid_request", "ambiguous_target",
                 )
                 delivery = review(
-                    intent, target, getattr(self.native, "capabilities", ()), self.state.attempts.unavailable
+                    intent, target, self.state.offered, self.state.attempts.unavailable
                 )
                 self.state.decisions.append({
                     "stage": self.state.planning or ("execution" if self.state.steps else "binding"),
@@ -275,7 +276,7 @@ class WritePipeline:
             # as evidence that this input has already been observed.
             if self.app_change_input_baseline is None:
                 self.app_change_input_baseline = sampled
-        if self.state.windows:
+        if self.state.independent_routes:
             spec = outcome.resolved.bound.spec
             step = outcome.step
             decision = transition.reason
@@ -285,7 +286,7 @@ class WritePipeline:
             unavailable = self.state.attempts.unavailable
             if command is not None and decision.action in ("route_unavailable", "refresh_exhausted"):
                 unavailable = unavailable | {route_key(command)}
-            delivery = review(spec.intent, spec.target, getattr(self.native, "capabilities", ()), unavailable)
+            delivery = review(spec.intent, spec.target, self.state.offered, unavailable)
             progress = step.input_progress if step is not None else None
             # A terminal transition alone does not establish exhaustion.
             # Expose unaccounted routes on an unexplained zero, including a
@@ -320,7 +321,7 @@ class WritePipeline:
                 # the entire remaining lease before the pointer is tried.
                 # A failed direct attempt still reopens independent methods.
                 self.state.minimum = (
-                    not self.state.minimum
+                    not self.state.checked_address
                     and address(spec.target) == "capture"
                     and delivery.remaining == ("pointer_sequence",)
                     and "nativeDirectedFallbackV1" in getattr(self.native, "capabilities", ())

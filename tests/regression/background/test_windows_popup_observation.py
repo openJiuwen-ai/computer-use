@@ -10,6 +10,32 @@ from computer_use.native.contracts import Binding
 from computer_use.session.interfaces import WindowIdentity
 
 
+def test_popup_recovers_missing_tree_once_after_isolated_worker_replaces_its_root():
+    form = surface("form")
+    popup = surface("menu", parent="form")
+    key = WindowIdentity.of(popup)
+    related = RelatedRead(
+        Binding("session", form["instance"], "form", form["surface"], "item"),
+        (WindowIdentity.of(form),),
+    )
+    plan = CollectionPlan("form", "both", related)
+
+    def update(node):
+        facts = dict(directory(form, {**popup, "node": node}, focus=None), platform="windows")
+        plan.update(facts, {item["window"]: item for item in facts["surfaces"]})
+
+    update("old")
+    while plan.next() is not None:
+        pass
+    plan.captured_components[key] = frozenset({"image"})
+    update("old")
+    assert plan.next() is None
+    update("fresh")
+    assert plan.next() == (key, "tree", False)
+    update("replaced-again")
+    assert plan.next() is None
+
+
 @pytest.mark.parametrize("has_initial_root", [False, True])
 def test_only_the_new_owned_popup_adds_tree_work_to_visual_feedback(has_initial_root):
     original, independent = surface("form"), surface("other")

@@ -380,7 +380,7 @@ class InputAttempt:
     dispatch: Literal["notDispatched", "dispatched", "partial", "unknown"]
     cleanup: Literal["complete", "failed", "unknown"]
     actual: ActualInputImpact | None
-    mechanism_family: Literal["virtualRuntime", "documentCommand", "windowMessages", "pasteKey", "localFocus"] | None
+    mechanism_family: str | None
     input_progress: InputProgress | None
     transport: Mapping[str, object]
 

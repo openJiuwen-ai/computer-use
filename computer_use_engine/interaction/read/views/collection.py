@@ -122,9 +122,8 @@ class CollectionPlan:
         # Prioritize actual blockers before ordinary attached or new peers.
         attached.sort(key=lambda key: permitted[key].get("modal") is not True)
         presented = [key for key, item in permitted.items() if transient_content(item)]
-        preserve_images = self.related is not None and observation_source(directory["platform"]).preserve_visual_view(
-            self.view
-        )
+        source = observation_source(directory["platform"]) if self.related is not None else None
+        preserve_images = source is not None and source.preserve_visual_view(self.view)
         keys = dict.fromkeys(
             (*(newly_seen if preserve_images else ()), self.principal, *attached, *newly_seen, *presented)
         )
@@ -169,11 +168,15 @@ class CollectionPlan:
             # A visual catalogue deliberately has no AX root. One attempted
             # read under that evidence does not satisfy a tree obligation when
             # this same lifetime subsequently supplies its accessible root.
-            first_ax_root = (
-                root is not None and identity in self.attempted_tree_roots
-                and self.attempted_tree_roots[identity] is None
+            previous_root = self.attempted_tree_roots.get(identity)
+            first_ax_root = identity in self.attempted_tree_roots and previous_root is None
+            # An isolated Windows worker can lose all its UIA references
+            # while the supervisor retains the exact same window lifetimes.
+            replaced_root = (
+                source is not None and source.replaceable_tree_roots
+                and previous_root is not None and previous_root != root
             )
-            needs_tree_upgrade = first_ax_root and not preserve_images
+            needs_tree_upgrade = root is not None and ((first_ax_root and not preserve_images) or replaced_root)
             if (
                 needs_tree_upgrade and "tree" not in self.captured_components.get(identity, ())
                 and identity not in self.tree_upgrades

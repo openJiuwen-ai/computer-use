@@ -70,7 +70,7 @@ def refuse_unavailable_route(options: RouteOptions) -> NoReturn:
     matches_binding = (
         True
         if (
-            facts.platform == "windows"
+            facts.independent_routes
             and intent.kind == "scroll"
             and isinstance(facts.binding, Binding)
             and facts.binding.node is not None

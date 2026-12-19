@@ -198,6 +198,11 @@ namespace ComputerUse.Windows
                     if (!NativeWindowDocument.EditorRole(node.Element)) return null;
                     return SharedAction(r, true, node);
                 }
+                if (target["capture"] != null && capturedControl == null)
+                {
+                    var popup = NativePointerProperty.Optional(() => PopupAction(r), r);
+                    if (popup != null || popupItem != null) return popup;
+                }
                 if (embedded) return SharedAction(r, true, null);
                 // A checkbox can occupy an entire HWND. Other hosts can
                 // expose several distinct buttons behind a single HWND.
