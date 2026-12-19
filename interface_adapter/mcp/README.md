@@ -34,8 +34,7 @@ feedback = gesture.move_and_observe((180, 200))
 
 `app.begin_drag()` 定向原应用和原窗口；`computer.begin_drag(app.point(..., window=ref))` 使用全局鼠标，
 对应的 `move_and_observe(..., app=app, window=ref)` 显式指定观察窗口。全局路线要求目标可见、不被遮挡，
-不会自动置前。macOS、Windows 和 Linux X11 驱动都提供这两种分段输入。
-SDK 根据驱动能力选择已实现的通道，定向手势不会自动改用全局输入。
+不会自动置前。当前两种分段输入均由 macOS 和 Windows 驱动提供，不支持的驱动明确拒绝，不静默降级。
 App 定向事件不会设置系统全局鼠标按键位，轮询该状态的控件仍有兼容限制，详见
 [SDK 说明](../../docs/app-drag.md)。
 

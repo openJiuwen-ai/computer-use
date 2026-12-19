@@ -26,7 +26,7 @@ Your model chooses the next move. **The control engine carries it out on the des
 
 **Read.** Get an app's accessibility tree and screenshots. Use control names, observed references, or points from the image.
 
-**Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS and Windows, App and Element prefer background input, including for supported controls behind other windows. Call Computer explicitly for global input. See [background input and receipts](docs/mcp.en.md#background-input-and-receipts).
+**Act.** Click, type, scroll, and drag through `Computer → App → Element`. On macOS and Windows, App / Element operations prefer background or directed input to reduce foreground interference.
 
 **Check.** Keep the action receipt, then read the interface again. Input being dispatched and a task being complete are different things.
 
