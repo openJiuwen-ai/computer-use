@@ -354,7 +354,7 @@ namespace ComputerUse.Windows
                 return;
             }
             var effect = Wire.Obj("stage", "input", "device", "focus", "transport",
-                call.Mechanism == "UIA.SetFocus" ? "accessibility" : "process",
+                call.Mechanism == "UIA.SetFocus" || call.Mechanism == "LegacyIAccessible.Select" ? "accessibility" : "process",
                 "mechanism", call.Mechanism, "state", "possible");
             result["impact"] = Wire.Obj("coverage", "complete", "foregroundChanged", "unknown",
                 "effects", new[] { effect }, "clipboardRestoration", "notUsed");
@@ -408,11 +408,11 @@ namespace ComputerUse.Windows
                         var trace = new KeyboardPreparation(operation, r, preparation);
                         try
                         {
-                            var local = contract.WindowKeyboard as INativeWindowAppReceiver;
-                            if (local != null && operation.DispatchEvidence && target["node"] == null &&
+                            var local = contract.WindowKeyboard as INativeWindowKeyboardPreparation;
+                            if (local != null && operation.DispatchEvidence &&
                                 NativeWriteOperation.Same(operation.Original, target))
-                                contract.WindowKeyboard = local.PrepareApp((string)operation.Intent["kind"],
-                                                                           contract.AppAccelerator, r, trace);
+                                contract.WindowKeyboard = local.PrepareReceiver((string)operation.Intent["kind"],
+                                                                                contract.AppMessageLoopKey, r, trace);
                             if (contract.Unit == "clipboard_paste")
                                 NativePaste.SendDirected(clipboard, operation, contract, r, result, preparation);
                             else NativeWindowKeyboard.Execute(operation, contract, r, result, preparation);

@@ -197,7 +197,7 @@ namespace ComputerUse.Windows
                 }
                 var pair = receiver as INativeWindowKeyboardPair;
                 if (direct || independentPaste)
-                    units.Add(Declare(op, target, within, receiver, null, null,
+                    units.Add(Declare(op, target, within, receiver, null, null, shortcut,
                         family: usesPasteKey ? "pasteKey" : "windowMessages", pasteCommand: menu));
                 else if (command == null && pair != null && pair.WindowOnly)
                     windowShortcut = receiver;
@@ -286,7 +286,7 @@ namespace ComputerUse.Windows
                 Id = "primitive:" + Guid.NewGuid().ToString("N"), Unit = kind == "paste" ? "clipboard_paste" : "key_sequence",
                 Supported = true, Target = new Dictionary<string, object>(target), Within = (string[])within.Clone(),
                 WindowKeyboard = receiver, WindowCommand = command, VirtualKeyboard = offer,
-                AppAccelerator = shortcut != null && shortcut.Accelerator && target["node"] == null,
+                AppMessageLoopKey = target["node"] == null && shortcut != null && (shortcut.Accelerator || shortcut.Queued),
                 PasteCommand = pasteCommand,
                 CommandFallback = command == null ? null : provider,
                 Text = kind != "key", Replacement = kind == "replace"

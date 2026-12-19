@@ -301,10 +301,11 @@ namespace ComputerUse.Windows
             var window = store.Validate(target, r);
             if (window == null || target["node"] == null)
                 throw new Failure("invalid_request", "object input needs an observed native element");
-            var element = store.Node((string)target["node"], (string)target["surface"], r).Element;
+            var node = store.Node((string)target["node"], (string)target["surface"], r);
+            var element = node.Element;
             bool systemMenu = false;
             var state = NativeExactActionObservation.Read(
-                element, action,
+                node, action,
                 () =>
                 {
                     AutomationPattern type;
@@ -328,7 +329,7 @@ namespace ComputerUse.Windows
             var node = store.Node((string)target["node"], (string)target["surface"], r);
             var element = node.Element;
             var state = new NativeObjectState {
-                Native = element,
+                Native = node,
                 Enabled = NativeObjectValueObservation.Property(
                     () => NativeUiaBoundary.Property(element, AutomationElement.IsEnabledProperty, r), r) as bool?
             };
@@ -424,7 +425,7 @@ namespace ComputerUse.Windows
                 throw new Failure("invalid_request", "object input needs an observed native element");
             var node = store.Node((string)target["node"], (string)target["surface"], r);
             var element = node.Element;
-            var state = new NativeObjectState { Native = element };
+            var state = new NativeObjectState { Native = node };
             Action metadata = () =>
             {
                 var role = NativeObjectValueObservation.Property(
@@ -560,7 +561,8 @@ namespace ComputerUse.Windows
         {
             if (action == "Window.Close" && state.Native is NativeWindowRecord)
                 return PrepareClose((NativeWindowRecord)state.Native, r);
-            var element = (UiaElement)state.Native;
+            var node = (NativeNodeRecord)state.Native;
+            var element = node.Element;
             object pattern;
             r.Check();
             if (unit == "native_value_replace")
@@ -603,9 +605,13 @@ namespace ComputerUse.Windows
             case "Toggle.Toggle":
                 return WithRepaint(() => ((UIA.IUIAutomationTogglePattern)pattern).Toggle());
             case "SelectionItem.Select":
-                return WithRepaint(() => ((UIA.IUIAutomationSelectionItemPattern)pattern).Select());
             case "SelectionItem.AddToSelection":
-                return WithRepaint(() => ((UIA.IUIAutomationSelectionItemPattern)pattern).AddToSelection());
+                return WithRepaint(() => {
+                    var selection = (UIA.IUIAutomationSelectionItemPattern)pattern;
+                    if (action == "SelectionItem.Select") selection.Select();
+                    else selection.AddToSelection();
+                    node.Window.LastSelection = node.Id;
+                });
             case "SelectionItem.RemoveFromSelection":
                 return WithRepaint(() => ((UIA.IUIAutomationSelectionItemPattern)pattern).RemoveFromSelection());
             case "ExpandCollapse.Expand":

@@ -246,7 +246,11 @@ namespace ComputerUse.Windows
             // UIA providers can activate their host. Only invoke that method
             // on the caller's original, already-foreground interaction window.
             if (Native.GetForegroundWindow() != root.Handle)
-                throw new Failure("input_unavailable", "the covered control has no dedicated local focus address");
+            {
+                var selection = SelectionFocus(root, node, r);
+                if (selection != null) return selection;
+                throw new Failure("input_unavailable", "the covered control has no local focus address");
+            }
             var role = NativeObjectValueObservation.Property(
                 () => NativeUiaBoundary.Property(node.Element, AutomationElement.ControlTypeProperty, r), r);
             if (Equals(role, ControlType.MenuItem) && NativeMenuBarHit.UsesDesktopKeys(root.Handle, node.Element, r))

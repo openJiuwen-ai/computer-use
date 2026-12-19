@@ -19,9 +19,9 @@ namespace ComputerUse.Windows
                                       KeyboardSession session, Request request);
     }
 
-    internal interface INativeWindowAppReceiver
+    internal interface INativeWindowKeyboardPreparation
     {
-        INativeWindowKeyboardReceiver PrepareApp(string kind, bool accelerator, Request request, KeyboardPreparation trace);
+        INativeWindowKeyboardReceiver PrepareReceiver(string kind, bool messageLoopKey, Request request, KeyboardPreparation trace);
     }
 
     // A host can acknowledge a focus notification without restoring its

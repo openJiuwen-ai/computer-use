@@ -15,6 +15,8 @@ namespace ComputerUse.Windows
         internal ControlType ObservedPopupRole;
         internal Window Native;
         internal string Application, RootNode;
+        // A hint for a cold keyboard queue, never a pinned node or a focus claim.
+        internal string LastSelection;
         internal string ApplicationIdentifier, ApplicationName;
         internal string DisplayName
         {

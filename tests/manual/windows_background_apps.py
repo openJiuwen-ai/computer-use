@@ -956,7 +956,7 @@ def explorer(matrix):
             return candidates[0]
         return None
 
-    if matrix.report["scenario"] == "explorer-key":
+    if matrix.report["scenario"] in ("explorer-key", "explorer-key-element"):
         # First observe the list after it loses foreground focus. Selecting
         # through UIA must not prime the keyboard route with a mouse click.
         with matrix.cover(hwnd):
@@ -968,7 +968,8 @@ def explorer(matrix):
                 lambda: wait_for(lambda: selection() == [item.name]),
             )
             assert editor() is None
-            matrix.call("rename-key", lambda: app.press_key("F2"), lambda: wait_for(editor))
+            receiver = app.element(item.name) if matrix.report["scenario"] == "explorer-key-element" else app
+            matrix.call("rename-key", lambda: receiver.press_key("F2"), lambda: wait_for(editor))
         return
 
     app = matrix.computer.app(window_title=caption(hwnd))
@@ -1037,6 +1038,7 @@ if __name__ == "__main__":
             "calculator-point": calculator_point,
             "explorer": explorer,
             "explorer-key": explorer,
+            "explorer-key-element": explorer,
             "native-menu": native_menu,
             "native-menu-no-map": native_menu,
             "native-menu-element-right": native_menu_element,

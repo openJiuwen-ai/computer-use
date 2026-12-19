@@ -23,7 +23,7 @@ namespace ComputerUse.Windows
         internal NativeWindowDrag WindowDrag;
         internal Action<Request> CheckScrollViewport;
         internal INativeWindowKeyboardReceiver WindowKeyboard;
-        internal bool AppAccelerator;
+        internal bool AppMessageLoopKey;
         internal NativePasteCommand PasteCommand;
         internal INativeWindowKeyboardProvider CommandFallback;
         internal Func<Request, Action> WindowCommand;

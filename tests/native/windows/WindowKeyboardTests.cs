@@ -18,7 +18,7 @@ namespace ComputerUse.Windows
         public bool WindowOnly { get; private set; }
         public bool EditPaste { get; private set; }
         bool acceptsUnicode, probeUnavailable;
-        bool appAccelerator;
+        bool appMessageLoopKey;
         int unicodeQueries;
         public bool AcceptsUnicodeText(Request request)
         {
@@ -756,16 +756,23 @@ namespace ComputerUse.Windows
             {
                 var probe = new WindowKeyboardTests();
                 var result = probe.Dispatch("key", "ctrl+n", app);
-                Check(probe.appAccelerator == app);
+                Check(probe.appMessageLoopKey == app);
                 Check(Equals(result["dispatch"], "dispatched"));
                 probe.Expect(0x100, 0x101);
                 Check(probe.values.SequenceEqual(new[] { 78, 78 }));
                 Check(probe.reserved.Code == 'N' && probe.reserved.Modifiers == 2 && !probe.reserved.Queued);
                 AssertProgress(result, "keyEvent", 2, 2, false, null);
+
+                // A plain queued command also needs the frame to restore
+                // local focus when the receiver is only remembered.
+                var queued = new WindowKeyboardTests();
+                queued.Dispatch("key", "Return", app);
+                Check(queued.appMessageLoopKey == app);
+                queued.Expect(0x100, 0x101);
             }
             var boundEdit = new WindowKeyboardTests { rich = true };
             boundEdit.Dispatch("key", "ctrl+z", true);
-            Check(!boundEdit.appAccelerator);
+            Check(!boundEdit.appMessageLoopKey);
             boundEdit.Expect(0x304);
             var noMenu = new WindowKeyboardTests { missingAccelerator = true };
             noMenu.Dispatch("key", "ctrl+n", true);
@@ -863,7 +870,7 @@ namespace ComputerUse.Windows
                 Check(Equals(unit["mechanismFamily"], "documentCommand"));
             var result = Wire.Obj();
             var contract = op.Contracts[(string)unit["id"]];
-            appAccelerator = contract.AppAccelerator;
+            appMessageLoopKey = contract.AppMessageLoopKey;
             try { NativeWindowKeyboard.Execute(op, contract, request, result, new List<string>()); }
             catch (Failure error)
             {
