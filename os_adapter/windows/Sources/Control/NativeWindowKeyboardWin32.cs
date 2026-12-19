@@ -69,14 +69,6 @@ namespace ComputerUse.Windows
             } };
         }
 
-        // WPF and Scintilla both interpret queued keydowns using live
-        // modifiers. Never release the user's modifier to make a key fit.
-        static void RequirePlainQueueKey()
-        {
-            if (DirectedQueueState.ForegroundModifiers)
-                throw new Failure("input_unavailable", "held modifiers can change the queued key");
-        }
-
         static IntPtr ComboEditor(IntPtr handle)
         {
             if (handle == IntPtr.Zero) return IntPtr.Zero;
@@ -704,6 +696,21 @@ namespace ComputerUse.Windows
                 return 1 | (int)(scan & 255) << 16 | ((scan & 0xff00) == 0xe000 ? 1 << 24 : 0);
             }
 
+            bool PlainKeyQueueReady()
+            {
+                // Address() can bind the child just restored by PrepareApp.
+                // Its message loop can translate commands even when calling
+                // its window procedure directly has no effect. A bare address
+                // (or just a retained caret) still has the synchronous route.
+                if (addressed)
+                    return !writing && document == null && Native.Focus(root.Handle) == recipient.Handle &&
+                           !DirectedQueueState.ForegroundModifiers;
+                // Keep the existing editor routes that read live modifiers
+                // synchronous while the user is holding a modifier.
+                return QueueMatches() &&
+                       !((wpf || directEditor || document != null) && DirectedQueueState.ForegroundModifiers);
+            }
+
             public NativeWindowKey ResolveKey(ushort code, Request r)
             {
                 IntPtr layout;
@@ -716,14 +723,21 @@ namespace ComputerUse.Windows
                 bool needsQueue = code >= 112 && code <= 135 || document == null &&
                     (!Edit || code == 9 || code == 27 ||
                      code == 13 && (NativeSelectionInsertWin32.Style(recipient.Handle) & 4) == 0);
-                if (needsQueue && !addressed)
-                {
-                    // Without a matching message loop the same live HWND
-                    // can still receive the synchronous key pair.
-                    if (QueueMatches() && !((wpf || directEditor || document != null) && DirectedQueueState.ForegroundModifiers))
-                        return new NativeWindowKey { Code = code, Data = data, Characters = "", Queued = true };
-                }
+                if (needsQueue && PlainKeyQueueReady())
+                    return new NativeWindowKey { Code = code, Data = data, Characters = "", Queued = true };
                 return SynchronousKey(code, data, layout, 0, r);
+            }
+
+            public NativeWindowKey DirectAfterQueueRejection(NativeWindowKey key, Request request)
+            {
+                if (menuQueue || document != null || writing || pasteChord) return null;
+                FinishInput();
+                Validate(request);
+                if (!QueueMatches() || OwnsMenu(root.Handle) == true) return null;
+                // Without TranslateMessage the sender owes any WM_CHAR too.
+                IntPtr layout;
+                int data = KeyData(key.Code, out layout);
+                return SynchronousKey(key.Code, data, layout, 0, request);
             }
 
             static NativeWindowKey SynchronousKey(ushort code, int data, IntPtr layout, int modifiers, Request r)
@@ -805,6 +819,13 @@ namespace ComputerUse.Windows
                     throw new Failure("execution_unknown", "the directed keyboard reservation did not close");
             }
 
+            public Action PrepareTabNavigation(NativeWindowKey key, Request request, KeyboardPreparation trace)
+            {
+                if (node != null || menuQueue || recipient.Handle != root.Handle || Native.GetForegroundWindow() == root.Handle ||
+                    Native.Focus(root.Handle) != root.Handle || Wire.Now + 250 >= request.Deadline) return null;
+                return PrepareNavigation(root, key, request, trace);
+            }
+
             public void Reserve(NativeWindowKey key, Request request)
             {
                 CheckRecipient(request);
@@ -841,12 +862,8 @@ namespace ComputerUse.Windows
                 if (!Native.Inside(root.Handle, recipient.Handle))
                     throw new Failure("stale_target", "the keyboard recipient left its window");
                 if (directEditor) validate();
-                if (queued && message == 0x100)
-                {
-                    if (!QueueMatches())
-                        throw new Failure("input_unavailable", "the original key queue's receiver changed");
-                    if (wpf || directEditor || document != null) RequirePlainQueueKey();
-                }
+                if (queued && message == 0x100 && !PlainKeyQueueReady())
+                    throw new DirectedNotSent("input_unavailable", "the original queue cannot deliver the plain key");
                 // Process and queue lookups can outlive the foreground that
                 // authorized this unit. Sample ownership after those waits.
                 bool down = message == 0x100 || message == 0x104;

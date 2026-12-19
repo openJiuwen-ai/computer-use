@@ -91,7 +91,9 @@ namespace ComputerUse.Windows
     {
         bool WindowOnly { get; }
         int KeyData(ushort code);
+        Action PrepareTabNavigation(NativeWindowKey key, Request request, KeyboardPreparation trace);
         void Reserve(NativeWindowKey key, Request request);
+        NativeWindowKey DirectAfterQueueRejection(NativeWindowKey key, Request request);
     }
 
     internal sealed class NativeWindowKey
@@ -100,6 +102,14 @@ namespace ComputerUse.Windows
         internal int Data, Modifiers;
         internal string Characters, Mechanism, ModifierDelivery;
         internal bool Queued, CharacterOnly, TemporaryPaste, Accelerator;
+        internal bool TabNavigation
+        {
+            get {
+                return Modifiers == QueueModifiers.Control &&
+                       (Code == 9 || Code == 0x21 || Code == 0x22 || Code >= '1' && Code <= '9') ||
+                       Modifiers == (QueueModifiers.Control | QueueModifiers.Shift) && Code == 9;
+            }
+        }
         internal uint EditCommand;
         internal uint DownMessage { get { return QueueModifiers.SystemKey(Modifiers) ? 0x104u : 0x100u; } }
         internal uint UpMessage { get { return DownMessage + 1; } }
@@ -436,6 +446,8 @@ namespace ComputerUse.Windows
             bool useRange = range != null && range.UsesTextRange;
             bool preparing = false, prepared = false;
             var focus = new List<string>();
+            KeyboardPreparation navigation = null;
+            Action returnFocus = null;
             Exception releaseError = null;
             Action<NativeWindowKey> activate = keyToPrepare => {
                 if (activation == null || !activation.RequiresActivation) return;
@@ -670,11 +682,34 @@ namespace ComputerUse.Windows
                             var pair = receiver as INativeWindowKeyboardPair;
                             if (pair != null)
                             {
+                                // Ctrl+PageUp/Down may be resolved as synchronous navigation.
+                                // Its transport does not determine whether the frame needs focus.
+                                if (key.TabNavigation && op.Original["node"] == null && contract.Target["node"] == null)
+                                {
+                                    navigation = new KeyboardPreparation(op, r, preparation);
+                                    returnFocus = pair.PrepareTabNavigation(key, r, navigation);
+                                    r.Check();
+                                }
                                 op.CheckOwnership();
                                 pair.Reserve(key, r);
                             }
                             if (paste != null) paste.Publish();
-                            send(key.DownMessage, key.Code, key.Data);
+                            try { send(key.DownMessage, key.Code, key.Data); }
+                            catch (DirectedNotSent error)
+                            {
+                                // Only the sender can disprove DOWN. An accepted
+                                // post, timeout or failed UP must never replay it.
+                                if (attempted || !key.Queued || pair == null || error.Code != "input_unavailable") throw;
+                                r.Check();
+                                op.CheckOwnership();
+                                var direct = pair.DirectAfterQueueRejection(key, r);
+                                if (direct == null) throw;
+                                key = direct;
+                                planned = 2 + key.Characters.Length;
+                                op.CheckOwnership();
+                                pair.Reserve(key, r);
+                                send(key.DownMessage, key.Code, key.Data);
+                            }
                         }
                         foreach (char unit in key.Characters)
                             send(0x102, unit, key.Data);
@@ -682,6 +717,7 @@ namespace ComputerUse.Windows
                     }
                 }
                 finished = true;
+                if (returnFocus != null) returnFocus();
                 if (!focusOnly)
                     result["detail"] = paste != null ? paste.Observe() : !attempted ? "Empty text required no input." :
                         key != null && key.Queued ? "The original window's input queue accepted the key messages." :
@@ -720,6 +756,7 @@ namespace ComputerUse.Windows
                     effects.Add(Wire.Obj("stage", "preparation", "device", focus[i] == "SetWindowPos" ? "application" : "focus",
                                          "transport", focus[i] == "LegacyIAccessible.Select" ? "accessibility" : "process",
                                          "mechanism", focus[i], "state", i < focus.Count - 1 || prepared ? "invoked" : "possible"));
+                if (navigation != null) effects.AddRange(navigation.Effects);
                 if (paste != null) paste.RecordPublication(effects);
                 if (preparation.Contains("selection"))
                     effects.Add(Wire.Obj("stage", "preparation", "device", "element",
@@ -737,6 +774,7 @@ namespace ComputerUse.Windows
                                                   unicodeEntered ? "SendMessageTimeoutW (WM_UNICHAR)" : "SendMessageTimeoutW",
                                                   completed > 0 ? "invoked" : "possible"));
                 if (cleanup != null) effects.Add(Effect("cleanup", "keyboard", key.UpMessage == 0x105 ? "WM_SYSKEYUP" : "WM_KEYUP", cleanup));
+                if (navigation != null && navigation.FocusReturn != null) effects.Add(navigation.FocusReturn);
                 if (paste != null) paste.RecordRestoration(effects);
                 if (releaseError != null) effects.Add(Effect("cleanup", "keyboard", "document input cleanup", "possible"));
                 result["impact"] = Wire.Obj("coverage", "complete", "effects", effects, "foregroundChanged", "unknown",

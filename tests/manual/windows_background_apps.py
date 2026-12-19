@@ -940,9 +940,6 @@ def explorer(matrix):
     matrix.stack.callback(close_test_window)
     arrange(hwnd)
     assert ours() is not None
-    app = matrix.computer.app(window_title=caption(hwnd))
-    app.read(view="image")
-    matrix.report["focusClass"] = children(hwnd).get(desktop()[1])
 
     def selection():
         items = window.Document.SelectedItems()
@@ -958,6 +955,25 @@ def explorer(matrix):
         if len(candidates) == 1:
             return candidates[0]
         return None
+
+    if matrix.report["scenario"] == "explorer-key":
+        # First observe the list after it loses foreground focus. Selecting
+        # through UIA must not prime the keyboard route with a mouse click.
+        with matrix.cover(hwnd):
+            app = matrix.computer.app(window_title=caption(hwnd))
+            matrix.call("read", lambda: app.read(view="tree"), read=True)
+            matrix.call(
+                "select",
+                lambda: app.element(item.name).perform_action("SelectionItem.AddToSelection"),
+                lambda: wait_for(lambda: selection() == [item.name]),
+            )
+            assert editor() is None
+            matrix.call("rename-key", lambda: app.press_key("F2"), lambda: wait_for(editor))
+        return
+
+    app = matrix.computer.app(window_title=caption(hwnd))
+    app.read(view="image")
+    matrix.report["focusClass"] = children(hwnd).get(desktop()[1])
 
     # Inspect the command flyout independently. WinUI can expose both
     # presentation and overflow peers for the same command.
@@ -987,9 +1003,7 @@ def explorer(matrix):
         assert "属性" in popup.text
         matrix.call("dismiss", more.click, lambda: wait_for(lambda: not flyout()))
         assert selection() == [item.name]
-        # The Explorer command bar exposes Invoke. It does not advertise
-        # F2 via AcceleratorKey and can ignore an addressed F2 even when
-        # its list selection is correct. Choose the public command directly.
+        # Exercise the command bar independently of the F2 scenario.
         command = app.element("重命名\u200b\u200b")
         matrix.call("edit", command.click, lambda: wait_for(editor))
         receiver = editor()
@@ -1022,6 +1036,7 @@ if __name__ == "__main__":
             "packaged-catalogue": packaged_catalogue,
             "calculator-point": calculator_point,
             "explorer": explorer,
+            "explorer-key": explorer,
             "native-menu": native_menu,
             "native-menu-no-map": native_menu,
             "native-menu-element-right": native_menu_element,

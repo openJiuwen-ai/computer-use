@@ -1849,7 +1849,14 @@ def browser(matrix):
         )
         page = fixture.resolve().as_uri()
     tab_cases = ("tab", "rich", "rich-switch", "rich-click", "paste", "occupied", "paste-cancel", "progress", "slow-switch")
-    tab = cold or variant.endswith("-replace") or variant in tab_cases
+    tab = cold or variant.endswith("-replace") or variant in tab_cases or variant == "tab-keys"
+    pages = [("" if tab else "--app=") + page + "#" + token]
+    if variant == "tab-keys":
+        pages = []
+        for label in ("A", "B", "C"):
+            fixture = matrix.folder / f"{label}.html"
+            fixture.write_text(f"<title>{token}|{label}|</title><p>{label}</p>", encoding="utf-8")
+            pages.append(fixture.resolve().as_uri())
     process = matrix.start(
         exe,
         "--user-data-dir=" + str(profile),
@@ -1861,7 +1868,7 @@ def browser(matrix):
         "--window-size=920,690",
         "--window-position=300,120",
         *([] if tab or variant == "keys" else ["--force-renderer-accessibility"]),
-        ("" if tab else "--app=") + page + "#" + token,
+        *pages,
     )
     wait_until(lambda: locate_window(lambda title: token + "|" in title))
     hwnd = locate_window(lambda title: token + "|" in title)
@@ -1886,6 +1893,30 @@ def browser(matrix):
     # even though its top-level window never received foreground input.
     user.SetForegroundWindow(wt.HWND(hwnd))
     wait_until(lambda: desktop()[0] == hwnd)
+
+    if variant == "tab-keys":
+        # A window can keep its local HWND focus while the new, fully
+        # covered document stops processing the next accelerator.
+        wait_until(lambda: token + "|A|" in caption(hwnd))
+        with matrix.cover(hwnd):
+            app = matrix.computer.app(window_title=caption(hwnd))
+            matrix.call("read", lambda: app.read(view="tree"), read=True)
+            for key, label in (
+                ("ctrl+tab", "B"),
+                ("ctrl+tab", "C"),
+                ("ctrl+shift+tab", "B"),
+                ("ctrl+1", "A"),
+                ("ctrl+9", "C"),
+                ("ctrl+2", "B"),
+                ("ctrl+pagedown", "C"),
+                ("ctrl+pageup", "B"),
+            ):
+                matrix.call(
+                    f"{key}-{label}",
+                    lambda chord=key: app.press_key(chord),
+                    lambda expected=label: wait_until(lambda: f"{token}|{expected}|" in caption(hwnd)),
+                )
+        return
 
     if variant in ("continuity", "peers"):
         wait_for_search_field(matrix, hwnd, token)
@@ -2166,6 +2197,8 @@ SCENARIOS = {
     "edge-cold-image": browser,
     "chrome-tab": browser,
     "edge-tab": browser,
+    "chrome-tab-keys": browser,
+    "edge-tab-keys": browser,
     "chrome-app-switch": browser,
     "edge-app-switch": browser,
     "chrome-redirect-replace": browser,

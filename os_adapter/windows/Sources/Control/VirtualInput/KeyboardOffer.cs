@@ -33,6 +33,7 @@ namespace ComputerUse.Windows
         readonly Request request;
         readonly List<string> preparation;
         internal readonly List<object> Effects = new List<object>();
+        internal Dictionary<string, object> FocusReturn;
         Dictionary<string, object> last;
 
         internal KeyboardPreparation(NativeWriteOperation op, Request request, List<string> preparation)
@@ -61,15 +62,17 @@ namespace ComputerUse.Windows
             impact["effects"] = Effects;
         }
 
-        internal void Enter(string mechanism)
+        internal void Enter(string mechanism, bool cleanup = false)
         {
             request.Check();
             op.CheckOwnership();
             request.Effect = true;
-            if (last == null) preparation.Add("local keyboard receiver");
-            last = Wire.Obj("stage", "preparation", "device", "focus",
-                            "transport", "process", "mechanism", mechanism, "state", "possible");
-            Effects.Add(last);
+            if (last == null && !preparation.Contains("local keyboard receiver")) preparation.Add("local keyboard receiver");
+            last = Wire.Obj("stage", cleanup ? "cleanup" : "preparation", "device", "focus",
+                            "transport", mechanism == "LegacyIAccessible.Select" ? "accessibility" : "process",
+                            "mechanism", mechanism, "state", "possible");
+            if (cleanup) FocusReturn = last;
+            else Effects.Add(last);
         }
 
         internal void Acknowledge(bool repositioned = false)

@@ -38,6 +38,29 @@ namespace ComputerUse.Windows
         }
         public int KeyData(ushort code) { return 1 | 0x31 << 16; }
         public void Reserve(NativeWindowKey key, Request r) { reserved = key; }
+        int tabPreparations;
+        bool navigationField, synchronousNavigation;
+        public Action PrepareTabNavigation(NativeWindowKey key, Request r, KeyboardPreparation trace)
+        {
+            Check(reserved == null && messages.Count == 0);
+            tabPreparations++;
+            if (!navigationField) return null;
+            trace.Enter("LegacyIAccessible.Select");
+            trace.Acknowledge();
+            return () => {
+                Check(messages.SequenceEqual(new uint[] { 0x100, 0x101 }));
+                trace.Enter("LegacyIAccessible.Select", cleanup: true);
+                trace.Acknowledge();
+            };
+        }
+        bool rejectQueue;
+        int directFallbacks;
+        public NativeWindowKey DirectAfterQueueRejection(NativeWindowKey key, Request r)
+        {
+            Check(key == reserved && key.Queued && key.Code == 13 && messages.Count == 0);
+            directFallbacks++;
+            return new NativeWindowKey { Code = key.Code, Data = key.Data, Characters = "\r" };
+        }
         uint failOn;
         bool available = true;
         bool fullSelection = true, rich, transfer, selectionCommands;
@@ -90,6 +113,15 @@ namespace ComputerUse.Windows
                                                   : new[] { "pasteKey", "windowMessages" }));
             }
             UnboundChords();
+            var rejected = new WindowKeyboardTests { rejectQueue = true };
+            var retried = rejected.Dispatch("key", "Return", true);
+            rejected.Expect(0x100, 0x102, 0x101);
+            Check(rejected.directFallbacks == 1 && !rejected.reserved.Queued);
+            AssertProgress(retried, "keyEvent", 3, 3, false, null);
+            var uncertainQueue = new WindowKeyboardTests { failOn = 0x100 };
+            uncertainQueue.Dispatch("key", "Return", true);
+            uncertainQueue.Expect(0x100, 0x101);
+            Check(uncertainQueue.directFallbacks == 0 && uncertainQueue.reserved.Queued);
             ActivationLifetime();
             RangeReplacement();
             var probe = new WindowKeyboardTests();
@@ -683,6 +715,31 @@ namespace ComputerUse.Windows
 
         static void UnboundChords()
         {
+            var frame = new WindowKeyboardTests { navigationField = true };
+            var navigation = frame.Dispatch("key", "ctrl+Tab", true);
+            frame.Expect(0x100, 0x101);
+            var stages = Wire.Array(Wire.Object(navigation["impact"])["effects"]).Select(Wire.Object).ToArray();
+            Check(Equals(stages.First()["stage"], "preparation") && Equals(stages.First()["device"], "focus") &&
+                  stages.Any(e => Equals(e["stage"], "input")) && Equals(stages.Last()["stage"], "cleanup") &&
+                  Equals(stages.Last()["device"], "focus") && Equals(stages.Last()["state"], "invoked"));
+            // The optional frame preparation must leave the original chord
+            // intact, including on a receiver without a navigation field.
+            foreach (string chord in new[] { "ctrl+Tab", "ctrl+shift+Tab", "ctrl+1", "ctrl+9", "ctrl+Page_Up", "ctrl+Page_Down" })
+            foreach (bool app in new[] { true, false })
+            {
+                var keys = new WindowKeyboardTests { synchronousNavigation = true };
+                keys.Dispatch("key", chord, app);
+                keys.Expect(0x100, 0x101);
+                var original = EditorChord.From(NativeKeys.Chord(chord));
+                Check(keys.tabPreparations == (app ? 1 : 0) && keys.reserved.Code == original.Code &&
+                      keys.reserved.Modifiers == original.Modifiers);
+            }
+            foreach (string chord in new[] { "Tab", "ctrl+0", "ctrl+shift+1", "ctrl+n", "alt+Tab", "ctrl+shift+Page_Up" })
+            {
+                var keys = new WindowKeyboardTests();
+                keys.Dispatch("key", chord, true);
+                Check(keys.tabPreparations == 0);
+            }
             // A dead key can leave a spacing accent in the buffer even
             // though no standalone character should be sent.
             var accent = new System.Text.StringBuilder("^");
@@ -868,6 +925,8 @@ namespace ComputerUse.Windows
         public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
         {
             if (missingEditorCommand) throw new InputProbeUnavailable();
+            if (synchronousNavigation && key.Navigation)
+                return new NativeWindowKey { Code = key.Code, Modifiers = key.Modifiers, Characters = "" };
             if (selectionCommands && virtualInput)
                 return ScintillaInput.Resolve(key, m => m == 2570 ? 1u : 0u);
             if (!key.Control || key.Shift) return null;
@@ -886,6 +945,7 @@ namespace ComputerUse.Windows
             validate();
             if (values.Count == handoffDuringChecks) changedOwner = true;
             Check(ready() > 0);
+            if (rejectQueue && queued) throw new DirectedNotSent("input_unavailable", "queue rejected DOWN");
             entering();
             messages.Add(message);
             values.Add(value);
