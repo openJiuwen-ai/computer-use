@@ -108,7 +108,7 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
         controller.port.reopen_application = AsyncMock(return_value={"dispatch": "dispatched"})
         self.runtime.task_namespace["app"] = app
         for execution, code, status in (
-            (1, "with app.batch(): app.reopen()", "dispatched"),
+            (1, "app.reopen()", "dispatched"),
             (2, "app.read()", None),
             (3, "app.reopen()", "verified"),
         ):
@@ -540,14 +540,16 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("capturedAfterAction", explicit)
         self.assertEqual(automatic["capturedAfterAction"], 1)
 
-    async def test_deferred_batch_capture_uses_only_its_own_run_receipt_and_source(self):
+    async def test_deferred_capture_uses_only_its_own_run_receipt_and_source(self):
         from computer_use.session.events import observations_before_write
         from computer_use.session.operations import operation_budget
 
         source = Record()
 
-        def run(*, refusal=False, explicit=False, other=False, copy=False, earlier=None):
+        def run(*, refusal=False, explicit=False, other=False, copy=False, earlier=None, verified=None):
             receipt = {"target": "Save", "status": "dispatched", "detail": ""}
+            if verified is not None:
+                receipt.update(status="verified", impact={"attempts": [{"dispatch": verified}]})
             with operation_budget():
                 observations_before_write(source)
                 self.runtime.action(receipt)
@@ -560,7 +562,7 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
                         "source": Record() if other else source,
                         "scope": "fixture",
                         "view": "window",
-                        "state": Record(text="Captured after batch"),
+                        "state": Record(text="Captured after script"),
                         "refs": {},
                         "full": False,
                         "explicitRead": explicit,
@@ -573,6 +575,8 @@ class ActionReceiptTests(unittest.IsolatedAsyncioTestCase):
         for args, expected in (
             ("", 1),
             ("refusal=True", 1),
+            ("verified='dispatched'", 1),
+            ("verified='notDispatched'", None),
             ("explicit=True", None),
             ("other=True", None),
             ("copy=True", None),

@@ -51,7 +51,7 @@ from computer_use.interaction.read.presentation.actions.presentation import Acti
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
 from computer_use.session.detail_pages import CapturedDetailPage
-from computer_use.session.events import observation_delivered
+from computer_use.session.events import input_dispatched, observation_delivered
 from computer_use.session.observation import (
     CapturedObservationText,
     LazyObservation,
@@ -459,7 +459,7 @@ class Runtime:
             write = run["writeContexts"].get(id(budget))
             summary = {"number": number, **_receipt_summary(receipt)}
             if write is not None:
-                write["dispatched"] = receipt["status"] == "dispatched"
+                write["dispatched"] = input_dispatched(receipt)
                 write["action"] = (budget, number) if write["dispatched"] else None
                 write["receipt"] = number
                 if write["dispatched"]:
@@ -596,11 +596,15 @@ class Runtime:
         self.flush_observations(run)
         action = write.get("action") if write is not None and write["source"] is observation["source"] else None
         if "afterReceipt" in observation:
-            # A batch may read in a new budget, after a later step was
+            # A deferred read can finish in a new budget, after another step was
             # refused. The receipt object, source and execution must all match.
             number = run["actions"].number_for(observation.pop("afterReceipt"))
             owner = run["receiptWrites"].get(number)
-            if owner is not None and owner["source"] is observation["source"] and not observation.get("explicitRead"):
+            shared = observation.pop("sharedRead", False)
+            if (
+                owner is not None and owner["source"] is observation["source"]
+                and (shared or not observation.get("explicitRead"))
+            ):
                 observation["write"] = owner
                 observation["capturedAfterAction"] = number
         elif action is not None and budget is not None and action[0] is budget and not observation.get("explicitRead"):

@@ -12,14 +12,14 @@ from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
-from computer_use.interaction.agent.batch import current_batch
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.query.instances.scope import require_identity
 from computer_use.interaction.read.acquisition.view_facts import captured_metadata
 from computer_use.interaction.read.views.changes import PostwriteChanges
 from computer_use.interaction.read.views.close_transition import captured_close_document
 from computer_use.interaction.read.views.related import RelatedRead, original_lifecycle
 from computer_use.interaction.requests import ExecuteAction
-from computer_use.interaction.write.request.foreground_return import complete_return
+from computer_use.interaction.write.request.foreground_return import complete_return, watch_foreground_return
 from computer_use.interaction.write.request.menu_observation import observed_menu_window
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Binding
@@ -63,6 +63,12 @@ def selection_target(request, before_tree, before_target) -> Binding | None:
     return replace(target, node=node) if node is not None else None
 
 
+def result_view(platform, intent):
+    if platform == "windows" and intent.kind != "closeWindow":
+        return "both" if intent.kind == "action" else "image"
+    return "tree"
+
+
 class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
     """Compose the existing write and read branches around the same original owner.
 
@@ -101,7 +107,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                     await complete_return(owner, outcome, primary)
 
     async def run_observed(self, request: ExecuteAction, control: Control) -> ObservedAction:
-        batch = current_batch(self.controller)
+        observations = current_observations(self.controller)
         session_identity = self.controller.transport.session_identity
         instance = getattr(request.owner, "_instance", None)
         prior = getattr(instance, "directory", None)
@@ -161,10 +167,13 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ),
                 window_family_application=prior["application"] if window_family_only else None,
                 visual_target=visual_target,
+                result_view=result_view(prior["platform"], request.intent),
             )
             if prior is not None
             else None
         )
+        if observations is not None:
+            related = await observations.prepare_write(request, related)
         menu_origin = None
         target = request.target
         observe_menu = related is not None and request.intent.kind == "openMenu"
@@ -199,9 +208,15 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             # pylint: disable-next=protected-access
             if menu_origin is not None and error._invoked_menu_target == request.target:
                 related = replace(related, menu_origin=menu_origin)
-            if batch is not None and batch.includes(request):
-                batch.supersede()
-            outcome = await self.observe(
+            outcome = None
+            if observations is not None:
+                if error.effect in ("partial", "possible"):
+                    observations.supersede()
+                elif refresh_needed and error.effect == "none":
+                    # prepare_write already separated different windows. A
+                    # non-dispatch leaves the prior input as the last write.
+                    outcome = await observations.publish()
+            outcome = outcome or await self.observe(
                 request,
                 ObservedAction(None),
                 f"Action effect remains {error.effect}: {error.detail}",
@@ -210,8 +225,6 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             )
             for field in ("observation", "observation_status", "observation_error", "window_lifecycle", "choices"):
                 setattr(error, field, getattr(outcome, field))
-            if batch is not None and error.action_receipt is not None:
-                batch.observed(replace(outcome, receipt=error.action_receipt))
             # Internal dispatch evidence preserves the invoked menu target for failure observation.
             # pylint: disable-next=protected-access
             invoked_menu = request.intent.kind == "openMenu" and error._invoked_menu_target == request.target
@@ -257,23 +270,22 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             )
         outcome = ObservedAction(receipt)
         progress = f"Action already {receipt['status']}: {receipt['detail']}"
-        if batch is not None and batch.includes(request):
-            owner = current_return.get()
-            if (
-                receipt["status"] == "dispatched" and related is not None
-                and related.selection_target is None
-                and (owner is None or owner.operation is None)
-            ):
-                # Only the read is postponed. Keep the exact session, window family,
-                # progress and original receipt even if the next requested input fails.
-                observe = partial(self.observe, request, outcome, progress, session_identity, related)
-                batch.defer(request.target, receipt, observe)
-                return replace(outcome, observation_status="not_requested")
-        observed = await self.observe(request, outcome, progress, session_identity, related)
-        if batch is not None:
-            # A foreground return may still fail after the observation was delivered.
-            batch.observed(observed)
-        return observed
+        owner = current_return.get()
+        if (
+            observations is not None and current_observations(self.controller) is observations
+            and related is not None
+            and not request.intent.global_input and not related.window_family_only
+            and isinstance(target, Binding) and target.root_window is not None
+        ):
+            if owner is not None and owner.operation is not None:
+                watched = await watch_foreground_return(self.controller, request.owner, related)
+                if watched is None:
+                    return await self.observe(request, outcome, progress, session_identity, related)
+                related = watched
+            observe = partial(self.observe, request, outcome, progress, session_identity, related)
+            pending = observations.defer(request, session_identity, receipt, related, observe)
+            return replace(outcome, observation_status="not_requested", pending=pending)
+        return await self.observe(request, outcome, progress, session_identity, related)
 
     async def observe(
         self,
@@ -282,6 +294,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
         progress: str,
         session_identity: tuple[int, str] | None,
         related: RelatedRead | None = None,
+        *, observed=None,
     ) -> ObservedAction:
         """Publish a bounded related read for a completed or uncertain write.
 
@@ -298,9 +311,7 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
             return replace(outcome, observation_status="not_requested")
         strict_window = getattr(owner, "_strict_window", False)
         related_owner = owner if strict_window else getattr(owner, "_app", owner)
-        view = "tree"
-        if getattr(self.controller.port, "platform", None) == "windows" and request.intent.kind != "closeWindow":
-            view = "both" if request.intent.kind == "action" else "image"
+        view = result_view(getattr(self.controller.port, "platform", None), request.intent)
         if not self.session_usable(request, session_identity):
             return replace(
                 outcome,
@@ -313,24 +324,27 @@ class WriteWithObservation(Node[ExecuteAction, ObservedAction]):
                 ),
             )
         try:
-            with (
-                self.controller.transport.retain_session(session_identity),
-                self.controller.port.calls.limit(POSTWRITE_OBSERVATION_MS),
-                write_result_observation(),
-            ):
-                options = {"related": related} if related is not None and not strict_window else {}
-                try:
-                    observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
-                except ComputerUseError as error:
-                    if not self.close_confirmation_pending(request, outcome, error, session_identity):
-                        raise
-                    budget = current_operation_budget()
-                    if budget is not None:
-                        budget.checkpoint()
-                    # A Windows close can remove the window from discovery
-                    # before its retained native lifetime is proved ended.
-                    # Recheck the exact binding in the same budget.
-                    observed = await self.controller.interfaces.read(owner, view, False, None)
+            if isinstance(observed, Exception):
+                raise observed
+            if observed is None:
+                with (
+                    self.controller.transport.retain_session(session_identity),
+                    self.controller.port.calls.limit(POSTWRITE_OBSERVATION_MS),
+                    write_result_observation(),
+                ):
+                    options = {"related": related} if related is not None and not strict_window else {}
+                    try:
+                        observed = await self.controller.interfaces.read(related_owner, view, False, None, **options)
+                    except ComputerUseError as error:
+                        if not self.close_confirmation_pending(request, outcome, error, session_identity):
+                            raise
+                        budget = current_operation_budget()
+                        if budget is not None:
+                            budget.checkpoint()
+                        # A Windows close can remove the window from discovery
+                        # before its retained native lifetime is proved ended.
+                        # Recheck the exact binding in the same budget.
+                        observed = await self.controller.interfaces.read(owner, view, False, None)
             metadata = observation_data(observed) or {}
             partial = metadata.get("partial", False)
             directory = metadata.get("directory")

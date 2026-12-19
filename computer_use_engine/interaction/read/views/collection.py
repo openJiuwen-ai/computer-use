@@ -35,6 +35,10 @@ def components(view: str) -> frozenset[str]:
     return frozenset(("tree", "image")) if view == "both" else frozenset((view,))
 
 
+def _unowned_transient(item):
+    return transient_content(item) and content_host(item) is None and item["parentState"] != "known"
+
+
 def observation_members(ui, related: RelatedRead | None):
     """Include new/unknown content without widening the fixed input scope.
 
@@ -50,10 +54,7 @@ def observation_members(ui, related: RelatedRead | None):
     instance = ui._instance
     newly_seen = related.new_surfaces(instance.directory) if related is not None else ()
     for key, item in instance.members.items():
-        include_member = key in newly_seen or (
-            transient_content(item) and content_host(item) is None and item["parentState"] != "known"
-        )
-        if include_member:
+        if key in newly_seen or _unowned_transient(item):
             permitted[key] = item
     return permitted
 
@@ -76,6 +77,8 @@ class CollectionPlan:
     related: RelatedRead | None = None
     limit: int = 6
     strict_window: bool = field(default=False, kw_only=True)
+    explicit_read: bool = field(default=False, kw_only=True)
+    explicit_window: bool = field(default=False, kw_only=True)
     requested: dict[WindowIdentity, frozenset[str]] = field(default_factory=dict)
     attempted: dict[WindowIdentity, frozenset[str]] = field(default_factory=dict)
     captured_components: dict[WindowIdentity, frozenset[str]] = field(default_factory=dict)
@@ -96,8 +99,17 @@ class CollectionPlan:
     capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
     deferred_images: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
 
+    def automatic_only(self, directory, item):
+        """A new independent window is outside the explicitly requested family."""
+        return (
+            self.explicit_window and self.related is not None and self.anchor is not None
+            and not interaction_contains(directory, item["window"], self.anchor) and not _unowned_transient(item)
+        )
+
     def update(self, directory: NativeDirectory, permitted: dict[str, SurfaceInfo]) -> None:
-        anchor = self.related.preferred(directory, self.anchor) if self.related is not None else self.anchor
+        anchor = self.anchor
+        if self.related is not None and not self.explicit_window:
+            anchor = self.related.preferred(directory, anchor)
         self.selection_error = None
         try:
             options = {"follow_modal": False} if self.strict_window else {}
@@ -187,8 +199,12 @@ class CollectionPlan:
             ):
                 del self.deferred_images[identity]
                 self.changed_components[identity] = components(self.view)
-            requested = components(self.view)
-            if self.view != "tree" and self.related is not None and not preserve_images:
+            companion = self.automatic_only(directory, item)
+            view = self.related.result_view if companion else self.view
+            requested = components(view)
+            if not companion and self.explicit_read and self.related is not None:
+                requested |= components(self.related.result_view)
+            if view != "tree" and self.related is not None and not preserve_images:
                 needs_both = identity not in self.related.known_windows or (
                     item["modal"] is True and identity.window == self.principal
                     and identity != self.related.original_window

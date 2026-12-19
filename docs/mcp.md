@@ -178,17 +178,9 @@ macOS 的 `computer.click(target=p)` 接受窗口截图上的 `app.point(...)` �
 
 #### 多步操作与延迟结果
 
-一次 `computer_use` 请求可以执行整段同步 Python。仅减少请求往返时，直接依次调用各个方法即可。
-同一窗口内的独立输入还可以用 `app.batch()` 共享最后一次自动观察。可以提前绑定控件，
-也可以在块内用 `app.element(21, window=win).click()` 直接操作已有编号。
-编号仍指向同一窗口的原对象且无需查询窗口归属时，取回它不会单独触发上一笔的观察。
-按名称或路径查找、跨窗操作和显式读取会先完成待执行的观察。
-只有适合合并读取的文本插入、替换和单次左击会推迟读取。
-输入、按键释放和必要的焦点清理按原顺序完成，需要当场观察才能清理的步骤仍会读取。
+一次 `computer_use` 请求可以执行整段同步 Python。直接顺序调用即可。每次输入、按键释放和必要的焦点清理都在该操作返回前完成。SDK 会在同一脚本内合并相容的写后观察。可以提前绑定控件，也可以用 `app.element(21, window=win).click()` 操作已交付的编号。
 
-`app.type_text(text, window=win)` 使用当前接收者，选择接收者前会先做完上一步等待的观察。
-若输入实际发往指定的根窗口，可与下一次已绑定的同窗独立编辑或点击共享读取。
-省略窗口或输入发往附窗时，仍单独读取。
+同一窗口内，连续输入、按键和点击通常只需一次最终观察。需要新控件、菜单、其他窗口或新的输入接收者时，SDK 会按需补充事实。前台归还依赖这次点击的响应时，SDK 在点击内处理，期间可能查询窗口或等待变化通知。
 
 假设当前表单中，12 是目的地，17 是加急选项，21 是保存按钮。变量 `first` 是提供这些编号的
 `app.read(window=win)` 返回值。用户要求填写、加急和保存，且填写不会重建控件或改变加急选项。
@@ -198,13 +190,11 @@ dest, express, save = (app.element(ref, window=win) for ref in (12, 17, 21))
 initial = express.state_in(first).toggle
 if initial not in ("on", "off"):
     raise ValueError("加急选项状态不明确，需要再观察")
-with app.batch() as group:
-    dest.type_text("Lake", replace=True)
-    if initial == "off":
-        express.click()
-    save.click()
-last = group.last_result
-print(last.observation_status)
+dest.type_text("Lake", replace=True)
+if initial == "off":
+    express.click()
+last = save.click()
+print(last.status)
 ```
 
 `element.state_in(observation)` 从该次观察保留的无障碍记录取得状态，不派发命令，也不要求解析显示文本。
@@ -219,13 +209,10 @@ print(last.observation_status)
 需要按启用状态决定下一步时，检查 `button.state_in(observation).enabled`，区分 `True`、`False` 和 `None`。
 即使报告已启用，执行结果仍要看操作回执和实际观察。
 
-每次调用返回当时的结果。推迟读取的结果保留 `observation_status="not_requested"`。
-在块内访问 `group.last_result` 会先完成待执行的观察，块结束后再访问可复用最近结果。
-若没有参与操作，值为 `None`。切换窗口、显式查询或读取时保留必要的观察边界。
-如果填写后加急状态可能改变，应在该处读取并判断。打开菜单、确认框或新窗口后也应按新观察选择下一步。
-任意 Python 计算或 `print` 都不能替代主动读取。操作不会自动回滚。
-脚本结束或关闭所属 Computer 时，SDK 会先完成仍待执行的观察。取消时不再启动补读。
-即使生成器暂停在批次内，下一次脚本执行也不会接管该批次。保存下来的 `group.last_result` 只反映原批次的结果。
+- 只关心派发时看 `last.status`。下一步依赖实际结果时，可使用 `last.observation` 或用 `app.read(window=win, view="both")` 直接要求新的文字与图像。后者与待完成的观察共用一次采集，按窗口和内容补足缺口。已经取得观察后再次调用 `read` 会重新采集。
+- 访问 `observation`、`observation_status`、`observation_error`、`choices` 或 `window_lifecycle` 时，SDK 完成尚未取得的观察并固定该结果。若此前未查看的步骤已由同一范围内的后续输入覆盖，旧回执保留，`observation` 为 `None`，`observation_status` 为 `"not_requested"`。不会用后来的界面填充旧结果。
+- 写后观察会报告仍能发现的弹窗。要使用中间出现的菜单、确认框或状态，请在继续操作前查看它。脚本结束或关闭 Computer 时，SDK 会完成剩余观察。后续操作在派发前失败，仍保留此前输入的证据。取消后不启动新的补读。
+- 合并只发生在同一执行范围。独立调用同步 Python SDK 时，每次写入仍在返回前完成自己的观察。不同脚本不会认领对方的观察。
 
 **等待新结果时只读。** 优先查看最后一步的实际观察。若已有同一任务的新凭证，无需追加查询。
 例如，窗口 `win` 内的 21 是保存按钮，32 是订单状态区。本例中应用只在本次订单写入成功后，

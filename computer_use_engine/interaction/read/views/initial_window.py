@@ -92,7 +92,7 @@ async def read_initial_window(controller, ui, plan, directory, member_view, firs
             first if isinstance(first, AppObservation)
             else await controller.reader.read(
                 selected, view=member_view, overview=False, source_directory=directory,
-                scope_managed=True, include_menus=related is None,
+                scope_managed=True, include_menus=related is None or plan.explicit_read,
                 feedback_window=window_binding(related.original) if feedback else None,
                 feedback_child=child,
             )

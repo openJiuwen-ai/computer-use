@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 import warnings
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
@@ -15,11 +16,13 @@ from computer_use.interaction.read.accessibility.preparation import PrepareSnaps
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
+from computer_use.native.queries import write_result_observation
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.pipeline.core import Control
 from computer_use.session.operations import current_operation_budget
 
 from .application_view import application_content, read_unselected
+from .collection import observation_members
 from .menus import InterfaceMenuPipeline
 from .related import RelatedRead
 from .source import observation_source
@@ -63,7 +66,7 @@ class InterfaceReadPipeline:
         *,
         allow_foreground: bool = False,
         related: RelatedRead | None = None,
-        on_observation=None,
+        on_observation=None, on_related=None,
         explicit_read=False, explicit_window=False,
     ) -> Observation:
         """Read the handle's interface scope and publish its combined observation.
@@ -83,7 +86,7 @@ class InterfaceReadPipeline:
             )
         except ComputerUseError as error:
             source = observation_source(controller.transport.platform)
-            explicit_fixed_read = isinstance(error, FixedWindowUnconfirmed) and explicit_read and (related is None)
+            explicit_fixed_read = isinstance(error, FixedWindowUnconfirmed) and explicit_read
             if explicit_fixed_read and view in ("image", "both") and (menu_path is None):
                 recovered = await source.capture_omitted(controller, ui, error, view, full, on_observation)
                 if recovered is not None:
@@ -103,12 +106,12 @@ class InterfaceReadPipeline:
                 first = source.launch_receipt(first)
             return await self.collect_resolved(
                 ui, view, full, menu_path, directory, first, preparation, related, on_observation,
-                explicit_read=explicit_read, explicit_window=explicit_window,
+                on_related=on_related, explicit_read=explicit_read, explicit_window=explicit_window,
             )
 
     async def collect_resolved(
         self, ui, view, full, menu_path, directory, first, preparation, related, on_observation=None, *,
-        explicit_read=False, explicit_window=False,
+        on_related=None, explicit_read=False, explicit_window=False,
     ):
         source = observation_source(directory["platform"])
         request = ViewRequest(view, full, preparation, related, on_observation, explicit_read, explicit_window)
@@ -154,21 +157,55 @@ class InterfaceReadPipeline:
         )
         if published is not None:
             return published
+        shared = related is not None and explicit_read
         with window_family_pixel_time() if directory["platform"] == "macos" and view != "tree" else nullcontext():
-            batch = await collect_window_batch(
-                self.windows, ui, request, directory, first, source, started=collected_started
-            )
-            notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
-            if terminal is not None:
-                return terminal
-            displayed = displayed_members(batch)
-            pixels = await window_images(controller, ui, request, batch, source, displayed)
+            # Any tree accompanying an image-only request is automatic. It
+            # must not query selection ranges merely to obtain the screenshot.
+            with write_result_observation() if shared and view == "image" else nullcontext():
+                batch = await collect_window_batch(
+                    self.windows, ui, request, directory, first, source, started=collected_started
+                )
+            if shared:
+                # A new independent dialog belongs outside the explicitly
+                # selected window's tree, image coordinates and lookup context.
+                requested = observation_members(ui, None) if explicit_window else batch.scope.members
+                extras = batch.separate_related(requested)
+                if extras is not None:
+                    supplementary = replace(
+                        request, view=extras.plan.view, on_observation=on_related,
+                        explicit_read=False, explicit_window=False,
+                    )
+                    owner = ui if getattr(ui, "_strict_window", False) else getattr(ui, "_app", ui)
+                    try:
+                        with write_result_observation():
+                            await self.present(owner, supplementary, extras, source, None, presentation_control)
+                    except (ComputerUseError, TimeoutError) as error:
+                        # Optional text or popup delivery cannot veto a usable
+                        # explicit image. Keep cleanup and session errors fatal.
+                        if (
+                            on_related is None or controller.port.calls.retired
+                            or getattr(error, "scope_cleanup", None) is not None
+                        ):
+                            raise
+                        if budget is not None:
+                            budget.checkpoint()
+                        on_related(error)
+                    request = replace(request, related=None)
+            return await self.present(ui, request, batch, source, first, presentation_control)
+
+    async def present(self, ui, request, batch, source, first, control):
+        controller = self.controller
+        notes, terminal = await finish_window_transition(self.windows, ui, request, batch, source)
+        if terminal is not None:
+            return terminal
+        displayed = displayed_members(batch)
+        pixels = await window_images(controller, ui, request, batch, source, displayed)
         document = render_members(
             controller, ui, request, batch, displayed, pixels, source.launch_receipt(first),
-            self.preparation, presentation_control,
+            self.preparation, control,
         )
         # Keep the optional application root behind usable member content in the same budget.
         application = await application_content(
-            controller, ui, request, batch.scope.directory, self.preparation, presentation_control,
+            controller, ui, request, batch.scope.directory, self.preparation, control,
         )
         return deliver_windows(controller, ui, request, batch, displayed, pixels, document, application, notes)

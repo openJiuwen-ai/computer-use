@@ -14,6 +14,14 @@ _read_listener = ContextVar("computer_use_read_listener", default=None)
 _action_listeners = ContextVar("computer_use_action_listeners", default=())
 
 
+def input_dispatched(receipt) -> bool:
+    """A verified value can follow a real edit or an already satisfied request."""
+    if receipt["status"] == "dispatched":
+        return True
+    attempts = (receipt.get("impact") or {}).get("attempts", ())
+    return any(step.get("dispatch") == "dispatched" and not step.get("preparation_only") for step in attempts)
+
+
 @contextmanager
 def listen_to_actions(listener):
     """Observe the receipts of this invocation, including SDK work on its owning loop."""
@@ -131,9 +139,9 @@ def set_observation_handler(handler):
 
 
 @contextmanager
-def observation_after_receipt(receipt):
+def observation_after_receipt(receipt, *, shared=False):
     """Carry the exact original action identity across a deferred read boundary."""
-    token = _after_receipt.set(receipt)
+    token = _after_receipt.set((receipt, shared))
     try:
         yield
     finally:
@@ -142,9 +150,11 @@ def observation_after_receipt(receipt):
 
 def observation_completed(observation):
     if _observation_handler:
-        receipt = _after_receipt.get()
-        if receipt is not None and not observation.get("explicitRead"):
-            observation = dict(observation, afterReceipt=receipt)
+        origin = _after_receipt.get()
+        if origin is not None:
+            receipt, shared = origin
+            if not observation.get("explicitRead") or shared:
+                observation = dict(observation, afterReceipt=receipt, sharedRead=shared)
         _observation_handler(dict(kind="observed", observation=observation))
     else:
         observation_delivered(observation["state"])

@@ -370,3 +370,80 @@ def test_later_unconfirmed_popup_keeps_its_capture_and_observes_the_current_pare
     assert coverage["A"]["included"] == ("tree",)
     assert any(source is initial.tree for _, source in metadata["captured_trees"])
     assert "Window 1:" in result.text  # Captured popup receives its own heading, not the parent's.
+
+
+def test_unchanged_final_tree_does_not_wait_again_after_click_already_observed_a_response(monkeypatch):
+    # Two toggles can restore the initial UI exactly. The protected click
+    # already received a value change. Its earlier tree is not an undo signal.
+    a = window("A")
+    before = {**directory(a), "appChange": STAMP}
+    controller, app, state = setup(before)
+    initial = parent_result(state, a, before, before)
+    controller.reader.read = AsyncMock(return_value=initial)
+    changes = PostwriteChanges({**STAMP, "token": "before-input"}, initial.tree, response_watched=True)
+    wait = AsyncMock(return_value=())
+    monkeypatch.setattr(PostwriteChanges, "_wait_after", wait)
+    related = RelatedRead(member_target(state, a), (WindowIdentity.of(a),), changes=changes)
+    result = asyncio.run(InterfaceReadPipeline(controller).collect_resolved(
+        app, "tree", False, None, before, None, None, related, explicit_read=True,
+    ))
+    assert result.text
+    controller.reader.read.assert_awaited_once()
+    wait.assert_not_awaited()
+
+
+def test_destroyed_sheet_does_not_wait_again_for_its_former_contents(monkeypatch):
+    parent, sheet = window("A"), {**window("Save", parent="A"), "modal": True}
+    before = directory(parent, sheet, focused="Save")
+    after = directory(parent, ended=[sheet], focused="A")
+    controller, app, state = setup(before)
+    initial = parent_result(state, sheet, before, before)
+    controller.reader.read = AsyncMock(return_value=initial)
+    wait = AsyncMock(side_effect=[("AXUIElementDestroyed",), ()])
+    monkeypatch.setattr(PostwriteChanges, "wait", wait)
+    pipeline = InterfaceReadPipeline(controller)
+
+    async def member(_ui, item, _view, **_kwargs):
+        return WindowPart(member_target(state, item), tree=tree(item, "Document"))
+
+    async def recheck(*args, **kwargs):
+        adopt(controller, app, after)
+        return after
+
+    pipeline.windows.member = AsyncMock(side_effect=member)
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", recheck)
+    related = RelatedRead(
+        member_target(state, sheet), tuple(map(WindowIdentity.of, before["surfaces"])),
+        context_root=WindowIdentity.of(parent), changes=PostwriteChanges(STAMP, initial.tree),
+    )
+    observed = asyncio.run(pipeline.collect_resolved(app, "tree", True, None, before, None, None, related))
+    assert wait.await_count == 1
+    assert "Document" in observed.text
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_expired_sheet_without_captured_content_does_not_emit_an_empty_automatic_view(captured):
+    from computer_use.interaction.read.views.collection import CollectionPlan
+    from computer_use.interaction.read.views.window_parts import CollectedWindowScope, WindowBatch
+
+    parent, sheet = window("A"), {**window("Save", parent="A"), "modal": True}
+    latest = directory(parent, ended=[sheet], focused="A")
+    _, _, state = setup(latest)
+    root, child = map(WindowIdentity.of, (parent, sheet))
+    related = RelatedRead(member_target(state, sheet), (root, child), context_root=root)
+    required = {key: frozenset({"tree"}) for key in (root, child)}
+    plan = CollectionPlan("A", "tree", related, requested=required, order=(root,), explicit_read=True)
+    parts = [
+        WindowPart(member_target(state, parent), tree=tree(parent, "Document")),
+        WindowPart(member_target(state, sheet), tree=tree(sheet, "Save As") if captured else None),
+    ]
+    scope = CollectedWindowScope(latest, {"A": parent}, "A", None)
+    batch = WindowBatch(scope, plan, parts, [], None)
+    extra = batch.separate_related({"A": parent})
+
+    assert [item.identity for item in batch.parts] == [root]
+    if captured:
+        assert extra.parts[0].tree is parts[1].tree
+    else:
+        assert extra is None
+    assert batch.scope.directory["endedWindows"][0]["window"] == "Save"

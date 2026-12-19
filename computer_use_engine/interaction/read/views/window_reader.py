@@ -301,7 +301,7 @@ async def window_images(controller, ui, request, batch, source, displayed_parts)
                     )
         except Exception as error:  # noqa: BLE001 - image composition must not discard independent text content
             collection_gaps.append(_collection_gap("image", error))
-    if screenshot is None and image_parts and related is None:
+    if screenshot is None and image_parts and (related is None or request.explicit_read):
         desktop, gap = await source.desktop_image(controller, directory, ui)
         if gap is not None:
             collection_gaps.append(gap)

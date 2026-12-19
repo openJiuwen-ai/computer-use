@@ -135,8 +135,12 @@ def test_explicit_ax_window_can_publish_covered_content_on_the_first_read(monkey
         assert not visibility({**item, "node": None})
     request.explicit_read = False
     assert not visibility()
-    request.explicit_read, request.related = True, object()
+    request.related = object()
     assert not visibility()
+    # A pending action cannot reduce the fixed, explicit read's coverage.
+    request.explicit_read = True
+    assert visibility()
+    assert not visibility({**item, "window": "unrequested companion"})
 
 
 @pytest.mark.parametrize(

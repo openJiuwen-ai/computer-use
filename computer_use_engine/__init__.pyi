@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, NotRequired, Self, TypedDict, TypeVar, overload
@@ -196,12 +195,7 @@ class Target:
     # 返回选点附近的 3 倍局部放大 PNG，准星和刻度对应原截图坐标。MCP 自动展示。
     def preview(self) -> bytearray: ...
 
-class _ActionBatch:
-    @property
-    def last_result(self) -> ActionResult | None: ...
-
 class App:
-    def batch(self) -> AbstractContextManager[_ActionBatch]: ...
     @classmethod
     def from_app(cls, app: App) -> Self: ...
     # (x, y) 是图上看到的像素；SDK 负责缩放和窗口偏移，随后 app.click(at=p)。

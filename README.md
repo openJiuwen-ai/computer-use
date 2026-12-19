@@ -155,18 +155,16 @@ The fields start at `draft / png / 1080`. **How many fields will the program wri
 
 [Watch the first two runs step by step (GIF)](docs/assets/readme/program-en.gif) · [Download the editable Python demo (HTML)](docs/demos/computer-use.html)
 
-In this example the user wants two independent edits in the same window. The SDK can share the final observation while each input runs immediately and returns its own receipt.
+In a tool script, write known steps in order. Each input runs immediately and returns a receipt. The SDK automatically shares the final observation across compatible writes.
 
 ```python
-with app.batch() as group:
-    app.element(531).type_text("release", replace=True)
-    app.element(532).type_text("png", replace=True)
-
-last = group.last_result
-print(last.status, last.observation_status)
+app.element(531).type_text("release", replace=True)
+last = app.element(532).type_text("png", replace=True)
+print(last.status)
 ```
 
-You can use the original control numbers inside the block as shown, or bind the two elements first. Read whenever the next step depends on the result. Reading `group.last_result` inside the block also finishes a pending read. A later failure leaves earlier writes in place. Check the original target before retrying any input that may have reached it.
+Read `last.observation` when a decision depends on the UI. A matching `app.read()` also supplies the pending observation.
+A later failure leaves earlier inputs in place. Check the original target before retrying. See [multi-step scripts](docs/mcp.en.md).
 
 Use `control.state_in(observation)` to inspect a captured checkbox without another query.
 When the app supplies a unique completion message, `status.read(until_text=expected, timeout_ms=1800)`

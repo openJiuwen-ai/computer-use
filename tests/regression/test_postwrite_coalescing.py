@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from compat_application_fixtures import setup
 from computer_use import ComputerUseError
+from computer_use.client.execution import execution_scope
 from computer_use.native.contracts import Binding
 from computer_use.session.events import listen_to_actions
 from computer_use.session.interfaces import WindowIdentity
@@ -59,7 +60,135 @@ def editor():
         )
 
 
-def test_default_keeps_each_observation(editor):
+def test_no_public_batch_interface(editor):
+    assert not hasattr(editor.app, "batch")
+
+
+def test_script_receipts_do_not_force_a_capture_or_borrow_a_future_frame(editor):
+    with execution_scope(editor.app._executor):
+        first = editor.first.type_text("a")
+        assert first.status == "dispatched" and first["detail"] == "Sent once."
+        assert first.impact is None and result_receipt(first) is editor.receipts[0]
+        last = editor.second.click()
+        assert first.observation_status == "not_requested" and first.observation is None
+        assert editor.events == ["input", "input"]
+    assert editor.events == ["input", "input", "read"]
+    assert last.observation.text == "Observed after 2 inputs"
+    assert last.observation is last["observation"]
+    assert first.observation is None and first.choices == ()
+
+
+@pytest.mark.parametrize("window", [None, 0])
+@pytest.mark.parametrize("view", ["tree", "both"])
+def test_script_explicit_read_covers_final_key_and_reuses_no_old_frame(editor, view, window):
+    app = editor.app
+    with execution_scope(app._executor):
+        steps = [app.press_key(key, window=0) for key in ("Tab", "Right", "Right", "Left")]
+        assert all(step.status == "dispatched" for step in steps)
+        assert editor.events == ["input"] * 4
+        frame = app.read(window=window, view=view, full=True)
+        assert steps[-1].observation is frame
+        assert steps[-1].observation_status == "available"
+        assert [result_receipt(step) for step in steps] == editor.receipts
+        assert all(step.observation is None for step in steps[:-1])
+    assert editor.events == ["input"] * 4 + ["read"]
+    call = editor.controller.interfaces.read.call_args
+    assert call.kwargs["explicit_read"] and call.args[1:3] == (view, True)
+    assert call.kwargs["related"].original.root_window == "a"
+
+
+@pytest.mark.parametrize("field", ["observation", "observation_status", "observation_error", "window_lifecycle", "choices"])
+def test_reading_an_observation_field_pins_that_moment(editor, field):
+    with execution_scope(editor.app._executor):
+        step = editor.first.click()
+        assert editor.events == ["input"]
+        assert step[field] is getattr(step, field)
+        assert editor.events == ["input", "read"]
+        first = step.observation
+        explicit = editor.app.read()
+        assert first is not explicit
+        assert step.observation is first
+    assert editor.events == ["input", "read", "read"]
+
+
+@pytest.mark.parametrize("supplement", [True, False])
+def test_script_read_failure_preserves_prefix_and_explicit_error(editor, supplement):
+    error = TimeoutError("explicit view unavailable")
+    capture = editor.controller.interfaces.read.side_effect
+    evidence = []
+
+    def read(*args, **kwargs):
+        if kwargs.get("explicit_read"):
+            if supplement:
+                evidence.append(capture())
+                kwargs["on_related"](evidence[0])
+            editor.events.append("explicit failure")
+            raise error
+        return capture(*args, **kwargs)
+
+    editor.controller.interfaces.read.side_effect = read
+    with pytest.raises(TimeoutError) as failed, execution_scope(editor.app._executor):
+        step = editor.first.click()
+        editor.app.read(view="image")
+    assert failed.value.args == error.args
+    assert step.status == "dispatched" and result_receipt(step) is editor.receipts[0]
+    assert len(editor.receipts) == 1
+    assert step.observation.text == "Observed after 1 inputs"
+    if supplement:
+        assert step.observation is evidence[0]
+        assert editor.events == ["input", "read", "explicit failure"]
+    else:
+        assert editor.events == ["input", "explicit failure", "read"]
+
+
+@pytest.mark.parametrize("code", ["stale_target", "observation_incomplete", "blocked_by_modal"])
+def test_rejected_followup_and_accepted_prefix_share_one_current_view(editor, code):
+    error = ComputerUseError({"code": code, "detail": "expired", "effect": "none", "target": "button"})
+    with pytest.raises(ComputerUseError) as caught, execution_scope(editor.app._executor):
+        first = editor.first.type_text("one")
+        editor.controller.engine.execute.side_effect = error
+        editor.second.click()
+    assert caught.value is error
+    assert result_receipt(first) is editor.receipts[0]
+    assert error.observation_status == first.observation_status == "available"
+    assert first.observation is error.observation
+    assert editor.events == ["input", "read"]
+
+
+def test_verified_input_keeps_its_proof_and_shares_the_fresh_observation(editor):
+    send = editor.controller.engine.execute.side_effect
+
+    def edit(*args, **kwargs):
+        receipt = send(*args, **kwargs)
+        receipt.update(status="verified", impact={"attempts": ({"dispatch": "dispatched", "preparation_only": False},)})
+        return receipt
+
+    with execution_scope(editor.app._executor):
+        previous = editor.first.click()
+        editor.controller.engine.execute.side_effect = edit
+        result = editor.second.type_text("LakeX", replace=True)
+        assert result.status == "verified" and previous.observation is None
+        assert editor.events == ["input", "input"]
+        explicit = editor.app.read(window=0, full=True)
+    assert editor.events == ["input", "input", "read"]
+    assert result.observation is explicit and result_receipt(result) is editor.receipts[-1]
+
+
+def test_verified_noop_cannot_discard_the_preceding_accepted_write(editor):
+    with execution_scope(editor.app._executor):
+        previous = editor.first.click()
+        editor.controller.engine.execute.side_effect = None
+        editor.controller.engine.execute.return_value = {
+            "target": "field", "status": "verified", "detail": "already correct",
+            "impact": {"attempts": ({"dispatch": "notDispatched", "preparation_only": False},)},
+        }
+        result = editor.second.type_text("unchanged", replace=True)
+        assert result.status == "verified"
+    assert editor.events == ["input", "read"]
+    assert result.observation is previous.observation and result.observation is not None
+
+
+def test_standalone_sync_calls_keep_each_observation(editor):
     one = editor.first.type_text("a")
     two = editor.second.click()
     assert editor.events == ["input", "read", "input", "read"]
@@ -67,24 +196,12 @@ def test_default_keeps_each_observation(editor):
     assert two.observation.text == "Observed after 2 inputs"
 
 
-def test_batch_returns_every_receipt_and_its_last_automatic_read(editor):
-    with editor.app.batch() as batch:
-        one = editor.first.type_text("a")
-        two = editor.second.click()
-        assert [result_receipt(r) for r in (one, two)] == editor.receipts
-        assert one.observation_status == "not_requested"
-        assert one.observation is None
-    assert editor.events == ["input", "input", "read"]
-    assert batch.last_result.observation.text == "Observed after 2 inputs"
-    assert result_receipt(batch.last_result) is editor.receipts[-1] is result_receipt(two)
-    assert len(editor.receipts) == 2
-
 
 @pytest.mark.parametrize("fault", ["script", "invalid", "refused"])
 def test_exception_returns_prefix_evidence_without_repeating_any_action(editor, fault):
-    with pytest.raises((ValueError, ComputerUseError)), editor.app.batch() as batch:
+    with pytest.raises((ValueError, ComputerUseError)), execution_scope(editor.app._executor):
         editor.first.type_text("a")
-        editor.second.click()
+        last = editor.second.click()
         if fault == "script":
             raise ValueError("script stopped here")
         if fault == "invalid":
@@ -96,48 +213,50 @@ def test_exception_returns_prefix_evidence_without_repeating_any_action(editor, 
             editor.first.click()
     assert editor.events == ["input", "input", "read"]
     assert len(editor.receipts) == 2
-    assert result_receipt(batch.last_result) is editor.receipts[-1]
-    assert batch.last_result.observation.text == "Observed after 2 inputs"
+    assert result_receipt(last) is editor.receipts[-1]
+    assert last.observation.text == "Observed after 2 inputs"
 
 
 def test_crossing_windows_and_explicit_reads_keep_their_position(editor):
-    with editor.app.batch() as batch:
-        editor.first.click()
-        editor.other.click()
-        editor.app.read()
-        editor.second.click()
-    assert editor.events == ["input", "read", "input", "read", "read", "input", "read"]
-    assert batch.last_result.observation.text == "Observed after 3 inputs"
+    with execution_scope(editor.app._executor):
+        first = editor.first.click()
+        other = editor.other.click()
+        frame = editor.app.read()
+        last = editor.second.click()
+    assert editor.events == ["input", "read", "input", "read", "input", "read"]
+    assert first.observation.text == "Observed after 1 inputs"
+    assert other.observation is frame and frame.text == "Observed after 2 inputs"
+    assert last.observation.text == "Observed after 3 inputs"
     assert len(editor.receipts) == 3
 
 
-def test_use_result_inside_batch_finishes_only_that_read(editor):
-    with editor.app.batch() as batch:
+def test_use_result_inside_script_finishes_only_that_read(editor):
+    with execution_scope(editor.app._executor):
         first = editor.first.type_text("a")
-        assert batch.last_result.observation.text == "Observed after 1 inputs"
-        assert result_receipt(batch.last_result) is result_receipt(first)
+        assert first.observation.text == "Observed after 1 inputs"
+        assert result_receipt(first) is editor.receipts[0]
         assert editor.events == ["input", "read"]
-        editor.second.click()
+        last = editor.second.click()
     assert editor.events == ["input", "read", "input", "read"]
-    assert batch.last_result.observation.text == "Observed after 2 inputs"
+    assert last.observation.text == "Observed after 2 inputs"
 
 
 def test_read_failure_does_not_hide_script_failure_or_dispatched_receipt(editor):
     editor.controller.interfaces.read.side_effect = RuntimeError("observation unavailable")
-    with pytest.raises(ValueError, match="intentional"), editor.app.batch() as batch:
-        editor.first.click()
+    with pytest.raises(ValueError, match="intentional"), execution_scope(editor.app._executor):
+        last = editor.first.click()
         raise ValueError("intentional")
     assert editor.events == ["input"]
-    assert batch.last_result.observation_status == "unavailable"
-    assert "observation unavailable" in batch.last_result.observation_error.detail
-    assert result_receipt(batch.last_result) is editor.receipts[0]
+    assert last.observation_status == "unavailable"
+    assert "observation unavailable" in last.observation_error.detail
+    assert result_receipt(last) is editor.receipts[0]
 
 
 def test_restarted_driver_cannot_answer_for_previous_action(editor):
-    with editor.app.batch() as batch:
-        editor.first.click()
+    with execution_scope(editor.app._executor):
+        last = editor.first.click()
         editor.controller.transport.session_identity = (2, "session")
-    assert batch.last_result.observation_error.session_usable is False
+    assert last.observation_error.session_usable is False
     assert editor.events == ["input"]
     assert len(editor.receipts) == 1
 
@@ -146,39 +265,36 @@ def test_uncertain_second_input_owns_its_read_suffix(editor):
     error = ComputerUseError(
         {"code": "input_unavailable", "target": "button", "detail": "Interrupted", "effect": "possible"}
     )
-    with pytest.raises(ComputerUseError) as caught, editor.app.batch() as batch:
-        editor.first.type_text("a")
+    with pytest.raises(ComputerUseError) as caught, execution_scope(editor.app._executor):
+        last = editor.first.type_text("a")
         editor.controller.engine.execute.side_effect = error
         editor.second.click()
     assert caught.value is error
     assert caught.value.observation is not None
     assert editor.events == ["input", "read"]
     assert len(editor.receipts) == 1
-    assert batch.last_result.observation_status == "not_requested"
+    assert last.observation_status == "not_requested"
 
 
-def test_only_explicitly_scoped_steps_share_a_read(editor):
-    with editor.app.batch() as outer:
-        editor.first.click()
-        with editor.app.batch() as inner:
-            editor.second.click()
-        assert inner.last_result.observation.text == "Observed after 2 inputs"
-        assert outer.last_result.observation.text == "Observed after 1 inputs"
-    with editor.app.batch() as empty:
-        pass
-    assert empty.last_result is None
+def test_nested_script_boundary_settles_its_parent_only_once(editor):
+    with execution_scope(editor.app._executor):
+        outer = editor.first.click()
+        with execution_scope(editor.app._executor):
+            inner = editor.second.click()
+        assert inner.observation.text == "Observed after 2 inputs"
+        assert outer.observation.text == "Observed after 1 inputs"
     assert editor.events == ["input", "read", "input", "read"]
 
 
 def test_cancellation_never_replays_or_starts_a_new_read(editor):
     import asyncio
 
-    with pytest.raises(asyncio.CancelledError), editor.app.batch() as batch:
-        editor.first.click()
+    with pytest.raises(asyncio.CancelledError), execution_scope(editor.app._executor):
+        last = editor.first.click()
         raise asyncio.CancelledError
     assert len(editor.receipts) == 1
     assert editor.events == ["input"]
-    assert batch.last_result.observation_status == "not_requested"
+    assert last.observation_status == "not_requested"
     assert editor.first.click().observation_status == "available"
 
 
@@ -197,12 +313,12 @@ def test_layout_watcher_stays_with_final_read_without_forcing_an_intermediate_ca
         }
 
     editor.controller.engine.execute.side_effect = send
-    with editor.app.batch() as batch:
+    with execution_scope(editor.app._executor):
         editor.first.click()
-        editor.second.click()
+        last = editor.second.click()
     assert editor.events == ["input", "input", "read"]
     assert editor.controller.interfaces.read.call_args.kwargs["related"].changes.baseline is baseline
-    assert batch.last_result.observation.text == "Observed after 2 inputs"
+    assert last.observation.text == "Observed after 2 inputs"
 
 
 def test_late_receipt_display_error_cannot_relabel_a_previous_read(editor):
@@ -213,13 +329,13 @@ def test_late_receipt_display_error_cannot_relabel_a_previous_read(editor):
     with (
         listen_to_actions(fail_second),
         pytest.raises(RuntimeError, match="output limit"),
-        editor.app.batch() as batch,
+        execution_scope(editor.app._executor),
     ):
-        editor.first.type_text("a")
+        last = editor.first.type_text("a")
         editor.second.click()
     assert editor.events == ["input", "input"]
-    assert result_receipt(batch.last_result) is editor.receipts[1]
-    assert batch.last_result.observation_status == "not_requested"
+    assert len(editor.receipts) == 2 and result_receipt(last) is editor.receipts[0]
+    assert last.observation_status == "not_requested"
 
 
 def test_cancellation_after_acceptance_retains_newest_receipt_and_starts_no_read(editor):
@@ -231,24 +347,24 @@ def test_cancellation_after_acceptance_retains_newest_receipt_and_starts_no_read
         error.action_receipt = {"status": "dispatched", "target": "field 2", "detail": "Sent once."}
         raise error
 
-    with pytest.raises(asyncio.CancelledError) as cancelled, editor.app.batch() as batch:
-        editor.first.click()
+    with pytest.raises(asyncio.CancelledError) as cancelled, execution_scope(editor.app._executor):
+        last = editor.first.click()
         editor.controller.engine.execute.side_effect = interrupt
         editor.second.click()
     assert editor.events == ["input", "input"]
     assert len(editor.receipts) == 2
-    assert result_receipt(batch.last_result) is cancelled.value.action_receipt
+    assert result_receipt(last) is editor.receipts[0]
     assert editor.receipts[1] is cancelled.value.action_receipt
     assert editor.receipts[1]["scope_cleanup"] == "unknown"
-    assert batch.last_result.observation_status == "not_requested"
+    assert last.observation_status == "not_requested"
 
 
 def test_keyboard_interrupt_does_not_start_a_new_read(editor):
-    with pytest.raises(KeyboardInterrupt), editor.app.batch() as batch:
-        editor.first.click()
+    with pytest.raises(KeyboardInterrupt), execution_scope(editor.app._executor):
+        last = editor.first.click()
         raise KeyboardInterrupt
     assert editor.events == ["input"]
-    assert result_receipt(batch.last_result) is editor.receipts[0]
+    assert result_receipt(last) is editor.receipts[0]
 
 
 @pytest.mark.parametrize("fails_to_read", [False, True])
@@ -268,19 +384,156 @@ def test_cleanup_failure_keeps_its_own_observation_and_reports_a_gap_only_once(e
     monkeypatch.setattr(events, "action_observation_completed", gaps.append)
     if fails_to_read:
         editor.controller.interfaces.read.side_effect = RuntimeError("Window gone")
-    with pytest.raises(ComputerUseError) as caught, editor.app.batch() as batch:
+    with pytest.raises(ComputerUseError) as caught, execution_scope(editor.app._executor):
         editor.first.click()
         editor.controller.engine.execute.side_effect = fail_cleanup
         editor.second.click()
 
     error = caught.value
     assert editor.events == (["input", "input"] if fails_to_read else ["input", "input", "read"])
-    assert result_receipt(batch.last_result) is error.action_receipt
+    assert error.action_receipt["status"] == "dispatched"
     assert error.action_receipt["scope_cleanup"] == "unknown"
-    assert batch.last_result.observation_status == error.observation_status
-    assert batch.last_result.observation is error.observation
-    assert batch.last_result.observation_error is error.observation_error
+    assert error.observation_status == ("unavailable" if fails_to_read else "available")
+    assert (error.observation is None) == fails_to_read
+    assert (error.observation_error is not None) == fails_to_read
     assert gaps == ([error] if fails_to_read else [])
+
+
+@pytest.mark.parametrize("mode", ["changed", "unchanged", "detached", "unknown", "missing"])
+def test_click_uses_only_confirmed_toggle_progress_to_shorten_the_watcher(editor, monkeypatch, mode):
+    from computer_use.interaction.read.views.changes import PostwriteChanges
+    from computer_use.interaction.read.views.related import RelatedRead
+    from computer_use.interaction.write.request.foreground_return import watch_foreground_return
+
+    def snapshot(node, value):
+        return SimpleNamespace(
+            session="session", roots=(node,),
+            capture=SimpleNamespace(control_states=lambda key: {"checked": value} if key == node else None),
+        )
+
+    editor.controller.transport.capabilities = ("nativeAppChangeEvents",)
+    binding = editor.app._instance.refs["1"]["binding"]
+    before = snapshot(binding.node, "off")
+    probe = AsyncMock(return_value=snapshot("other" if mode == "detached" else binding.node, {
+        "unknown": None, "unchanged": "off",
+    }.get(mode, "on")))
+    if mode == "missing":
+        probe.side_effect = ComputerUseError({
+            "code": "stale_target", "detail": "the control disappeared", "effect": "none", "target": "control",
+        })
+    monkeypatch.setattr(editor.controller.reader.reader, "read", probe)
+    watch = AsyncMock(return_value=())
+    monkeypatch.setattr(PostwriteChanges, "watch_click", watch)
+    changes = PostwriteChanges({"token": "start"}, before)
+    related = RelatedRead(
+        binding, tuple(map(WindowIdentity.of, editor.app._instance.directory["surfaces"])), changes=changes,
+    )
+
+    async def run():
+        from computer_use.session.operations import operation_budget
+        with operation_budget():
+            return await watch_foreground_return(editor.controller, editor.app, related)
+
+    settled = editor.app._executor.run(run)
+    assert settled is not None
+    assert watch.await_count == (0 if mode == "changed" else 1)
+    assert probe.await_count == 1
+    assert probe.await_args.args == (binding,)
+    assert probe.await_args.kwargs["max_nodes"] == 1
+
+
+@pytest.mark.parametrize("mode", ["values", "late_window", "silent", "unsupported", "cancel"])
+def test_click_keeps_foreground_ownership_through_settling_not_through_next_input(editor, monkeypatch, mode):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from computer_use.native.contracts import Cleanup
+    from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
+
+    port = editor.controller.port
+    editor.controller.transport.capabilities = ("nativeAppChangeEvents",)
+    epoch = {"session": "session", "application": "editor", "incarnation": "process", "token": "process:7"}
+
+    @asynccontextmanager
+    async def read_token(*_, **kwargs):
+        yield SimpleNamespace(token="leased", target=None, remaining=lambda: 900)
+
+    async def changes(token, target, app, timeout, *, after, delay_ms):
+        if mode == "late_window" and after == "process:11":
+            editor.events.append("presentation")
+            return {**epoch, "token": "process:11", "reason": "timeout", "events": []}
+        assert (token, app, after) == ("leased", "editor", "process:7")
+        assert 0 < delay_ms <= 400
+        editor.events.append("watch")
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        if mode == "unsupported":
+            raise ComputerUseError({"code": "unsupported", "target": "watch", "detail": "No observer", "effect": "none"})
+        if mode == "silent":
+            return dict(**epoch, reason="timeout", events=[])
+        return {**epoch, "token": "process:9", "reason": "event", "events": ["AXValueChanged"]}
+
+    def click(*args, **kwargs):
+        owner = current_return.get()
+        owner.operation, owner.session = "deferred-foreground", editor.controller.transport.session_identity
+        editor.events.append("input")
+        return {
+            "status": "dispatched", "target": "ordinary", "detail": "clicked",
+            "appChangeBaseline": {**epoch, "token": "process:1"}, "appChangeInputBaseline": epoch,
+        }
+
+    def finish(*args, **kwargs):
+        editor.events.append("returned")
+        return ForegroundReturnReceipt(None, (), Cleanup.COMPLETE)
+
+    monkeypatch.setattr(port.calls, "operation", read_token)
+    if mode == "late_window":
+        from compat_application_fixtures import directory, surface
+
+        facts = directory(surface("a"), surface("b"), surface("new"))
+        facts["appChange"] = {**epoch, "token": "process:11"}
+        editor.controller.reader.directory.scoped_surfaces.return_value = facts
+    port.app_changes = changes
+    port.finish_foreground_return = AsyncMock(side_effect=finish)
+    editor.controller.engine.execute.side_effect = click
+    with (
+        listen_to_actions(lambda receipt: editor.events.append("receipt")),
+        pytest.raises(asyncio.CancelledError) if mode == "cancel" else nullcontext(),
+        execution_scope(editor.app._executor),
+    ):
+        first = editor.first.click()
+        assert first.status == "dispatched" and first.detail == "clicked"
+        assert editor.events[-2:] == ["returned", "receipt"]
+        assert result_receipt(first) is editor.receipts[0]
+        explicit = editor.app.read(full=True)
+    assert len(editor.receipts) == 1
+    assert editor.events.count("input") == editor.events.count("returned") == 1
+    if mode == "cancel":
+        assert editor.events == ["input", "watch", "returned", "receipt"]
+    elif mode == "unsupported":
+        assert editor.events.index("watch") < editor.events.index("returned")
+        assert first.observation_status == "available"
+    else:
+        pending = ["presentation"] if mode == "late_window" else []
+        assert editor.events == ["input", "watch", *pending, "returned", "receipt", "read"]
+        assert first.observation is explicit
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_selected_item_is_an_optional_projection_not_an_immediate_read(editor, monkeypatch, explicit):
+    from computer_use.interaction.write.request import observation
+
+    monkeypatch.setattr(observation, "selection_target", lambda request, *_: request.target)
+    with execution_scope(editor.app._executor):
+        first = editor.first.click()
+        last = editor.second.click()
+        assert editor.events == ["input", "input"]
+        if explicit:
+            requested = editor.app.read(full=True)
+            assert last.observation is requested
+    assert first.observation_status == "not_requested"
+    assert last.observation_status == "available"
+    assert editor.events == ["input", "input", "read"]
 
 
 @pytest.mark.parametrize("inspect", [False, True])
@@ -299,23 +552,22 @@ def test_late_foreground_cleanup_loss_keeps_accepted_receipt_and_captured_observ
         side_effect=RuntimeError("Lost foreground acknowledgement"),
     )
     seen = []
-    with pytest.raises(ComputerUseError) as caught, editor.app.batch() as batch:
+    with pytest.raises(ComputerUseError) as caught, execution_scope(editor.app._executor):
         editor.first.click()
         editor.controller.engine.execute.side_effect = foreground_click
         # A receipt listener can inspect progress before the cleanup error
         # reaches the caller. It cannot consume the captured observation.
-        with listen_to_actions(lambda _: seen.append(batch.last_result)) if inspect else nullcontext():
+        with listen_to_actions(seen.append) if inspect else nullcontext():
             editor.second.click()
 
     if inspect:
-        assert len(seen) == 1 and seen[0].observation is caught.value.observation
+        assert seen == [editor.receipts[1]]
     assert caught.value.scope_cleanup == "unknown"
     assert len(editor.receipts) == 2
     assert editor.events == ["input", "input", "read"]
-    assert batch.last_result.observation is caught.value.observation
-    assert batch.last_result.observation_status == "available"
-    assert batch.last_result.target == caught.value.action_receipt["target"]
-    assert result_receipt(batch.last_result) is editor.receipts[1]
+    assert caught.value.observation.text == "Observed after 1 inputs"
+    assert caught.value.observation_status == "available"
+    assert editor.receipts[1]["target"] == caught.value.action_receipt["target"]
     assert editor.receipts[1]["scope_cleanup"] == "unknown"
     assert caught.value.action_receipt["scope_cleanup"] == "unknown"
 
@@ -324,7 +576,7 @@ def test_late_foreground_cleanup_loss_keeps_accepted_receipt_and_captured_observ
 def test_cancel_during_error_exit_stops_before_script_recovery(editor, refused):
     import asyncio
 
-    from computer_use.client.execution import ExecutionCancellation, execution_scope
+    from computer_use.client.execution import ExecutionCancellation
 
     cancellation = ExecutionCancellation()
 
@@ -339,9 +591,9 @@ def test_cancel_during_error_exit_stops_before_script_recovery(editor, refused):
         if refused
         else ValueError("Script halted")
     )
-    with execution_scope(editor.app._executor, cancellation), pytest.raises(asyncio.CancelledError) as stopped:
+    with pytest.raises(asyncio.CancelledError) as stopped:
         try:
-            with editor.app.batch() as group:
+            with execution_scope(editor.app._executor, cancellation):
                 first = editor.first.click()
                 if refused:
                     editor.controller.engine.execute.side_effect = original
@@ -353,14 +605,13 @@ def test_cancel_during_error_exit_stops_before_script_recovery(editor, refused):
     assert stopped.value.__cause__ is original
     assert editor.events == ["input", "read"]
     assert len(editor.receipts) == 1
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation_status == "not_requested"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation_status == "not_requested"
 
 
 @pytest.mark.parametrize("shared_executor", [False, True])
 @pytest.mark.parametrize("next_action", ["read", "write"])
 def test_another_computer_cannot_move_a_pending_read_past_its_own_work(editor, shared_executor, next_action):
-    from computer_use.client.execution import execution_scope
 
     scope = execution_scope(editor.app._executor) if shared_executor else nullcontext()
     with scope:
@@ -381,7 +632,7 @@ def test_another_computer_cannot_move_a_pending_read_past_its_own_work(editor, s
 
         controller.interfaces.read = AsyncMock(side_effect=read)
         controller.engine.execute = AsyncMock(side_effect=write)
-        with editor.app.batch() as group:
+        with execution_scope(editor.app._executor):
             first = editor.first.click()
             if next_action == "read":
                 other.read()
@@ -391,11 +642,11 @@ def test_another_computer_cannot_move_a_pending_read_past_its_own_work(editor, s
         if next_action == "write":
             expected.append("other input")
         assert editor.events == [*expected, "other read"]
-        assert result_receipt(group.last_result) is result_receipt(first)
-        assert group.last_result.observation.text == "Observed after 1 inputs"
+        assert result_receipt(first) is editor.receipts[0]
+        assert first.observation.text == "Observed after 1 inputs"
 
 
-def test_batch_on_wrapped_app_keeps_original_binding(editor):
+def test_script_on_wrapped_app_keeps_original_binding(editor):
     from computer_use import App
 
     class Document(App):
@@ -406,16 +657,16 @@ def test_batch_on_wrapped_app_keeps_original_binding(editor):
 
     form = Form.from_app(Document.from_app(editor.app))
     first, second = form.element(1), form.element(2)
-    with form.batch() as group:
+    with execution_scope(editor.app._executor):
         first.type_text("Hello")
         last = second.click()
     assert editor.events == ["input", "input", "read"]
-    assert result_receipt(group.last_result) is result_receipt(last)
-    assert group.last_result.observation.text == "Observed after 2 inputs"
+    assert result_receipt(last) is editor.receipts[1]
+    assert last.observation.text == "Observed after 2 inputs"
 
 
 @pytest.mark.parametrize("step", ["container", "key", "right", "paste", "app", "window"])
-def test_last_result_is_the_last_app_write_even_with_its_own_read(editor, step):
+def test_final_observation_belongs_to_the_last_accepted_write(editor, step):
     from computer_use import ClickOption
 
     if step == "app":
@@ -433,16 +684,21 @@ def test_last_result_is_the_last_app_write_even_with_its_own_read(editor, step):
         "window": lambda: editor.app.press_key("Return", window=0),
     }[step]
 
-    with editor.app.batch() as group:
-        editor.first.type_text("a")
+    with execution_scope(editor.app._executor):
+        first = editor.first.type_text("a")
         last = action()
-        assert group.last_result is last
-    assert editor.events == ["input", "read", "input", "read"]
-    assert group.last_result.observation.text == "Observed after 2 inputs"
-    assert result_receipt(group.last_result) is editor.receipts[1]
+        assert result_receipt(first) is editor.receipts[0]
+    if step == "container":
+        assert editor.events == ["input", "read", "input", "read"]
+        assert first.observation.text == "Observed after 1 inputs"
+    else:
+        assert editor.events == ["input", "input", "read"]
+        assert first.observation is None
+    assert last.observation.text == "Observed after 2 inputs"
+    assert result_receipt(last) is editor.receipts[1]
 
 
-def test_other_app_handle_never_owns_the_batch_result(editor):
+def test_other_app_handle_never_owns_another_receipt(editor):
     from computer_use.client.computer import App
     from computer_use.native.scopes import RunningApplication
     from computer_use.session.state import AppState
@@ -451,30 +707,30 @@ def test_other_app_handle_never_owns_the_batch_result(editor):
     other_app = App(editor.controller, {"selector": "editor", "_nativeState": state}, _internal=True)
     assert other_app._instance is editor.app._instance
     other = other_app.element(2)
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
         other.click()
     assert editor.events == ["input", "read", "input", "read"]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation.text == "Observed after 1 inputs"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation.text == "Observed after 1 inputs"
 
 
-def test_global_target_on_the_same_app_cannot_replace_the_batch_result(editor):
+def test_global_target_on_the_same_app_cannot_replace_another_receipt(editor):
     from computer_use.client.computer import computer_for_controller
 
     # The Windows bound-click route delegates to the same controller, retaining global intent.
     editor.controller.transport.platform = "windows"
     editor.controller.transport.connect = AsyncMock(return_value={"session": "session"})
     computer = computer_for_controller(editor.controller)
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
         computer.click(target=editor.second.target)
     assert editor.events == ["input", "read", "input", "read"]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation.text == "Observed after 1 inputs"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation.text == "Observed after 1 inputs"
 
 
-def test_nonshared_action_accepted_before_cancellation_keeps_its_receipt(editor):
+def test_element_key_accepted_before_cancellation_keeps_its_receipt(editor):
     import asyncio
 
     def cancelled(*args, **kwargs):
@@ -483,15 +739,15 @@ def test_nonshared_action_accepted_before_cancellation_keeps_its_receipt(editor)
         error.action_receipt = {"status": "dispatched", "target": "second", "detail": "Sent once."}
         raise error
 
-    with pytest.raises(asyncio.CancelledError) as caught, editor.app.batch() as group:
-        editor.first.click()
+    with pytest.raises(asyncio.CancelledError) as caught, execution_scope(editor.app._executor):
+        last = editor.first.click()
         editor.controller.engine.execute.side_effect = cancelled
         editor.second.press_key("Return")
-    assert editor.events == ["input", "read", "input"]
-    assert result_receipt(group.last_result) is caught.value.action_receipt
+    assert editor.events == ["input", "input"]
+    assert result_receipt(last) is editor.receipts[0]
     assert editor.receipts[1] is caught.value.action_receipt
     assert editor.receipts[1]["scope_cleanup"] == "unknown"
-    assert group.last_result.observation_status == "not_requested"
+    assert last.observation_status == "not_requested"
 
 
 @pytest.mark.parametrize(("platform", "view"), [("macos", "tree"), ("windows", "image")])
@@ -508,11 +764,11 @@ def test_deferred_read_does_not_borrow_the_next_visual_request(editor, platform,
         return observe(*args, **kwargs)
 
     editor.controller.interfaces.read.side_effect = read
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
-        editor.app.read(view="image", visual="always")
+        editor.app.read(view="image", visual="always", window=1)
     assert profiles == [(view, False), ("image", True)]
-    assert result_receipt(group.last_result) is result_receipt(first)
+    assert result_receipt(first) is editor.receipts[0]
 
 
 def test_close_finishes_read_while_the_original_session_is_still_available(editor):
@@ -520,24 +776,24 @@ def test_close_finishes_read_while_the_original_session_is_still_available(edito
 
     computer = computer_for_controller(editor.controller)
     editor.controller.transport.close = lambda: editor.events.append("close")
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
         computer.close()
     assert editor.events == ["input", "read", "close"]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation.text == "Observed after 1 inputs"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation.text == "Observed after 1 inputs"
 
 
 def test_independent_script_does_not_replace_its_callers_receipt(editor):
-    from computer_use.client.execution import ExecutionCancellation, execution_scope
+    from computer_use.client.execution import ExecutionCancellation
 
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
         with execution_scope(editor.app._executor, ExecutionCancellation()):
             second = editor.second.click()
     assert editor.events == ["input", "read", "input", "read"]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation.text == "Observed after 1 inputs"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation.text == "Observed after 1 inputs"
     assert second.observation.text == "Observed after 2 inputs"
 
 
@@ -547,12 +803,10 @@ def test_suspended_generator_cannot_send_a_deferred_read_into_the_next_script(ed
     import asyncio
     from contextvars import copy_context
 
-    from computer_use.client.execution import ExecutionCancellation, execution_scope
+    from computer_use.client.execution import ExecutionCancellation
 
     def steps():
-        with editor.app.batch() as group:
-            first = editor.first.click()
-            yield group, first
+        yield editor.first.click()
 
     def execute():
         with execution_scope(editor.app._executor, ExecutionCancellation()):
@@ -575,12 +829,12 @@ def test_suspended_generator_cannot_send_a_deferred_read_into_the_next_script(ed
     previous, second = asyncio.run(run())
     assert previous == (("input",) if cancelled else ("input", "read"))
     assert editor.events == [*previous, "input", "read"]
-    group, first = captured[0]
-    assert result_receipt(group.last_result) is result_receipt(first)
+    first = captured[0]
+    assert result_receipt(first) is editor.receipts[0]
     if cancelled:
-        assert group.last_result.observation is None
+        assert first.observation is None
     else:
-        assert group.last_result.observation.text == "Observed after 1 inputs"
+        assert first.observation.text == "Observed after 1 inputs"
     assert second.observation.text == "Observed after 2 inputs"
 
 
@@ -588,39 +842,39 @@ def test_suspended_generator_cannot_send_a_deferred_read_into_the_next_script(ed
 def test_generator_close_during_cancellation_does_not_start_a_read(editor, stop):
     import asyncio
 
-    from computer_use.client.execution import ExecutionCancellation, execution_scope
+    from computer_use.client.execution import ExecutionCancellation
 
     def steps():
-        with editor.app.batch() as group:
-            yield group, editor.first.click()
+        yield editor.first.click()
 
     cancellation = ExecutionCancellation()
-    with execution_scope(editor.app._executor, cancellation):
+    reason = KeyboardInterrupt if stop == "keyboard" else asyncio.CancelledError
+    with (
+        pytest.raises(reason) if stop != "host" else nullcontext(),
+        execution_scope(editor.app._executor, cancellation),
+    ):
         pending = steps()
-        group, first = next(pending)
-        if stop == "host":
-            cancellation.cancel()
+        first = next(pending)
+        try:
+            if stop == "host":
+                cancellation.cancel()
+            else:
+                raise reason
+        finally:
             pending.close()
-        else:
-            reason = KeyboardInterrupt if stop == "keyboard" else asyncio.CancelledError
-            with pytest.raises(reason):
-                try:
-                    raise reason
-                finally:
-                    pending.close()
     assert editor.events == ["input"]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation_status == "not_requested"
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation_status == "not_requested"
 
 
-def test_worker_can_participate_in_its_callers_explicit_batch(editor):
+def test_worker_can_participate_in_its_callers_script(editor):
     import asyncio
 
     async def run():
-        with editor.app.batch() as group:
+        with execution_scope(editor.app._executor):
             await asyncio.to_thread(editor.first.click)
             second = await asyncio.to_thread(editor.second.click)
-        assert result_receipt(group.last_result) is result_receipt(second)
+        assert result_receipt(second) is editor.receipts[1]
 
     asyncio.run(run())
     assert editor.events == ["input", "input", "read"]
@@ -637,65 +891,68 @@ def test_explicit_text_checks_use_new_facts_while_cursors_keep_their_capture(edi
         return None, {"text": CapturedField("session", value=status)}
 
     monkeypatch.setattr(AgentElementReadPipeline, "collect", collect)
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         editor.first.click()
         prefix = editor.second.read_text(length=5)
         assert prefix.text == "Saved"
-        editor.first.click()
+        last = editor.first.click()
         assert editor.second.read_text(cursor=prefix.next).text == " #1"
         assert editor.second.read_text().text == "Saved #2"
     assert editor.events == ["input", "read", "text", "input", "read", "text"]
-    assert group.last_result.observation.text == "Observed after 2 inputs"
+    assert last.observation.text == "Observed after 2 inputs"
 
 
-def test_decorated_function_uses_an_independent_batch_per_invocation(editor):
-    @editor.app.batch()
+def test_ordinary_helper_calls_share_one_read_within_the_same_script(editor):
     def edit():
         editor.first.click()
         editor.second.click()
 
-    edit()
-    edit()
-    assert editor.events == ["input", "input", "read"] * 2
+    with execution_scope(editor.app._executor):
+        edit()
+        edit()
+    assert editor.events == ["input"] * 4 + ["read"]
     assert len(editor.receipts) == 4
 
 
 @pytest.mark.parametrize("boundary", ["write", "read", "close", "parent", "script"])
-def test_suspended_child_batch_finishes_before_the_callers_next_boundary(editor, boundary):
+def test_suspended_child_generator_finishes_before_the_callers_next_boundary(editor, boundary):
     import asyncio
 
     from computer_use.client.computer import computer_for_controller
-    from computer_use.client.execution import execution_scope
 
     def steps():
-        with editor.app.batch() as group:
-            yield group, editor.first.click()
+        yield editor.first.click()
 
     async def child():
         return next(script)
 
     script = steps()
     with execution_scope(editor.app._executor):
-        with editor.app.batch() if boundary == "parent" else nullcontext():
-            group, first = asyncio.run(child())
+        with execution_scope(editor.app._executor) if boundary == "parent" else nullcontext():
+            first = asyncio.run(child())
             if boundary == "write":
-                editor.second.click()
+                last = editor.second.click()
             elif boundary == "read":
-                editor.app.read()
+                observed = editor.app.read()
             elif boundary == "close":
                 editor.controller.transport.close = lambda: editor.events.append("close")
                 computer_for_controller(editor.controller).close()
         if boundary == "parent":
             assert editor.events == ["input", "read"]
-    expected = {"read": ["read"], "write": ["input", "read"], "close": ["close"]}.get(boundary, [])
-    assert editor.events == ["input", "read", *expected]
-    assert result_receipt(group.last_result) is result_receipt(first)
-    assert group.last_result.observation.text == "Observed after 1 inputs"
+    if boundary == "write":
+        assert editor.events == ["input", "input", "read"]
+        assert first.observation is None and last.observation.text == "Observed after 2 inputs"
+    else:
+        assert editor.events == ["input", "read"] + (["close"] if boundary == "close" else [])
+        assert first.observation.text == "Observed after 1 inputs"
+        if boundary == "read":
+            assert first.observation is observed
+    assert result_receipt(first) is editor.receipts[0]
     script.close()
 
 
 @pytest.mark.parametrize("next_step", ["result", "failure", "write", "cancel", "cancel_write", "cancel_read", "close"])
-def test_batch_joins_an_in_flight_observation_only_once(editor, monkeypatch, next_step):
+def test_script_joins_an_in_flight_observation_only_once(editor, monkeypatch, next_step):
     import asyncio
     import threading
 
@@ -741,11 +998,15 @@ def test_batch_joins_an_in_flight_observation_only_once(editor, monkeypatch, nex
     editor.controller.transport.close = lambda: editor.events.append("close")
 
     async def run():
-        with editor.app.batch() as group:
+        with execution_scope(editor.app._executor):
             first = editor.first.click()
+            def observe_first():
+                _ = first.observation
+                return first
+
             with monkeypatch.context() as patch:
                 patch.setattr(executor, "run", read_on_worker)
-                owner = asyncio.create_task(asyncio.to_thread(lambda: group.last_result))
+                owner = asyncio.create_task(asyncio.to_thread(observe_first))
                 assert await asyncio.to_thread(started.wait, 2)
             try:
                 with monkeypatch.context() as patch:
@@ -759,9 +1020,9 @@ def test_batch_joins_an_in_flight_observation_only_once(editor, monkeypatch, nex
                             if next_step == "cancel_write":
                                 editor.second.click()
                             else:
-                                _ = group.last_result
+                                _ = observe_first()
                     else:
-                        observed = group.last_result
+                        observed = observe_first()
             finally:
                 resume_caller.set()
                 if not executor.loop.is_closed():
@@ -783,10 +1044,10 @@ def test_batch_joins_an_in_flight_observation_only_once(editor, monkeypatch, nex
             else:
                 assert joined.observation.text == "Observed after 1 inputs"
         if next_step == "write":
-            assert result_receipt(group.last_result) is result_receipt(second)
-            assert group.last_result.observation.text == "Observed after 2 inputs"
+            assert result_receipt(second) is editor.receipts[1]
+            assert second.observation.text == "Observed after 2 inputs"
         else:
-            assert group.last_result is joined
+            assert first is joined
 
     asyncio.run(run())
     assert editor.controller.interfaces.read.await_count == (2 if next_step == "write" else 1)
@@ -795,36 +1056,36 @@ def test_batch_joins_an_in_flight_observation_only_once(editor, monkeypatch, nex
         assert editor.events == ["input", "read", "close"]
 
 
-def test_batch_observation_callback_cannot_wait_for_itself_across_caller_loops(editor):
+def test_observation_callback_cannot_wait_for_itself_across_caller_loops(editor):
     import asyncio
 
     capture = editor.controller.interfaces.read.side_effect
     nested = []
 
     async def read(*args, **kwargs):
-        nested.append(group.last_result)
-        nested.append(await asyncio.wait_for(asyncio.to_thread(lambda: group.last_result), timeout=2))
+        nested.append(first.observation)
+        nested.append(await asyncio.wait_for(asyncio.to_thread(lambda: first.observation), timeout=2))
         return capture(*args, **kwargs)
 
     editor.controller.interfaces.read.side_effect = read
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         for index in (1, 2):
             first = asyncio.run(asyncio.to_thread(editor.first.click))
-            result = asyncio.run(asyncio.to_thread(lambda: group.last_result))
-            assert result.observation.text == f"Observed after {index} inputs"
-            assert nested[-2] is nested[-1] is first
+            result = asyncio.run(asyncio.to_thread(getattr, first, "observation"))
+            assert result.text == f"Observed after {index} inputs"
+            assert nested[-2] is nested[-1] is None
     assert editor.events == ["input", "read", "input", "read"]
 
 
 def test_fixed_app_insert_can_share_the_following_independent_element_read(editor):
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.app.type_text("湖", window=0)
         saved = editor.second.click()
     assert editor.events == ["input", "input", "read"]
     assert first.observation_status == "not_requested" and first.observation is None
     assert [result_receipt(first), result_receipt(saved)] == editor.receipts
-    assert result_receipt(group.last_result) is editor.receipts[1]
-    assert group.last_result.observation.text == "Observed after 2 inputs"
+    assert result_receipt(saved) is editor.receipts[1]
+    assert saved.observation.text == "Observed after 2 inputs"
 
 
 @pytest.mark.parametrize("boundary", ["immediate", "implicit", "read", "previous", "other", "failed"])
@@ -842,14 +1103,14 @@ def test_window_insert_still_publishes_dependent_reads_and_failure_evidence(edit
         app._instance.input_context = WindowIdentity.of(app._instance.members["a"])
         app._instance.observed.add("a")
         window = None
-    with app.batch() as group:
+    with execution_scope(editor.app._executor):
         if boundary == "previous":
             editor.first.click()
         result = app.type_text("湖", window=window)
         if boundary == "implicit":
             assert result.observation.text == "Observed after 1 inputs"
         if boundary == "read":
-            assert group.last_result.observation.text == "Observed after 1 inputs"
+            assert result.observation.text == "Observed after 1 inputs"
         if boundary == "failed":
             editor.controller.engine.execute.side_effect = ComputerUseError(
                 {"code": "input_unavailable", "detail": "disabled", "effect": "none", "target": "button"},
@@ -857,23 +1118,24 @@ def test_window_insert_still_publishes_dependent_reads_and_failure_evidence(edit
             with pytest.raises(ComputerUseError):
                 editor.second.click()
         elif boundary != "previous":
-            (editor.other if boundary == "other" else editor.second).click()
+            last = (editor.other if boundary == "other" else editor.second).click()
     if boundary == "failed":
         assert editor.events == ["input", "read"]
-        assert result_receipt(group.last_result) is result_receipt(result)
+        assert result.observation.text == "Observed after 1 inputs"
+        last = result
+    elif boundary == "previous":
+        assert editor.events == ["input", "input", "read"]
+        last = result
     else:
         assert editor.events == ["input", "read", "input", "read"]
-    assert result_receipt(group.last_result) is editor.receipts[-1]
+    assert result_receipt(last) is editor.receipts[-1]
 
 
 def test_app_window_insert_routed_to_its_delivered_child_keeps_own_read(editor):
     from compat_application_fixtures import directory, surface
-    from computer_use.interaction.query.instances.scope import adopt
     from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
 
-    facts = directory(surface("a"), surface("b"), surface("modal", parent="a"))
-    adopt(editor.controller, editor.app, facts)
-    editor.controller.reader.directory.scoped_surfaces.return_value = facts
+    facts = directory(surface("a"), surface("b"), dict(surface("modal", parent="a"), modal=True), focus="modal")
     root, _, child = map(WindowIdentity.of, facts["surfaces"])
     original = editor.controller.interfaces.read.side_effect
 
@@ -884,15 +1146,16 @@ def test_app_window_insert_routed_to_its_delivered_child_keeps_own_read(editor):
         return original(*args, **kwargs)
 
     editor.controller.interfaces.read.side_effect = read
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         editor.first.click()
         assert editor.events == ["input"]
+        editor.controller.reader.directory.scoped_surfaces.return_value = facts
         inserted = editor.app.type_text("湖", window=0)
         assert editor.controller.engine.execute.call_args.args[1].root_window == "modal"
         assert inserted.observation.text == "Observed after 2 inputs"
-        editor.second.click()
+        last = editor.second.click()
     assert editor.events == ["input", "read", "input", "read", "input", "read"]
-    assert result_receipt(group.last_result) is editor.receipts[2]
+    assert result_receipt(last) is editor.receipts[2]
 
 
 @pytest.mark.parametrize("window", [None, 0])
@@ -908,7 +1171,7 @@ def test_inline_number_and_saved_state_keep_a_single_read_until_explicit_confirm
 
     editor.controller.reader.reader.read = capture
     initial = editor.second.read()
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.app.element(1, window=window).type_text("Lake", replace=True)
         checkbox = editor.app.element(2, window=window)
         assert checkbox.state_in(initial).toggle == "off"
@@ -917,8 +1180,8 @@ def test_inline_number_and_saved_state_keep_a_single_read_until_explicit_confirm
 
     assert editor.events == ["check", "input", "input", "read", "check"]
     assert [result_receipt(first), result_receipt(second)] == editor.receipts
-    assert result_receipt(group.last_result) is result_receipt(second)
-    assert group.last_result.observation.text == "Observed after 2 inputs"
+    assert result_receipt(second) is editor.receipts[-1]
+    assert second.observation.text == "Observed after 2 inputs"
     assert checkbox.state_in(initial).toggle == "off" and checkbox.state_in(current).toggle == "on"
     with pytest.raises(ComputerUseError):
         editor.other.state_in(current)
@@ -929,7 +1192,7 @@ def test_only_retained_local_numbers_can_cross_the_pending_read(editor, selector
     from computer_use.native.contracts import Knowledge
     from computer_use.session.interfaces import WindowEvidence, WindowLifetime
 
-    with editor.app.batch() as group:
+    with execution_scope(editor.app._executor):
         first = editor.first.click()
         if selector == "name":
             async def lookup(*args, **kwargs):
@@ -951,11 +1214,11 @@ def test_only_retained_local_numbers_can_cross_the_pending_read(editor, selector
             editor.app._instance.evidence[identity] = WindowEvidence(identity, Knowledge.NO, WindowLifetime.RETIRED)
             editor.app.element(2)
         assert editor.events == ["input", "read"] + (["lookup"] if selector == "name" else [])
-    assert result_receipt(group.last_result) is result_receipt(first)
+    assert result_receipt(first) is editor.receipts[0]
 
 
 @pytest.mark.parametrize("phase", ["read", "reply", "queue", "results", "cancel", "refused"])
-def test_a_batch_step_that_published_a_read_still_owns_its_input(editor, monkeypatch, phase):
+def test_a_script_step_that_published_a_read_still_owns_its_input(editor, monkeypatch, phase):
     import asyncio
     import threading
 
@@ -1013,8 +1276,8 @@ def test_a_batch_step_that_published_a_read_still_owns_its_input(editor, monkeyp
     editor.controller.engine.execute.side_effect = send
 
     async def run():
-        with editor.app.batch() as group:
-            editor.first.click()
+        with execution_scope(editor.app._executor):
+            first = editor.first.click()
             target = editor.second if phase == "results" else editor.other
             tasks = [asyncio.create_task(asyncio.to_thread(target.click))]
             assert await asyncio.to_thread(reached.wait, 2)
@@ -1023,7 +1286,7 @@ def test_a_batch_step_that_published_a_read_still_owns_its_input(editor, monkeyp
                     for _ in range({"queue": 1, "results": 2}.get(phase, 0)):
                         queued = threading.Event()
                         patch.setattr(executor, "run", worker(queued))
-                        call = editor.other.click if phase == "queue" else lambda: group.last_result
+                        call = editor.other.click if phase == "queue" else lambda: first.observation
                         task = asyncio.create_task(asyncio.to_thread(call))
                         # A result that returned without entering the executor also counts.
                         task.add_done_callback(lambda _, signal=queued: signal.set())
@@ -1031,7 +1294,7 @@ def test_a_batch_step_that_published_a_read_still_owns_its_input(editor, monkeyp
                         assert await asyncio.to_thread(queued.wait, 2)
                     patch.setattr(executor, "run", worker())
                     with pytest.raises(asyncio.CancelledError) if phase == "cancel" else nullcontext():
-                        editor.second.click()
+                        last = editor.second.click()
             finally:
                 resume.set()
                 executor.loop.call_soon_threadsafe(release.set)
@@ -1044,18 +1307,18 @@ def test_a_batch_step_that_published_a_read_still_owns_its_input(editor, monkeyp
         if phase == "queue":
             assert result_receipt(results[1]) is editor.receipts[2]
         if phase == "results":
-            assert results[1] is results[2] and result_receipt(results[1]) is editor.receipts[1]
-            assert results[1].observation_status == "available"
-        assert result_receipt(group.last_result) is editor.receipts[-1]
+            # Both waiters asked about the skipped first receipt, never about its replacement.
+            assert results[1] is results[2] is None and first.observation is None
+        assert result_receipt(results[0] if phase == "cancel" else last) is editor.receipts[-1]
         assert len(editor.receipts) == {"queue": 4, "cancel": 2, "refused": 2}.get(phase, 3)
-        expected = {"cancel": ["a", "b"], "refused": ["a", "a"], "results": ["a", "a"]}
+        expected = {"cancel": ["a", "b"], "refused": ["a", "a"], "results": ["a"]}
         assert reads == expected.get(phase, ["a", "b", "a"])
 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("step", ["other_handle", "window", "display_error", "cancelled"])
-def test_in_flight_write_keeps_its_app_when_the_batch_exits(editor, step):
+@pytest.mark.parametrize("step", ["other_handle", "window", "same_window", "display_error", "cancelled"])
+def test_in_flight_write_keeps_its_app_when_the_script_exits(editor, step):
     import asyncio
     import threading
 
@@ -1084,21 +1347,155 @@ def test_in_flight_write_keeps_its_app_when_the_batch_exits(editor, step):
     other_element = other.element(2)
 
     async def run():
-        with editor.app.batch() as group:
+        with execution_scope(editor.app._executor):
             first = editor.first.click()
             editor.controller.engine.execute.side_effect = delayed_reply
             with listen_to_actions(present):
-                call = other_element.click if step == "other_handle" else lambda: editor.app.type_text("a", window=0)
+                window = 0 if step == "same_window" else 1
+                call = other_element.click if step == "other_handle" else lambda: editor.app.type_text("a", window=window)
                 worker = asyncio.create_task(asyncio.to_thread(call))
                 assert await asyncio.to_thread(dispatched.wait, 2)
         # Only the native reply is late. The worker has already sent the input.
         editor.app._executor.loop.call_soon_threadsafe(release.set)
         failure = {"display_error": RuntimeError, "cancelled": asyncio.CancelledError}.get(step)
         with pytest.raises(failure) if failure else nullcontext():
-            await worker
+            late = await worker
         assert len(editor.receipts) == 2
-        expected = result_receipt(first) if step == "other_handle" else editor.receipts[1]
-        assert result_receipt(group.last_result) is expected
+        assert result_receipt(first) is editor.receipts[0]
+        if step == "same_window":
+            assert first.observation is None and first.observation_status == "not_requested"
+            assert late.observation.text == "Observed after 2 inputs"
+            assert editor.events == ["input", "input", "read"]
+            return
+        assert first.observation.text == "Observed after 1 inputs"
+        if not failure:
+            assert result_receipt(late) is editor.receipts[1]
+            assert late.observation.text == "Observed after 2 inputs"
         assert editor.events == ["input", "read", "input"] + ([] if failure else ["read"])
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("probe", ["unknown", "same", "modal"])
+def test_bound_key_rechecks_receiver_without_requiring_a_new_catalogue(editor, probe):
+    from compat_application_fixtures import directory, surface
+    from computer_use.interaction.query.instances.scope import adopt
+    from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
+
+    controller, app = editor.controller, editor.app
+    controller.transport.capabilities = ("nativeWindowScope", "nativeKeyboardIntents")
+    root = WindowIdentity.of(app._instance.members["a"])
+    app._instance.window_contexts[root] = DeliveredWindowContext(root, LookupContext(root), 1)
+    facts = directory(surface("a"), surface("b"))
+    if probe == "modal":
+        facts["surfaces"].append(dict(surface("child", parent="a"), modal=True))
+        facts["focusedWindow"] = "child"
+        original = controller.interfaces.read.side_effect
+
+        def read(*args, **kwargs):
+            adopt(controller, app, facts)
+            child = WindowIdentity.of(facts["surfaces"][-1])
+            app._instance.window_contexts[root] = DeliveredWindowContext(child, LookupContext(child), 2)
+            return original(*args, **kwargs)
+
+        controller.interfaces.read.side_effect = read
+
+    with execution_scope(app._executor):
+        first = editor.first.click()
+        controller.reader.directory.scoped_surfaces.return_value = facts
+        if probe == "unknown":
+            controller.reader.directory.scoped_surfaces.side_effect = TimeoutError("optional catalogue unavailable")
+        last = app.press_key("Return", window=0)
+    target = controller.engine.execute.call_args.args[1]
+    assert target.root_window == ("child" if probe == "modal" else "a")
+    assert editor.events == (["input", "read", "input", "read"] if probe == "modal" else ["input", "input", "read"])
+    assert (first.observation is not None) == (probe == "modal")
+    assert last.status == "dispatched" and len(editor.receipts) == 2
+
+
+@pytest.mark.parametrize("method", ["key", "insert"])
+def test_an_unchanged_nonmodal_child_does_not_force_a_tree_between_inputs(editor, method):
+    from compat_application_fixtures import directory, surface
+    from computer_use.interaction.query.instances.scope import adopt
+
+    facts = directory(surface("a"), surface("b"), dict(surface("aux", parent="a"), kind="dialog"))
+    adopt(editor.controller, editor.app, facts)
+    editor.controller.reader.directory.scoped_surfaces.return_value = facts
+    with execution_scope(editor.app._executor):
+        editor.first.click()
+        if method == "key":
+            result = editor.app.press_key("Right", window=0)
+        else:
+            result = editor.app.type_text("5", window=0)
+    assert editor.controller.engine.execute.call_args.args[1].root_window == "a"
+    assert editor.events == ["input", "input", "read"]
+    assert result.observation is not None
+
+
+@pytest.mark.parametrize("live", ["same", "closed", "replacement", "unknown", "newly_modal", "missing_identity"])
+def test_materialized_modal_needs_the_same_live_captured_child(editor, live):
+    from compat_application_fixtures import directory, surface
+    from computer_use.interaction.query.instances.scope import adopt
+    from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
+
+    controller, app = editor.controller, editor.app
+    controller.transport.capabilities = ("nativeWindowScope", "nativeKeyboardIntents")
+    root = WindowIdentity.of(app._instance.members["a"])
+    app._instance.window_contexts[root] = DeliveredWindowContext(root, LookupContext(root), 1)
+    child = {**surface("child", parent="a"), "modal": live != "newly_modal"}
+    initial = directory(surface("a"), surface("b"), child, focus="child")
+    original = controller.interfaces.read.side_effect
+
+    def read(*args, **kwargs):
+        observed = original(*args, **kwargs)
+        adopt(controller, app, initial)
+        coverage = {"included": ("tree",)} if live == "missing_identity" else {**child, "included": ("tree",)}
+        retain_observation_data(observed, (), (), directory=initial, window_coverage=(coverage,))
+        return observed
+
+    controller.interfaces.read.side_effect = read
+    with execution_scope(app._executor):
+        first = editor.first.click()
+        assert first.observation_status == "available"
+        current = directory(surface("a"), surface("b"))
+        if live != "closed":
+            scope = "replacement" if live == "replacement" else None
+            current["surfaces"].append({**surface("child", scope=scope, parent="a"), "modal": True})
+            current["focusedWindow"] = "child"
+        controller.reader.directory.scoped_surfaces.return_value = current
+        if live == "unknown":
+            controller.reader.directory.scoped_surfaces.side_effect = TimeoutError("No directory")
+        controller.interfaces.read.side_effect = original
+        last = app.press_key("Escape", window=0)
+    assert last.status == "dispatched"
+    assert controller.engine.execute.call_args.args[1].root_window == ("child" if live == "same" else "a")
+    assert editor.events == ["input", "read", "input", "read"]
+
+
+@pytest.mark.parametrize("requested", [0, 1])
+def test_read_of_a_sheet_parent_shares_its_close_observation_but_another_document_does_not(editor, requested):
+    from compat_application_fixtures import directory, surface
+    from computer_use.interaction.query.instances.scope import adopt
+    from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
+
+    app, controller = editor.app, editor.controller
+    visible = directory(surface("a"), surface("b"), {**surface("save", parent="a"), "modal": True}, focus="save")
+    root, _, sheet = map(WindowIdentity.of, visible["surfaces"])
+    adopt(controller, app, visible)
+    app._instance.window_contexts[root] = DeliveredWindowContext(sheet, LookupContext(sheet), 1)
+    controller.reader.directory.scoped_surfaces.return_value = visible
+    original = controller.interfaces.read.side_effect
+
+    def read(*args, **kwargs):
+        latest = directory(surface("a"), surface("b"), ended=[visible["surfaces"][-1]])
+        adopt(controller, app, latest)
+        return original(*args, **kwargs)
+
+    controller.interfaces.read.side_effect = read
+    with execution_scope(app._executor):
+        dismissed = app.press_key("Escape", window=0)
+        latest = app.read(window=requested, full=True)
+    assert controller.engine.execute.call_args.args[1].root_window == "save"
+    assert dismissed.window_lifecycle == "closed"
+    assert (dismissed.observation is latest) == (requested == 0)
+    assert editor.events == ["input", "read"] + (["read"] if requested == 1 else [])

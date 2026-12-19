@@ -20,7 +20,6 @@ ClickOption and ComputerUseError are preloaded. Import other types from computer
 
 ```python
 from __future__ import annotations
-from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Literal, Mapping, NotRequired, Self, TypedDict, TypeVar, overload
 
@@ -149,13 +148,7 @@ class DragFeedback:
     observation_error: BaseException | None = None
     gesture_error: BaseException | None = None
 
-class _ActionBatch:
-    @property
-    def last_result(self) -> ActionResult | None: ...
-
 class App:
-    # Share the final observation of independent edits and clicks on prebound controls.
-    def batch(self) -> AbstractContextManager[_ActionBatch]: ...
     @classmethod
     def from_app(cls, app: App) -> Self: ...
     # Application scope; window=ref limits this call to one window. No Window object is needed.
@@ -337,18 +330,17 @@ and independent, send them in one call.
 
 ```python
 dest, express, save = (app.element(i) for i in (12, 17, 21))
-with app.batch() as group:
-    dest.type_text("Lake", replace=True)
-    express.click()
-    save.click()
-result = group.last_result
+dest.type_text("Lake", replace=True)
+express.click()
+result = save.click()
+print(result.status)
 ```
 
-Each input runs immediately with its own receipt. Same-window edits and single left
-clicks can share a final read. Initial results may show observation_status="not_requested".
-group.last_result returns the latest action result for this App or its elements, or None
-before the first receipt. Reading it inside finishes any pending read. No rollback.
-Use ordinary calls for dependent steps, menus or dialogs. Check toggle state before clicking.
+Inputs run immediately. The SDK automatically shares the final observation across compatible
+writes in one script. Use result.status for the receipt. If the next step depends on the UI,
+use result.observation or request the needed view with app.read() before continuing. Accessing
+observation fields, including choices and observation_status, captures that moment. An earlier
+step with no separate capture keeps its receipt and has observation=None. Check toggles first.
 
 A dispatched receipt means input was sent. Verified covers only the stated check.
 Confirm completion from the observed result. If input might have happened, read before

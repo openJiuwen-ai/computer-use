@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 
-from computer_use.interaction.agent.batch import batch_scope, finish_batches
+from computer_use.interaction.agent.observations import finish_observations, observation_scope
 from computer_use.session.operations import cancellation_scope, operation
 
 _executor = ContextVar("computer_use_executor", default=None)
@@ -81,7 +81,7 @@ def execution_scope(executor, cancellation=None):
     try:
         with (
             cancellation_scope(cancellation.cancelled.is_set if cancellation is not None else None),
-            batch_scope(),
+            observation_scope(),
         ):
             yield
     finally:
@@ -409,7 +409,7 @@ class SessionExecutor:
                 await self._close_resource(controller, retain_host_use=self._external)
 
         try:
-            finish_batches(controller, closing=True)
+            finish_observations(controller, closing=True)
         finally:
             try:
                 self.run(release)
@@ -448,7 +448,7 @@ def synchronous(function):
         # An earlier Computer may own a separate executor. Flush on its
         # owning loop before dispatching the next public call from this thread.
         # pylint: disable=protected-access
-        finish_batches(self._controller)
+        finish_observations(self._controller)
         return self._executor.run(invoke_method)
 
     return invoke

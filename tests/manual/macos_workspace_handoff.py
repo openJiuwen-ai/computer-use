@@ -4,7 +4,8 @@
 
 With COMPUTER_USE_MACOS_DRIVER=parent, pass --after-release, the built driver
 SHA-256, and a fresh evidence directory to test one click whose result takes
-the foreground during its public write-after observation.
+the foreground after mouseUp. Use --shared-read for the same handoff inside
+a script whose next statement explicitly reads the result.
 """
 
 import argparse
@@ -15,11 +16,13 @@ import json
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from uuid import uuid4
 
 from background_keyboard_workflow import build_fixture
 from computer_use import Computer, ComputerUseError
+from computer_use.client.execution import execution_scope
 from computer_use.diagnostics import set_diagnostic_handler
 from computer_use.paths import native_driver
 from computer_use_native_tools.evaluation.provenance import source_parent_runtime_snapshot
@@ -160,12 +163,14 @@ def input_during_title_return(directory, target, mode, report, helper, anchor_fr
             assert state["downs"] == state["selections"] == [], state
 
 
-def click_before_late_form(directory, target, helper, anchor_front, report):
+def click_before_late_form(directory, target, helper, anchor_front, report, *, shared_read=False):
     """An independent desktop observer timestamps both foreground changes against one public click."""
     proof = source_parent_runtime_snapshot(Path(__file__).resolve().parents[2])
     wire = report["clickWire"] = []
 
     def trace(record):
+        if record.get("kind", "").startswith(("postwrite_change", "foreground_observation")):
+            report.setdefault("notifications", []).append({**record, "at": time.time()})
         if record.get("kind") in ("command_start", "command_end"):
             wire.append({"event": record["kind"], "method": record["method"], "at": time.time()})
 
@@ -182,13 +187,23 @@ def click_before_late_form(directory, target, helper, anchor_front, report):
         assert current(helper) == anchor_front
         set_diagnostic_handler(trace)
         try:
-            result = app.click(at=point, force_pointer=True)
-            returned = report["clickReturnedAt"] = time.time()
+            with execution_scope(client._executor) if shared_read else nullcontext():
+                result = app.click(at=point, force_pointer=True)
+                returned = report["clickReturnedAt"] = time.time()
+                report["atPublicReturn"] = current(helper)
+                assert report["atPublicReturn"] == anchor_front
+                if shared_read:
+                    observation = app.read(view="both")
+                    assert observation.screenshot
+                    assert "Owned delayed result" in observation.text
+            report["observationStatus"] = result.observation_status
+            assert result.observation is not None
+            if shared_read:
+                assert "Owned delayed result" in result.observation.text
         finally:
             set_diagnostic_handler(None)
-        report["atPublicReturn"] = current(helper)
         report["clickReceipt"] = {"status": result.status, "impact": json.loads(json.dumps(result.impact, default=dict))}
-        assert report["atPublicReturn"] == anchor_front
+        assert current(helper) == anchor_front
 
     end = read_state(directory / "target", lambda s: s["time"] > returned and s["resultVisible"])
     report["afterClick"] = end
@@ -216,7 +231,8 @@ def click_before_late_form(directory, target, helper, anchor_front, report):
     assert activated < restored <= returned
 
 
-async def run(directory, expected_driver, during_title=None, after_release=False):
+async def run(directory, expected_driver, during_title=None, after_release=False, *, shared_read=False):
+    after_release = after_release or shared_read
     directory.mkdir(parents=True, exist_ok=False)
     driver = Path(native_driver()["command"]).resolve()
     assert digest(driver) == expected_driver
@@ -270,7 +286,8 @@ async def run(directory, expected_driver, during_title=None, after_release=False
         anchor, target = apps["anchor"], apps["target"]
         anchor_front = handoff(directory, helper, original, anchor, [], report)
         if after_release:
-            click_before_late_form(directory, target, helper, anchor_front, report)
+            report["sharedRead"] = shared_read
+            click_before_late_form(directory, target, helper, anchor_front, report, shared_read=shared_read)
             report["handoffVerified"] = True
             return
         if during_title:
@@ -400,5 +417,8 @@ if __name__ == "__main__":
                           help="Check a click or a key across an actual foreground return during title preparation")
     scenario.add_argument("--after-release", action="store_true",
                           help="Open a background form after mouseUp and check foreground return during the write suffix")
+    scenario.add_argument("--shared-read", action="store_true",
+                          help="Check foreground return before an explicit read in the same script")
     args = parser.parse_args()
-    asyncio.run(run(args.new_directory.resolve(), args.driver_sha256, args.during_title, args.after_release))
+    asyncio.run(run(args.new_directory.resolve(), args.driver_sha256, args.during_title, args.after_release,
+                    shared_read=args.shared_read))

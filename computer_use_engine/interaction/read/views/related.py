@@ -42,6 +42,8 @@ class RelatedRead:
     close_dispatched: bool = False
     close_document_observed: bool = False
     visual_target: WindowIdentity | None = None
+    result_view: str = "tree"
+    checked: str | None = None
 
     @property
     def window_family_only(self) -> bool:

@@ -197,16 +197,16 @@ class SyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
         restarted = await self.runtime.execute({"executionId": 5, "code": "observe('Retired pending')"})
         self.assertIn("Unchanged unrelated control", restarted["content"][0]["text"])
 
-    async def test_suspended_batch_settles_before_the_next_execution_changes_the_window(self):
-        await self._suspend_batch("next(pending)")
+    async def test_suspended_generator_settles_before_the_next_execution_changes_the_window(self):
+        await self._suspend_generator("next(pending)")
 
-    async def test_suspended_batch_in_copied_context_settles_before_next_execution(self):
-        await self._suspend_batch("copy_context().run(next, pending)")
+    async def test_suspended_generator_in_copied_context_settles_before_next_execution(self):
+        await self._suspend_generator("copy_context().run(next, pending)")
 
     async def test_normal_generator_close_settles_the_deferred_read_in_its_original_execution(self):
-        await self._suspend_batch("next(pending)\npending.close()")
+        await self._suspend_generator("next(pending)\npending.close()")
 
-    async def _suspend_batch(self, advance):
+    async def _suspend_generator(self, advance):
         from contextlib import nullcontext
         from unittest.mock import AsyncMock
 
@@ -251,9 +251,7 @@ class SyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
             "from contextvars import copy_context\n"
             "button = app.element(1)\n"
             "def steps():\n"
-            "    with app.batch() as group:\n"
-            "        button.click()\n"
-            "        yield group\n"
+            "    yield button.click()\n"
             "pending = steps()\n"
             f"saved = {advance}"
         )
@@ -267,7 +265,7 @@ class SyncRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(block["capturedAfterAction"], 1)
             self.assertEqual(result["content"][block["index"]]["text"], f"Captured after input {number}")
         saved = self.runtime.task_namespace["saved"]
-        self.assertEqual(saved.last_result.observation.text, "Captured after input 1")
+        self.assertEqual(saved.observation.text, "Captured after input 1")
 
     @pytest.mark.usefixtures("native_read")
     async def test_driver_exit_keeps_only_historical_access_to_the_requested_and_postwrite_views(self):

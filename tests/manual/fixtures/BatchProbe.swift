@@ -15,6 +15,24 @@ app.setActivationPolicy(.accessory)
 let workspace = NSWorkspace.shared
 let original = workspace.frontmostApplication?.processIdentifier ?? -1
 var activations = [pid_t]()
+var resignations = 0
+let resignObserver = NotificationCenter.default.addObserver(
+    forName: NSApplication.didResignActiveNotification, object: app, queue: .main
+) { _ in resignations += 1 }
+// Keep an application-side witness independent of SDK dispatch and observation.
+var inputs = [[String: Any]]()
+var callbacks = [[String: Any]]()
+func witness(_ action: String) {
+    callbacks.append(["action": action, "active": app.isActive,
+                      "front": workspace.frontmostApplication?.processIdentifier ?? -1])
+}
+let inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .leftMouseDown, .leftMouseUp]) { event in
+    let key = event.type == .keyDown || event.type == .keyUp
+    inputs.append(["type": event.type.rawValue, "key": key ? Int(event.keyCode) : -1, "time": event.timestamp,
+                   "receiver": receiver(), "keyWindow": window.isKeyWindow,
+                   "active": app.isActive, "front": workspace.frontmostApplication?.processIdentifier ?? -1])
+    return event
+}
 let observer = workspace.notificationCenter.addObserver(
     forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
 ) { note in
@@ -34,13 +52,27 @@ let receipt = NSTextField(labelWithString: "Saved DEADBEEF old on")
 var submits = [[String: Any]]()
 var toggles = 0
 
+func receiver() -> String {
+    guard let responder = window.firstResponder else { return "none" }
+    if responder === reference || responder === reference.currentEditor() { return "reference" }
+    if responder === destination || responder === destination.currentEditor() { return "destination" }
+    return String(describing: type(of: responder))
+}
+
 func formValues() -> [String: Any] {
     ["reference": reference.stringValue, "destination": destination.stringValue, "checked": express.state == .on]
 }
 
-final class Form: NSObject {
-    @objc func change() { toggles += 1 }
+final class Form: NSObject, WKScriptMessageHandler {
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        if let action = message.body as? String { witness(action) }
+    }
+    @objc func change() {
+        witness("toggle")
+        toggles += 1
+    }
     @objc func submit() {
+        witness("submit")
         submits.append(formValues())
         let message = "Saved \(code) \(destination.stringValue) \(express.state == .on ? "on" : "off")"
         if delay >= 0 {
@@ -52,6 +84,7 @@ final class Form: NSObject {
 let delegate = Form()
 let configuration = WKWebViewConfiguration()
 configuration.websiteDataStore = .nonPersistent()
+configuration.userContentController.add(delegate, name: "probe")
 let browser = web ? WKWebView(frame: view.bounds, configuration: configuration) : nil
 if let browser {
     window.contentView = browser
@@ -67,19 +100,29 @@ if let browser {
         <p role=status aria-label="Receipt" id=receipt>Saved DEADBEEF old on</p>
         </form>
         <script>
-        const log = {submits: [], toggles: 0}
+        const log = {submits: [], toggles: 0, pageKeys: [], pageReceivers: []}
+        for (const kind of ["focusin", "mousedown", "click", "keydown", "input"]) {
+            document.addEventListener(kind, e => log.pageReceivers.push([kind, e.target.id, e.key || ""]))
+        }
+        document.addEventListener("keydown", e => log.pageKeys.push(e.key))
         const fields = () => ({reference: adjacent.value, destination: dest.value, checked: express.checked})
-        express.addEventListener("change", () => log.toggles++)
+        express.addEventListener("change", () => {
+            log.toggles++
+            window.webkit.messageHandlers.probe.postMessage("toggle")
+        })
         card.onsubmit = event => {
             event.preventDefault()
             const order = fields()
             log.submits.push(order)
+            window.webkit.messageHandlers.probe.postMessage("submit")
             const message = "Saved \(code) " + order.destination + (order.checked ? " on" : " off")
             if (\(delay) >= 0) setTimeout(() => receipt.textContent = message, \(delay))
         }
         adjacent.focus()
         adjacent.select()
-        function sample() { return {...log, ...fields(), status: receipt.textContent} }
+        function sample() {
+            return {...log, ...fields(), status: receipt.textContent, focus: document.activeElement.id}
+        }
         </script>
         """, baseURL: nil)
 } else {
@@ -102,6 +145,11 @@ if let browser {
     receipt.frame = NSRect(x: 28, y: 50, width: 475, height: 26)
     receipt.setAccessibilityLabel("Receipt")
     for control in [express, button, receipt] { view.addSubview(control) }
+    // A programmatic window has no nib-defined Tab order.
+    reference.nextKeyView = destination
+    destination.nextKeyView = express
+    express.nextKeyView = button
+    button.nextKeyView = reference
     window.initialFirstResponder = reference
     window.makeFirstResponder(reference)
     reference.selectText(nil)
@@ -116,6 +164,11 @@ func record(_ state: [String: Any]) {
     result["original"] = original
     result["pid"] = getpid()
     result["activations"] = activations
+    result["resignations"] = resignations
+    result["callbacks"] = callbacks
+    result["inputs"] = inputs
+    result["active"] = app.isActive
+    result["receiver"] = receiver()
     let data = try! JSONSerialization.data(withJSONObject: result)
     try! data.write(to: directory.appendingPathComponent("state.json"), options: .atomic)
 }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 
 from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
@@ -27,6 +28,7 @@ from computer_use.native.queries import (
     OptionalObservationBudgetExceeded,
     optional_observation_budget,
     remaining_observation_budget_ms,
+    write_result_observation,
 )
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.operations import OperationDeadlineExceeded
@@ -163,12 +165,15 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     anchor = related.original.root_window if window_family_only else ui._anchor or (
         instance.anchor.root.root_window if instance.anchor is not None else None
     )
-    if related is not None:
+    if related is not None and not request.explicit_window:
         anchor = related.preferred(directory, anchor)
-    plan = CollectionPlan(anchor, view, related, strict_window=getattr(ui, "_strict_window", False))
+    plan = CollectionPlan(
+        anchor, view, related, strict_window=getattr(ui, "_strict_window", False),
+        explicit_window=request.explicit_window, explicit_read=request.explicit_read,
+    )
     plan.update(directory, permitted)
     principal, principal_error = plan.principal, plan.selection_error
-    if request.explicit_read:
+    if request.explicit_read or related is None:
         item = permitted.get(principal) if principal_error is None else None
         follow_window_preview(controller.transport, item["surface"] if item is not None else None)
     parts, collection_gaps = [], []
@@ -195,7 +200,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     supplemental = None
     settling_started = None
     first_collection_ms = 0
-    if related is not None and related.seek_editor and principal_error is None:
+    if not request.explicit_read and related is not None and related.seek_editor and principal_error is None:
         editor = await reader.related_editor(ui, plan, directory, permitted)
         if editor is not None:
             item = permitted[editor.identity.window]
@@ -263,10 +268,12 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                             directory = await refresh(controller, ui, accessibility=True)
                             permitted = scoped_members(ui, related, directory)
                             plan.update(directory, permitted)
-                            if not related.new_windows(directory) and original is not None:
-                                identity = WindowIdentity(
-                                    original.target.root_window, original.target.surface, original.target.instance
-                                )
+                            # A projected sheet can share its parent's AX binding.
+                            # Recheck the original native window only while it lives.
+                            identity = WindowIdentity(
+                                related.original.root_window, related.original.surface, related.original.instance,
+                            )
+                            if original is not None and identity in plan.order and not related.new_windows(directory):
                                 plan.changed(identity, components(view))
                                 # A focus or sibling event can wake the first
                                 # retry before the selected window publishes.
@@ -278,7 +285,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         collection_gaps.append(_collection_gap("changes", error))
             capture_changes = (
                 {part.image.target for part in parts if part.image is not None and part.image.scope_changed}
-                if related is None and view != "tree" else set()
+                if (request.explicit_read or related is None) and view != "tree" else set()
             )
             capture_recheck = bool(capture_changes) and reconciled_captures is None
             if not recheck_pending and not capture_recheck:
@@ -308,7 +315,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         identity, member_view, recollecting = work
         key = identity.window
         item = permitted[key]
-        selecting_initial_member = initial and principal_error is None and (related is not None)
+        selecting_initial_member = initial and principal_error is None and related is not None and not request.explicit_read
         if selecting_initial_member and source.selected_member is not None:
             selected = await source.selected_member(reader, ui, related, directory, item, permitted)
             if selected is not None:
@@ -382,9 +389,16 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     item, directory, parts, allow_unclassified=True, allow_focused_sheet=True,
                 ) is not None
             )
-            generation = controller.port.connection.session_identity if optional_pixels else None
+            automatic = plan.automatic_only(directory, item)
+            member_request = replace(
+                request, explicit_window=False, explicit_read=False, full=False, view=member_view,
+            ) if automatic else request
+            generation = controller.port.connection.session_identity if optional_pixels or automatic else None
             try:
-                with controller.port.calls.limit(600) if optional_pixels else nullcontext():
+                with (
+                    controller.port.calls.limit(600) if optional_pixels else nullcontext(),
+                    write_result_observation() if automatic else nullcontext(),
+                ):
                     part = await reader.member(
                         ui,
                         item,
@@ -392,17 +406,17 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         max_nodes=DEFAULT_WINDOW_MAX_NODES
                         if not parts or recollecting or identity == plan.menu_origin
                         else 200,
-                        component_budget_ms=2000 if related is not None else None,
+                        component_budget_ms=2000 if related is not None and not member_request.explicit_read else None,
                         **({"attached_tree": attached_tree} if attached_tree is not None else {}),
-                        **source.member_options(controller, ui, request, item, member_view, recollecting),
+                        **source.member_options(controller, ui, member_request, item, member_view, recollecting),
                     )
             except (ComputerUseError, TimeoutError) as error:
-                if not optional_pixels:
+                if not (optional_pixels or automatic):
                     if expired_image_trees(error) is not None:
                         retain_expired_image_trees(error, (part.tree for part in parts if part.tree is not None))
                     raise
                 raise_unrecoverable_observation_error(controller, directory["session"], generation, error)
-                part = WindowPart(member_target(instance, item), gaps=(_collection_gap("image", error),))
+                part = WindowPart(member_target(instance, item), gaps=(_collection_gap(member_view, error),))
         part = merge_member_capture(
             parts, part, recollecting=recollecting,
             upgraded_tree=identity in plan.tree_upgrades and "tree" in components(member_view),

@@ -129,6 +129,14 @@ class ExecutionProgress:
 
     def record_event(self, event):
         kind = event.get("kind")
+        if kind == "sdk_observation_end":
+            # A borrowed explicit capture or script-end read completes the
+            # original step without reporting another write or restarting it.
+            for step in reversed(self.steps):
+                if step["operationId"] == event.get("operationId") and isinstance(event.get("observationStatus"), str):
+                    step["observationStatus"] = event["observationStatus"][:32]
+                    break
+            return
         if kind == "write_start":
             if type(event.get("step")) is not int or not isinstance(event.get("operationId"), str):
                 return
@@ -212,7 +220,7 @@ class ExecutionProgress:
             return
 
     def link_delivered(self, content, observations):
-        """Link only final blocks to receipts. Deferred reads keep their original SDK status."""
+        """Link only final blocks to receipts, independently of observation completeness."""
         if not self.receipts:
             return
         receipts = {item["number"]: item for item in self.receipts if "number" in item}

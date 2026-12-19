@@ -154,18 +154,15 @@ print(app.read(view="tree").text)
 
 [看前两轮的单步动图](docs/assets/readme/program-zh.gif) · [下载可编辑 Python 的演示（HTML）](docs/demos/computer-use.html)
 
-如果用户已明确要覆盖同一窗口中的两个值，且两项互不影响，可以让 SDK 合并适用的写后观察。每次输入立即执行，各自返回回执。
+在一次工具脚本中，已确定的操作可以直接顺序调用。每次输入立即执行并返回各自的回执。SDK 自动合并相容的写后观察。
 
 ```python
-with app.batch() as group:
-    app.element(531).type_text("release", replace=True)
-    app.element(532).type_text("png", replace=True)
-
-last = group.last_result
-print(last.status, last.observation_status)
+app.element(531).type_text("release", replace=True)
+last = app.element(532).type_text("png", replace=True)
+print(last.status)
 ```
 
-上例直接使用同一窗口已交付的控件编号。也可以在块外取得两个 `Element` 再操作。下一步依赖实际结果时，先显式读取。块内访问 `group.last_result` 也会完成待执行的读取。后续失败不会撤销已完成的输入。遇到可能已派发的动作，先核对原目标，再决定是否重试。参见[一次调用中的多步操作与延迟结果](docs/mcp.md#多步操作与延迟结果)。
+如果下一步取决于界面变化，先看 `last.observation`，也可以直接用 `app.read()` 获取所需视图。相容的显式读取会同时满足写后观察。后续失败不会撤销已完成的输入，重试前先核对原目标。参见[一次调用中的多步操作与延迟结果](docs/mcp.md#多步操作与延迟结果)。
 
 可以用 `control.state_in(observation)` 查看上次观察到的勾选状态，无需重新查询。
 如果应用会给出本单特有的凭证，`status.read(until_text=expected, timeout_ms=1800)` 可以在原控件内等待，

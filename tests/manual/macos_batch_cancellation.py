@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import anyio
 from background_keyboard_workflow import build_fixture
-from macos_batch_confirmation import sample
+from macos_batch_confirmation import sample, verify_delivery
 
 from computer_use_agent.config import McpConfig
 from computer_use_agent.connection import McpConnection
@@ -32,10 +32,9 @@ first = app.read(window=win, full=True)
 SUBMIT = """
 save = app.element("Save cargo", window=win)
 receipt = app.element("Receipt", window=win)
-with app.batch():
-    save.click()
-    receipt.read(until_text="New receipt", timeout_ms=2200)
-    save.click()
+save.click()
+receipt.read(until_text="New receipt", timeout_ms=2200)
+save.click()
 """
 
 
@@ -52,6 +51,7 @@ def verify(record):
     assert not after["activations"] and after["pid"] != after["front"]
     assert not before["submits"] and not after["toggles"]
     assert after["submits"] == [{"reference": "LOCK-7", "destination": "", "checked": False}] * expected
+    verify_delivery(after, ["submit"] * expected)
     assert before["status"] == after["status"] == "Saved DEADBEEF old on"
     assert before["status"] in record["text"] and record["cancelled"] is not normal
     interrupted = record["next"].get("interruptedProgress")

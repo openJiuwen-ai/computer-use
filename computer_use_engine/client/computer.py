@@ -17,7 +17,6 @@ from uuid import uuid4
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
-from computer_use.interaction.agent.batch import action_batch
 from computer_use.interaction.agent.requests import (
     ActOnElement,
     CloseWindow,
@@ -535,20 +534,6 @@ class App:
         self._visual_frame = None
         self._visual_window = None
         handle_created(self, dict(kind="App", controller=controller, selector=scope["selector"]))
-
-    def batch(self):
-        """Share a final observation for independent edits and clicks in one window.
-
-        Use existing elements or their numbers. A direct lookup of a retained
-        number in the same window can keep the previous read pending.
-        After typing in an explicit window, a bound edit or click can provide the shared read.
-        Each input runs immediately. Read batch.last_result for the latest action
-        on this App or its elements, including actions with their own automatic read.
-        It returns None until the first receipt and finishes any pending read.
-        """
-        if self._bound_app is not None:
-            return self._bound_app.batch()
-        return action_batch(self._controller, self, self._executor)
 
     @_app_operation
     def reopen(self):

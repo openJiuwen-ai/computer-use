@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, overload
 
 from computer_use.diagnostics import diagnostic, local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.agent.batch import current_batch
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.pipeline import SessionPipeline
 from computer_use.interaction.read.acquisition.images.desktop.service import NativeDesktopReader
 from computer_use.interaction.read.acquisition.reader import (
@@ -175,19 +176,14 @@ class SessionController:
                 )
             result = None
             error = None
-            batch = current_batch(self)
+            observations = current_observations(self)
             try:
                 control = Control(remaining=budget.remaining, cancelled=budget.cancelled, call_id=budget.operation_id)
-                if batch is not None:
-                    await batch.before(request)
-                result = await self.pipeline.arun(request, control)
-                if batch is not None:
-                    batch.completed(request, result)
-                return result
+                async with observations.step(request) if observations is not None else nullcontext():
+                    result = await self.pipeline.arun(request, control)
+                    return result
             except BaseException as caught:
                 error = caught
-                if batch is not None:
-                    batch.interrupted(request, caught)
                 raise
             finally:
                 if owner:

@@ -37,12 +37,10 @@ initial = express.state_in(first).toggle
 print("Initial Express", initial)
 if initial not in ("on", "off"):
     raise ValueError("No explicit toggle state")
-with app.batch() as group:
-    destination.type_text(goal, replace=True)
-    if initial == "off":
-        express.click()
-    save.click()
-result = group.last_result
+destination.type_text(goal, replace=True)
+if initial == "off":
+    express.click()
+result = save.click()
 latest = result.observation.text if result.observation is not None else ""
 pattern = re.compile(r"Saved [0-9A-F]{8} " + re.escape(goal) + r" on\b")
 current = pattern.search(latest)
@@ -63,6 +61,15 @@ def sample(directory):
     return read_state(directory, lambda _: True, timeout=10)
 
 
+def verify_delivery(state, actions):
+    """Check the receiver while each input or semantic action was being handled."""
+    assert [entry["action"] for entry in state["callbacks"]] == actions
+    assert all(
+        event["active"] and event["front"] == state["original"] != state["pid"]
+        for event in (*state["inputs"], *state["callbacks"])
+    )
+
+
 def verify(before, after, reply, initial, delay):
     assert before["pid"] == after["pid"] and before["original"] == after["front"] == before["front"] > 0
     assert before["pid"] != before["front"] and not after["activations"], "Unexpected foreground change"
@@ -72,6 +79,8 @@ def verify(before, after, reply, initial, delay):
     order = {"reference": "LOCK-7", "destination": "LakeX", "checked": True}
     assert after["submits"] == [order] and all(after[key] == value for key, value in order.items())
     assert after["toggles"] == int(not initial)
+    verify_delivery(after, ["submit"] if initial else ["toggle", "submit"])
+    assert after["active"] and after["resignations"] == 0
     assert not reply.isError, reply.content
     meta = reply.meta["computer-use"]
     progress = meta["progress"]

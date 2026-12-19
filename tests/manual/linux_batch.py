@@ -21,13 +21,13 @@ def bind(computer):
     return app, before, [app.element(name) for name in names]
 
 
-def submit(app, before, controls):
+def submit(before, controls, *, scripted=True):
     field, bay, ready, save, _ = controls
     assert bay.state_in(before).toggle == ready.state_in(before).toggle == "off"
-    with app.batch() as group:
-        results = [field.type_text("M3-Ω-271", replace=True), bay.click(), ready.click(), save.click()]
-    assert [r.observation_status for r in results] == ["not_requested"] * 4
-    final = group.last_result
+    results = [field.type_text("M3-Ω-271", replace=True), bay.click(), ready.click(), save.click()]
+    expected = "not_requested" if scripted else "available"
+    assert [r.observation_status for r in results[:-1]] == [expected] * 3
+    final = results[-1]
     assert final.observation_status == "available", final.observation_status
     assert "Committed M3-Ω-271" in final.observation.text
     assert bay.state_in(final.observation).toggle == ready.state_in(final.observation).toggle == "on"
@@ -75,8 +75,8 @@ async def via_mcp(folder):
     ):
         await client.initialize()
         for function, code, count, expected in (
-            (bind, "app, before, controls = bind(computer)", 0, ""),
-            (submit, "submitted = submit(app, before, controls)", 4, "Committed M3-Ω-271"),
+            (bind, "_, before, controls = bind(computer)", 0, ""),
+            (submit, "submitted = submit(before, controls)", 4, "Committed M3-Ω-271"),
             (restore, "restore(controls, submitted)", 1, "Dispatch cleared"),
         ):
             args = {"title": function.__name__, "code": inspect.getsource(function) + "\n" + code}
@@ -92,8 +92,8 @@ def run_batch(folder):
     from computer_use import Computer
 
     with Computer(allow_global_input=False) as computer:
-        app, before, controls = bind(computer)
-        submitted = submit(app, before, controls)
+        _, before, controls = bind(computer)
+        submitted = submit(before, controls, scripted=False)
         restore(controls, submitted)
     asyncio.run(via_mcp(folder))
     effects = [json.loads(line) for line in (folder / "effects.jsonl").read_text().splitlines()]

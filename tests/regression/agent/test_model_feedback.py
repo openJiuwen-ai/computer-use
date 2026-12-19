@@ -235,7 +235,11 @@ def test_model_gets_only_the_requested_images_after_a_write_chain(model_server, 
     for (_, url), color in zip(pairs, expected_colors, strict=True):
         with Image.open(BytesIO(base64.b64decode(url.split(",", 1)[1]))) as image:
             assert image.getpixel((4, 4))[:3] == color
-    assert all("Captured after Action" not in caption for caption, _ in pairs)
+    # Reprinting an old screenshot cannot make it post-action evidence.
+    # The fresh explicit read also fulfilled the last dispatched key.
+    last_action = 4 + repeat_click
+    assert "Captured after Action" not in pairs[0][0]
+    assert f"Captured after Action #{last_action}." in pairs[1][0]
     results = json.loads((tmp_path / "mcp-results.json").read_text())
     initial_images = image_results(results[0]["result"])
     images = image_results(results[1]["result"])
@@ -243,7 +247,7 @@ def test_model_gets_only_the_requested_images_after_a_write_chain(model_server, 
     assert all(initial_images[0]["imageId"] != image["imageId"] for image in images)
     assert f"Image {images[0]['imageId']}" in pairs[0][0] and "Window reference: 0" in pairs[0][0]
     assert f"Window 0 coordinates superseded. Use Image {images[1]['imageId']} pixels." in pairs[0][0]
-    assert [image.get("capturedAfterAction") for image in images] == [None, None]
+    assert [image.get("capturedAfterAction") for image in images] == [None, last_action]
 
 
 def image_results(result):

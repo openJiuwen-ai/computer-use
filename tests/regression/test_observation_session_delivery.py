@@ -10,6 +10,7 @@ import pytest
 from compat_application_fixtures import ref, setup, surface
 from compat_read_fixtures import snapshot
 from computer_use import ComputerUseError
+from computer_use.client.execution import execution_scope
 from computer_use.interaction.read.accessibility.frame import NativeReadCapture
 from computer_use.native.contracts import Binding, Cleanup, OpenedOperation
 from computer_use.session import events
@@ -17,7 +18,7 @@ from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.results import result_receipt
 
 
-@pytest.mark.parametrize("stage", ["desktop", "window", "postwrite", "batch"])
+@pytest.mark.parametrize("stage", ["desktop", "window", "postwrite", "script"])
 @pytest.mark.parametrize("session", ["session", None, "replacement", "reused"])
 def test_late_finish_preserves_receipts_without_restoring_an_expired_view(native_read, monkeypatch, stage, session):
     controller, app = setup(surface("a"))
@@ -35,7 +36,7 @@ def test_late_finish_preserves_receipts_without_restoring_an_expired_view(native
     async def finish(token):
         finished.append(token)
         # A final directory refresh can retire the session after the tree itself was read.
-        if len(finished) == (2 if stage in ("postwrite", "batch") else 1) and session != "session":
+        if len(finished) == (2 if stage in ("postwrite", "script") else 1) and session != "session":
             connection.session = "session" if session == "reused" else session
             connection.session_identity = (2, connection.session) if session else None
             controller.invalidate()
@@ -69,12 +70,11 @@ def test_late_finish_preserves_receipts_without_restoring_an_expired_view(native
             "window_identity": member, "scope_kind": "window", "container": False,
         }
         controller.engine.execute = AsyncMock(return_value={"status": "dispatched", "target": "Save", "detail": "Sent."})
-        with events.listen_to_actions(receipts.append), app.batch() if stage == "batch" else nullcontext() as batch:
-            clicked = app.element(10).click()
-        result = batch.last_result if batch else clicked
+        with events.listen_to_actions(receipts.append), execution_scope(app._executor) if stage == "script" else nullcontext():
+            result = app.element(10).click()
         assert finished == ["1", "2"]
         controller.engine.execute.assert_awaited_once()
-        assert receipts == [result_receipt(clicked)] == [result_receipt(result)]
+        assert receipts == [result_receipt(result)]
         if session == "session":
             assert result.observation_status == "available"
         else:

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
@@ -19,9 +19,9 @@ from computer_use.native.scopes import window_binding
 from computer_use.session.interfaces import WindowIdentity
 
 from .capture_companions import CapturedSharingControl
-from .collection import CollectionPlan
+from .collection import CollectionPlan, component_view, components
 from .presentations import CLOSED_MENU_GAP
-from .related import RelatedRead
+from .related import RelatedRead, window_lifecycle
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -236,6 +236,73 @@ class WindowBatch:
     parts: list[WindowPart]
     gaps: list[ObservationGap]
     supplemental: WindowPart | None
+
+    def separate_related(self, requested):
+        """Partition acquired components without widening an explicit view or fixed window."""
+        allowed = components(self.plan.view)
+        primary, additional = {}, {}
+        for identity, wanted in self.plan.requested.items():
+            visible = wanted & allowed if identity.window in requested else frozenset()
+            if visible:
+                primary[identity] = visible
+            if wanted - visible:
+                additional[identity] = wanted - visible
+        if not additional:
+            return None
+
+        plan = self.plan
+        acquired = self.parts
+
+        def project(requirements):
+            return replace(
+                plan, requested=requirements, order=tuple(k for k in plan.order if k in requirements),
+                attempted={k: v & requirements[k] for k, v in plan.attempted.items() if k in requirements},
+                reused_content={k: v for k, v in plan.reused_content.items() if "tree" in requirements.get(k, ())},
+                reused_images={k: v for k, v in plan.reused_images.items() if "image" in requirements.get(k, ())},
+            )
+
+        def parts(requirements):
+            for part in acquired:
+                keep = requirements.get(part.identity)
+                if keep:
+                    yield replace(
+                        part,
+                        tree=part.tree if "tree" in keep else None,
+                        menus=part.menus if "tree" in keep else None,
+                        image=part.image if "image" in keep else None,
+                        gaps=tuple(g for g in part.gaps if g.component not in ("tree", "image") or g.component in keep),
+                    )
+
+        # A sheet can close while its parent is being read. Its lifetime
+        # belongs in the parent directory. Publish a separate view only if
+        # there was actual content or an outstanding, unconfirmed gap.
+        captured = {
+            part.identity for part in acquired
+            if part.tree is not None or part.image is not None or part.menus is not None
+        }
+        additional = {
+            key: value for key, value in additional.items()
+            if key in captured or window_lifecycle(key, self.scope.directory) != "closed"
+        }
+        members = self.scope.members
+        self.plan = project(primary)
+        self.parts = list(parts(primary))
+        self.scope.members = requested
+        if not additional:
+            return None
+        extra_keys = {identity.window for identity in additional}
+        extra = {key: item for key, item in members.items() if key in extra_keys}
+        principal = plan.related.preferred(self.scope.directory, plan.anchor)
+        if principal not in extra:
+            principal = next(iter(extra), None)
+        view = component_view(frozenset().union(*additional.values()))
+        extra_plan = replace(
+            project(additional), principal=principal, anchor=principal, selection_error=None, view=view,
+        )
+        return WindowBatch(
+            CollectedWindowScope(self.scope.directory, extra, principal, None), extra_plan,
+            list(parts(additional)), list(self.gaps), None,
+        )
 
 
 def merge_member_capture(parts, part, *, recollecting, upgraded_tree):

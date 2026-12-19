@@ -33,6 +33,7 @@ class PostwriteChanges:
     before_tree: ReadSnapshot | None = None
     before_image: PNG | None = None
     recover_window_layout: bool = False
+    response_watched: bool = False
 
     def has_late_window_layout(self, first, item, sampled, current):
         """Use an original-window notification to recover an otherwise unchanged tree."""
@@ -88,8 +89,38 @@ class PostwriteChanges:
 
     async def wait(self, controller, directory, *, collection_ms, settling_started):
         """Wake only for a real later event; unsupported/no-change never polls UI."""
+        # A protected click already consumed this event wait. Two
+        # successive toggles may legitimately restore the initial tree.
+        if self.response_watched:
+            return ()
+        _, events = await self._wait_after(
+            controller, directory.get("appChange"), collection_ms=collection_ms, settling_started=settling_started,
+        )
+        return events
+
+    async def watch_click(self, controller, *, settling_started):
+        """Keep the click's existing foreground lease while the application responds.
+
+        The watcher was armed *before* the input. Preparation/focus events may
+        precede the actual response. A second wait shares the same allowance.
+        An unsupported watch falls back to the original in-call observation.
+        """
+        after = self.baseline
+        for _ in range(2):
+            change, events = await self._wait_after(
+                controller, after, collection_ms=0, settling_started=settling_started,
+            )
+            if change is None:
+                return None
+            if change["reason"] == "timeout" or set(events).difference({
+                "AXFocusedUIElementChanged", "AXMainWindowChanged", "AXFocusedWindowChanged",
+            }):
+                return events
+            after = change
+        return None
+
+    async def _wait_after(self, controller, sampled, *, collection_ms, settling_started):
         budget = current_operation_budget()
-        sampled = directory.get("appChange")
         unavailable = (
             "missing_operation_budget" if budget is None else "missing_write_epoch" if self.baseline is None
             else "missing_read_epoch" if sampled is None
@@ -99,7 +130,7 @@ class PostwriteChanges:
         )
         if unavailable is not None:
             diagnostic({"kind": "postwrite_change_skipped", "reason": unavailable})
-            return ()
+            return None, ()
         # An application-wide notification also covers sibling windows and
         # intermediate focus changes. Start after the batch's sampled token.
         # Optional settling must not grow merely because a slow but useful
@@ -132,15 +163,16 @@ class PostwriteChanges:
                 "kind": "postwrite_change_skipped", "operationId": budget.operation_id,
                 "reason": "reserve_for_captured_content", "availableMs": available, "recollectionReserveMs": reserve,
             })
-            return ()
+            return None, ()
         events = ()
-        if changed["reason"] == "event" and all(
-            changed[key] == sampled[key] for key in ("session", "application", "incarnation")
-        ):
+        same_source = changed["reason"] in ("timeout", "event") and all(
+            changed.get(key) == sampled.get(key) for key in ("session", "application", "incarnation")
+        )
+        if same_source and changed["reason"] == "event":
             events = tuple(changed["events"])
         diagnostic({
             "kind": "postwrite_change_wait", "operationId": budget.operation_id,
             "availableMs": available, "recollectionReserveMs": reserve, "waitLimitMs": delay,
             "reason": changed["reason"], "events": events,
         })
-        return events
+        return changed if same_source else None, events

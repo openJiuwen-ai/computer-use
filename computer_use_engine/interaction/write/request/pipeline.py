@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord
-from computer_use.interaction.agent.batch import current_batch
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.operation import HostOperation
 from computer_use.interaction.query.pipeline import AppScopeReconciliation
 from computer_use.interaction.write.request.model import ActionPlan
@@ -27,7 +27,7 @@ from computer_use.interaction.write.request.window_close import execute_window_c
 from computer_use.native.contracts import Binding
 from computer_use.pipeline import Contract, Effect, Scope, Select, Sequence
 from computer_use.pipeline.core import Node
-from computer_use.session.events import observations_before_write, publish_cancelled_action
+from computer_use.session.events import input_dispatched, observations_before_write, publish_cancelled_action
 from computer_use.session.observed_lookup import captured_control
 
 if TYPE_CHECKING:
@@ -61,7 +61,7 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
     async def _arun(self, plan: ActionPlan, control: Control) -> Record:
         """Execute the action using either its reconciled call claim or a new engine claim."""
         (engine, request) = (self.controller.engine, plan.request)
-        batch = current_batch(self.controller)
+        observations = current_observations(self.controller)
         self.children = (engine.pipeline,)
         label = _target_label(request, plan.target)
         identity: Record = {"target": label} if label else {}
@@ -86,8 +86,8 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                 else await dispatch(cast("OperationTarget", plan.target))
             )
             receipt.update(identity, intent=request.intent.kind)
-            if batch is not None:
-                batch.accepted(request, receipt)
+            if observations is not None and input_dispatched(receipt):
+                observations.supersede()
             return receipt
         except (ComputerUseError, asyncio.CancelledError) as error:
             if isinstance(error, ComputerUseError):
@@ -98,15 +98,15 @@ class ExecuteNativeWrite(Node["ActionPlan", "Record"]):
                     error.target = f"{label} / {error.target}"
             receipt = getattr(error, "action_receipt", None)
             if receipt is not None:
-                # This same receipt can be printed from a later batch result,
+                # Preserve the receipt even when it is printed later,
                 # outside the original exception and the host's progress log.
                 cancelled = isinstance(error, asyncio.CancelledError)
                 cleanup = "unknown" if cancelled else error.scope_cleanup
                 if cleanup is not None:
                     identity["scope_cleanup"] = cleanup
                 bound = FrozenRecord({**receipt, **identity, "intent": request.intent.kind})
-                if batch is not None:
-                    batch.accepted(request, bound)
+                if observations is not None:
+                    observations.supersede()
                 if cancelled:
                     publish_cancelled_action(error, bound)
                 else:

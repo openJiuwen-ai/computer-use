@@ -119,10 +119,11 @@ receipt available. Request screenshots explicitly and use the UI to judge the ap
 
 ### Multiple actions and delayed results
 
-Use one synchronous script for known steps. You can bind controls in advance or call
-`app.element(21, window=win).click()` inside the block. Looking up a retained number
-in the same window can keep a read pending when the SDK already knows its membership.
-Name and path lookups, other windows and explicit reads first complete the pending observation.
+Run known steps in order in one synchronous tool script. You can bind controls in advance
+or use a previously delivered number such as `app.element(21, window=win).click()`.
+Inputs run immediately. The SDK automatically shares the final observation across compatible
+edits, keys and clicks. It refreshes window and receiver information as needed.
+
 This example assumes that editing the destination cannot change the express option and that
 the user wants express delivery and one submission. `first` is the observation that supplied the numbers.
 
@@ -130,13 +131,11 @@ the user wants express delivery and one submission. `first` is the observation t
 dest, express, save = (app.element(i, window=win) for i in (12, 17, 21))
 toggle = express.state_in(first).toggle
 if toggle in ("on", "off"):
-    with app.batch() as group:
-        dest.type_text("Lake", replace=True)
-        if toggle == "off":
-            express.click()
-        save.click()
-    result = group.last_result
-    print(result.status, result.observation_status)
+    dest.type_text("Lake", replace=True)
+    if toggle == "off":
+        express.click()
+    result = save.click()
+    print(result.status)
 else:
     print("Check the express option before editing")
 ```
@@ -146,14 +145,20 @@ contradictory field is `None`. A mixed checkbox has `toggle="mixed"`. Selecting 
 window or using a stale control cannot substitute another object's state. If an earlier step
 may affect the decision, use a fresh `express.read()` at that point.
 
-Each action runs immediately. Eligible text edits and single left clicks can share a final
-automatic observation. Reading `group.last_result` inside the block completes a pending read.
-A later error leaves earlier inputs in place. Menus, dialogs and decisions still require
-the relevant observations. Check the last result before reading again.
+Use `result.status` for the receipt. For a decision that depends on a change, inspect
+`result.observation` before the next write, or request a fresh `app.read(window=win, view="both")`.
+The explicit read also supplies a compatible pending observation. A read after inspecting
+a result still refreshes the UI. Check a transient menu or dialog while it is open.
 
-`app.type_text(text, window=win)` finishes any pending read before selecting the receiver.
-When typing targets that exact root window, a following independent edit or click on a bound element can provide the shared read.
-Typing without a window or into a child window still gets its own read.
+Accessing `observation`, `observation_status`, `observation_error`, `window_lifecycle` or `choices`
+resolves a pending observation once. Earlier steps superseded before inspection retain their
+receipts with `observation=None` and `observation_status="not_requested"`.
+An error before the next input preserves the preceding action. A cancellation starts no new read.
+
+The SDK completes pending observations before the script ends or its Computer closes.
+Key release and foreground restoration stay within the original action. Independent scripts
+have separate observation scopes. Standalone Python SDK calls complete their observations
+synchronously before returning.
 
 For a delayed status, compare the previous value with a unique new fact. A stable status
 element can wait for a case-sensitive literal with

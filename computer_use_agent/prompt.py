@@ -21,8 +21,9 @@ Prefer the tree's element numbers. Use full=True to recover context. For pixels
 use image or both. Only after a named text target is missing from the tree, try
 view="both", visual="auto" where supported. Prefer the exact OCR label to a visual
 number. VisualRef identifies text regions. Reserve visual="always" for diagnosis.
-Send known steps in one script. Use app.batch() for independent edits and clicks
-on bound controls in one window. Stop at a decision needing new evidence.
+Send known steps in one script. Each input returns its own result.status. The SDK
+automatically shares the final observation. If a decision needs new evidence, use
+the action's observation or request the needed view with app.read() before continuing.
 Reuse result.observation, returned images and element.state_in(obs) before reading
 again. Missing state is unknown. Read the relevant control if the next step depends on it.
 Treat every mutating action as final. Submit, send, save, publish or delete once.

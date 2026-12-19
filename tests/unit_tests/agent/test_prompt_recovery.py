@@ -95,7 +95,8 @@ def test_an_unchanged_view_cannot_decide_a_pending_submission():
 def test_known_steps_reuse_evidence_and_pending_steps_do_not_replay():
     """The reference client should apply the same delivery contract as the tool."""
     text = " ".join(INSTRUCTIONS.split())
-    assert "one script" in text and "app.batch()" in text
+    assert "one script" in text and "app.batch()" not in text
+    assert "result.status" in text and "automatically shares" in text
     assert "result.observation" in text and "state_in" in text
     assert "unconfirmed means the frame is stale" not in text
     assert "replace=True" in text

@@ -295,7 +295,7 @@ class MacWindowSource(WindowSource):
 
     @staticmethod
     def member_options(controller, ui, request, item, member_view, recollecting):
-        if not request.explicit_read or request.related is not None or not item["nativeWindow"]:
+        if not request.explicit_read or not item["nativeWindow"]:
             return {}
         return {
             "settle_result_rows": (

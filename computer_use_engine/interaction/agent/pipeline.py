@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, cast
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord, freeze
+from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope, retained_window_node
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
@@ -249,6 +250,7 @@ class AgentInterfacePipeline:
         allow_foreground: bool = False,
         *,
         related=None,
+        on_related=None,
         explicit_read: bool = False,
         explicit_window: bool = False,
     ) -> Observation:
@@ -261,11 +263,19 @@ class AgentInterfacePipeline:
             require_observation_session(self.controller.port, session or instance_state(ui).session, generation)
             (explicit_observation_completed if explicit_read else observation_completed)(observation)
 
+        def deliver_related(observation):
+            if isinstance(observation, Exception):
+                on_related(observation)
+                return
+            require_observation_session(self.controller.port, session or instance_state(ui).session, generation)
+            on_related(observation["state"])
+            observation_completed(observation)
+
         with expired_image_tree_scope(enabled=explicit_read and view == "both"):
             try:
                 return await self.read_pipeline.run(
                     ui, view, full, menu_path, allow_foreground=allow_foreground, related=related,
-                    on_observation=deliver,
+                    on_observation=deliver, on_related=deliver_related if on_related is not None else None,
                     explicit_read=explicit_read, explicit_window=explicit_window,
                 )
             except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
@@ -849,7 +859,8 @@ class AgentInterfacePipeline:
         # may turn this operation into input in another document.
         validate_session(self.controller, ui)
         intent = Intent({"type_text": "insert", "press_key": "key"}.get(method, method), parameters, global_input)
-        select_key_context = target is None and method == "press_key" and not global_input
+        implicit = target is None and not global_input
+        select_key_context = implicit and method == "press_key"
         if select_key_context:
             command_target = self._application_command_target(ui, parameters.get("key"))
             if command_target is not None:
@@ -859,6 +870,17 @@ class AgentInterfacePipeline:
         identity = WindowIdentity(target.root_window, target.surface, target.instance)
         bound_key = select_key_context and self._bound_window_key(ui, target, identity, parameters.get("key"))
         directory = None if bound_key else await refresh(self.controller, ui)
+        observations = current_observations(self.controller) if implicit else None
+        if observations is not None:
+            refreshed, live = await observations.refresh_receiver(ui, directory)
+            if refreshed:
+                # Re-evaluate the convenience receiver only. An Element never
+                # inherits a new window from the preceding action.
+                # pylint: disable-next=protected-access
+                target = self.keyboard_context(ui, require_observed=ui._anchor is None)
+                directory = live = instance_state(ui).directory
+            target = observations.modal_receiver(ui, target, live)
+            identity = WindowIdentity(target.root_window, target.surface, target.instance)
         if select_key_context and directory is not None:
             root = self._refreshed_key_root(ui, identity, directory)
             if root is not None:
@@ -997,6 +1019,9 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
     async def _dispatch(self, request: InterfaceRequest, control: Control, owner: UIHandle | None) -> AgentResult:
         api = self.interfaces
         if isinstance(request, ObserveUI):
+            observations = current_observations(api.controller)
+            if observations is not None and observations.pending is not None:
+                return await observations.read(owner, request, api.read)
             return await api.read(
                 owner, request.view, request.full, request.menu_path, request.allow_foreground,
                 explicit_read=True, explicit_window=request.window is not None,
