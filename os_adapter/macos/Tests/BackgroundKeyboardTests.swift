@@ -77,6 +77,92 @@ import XCTest
         XCTAssertTrue(gecko.processTextUnavailable, "marker-debug metadata does not identify a process-local Unicode interpreter")
     }
 
+    func testFocusedWebIncrementorAcceptsLayoutTextWithoutAUnicodeClient() throws {
+        let window = AXUIElementCreateApplication(901), area = AXUIElementCreateApplication(902)
+        let port = AXUIElementCreateApplication(903)
+        let state = NativeReceiverSnapshot(windowRoute: "yes", focus: port, ancestors: [], foreground: false,
+            window: window, surface: window, scopeRoute: "yes", rawFocus: port, rawFocusOwner: window,
+            rawLocalFocus: true, localReceiverWindowID: 17, localApplicationActive: true)
+        func field(_ key: String) -> AXRead<CFTypeRef> {
+            switch key {
+            case kAXRoleAttribute: return .value(kAXIncrementorRole as CFString)
+            case kAXEnabledAttribute: return .value(kCFBooleanTrue)
+            case kAXNumberOfCharactersAttribute: return .value(NSNumber(value: 0))
+            default: return .unsupported
+            }
+        }
+        let entry = NativeKeyboardTextEntry.read(
+            role: kAXIncrementorRole, enabled: field(kAXEnabledAttribute), field: field)
+        let layout = try XCTUnwrap(asciiLayout("8181"))
+        for addressed in [false, true] {
+            var unit = NativeKeyboardUnit(application: .current, window: window, element: addressed ? port : nil)
+            unit.originalAddressedElement = addressed
+            let proposal = try XCTUnwrap(unit.textProposal(
+                kind: .insert, text: "8181", state: state, textEditor: { _ in entry?.isPlainTextControl == true },
+                layoutField: { node, key in
+                    XCTAssertEqual(node, port)
+                    return field(key)
+                }, layoutPlan: { _ in layout }, read: { focused, _, _, _ in
+                    XCTAssertEqual(focused, port)
+                    return .init(interpreter: .init(kind: .localWeb, area: area, complete: true))
+                }))
+            XCTAssertNil(proposal.refusalReason)
+            XCTAssertEqual(proposal.qualifiedLocalEditor, port)
+            XCTAssertNotNil(proposal.layoutText)
+            XCTAssertNil(proposal.unicodeClient)
+        }
+    }
+
+    func testFocusedLayoutKeysRespectControlSemanticsWithoutRequiringAnAXSetter() {
+        func accepts(_ role: String, _ fields: [String: CFTypeRef] = [:]) -> Bool {
+            NativeKeyboardTextEntry.acceptsFocusedLayoutKeys { key in
+                if key == kAXRoleAttribute { return .value(role as CFString) }
+                return fields[key].map(AXRead.value) ?? .unsupported
+            }
+        }
+        XCTAssertTrue(accepts(kAXIncrementorRole))
+        XCTAssertTrue(accepts(kAXComboBoxRole))
+        XCTAssertTrue(accepts(kAXGroupRole, ["AXEditable": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXButtonRole))
+        XCTAssertFalse(accepts(kAXIncrementorRole, [kAXEnabledAttribute: kCFBooleanFalse]))
+        XCTAssertFalse(accepts(kAXComboBoxRole, ["AXEditable": kCFBooleanFalse]))
+        XCTAssertFalse(accepts(kAXIncrementorRole, ["AXReadOnly": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXIncrementorRole, ["AXProtectedContent": kCFBooleanTrue]))
+        XCTAssertFalse(accepts(kAXTextFieldRole, ["AXEditable": kCFBooleanTrue,
+            kAXSubroleAttribute: kAXSecureTextFieldSubrole as CFString]))
+    }
+
+    func testFocusedLayoutKeysCannotAuthorizeReplacementUnicodeOrAnotherReceiver() throws {
+        let window = AXUIElementCreateApplication(901), area = AXUIElementCreateApplication(902)
+        let editor = AXUIElementCreateApplication(903), other = AXUIElementCreateApplication(904)
+        var unit = NativeKeyboardUnit(application: .current, window: window, element: editor)
+        unit.originalAddressedElement = true
+        var state = NativeReceiverSnapshot(windowRoute: "yes", focus: editor, ancestors: [], foreground: false,
+            window: window, surface: window, scopeRoute: "yes", rawFocus: editor, rawFocusOwner: window)
+        func proposal(_ kind: NativeKeyboardIntent.Kind = .insert, text: String = "80") throws
+            -> NativeKeyboardDeliveryProposal
+        {
+            try XCTUnwrap(unit.textProposal(kind: kind, text: text, state: state, textEditor: { _ in false },
+                layoutField: { _, key in
+                    key == kAXRoleAttribute ? .value(kAXIncrementorRole as CFString) : .unsupported
+                }, backgroundEditingHost: { _, _, _, _ in
+                    XCTFail("Layout input cannot qualify a Unicode client")
+                    return true
+                },
+                layoutPlan: asciiLayout, read: { _, _, _, _ in
+                    .init(interpreter: .init(kind: .localWeb, area: area, complete: true))
+                }))
+        }
+        XCTAssertTrue(try proposal().permitsQualifiedLocalInsertion)
+        XCTAssertTrue(try proposal(.replace).processTextUnavailable)
+        XCTAssertTrue(try proposal(text: "8🙂").processTextUnavailable)
+        state.rawFocus = other
+        XCTAssertTrue(try proposal().processTextUnavailable)
+        state.rawFocus = editor
+        state.rawFocusOwner = other
+        XCTAssertTrue(try proposal().processTextUnavailable)
+    }
+
     func testPlainChromiumHostQualifiesOnlyForOrdinaryLiteralText() {
         let plain = NativeKeyboardTextEntry(role: kAXTextFieldRole, subrole: nil)
         func permits(_ field: NativeKeyboardTextEntry?, protected: Bool = false, electron: Bool = false) -> Bool {

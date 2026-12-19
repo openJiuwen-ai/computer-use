@@ -26,6 +26,14 @@
 - **同一进程的两个文稿。** [已开始的静默观察](../../os_adapter/macos/Sources/Control/NativeKeyboardWindowHandoff.swift)可以在一次准备刷新中等完最后 550 毫秒，仍共用原截止时间并预留派发时间。持续打字不会不断延长等待。此前有[用户按键进入另一文稿](macos-document-edit.md)的记录，持续输入时依赖换键窗的操作仍需避开实际冲突。
 - **弹出按钮的键窗归还。** 两文稿实测发现，直接发送鼠标按下可能留下错的键窗。[点击排序](../../computer_use_engine/interaction/write/routes/selection/passes/select_click_offer.py)仅在已有合格的定向指针和可借还文稿键窗的等价 AXPress 时，优先后者。准备失败前未派发主动作时仍可选择原指针。见[选择及回退测试](../../tests/regression/test_macos_menu_pick_click.py)。
 
+### 已聚焦的 Web 数字框与组合框
+
+旧版在尝试键盘布局前就要求普通文本编辑器资格。飞书网络设置的端口框以 `AXIncrementor` 报告焦点，缺少 `AXEditable`。同一个输入框可以逐键输入，但 `type_text("8181")` 在派发前即被拒绝。
+
+[键盘输入方案](../../os_adapter/macos/Sources/Control/NativeKeyboardUnit.swift)现在为已聚焦的本地 Web 数字框、组合框和明确报告可编辑的控件单独评估布局按键。当前布局必须能编码全部文字，仍由原有路径在每次按下前检查接收者。此项能力仅用于插入，不授予整段替换、写无障碍属性或使用 Unicode 输入客户端的资格。[回归测试](../../os_adapter/macos/Tests/BackgroundKeyboardTests.swift)覆盖窗口与元素入口、焦点变化、只读与受保护控件，以及布局只能编码前缀的情形。
+
+在 macOS 15.2 虚拟机中，飞书端口一次输入后读回 `8181`，删除末位再通过元素输入 `5` 后读回 `8185`。Chrome 本地表单的数字框、组合框、普通文本框分别收到 4、6、4 次输入事件，相邻字段未变。上述输入期间 Finder 保持前台。飞书弹窗的打开与关闭另计。
+
 ## 验证边界
 
 测试先重现缺项导致的拒绝，再检查改后行为。保留与正常输入相邻的反例，包括确切换窗、另一个输入接收者、键位冲突、用户新复制、取消和已发动作。截图测试核对 PNG 对象、变换、时钟和原始绑定，允许不可变外层增加复查记录。

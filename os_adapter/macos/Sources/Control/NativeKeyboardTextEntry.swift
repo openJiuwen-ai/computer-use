@@ -80,6 +80,20 @@ struct NativeKeyboardTextEntry: Equatable {
              enabled: AXAccess.read(element, kAXEnabledAttribute), field: { AXAccess.read(element, $0) })
     }
 
+    /// A focused Web number field or combo box can consume ordinary layout keys
+    /// without publishing AXEditable. This does not qualify it for AX writes,
+    /// range replacement, or a process-local Unicode input client.
+    static func acceptsFocusedLayoutKeys(_ field: (String) -> AXRead<CFTypeRef>) -> Bool {
+        let editable = field("AXEditable").value as? Bool
+        guard editable != false, field("AXReadOnly").value as? Bool != true,
+            field(kAXEnabledAttribute).value as? Bool != false,
+            field(kAXSubroleAttribute).value as? String != kAXSecureTextFieldSubrole,
+            field("AXProtectedContent").value as? Bool != true else { return false }
+        if editable == true { return true }
+        let role = field(kAXRoleAttribute).value as? String
+        return role == kAXIncrementorRole || role == kAXComboBoxRole
+    }
+
     func selection(_ field: (String) -> AXRead<CFTypeRef>) -> NativeTextSelection? {
         // Scalar containers can expose a display Value without owning any
         // text receiver. Require the actual text protocol on those objects.

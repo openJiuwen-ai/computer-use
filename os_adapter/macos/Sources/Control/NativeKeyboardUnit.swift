@@ -175,6 +175,7 @@ import ApplicationServices
         localScope: (@MainActor (AXUIElement, AXUIElement, AXUIElement) throws
             -> NativeKeyboardInterpreterEvidence.LocalScopeFacts?)? = nil,
         textEditor: @MainActor (AXUIElement) -> Bool = { NativeKeyboardTextEntry.read($0)?.isPlainTextControl == true },
+        layoutField: @MainActor (AXUIElement, String) -> AXRead<CFTypeRef> = AXAccess.read,
         backgroundEditingHost: @MainActor (AXUIElement, AXUIElement, pid_t, Bool) -> Bool =
             NativeKeyboardDeliveryProposal.isChromiumEditingHost,
         layoutPlan: @MainActor (String) -> Input.LayoutText? = { Input.LayoutText.plan($0) },
@@ -222,14 +223,24 @@ import ApplicationServices
                 && state.focus.map { CFEqual($0, editor) } == true && state.rawFocus.map { CFEqual($0, editor) } == true
                 && NativeKeyboardTextEntry.editingDocument(editor)
         }
+        func acceptsFocusedLayoutKeys(_ editor: AXUIElement) -> Bool {
+            guard kind == .insert, state.scopeRoute == "yes", !rawFocusIsSibling,
+                let area = interpreter.area, !CFEqual(area, editor),
+                state.focus.map({ CFEqual($0, editor) }) == true,
+                state.rawFocus.map({ CFEqual($0, editor) }) != false
+            else { return false }
+            return NativeKeyboardTextEntry.acceptsFocusedLayoutKeys { layoutField(editor, $0) }
+        }
         if interpreter.kind == .localWeb, interpreter.complete, let editor,
-            let keyboardWindow = state.window, CFEqual(keyboardWindow, window), let text,
-            provedTextEditor || textEditor(editor) || isFocusedEditingDocument(editor)
+            let keyboardWindow = state.window, CFEqual(keyboardWindow, window), let text
         {
-            // A targeted layout key is interpreted by the addressed window.
-            if let layout = layoutPlan(text) {
+            let textHost = provedTextEditor || textEditor(editor) || isFocusedEditingDocument(editor)
+            // Layout keys follow the focused receiver. Keep the stronger host
+            // requirements for paths that use a text client or replace a range.
+            if textHost || acceptsFocusedLayoutKeys(editor), let layout = layoutPlan(text) {
                 return .init(interpreter: interpreter, qualifiedLocalEditor: editor, layoutText: layout)
             }
+            guard textHost else { return .init(interpreter: interpreter) }
             // A live Gecko ChildView interprets the key through its own AppKit
             // input context. Its field's AXSelectedTextRange is the document's
             // current selection cropped to that editor. Dispatch checks the
