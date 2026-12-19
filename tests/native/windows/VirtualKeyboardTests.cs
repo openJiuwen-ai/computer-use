@@ -54,7 +54,7 @@ namespace ComputerUse.Windows
         void InterruptKey(CancellationTokenSource cancel, string cut)
         {
             var intent = Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Tab"));
-            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var op = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
             var pending = Inspect(op).Single();
             Check(Execute(op, pending, true)["errorCode"] == null && !request.Dispatched);
             var key = Inspect(op).Single();
@@ -98,8 +98,7 @@ namespace ComputerUse.Windows
             fail = loseReply;
             target["node"] = "child";
             request.MinimumInput = true;
-            var op = new NativeWriteOperation(target, Wire.Obj("kind", "focus", "parameters", Wire.Obj()),
-                                             virtualInput: true) { DispatchEvidence = true };
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "focus", "parameters", Wire.Obj())) { DispatchEvidence = true };
             var offer = Wire.Object(Inspect(op).Single());
             Check(Equals(offer["mechanismFamily"], "localFocus"));
             var result = Execute(op, offer, true);
@@ -115,7 +114,7 @@ namespace ComputerUse.Windows
             focusOnly = true;
             target["node"] = "editor";
             var intent = Wire.Obj("kind", "focus", "parameters", Wire.Obj());
-            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var op = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
             var offer = Wire.Object(Inspect(op).Single());
             Check(Wire.Array(offer["preparationOptions"]).SequenceEqual(new object[] { "background" }));
             Check(!Wire.Array(offer["pending"]).Contains("enabled"));
@@ -137,7 +136,7 @@ namespace ComputerUse.Windows
         void ColdSelection()
         {
             var intent = Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+Home"));
-            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var op = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
             var pending = Inspect(op).Single();
             Check(Equals(Execute(op, pending, true)["dispatch"], "notDispatched"));
             Check(restores == 1 && events.Count == 0);
@@ -152,7 +151,7 @@ namespace ComputerUse.Windows
         {
             bool current = true;
             var intent = Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Tab"));
-            var op = new NativeWriteOperation(target, intent, virtualInput: true, sameOwner: () => current);
+            var op = new NativeWriteOperation(target, intent, sameOwner: () => current) { DispatchEvidence = true };
             var step = Inspect(op).Single();
             if (afterPreparation)
             {
@@ -170,7 +169,7 @@ namespace ComputerUse.Windows
         void LateDeadline()
         {
             var intent = Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+a"));
-            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var op = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
             var unit = Wire.Object(Inspect(op).Single());
             Check(Equals(unit["mechanismFamily"], "documentCommand"));
             var result = Execute(op, unit, false);
@@ -196,8 +195,7 @@ namespace ComputerUse.Windows
         void Exercise(bool loseReply)
         {
             var intent = Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Tab"));
-            Check(Inspect(new NativeWriteOperation(target, intent)).Length == 0 && probes == 0);
-            var op = new NativeWriteOperation(target, intent, virtualInput: true);
+            var op = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
             var first = Wire.Object(Inspect(op).Single());
             Check(restores == 0 && events.Count == 0 && !request.Effect && probes == 1);
             Check(Equals(first["mechanismFamily"], "virtualRuntime") && Equals(first["readiness"], "no") &&
@@ -208,7 +206,7 @@ namespace ComputerUse.Windows
             var setup = Execute(op, first, true);
             Check(restores == 1 && request.Effect && !request.Dispatched && events.Count == 0 &&
                   Equals(setup["dispatch"], "notDispatched") &&
-                  Equals(setup["retryReason"], mismatch ? "preparationUnavailable" : null));
+                  Equals(setup["retryReason"], fail || mismatch ? "preparationUnavailable" : null));
             var effect = Wire.Object(Wire.Array(Wire.Object(setup["impact"])["effects"]).Single());
             Check(Equals(effect["state"], fail ? "possible" : "invoked"));
             if (fail || mismatch)
@@ -226,7 +224,7 @@ namespace ComputerUse.Windows
             var sent = Execute(op, ready, false);
             Check(events.SequenceEqual(new uint[] { 256, 257 }) && Equals(sent["dispatch"], "dispatched"));
             // A ready native provider suppresses the optional probe.
-            var ordinary = new NativeWriteOperation(target, intent, virtualInput: true);
+            var ordinary = new NativeWriteOperation(target, intent);
             var original = Wire.Object(Inspect(ordinary).Single());
             Check(probes == 1 && !original.ContainsKey("mechanismFamily"));
             stale = true;

@@ -169,6 +169,14 @@ class AttemptView:
         object.__setattr__(self, "failed_steps", MappingProxyType(dict(self.failed_steps)))
 
 
+@dataclass
+class Inspections:
+    """Scopes already queried in this operation, including failed queries."""
+
+    original: bool = False
+    selected: bool = False
+
+
 @dataclass(frozen=True)
 class ResolutionInput:
     """Fixed operation plus the history and evidence for one resolution attempt.
@@ -183,6 +191,7 @@ class ResolutionInput:
     history: AttemptView
     memory: ResolutionMemory
     minimum: bool = False
+    inspections: Inspections = field(default_factory=Inspections)
 
 
 @dataclass(frozen=True)

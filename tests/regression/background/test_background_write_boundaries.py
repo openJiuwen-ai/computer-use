@@ -150,7 +150,7 @@ def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_mi
         execute=AsyncMock(return_value=StepResult(editor, Dispatch.DISPATCHED, "sent once")),
     )
     if platform == "windows":
-        native.capabilities.update({"nativeDirectedFallbackV1", "nativeDispatchEvidenceV1"})
+        native.supports_address_inspection = True
     native.calls = CallLifecycle(native)
 
     async def write():

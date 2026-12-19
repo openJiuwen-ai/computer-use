@@ -50,7 +50,7 @@ namespace ComputerUse.Windows
             foreach (var mode in new[] { "success", "unconfirmed", "removed", "reader", "occupied", "replaced", "changedAfterReader", "busy", "changed", "loss", "timeout", "cancelled", "cleanup", "empty", "closed", "publish", "startup", "dispose", "menu", "withdrawn" })
                 new WindowPasteTests { mode = mode }.Exercise();
             foreach (var scenario in new[] { "paste", "reuse", "unreadable", "noProbe", "redirect", "lost", "interrupted",
-                                             "up", "legacy", "readerDenied", "preTimeout", "postTimeout" })
+                                             "up", "unbound", "readerDenied", "preTimeout", "postTimeout" })
                 new WindowPasteTests { mode = scenario }.DocumentPaste();
         }
 
@@ -74,9 +74,9 @@ namespace ComputerUse.Windows
         void DocumentPaste()
         {
             document = true;
-            var target = Wire.Obj("node", "edit", "surface", "window", "capture", null);
+            var target = Wire.Obj("node", "edit", "surface", mode == "unbound" ? null : "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "paste", "parameters",
-                Wire.Obj("text", "one\ntwo")), virtualInput: mode != "legacy");
+                Wire.Obj("text", "one\ntwo")));
             var result = Wire.Obj("dispatch", "notDispatched");
             var contract = new NativeInputContract { WindowKeyboard = this, Unit = "clipboard_paste", Text = true };
             try
@@ -92,7 +92,7 @@ namespace ComputerUse.Windows
                       mode != "postTimeout" && mode != "readerDenied");
                 Check(error.Code == (mode == "interrupted" || mode == "up" ? "execution_unknown" : "input_unavailable"));
             }
-            if (mode == "legacy") { Check(events.Count == 0 && !op.Dispatched); return; }
+            if (mode == "unbound") { Check(events.Count == 0 && !op.Dispatched); return; }
             bool sent = mode != "redirect" && mode != "lost";
             Check(events.First() == "begin" && events.Last() == "finish");
             Check(op.Dispatched == sent && events.Count(e => e == "down") == (sent ? 1 : 0));

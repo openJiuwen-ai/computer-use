@@ -239,7 +239,7 @@ namespace ComputerUse.Windows
 
             if (method == "begin")
             {
-                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers,virtualInput,dispatchEvidence");
+                Wire.Keys(p, "mode,target,intent", "clickContract,intentEvidence,actionIntentOffers,dispatchEvidence");
                 string mode = Wire.Str(p, "mode");
                 var intent = Wire.Object(p["intent"]);
                 var target = NativeBinding.Resolve(p["target"], session, allowGlobal: true, allowInstallation: launch != null);
@@ -264,14 +264,6 @@ namespace ComputerUse.Windows
                 if (actionIntentOffers && (Wire.Str(p, "actionIntentOffers") != "v1" || !writable || installation ||
                     global || !(kind == "openMenu" || kind == "click" && clickVersion == "v3")))
                     throw new Failure("invalid_request", "action offers require an addressed menu or v3 click");
-                bool virtualInput = p.ContainsKey("virtualInput");
-                bool virtualKeyboard = virtualInput && NativeWriteOperation.KeyboardIntent(kind);
-                if (virtualInput && (Wire.Str(p, "virtualInput") != "v1" || !writable || installation || global ||
-                    target["surface"] == null || writer == null ||
-                    !virtualKeyboard && !NativeDragRequest.IsHeld(kind) &&
-                        !new[] { "click", "scroll", "drag", "paste", "openMenu", "focus" }.Contains(kind) ||
-                    !writer.Capabilities.Contains(virtualKeyboard ? "nativeVirtualInputV1" : "nativeDirectedInputV1")))
-                    throw new Failure("invalid_request", "virtual input requires an addressed window operation");
                 bool intentEvidence = p.ContainsKey("intentEvidence");
                 if (intentEvidence && (Wire.Str(p, "intentEvidence") != "v1" || !writable || installation || global ||
                     target["node"] == null || !new[] { "insert", "replace", "paste", "openMenu" }.Contains(kind)))
@@ -300,7 +292,6 @@ namespace ComputerUse.Windows
                 if (operation != null)
                     throw new Failure("busy", "another native operation is active");
                 r.Check();
-                // The keyboard capability negotiates text/key planning only.
                 // Observe ownership across every directed write, including
                 // the gap between point inspection and the first DOWN.
                 var sameOwner = writable && !global && !installation && observeOwner != null
@@ -320,7 +311,7 @@ namespace ComputerUse.Windows
                 deadline = r.Deadline;
                 highStep = 0;
                 write = writable ? new NativeWriteOperation(target, intent, clickV1, clickVersion == "v3",
-                                                            intentEvidence, actionIntentOffers, virtualInput, sameOwner) : null;
+                                                            intentEvidence, actionIntentOffers, sameOwner) : null;
                 if (write != null && !installation && displayPointer != null)
                 {
                     string displayOperation = operation;
@@ -336,8 +327,6 @@ namespace ComputerUse.Windows
                     write.DispatchEvidence = true;
                     begun["dispatchEvidence"] = "v1";
                 }
-                if (virtualInput)
-                    begun["virtualInput"] = "v1";
                 if (intentEvidence)
                     begun["intentEvidence"] = "v1";
                 if (actionIntentOffers)
@@ -436,7 +425,7 @@ namespace ComputerUse.Windows
                 r.Check();
                 object result = installation ? launch.Execute(write, target, command, r)
                                              : writer.Execute(write, command, r, operation, step);
-                if (write.DispatchEvidence && write.InputRevoked)
+                if (write.InputRevoked)
                 {
                     var record = Wire.Object(result);
                     if (!record.ContainsKey("impact") || record["impact"] == null)

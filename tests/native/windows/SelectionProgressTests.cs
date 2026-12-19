@@ -37,13 +37,13 @@ namespace ComputerUse.Windows
                 foreach (bool wrapped in new[] { false, true })
                 foreach (string code in new[] { "input_unavailable", "stale_target", "cancelled" })
                 {
-                    var op = new NativeWriteOperation(target, intent, virtualInput: true) { DispatchEvidence = negotiated };
+                    var op = new NativeWriteOperation(target, intent) { DispatchEvidence = negotiated };
                     op.Bind(target, new string[0]);
                     op.AppInsertPin.CaptureAppInsertRecipient(this);
                     var result = Wire.Obj("retryReason", null);
                     var error = new Failure(code, "selection editor not available");
                     BuildObjectFailurePass.Run(wrapped ? new NativeAppInsertRecipientFailure(error) : error, op, result);
-                    if (Equals(result["retryReason"], "routeUnavailable") != (negotiated && code == "input_unavailable") ||
+                    if (Equals(result["retryReason"], "routeUnavailable") != (code == "input_unavailable") ||
                         op.AppInsertPin.AppInsertRecipient != this || op.Dispatched)
                         throw new Exception("An optional selection failure blocked independently addressed typing");
                 }
@@ -65,7 +65,7 @@ namespace ComputerUse.Windows
                 var request = new Request(CancellationToken.None, 2000);
                 var target = Wire.Obj("node", "edit", "surface", "original");
                 var intent = Wire.Obj("kind", "replace", "parameters", Wire.Obj("text", "one"));
-                var operation = new NativeWriteOperation(target, intent, virtualInput: true) { DispatchEvidence = true };
+                var operation = new NativeWriteOperation(target, intent) { DispatchEvidence = true };
                 var result = Wire.Obj("dispatch", "notDispatched", "cleanup", "complete", "retryReason", null);
                 var offer = new NativeSelectionInsertOffer(this, Read(request));
                 try { NativeSelectionInsertPipeline.Run(offer, "one", operation, request, result); }
@@ -83,8 +83,8 @@ namespace ComputerUse.Windows
         {
             var request = new Request(CancellationToken.None, 2000);
             var intent = Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "safe"));
-            var operation = new NativeWriteOperation(Wire.Obj("node", "edit"), intent, virtualInput: true,
-                                                     sameOwner: () => false);
+            var operation = new NativeWriteOperation(Wire.Obj("node", "edit", "surface", "window"),
+                intent, sameOwner: () => false) { DispatchEvidence = true };
             var result = Wire.Obj("dispatch", "notDispatched", "cleanup", "complete", "retryReason", null);
             try
             {
@@ -105,7 +105,8 @@ namespace ComputerUse.Windows
             var request = new Request(CancellationToken.None, 2000);
             const string value = "X\U0001F600";
             var intent = Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", value));
-            var operation = new NativeWriteOperation(Wire.Obj("node", "edit"), intent, virtualInput: enabled);
+            var operation = new NativeWriteOperation(Wire.Obj("node", "edit", "surface", "window"), intent)
+                { DispatchEvidence = enabled };
             var offer = new NativeSelectionInsertOffer(this, Read(request));
             var result = Wire.Obj("dispatch", "notDispatched", "cleanup", "complete");
             try { NativeSelectionInsertPipeline.Run(offer, value, operation, request, result); }

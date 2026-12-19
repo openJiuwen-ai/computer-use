@@ -25,27 +25,24 @@ def requires_global_input(command: UnitCommand) -> bool:
 
 def background_routes_only(request: SelectionRequest) -> bool:
     """Keep desktop input and foreground preparation out of directed object calls."""
-    if request.facts.platform == "macos":
-        return True
-    if not request.facts.independent_routes and request.facts.platform != "windows":
-        return False
+    # App and Element share the non-global input boundary. Explicit
+    # desktop captures still use the host's global-input permission.
     target = request.facts.binding
-    # Legacy desktop captures can still enter through the object selector.
-    return not (request.intent.global_input and isinstance(target, Binding) and target.is_desktop)
+    desktop = request.intent.global_input and isinstance(target, Binding) and target.is_desktop
+    return request.facts.platform in ("macos", "windows") and not desktop
 
 
 def global_input_denied(command: UnitCommand, request: SelectionRequest) -> bool:
     policy = request.policy
-    # A raw unit without a scoped delivery declaration can be global.
-    # Object commands qualify separately.
     directed = background_routes_only(request)
-    if directed and (request.facts.independent_routes or request.facts.platform == "windows"):
-        legacy_input = (
-            request.intent.kind in ("insert", "replace", "key", "paste", "scroll", "drag")
-            and command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")
-        )
-        if legacy_input and command.primitive.global_input == Knowledge.UNKNOWN:
-            return True
+    # macOS qualifies legacy raw events at dispatch. A Windows object
+    # operation needs the delivery scope declared before entering the unit.
+    raw = (
+        command.primitive.unit in ("key_sequence", "clipboard_paste", "pointer_sequence")
+        and command.primitive.click is None and request.intent.kind != "click"
+    )
+    if directed and raw and request.facts.platform == "windows":
+        return command.primitive.global_input != Knowledge.NO
     return requires_global_input(command) and (directed or policy is None or not policy.allow_global_input)
 
 

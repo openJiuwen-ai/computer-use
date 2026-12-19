@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.write.model import ResolutionFrame
+from computer_use.interaction.write.model import AttemptView, ResolutionFrame, ResolutionInput, ResolutionMemory
 from computer_use.interaction.write.resolution.passes.ensure_facts import create as ensure_facts
 from computer_use.interaction.write.routes.policy import Attempts, choose, has_independent_text_route, route_key
 from computer_use.native.contracts import Binding, Channel, ClickOffer, Facts, Intent, Knowledge, Primitive
@@ -136,7 +136,8 @@ def test_scoped_observation_rechecks_missing_evidence_within_original_lease(init
     )
     budget = iter([500, 330])
     spec = SimpleNamespace(intent=Intent("click", {}), target=facts.binding)
-    request = SimpleNamespace(bound=SimpleNamespace(spec=spec, operation="op", remaining=lambda: next(budget)))
+    bound = SimpleNamespace(spec=spec, operation="op", remaining=lambda: next(budget))
+    request = ResolutionInput(bound, AttemptView(), ResolutionMemory())
     frame = ResolutionFrame(request, {"within": ("parent",)})
     if expected is None:
         result = asyncio.run(ensure_facts(native=native)(frame, None))
@@ -363,7 +364,8 @@ def test_replace_with_a_ready_value_requires_local_evidence_to_prefer_keyboard(t
     intent, attempts, policy = Intent("replace", {"text": "whole field"}), Attempts(), HostPolicy()
     native = SimpleNamespace(inspect=AsyncMock(return_value=facts), policy=policy)
     spec = SimpleNamespace(intent=intent, target=facts.binding)
-    request = SimpleNamespace(bound=SimpleNamespace(spec=spec, operation="op", remaining=lambda: 500), history=attempts)
+    bound = SimpleNamespace(spec=spec, operation="op", remaining=lambda: 500)
+    request = ResolutionInput(bound, AttemptView(), ResolutionMemory())
     frame = asyncio.run(create(native=native)(ResolutionFrame(request, {}), None))
     native.inspect.assert_awaited_once()
     choice = choose(frame.facts, intent, policy, attempts, needs_editing_evidence=frame.needs_editing_evidence)
@@ -382,7 +384,7 @@ def test_windows_button_keeps_equivalent_patterns_in_provider_order(equivalence)
         for method in ("LegacyIAccessible.DoDefaultAction", "Invoke.Invoke")
     )
     facts = replace(facts, platform="windows", native_role="ControlType.Button", action_intent_offers=True,
-                    independent_routes=True, primitives=actions)
+                    primitives=actions)
     history, policy, intent = Attempts(), HostPolicy(), Intent("click", {})
     choice = choose(facts, intent, policy, history)
     assert choice.primitive == actions[0]
@@ -405,7 +407,7 @@ def test_windows_click_keeps_legacy_physical_requirements_local_to_the_offer(mod
         pointer, click=ClickOffer("windows.pointer", "pointer", "desktop_pointer", "ready",
                                   preference_profile="physicalRequired"),
     )
-    facts = replace(facts, platform="windows", native_role="ControlType.Button", independent_routes=True,
+    facts = replace(facts, platform="windows", native_role="ControlType.Button",
                     action_intent_offers=modern, primitives=(action, pointer))
     intent = Intent("click", {})
     for allowed in (False, True):

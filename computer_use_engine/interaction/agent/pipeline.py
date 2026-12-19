@@ -920,15 +920,8 @@ class AgentInterfacePipeline:
         Returns:
             Execution outcome reported by the session's write branch.
         """
-        # A Windows Pane or Custom peer can own an editable value or
-        # dedicated editor HWND. Keep the exact node for full replacement.
-        # The container hint must never turn replacement into forwarding.
-        if snapshot.get("container") and intent == "replace" and getattr(
-            self.controller.transport, "platform", None
-        ) != "windows":
-            raise local_failure(
-                "full replacement requires a concrete input control, not a container",
-            )
+        # The container hint selects forwarding only. Full replacement
+        # always asks the original node for its own editing contracts.
         forward = (
             snapshot.get("container")
             and intent in ("insert", "paste", "key", "focus")

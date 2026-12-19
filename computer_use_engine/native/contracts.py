@@ -626,8 +626,6 @@ class Facts:
 
     unavailable_reason: str | None = None
     action_intent_offers: bool = False
-    # A bound, directed endpoint is independent of optional provider evidence.
-    independent_routes: bool = False
     address_issue: str | None = None
     selection_issue: str | None = None
 

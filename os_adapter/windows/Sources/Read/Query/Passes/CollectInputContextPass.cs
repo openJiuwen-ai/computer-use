@@ -19,7 +19,18 @@ namespace ComputerUse.Windows
             // Spend the implicit reserve once. After a confirmed zero the
             // Gate may ask for independent object methods with time left.
             // Explicit address inspections always keep the hard deadline.
-            if (r.MinimumInput) write.UsedAddressReserve = true;
+            var previous = write.ReservedAddressResult;
+            write.ReservedAddressResult = null;
+            if (r.MinimumInput)
+            {
+                write.UsedAddressReserve = true;
+                if (previous != null && !write.InputTerminated && write.Selected != null &&
+                    NativeWriteOperation.Same(write.Selected, scope.Target) && write.Within.SequenceEqual(within))
+                {
+                    r.Check();
+                    return previous;
+                }
+            }
             if (write.UsedAddressReserve || !write.CanInspectAddress || scope.Target["surface"] == null)
                 return inspectInput(write, scope.Target, within, r);
 
@@ -29,7 +40,9 @@ namespace ComputerUse.Windows
             if (hard - start <= write.ProbeReserve)
             {
                 write.UsedAddressReserve = r.MinimumInput = true;
-                return inspectInput(write, scope.Target, within, r);
+                var result = inspectInput(write, scope.Target, within, r);
+                write.ReservedAddressResult = result;
+                return result;
             }
             try
             {

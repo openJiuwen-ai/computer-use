@@ -62,7 +62,7 @@ def action_impact(state: WriteRunState, policy: HostPolicy) -> Record:
                 else {key: value.value for key, value in asdict(potential).items()},
                 foreground_requested=command.foreground,
                 preparation_only=command.prepare and not (
-                    state.independent_routes and command.intent.kind == "focus"
+                    command.intent.kind == "focus"
                     and (primitive.mechanism_family is not None or receipt is None
                          or receipt.dispatch != Dispatch.NOT_DISPATCHED)
                 ),

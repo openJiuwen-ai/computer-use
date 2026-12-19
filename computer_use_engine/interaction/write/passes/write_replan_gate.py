@@ -31,10 +31,7 @@ def create(*, state: WriteRunState) -> Callable[[AttemptOutcome | PlanningGap, C
         if isinstance(outcome, PlanningGap):
             if outcome.inspect_address and not progress.requested_input_possible:
                 return Continue(outcome.bound, WriteDecision("reinspect", action="inspectAddress"))
-            action = "missingMechanism" if outcome.review.remaining else (
-                "addressUnavailable" if outcome.review.blocked else "exhausted"
-            )
-            return Done(None, WriteDecision("stop", action=action, error=outcome.error))
+            return Done(None, WriteDecision("stop", error=outcome.error))
         decision = classify_write_progress(outcome, progress)
         record_click_decision(control, outcome, decision, progress, len(state.steps))
         if decision.kind in ("complete", "stop"):

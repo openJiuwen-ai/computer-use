@@ -520,7 +520,9 @@ def text_editor(matrix):
             from PIL import Image
 
             width, height = Image.open(io.BytesIO(image)).size
-            point = app.point((width * 61 // 100, height * 52 // 100))
+            # The optional chat panel occupies the right-hand side of a new profile.
+            # Aim inside the document and verify the actual file after typing.
+            point = app.point((width * 35 // 100, height * 52 // 100))
             matrix.call("edit", lambda: app.click(at=point))
         matrix.call("type", lambda: app.type_text("test搜索"), lambda: expect("test搜索"))
         matrix.call("return", lambda: app.press_key("Return"), lambda: expect("test搜索\n"))

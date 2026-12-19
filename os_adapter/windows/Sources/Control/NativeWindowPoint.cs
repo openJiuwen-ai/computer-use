@@ -73,7 +73,7 @@ namespace ComputerUse.Windows
             catch (InputAddressUnavailable conflict)
             {
                 r.Check();
-                if (!r.MinimumInput || !op.DispatchEvidence || op.InputTerminated) throw;
+                if (!r.MinimumInput || op.InputTerminated) throw;
                 var unavailable = Context(target, within, new object[0], "no");
                 unavailable["addressIssue"] = conflict.Issue;
                 unavailable["unavailableReason"] = conflict.Message;

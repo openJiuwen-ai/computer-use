@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.interaction.write.routes.policy import refuse
 from computer_use.interaction.write.routes.selection.admission import directed_contract
+from computer_use.interaction.write.routes.selection.impact import global_input_denied
 from computer_use.interaction.write.routes.selection.model import CandidateSet, SelectionRequest
-from computer_use.native.contracts import Binding, Channel, Knowledge
+from computer_use.native.contracts import Binding, Channel, Knowledge, UnitCommand
 from computer_use.native.semantics import action_for_intent
 from computer_use.protocol.execution import unit_contracts
 
@@ -33,6 +34,11 @@ def _legacy_physical_click_required(primitive: Primitive) -> bool:
         and primitive.click.admission in ("ready", "preparationRequired")
         and primitive.click.preference_profile == "physicalRequired"
     )
+
+
+def _same_action(facts: Facts, matches: list[Primitive]) -> bool:
+    """A name alone is ambiguous unless all methods address the same bound object."""
+    return len({p.action for p in matches}) == 1 and all(directed_contract(facts, p) for p in matches)
 
 
 def _certified_click(request: SelectionRequest, primitive: Primitive, equivalence: str) -> bool:
@@ -71,7 +77,11 @@ def enumerate_intent_units(request: SelectionRequest) -> CandidateSet:
     """Collect native units whose declared intent set includes the requested operation."""
     facts, intent = request.facts, request.intent
     candidates = []
+    needs_address = bool(facts.blocked_by) or Knowledge.UNKNOWN in (facts.identity, facts.within_scope)
     for primitive in facts.primitives:
+        # An independently checked address qualifies only that offer.
+        if needs_address and not directed_contract(facts, primitive):
+            continue
         if intent.kind not in unit_contracts[primitive.unit][1]:
             continue
         if primitive.unit == "native_action" and intent.kind != "action":
@@ -92,9 +102,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
         if not exact and intent.action_key is not None:
             refuse("input_unavailable", facts, f"Action {intent.action_key!r} is no longer offered on this element.")
         matches = exact or [p for p in candidates if p.action_description == name]
-        if len(matches) > 1 and not (
-            facts.independent_routes and len({p.action for p in matches}) == 1
-        ):
+        if len(matches) > 1 and not _same_action(facts, matches):
             refuse("ambiguous_target", facts, "More than one native action matches this name.")
         if not matches:
             names = sorted({p.action for p in candidates if p.action is not None})
@@ -132,7 +140,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
         # its live viewport and rechecks it before every page.
         binding = facts.binding
         window_scroll = (
-            intent.kind == "scroll" and not intent.global_input and facts.independent_routes
+            intent.kind == "scroll" and not intent.global_input
             and isinstance(binding, Binding) and binding.surface is not None and binding.capture is not None
             and binding.node is None
         )
@@ -152,9 +160,7 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
                 matches = [p for p in actions if p.satisfies_intent == "openMenu"]
             else:
                 matches = [p for p in facts.primitives if _certified_click(request, p, "elementClick")]
-                fallbacks = [p for p in actions if _certified_click(request, p, "fallbackOnly")]
-                if len(fallbacks) == 1 or facts.independent_routes:
-                    candidates.extend(fallbacks)
+                candidates.extend(p for p in actions if _certified_click(request, p, "fallbackOnly"))
         else:
             matches = [p for p in actions if _certified_click(request, p, "elementClick")]
             if not matches:
@@ -163,19 +169,12 @@ def resolve_action_semantics(value: CandidateSet) -> CandidateSet:
                     intent.kind, has_submenu=facts.has_submenu,
                 )
                 matches = [p for p in actions if p.action == name]
-        if facts.action_intent_offers and intent.kind == "click":
-            # Each candidate independently proved this exact gesture on the bound object.
+        # Certified equivalents and multiple implementations of one named
+        # action do not create ambiguity about the requested operation.
+        if facts.action_intent_offers or len(matches) <= 1 or _same_action(facts, matches):
             candidates.extend(matches)
-            return CandidateSet(request, tuple(candidates))
-        if facts.independent_routes:
-            # Certified equivalent offers or the same native method on
-            # the same binding can differ in availability or delivery.
-            return CandidateSet(request, (*candidates, *matches))
-        if len(matches) > 1 and not candidates:
-            refuse("ambiguous_target", facts, "More than one native primitive declares the selected action.")
-        # Duplicate action contracts do not invalidate an independent delivery for the same intent.
-        if len(matches) == 1:
-            candidates.extend(matches)
+        elif not candidates:
+            refuse("ambiguous_target", facts, "More than one native action declares the selected intent.")
     return CandidateSet(request, tuple(candidates))
 
 
@@ -192,10 +191,14 @@ def apply_platform_preferences(value: CandidateSet) -> CandidateSet:
             candidates = [p for p in candidates if p.channel == Channel.POINTER]
         elif intent.kind in ("insert", "replace", "paste", "key"):
             candidates = [p for p in candidates if p.unit in ("key_sequence", "clipboard_paste", "prepare_receiver")]
-    legacy_clicks = not request.facts.independent_routes and not request.facts.action_intent_offers
+    legacy_clicks = not request.facts.action_intent_offers
     if (
         legacy_clicks and _element_intent(request, "click")
-        and any(_legacy_physical_click_required(p) for p in candidates)
+        and any(
+            _legacy_physical_click_required(p)
+            and (intent.global_input or not global_input_denied(UnitCommand(p, request.facts.binding, intent), request))
+            for p in candidates
+        )
     ):
         candidates = [p for p in candidates if p.channel == Channel.POINTER]
     if intent.kind == "paste":
@@ -228,6 +231,8 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
     # choose() still requires editing evidence before permitting keyboard input.
     order = {Channel.OBJECT: 0, Channel.EDITOR: 2, Channel.KEYBOARD: 3, Channel.POINTER: 4}
 
+    declared_order = any(p.mechanism_family or p.satisfies_intent for p in candidates)
+
     def priority(primitive: Primitive) -> tuple[int, int, int, str]:
         channel_order = order.get(primitive.channel)
         if channel_order is None:
@@ -246,8 +251,7 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
                 1 if primitive.unit == "native_selection" else 0,
                 1 if offer.delivery == "desktop_pointer" else 0,
                 # Equivalent native methods on this binding retain the driver's order.
-                "" if (request.facts.independent_routes and request.facts.action_intent_offers
-                       and primitive.unit == "native_action") else offer.route_family,
+                "" if request.facts.action_intent_offers and primitive.unit == "native_action" else offer.route_family,
             )
         ready_text_keys = (
             intent.kind in ("insert", "replace")
@@ -261,7 +265,7 @@ def order_supported_candidates(value: CandidateSet) -> CandidateSet:
             0,
             # A mechanism identifies failures across refreshes. Lexical
             # ordering would override the receiver's declared preference.
-            "" if request.facts.independent_routes or primitive.mechanism_family is not None else primitive.id,
+            "" if declared_order else primitive.id,
         )
 
     # Click admission carries the reason even when a native route is unavailable.

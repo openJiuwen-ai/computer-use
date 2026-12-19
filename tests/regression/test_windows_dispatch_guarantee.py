@@ -150,7 +150,7 @@ async def test_explicit_focus_does_not_leave_its_attempted_background_receiver_o
 
     class FocusPort(RecordingPort):
         platform = "windows"
-        capabilities = frozenset({"nativeDirectedFallbackV1", "nativeDispatchEvidenceV1"})
+        supports_address_inspection = True
 
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             return facts
@@ -188,10 +188,13 @@ def test_only_addressed_mechanism_with_unknown_provider_support(intent, unit, ch
     assert command.primitive == route and not command.prepare and not command.foreground
 
 
-@pytest.mark.parametrize("platform", ["linux", "macos"])
-def test_support_contract_of_other_platforms_is_unchanged(platform):
-    with pytest.raises(ComputerUseError):
-        choose(observed(replace(LOCAL, supported=Knowledge.UNKNOWN), platform=platform), KEY, HostPolicy(), Attempts())
+@pytest.mark.parametrize("platform", ["windows", "linux", "macos"])
+def test_addressed_offers_use_the_same_support_contract(platform):
+    local = replace(LOCAL, supported=Knowledge.UNKNOWN)
+    assert choose(observed(local, platform=platform), KEY, HostPolicy(), Attempts()).primitive == local
+    for unavailable in (replace(local, supported=Knowledge.NO), replace(local, global_input=Knowledge.UNKNOWN)):
+        with pytest.raises(ComputerUseError):
+            choose(observed(unavailable, platform=platform), KEY, HostPolicy(), Attempts())
 
 
 @pytest.mark.anyio
@@ -400,7 +403,7 @@ async def test_empty_offer_records_an_unimplemented_route_without_an_input_attem
 
 class AddressPort(RecordingPort):
     platform = "windows"
-    capabilities = frozenset({"nativeDirectedFallbackV1"})
+    supports_address_inspection = True
 
     def __init__(self, first, *, available=True):
         super().__init__([], [StepResult(APP, Dispatch.DISPATCHED, "posted")])
@@ -429,8 +432,6 @@ async def test_failed_captured_action_reaches_the_point_without_repeating_the_pr
     )
 
     class Capture(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             assert target == point
             self.queries.append(minimum)
@@ -464,8 +465,6 @@ async def test_zero_text_after_local_activation_preserves_original_address_fallb
     direct = replace(LOCAL, id="original", mechanism_family="windowMessages")
 
     class Editor(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             assert target == APP
             self.queries.append(minimum)
@@ -491,8 +490,6 @@ async def test_zero_text_after_local_activation_preserves_original_address_fallb
 ])
 async def test_failed_minimum_submission_reopens_independent_object_on_same_lease(intent, direct, alternative):
     class Recovering(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             assert target == TARGET
             self.queries.append((operation, minimum))
@@ -525,8 +522,6 @@ async def test_failed_minimum_submission_reopens_independent_object_on_same_leas
 @pytest.mark.parametrize("independent", [False, True])
 async def test_shared_editor_explains_only_absent_selection_address_and_never_hides_an_offer(independent):
     class Host(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             routes = [replace(LOCAL, unit="native_text_edit", channel=Channel.OBJECT)] if independent else []
             facts = observed(*routes, platform="windows", binding=target)
@@ -555,8 +550,6 @@ async def test_shared_editor_explains_only_absent_selection_address_and_never_hi
 ])
 async def test_original_address_has_a_specific_failure_only_after_the_independent_check(issue, intent):
     class ConflictPort(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             self.queries.append(minimum)
             facts = observed(platform="windows", binding=target, unavailable_reason="Original address unavailable")
@@ -590,7 +583,7 @@ async def test_original_address_has_a_specific_failure_only_after_the_independen
     ("paste", {"text": "x"}, APP, ("clipboard_paste",)),
 ])
 def test_original_delivery_obligations_exist_even_without_provider_declarations(kind, options, target, expected):
-    from computer_use.interaction.write.dispatch import deliveries
+    from computer_use.interaction.write.delivery import deliveries
 
     assert deliveries(Intent(kind, options), target) == expected
     assert not deliveries(Intent(kind, options, global_input=True), target)
@@ -600,8 +593,6 @@ def test_original_delivery_obligations_exist_even_without_provider_declarations(
 @pytest.mark.parametrize("blocked", ["windowMessages", "pasteKey", "independentPaste"])
 async def test_exhausted_driver_does_not_report_an_undeclared_mechanism(blocked):
     class Single(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             self.queries.append(minimum)
             route = replace(LOCAL, id=str(len(self.queries)), unit="clipboard_paste", mechanism_family=blocked)
@@ -627,8 +618,6 @@ async def test_exhausted_driver_does_not_report_an_undeclared_mechanism(blocked)
 @pytest.mark.parametrize("origin", ["resolution", "execution"])
 async def test_local_permission_denial_keeps_an_independent_authorized_route(origin):
     class Restricted(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             self.queries.append(minimum)
             if origin == "resolution" and not minimum:
@@ -660,8 +649,6 @@ async def test_local_permission_denial_keeps_an_independent_authorized_route(ori
 @pytest.mark.parametrize("preparation", [(), ("localActivation",)])
 async def test_exhausted_editor_route_still_leaves_a_direct_address(reason, preparation):
     class OnlyWindow(AddressPort):
-        capabilities = AddressPort.capabilities | {"nativeDispatchEvidenceV1"}
-
         async def inspect(self, operation, target, timeout_ms, *, minimum=False, within=()):
             self.queries.append(minimum)
             unit = replace(LOCAL, mechanism_family="windowMessages") if minimum else LOCAL
@@ -679,11 +666,12 @@ async def test_exhausted_editor_route_still_leaves_a_direct_address(reason, prep
 
 
 @pytest.mark.anyio
-async def test_zero_dispatch_precondition_refresh_is_local_to_a_real_mechanism():
+@pytest.mark.parametrize("first", [None, "documentCommand"])
+async def test_zero_dispatch_precondition_refresh_is_local_to_a_real_mechanism(first):
     def offers(serial):
         return observed(
             *(replace(LOCAL, id=f"{serial}-{family}", mechanism_family=family)
-              for family in ("documentCommand", "virtualRuntime", "windowMessages")),
+              for family in (first, "virtualRuntime", "windowMessages")),
             platform="windows", binding=APP,
         )
 
@@ -698,7 +686,7 @@ async def test_zero_dispatch_precondition_refresh_is_local_to_a_real_mechanism()
     port = RecordingPort([offers(i) for i in range(5)], [unstable] * 4 + [StepResult(APP, Dispatch.DISPATCHED, "sent")])
     await Engine(port).execute(KEY, APP)
     assert [c.primitive.mechanism_family for c in port.commands] == [
-        "documentCommand", "documentCommand", "virtualRuntime", "virtualRuntime", "windowMessages",
+        first, first, "virtualRuntime", "virtualRuntime", "windowMessages",
     ]
     assert all(c.target == APP for c in port.commands)
 
@@ -757,7 +745,6 @@ async def test_windows_menu_expansion_implementations_do_not_consume_one_another
 @pytest.mark.anyio
 async def test_modal_blocks_provider_but_retains_the_requested_app_address():
     port = AddressPort("blocked_by_modal")
-    port.capabilities = {"nativeDirectedFallbackV1", "nativeDispatchEvidenceV1"}
     await Engine(port).execute(KEY, APP)
     assert [c.target for c in port.commands] == [APP]
 
@@ -818,4 +805,70 @@ async def test_no_unbounded_fallback_or_crossing_terminal_obstacle(first):
     port = AddressPort(first, available=False)
     with pytest.raises(ComputerUseError):
         await Engine(port).execute(KEY, APP)
-    assert not port.commands and len(port.queries) == (1 if first else 2)
+    assert not port.commands and len(port.queries) == (1 if first in ("stale_target", "deadline_exceeded") else 2)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("platform", ["windows", "macos", "linux"])
+async def test_addressed_candidates_keep_driver_order_and_recover_clean_zero_without_optional_extensions(platform):
+    first, second = (replace(LOCAL, id=name, mechanism_family=name) for name in ("zeta", "alpha"))
+    initial = observed(first, second, platform=platform, binding=APP)
+    refreshed = replace(initial, primitives=(replace(first, id="changed"), second))
+    port = RecordingPort([initial, refreshed], [
+        StepResult(APP, Dispatch.NOT_DISPATCHED, "no receiver", error_code="input_unavailable"),
+        StepResult(APP, Dispatch.DISPATCHED, "sent"),
+    ])
+    await Engine(port).execute(KEY, APP)
+    assert [c.primitive for c in port.commands] == [first, second]
+    assert port.finished == ["operation"]
+
+
+@pytest.mark.anyio
+async def test_original_address_check_is_independent_of_detailed_receipts():
+    port = AddressPort("blocked_by_modal")
+    await Engine(port).execute(KEY, APP)
+    assert [c.target for c in port.commands] == [APP]
+    assert port.queries == [("operation", False, ()), ("operation", True, ())]
+
+
+@pytest.mark.parametrize("boundary", [{"blocked_by": ("modal",)}, {"identity": Knowledge.UNKNOWN}])
+def test_one_addressed_contract_does_not_unblock_an_unrelated_offer(boundary):
+    legacy = replace(KEYS, id="a", global_input=Knowledge.NO)
+    directed = replace(LOCAL, id="z")
+    assert choose(observed(legacy, directed, **boundary), KEY, None, Attempts()).primitive == directed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("selected", [False, True])
+async def test_ordinary_port_queries_original_binding_only_after_a_selected_scope_fails(monkeypatch, selected):
+    from computer_use.interaction.write.resolution.passes import resolve_scroll
+    from computer_use.native.contracts import ScrollActuator
+
+    actuator = ScrollActuator("page", "viewport", "bar") if selected else None
+    query = SimpleNamespace(resolve=AsyncMock(return_value=actuator), basis=())
+    monkeypatch.setattr(resolve_scroll, "ScrollQuery", lambda *_: query)
+    wheel = replace(LOCAL, unit="pointer_sequence", channel=Channel.POINTER)
+    scopes = []
+
+    class OrdinaryPort(RecordingPort):
+        capabilities = ("nativeScroll",)
+
+        async def inspect(self, operation, target, timeout_ms, *, actuator=None, basis=(), within=()):
+            assert target == TARGET and operation == "operation" and not within
+            scopes.append(actuator)
+            if len(scopes) == 1:
+                raise ComputerUseError({
+                    "code": "observation_incomplete", "effect": "none", "target": "page", "detail": "Provider unavailable."
+                })
+            return observed(wheel)
+
+    port = OrdinaryPort([], [StepResult(TARGET, Dispatch.DISPATCHED, "wheel")])
+    scroll = Intent("scroll", {"direction": "down", "pages": 1})
+    if not selected:
+        with pytest.raises(ComputerUseError, match="Provider unavailable"):
+            await Engine(port).execute(scroll, TARGET)
+        assert scopes == [None] and not port.commands
+        return
+    assert (await Engine(port).execute(scroll, TARGET))["status"] == "dispatched"
+    assert scopes == [actuator, None] and len(port.commands) == 1
+    assert port.commands[0].target == TARGET and port.commands[0].actuator is None

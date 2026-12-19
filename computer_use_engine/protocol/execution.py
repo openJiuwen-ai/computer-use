@@ -309,8 +309,6 @@ unit_contracts = {
 }
 
 held_drag_intents = ("drag_begin", "drag_move", "drag_end")
-virtual_keyboard_intents = ("key", "insert", "replace")
-directed_input_intents = ("click", "scroll", "drag", *held_drag_intents, "paste", "openMenu", "focus")
 _intent = obj(dict(
     kind=enum("read", "reopen", *intent_kinds, *held_drag_intents),
     parameters=unknown(), globalInput=boolean().optional(),
@@ -323,7 +321,6 @@ _begin = obj(
         clickContract=enum("v1", "v2", "v3").optional(),
         intentEvidence=enum("v1").optional(),
         actionIntentOffers=enum("v1").optional(),
-        virtualInput=enum("v1").optional(),
         dispatchEvidence=enum("v1").optional(),
         activityScope=identity.optional(),
     )
@@ -386,10 +383,6 @@ def decode_begin(value):
             raise ValueError("protocol: an App held drag requires an exact window binding")
     if "dispatchEvidence" in result and mode != "write":
         raise ValueError("protocol: dispatch evidence requires a write operation")
-    if "virtualInput" in result:
-        addressed = mode == "write" and result["target"].get("surface") is not None
-        if not addressed or intent["kind"] not in (*virtual_keyboard_intents, *directed_input_intents):
-            raise ValueError("protocol: virtual input requires an addressed window operation")
     if "intentEvidence" in result:
         if (
             mode != "write"
@@ -781,7 +774,6 @@ _schemas = {
             clickContract=enum("v1", "v2", "v3").optional(),
             intentEvidence=enum("v1").optional(),
             actionIntentOffers=enum("v1").optional(),
-            virtualInput=enum("v1").optional(),
             dispatchEvidence=enum("v1").optional(),
             appChangeBaseline=app_change.nullable().optional(),
             windowVisibilityPrepared=boolean().optional(),

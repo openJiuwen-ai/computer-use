@@ -25,6 +25,7 @@ namespace ComputerUse.Windows
                             : accepted != 0 || failure.Code == "stale_target" ? "recipientChanged"
                             : "unavailable";
             if (reason == "userTakeover") op.InputRevoked = true;
+            if (!op.DispatchEvidence) return;
             result["inputProgress"] = Wire.Obj(
                 "unit", unit, "planned", planned, "acceptedAtLeast", accepted, "confirmedAtLeast", 0,
                 "moreMayHaveRun", pending, "stopReason", reason, "held", held ? new[] { "key" } : new string[0]);

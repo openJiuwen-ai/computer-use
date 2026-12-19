@@ -95,10 +95,10 @@ namespace ComputerUse.Windows
             var onlyAddress = new WindowKeyboardTests { failedInvoke = true, WindowOnly = true };
             var keyOp = new NativeWriteOperation(fixedWindow,
                 Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+n")),
-                intentEvidence: true, virtualInput: true) { DispatchEvidence = true };
+                intentEvidence: true) { DispatchEvidence = true };
             var minimum = new Request(CancellationToken.None, 1000) { MinimumInput = true };
             var shared = Wire.Obj("node", "field", "surface", "original", "capture", null);
-            var sharedOperation = new NativeWriteOperation(shared, keyOp.Intent, intentEvidence: true, virtualInput: true)
+            var sharedOperation = new NativeWriteOperation(shared, keyOp.Intent, intentEvidence: true)
                 { DispatchEvidence = true };
             var sharedFacts = Wire.Object(NativeWindowKeyboard.Inspect(new WindowKeyboardTests { MissingEditor = true },
                 sharedOperation, shared, new string[0], minimum));
@@ -110,13 +110,15 @@ namespace ComputerUse.Windows
                   Equals(Wire.Object(Wire.Array(lastFacts["primitives"]).Single())["mechanismFamily"], "windowMessages"));
             NativeWindowKeyboard.Execute(keyOp, lastContract, minimum, Wire.Obj(), new List<string>());
             onlyAddress.Expect(0x100, 0x101);
+            foreach (bool details in new[] { true, false })
             foreach (bool frame in new[] { true, false })
             foreach (bool edit in new[] { true, false })
             {
                 var recipient = new WindowKeyboardTests { WindowOnly = frame, EditPaste = edit };
                 var pasteOp = new NativeWriteOperation(fixedWindow,
-                    Wire.Obj("kind", "paste", "parameters", Wire.Obj("text", "sample")), virtualInput: true)
-                    { DispatchEvidence = true };
+                    Wire.Obj("kind", "paste", "parameters", Wire.Obj("text", "sample")))
+                    { DispatchEvidence = details };
+                Check(pasteOp.DirectedInput && !pasteOp.VirtualKeyboard);
                 var facts = Wire.Object(NativeWindowKeyboard.Inspect(recipient, pasteOp, fixedWindow,
                     new string[0], new Request(CancellationToken.None, 2000)));
                 var methods = Wire.Array(facts["primitives"]).Select(Wire.Object)
@@ -465,8 +467,7 @@ namespace ComputerUse.Windows
             var scope = Wire.Obj("node", "edit", "surface", "window", "capture", null);
             var root = new Dictionary<string, object>(scope);
             root["node"] = null;
-            var op = new NativeWriteOperation(root, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+a")),
-                                              virtualInput: true);
+            var op = new NativeWriteOperation(root, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "ctrl+a")));
             var request = new Request(CancellationToken.None, 5000, true);
             var current = new Current();
             var owner = new NativeExecution(null, currentReceiver: current);
@@ -493,7 +494,7 @@ namespace ComputerUse.Windows
 
             // The exact HWND and a current UIA observation can corroborate
             // the same peer. Incidental changes in evidence are not movement.
-            var addressed = new NativeWriteOperation(root, op.Intent, virtualInput: true) { DispatchEvidence = true };
+            var addressed = new NativeWriteOperation(root, op.Intent) { DispatchEvidence = true };
             current.Source = "nativeWindow";
             owner.InspectCurrentReceiver(addressed, scope, request);
             Check(!addressed.ExactEditor);
@@ -509,7 +510,7 @@ namespace ComputerUse.Windows
         {
             internal string Source = "nativeEditor", Node;
             internal ulong? Document;
-            public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool local, bool addressed)
+            public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool addressed)
             { return new NativeCurrentReceiverEvidence("confirmed", Node ?? (string)scope["node"],
                                                        source: Source, editorDocument: Document); }
         }
@@ -532,7 +533,7 @@ namespace ComputerUse.Windows
             var scope = Wire.Obj("node", "edit", "surface", "window", "capture", null);
             var intent = Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "U"));
             var request = new Request(CancellationToken.None, 5000, true);
-            var op = new NativeWriteOperation(scope, intent, virtualInput: true);
+            var op = new NativeWriteOperation(scope, intent);
             Action<NativeWriteOperation> inspect = operation => {
                 operation.Bind(scope, new string[0]);
                 operation.Contracts.Clear();
@@ -545,11 +546,11 @@ namespace ComputerUse.Windows
             try { inspect(op); throw new Exception("a renewed offer adopted a different document"); }
             catch (Failure error) { Check(error.Code == "stale_target"); }
             Check(op.Contracts.Count == 0 && !request.Effect);
-            var fresh = new NativeWriteOperation(scope, intent, virtualInput: true);
+            var fresh = new NativeWriteOperation(scope, intent);
             inspect(fresh);
             Check(fresh.Contracts.Count == 1);
 
-            var resolved = new NativeWriteOperation(scope, intent, virtualInput: true);
+            var resolved = new NativeWriteOperation(scope, intent);
             var current = new Current { Document = 0x100000011UL };
             var evidence = resolved.Receiver(current, scope, request);
             Check(Wire.Object(evidence.WireValue()).Keys.OrderBy(x => x).SequenceEqual(
@@ -564,7 +565,7 @@ namespace ComputerUse.Windows
             current.Document = 0x200000011UL;
             try { resolved.Receiver(current, scope, request); Check(false); }
             catch (Failure error) { Check(error.Code == "stale_target"); }
-            var adjacent = new NativeWriteOperation(scope, intent, virtualInput: true);
+            var adjacent = new NativeWriteOperation(scope, intent);
             adjacent.Receiver(current, scope, request);
             inspect(adjacent);
             Check(adjacent.Contracts.Count == 1 && !request.Effect);
@@ -616,7 +617,7 @@ namespace ComputerUse.Windows
                 var parameters = kind == "insert" ? Wire.Obj("text", "UV") : Wire.Obj("key", "shift+Left");
                 var intent = Wire.Obj("kind", kind, "parameters", parameters);
                 var probe = new WindowKeyboardTests { selectionCommands = true, changeDocumentAfter = Int32.MaxValue };
-                var op = new NativeWriteOperation(target, intent, virtualInput: true);
+                var op = new NativeWriteOperation(target, intent);
                 var facts = Wire.Object(NativeWindowKeyboard.Inspect(probe, op, target, new string[0], request));
                 Check(Wire.Array(facts["primitives"]).Length == 1 && !request.Effect);
                 NativeWindowKeyboard.Execute(op, op.Contracts.Values.Single(), request, Wire.Obj(), new List<string>());
@@ -834,8 +835,7 @@ namespace ComputerUse.Windows
             cold.Dispatch("key", "F2", true);
             cold.Expect(0x100, 0x101);
             var target = Wire.Obj("node", null, "surface", "window", "capture", null);
-            var op = new NativeWriteOperation(target, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Return")),
-                                              virtualInput: true);
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "Return")));
             var offer = new KeyboardOffer {
                 WindowShortcut = cold,
                 Restore = (r, trace) => {
@@ -892,8 +892,9 @@ namespace ComputerUse.Windows
             reserved = null;
             var target = Wire.Obj("node", app ? null : "edit", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters",
-                Wire.Obj(kind == "key" ? "key" : "text", value)), intentEvidence: true, virtualInput: true,
-                sameOwner: () => !changedOwner && (revokeAfter < 0 || messages.Count < revokeAfter));
+                Wire.Obj(kind == "key" ? "key" : "text", value)), intentEvidence: true,
+                sameOwner: () => !changedOwner && (revokeAfter < 0 || messages.Count < revokeAfter))
+                { DispatchEvidence = true };
             var request = new Request(cancel == null ? CancellationToken.None : cancel.Token, 5000, true);
             var facts = Wire.Object(NativeWindowKeyboard.Inspect(this, op, target, new string[0], request));
             inspected = true;
@@ -969,12 +970,12 @@ namespace ComputerUse.Windows
         }
         public void RequireFullSelection(Request r)
         { if (!fullSelection) throw new Failure("input_unavailable", "the range was not selected"); }
-        public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
+        public NativeWindowKey Shortcut(EditorChord key, Request r)
         {
             if (missingEditorCommand) throw new InputProbeUnavailable();
             if (synchronousNavigation && key.Navigation)
                 return new NativeWindowKey { Code = key.Code, Modifiers = key.Modifiers, Characters = "" };
-            if (selectionCommands && virtualInput)
+            if (selectionCommands)
                 return ScintillaInput.Resolve(key, m => m == 2570 ? 1u : 0u);
             if (!key.Control || key.Shift) return null;
             const ushort modifier = 17;

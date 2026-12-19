@@ -178,7 +178,7 @@ namespace ComputerUse.Windows
             if (NativeWindowKeyboard.Handles(inputKind))
                 return NativeWindowKeyboard.Inspect(provider as INativeWindowKeyboardProvider, operation, target, within, r);
             bool directed = operation.DirectedInput && inputKind == "focus" && target["node"] != null;
-            var focus = directed && operation.DispatchEvidence ? provider as INativeAddressedFocus : null;
+            var focus = directed ? provider as INativeAddressedFocus : null;
             var state = directed
                 ? (r.MinimumInput && focus != null ? null :
                     NativePointerProperty.Optional(() => provider.Read(target, within, r), r)) ?? new NativeKeyboardState()
@@ -409,8 +409,7 @@ namespace ComputerUse.Windows
                         try
                         {
                             var local = contract.WindowKeyboard as INativeWindowKeyboardPreparation;
-                            if (local != null && operation.DispatchEvidence &&
-                                NativeWriteOperation.Same(operation.Original, target))
+                            if (local != null && NativeWriteOperation.Same(operation.Original, target))
                                 contract.WindowKeyboard = local.PrepareReceiver((string)operation.Intent["kind"],
                                                                                 contract.AppMessageLoopKey, r, trace);
                             if (contract.Unit == "clipboard_paste")
@@ -482,9 +481,6 @@ namespace ComputerUse.Windows
             }
             catch (Exception error)
             {
-                if (!operation.DispatchEvidence && operation.AppInsertPin != null &&
-                    operation.AppInsertPin.AppInsertRecipient != null)
-                    error = NativeAppInsertRecipientFailure.Preserve(error);
                 var desktopCleanup = error as NativeDesktopCleanupFailure;
                 if (desktopCleanup != null)
                     operation.RetireWorker(desktopCleanup.Reason);

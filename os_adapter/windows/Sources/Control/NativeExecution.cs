@@ -15,13 +15,13 @@ namespace ComputerUse.Windows
                                                         "nativeActionIntents",   "nativeWindowScope",
                                                         "nativeTextReplacement", "desktopCoordination",
                                                         "nativeClickPipelineV1", "nativeClickPipelineV3", "nativeIntentEvidenceV1",
-                                                        "nativeActionIntentOffersV1", "nativeDirectedInputV1",
+                                                        "nativeActionIntentOffersV1",
                                                         "nativeDirectedFallbackV1", "nativeWindowCloseBinding",
                                                         "nativeDispatchEvidenceV1" };
         internal string[] Capabilities
         {
             get {
-                return ObjectCapabilities.Concat(keyboard == null ? new string[0] : new[] { "nativeKeyboardIntents", "nativeVirtualInputV1" })
+                return ObjectCapabilities.Concat(keyboard == null ? new string[0] : new[] { "nativeKeyboardIntents" })
                     .Concat(keyboard != null && keyboard.SupportsText ? new[] { "nativeTextInput" } : new string[0])
                     .Concat(pointer == null ? new string[0] : new[] { "nativePointer" })
                     .Concat(pointer != null && pointer.SupportsElements ? new[] { "nativeElementPointer" }
@@ -247,7 +247,7 @@ namespace ComputerUse.Windows
                     // Both selection providers ran. An element whose HWND
                     // comes from an ancestor has no standalone Edit address.
                     // This evidence never alters the offered keyboard routes.
-                    if (offer == null && inheritedWindow && operation.DispatchEvidence)
+                    if (offer == null && inheritedWindow)
                         keyboardFacts["selectionIssue"] = "ancestorWindow";
                     if (offer != null)
                     {
@@ -336,9 +336,9 @@ namespace ComputerUse.Windows
                         state = updated;
                     }
                 }
-                primaryAction = NativeClickAction.Ordinary(state, operation.DispatchEvidence, out secondary);
+                primaryAction = NativeClickAction.Ordinary(state, operation.ActionIntentOffers, out secondary);
             }
-            string alternate = operation.DispatchEvidence && primaryAction == NativeClickAction.LegacyDefault
+            string alternate = operation.ActionIntentOffers && primaryAction == NativeClickAction.LegacyDefault
                 ? NativeClickAction.ButtonPattern(state) : null;
             var primitives = new List<object>();
             string kind = (string)operation.Intent["kind"];
@@ -398,7 +398,7 @@ namespace ComputerUse.Windows
             else if (operation.ActionIntentOffers && kind == "openMenu")
             {
                 var actions = NativeClickAction.MenuActions(state);
-                if (actions.Length == 0 && operation.DispatchEvidence &&
+                if (actions.Length == 0 &&
                     state.Role == "ControlType.MenuItem" && state.Expanded == true)
                     declare("native_action", NativeClickAction.OpenSubmenu, true);
                 foreach (var action in actions) declare("native_action", action, true);
@@ -466,7 +466,7 @@ namespace ComputerUse.Windows
                 result["input"] = pointerFacts["input"];
             }
 
-            if (operation.DispatchEvidence && r.MinimumInput && kind == "click" &&
+            if (r.MinimumInput && kind == "click" &&
                 state.NoMenuSurface && primitives.Count == 0 && pointerUnavailable != null)
             {
                 result["addressIssue"] = "noMenuSurface";
@@ -527,6 +527,8 @@ namespace ComputerUse.Windows
         internal object Execute(NativeWriteOperation operation, Dictionary<string, object> command, Request r,
                                 string operationId = null, long? step = null)
         {
+            // Even preparation and a zero-dispatch refusal invalidate the previous observation.
+            operation.ReservedAddressResult = null;
             var target = Wire.Object(command["target"]);
             string kind = (string)command["kind"];
             if (NativeBinding.IsGlobal(operation.Original) || NativeBinding.IsGlobal(target) || kind == "global_input")
@@ -577,7 +579,7 @@ namespace ComputerUse.Windows
                         // A drag resolves the press point immediately before
                         // acquiring the input owner. A different control at
                         // that point is a zero on this route, not a lost reply.
-                        if (!operation.DispatchEvidence || !operation.RouteUnavailable(conflict, conflict.Code)) throw;
+                        if (!operation.RouteUnavailable(conflict, conflict.Code)) throw;
                         r.Check();
                         operation.CheckOwnership();
                         return Wire.Obj("target", target, "dispatch", "notDispatched", "detail", conflict.Message,

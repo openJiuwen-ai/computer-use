@@ -67,18 +67,10 @@ def refuse_unavailable_route(options: RouteOptions) -> NoReturn:
             facts,
             facts.unavailable_reason,
         )
-    matches_binding = (
-        True
-        if (
-            facts.independent_routes
-            and intent.kind == "scroll"
-            and isinstance(facts.binding, Binding)
-            and facts.binding.node is not None
-            and not any(p.unit == "native_scroll" and p.supported == Knowledge.YES for p in facts.primitives)
-        )
-        else False
-    )
-    if matches_binding:
+    element = isinstance(facts.binding, Binding) and facts.binding.node is not None
+    if intent.kind == "scroll" and element and not any(
+        p.unit == "native_scroll" and p.supported == Knowledge.YES for p in facts.primitives
+    ):
         refuse(
             "input_unavailable",
             facts,

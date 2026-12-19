@@ -513,7 +513,7 @@ namespace ComputerUse.Windows
                 Check(writer.Capabilities.Contains("nativeAppHeldDragV1"), "qualified endpoint capability missing");
                 var target = Target(session);
                 var drag = new NativeWriteOperation(target, Wire.Obj("kind", "drag", "parameters",
-                    Wire.Obj("fromX", 5, "fromY", 7, "toX", 130, "toY", 10)), virtualInput: true);
+                    Wire.Obj("fromX", 5, "fromY", 7, "toX", 130, "toY", 10)));
                 foreach (bool minimum in new[] { true, false })
                 {
                     var request = R();

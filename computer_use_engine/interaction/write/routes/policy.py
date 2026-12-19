@@ -47,12 +47,13 @@ ReceiverPair = tuple[SelectedActuator | None, SelectedReceiver | None]
 
 def preparation_pair_available(command: UnitCommand, history: RouteHistory, facts: Facts | None = None) -> bool:
     """Bound legacy preparation without charging an independently addressed endpoint."""
-    if facts is not None and facts.independent_routes and not command.intent.global_input:
+    if facts is not None and not command.intent.global_input:
         from computer_use.interaction.write.routes.selection.admission import directed_contract
 
         # History already bounds preparation of this exact address and mode.
         # Keep the original binding, native lease and total request deadline.
-        if directed_contract(facts, command.primitive) and command.target == facts.binding:
+        endpoint = command.target, command.actuator, command.receiver
+        if endpoint == (facts.binding, facts.actuator, facts.receiver) and directed_contract(facts, command.primitive):
             return True
     pair = command.actuator, command.receiver
     return pair in history.preparation_pairs or len(history.preparation_pairs) < 2
@@ -233,7 +234,7 @@ def has_direct_keyboard_route(facts: Facts, intent: Intent, policy: HostPolicy, 
     # an independent tree walk here used to lose the only callable route.
     primitives = tuple(
         p for p in _candidates(facts, intent, policy)
-        if (directed_contract(facts, p) if edit else p.unit == unit)
+        if (directed_contract(facts, p) and p.keyboard_editing in (None, intent.kind) if edit else p.unit == unit)
     )
     return any(
         not command.foreground and (

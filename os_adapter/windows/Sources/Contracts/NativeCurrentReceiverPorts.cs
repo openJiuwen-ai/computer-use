@@ -36,7 +36,7 @@ namespace ComputerUse.Windows
 
     internal interface INativeCurrentReceiverProvider
     {
-        NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool local, bool addressed);
+        NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request request, bool addressed);
     }
 
     // The discovery algorithm cannot enumerate siblings or descendants. Native

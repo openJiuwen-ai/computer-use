@@ -426,15 +426,14 @@ namespace ComputerUse.Windows
         {
             var field = new ValueControl { Inherited = true };
             var target = Wire.Obj("node", "child", "surface", "window", "capture", null);
-            var op = new NativeWriteOperation(target, Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "x")),
-                virtualInput: true) { DispatchEvidence = evidence };
+            var op = new NativeWriteOperation(target, Wire.Obj("kind", "insert", "parameters", Wire.Obj("text", "x"))) { DispatchEvidence = evidence };
             var keyboard = new Keyboard();
             var execution = new NativeExecution(field, new NativeKeyboard(keyboard, keyboard));
             var facts = Wire.Object(execution.Inspect(op, target, new string[0], new Request(CancellationToken.None, 5000)));
             object issue;
-            Require((facts.TryGetValue("selectionIssue", out issue) && Equals(issue, "ancestorWindow")) == evidence
+            Require((facts.TryGetValue("selectionIssue", out issue) && Equals(issue, "ancestorWindow"))
                     && !Wire.Array(facts["primitives"]).Any() && field.Setters == 0,
-                    "An inherited HWND must explain only the standalone Edit protocol when negotiated");
+                    "An inherited HWND must explain only the standalone Edit protocol regardless of receipt detail");
         }
 
         static void CheckPasteEvidence()
@@ -452,7 +451,7 @@ namespace ComputerUse.Windows
         }
 
         static void CheckPrimaryClick(string role, string[] actions, string expected, string equivalence,
-                                      bool obstructed = false)
+                                      bool obstructed = false, string alternate = null)
         {
             var control = new Popup { Role = role, Actions = actions };
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
@@ -465,7 +464,11 @@ namespace ComputerUse.Windows
                 Require(primitives.Any(p => (string)Wire.Object(p["click"])["delivery"] == "surface_pointer"),
                         "Covering the root must leave its independently addressable client available");
             var offers = primitives.Where(p => (string)p["unit"] == "native_action").ToArray();
-            Require(offers.Length == (expected == null ? 0 : 1), "Only the action for this click may be offered");
+            Require(offers.Length == (expected == null ? 0 : alternate == null ? 1 : 2),
+                    "Only equivalent actions for this click may be offered");
+            if (alternate != null)
+                Require(Wire.Str(Wire.Object(offers[1]["action"]), "name") == alternate,
+                        "The independent pattern should not require detailed dispatch evidence");
             if (expected != null)
                 Require(!offers[0].ContainsKey("preparationOptions") &&
                         (string)Wire.Object(offers[0]["action"])["name"] == expected &&
@@ -621,7 +624,7 @@ namespace ComputerUse.Windows
             var execution = new NativeExecution(button);
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj()),
-                                              true, true, actionIntentOffers: true, virtualInput: true);
+                                              true, true, actionIntentOffers: true);
             var request = new Request(CancellationToken.None, 5000);
             var facts = Wire.Object(execution.Inspect(op, target, new string[0], request));
             Require(button.Returns == 0, "menu was closed during inspection");
@@ -637,8 +640,7 @@ namespace ComputerUse.Windows
             var popup = new Popup { Role = "ControlType.MenuItem", Actions = new[] { action }, NativeMenu = true };
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters", Wire.Obj()),
-                                              kind == "click", kind == "click", actionIntentOffers: true,
-                                              virtualInput: negotiated);
+                                              kind == "click", kind == "click", actionIntentOffers: negotiated);
             Require(op.Keyboard == null, "Menu negotiation must not start a virtual text or keyboard session");
             var facts = Wire.Object(new NativeExecution(popup).Inspect(op, target, new string[0],
                                     new Request(CancellationToken.None, 5000)));
@@ -673,7 +675,7 @@ namespace ComputerUse.Windows
                                      Actions = new[] { "ExpandCollapse.Expand" } };
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var op = new NativeWriteOperation(target, Wire.Obj("kind", "openMenu", "parameters", Wire.Obj()),
-                                              actionIntentOffers: true, virtualInput: true);
+                                              actionIntentOffers: true);
             var facts = Wire.Object(new NativeExecution(popup).Inspect(op, target, new string[0], r));
             var unit = Wire.Object(Wire.Array(facts["primitives"]).Single());
             Require(Equals(unit["readiness"], "yes") && Equals(unit["satisfiesIntent"], "openMenu") &&
@@ -895,7 +897,7 @@ namespace ComputerUse.Windows
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var parameters = kind == "scroll" ? Wire.Obj("direction", "down", "pages", 1) : Wire.Obj();
             var operation = new NativeWriteOperation(target, Wire.Obj("kind", kind, "parameters", parameters),
-                kind == "click", kind == "click", actionIntentOffers: true, virtualInput: true) { DispatchEvidence = true };
+                kind == "click", kind == "click", actionIntentOffers: true) { DispatchEvidence = true };
             var request = new Request(CancellationToken.None, 5000) { MinimumInput = true };
             var facts = Wire.Object(execution.Inspect(operation, target, new string[0], request));
             var offers = Wire.Array(facts["primitives"]);
@@ -915,7 +917,7 @@ namespace ComputerUse.Windows
             var execution = new NativeExecution(menu, pointer: new NativePointer(new PointerProbe()));
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var operation = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj()),
-                true, true, actionIntentOffers: true, virtualInput: true) { DispatchEvidence = true };
+                true, true, actionIntentOffers: true) { DispatchEvidence = true };
             var request = new Request(CancellationToken.None, 5000) { MinimumInput = true };
             var facts = Wire.Object(execution.Inspect(operation, target, new string[0], request));
             var offers = Wire.Array(facts["primitives"]);
@@ -939,7 +941,7 @@ namespace ComputerUse.Windows
             var execution = new NativeExecution(new Popup(), pointer: new NativePointer(pointer));
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var operation = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj("button", "right")),
-                true, true, actionIntentOffers: true, virtualInput: true) { DispatchEvidence = true };
+                true, true, actionIntentOffers: true) { DispatchEvidence = true };
             var request = new Request(CancellationToken.None, 5000) { MinimumInput = true };
             var facts = Wire.Object(execution.Inspect(operation, target, new string[0], request));
             Require(Equals(facts["addressIssue"], "otherControl") && !Wire.Array(facts["primitives"]).Any()
@@ -954,7 +956,7 @@ namespace ComputerUse.Windows
             var execution = new NativeExecution(button, pointer: new NativePointer(pointer));
             var target = Wire.Obj("node", "original", "surface", "window", "capture", null);
             var operation = new NativeWriteOperation(target, Wire.Obj("kind", "click", "parameters", Wire.Obj()),
-                true, true, actionIntentOffers: true, virtualInput: true);
+                true, true, actionIntentOffers: true);
             var request = new Request(CancellationToken.None, 5000) { MinimumInput = minimum };
             var facts = Wire.Object(execution.Inspect(operation, target, new string[0], request));
             var point = Wire.Object(Wire.Array(facts["primitives"]).Single());
@@ -1076,8 +1078,7 @@ namespace ComputerUse.Windows
                     "Resolve the image point before qualifying its current button and retain that button through Invoke");
             mouse.WindowPoint = receiver;
             receiver.Editor = true;
-            var cold = new NativeWriteOperation(capture, Wire.Obj("kind", "click", "parameters", Wire.Obj()), true, true,
-                                                virtualInput: true);
+            var cold = new NativeWriteOperation(capture, Wire.Obj("kind", "click", "parameters", Wire.Obj()), true, true);
             var offer = NativeCapturedPointClick.Offer(cold, mouse, request);
             Require(!receiver.Prepared, "Read-only inspection must leave the document inactive");
             var result = Wire.Obj();
@@ -1459,8 +1460,7 @@ namespace ComputerUse.Windows
         static void CheckInputReserve()
         {
             var root = Wire.Obj("node", null, "surface", "live", "capture", null);
-            var write = new NativeWriteOperation(root, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "F1")),
-                                                 virtualInput: true) { DispatchEvidence = true };
+            var write = new NativeWriteOperation(root, Wire.Obj("kind", "key", "parameters", Wire.Obj("key", "F1"))) { DispatchEvidence = true };
             var query = new NativeQueryRequest("op", root, Wire.Obj("kind", "inputContext", "within", new string[0]));
             var request = new Request(CancellationToken.None, 3000);
             var hard = request.Deadline;
@@ -1483,9 +1483,17 @@ namespace ComputerUse.Windows
             Require(Equals(sent, true), "Address inspection consumes the remaining budget on the same operation");
             query.Query.Remove("minimum");
             var shortRequest = new Request(CancellationToken.None, 350);
-            var next = new NativeWriteOperation(root, write.Intent, virtualInput: true) { DispatchEvidence = true };
+            var next = new NativeWriteOperation(root, write.Intent) { DispatchEvidence = true };
             var until = shortRequest.Deadline;
-            var first = CollectInputContextPass.Run(query, shortRequest, next, (op, t, within, r) => r.MinimumInput);
+            var first = CollectInputContextPass.Run(query, shortRequest, next, (op, t, within, r) => {
+                op.Bind(t, within);
+                return r.MinimumInput;
+            });
+            query.Query["minimum"] = true;
+            var reused = CollectInputContextPass.Run(query, shortRequest, next,
+                (op, t, within, r) => { throw new Exception("The implicit address inspection was repeated"); });
+            Require(ReferenceEquals(reused, first), "A narrow query must reuse the immediately preceding address result");
+            query.Query.Remove("minimum");
             var fallback = CollectInputContextPass.Run(query, shortRequest, next,
                 (op, t, within, r) => !r.MinimumInput && r.Deadline == until);
             Require(Equals(first, true) && Equals(fallback, true),
@@ -1627,9 +1635,9 @@ namespace ComputerUse.Windows
             CheckGlobalWindowClick(3, "dispatched");
             CheckGlobalWindowClick(2, "partial");
             CheckPrimaryClick("ControlType.CheckBox", new[] { "Toggle.Toggle", "Invoke.Invoke", NativeClickAction.LegacyDefault },
-                              NativeClickAction.LegacyDefault, "elementClick", true);
+                              NativeClickAction.LegacyDefault, "elementClick", true, "Toggle.Toggle");
             CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", NativeClickAction.LegacyDefault },
-                              NativeClickAction.LegacyDefault, "elementClick", true);
+                              NativeClickAction.LegacyDefault, "elementClick", true, "Invoke.Invoke");
             CheckPrimaryClick("ControlType.Button", new[] { "Invoke.Invoke", "Toggle.Toggle", NativeClickAction.LegacyDefault },
                               null, null, true);
             CheckPrimaryClick("ControlType.MenuItem", new[] { "LegacyIAccessible.OpenSubmenu" },

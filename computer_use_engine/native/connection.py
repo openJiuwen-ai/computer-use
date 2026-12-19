@@ -743,72 +743,25 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        # A scoped Windows begin binds the original target, it submits no
-        # input. BoundContracts and UnitReadinessV2 above let the driver
-        # answer with exact units even if an older feature name is absent.
-        # Keep global, installation and unbound protocol requirements.
-        inspect_bound_window = (
-            self.platform == "windows" and method == "begin" and params.get("mode") == "write"
-            and not raw_global and params.get("target", {}).get("surface") is not None
-        )
-        missing_action_intents = (
-            True
-            if (
-                method == "begin"
-                and params.get("intent", {}).get("kind") in ("click", "openMenu")
-                and params.get("target", {}).get("capture") is None
-                and "nativeActionIntents" not in self._hello["capabilities"]
-                and not raw_global
-            )
-            else False
-        )
-        if missing_action_intents and not inspect_bound_window:
-            raise local_failure(
-                "backend does not provide nativeActionIntents",
-                "unsupported_operation",
-                method,
-            )
-        keyboard_intent = params["intent"]["kind"] if method == "begin" else None
-        requires_keyboard_contract = (
-            keyboard_intent in ("focus", "key")
-            and (not raw_global)
-            and ("nativeKeyboardIntents" not in self.capabilities)
-        )
-        if requires_keyboard_contract and not inspect_bound_window and (
-            not (keyboard_intent == "focus" and "nativeFocusIntentV1" in self.capabilities)
-        ):
-            raise local_failure(
-                "backend does not provide nativeKeyboardIntents"
-                if keyboard_intent == "key"
-                else "backend does not provide nativeFocusIntentV1 or nativeKeyboardIntents",
-                "unsupported_operation",
-                method,
-            )
-        text_intent = method == "begin" and params.get("intent", {}).get("kind") in ("insert", "paste")
-        needs_text_input = text_intent and not raw_global and not inspect_bound_window
-        if needs_text_input and "nativeTextInput" not in self.capabilities:
-            raise local_failure(
-                "backend does not provide nativeTextInput",
-                "unsupported_operation",
-                method,
-            )
-        missing_window_scope = (
-            True
-            if (
-                method == "begin"
-                and params.get("mode") == "write"
-                and params.get("target", {}).get("node") is None
-                and params.get("target", {}).get("surface") is not None
-                and "nativeWindowScope" not in self._hello["capabilities"]
-            )
-            else False
-        )
-        if missing_window_scope and not inspect_bound_window:
-            raise local_failure(
-                "backend does not provide nativeWindowScope",
-                "unsupported_operation",
-                method,
-            )
+        # A bound begin asks for the operation's actual units. No input
+        # enters the caller's window until an offered primitive is executed.
+        # Unbound requests still need the corresponding protocol endpoint.
+        if method == "begin" and params.get("mode") == "write" and not raw_global:
+            target = params["target"]
+            if target.get("surface") is None:
+                kind = params["intent"]["kind"]
+                if target.get("capture") is not None:
+                    required = "nativeDesktopInput"
+                elif kind in ("click", "openMenu"):
+                    required = "nativeActionIntents"
+                elif kind in ("key", "focus") and not (kind == "focus" and "nativeFocusIntentV1" in self.capabilities):
+                    required = "nativeKeyboardIntents"
+                elif kind in ("insert", "paste"):
+                    required = "nativeTextInput"
+                else:
+                    required = None
+                if required and required not in self.capabilities:
+                    raise local_failure(f"backend does not provide {required}", "unsupported_operation", method)
         if (
             method == "inspect"
             and params.get("query", {}).get("within")
@@ -845,16 +798,6 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        scroll = method == "execute" and params.get("command", {}).get("kind") == "native_scroll"
-        if (
-            scroll and self.platform != "windows"
-            and not {"nativeScroll", "nativeScrollPattern"} & set(self._hello["capabilities"])
-        ):
-            raise local_failure(
-                "backend does not provide native scrolling",
-                "unsupported_operation",
-                method,
-            )
         if (
             method == "inspect"
             and params.get("query", {}).get("actuator", {}).get("relation") == "scrollPointer"
@@ -885,14 +828,6 @@ class Connection:
                 "unsupported_operation",
                 method,
             )
-        if method == "begin" and params.get("mode") == "write" and params.get("target", {}).get("capture") is not None:
-            capability = "nativeDesktopInput" if params["target"].get("surface") is None else "nativePointer"
-            if capability not in self.capabilities and not inspect_bound_window:
-                raise local_failure(
-                    "backend does not provide " + capability,
-                    "unsupported_operation",
-                    method,
-                )
         id__value, trace_id = self._next_id, str(uuid.uuid4())
         self._next_id += 1
         self._traces[id__value] = trace_id
@@ -903,11 +838,7 @@ class Connection:
             min(remaining(), self._hello["maxTimeoutMs"]),
         )
         diagnostic_params = params
-        windows_input = (
-            method == "begin" and self.platform == "windows"
-            and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste")
-        )
-        if windows_input or (method == "begin" and params.get("virtualInput") == "v1"):
+        if method == "begin" and params.get("intent", {}).get("kind") in ("insert", "replace", "key", "paste"):
             # Diagnostic sinks need the intent kind, never the input text
             # or chord, including legacy and explicitly global operations.
             # Keep the original validated command on the wire.

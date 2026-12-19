@@ -35,7 +35,7 @@ namespace ComputerUse.Windows
                 // A second default action on an open submenu would close it.
                 // Confirm the live state of the original object, independently
                 // of whether it was expanded during inspection.
-                if (operation.DispatchEvidence && plan.Contract.ActionIntent == "openMenu" &&
+                if (plan.Contract.ActionIntent == "openMenu" &&
                     NativeClickAction.MenuOpen(state))
                 {
                     r.Check();

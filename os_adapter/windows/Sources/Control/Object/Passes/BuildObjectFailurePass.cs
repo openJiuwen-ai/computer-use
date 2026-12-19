@@ -15,9 +15,6 @@ namespace ComputerUse.Windows
         internal const string Effects = "PURE/RESOURCE";
         internal static void Run(Exception error, NativeWriteOperation operation, Dictionary<string, object> result)
         {
-            if (!operation.DispatchEvidence && operation.AppInsertPin != null &&
-                operation.AppInsertPin.AppInsertRecipient != null)
-                error = NativeAppInsertRecipientFailure.Preserve(error);
             var desktopCleanup = error as NativeDesktopCleanupFailure;
             if (desktopCleanup != null)
                 operation.RetireWorker(desktopCleanup.Reason);

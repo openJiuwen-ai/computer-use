@@ -99,12 +99,12 @@ namespace ComputerUse.Windows
             catch (ElementNotAvailableException) { r.Check(); return IntPtr.Zero; }
         }
 
-        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r, bool local, bool addressed)
+        public NativeCurrentReceiverEvidence Read(Dictionary<string, object> scope, Request r, bool addressed)
         {
             var window = boundary.Validate(scope, new string[0], r);
             var node = store.Node((string)scope["node"], (string)scope["surface"], r);
             Action check = () => NativeUiaBoundary.SameWindow(window, boundary.Validate(scope, new string[0], r), r);
-            var editor = local ? ExactEditor(node, window, r) : IntPtr.Zero;
+            var editor = addressed ? ExactEditor(node, window, r) : IntPtr.Zero;
             if (editor != IntPtr.Zero)
             {
                 // The first positive receiver can precede the offer. Preserve

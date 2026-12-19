@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn windows_observation_preserves_directed_candidates() {
-        let features = ["nativeActionIntents", "nativeDirectedFallbackV1"].map(str::to_owned);
+        let features = ["nativeActionIntents"].map(str::to_owned);
         let button = |enabled| row(&format!(r#"{{
             "node":"f","values":{{"ControlType":"ControlType.Button","IsEnabled":{enabled}}},
             "fieldStatus":{{}},"actions":{{"state":"partial","items":[{{"name":"Invoke.Invoke"}},{{"name":"Invoke.Invoke"}}]}}
@@ -241,12 +241,10 @@ mod tests {
                 "node":"e","values":{{"ControlType":"ControlType.Edit","{field}":true}},
                 "fieldStatus":{{}},"actions":{{"state":"complete","items":[]}}
             }}"#));
-            let features = ["nativeTextInput", "nativeVirtualInputV1"].map(str::to_owned);
-            let legacy = portable::capabilities("windows", &editor, &features, None).unwrap();
-            assert_eq!(legacy.type_text, Support::Unavailable);
-            let mut directed = features.to_vec();
-            directed.push("nativeDirectedFallbackV1".to_owned());
-            let caps = portable::capabilities("windows", &editor, &directed, None).unwrap();
+            let no_text = portable::capabilities("windows", &editor, &[], None).unwrap();
+            assert_eq!(no_text.type_text, Support::Unavailable);
+            let features = ["nativeTextInput"].map(str::to_owned);
+            let caps = portable::capabilities("windows", &editor, &features, None).unwrap();
             assert_eq!(caps.type_text, Support::Unknown);
             assert_eq!(caps.replace_text, Support::Unknown);
         }
@@ -276,11 +274,11 @@ mod tests {
             let caps = portable::capabilities("windows", &node, &features, None).unwrap();
             assert_eq!(caps.type_text == Support::Available, direct);
             assert_ne!(caps.replace_text, Support::Available);
-            let virtual_input = ["nativeTextInput", "nativeVirtualInputV1"].map(str::to_owned);
-            let caps = portable::capabilities("windows", &node, &virtual_input, None).unwrap();
+            let editing = ["nativeTextInput", "nativeTextReplacement"].map(str::to_owned);
+            let caps = portable::capabilities("windows", &node, &editing, None).unwrap();
             assert_eq!(caps.replace_text == Support::Available, direct);
             let unavailable = group("None");
-            let caps = portable::capabilities("windows", &unavailable, &virtual_input, None).unwrap();
+            let caps = portable::capabilities("windows", &unavailable, &editing, None).unwrap();
             assert_eq!(caps.type_text == Support::Available, direct);
             assert_ne!(caps.replace_text, Support::Available);
         }

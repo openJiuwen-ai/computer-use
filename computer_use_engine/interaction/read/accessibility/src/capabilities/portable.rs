@@ -136,7 +136,7 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
         return Some(Capabilities::all(Unavailable));
     }
     if enabled == Some(false) {
-        let status = if windows && has("nativeDirectedFallbackV1") { Unknown } else { Unavailable };
+        let status = if windows { Unknown } else { Unavailable };
         return Some(Capabilities::all(status));
     }
     let role_field = if windows { "ControlType" } else { "role" };
@@ -163,13 +163,12 @@ pub(super) fn capabilities(platform: &str, node: &Value, features: &[String], sc
         if has("nativeTextInput") && focusable && (editing || group) {
             result.type_text = Available;
             let selection = get("Text.SupportedTextSelection");
-            if (!group || has("nativeVirtualInputV1")) && uses("TextPatternIdentifiers.Pattern")
+            if (!group || has("nativeTextReplacement")) && uses("TextPatternIdentifiers.Pattern")
                 && matches!(selection, Field::Value(value) if matches!(value.as_str(), Some("Single" | "Multiple"))) {
                 result.replace_text = Available;
             }
         }
-        let directed = has("nativeDirectedFallbackV1") && has("nativeVirtualInputV1");
-        let restricted = if directed { Unknown } else { Unavailable };
+        let restricted = if has("nativeTextInput") { Unknown } else { Unavailable };
         if text_read_only == Some(true) { result.type_text = restricted; }
         if read_only == Some(true) {
             result.type_text = restricted;

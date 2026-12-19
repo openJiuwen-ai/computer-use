@@ -643,18 +643,18 @@ namespace ComputerUse.Windows
                 { return NativeSelectionInsertWin32.Send(editor.recipient.Handle, buffer, timeoutMs); }
             }
 
-            public NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request r)
+            public NativeWindowKey Shortcut(EditorChord key, Request r)
             {
                 if (addressed) return null;
                 // A posted key can outlive the projected keyboard state.
                 // A known edit or the queue's own receiver can handle
                 // synchronous navigation and translate the selection using
                 // its own bindings. No host-specific command is required.
-                bool project = virtualInput && (key.Navigation || key.Printable) &&
+                bool project = (key.Navigation || key.Printable) &&
                     (!key.Plain || DirectedQueueState.ForegroundModifiers) &&
                     Native.GetForegroundWindow() != root.Handle && (Edit || QueueMatches());
                 int modifiers = key.Modifiers;
-                if (project || virtualInput && document != null && modifiers != 0 && key.Printable)
+                if (project || document != null && modifiers != 0 && key.Printable)
                 {
                     IntPtr layout;
                     int data = KeyData(key.Code, out layout);
@@ -666,7 +666,7 @@ namespace ComputerUse.Windows
                 }
                 if (key.Printable) return null;
                 if (shared) return null;
-                if (virtualInput && directEditor)
+                if (directEditor)
                 {
                     // Keep the host's plain-key routing while its queue can
                     // deliver a neutral key to exactly this editor.

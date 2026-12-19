@@ -432,7 +432,8 @@ namespace ComputerUse.Windows
                         handle = new IntPtr(Convert.ToInt64(value["handle"]));
             }
             return new NativeDesktopImpact(handle, Wire.Str(Wire.Object(parameters["intent"]), "kind"),
-                                           parameters.ContainsKey("virtualInput"), parameters.ContainsKey("dispatchEvidence"));
+                                           scope is string && parameters.ContainsKey("dispatchEvidence"),
+                                           parameters.ContainsKey("dispatchEvidence"));
         }
 
         object PerformObserved(string method, Dictionary<string, object> parameters, Request request)

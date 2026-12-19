@@ -49,7 +49,6 @@ from computer_use.native.lifecycle import CallLifecycle
 from computer_use.native.preview import follow_input_preview
 from computer_use.native.queries import NativeNodeQuery, reading_write_result, remaining_observation_budget_ms
 from computer_use.protocol.captures import capture_metadata
-from computer_use.protocol.execution import directed_input_intents, virtual_keyboard_intents
 from computer_use.protocol.primitives import utf16_length
 from computer_use.protocol.records import relation_end, relation_slots
 from computer_use.session.capture_options import visual_text_requested
@@ -293,6 +292,11 @@ class ConnectionPort:
         return self.connection.capabilities
 
     @property
+    def supports_address_inspection(self):
+        """The peer accepts a narrower inputContext query for the original binding."""
+        return "nativeDirectedFallbackV1" in self.capabilities
+
+    @property
     def activity_scopes(self):
         return self._activity_scopes.keys()
 
@@ -431,25 +435,12 @@ class ConnectionPort:
         )
         if intent_evidence:
             request["intentEvidence"] = "v1"
-        virtual_input = (
-            self.platform == "windows" and mode == "write" and isinstance(target, Binding)
-            and target.surface is not None
-            and (
-                intent["kind"] in virtual_keyboard_intents and "nativeVirtualInputV1" in self.capabilities
-                or intent["kind"] in directed_input_intents and "nativeDirectedInputV1" in self.capabilities
-            )
-        )
-        if virtual_input:
-            request["virtualInput"] = "v1"
-        if self.platform == "windows" and mode == "write" and "nativeDispatchEvidenceV1" in self.capabilities:
+        if mode == "write" and "nativeDispatchEvidenceV1" in self.capabilities:
             request["dispatchEvidence"] = "v1"
         value = await self.connection.request("begin", request, dict(timeoutMs=timeout_ms))
         if value.get("dispatchEvidence") != request.get("dispatchEvidence"):
             self.calls.retired = True
             raise ValueError("Native begin did not preserve dispatch evidence negotiation")
-        if value.get("virtualInput") != request.get("virtualInput"):
-            self.calls.retired = True
-            raise ValueError("Native begin did not acknowledge the requested virtual input contract")
         if value.get("actionIntentOffers") != request.get("actionIntentOffers"):
             self.calls.retired = True
             raise ValueError("Native begin did not acknowledge the requested action intent offers")
@@ -466,7 +457,8 @@ class ConnectionPort:
         # public read suffix. Nested read leases and Computer keep ordinary cleanup.
         addressed = mode == "write" and isinstance(target, Binding) and target.root_window is not None
         self._operations[value["operation"]] = (
-            self.connection.session_identity, original, version, action_offers, addressed, virtual_input,
+            self.connection.session_identity, original, version, action_offers, addressed,
+            "dispatchEvidence" in request,
         )
         return OpenedOperation(
             value["operation"], bound, version, value.get("appChangeBaseline"),
@@ -610,9 +602,9 @@ class ConnectionPort:
             raise ValueError("Application launch cannot select an element or editor")
         query = dict(kind="launch") if launch else dict(kind="inputContext", within=list(within))
         if minimum:
-            supported = "nativeDirectedFallbackV1" in self.capabilities
             original_window = not launch and target.surface is not None
-            if not supported or not original_window or any((actuator, receiver, basis, current_receiver)):
+            selected = any((actuator, receiver, basis, current_receiver))
+            if not self.supports_address_inspection or not original_window or selected:
                 raise ValueError("Address-only inspection requires an original input binding")
             query["minimum"] = True
         if current_receiver:
@@ -724,8 +716,6 @@ class ConnectionPort:
             raise ValueError("Native inspection changed the selected receiver relationship")
         if not launch and (value["input"].get("currentReceiver") is not None) != current_receiver:
             raise ValueError("Native inspection changed the requested current receiver observation")
-        if current_receiver and "source" in value["input"]["currentReceiver"] and not self._virtual_input(operation):
-            raise ValueError("Unnegotiated virtual input receiver")
         version = self._operations[operation][2]
         if any(("click" in p) != (version in ("v1", "v2", "v3")) for p in value["primitives"]):
             raise ValueError("Native primitive does not match the negotiated click contract")
@@ -734,8 +724,8 @@ class ConnectionPort:
         native_intent_evidence = "nativeIntentEvidenceV1" in self.capabilities
         original_intent = json.loads(self._operations[operation][1])
         action_offers = self._operations[operation][3]
-        if any("mechanismFamily" in p for p in value["primitives"]) and not self._virtual_input(operation):
-            raise ValueError("Unnegotiated virtual input mechanism")
+        if any("mechanismFamily" in p for p in value["primitives"]) and not self._operations[operation][4]:
+            raise ValueError("An independent mechanism requires a bound window")
         if any("satisfiesIntent" in p for p in value["primitives"]) and (
             not action_offers or original_intent["kind"] != "openMenu"
         ):
@@ -810,11 +800,6 @@ class ConnectionPort:
             address_issue=value.get("addressIssue"),
             selection_issue=value.get("selectionIssue"),
             action_intent_offers=action_offers,
-            # Bound non-global endpoints predate the optional minimum query.
-            # Do not make that extra query a requirement for using a live offer.
-            independent_routes="nativeDirectedFallbackV1" in self.capabilities or (
-                self.platform == "windows" and "nativeBoundContracts" in self.capabilities
-            ),
         )
 
     # Match NativePort.nodes; the adapter collects these fields into NativeNodeQuery.
@@ -1268,12 +1253,13 @@ class ConnectionPort:
             raise ValueError("Native capture exceeded its requested image budget")
         return value
 
-    def _virtual_input(self, operation):
-        return self._operations[operation][5]
+    def _addressed_evidence(self, operation):
+        opened = self._operations[operation]
+        return opened[4] and opened[5]
 
     def _check_capture(self, operation, value):
         desktop = (value.get("impact") or {}).get("desktopChanges") or {}
-        if ("capture" in desktop or "cursorClip" in desktop) and not self._virtual_input(operation):
+        if ("capture" in desktop or "cursorClip" in desktop) and not self._addressed_evidence(operation):
             self.calls.retired = True
             raise ValueError("Unnegotiated foreground capture or cursor confinement evidence")
 
@@ -1281,10 +1267,10 @@ class ConnectionPort:
         progress = value.get("inputProgress")
         if progress is None:
             return
-        if (not self._virtual_input(operation) or command.prepare
+        if (not self._addressed_evidence(operation) or command.prepare
                 or command.primitive.unit not in ("key_sequence", "native_text_edit")):
             self.calls.retired = True
-            raise ValueError("Unnegotiated or misplaced virtual input progress")
+            raise ValueError("Unnegotiated or misplaced input progress")
         intent = command.intent
         if intent.kind == "key":
             valid = command.primitive.unit == "key_sequence" and progress["unit"] in ("keyEvent", "command")
@@ -1292,12 +1278,10 @@ class ConnectionPort:
             length = utf16_length(intent.parameters["text"])
             valid = progress["unit"] == "utf16" and progress["planned"] == length
             if intent.kind == "replace" and length == 0:
-                # An Edit control clears its selection with one command. A
-                # windowless range consumes a paired Delete on its frame.
+                # An empty replacement may use a command or a sequence of
+                # key events. The native sender owns the event count.
                 valid = progress["unit"] == "command" or (
-                    command.primitive.unit == "key_sequence"
-                    and progress["unit"] == "keyEvent"
-                    and progress["planned"] == 2
+                    command.primitive.unit == "key_sequence" and progress["unit"] == "keyEvent"
                 )
             if command.primitive.unit == "native_text_edit":
                 valid = valid and progress["acceptedAtLeast"] in (0, progress["planned"])
@@ -1308,8 +1292,8 @@ class ConnectionPort:
     async def execute(self, operation, step, command, timeout_ms):
         original = self._check(operation)
         version = self._operations[operation][2]
-        if command.primitive.mechanism_family is not None and not self._virtual_input(operation):
-            raise ValueError("Unnegotiated virtual input mechanism")
+        if command.primitive.mechanism_family is not None and not self._operations[operation][4]:
+            raise ValueError("An independent mechanism requires a bound window")
         if command.primitive.unit == "native_selection" and version not in ("v2", "v3"):
             raise ValueError("Native selection requires the negotiated v2 click contract")
         if (
@@ -1324,28 +1308,8 @@ class ConnectionPort:
                 "invalid_request",
                 "execute",
             )
-        # A Windows execute carries the original bound primitive ID. Only
-        # the driver that declared it can execute it. The older catalogue
-        # flags describe discovery, not an extra wire requirement here.
-        if self.platform != "windows":
-            if (
-                command.intent.kind == "replace" and command.primitive.unit == "key_sequence"
-                and "nativeTextReplacement" not in self.capabilities
-            ):
-                raise local_failure(
-                    "backend does not provide nativeTextReplacement",
-                    "unsupported_operation",
-                    "execute",
-                )
-            if (
-                command.primitive.unit == "pointer_sequence" and command.target.node is not None
-                and "nativeElementPointer" not in self.capabilities
-            ):
-                raise local_failure(
-                    "backend does not provide nativeElementPointer",
-                    "unsupported_operation",
-                    "execute",
-                )
+        # The bound primitive is the execution contract. Additional wire
+        # features are needed only for relations carried in the request.
         if (
             command.actuator is not None
             and command.actuator.relation == "controlPart"
@@ -1389,7 +1353,7 @@ class ConnectionPort:
             foreground=command.foreground,
         )
         options = dict(timeoutMs=timeout_ms)
-        if self._virtual_input(operation) and command.primitive.unit in ("key_sequence", "native_text_edit"):
+        if self._operations[operation][4] and command.primitive.unit in ("key_sequence", "native_text_edit"):
             def cancelled_reply(raw):
                 self._check(operation)
                 receipt = self._decode_execute(operation, command, version, raw)
@@ -1498,7 +1462,7 @@ class ConnectionPort:
                 # Close it with finish.
                 # Deferring would leave the driver waiting for a new claim
                 # that the cancelled operation budget cannot admit.
-                budget = current_operation_budget() if self._virtual_input(operation) else None
+                budget = current_operation_budget()
                 if budget is None or not budget.cancelled():
                     params["afterObservation"] = True
                     # This contract finishes the input pair now. The later

@@ -808,7 +808,7 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
             return {key: "unavailable" for key in caps}
     values = control_values(platform, node)
     if values["enabled"] is False:
-        if platform == "windows" and "nativeDirectedFallbackV1" in driver_features:
+        if platform == "windows":
             # Keep IsEnabled as observation. The directed route can still dispatch.
             return caps
         return {key: "unavailable" for key in caps}
@@ -903,15 +903,11 @@ def control_capabilities(platform, node, driver_features=(), *, scope_kind=None)
                 and "TextPatternIdentifiers.Pattern" in patterns
                 and field_value(platform, node, "textSelection") in ("Single", "Multiple")
             )
-            if selectable_text and (not editable_group or "nativeVirtualInputV1" in driver_features):
+            if selectable_text and (not editable_group or "nativeTextReplacement" in driver_features):
                 caps["replaceText"] = "available"
         # A provider's edit restrictions apply to its patterns. It cannot
         # report the outcome of delivering input to the addressed receiver.
-        restricted = (
-            "unknown"
-            if "nativeDirectedFallbackV1" in driver_features and "nativeVirtualInputV1" in driver_features
-            else "unavailable"
-        )
+        restricted = "unknown" if "nativeTextInput" in driver_features else "unavailable"
         if values.get("textReadOnly") is True:
             caps["typeText"] = restricted
         if values["readOnly"] is True:

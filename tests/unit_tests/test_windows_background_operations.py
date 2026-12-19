@@ -172,7 +172,8 @@ async def test_lost_postwrite_session_preserves_input_cleanup_in_error_and_publi
         assert item["actual"]["foreground_restoration"] == "unknown"
 
 
-def test_screenshot_scroll_accepts_an_addressed_viewport_but_never_a_desktop_element():
+@pytest.mark.parametrize("platform", ["windows", "macos", "linux"])
+def test_screenshot_scroll_accepts_an_addressed_viewport_but_never_a_desktop_element(platform):
     from computer_use.native.contracts import Binding
 
     scroll = Intent("scroll", {"x": 42, "y": 50, "pages": 0.5, "direction": "down"})
@@ -180,12 +181,11 @@ def test_screenshot_scroll_accepts_an_addressed_viewport_but_never_a_desktop_ele
         "viewport", "native_scroll", Channel.OBJECT, Knowledge.YES, Knowledge.YES, global_input=Knowledge.NO
     )
     image = Binding("s", "a", "w", "surface", capture="image")
-    target = facts(viewport, platform="windows", binding=image, independent_routes=True)
+    target = facts(viewport, platform=platform, binding=image)
     assert choose(target, scroll, HostPolicy(), Attempts()).primitive == viewport
     for other in (
         replace(target, binding=Binding("s", None, None, None, capture="desktop")),
         replace(target, primitives=(replace(viewport, global_input=Knowledge.UNKNOWN),)),
-        replace(target, platform="macos", independent_routes=False),
     ):
         with pytest.raises(ComputerUseError):
             choose(other, scroll, HostPolicy(), Attempts())

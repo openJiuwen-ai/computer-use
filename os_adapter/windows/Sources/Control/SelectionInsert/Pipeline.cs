@@ -100,8 +100,7 @@ namespace ComputerUse.Windows
                     }
                 }
             }
-            if (operation.VirtualKeyboard && (operation.Dispatched || primary is InputTakenOver ||
-                operation.DispatchEvidence && primary != null))
+            if (operation.VirtualKeyboard && (operation.Dispatched || primary != null))
             {
                 // EM_REPLACESEL is one indivisible call. The acknowledgement
                 // covers the entire buffer but says nothing about filtering.

@@ -58,7 +58,7 @@ def test_writable_document_group_keeps_its_keyboard_binding(extra, direct):
     caps = control_capabilities("windows", node, ("nativeTextInput",))
     assert (caps["typeText"] == "available") is direct
     assert caps["replaceText"] != "available"
-    features = ("nativeTextInput", "nativeVirtualInputV1")
+    features = ("nativeTextInput", "nativeTextReplacement")
     caps = control_capabilities("windows", node, features)
     assert (caps["replaceText"] == "available") is direct
     node["values"]["Text.SupportedTextSelection"] = "None"
@@ -73,7 +73,7 @@ def test_disabled_hint_leaves_directed_input_unknown_and_keeps_the_native_fact()
         "fieldStatus": {},
         "actions": {"state": "partial", "items": [{"name": "Invoke.Invoke"}] * 2},
     }
-    features = ("nativeActionIntents", "nativeDirectedFallbackV1")
+    features = ("nativeActionIntents",)
     assert set(control_capabilities("windows", node, features).values()) == {"unknown"}
     assert node["values"]["IsEnabled"] is False
     assert control_capabilities("windows", node, features, scope_kind="applicationContent")["click"] == "unavailable"
@@ -88,20 +88,17 @@ def test_readonly_hint_limits_native_editing_but_does_not_hide_directed_typing(f
         "fieldStatus": {},
         "actions": {"state": "complete", "items": []},
     }
-    features = ("nativeTextInput", "nativeVirtualInputV1")
-    assert control_capabilities("windows", node, features)["typeText"] == "unavailable"
-    caps = control_capabilities("windows", node, (*features, "nativeDirectedFallbackV1"))
+    assert control_capabilities("windows", node, ())["typeText"] == "unavailable"
+    caps = control_capabilities("windows", node, ("nativeTextInput",))
     assert caps["typeText"] == caps["replaceText"] == "unknown"
     assert node["values"][field] is True
 
 
-def port_for(*, platform="windows", capability=True, echo=True, dispatch_echo=True):
+def port_for(*, platform="windows", capability=True, dispatch_echo=True):
     async def request(method, parameters, options):
         assert method == "begin"
         decode_begin(parameters)
         reply = {"operation": "op", "target": parameters["target"], "remainingMs": 1000}
-        if ("virtualInput" in parameters) == echo:
-            reply["virtualInput"] = "v1"
         if "dispatchEvidence" in parameters and dispatch_echo:
             reply["dispatchEvidence"] = parameters["dispatchEvidence"]
         return decode_execution_result(method, reply)
@@ -110,7 +107,7 @@ def port_for(*, platform="windows", capability=True, echo=True, dispatch_echo=Tr
         SimpleNamespace(
             protocol_version=6,
             platform=platform,
-            capabilities={"nativeVirtualInputV1"} if capability else set(),
+            capabilities={"nativeDispatchEvidenceV1"} if capability else set(),
             session_identity=(1, "session"),
             request=AsyncMock(side_effect=request),
         ),
@@ -122,10 +119,8 @@ def port_for(*, platform="windows", capability=True, echo=True, dispatch_echo=Tr
 @pytest.mark.parametrize("platform,advertise,echo", [
     ("windows", True, True), ("windows", True, False), ("windows", False, True), ("macos", True, True),
 ])
-async def test_dispatch_evidence_is_negotiated_only_on_windows(platform, advertise, echo):
-    port = port_for(platform=platform, dispatch_echo=echo)
-    if advertise:
-        port.connection.capabilities.add("nativeDispatchEvidenceV1")
+async def test_dispatch_evidence_depends_only_on_its_advertisement(platform, advertise, echo):
+    port = port_for(platform=platform, capability=advertise, dispatch_echo=echo)
     if not echo:
         with pytest.raises(ValueError, match="dispatch evidence"):
             await port.begin(Intent("key", {"key": "Tab"}), APP, 1000)
@@ -133,7 +128,7 @@ async def test_dispatch_evidence_is_negotiated_only_on_windows(platform, adverti
         return
     await port.begin(Intent("key", {"key": "Tab"}), APP, 1000)
     request = port.connection.request.await_args.args[1]
-    assert request.get("dispatchEvidence") == ("v1" if platform == "windows" and advertise else None)
+    assert request.get("dispatchEvidence") == ("v1" if advertise else None)
 
 
 def test_global_system_input_keeps_failed_prefix_and_cleanup_separate():
@@ -253,21 +248,12 @@ def test_revocation_evidence_preserves_order_and_skips_unavailable_values():
 @pytest.mark.anyio
 @pytest.mark.parametrize("target", [APP, ELEMENT, GLOBAL])
 @pytest.mark.parametrize("platform,capability", [("windows", True), ("windows", False), ("macos", True)])
-async def test_negotiate_only_advertised_directed_input(target, platform, capability):
+async def test_directed_input_needs_no_platform_switch(target, platform, capability):
     port = port_for(platform=platform, capability=capability)
     await port.begin(Intent("key", {"key": "shift+Left"}, global_input=target == GLOBAL), target, 1000)
     request = port.connection.request.await_args.args[1]
-    enabled = platform == "windows" and capability and target != GLOBAL
-    assert request.get("virtualInput") == ("v1" if enabled else None)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("capability", [False, True])
-async def test_mismatched_input_agreement_retires_connection(capability):
-    port = port_for(capability=capability, echo=False)
-    with pytest.raises(ValueError, match="virtual input"):
-        await port.begin(Intent("insert", {"text": "abc"}), APP, 1000)
-    assert port.calls.retired
+    assert "virtualInput" not in request
+    assert request.get("dispatchEvidence") == ("v1" if capability else None)
 
 
 @pytest.mark.anyio
@@ -275,12 +261,10 @@ async def test_mismatched_input_agreement_retires_connection(capability):
 @pytest.mark.parametrize("available", [True, False])
 @pytest.mark.parametrize("target", [APP, ELEMENT])
 async def test_window_input_observes_capture_only_after_desktop_contract_agreement(kind, available, target):
-    port = port_for()
-    if available:
-        port.connection.capabilities.add("nativeDirectedInputV1")
+    port = port_for(capability=available)
     await port.begin(Intent(kind, {}), target, 1000)
     request = port.connection.request.await_args.args[1]
-    assert request.get("virtualInput") == ("v1" if available else None)
+    assert "virtualInput" not in request
     evidence = {"impact": {"desktopChanges": {"capture": "no"}}}
     if available:
         port._check_capture("op", evidence)
@@ -296,13 +280,14 @@ async def test_popup_reads_keep_pending_click_until_foreground_return():
     from computer_use.native.foreground_return import foreground_return_scope
 
     port = port_for()
-    port.connection.capabilities.update({"nativePostwriteForegroundReturn", "nativeDirectedInputV1"})
+    port.connection.capabilities.add("nativePostwriteForegroundReturn")
     port.connection.retain_session = lambda _: nullcontext()
     tokens = iter(["click", *(f"read{i}" for i in range(10))])
 
     async def request(method, params, options):
         if method == "begin":
-            return {"operation": next(tokens), "target": params["target"], "virtualInput": params.get("virtualInput")}
+            return {"operation": next(tokens), "target": params["target"],
+                    "dispatchEvidence": params.get("dispatchEvidence")}
         if method == "finish":
             return {"cleanup": "complete", **({"foregroundPending": True} if params.get("afterObservation") else {})}
         assert method == "finishForegroundReturn" and params["operation"] == "click"
@@ -331,7 +316,6 @@ async def test_popup_reads_keep_pending_click_until_foreground_return():
 @pytest.mark.parametrize("target", [GLOBAL, Binding("session", None, None, None, capture="desktop")])
 async def test_desktop_click_keeps_global_semantics_with_directed_driver(target):
     port = port_for()
-    port.connection.capabilities.add("nativeDirectedInputV1")
     await port.begin(Intent("click", {"x": 4, "y": 8}, global_input=True), target, 1000)
     assert "virtualInput" not in port.connection.request.await_args.args[1]
 
@@ -468,7 +452,7 @@ async def test_public_key_receipt_has_transport_and_decisions_on_every_platform(
     for raw in (receipt, {**receipt, "impact": direct}):
         result = action_result(raw)
         assert dict(result.impact.attempts[0].transport) == {}
-        if platform == "windows":
+        if raw is receipt or platform == "windows":
             assert result.impact.decisions[-1].dispatch == "dispatched"
         else:
             assert result.impact.decisions == ()
@@ -568,13 +552,13 @@ async def test_success_progress_reaches_structured_receipts_without_claiming_ver
     "kind,text,unit,events,valid",
     [
         ("replace", "", "key_sequence", 2, True),
-        ("replace", "", "key_sequence", 1, False),
+        ("replace", "", "key_sequence", 1, True),
         ("replace", "", "native_text_edit", 2, False),
         ("replace", "xx", "key_sequence", 2, False),
         ("insert", "", "key_sequence", 2, False),
     ],
 )
-async def test_empty_replacement_can_report_a_paired_delete(kind, text, unit, events, valid):
+async def test_empty_replacement_leaves_the_key_event_count_to_the_driver(kind, text, unit, events, valid):
     from computer_use.native.contracts import Channel, UnitCommand
 
     port = port_for()
@@ -678,7 +662,7 @@ def interrupted_input(reply_kind):
             super().__init__(None, platform="windows")
             self._hello["capabilities"] += ("nativeBoundContracts", "nativeTextInput")
             if reply_kind != "legacy":
-                self._hello["capabilities"] += ("nativeVirtualInputV1",)
+                self._hello["capabilities"] += ("nativeDispatchEvidenceV1",)
             self.methods = []
             self.signal = asyncio.Event()
 
@@ -688,7 +672,7 @@ def interrupted_input(reply_kind):
             if method == "begin":
                 result = {"operation": "operation", "target": frame["params"]["target"], "remainingMs": 1000}
                 if reply_kind != "legacy":
-                    result["virtualInput"] = "v1"
+                    result["dispatchEvidence"] = "v1"
             elif method == "finish":
                 result = {"cleanup": "unknown" if reply_kind == "finish_lost" else "complete"}
                 if frame["params"].get("afterObservation") and result["cleanup"] == "complete":
@@ -864,7 +848,7 @@ async def test_virtual_input_diagnostics_omit_payload_without_changing_the_reque
     (request,) = conn.sent
     assert request["params"]["intent"]["parameters"][field] == value
     (event,) = (e for e in events if e["kind"] == "command_start")
-    assert event["params"]["virtualInput"] == "v1" and event["params"]["intent"]["kind"] == kind
+    assert "virtualInput" not in event["params"] and event["params"]["intent"]["kind"] == kind
     assert value not in str(events)
 
 

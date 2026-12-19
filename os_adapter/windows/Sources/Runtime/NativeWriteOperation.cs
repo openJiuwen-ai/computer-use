@@ -40,12 +40,15 @@ namespace ComputerUse.Windows
             }
         }
         internal bool UsedAddressReserve;
+        // A short ordinary inspection may already have produced the address
+        // contracts. Only the immediately following matching query can reuse them.
+        internal object ReservedAddressResult;
         internal bool CanInspectAddress
         {
             get {
                 // Bind validates the original receiver token and its ancestor
                 // boundary for direct and normally resolved contracts alike.
-                if (!DispatchEvidence || InputTerminated) return false;
+                if (!DirectedInput || InputTerminated) return false;
                 string kind = (string)Intent["kind"];
                 return KeyboardIntent(kind) || kind == "paste" || kind == "click" || kind == "scroll" || kind == "focus";
             }
@@ -107,7 +110,8 @@ namespace ComputerUse.Windows
             if (InputTerminated || Selected != null && (receiverScope == null || !VirtualKeyboard) ||
                 receiverScope != null && !Same(receiverScope, scope))
                 throw new Failure("invalid_request", "current receiver lookup must retain its original scope");
-            var evidence = provider.Read(scope, request, VirtualKeyboard, DispatchEvidence && VirtualKeyboard);
+            ReservedAddressResult = null;
+            var evidence = provider.Read(scope, request, VirtualKeyboard);
             if (!VirtualKeyboard) return evidence;
             if (receiverEvidence != null)
             {
@@ -184,16 +188,16 @@ namespace ComputerUse.Windows
             // A pinned selection edit can lose its mechanism while the
             // original window still accepts characters. Leave the pin
             // intact. An independent offer must validate its own address.
-            if (error is NativeAppInsertRecipientFailure && (!DispatchEvidence || failure == null))
+            if (error is NativeAppInsertRecipientFailure && failure == null)
                 return false;
             // The journal above owns submission, not the diagnostic code.
             // Even execution_unknown can describe an optional preparation
             // that failed before the input call. Keep lifetime/parameter
             // errors, cancellation and lease failures terminal.
-            return code == "input_unavailable" || DispatchEvidence &&
-                (code == "unsupported_operation" || code == "observation_incomplete" ||
-                 code == "observation_unavailable" || code == "permission_required" || code == "blocked_by_modal" ||
-                 code == "execution_failed" || code == "execution_unknown");
+            return code == "input_unavailable" || code == "unsupported_operation" ||
+                   code == "observation_incomplete" || code == "observation_unavailable" ||
+                   code == "permission_required" || code == "blocked_by_modal" ||
+                   code == "execution_failed" || code == "execution_unknown";
         }
 
         internal string Cleanup = "complete";
@@ -223,13 +227,16 @@ namespace ComputerUse.Windows
             new Dictionary<string, NativeInputContract>();
         internal NativeWriteOperation(Dictionary<string, object> original, Dictionary<string, object> intent,
                                       bool clickV1 = false, bool clickEquivalence = false, bool intentEvidence = false,
-                                      bool actionIntentOffers = false, bool virtualInput = false, Func<bool> sameOwner = null)
+                                      bool actionIntentOffers = false, Func<bool> sameOwner = null)
         {
             Original = new Dictionary<string, object>(original);
             Intent = Wire.Obj("kind", intent["kind"], "parameters",
                               new Dictionary<string, object>(Wire.Object(intent["parameters"])));
-            DirectedInput = virtualInput;
-            if (virtualInput && KeyboardIntent((string)intent["kind"])) Keyboard = new KeyboardSession();
+            // A validated surface belongs only to an object write. Desktop input
+            // and application launches have no window-scoped receiver.
+            object surface;
+            DirectedInput = original.TryGetValue("surface", out surface) && surface is string;
+            if (DirectedInput && KeyboardIntent((string)intent["kind"])) Keyboard = new KeyboardSession();
             this.sameOwner = sameOwner;
             IntentEvidence = intentEvidence;
             ActionIntentOffers = actionIntentOffers;

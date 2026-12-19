@@ -33,7 +33,7 @@ Python transport ── begin 能力协商 ── Windows 常驻驱动（本次�
                          派发事实、清理结果、桌面影响
 ```
 
-1. [传输层](../computer_use_engine/native/transport.py)只为 Windows 窗口定向写操作协商 `virtualInput="v1"`。`nativeVirtualInputV1` 对应文字、替换和按键。`nativeDirectedInputV1` 覆盖定向点击、滚动、局部聚焦、粘贴、菜单、一次性和分段拖动。驱动必须回显本次协商结果。旧驱动仍使用它支持的合同。桌面点、全局输入和查询不借用此能力。
+1. [传输层](../computer_use_engine/native/transport.py)沿用 `begin → inputContext → execute → finish`。由 [Windows 驱动](../os_adapter/windows/Sources/Runtime/NativeWriteOperation.cs)根据已绑定的窗口和本次机制按需建立定向输入会话，管理虚拟键态及其有效期。读取、启动和显式全局输入不进入定向会话。
 2. [NativeRuntime](../os_adapter/windows/Sources/Runtime/NativeRuntime.cs) 在解析操作前开始观察前台归属。原应用、原窗口和元素的身份与实时几何、焦点、捕获分开维护。历史接收者只用于补充空缺，不能压过新出现的有效焦点。局部路线不适用时仍可评估同一次调用内其他合格路线。
 3. [NativeIsolatedRuntime](../os_adapter/windows/Sources/Runtime/NativeIsolatedRuntime.cs) 校验工作进程提交的窗口与常驻驱动保存的身份。各进程独立追踪窗口代次，不跨进程比较局部计数。分段拖动由原连接持有，不能换连接继续使用。读取进程可以在已交付图像后要求更换。驱动先保存窗口和截图绑定，核实旧进程退出，再按需创建新进程。
 4. 对需要配对的动作，[DirectedInputChannel](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputChannel.cs) 按需启动同一驱动可执行文件的输入进程。默认输入进程是常驻驱动的子进程。若上层程序已提供独立输入进程，则通过本地专用管道连接它。两者使用同一套输入命令和交还逻辑。[DirectedInputHost](../os_adapter/windows/Sources/Runtime/Directed/DirectedInputHost.cs) 负责唯一一份活动配对。UIA 工作进程退出时，输入进程仍能处理取消。普通控件动作及文本不要求创建鼠标配对。输入进程按需建立[窗口局部激活](../os_adapter/windows/Sources/Control/Directed/DirectedActivation.cs)，每次操作结束即释放本次的输入预留，默认保留窗口的局部激活状态。[临时剪贴板](../os_adapter/windows/Sources/Control/Directed/DirectedClipboard.cs)和[原生菜单](../os_adapter/windows/Sources/Control/Directed/DirectedMenu.cs)也由独立进程持有结束与清理责任。
@@ -42,7 +42,7 @@ Python transport ── begin 能力协商 ── Windows 常驻驱动（本次�
 
 ### 路线不可用时如何继续
 
-[公开操作清单](../tests/regression/windows_fixtures/dispatch_matrix.md)列出各操作的原始目标和独立机制。Windows 通过 `nativeWindowCatalogue`、`nativeDirectedFallbackV1` 和 `nativeDispatchEvidenceV1` 分别声明窗口目录、原地址检查和派发证据。旧驱动沿用已支持的路径。新协议字段仅在协商后使用。
+[公开操作清单](../tests/regression/windows_fixtures/dispatch_matrix.md)列出各操作的原始目标和独立机制。Windows 通过 `nativeWindowCatalogue`、`nativeDirectedFallbackV1` 和 `nativeDispatchEvidenceV1` 分别声明窗口目录、原地址检查和派发证据。原地址检查只协商能否发送 `inputContext.minimum`。可选的派发明细不影响候选、顺序或恢复。未提供专用检查的端口，在仅查过临时接收者时仍能用普通查询核实原绑定。
 
 [写入流程](../computer_use_engine/interaction/write/pipeline.py)保留调用原意、限定窗口、具体元素或截图引用，用同一个调用期限处理准备、执行和清理。出现局部解析失败、空候选或某个机制确定没有提交时，[决策步骤](../computer_use_engine/interaction/write/passes/write_replan_gate.py)结合已尝试的路线继续处理。相同机制换了候选 ID 也不能重新发送。用户接管、取消或已知原对象销毁时停止新增输入。
 

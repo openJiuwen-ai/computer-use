@@ -32,11 +32,22 @@ class StageAdmission:
 def directed_contract(facts: Facts, primitive: Primitive) -> bool:
     """A concrete scoped endpoint remains callable without a provider's prediction of success."""
     target = facts.binding
+    if not isinstance(target, Binding) or target.surface is None or target.is_desktop:
+        return False
+    if primitive.global_input != Knowledge.NO or primitive.supported == Knowledge.NO:
+        return False
+    if primitive.click is not None:
+        # A modal block on object actions is not a block on a window pointer.
+        return primitive.click.delivery == "surface_pointer" or (
+            not facts.blocked_by and primitive.click.delivery != "desktop_pointer"
+        )
+    if primitive.preparation_options is not None or primitive.mechanism_family or primitive.text_route:
+        return True
+    # Legacy contracts can explicitly declare a ready address without
+    # preparation. Generic keyboard capability alone does not bind an editor.
     return (
-        (facts.independent_routes or primitive.text_route == "legacyTextRange")
-        and isinstance(target, Binding) and target.surface is not None and not target.is_desktop
-        and primitive.global_input == Knowledge.NO and primitive.supported != Knowledge.NO
-        and (primitive.click is None or primitive.click.delivery != "desktop_pointer")
+        not facts.blocked_by and primitive.readiness == Knowledge.YES
+        and primitive.background_preparation == Knowledge.NO
     )
 
 

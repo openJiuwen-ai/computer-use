@@ -97,6 +97,25 @@ class SingleMechanism(ReplyConnection):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("platform", ["macos", "linux", "windows"])
+@pytest.mark.parametrize(("target", "kind", "unit", "channel", "options"), [
+    (APP, "key", "key_sequence", "keyboard", {"key": "ctrl+n"}),
+    (ELEMENT, "replace", "key_sequence", "keyboard", {"text": "a"}),
+    (ELEMENT, "scroll", "native_scroll", "object", {"pages": 1, "direction": "up"}),
+    (ELEMENT, "click", "pointer_sequence", "pointer", {"button": "right", "count": 1}),
+])
+async def test_bound_primitive_does_not_require_a_second_discovery_flag(platform, target, kind, unit, channel, options):
+    connection = SingleMechanism(target, unit, channel)
+    connection._hello.update(
+        platform=platform,
+        capabilities=("nativeOperations", "nativeUnitReadinessV2", "nativeBoundContracts"),
+    )
+    result = await Engine(ConnectionPort(connection, HostPolicy())).execute(Intent(kind, options), target)
+    assert [msg["method"] for msg in connection.sent] == ["begin", "inspect", "execute", "finish"]
+    assert result["status"] == "dispatched"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("advertise", ["bound", "legacy", "both"])
 @pytest.mark.parametrize(("target", "kind", "unit", "channel", "options"), [
     (ELEMENT, "key", "key_sequence", "keyboard", {"key": "ctrl+n"}),
@@ -128,13 +147,11 @@ async def test_single_declared_unit_reaches_windows_once(target, kind, unit, cha
     if kind == "click":
         connection._hello["capabilities"] += ("nativeClickPipelineV3",)
     if advertise == "bound":
-        connection._hello["capabilities"] = tuple(
-            flag for flag in connection.capabilities
-            if flag not in {
-                "nativeWindowScope", "nativeActionIntents", "nativeKeyboardIntents", "nativeFocusIntentV1",
-                "nativeTextInput", "nativePointer",
-            }
-        )
+        discovery = {
+            "nativeWindowScope", "nativeActionIntents", "nativeKeyboardIntents", "nativeFocusIntentV1",
+            "nativeTextInput", "nativePointer",
+        }
+        connection._hello["capabilities"] = tuple(flag for flag in connection.capabilities if flag not in discovery)
     if advertise == "both":
         connection._hello["capabilities"] += ("nativeTextReplacement", "nativeElementPointer", "nativeScrollPattern")
     result = await Engine(ConnectionPort(connection, HostPolicy())).execute(Intent(kind, options), target)

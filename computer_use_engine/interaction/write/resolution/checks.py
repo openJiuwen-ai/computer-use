@@ -37,6 +37,16 @@ async def inspect_target(native: NativePort, frame: ResolutionFrame, **scope) ->
     """Accept a new observation only for its original binding and requested ancestry."""
     _, target, operation, remaining = parts(frame)
 
+    checks = frame.request.inspections
+    if scope.get("actuator") or scope.get("receiver") or scope.get("basis"):
+        checks.selected = True
+    else:
+        checks.original = True
+    if scope.get("minimum") and not getattr(native, "supports_address_inspection", False):
+        # A port with only the ordinary query can still inspect the original
+        # target after a selected recipient was the only address queried.
+        del scope["minimum"]
+
     async def sample():
         facts = await native.inspect(operation, target, remaining(), **scope)
         if not facts.binding.same_target(target):
@@ -53,10 +63,8 @@ async def inspect_target(native: NativePort, frame: ResolutionFrame, **scope) ->
     facts = await sample()
     boundary = (facts.identity, facts.within_scope)
     uncertain = Knowledge.UNKNOWN in boundary and Knowledge.NO not in boundary
-    if (
-        uncertain and not facts.blocked_by
-        and not any(directed_contract(facts, unit) for unit in facts.primitives)
-    ):
+    can_refresh = uncertain and not frame.request.minimum and not facts.blocked_by
+    if can_refresh and not any(directed_contract(facts, unit) for unit in facts.primitives):
         # A new inspection invalidates earlier contracts. Only request it
         # when no original-address contract can check the endpoint itself.
         facts = await sample()

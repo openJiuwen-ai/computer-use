@@ -75,7 +75,7 @@ namespace ComputerUse.Windows
 
     internal interface INativeWindowShortcut
     {
-        NativeWindowKey Shortcut(EditorChord key, bool virtualInput, Request request);
+        NativeWindowKey Shortcut(EditorChord key, Request request);
     }
 
     // The owner must release this queue in the same execution request,
@@ -146,8 +146,8 @@ namespace ComputerUse.Windows
             var units = new List<object>();
             var prepared = op.VirtualKeyboard ? op.Keyboard.Prepared : null;
             var addressed = provider as INativeAddressedKeyboardProvider;
-            bool direct = r.MinimumInput && op.DispatchEvidence && op.DirectedInput && addressed != null;
-            bool independentPaste = kind == "paste" && op.DispatchEvidence && op.DirectedInput && addressed != null;
+            bool direct = r.MinimumInput && op.DirectedInput && addressed != null;
+            bool independentPaste = kind == "paste" && op.DirectedInput && addressed != null;
             bool preferMessage = false;
             bool usesPasteKey = false;
             NativePasteCommand menu = null;
@@ -324,7 +324,7 @@ namespace ComputerUse.Windows
             {
                 try
                 {
-                    var command = shortcuts.Shortcut(key, op.VirtualKeyboard, r);
+                    var command = shortcuts.Shortcut(key, r);
                     if (command != null) return command;
                 }
                 catch (InputProbeUnavailable)
