@@ -348,9 +348,9 @@ class Connection:
             )
         )
         atexit.register(self._on_exit)
-        self._track(self._read_stdout(child))
+        stdout = self._track(self._read_stdout(child))
         self._stderr_reader = self._track(self._read_stderr(child, self._traces))
-        return self._track(self._watch(child))
+        return self._track(self._watch(child, stdout))
 
     def _on_exit(self):
         child = self._child
@@ -372,6 +372,10 @@ class Connection:
                     break
                 if self._child is child:
                     self._receive(data)
+            # Startup can fail before hello. EOF and the process notification
+            # may both precede the last diagnostic on the independent pipe.
+            if self._child is child and self._handshake is not None and self._stderr_reader is not None:
+                await asyncio.wait((self._stderr_reader,), timeout=requestCleanupGraceMs / 1000)
             if self._child is child:
                 self.close(
                     RuntimeError(
@@ -432,8 +436,10 @@ class Connection:
         if buffer:
             emit(buffer, partial=True)
 
-    async def _watch(self, child):
+    async def _watch(self, child, stdout=None):
         code = await child.wait()
+        if self._child is child and stdout is not None and self._handshake is not None:
+            await asyncio.wait((stdout,), timeout=requestCleanupGraceMs / 1000)
         if self._child is child:
             self.close(
                 RuntimeError(f"driver exited ({code})" + (": " + trim(self._diagnostic) if self._diagnostic else ""))
@@ -918,7 +924,12 @@ class Connection:
             if on_cancelled_reply is None and not drain_input:
                 return await future
             try:
-                return await asyncio.shield(future)
+                # The cancelled call itself drains the terminal reply below.
+                # Wait without cancelling its future or installing a second
+                # exception reporter (shield does the latter on Python 3.14).
+                if not future.done():
+                    await asyncio.wait((future,))
+                return future.result()
             except ComputerUseError:
                 await self._settle_disconnected_input(pending, timeout_ms_local)
                 raise
