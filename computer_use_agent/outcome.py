@@ -28,17 +28,15 @@ _SCOPE = re.compile(
     re.IGNORECASE,
 )
 # Only match the diagnostic line. Observations can contain the same words.
-_NOT_SENT = re.compile(
-    r"^ComputerUseError: .*?no requested (?:click|input|key|text) (?:was )?sent\b", re.IGNORECASE | re.MULTILINE
-)
+_NOT_SENT = re.compile(r"no requested (?:click|input|key|text) (?:was )?sent\b", re.IGNORECASE)
 _VIEWPORT = re.compile(r"viewport progress|bounded scroll preparation", re.IGNORECASE)
 
 MARKER = (
     "OUTCOME: unconfirmed - the input may already have been delivered; this is not the same as "
-    '"nothing happened". Read the surface, or the list the action writes to, before acting again. '
-    "Never repeat this action to find out whether it landed. A toggle - like, save, star, switch - "
-    "counts once: if the control already reads the state you wanted, stop, because a second "
-    "dispatch undoes the first and the event count is scored with the state.\n\n"
+    '"nothing happened". Never repeat this action to test it. Read the affected control or destination list. '
+    "For a submission, check the saved records before any retry. If the requested record is there, "
+    "stop submitting and report any duplicates. A toggle counts once. If it already has the requested "
+    "state, stop because a second click undoes the first.\n\n"
 )
 
 SCOPE_MARKER = (
@@ -82,10 +80,6 @@ def _receipts(progress: Mapping[str, Any] | None) -> tuple[dict, ...]:
     return tuple(item for item in items if isinstance(item, dict))
 
 
-def _prior_dispatch(progress: Mapping[str, Any] | None) -> bool:
-    return any(str(item.get("status") or "") in ("dispatched", "verified") for item in _receipts(progress))
-
-
 def effect_of(text: str) -> str | None:
     """Classify a tool result as ``none``, ``unconfirmed`` or unknown (``None``)."""
     if not isinstance(text, str) or not text:
@@ -110,18 +104,22 @@ def _marker(text, *, prior_dispatch=False, failure=None):
     failure = failure or {}
     impact = failure.get("impact")
     receipt = failure.get("receipt") or {}
-    diagnostic = _NOT_SENT.search(text)
     if receipt.get("status") in ("dispatched", "verified") or failure.get("effect") == "partial":
         return MARKER
-    if (diagnostic and not impact) or confirmed_no_requested_input(impact):
+    # At the block limit MCP appends the terminal error to earlier output. Only
+    # the current diagnostic can establish a refusal, never a printed old error.
+    start = text.rfind("\nComputerUseError:") + 1
+    diagnostic = text[start:] if text.startswith("ComputerUseError:", start) else ""
+    reason = diagnostic.partition("\n")[0]
+    if (not impact and _NOT_SENT.search(reason)) or confirmed_no_requested_input(impact):
         marker = LAST_STEP_UNSENT_MARKER if prior_dispatch else UNSENT_MARKER
-        if diagnostic and _VIEWPORT.search(diagnostic.group()):
+        if _VIEWPORT.search(reason):
             marker += _VIEWPORT_HINT
         return marker
-    if outside_scope(text):
-        return SCOPE_MARKER
-    if failure.get("effect") == "possible" or effect_of(text) == _UNCONFIRMED:
+    if failure.get("effect") == "possible" or effect_of(diagnostic or text) == _UNCONFIRMED:
         return MARKER
+    if outside_scope(reason):
+        return SCOPE_MARKER
     return ""
 
 
@@ -136,21 +134,24 @@ def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
     """Return the payload and error text a tool call should expose to the model."""
     progress = data.get("execution_progress") if isinstance(data.get("execution_progress"), Mapping) else {}
     # The result carries detailed input impact. The recovery summary omits it.
-    metadata = data.get("mcp_result", {}).get("_meta", {}).get("computer-use", {})
+    raw = data.get("mcp_result", {})
+    metadata = raw.get("_meta", {}).get("computer-use", {})
     failure = metadata.get("failure") or progress.get("failure") or {}
-    prior_dispatch = _prior_dispatch(progress)
     content = data.get("content")
     content_like = content if isinstance(content, str) else ""
     error_like = error if isinstance(error, str) else ""
-    if progress.get("completion") == "finished" and not progress.get("isError") and not failure:
-        # A read may display an error verbatim. Older hosts can omit the
-        # receipt list while still publishing numbered dispatch receipts.
-        dispatched = any(item.get("status") == "dispatched" for item in _receipts(progress))
-        if "receipts" not in progress:
-            dispatched = bool(_RECEIPT.search(content_like) or _BARE.search(content_like))
-        marker = MARKER if dispatched else ""
-    else:
-        marker = _marker(error_like or content_like, prior_dispatch=prior_dispatch, failure=failure)
+    # Progress retains only eight receipts. A later failure must not erase
+    # earlier dispatches, even when the first action has left that window.
+    receipts = _receipts(metadata) or _receipts(progress)
+    dispatched = any(item.get("status") == "dispatched" for item in receipts)
+    if "receipts" not in metadata and "receipts" not in progress:
+        dispatched = bool(_RECEIPT.search(content_like) or _BARE.search(content_like))
+    marker = MARKER if dispatched else ""
+    if failure or progress.get("isError") or progress.get("completion") != "finished":
+        blocks = raw.get("content")
+        last = blocks[-1].get("text", "") if blocks else error_like or content_like
+        prior = dispatched or any(item.get("status") == "verified" for item in receipts)
+        marker = _marker(metadata.get("terminalDiagnostic") or last, prior_dispatch=prior, failure=failure) or marker
     if not marker:
         return dict(data), error
 

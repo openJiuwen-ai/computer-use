@@ -71,6 +71,7 @@ def test_marker_forbids_the_retry_that_duplicates_a_record():
     assert "may already have been delivered" in lowered
     assert "not the same as" in lowered
     assert "never repeat this action" in lowered
+    assert "destination list" in lowered and "stop submitting" in lowered
 
 
 def test_failure_payload_carries_the_marker_in_both_fields():
@@ -189,6 +190,39 @@ def test_dispatched_input_evidence_overrides_unsent_text():
     progress = {"isError": True, "failure": {"effect": "partial", "receipt": {"status": "dispatched"}}}
     data, error = annotate_result({"content": UNSENT_CLICK, "execution_progress": progress}, UNSENT_CLICK)
     assert data["content"] == error == MARKER + UNSENT_CLICK
+
+
+@pytest.mark.parametrize("later_actions", [0, 8])
+def test_dispatched_action_survives_a_later_failed_read(later_actions):
+    blocks = [{"type": "text", "text": text} for text in (DISPATCHED_ONLY, EFFECT_NONE)]
+    text = DISPATCHED_ONLY + "\n\n" + EFFECT_NONE
+    receipts = [{"status": "dispatched"}] + [{"status": "verified"}] * later_actions
+    progress = {"receipts": receipts[-8:], "failure": {"effect": "none"}}
+    raw = {"content": blocks, "_meta": {"computer-use": {"receipts": receipts}}}
+    data = {"content": text, "execution_progress": progress, "mcp_result": raw}
+    marked, error = annotate_result(data, text)
+    assert marked["content"] == error == MARKER + text
+
+
+def test_dispatched_input_cannot_be_a_scope_refusal():
+    failure = {"effect": "possible", "impact": {"attempts": [{"dispatch": "dispatched"}]}}
+    text = "ComputerUseError: write [Editor]: outside the captured windows\nEffect: possible"
+    data, error = annotate_result({"content": text, "execution_progress": {"failure": failure}}, text)
+    assert data["content"] == error == MARKER + text
+
+
+@pytest.mark.parametrize("earlier", [UNSENT_CLICK, OUT_OF_SCOPE])
+def test_only_terminal_diagnostic_classifies_a_write_in_a_shared_text_block(earlier):
+    # At the MCP block limit a final diagnostic shares the last block with previous output.
+    text = earlier + "\n\n" + EFFECT_POSSIBLE
+    assert annotate(text) == MARKER + text
+
+
+def test_output_overflow_uses_reserved_diagnostic_instead_of_previous_output():
+    metadata = {"terminalDiagnostic": EFFECT_POSSIBLE, "failure": {"effect": "possible"}}
+    data = {"content": UNSENT_CLICK, "mcp_result": {"_meta": {"computer-use": metadata}}}
+    marked, error = annotate_result(data, UNSENT_CLICK)
+    assert marked["content"] == error == MARKER + UNSENT_CLICK
 
 
 def test_an_unsent_click_is_marked_in_the_error_field_too():

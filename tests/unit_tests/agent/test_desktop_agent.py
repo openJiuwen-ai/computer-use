@@ -101,6 +101,36 @@ raise error
     assert "Observe the affected state before retrying" in json.dumps(server.requests[1]["messages"])
 
 
+def _model_tool_reply(model_server, tmp_path, code):
+    server = model_server([tool_call(code), answer("I will inspect the editor.")])
+
+    async def run():
+        config = AgentConfig(workspace=str(tmp_path), check_desktop=False)
+        async with create_agent(server.model(), config=config) as agent:
+            await agent.invoke({"query": "Enter text in the editor."})
+
+    asyncio.run(run())
+    (reply,) = [message["content"] for message in server.requests[1]["messages"] if message["role"] == "tool"]
+    return reply
+
+
+@pytest.mark.parametrize("earlier_output", [
+    "ComputerUseError: click [Past action]: no requested input sent",
+    "Window 0: Editor\n1 text Help: A point outside the captured windows causes an error.",
+])
+def test_prior_output_cannot_turn_an_uncertain_write_into_a_refusal(model_server, tmp_path, earlier_output):
+    code = f"""
+from computer_use.errors import ComputerUseError
+print({earlier_output!r})
+raise ComputerUseError(dict(code='input_unavailable', target='foreground return', effect='possible',
+                            detail='The foreground could not be restored'), method='write')
+"""
+    reply = _model_tool_reply(model_server, tmp_path, code)
+    assert reply.startswith("OUTCOME: unconfirmed")
+    assert earlier_output in reply
+    assert "The foreground could not be restored\nEffect: possible" in reply
+
+
 @pytest.mark.parametrize("coverage", ["complete", "partial"])
 def test_agent_uses_full_failure_evidence_for_preparation_only_input(model_server, tmp_path, coverage):
     code = f"""
@@ -112,15 +142,7 @@ actual = dict(coverage={coverage!r}, omitted_effects=0, effects=[
 error.impact = dict(attempts=[dict(dispatch='notDispatched', cleanup='complete', actual=actual)])
 raise error
 """
-    server = model_server([tool_call(code), answer("I will inspect the editor.")])
-
-    async def run():
-        config = AgentConfig(workspace=str(tmp_path), check_desktop=False)
-        async with create_agent(server.model(), config=config) as agent:
-            await agent.invoke({"query": "Enter text in the editor."})
-
-    asyncio.run(run())
-    (reply,) = [message["content"] for message in server.requests[1]["messages"] if message["role"] == "tool"]
+    reply = _model_tool_reply(model_server, tmp_path, code)
     assert "Effect: possible" in reply
     if coverage == "complete":
         assert "Requested input was not dispatched." in reply
