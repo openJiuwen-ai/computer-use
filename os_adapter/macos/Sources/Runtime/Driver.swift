@@ -185,7 +185,7 @@ import CoreGraphics
                                 "nativeHeldDragStateV1",
                                 "nativeAppHeldDragV1", "nativeAppInput:drag_begin", "nativeAppInput:drag_move", "nativeAppInput:drag_end",
                                 "nativeWindowReadVisibility", "nativeElementReadVisibility",
-                                "nativeWindowKeyProviderV1",
+                                "nativeWindowKeyProviderV1", "nativeRetainedInputScopeV1", "nativeResponseCatalogueV1",
                                 "nativeBackgroundApplicationReopen",
                                 "nativeAppChangeEvents",
                                 "nativeQueryActionProfile", "nativeFocusedReadV1", "nativePreservedWindowReadRefresh",

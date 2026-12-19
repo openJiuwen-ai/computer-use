@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from asyncio import sleep
 from dataclasses import dataclass
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -21,8 +22,85 @@ if TYPE_CHECKING:
     from computer_use.protocol.png import PNG
 
 
+_SETTLING_SECONDS = 0.4
+# NativeResponseCatalogueV1 compares this many nodes in the original
+# window. Previous size only schedules a probe; never limit the actual read.
+_RESPONSE_TREE_LIMIT = 256
+
+
+def _can_overlap(controller):
+    return {"nativePostwriteForegroundReturn", "nativeResponseCatalogueV1"}.issubset(controller.port.capabilities)
+
+
 def _node_count(metadata):
     return metadata.node_count
+
+
+@dataclass
+class ClickResponse:
+    """The remainder of a click watch, on the initiating call's clock."""
+
+    until: float
+    wait: bool = True
+    presentation: bool = False
+    monitor_until: float | None = None
+
+    @property
+    def release_at(self):
+        return self.until if self.monitor_until is None else self.monitor_until
+
+    @classmethod
+    def protected(cls, controller, started, *, presentation=False):
+        """Share the original click's interval with the following script read."""
+        budget = current_operation_budget()
+        if budget is None or not _can_overlap(controller):
+            return None
+        available = budget.target_available_ms()
+        now = monotonic()
+        # The separate script read can collect during this interval. Keeping
+        # the serial wait's half-target reserve here would check a cold click
+        # too soon. An explicit deadline still needs room for cleanup.
+        monitor = started + _SETTLING_SECONDS
+        hard = budget.available_ms()
+        if hard is not None:
+            monitor = min(monitor, now + (hard - hard // 2) / 1000)
+        until = min(monitor, now + available / 1000)
+        if until <= monotonic():
+            return None
+        return cls(until, wait=not presentation, presentation=presentation, monitor_until=monitor)
+
+    async def check_presentation(self, controller, related, directory):
+        """An already buffered editor selection can precede a workspace switch."""
+        if not self.presentation:
+            return False
+        self.presentation = False
+        if not related.new_surfaces(directory) or monotonic() >= self.until:
+            return False
+        try:
+            await related.changes._wait_after(  # pylint: disable=protected-access
+                controller, directory.get("appChange"), collection_ms=0, settling_deadline=self.until,
+            )
+        except Exception as error:  # noqa: BLE001 - an optional event never replaces a live observation
+            diagnostic({"kind": "foreground_observation_fallback", "reason": type(error).__name__})
+        return True
+
+    def collecting_early(self):
+        return self.wait and monotonic() < self.until
+
+    async def settle(self, *, without_capture=False):
+        """Keep the writer through the response when a read will not be doing so."""
+        if not self.wait:
+            return
+        remaining = (self.release_at if without_capture else self.until) - monotonic()
+        if remaining <= 0:
+            return
+        budget = current_operation_budget()
+        if budget is not None:
+            available = budget.available_ms()
+            if available is not None:
+                remaining = min(remaining, available / 1000)
+        if remaining > 0:
+            await sleep(remaining)
 
 
 @dataclass(frozen=True)
@@ -34,6 +112,26 @@ class PostwriteChanges:
     before_image: PNG | None = None
     recover_window_layout: bool = False
     response_watched: bool = False
+    response: ClickResponse | None = None
+
+    @property
+    def can_compare_tree(self):
+        return self.before_tree is not None and captured_metadata(self.before_tree).node_count <= _RESPONSE_TREE_LIMIT
+
+    def can_start_tree(self, directory):
+        # A visual-only source or an incomplete walk cannot establish that
+        # early content is current. Collect it once at the original boundary.
+        token = directory.get("responseRevision")
+        return self.can_compare_tree and isinstance(token, str) and bool(token)
+
+    def needs_response_tree(self, part, sampled, current):
+        """A changed receipt alone cannot rule out a subsequent embedded dialog."""
+        token = sampled.get("responseRevision")
+        stable = (
+            isinstance(token, str) and token and token == current.get("responseRevision")
+            and sampled.get("appChange") == current.get("appChange") and sampled.get("appChange") is not None
+        )
+        return not stable or part.tree is None or bool(part.gaps) or self.needs_observation(part)
 
     def has_late_window_layout(self, first, item, sampled, current):
         """Use an original-window notification to recover an otherwise unchanged tree."""
@@ -94,7 +192,8 @@ class PostwriteChanges:
         if self.response_watched:
             return ()
         _, events = await self._wait_after(
-            controller, directory.get("appChange"), collection_ms=collection_ms, settling_started=settling_started,
+            controller, directory.get("appChange"), collection_ms=collection_ms,
+            settling_deadline=settling_started + _SETTLING_SECONDS,
         )
         return events
 
@@ -106,12 +205,34 @@ class PostwriteChanges:
         An unsupported watch falls back to the original in-call observation.
         """
         after = self.baseline
-        for _ in range(2):
+        overlap = _can_overlap(controller)
+        end = settling_started + _SETTLING_SECONDS
+        budget = current_operation_budget()
+        if overlap and budget is not None and not budget.target_available_ms():
+            # A slow input spent its optional wait. Keep restoration through
+            # the next capture without forcing an extra immediate observation.
+            # The idle alarm is only a maximum lease, never a new wait.
+            return ClickResponse(end, wait=False)
+        for attempt in range(2):
             change, events = await self._wait_after(
-                controller, after, collection_ms=0, settling_started=settling_started,
+                controller, after, collection_ms=0, settling_deadline=end,
             )
             if change is None:
                 return None
+            # Only element focus/selection already queued on entry can be
+            # shared. A notification that woke a suspended waiter may itself
+            # come from a new window whose workspace activation is in flight.
+            # Keep that presentation check and restitution inside the click.
+            if (
+                not attempt and overlap and change.get("elapsedMs") == 0
+                and "AXFocusedUIElementChanged" in events
+                and set(events).issubset({"AXFocusedUIElementChanged", "AXSelectedTextChanged"})
+            ):
+                response = ClickResponse.protected(
+                    controller, settling_started, presentation="AXSelectedTextChanged" in events,
+                )
+                if response is not None:
+                    return response
             if change["reason"] == "timeout" or set(events).difference({
                 "AXFocusedUIElementChanged", "AXMainWindowChanged", "AXFocusedWindowChanged",
             }):
@@ -119,7 +240,7 @@ class PostwriteChanges:
             after = change
         return None
 
-    async def _wait_after(self, controller, sampled, *, collection_ms, settling_started):
+    async def _wait_after(self, controller, sampled, *, collection_ms, settling_deadline):
         budget = current_operation_budget()
         unavailable = (
             "missing_operation_budget" if budget is None else "missing_write_epoch" if self.baseline is None
@@ -140,7 +261,6 @@ class PostwriteChanges:
         # remaining call for new facts/pixels/publication. This is a reserve,
         # never a duration we deliberately sleep or a fresh operation deadline.
         reserve = max(collection_ms, available // 2)
-        settling_deadline = settling_started + 0.4
 
         def wait_limit(remaining_ms):
             return min(int((settling_deadline - monotonic()) * 1000), remaining_ms - reserve)

@@ -138,11 +138,22 @@ import ApplicationServices
             case .objectAction, .objectSelection: break
             }
         }
+        var stage: SampleNativeClickPreparationPass.Stage = .afterPreparation
         func exposeWithWheel() async throws -> Bool {
-            if let preparation = try SampleNativeClickPreparationPass.run(plan, boundary: boundary) {
+            let initial = try SampleNativeClickPreparationPass.run(plan, boundary: boundary)
+            if let preparation = initial {
                 try await prepareReceiver(preparation)
             }
-            return try await NativeClickExposurePipeline.run(plan, boundary: boundary, receipt: receipt, evidence: evidence)
+            let exposure = try await NativeClickExposurePipeline.run(
+                plan, boundary: boundary, receipt: receipt, evidence: evidence)
+            if case .scrolled = exposure { return true }
+            if let initial, initial.kind == .click, !initial.needed, plan.pointer?.count == 1,
+                plan.offer.delivery == .windowDirected, !plan.command.foreground,
+                let viewport = exposure.unpreparedViewport(receipt, evidence)
+            {
+                stage = .sameWindow(viewport)
+            }
+            return false
         }
         var wheelExposed = false
         if let cover = plan.offer.coveringSibling, case .element(let unit) = plan.target {
@@ -158,14 +169,14 @@ import ApplicationServices
             wheelExposed = try await exposeWithWheel()
         }
         try ConfirmNativeClickPreparationPass.run(boundary)
-        var current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, afterPreparation: true)
+        var current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, stage: stage)
         if let preparation = current, !preparedBusinessPoint || needsExposedReceiverPreparation(
                 offer: plan.offer, wheelExposed: wheelExposed, receiverNeeded: preparation.needed)
         {
             // Exposure can change the control receiver. Only now prepare the
             // actual click, retaining the original target and request.
             try await prepareReceiver(preparation)
-            current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, afterPreparation: true)
+            current = try SampleNativeClickPreparationPass.run(plan, boundary: boundary, stage: .afterPreparation)
         }
         if current?.needed == true {
             throw NativePreparationUnavailable(

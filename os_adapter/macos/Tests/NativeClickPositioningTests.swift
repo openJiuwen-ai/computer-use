@@ -9,6 +9,66 @@ import XCTest
     private let point = CGPoint(x: 24, y: 36)
     private let windowID: CGWindowID = 827
 
+    func testReadyWindowResamplesThePointWithoutRepeatingItsDirectoryWalk() throws {
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let mapping = WindowGeometry.WindowMapping(
+            id: windowID, pid: 821, frame: frame, title: nil, width: 120, height: 80)
+        let viewport = NativeElementViewport(
+            frame: frame, clipped: frame, exposure: nil, verticalClip: nil, mapping: mapping,
+            requiresExactElementHit: false)
+        let receipt = NativeExecutionReceipt(target: [:], onEffect: {})
+        let evidence = NativeClickEvidence(target: [:], family: "macos.windowDirected.v1")
+        let sample = NativeClickExposurePipeline.Result.visible(viewport)
+        let ready = sample.unpreparedViewport(receipt, evidence)
+        XCTAssertEqual(ready?.mapping.id, windowID)
+        XCTAssertNil(NativeClickExposurePipeline.Result.scrolled.unpreparedViewport(receipt, evidence))
+        XCTAssertNil(NativeClickExposurePipeline.Result.notApplicable.unpreparedViewport(receipt, evidence))
+        evidence.record(.init(kind: .focusNotification, phase: .willSend, detail: "local activation", window: windowID))
+        XCTAssertNil(sample.unpreparedViewport(receipt, evidence))
+        receipt.recordPreparation("selected another document")
+        XCTAssertNil(sample.unpreparedViewport(receipt, .init(target: [:], family: "macos.windowDirected.v1")))
+        typealias Stage = SampleNativeClickPreparationPass.Stage
+        var calls = [String]()
+        for stage in [Stage.initial, .sameWindow(viewport), .afterPreparation] {
+            try stage.check(scope: { calls.append("scope") }, operation: { calls.append("operation") })
+        }
+        XCTAssertEqual(calls, ["scope", "operation", "scope"])
+    }
+
+    func testPreparedElementDoesNotQueryTheDirectoryToCopyItsPoint() async throws {
+        enum Stop: Error { case cancelled }
+        let window = AXUIElementCreateApplication(821)
+        let unit = NativeElementPointerUnit(application: .current, window: window, element: window)
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let mapping = WindowGeometry.WindowMapping(
+            id: windowID, pid: 821, frame: frame, title: nil, width: 120, height: 80)
+        let preparation = NativeClickWindowPreparation(
+            pointer: unit.pointerUnit(mapping: mapping), point: point, needed: false,
+            elementGeometry: .init(
+                mapping: mapping, frame: frame, visible: frame, candidate: .init(point: point, source: .center)))
+        for (prepared, count, expected) in [(true, 1, "guard"), (true, 2, "scope"), (false, 1, "scope")] {
+            let intent = try NativePointerIntent(
+                unit: "pointer_sequence", kind: "click", parameters: ["button": "left", "count": count],
+                foreground: false, element: true)
+            var stages = [String]()
+            do {
+                try await unit.deliver(
+                    intent,
+                    check: {
+                        stages.append("scope");
+                        throw Stop.cancelled
+                    },
+                    guardOperation: {
+                        stages.append("guard");
+                        throw Stop.cancelled
+                    }, onDispatch: { XCTFail() }, onPosted: { XCTFail() }, onCleanupUnknown: { XCTFail() },
+                    clickPreparation: prepared ? preparation : nil)
+                XCTFail("cancelled input reached dispatch")
+            } catch Stop.cancelled {}
+            XCTAssertEqual(stages, [expected])
+        }
+    }
+
     func testDirectPressCanRejectAChangedReceiverBeforeAnyBusinessEvent() async throws {
         let sequence = try click(positionBeforeGesture: false)
         var events = [CGEventType]()

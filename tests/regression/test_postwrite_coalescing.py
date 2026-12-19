@@ -18,6 +18,23 @@ from computer_use.session.observation_data import retain_observation_data
 from computer_use.session.results import result_receipt
 
 
+def test_cleanup_loss_is_not_swallowed_by_an_unrelated_exception_handler(monkeypatch):
+    from computer_use.interaction.agent.observations import _Script, observation_scope
+
+    def failed_release(self):
+        raise RuntimeError("unconfirmed click return")
+
+    monkeypatch.setattr(_Script, "close", failed_release)
+    try:
+        raise ValueError("caught outside the script")
+    except ValueError:
+        with pytest.raises(RuntimeError, match="unconfirmed click return"), observation_scope():
+            pass
+    with pytest.raises(ValueError, match="actual script failure") as error, observation_scope():
+        raise ValueError("actual script failure")
+    assert any("unconfirmed click return" in note for note in error.value.__notes__)
+
+
 @pytest.fixture
 def editor():
     controller, app = setup()
@@ -62,6 +79,36 @@ def editor():
 
 def test_no_public_batch_interface(editor):
     assert not hasattr(editor.app, "batch")
+
+
+@pytest.mark.parametrize("mode", ["bound", "legacy", "other-platform"])
+def test_native_retained_element_uses_admission_not_a_preliminary_catalogue(editor, mode):
+    controller = editor.controller
+    if mode != "legacy":
+        controller.transport.capabilities = ("nativeRetainedInputScopeV1",)
+    if mode == "other-platform":
+        controller.transport.platform = "linux"
+    with execution_scope(editor.app._executor):
+        first = editor.first.click()
+        last = editor.second.type_text("123")
+    assert first.status == last.status == "dispatched"
+    assert editor.events == ["input", "input", "read"]
+    assert [call.args[1].node for call in controller.engine.execute.await_args_list] == ["field-1", "field-2"]
+    assert controller.reader.directory.scoped_surfaces.await_count == (0 if mode == "bound" else 2)
+
+
+@pytest.mark.parametrize("failure", ["blocked_by_modal", "stale_target"])
+def test_native_retained_element_preserves_live_admission_failure(editor, failure):
+    editor.controller.transport.capabilities = ("nativeRetainedInputScopeV1",)
+    editor.controller.engine.execute.side_effect = ComputerUseError({
+        "code": failure, "effect": "none", "detail": "Receiver changed.", "target": "bound element",
+    })
+    with pytest.raises(ComputerUseError) as caught:
+        editor.first.click()
+    assert caught.value.code == failure
+    editor.controller.engine.execute.assert_awaited_once()
+    assert editor.controller.engine.execute.await_args.args[1].node == "field-1"
+    editor.controller.reader.directory.scoped_surfaces.assert_not_awaited()
 
 
 def test_script_receipts_do_not_force_a_capture_or_borrow_a_future_frame(editor):
@@ -442,8 +489,9 @@ def test_click_uses_only_confirmed_toggle_progress_to_shorten_the_watcher(editor
     assert probe.await_args.kwargs["max_nodes"] == 1
 
 
-@pytest.mark.parametrize("mode", ["values", "late_window", "silent", "unsupported", "cancel"])
-def test_click_keeps_foreground_ownership_through_settling_not_through_next_input(editor, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["values", "late_window", "silent", "unsupported", "cancel", "late_selection"])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_click_keeps_foreground_ownership_through_settling_not_through_next_input(editor, monkeypatch, mode, overlap):
     import asyncio
     from contextlib import asynccontextmanager
 
@@ -452,6 +500,9 @@ def test_click_keeps_foreground_ownership_through_settling_not_through_next_inpu
 
     port = editor.controller.port
     editor.controller.transport.capabilities = ("nativeAppChangeEvents",)
+    if overlap:
+        editor.controller.transport.capabilities += ("nativePostwriteForegroundReturn", "nativeResponseCatalogueV1")
+    opened = mode in ("late_window", "late_selection")
     epoch = {"session": "session", "application": "editor", "incarnation": "process", "token": "process:7"}
 
     @asynccontextmanager
@@ -459,7 +510,7 @@ def test_click_keeps_foreground_ownership_through_settling_not_through_next_inpu
         yield SimpleNamespace(token="leased", target=None, remaining=lambda: 900)
 
     async def changes(token, target, app, timeout, *, after, delay_ms):
-        if mode == "late_window" and after == "process:11":
+        if opened and after == "process:11":
             editor.events.append("presentation")
             return {**epoch, "token": "process:11", "reason": "timeout", "events": []}
         assert (token, app, after) == ("leased", "editor", "process:7")
@@ -471,7 +522,10 @@ def test_click_keeps_foreground_ownership_through_settling_not_through_next_inpu
             raise ComputerUseError({"code": "unsupported", "target": "watch", "detail": "No observer", "effect": "none"})
         if mode == "silent":
             return dict(**epoch, reason="timeout", events=[])
-        return {**epoch, "token": "process:9", "reason": "event", "events": ["AXValueChanged"]}
+        # Showing the window can itself produce the first value or selection
+        # event. Its workspace switch may still be in progress at this point.
+        events = ["AXSelectedTextChanged", "AXFocusedUIElementChanged"] if mode == "late_selection" else ["AXValueChanged"]
+        return {**epoch, "token": "process:9", "reason": "event", "events": events, "elapsedMs": 165 if opened else 0}
 
     def click(*args, **kwargs):
         owner = current_return.get()
@@ -487,7 +541,7 @@ def test_click_keeps_foreground_ownership_through_settling_not_through_next_inpu
         return ForegroundReturnReceipt(None, (), Cleanup.COMPLETE)
 
     monkeypatch.setattr(port.calls, "operation", read_token)
-    if mode == "late_window":
+    if opened:
         from compat_application_fixtures import directory, surface
 
         facts = directory(surface("a"), surface("b"), surface("new"))
@@ -514,9 +568,340 @@ def test_click_keeps_foreground_ownership_through_settling_not_through_next_inpu
         assert editor.events.index("watch") < editor.events.index("returned")
         assert first.observation_status == "available"
     else:
-        pending = ["presentation"] if mode == "late_window" else []
+        pending = ["presentation"] if opened else []
         assert editor.events == ["input", "watch", *pending, "returned", "receipt", "read"]
         assert first.observation is explicit
+
+
+@pytest.mark.parametrize("mode", [
+    "explicit", "automatic", "write", "impact", "failed", "idle", "cancel",
+    "host_cancel", "cancel_during_read", "return_lost", "idle_failure", "finish_budget", "return_lost_after_read",
+    "legacy_driver", "slow_input", "impact_after_read", "shutdown", "idle_shutdown", "idle_cancel",
+    "late_focus", "window_focus", "unknown_timing", "image",
+])
+def test_focus_only_click_overlaps_the_required_capture_and_keeps_its_original_owner(editor, monkeypatch, mode):
+    import asyncio
+    import threading
+    from contextlib import asynccontextmanager
+
+    from computer_use.client.execution import ExecutionCancellation
+    from computer_use.native.contracts import Cleanup
+    from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
+    from computer_use.session.operations import current_operation_budget
+
+    port = editor.controller.port
+    editor.controller.transport.capabilities = ("nativeAppChangeEvents", "nativePostwriteForegroundReturn")
+    if mode != "legacy_driver":
+        editor.controller.transport.capabilities += ("nativeResponseCatalogueV1",)
+    editor.controller.transport.close = lambda: None
+    epoch = {"session": "session", "application": "editor", "incarnation": "process", "token": "process:7"}
+    cancellation = ExecutionCancellation()
+    returned = threading.Event()
+    original = editor.controller.interfaces.read.side_effect
+
+    @asynccontextmanager
+    async def read_token(*_, **kwargs):
+        yield SimpleNamespace(token="leased", target=None, remaining=lambda: 900)
+
+    async def changes(token, target, app, timeout, *, after, delay_ms):
+        editor.events.append("focus" if after == epoch["token"] else "wait")
+        if after != epoch["token"]:
+            return {**epoch, "token": "process:8", "reason": "timeout", "events": []}
+        event = "AXFocusedWindowChanged" if mode == "window_focus" else "AXFocusedUIElementChanged"
+        timing = {} if mode == "unknown_timing" else {"elapsedMs": 165 if mode == "late_focus" else 0}
+        return {**epoch, "token": "process:8", "reason": "event", "events": [event], **timing}
+
+    def click(*args, **kwargs):
+        owner = current_return.get()
+        if owner is not None:
+            owner.operation, owner.session = "deferred-foreground", editor.controller.transport.session_identity
+            budget = current_operation_budget()
+            budget.target_deadline = budget._clock() + 0.180
+            if mode == "finish_budget":
+                budget.deadline = budget._clock() + 1.5
+            if mode == "slow_input":
+                budget.target_deadline = budget._clock() - 0.02
+        editor.events.append("input")
+        return {
+            "status": "dispatched", "target": "ordinary", "detail": "sent once",
+            "appChangeBaseline": epoch, "appChangeInputBaseline": epoch,
+        }
+
+    async def read(*args, **kwargs):
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        if mode == "cancel_during_read":
+            cancellation.cancel()
+            await asyncio.sleep(1)
+        if mode == "failed":
+            raise RuntimeError("failed explicit read")
+        return original(*args, **kwargs)
+
+    def finish(operation, *args):
+        assert operation == "deferred-foreground"
+        editor.events.append("returned")
+        returned.set()
+        if mode in {"return_lost", "idle_failure", "return_lost_after_read"}:
+            raise RuntimeError("lost foreground return")
+        return ForegroundReturnReceipt(None, (), Cleanup.COMPLETE)
+
+    monkeypatch.setattr(port.calls, "operation", read_token)
+    port.app_changes = changes
+    port.finish_foreground_return = AsyncMock(side_effect=finish)
+    editor.controller.engine.execute.side_effect = click
+    editor.controller.interfaces.read.side_effect = read
+    failure = {
+        "failed": RuntimeError, "cancel": asyncio.CancelledError, "cancel_during_read": asyncio.CancelledError,
+        "return_lost": ComputerUseError, "idle_failure": ComputerUseError, "return_lost_after_read": ComputerUseError,
+    }.get(mode)
+    with (
+        pytest.raises(failure) if failure else nullcontext() as caught,
+        execution_scope(editor.app._executor, cancellation),
+    ):
+        first = editor.first.click()
+        assert first.status == "dispatched" and result_receipt(first) is editor.receipts[0]
+        if mode in ("legacy_driver", "late_focus", "window_focus", "unknown_timing"):
+            assert editor.events == ["input", "focus", "wait", "returned"]
+        elif mode == "slow_input":
+            assert editor.events in (["input"], ["input", "returned"])
+        else:
+            assert editor.events == ["input", "focus"]
+        if mode in (
+            "explicit", "cancel", "failed", "cancel_during_read", "return_lost_after_read", "legacy_driver",
+            "slow_input", "impact_after_read",
+        ):
+            explicit = editor.app.read(full=True)
+            assert first.observation is explicit
+            if mode == "impact_after_read":
+                assert first.impact is None and returned.is_set()
+        elif mode == "image":
+            editor.app.read(view="image")
+            assert editor.events == ["input", "focus", "read", "returned"]
+        elif mode == "write":
+            assert editor.second.type_text("next").status == "dispatched"
+            assert editor.events == ["input", "focus", "returned", "input"]
+        elif mode == "impact":
+            assert first.impact is None and returned.is_set()
+        elif mode == "host_cancel":
+            cancellation.cancel()
+        elif mode in ("shutdown", "idle_shutdown", "idle_cancel"):
+            if mode != "shutdown":
+                assert returned.wait(timeout=1)
+            if mode == "idle_cancel":
+                cancellation.cancel()
+            else:
+                editor.app._executor.close()
+        elif mode in ("idle", "idle_failure"):
+            assert returned.wait(timeout=1)
+            assert editor.events == ["input", "focus", "returned"]
+    if mode in ("host_cancel", "cancel_during_read", "shutdown", "idle_shutdown", "idle_cancel"):
+        assert editor.events == ["input", "focus", "returned"]
+        assert not port.calls.retired
+    if mode in ("return_lost", "idle_failure", "return_lost_after_read"):
+        assert caught.value.scope_cleanup == "unknown"
+        assert caught.value.action_receipt.status == "dispatched"
+        assert caught.value.effect == "possible"
+        if mode != "idle_failure":
+            assert caught.value.observation.text == "Observed after 1 inputs"
+            assert caught.value.observation_status == "available"
+    if mode in ("legacy_driver", "slow_input"):
+        assert editor.events.count("read") == 1
+    if mode == "finish_budget":
+        assert 0 < port.finish_foreground_return.await_args.args[1] <= 1500
+    assert len(editor.receipts) == (2 if mode == "write" else 1)
+    assert editor.events.count("returned") == port.finish_foreground_return.await_count == 1
+    if mode in ("explicit", "automatic"):
+        assert editor.events == ["input", "focus", "read", "returned"]
+
+
+@pytest.mark.parametrize("suffix", ["idle", "impact", "reading", "short_budget", "short_target"])
+def test_capture_reserve_is_not_the_end_of_click_protection(monkeypatch, suffix):
+    """A 225 ms popup may switch desktops after the first 210 ms read allowance."""
+    import asyncio
+
+    from computer_use.interaction.agent import observations
+    from computer_use.interaction.read.views import changes
+
+    async def run():
+        events = []
+        clock = [10.0]
+        hard = 260 if suffix == "short_budget" else None
+        soft = 175 if suffix == "short_target" else 420
+        budget = SimpleNamespace(target_available_ms=lambda: min(soft, hard or soft), available_ms=lambda: hard)
+        monkeypatch.setattr(changes, "current_operation_budget", lambda: budget)
+        monkeypatch.setattr(changes, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(observations, "monotonic", lambda: clock[0])
+
+        async def delay(seconds):
+            # Execute the idle alarm without relying on the machine's load.
+            clock[0] += seconds
+
+        monkeypatch.setattr(changes, "sleep", delay)
+        monkeypatch.setattr(observations, "asyncio", SimpleNamespace(
+            Lock=asyncio.Lock, sleep=delay, create_task=asyncio.create_task, shield=asyncio.shield,
+        ))
+        controller = SimpleNamespace(port=SimpleNamespace(capabilities=(
+            "nativePostwriteForegroundReturn", "nativeResponseCatalogueV1",
+        )))
+        response = changes.ClickResponse.protected(controller, clock[0])
+        executor = SimpleNamespace(register_foreground_return=lambda _: None, forget_foreground_return=lambda _: None)
+        queue = observations.ScriptObservations(controller, executor)
+        queue.pending = SimpleNamespace(
+            related=SimpleNamespace(changes=SimpleNamespace(response=response)), receipt={}, outcome=None,
+        )
+
+        async def finish(outcome, primary):
+            events.append(round(clock[0] - 10, 3))
+
+        result = SimpleNamespace(seal_impact=lambda: None, on_impact=lambda *_: None)
+        queue.protect(result, finish)
+        if suffix == "idle":
+            await queue._response.timer
+        else:
+            if suffix in ("reading", "short_target"):
+                await response.settle()
+                assert clock[0] == pytest.approx(10 + min(0.4, soft / 1000))
+                queue.pending.outcome = object()
+            await queue._finish_response()
+        expected = {"short_budget": 0.13, "short_target": 0.175}
+        assert events == [expected.get(suffix, 0.4)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["key", "new_sheet", "restored", "unknown", "timeout", "another_write", "read"])
+def test_click_presentation_shares_only_live_unchanged_followup_evidence(editor, monkeypatch, mode):
+    from contextlib import asynccontextmanager
+
+    from compat_application_fixtures import directory, surface
+    from computer_use.interaction.query.instances.scope import adopt, sample_directory
+    from computer_use.native.contracts import Cleanup, Knowledge, NativeImpact
+    from computer_use.native.foreground_return import ForegroundReturnReceipt, current_return
+    from computer_use.session.interfaces import DeliveredWindowContext, LookupContext
+
+    controller, app = editor.controller, editor.app
+    controller.transport.capabilities = (
+        "nativeAppChangeEvents", "nativePostwriteForegroundReturn", "nativeResponseCatalogueV1",
+        "nativeRetainedInputScopeV1", "nativeWindowScope", "nativeKeyboardIntents",
+    )
+    port = controller.port
+    epoch = {"session": "session", "application": "editor", "incarnation": "process", "token": "process:7"}
+    root = WindowIdentity.of(app._instance.members["a"])
+    app._instance.window_contexts[root] = DeliveredWindowContext(root, LookupContext(root), 1)
+    facts = directory(surface("a"), surface("b"))
+    facts["appChange"] = dict(epoch, token="process:10")
+    if mode == "new_sheet":
+        facts["surfaces"].append(dict(surface("child", parent="a"), modal=True))
+        facts["focusedWindow"] = "child"
+
+    @asynccontextmanager
+    async def read_token(*_, **kwargs):
+        yield SimpleNamespace(token="leased", target=None, remaining=lambda: 900)
+
+    async def changes(*args, after, delay_ms, **kwargs):
+        if after == epoch["token"]:
+            return {
+                **epoch, "token": "process:8", "reason": "event",
+                "events": ["AXSelectedTextChanged", "AXFocusedUIElementChanged"], "elapsedMs": 0,
+            }
+        assert 0 < delay_ms <= 400 and after == "process:10"
+        editor.events.append("presentation")
+        return {**facts["appChange"], "reason": "timeout", "events": []}
+
+    def click(*args, **kwargs):
+        editor.events.append("input")
+        owner = current_return.get()
+        if owner is not None:
+            owner.operation, owner.session = "deferred-foreground", controller.transport.session_identity
+        return {
+            "status": "dispatched", "target": "field", "detail": "sent once",
+            "appChangeBaseline": epoch, "appChangeInputBaseline": epoch,
+        }
+
+    def finish(*args):
+        editor.events.append("return")
+        changed = {"restored": Knowledge.YES, "unknown": Knowledge.UNKNOWN}.get(mode, Knowledge.NO)
+        impact = NativeImpact("complete", (), changed, "notUsed", foreground_restoration=(
+            "restored" if mode == "restored" else "notNeeded"
+        ))
+        return ForegroundReturnReceipt(impact, (), Cleanup.COMPLETE)
+
+    def live(*args, **kwargs):
+        editor.events.append("sample")
+        if mode == "timeout":
+            raise TimeoutError("optional catalogue timed out")
+        return facts
+
+    original = controller.interfaces.read.side_effect
+
+    async def read(*args, **kwargs):
+        if mode == "read":
+            await sample_directory(controller, app)
+        if mode == "new_sheet":
+            adopt(controller, app, facts)
+            child = WindowIdentity.of(facts["surfaces"][-1])
+            app._instance.window_contexts[root] = DeliveredWindowContext(child, LookupContext(child), 2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(port.calls, "operation", read_token)
+    port.app_changes = changes
+    port.finish_foreground_return = AsyncMock(side_effect=finish)
+    controller.engine.execute.side_effect = click
+    controller.interfaces.read.side_effect = read
+    controller.reader.directory.scoped_surfaces.side_effect = live
+    with execution_scope(app._executor):
+        first = editor.first.click()
+        assert first.status == "dispatched"
+        if mode == "read":
+            assert app.read(full=True) is first.observation
+        elif mode == "another_write":
+            editor.second.type_text("continue")
+        else:
+            app.press_key("Return", window=0)
+    assert editor.events.count("return") == 1
+    if mode == "read":
+        assert editor.events == ["input", "sample", "read", "return"]
+        return
+    assert editor.events.count("input") == 2
+    assert editor.events.index("return") < editor.events.index("input", 1)
+    if mode == "new_sheet":
+        assert editor.events.index("presentation") < editor.events.index("return")
+        assert controller.engine.execute.call_args.args[1].root_window == "child"
+    else:
+        assert editor.events.count("sample") == (2 if mode in ("restored", "unknown") else 1)
+        assert controller.engine.execute.call_args.args[1].root_window == "a"
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_a_lost_foreground_return_does_not_abandon_another_click_or_held_drag(shutdown):
+    import asyncio
+    from unittest.mock import Mock
+
+    from computer_use.client.execution import SessionExecutor
+
+    async def run():
+        executor = SessionExecutor(asyncio.get_running_loop())
+        transport = SimpleNamespace(session_identity=(1, "own"), close=Mock(), wait_closed=AsyncMock())
+        controller = SimpleNamespace(transport=transport)
+        executor.register(controller)
+        executor.register_held_drag(controller, "drag")
+        failed, other = Mock(), Mock()
+        failed.release = AsyncMock(side_effect=RuntimeError("unconfirmed click"))
+        other.release = AsyncMock()
+        executor.register_foreground_return(failed)
+        executor.register_foreground_return(other)
+        with pytest.raises(RuntimeError, match="unconfirmed click"):
+            if shutdown:
+                await executor.aclose()
+            else:
+                await executor.retire_inputs(None)
+        failed.release.assert_awaited_once()
+        other.release.assert_awaited_once()
+        transport.close.assert_called_once()
+        transport.wait_closed.assert_awaited_once()
+        assert not executor._held_drags
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("explicit", [False, True])

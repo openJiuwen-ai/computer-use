@@ -16,7 +16,13 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import FrozenRecord, freeze
 from computer_use.interaction.agent.observations import current_observations
-from computer_use.interaction.query.instances.membership import ancestor, ancestry, in_scope, retained_window_node
+from computer_use.interaction.query.instances.membership import (
+    ancestor,
+    ancestry,
+    in_scope,
+    native_retained_input,
+    retained_window_node,
+)
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
     allowed,
@@ -791,11 +797,12 @@ class AgentInterfacePipeline:
             return None
         return replace(target, node=None)
 
-    def _bound_window_key(self, ui: UIHandle, target: Binding, identity: WindowIdentity, key: object) -> bool:
+    def _bound_window_input(self, ui: UIHandle, target: Binding, identity: WindowIdentity, key: object) -> bool:
         """A delivered root needs no child selection. Native input still proves the live boundary."""
         transport = self.controller.transport
+        plain_key = isinstance(key, str) and "+" not in key
         if (
-            not isinstance(key, str) or "+" in key
+            not plain_key and not native_retained_input(transport)
             or target != getattr(ui, "_window_identity", None)
             # pylint: disable-next=protected-access
             or ui._input_context != identity
@@ -812,7 +819,9 @@ class AgentInterfacePipeline:
         # A visual-only first read may still need the directory's provider opt-in.
         status = ((instance.directory or {}).get("provider") or {}).get("status")
         prepared = status in {"alreadyEnabled", "alreadyAttempted", "requestReturned", "unsupported"}
-        if not prepared and not (status == "notRequested" and "nativeWindowKeyProviderV1" in transport.capabilities):
+        if not prepared and not (
+            plain_key and status == "notRequested" and "nativeWindowKeyProviderV1" in transport.capabilities
+        ):
             return False
         content = root.get("content")
         return (
@@ -868,8 +877,8 @@ class AgentInterfacePipeline:
         # pylint: disable-next=protected-access
         target = target or self.keyboard_context(ui, require_observed=ui._anchor is None)
         identity = WindowIdentity(target.root_window, target.surface, target.instance)
-        bound_key = select_key_context and self._bound_window_key(ui, target, identity, parameters.get("key"))
-        directory = None if bound_key else await refresh(self.controller, ui)
+        bound = implicit and self._bound_window_input(ui, target, identity, parameters.get("key"))
+        directory = None if bound else await refresh(self.controller, ui)
         observations = current_observations(self.controller) if implicit else None
         if observations is not None:
             refreshed, live = await observations.refresh_receiver(ui, directory)
@@ -879,6 +888,8 @@ class AgentInterfacePipeline:
                 # pylint: disable-next=protected-access
                 target = self.keyboard_context(ui, require_observed=ui._anchor is None)
                 directory = live = instance_state(ui).directory
+            elif directory is not None:
+                directory = live
             target = observations.modal_receiver(ui, target, live)
             identity = WindowIdentity(target.root_window, target.surface, target.instance)
         if select_key_context and directory is not None:

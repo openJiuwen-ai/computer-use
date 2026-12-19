@@ -490,8 +490,6 @@ enum NativeAnchoredWheelHit {
         return NativeAnchoredWheelHit.candidates(in: bounds, preferredLeafFrame: preferredLeafFrame)
     }
 
-    func exposure() throws -> NativeElementViewport.Exposure? { try viewport().exposure }
-
     private func validatePhysicalWindow() throws {
         if let qtComboChoice {
             guard CFEqual(qtComboChoice.popup, window), try qtComboChoice.confirms() else {
@@ -1424,8 +1422,8 @@ enum NativeAnchoredWheelHit {
         return try geometryWithHit().geometry
     }
 
-    func geometryWithHit() throws -> (geometry: Geometry, hit: AXUIElement?) {
-        let sampled = try sample(frozen: frozenGeometry)
+    func geometryWithHit(in viewport: NativeElementViewport? = nil) throws -> (geometry: Geometry, hit: AXUIElement?) {
+        let sampled = try sample(frozen: frozenGeometry, in: viewport)
         // A distinct member is selected by the Python semantic resolver and
         // guarded by its native fact dependencies. Extra points inside a
         // viewport still need to hit the selected receiver.
@@ -1895,7 +1893,10 @@ enum NativeAnchoredWheelHit {
         guard request.kind == kind, request.start == nil, request.end == nil else {
             throw DriverError("element pointer contract requires its original addressed intent", code: .invalidRequest)
         }
-        try check()
+        // A prepared single click only copies its selected point here.
+        // NativePointerUnit checks cancellation on entry and revalidates
+        // the full scope and hit after readiness, before any event or focus.
+        if request.kind != .click || request.count != 1 || clickPreparation?.elementGeometry == nil { try check() }
         let selected = try geometry(prepared: clickPreparation?.elementGeometry)
         let pointer = pointerUnit(mapping: selected.mapping)
         let cellContinuation: NativeCellPointerContinuation?

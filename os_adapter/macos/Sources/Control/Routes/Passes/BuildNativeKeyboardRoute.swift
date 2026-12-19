@@ -216,7 +216,10 @@ import ApplicationServices
                     try boundary.check()
                     try handoffScope?.validateLocalWindowSelection(requireSelected: true)
                 }
-                let original = unconstrained && windowHandoff == nil && visibilityWindow == nil ? originalState : nil
+                let plainInsert = keyboard.kind == .insert && addressed && contract.within.isEmpty
+                let original =
+                    (unconstrained || plainInsert) && windowHandoff == nil && visibilityWindow == nil
+                    ? originalState : nil
                 try checkReceiverQuery(keyboard, unit: dispatchUnit, delivery: delivery, original: original,
                                        operation: op, handoff: handoffScope, check: check)
                 return try await dispatchUnit.deliver(
@@ -297,11 +300,14 @@ import ApplicationServices
             try handoff.validateLocalWindowSelection(requireSelected: true)
             return
         }
-        // Discovering the original local window's receiver is read-only
-        // even for a chord or a focused descendant. Full checks precede
-        // foreground handback and every down, including the first modifier.
-        guard request.kind == .key, unit.windowCommandScope,
-            unit.element == nil, unit.receiverRelation == nil,
+        // Discovery is read-only for local keys and literal insertion.
+        // Full checks still precede handback and each down, including the
+        // first modifier or scalar. Clipboard and replacement have extra
+        // effects and keep their own earlier boundary.
+        let windowReceiver = unit.windowCommandScope && unit.element == nil
+        let insertReceiver = request.kind == .insert && (windowReceiver || unit.originalAddressedElement)
+        guard request.kind == .key && windowReceiver || insertReceiver, unit.receiverRelation == nil,
+            unit.cellEditor == nil,
             let original, original.windowRoute == "yes", original.scopeRoute == "yes",
             original.window.map({ CFEqual($0, unit.window) }) == true,
             let recipient = delivery.processRecipient, let window = recipient.localKeyboardWindow,

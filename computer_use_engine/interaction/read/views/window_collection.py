@@ -200,6 +200,12 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     supplemental = None
     settling_started = None
     first_collection_ms = 0
+    response = getattr(getattr(related, "changes", None), "response", None)
+    # A speculative directory can itself span the end of the interval.
+    # Always reconcile it even when there is no remaining time to sleep.
+    check_response = response is not None and response.wait and (
+        response.collecting_early() or "responseRevision" in directory
+    )
     if not request.explicit_read and related is not None and related.seek_editor and principal_error is None:
         editor = await reader.related_editor(ui, plan, directory, permitted)
         if editor is not None:
@@ -217,8 +223,27 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     while True:
         plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(directory, parts, permitted)
-        work = plan.next()
+        start_tree = not check_response or (
+            plan.principal == related.original.root_window and related.changes.can_start_tree(change_directory)
+            and not related.new_surfaces(change_directory)
+        )
+        work = plan.next(trees_only=check_response) if start_tree else None
         if work is None:
+            # The first content capture can already show the response while
+            # the app is still presenting its dialog. Reconcile at the end of
+            # the original interval even without a second AX notification.
+            finish_response = check_response
+            if finish_response:
+                check_response = False
+                await response.settle()
+                if not parts and plan.early_tree is not None:
+                    # A failed speculative capture used none of the ordinary
+                    # principal's attempts. Start from the late catalogue.
+                    initial = True
+                    plan.attempted.pop(plan.early_tree, None)
+                    plan.attempted_tree_roots.pop(plan.early_tree, None)
+                    plan.early_tree = None
+                recheck_pending, change_waited = True, True
             can_wait_for_change = not recheck_pending and not change_waited and related is not None
             has_change_baseline = (
                 can_wait_for_change and related.changes is not None and related.changes.baseline is not None
@@ -302,14 +327,34 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             if capture_recheck:
                 reconciled_captures = capture_changes
             try:
-                directory = await refresh(controller, ui, accessibility=related is not None or view != "image")
+                directory = await refresh(
+                    controller, ui, accessibility=related is not None or view != "image",
+                    **({"response_window": plan.early_tree.window} if finish_response and plan.early_tree else {}),
+                )
                 permitted = scoped_members(ui, related, directory)
+                if finish_response and not parts and not request.explicit_window:
+                    plan.anchor = anchor = related.preferred(directory, anchor)
                 plan.update(directory, permitted)
+                if finish_response and not parts:
+                    principal, principal_error = plan.principal, plan.selection_error
                 for part in parts:
                     part.recheck_image_after_timeout(directory)
+                if finish_response and plan.early_tree in plan.order:
+                    for part in parts:
+                        if part.identity == plan.early_tree:
+                            if related.changes.needs_response_tree(part, change_directory, directory):
+                                plan.changed(part.identity, frozenset({"tree"}))
+                            break
             except Exception as error:  # noqa: BLE001 - optional recheck cannot erase captured content
                 await source.reconcile_close(controller, related, directory, error)
                 collection_gaps.append(_collection_gap("directory", error))
+                if finish_response:
+                    # No proof of stability. Use only the original live
+                    # binding and keep any outstanding pixels.
+                    raise_unrecoverable_observation_error(controller, directory["session"], read_generation, error)
+                    if plan.early_tree in plan.order:
+                        plan.changed(plan.early_tree, components(view))
+                    continue
                 break
             continue
         identity, member_view, recollecting = work
@@ -338,11 +383,17 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
         )
         if initial_app_root:
             initial = False
-            directory, permitted, principal, principal_error, observed = await read_initial_window(
-                controller, ui, plan, directory, member_view, first, parts, source, retain,
-            )
+            try:
+                directory, permitted, principal, principal_error, observed = await read_initial_window(
+                    controller, ui, plan, directory, member_view, first, parts, source, retain,
+                )
+            except (ComputerUseError, TimeoutError) as error:
+                if not check_response:
+                    raise
+                raise_unrecoverable_observation_error(controller, directory["session"], read_generation, error)
+                continue
             anchor = plan.anchor
-            if observed:
+            if observed or check_response:
                 continue
         initial = False
         if key not in permitted or WindowIdentity.of(permitted[key]) != identity:
@@ -393,7 +444,8 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             member_request = replace(
                 request, explicit_window=False, explicit_read=False, full=False, view=member_view,
             ) if automatic else request
-            generation = controller.port.connection.session_identity if optional_pixels or automatic else None
+            replacing_early = recollecting and identity == plan.early_tree and "tree" in components(member_view)
+            generation = read_generation if replacing_early else controller.port.connection.session_identity
             try:
                 with (
                     controller.port.calls.limit(600) if optional_pixels else nullcontext(),
@@ -411,7 +463,10 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                         **source.member_options(controller, ui, member_request, item, member_view, recollecting),
                     )
             except (ComputerUseError, TimeoutError) as error:
-                if not (optional_pixels or automatic):
+                if check_response:
+                    raise_unrecoverable_observation_error(controller, directory["session"], read_generation, error)
+                    continue
+                if not (optional_pixels or automatic or replacing_early):
                     if expired_image_trees(error) is not None:
                         retain_expired_image_trees(error, (part.tree for part in parts if part.tree is not None))
                     raise

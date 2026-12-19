@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from computer_use.interaction.query.instances.membership import native_retained_input, retained_window_node
 from computer_use.interaction.query.instances.scope import refresh_element_scope
 from computer_use.interaction.requests import ExecuteAction
 from computer_use.pipeline import Contract, Effect, Pass
@@ -23,8 +24,19 @@ def create(*, controller: SessionController):
         deadline boundary. A closed Window is never rebound to a new one.
         """
         if request.snapshot is not None:
+            snapshot = request.snapshot
+            if (
+                request.on_pre_input_directory is None and not request.intent.global_input
+                and native_retained_input(controller.transport)
+                and snapshot["binding"] == request.target and retained_window_node(request.owner, snapshot)
+            ):
+                # No receiver to select here. Validate provenance locally. The
+                # native input query and dispatch each resolve this exact node,
+                # its original window and the current modal boundary.
+                controller.interfaces.validate_snapshot(request.owner, snapshot, allow_unknown=True)
+                return request
             directory = await refresh_element_scope(
-                controller, request.owner, (request.snapshot,), request.target,
+                controller, request.owner, (snapshot,), request.target,
                 need_accessibility=request.on_pre_input_directory is not None,
             )
             if directory is not None and request.on_pre_input_directory is not None:

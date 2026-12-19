@@ -11,12 +11,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.query.instances.scope import resolve
+from computer_use.interaction.query.instances.scope import resolve, sample_directory
 from computer_use.interaction.read.accessibility.preparation import PrepareSnapshotPipeline
 from computer_use.interaction.read.acquisition.images.capture import window_family_pixel_time
 from computer_use.interaction.read.model import MenuAppObservation
 from computer_use.native.preview import follow_window_preview
 from computer_use.native.queries import write_result_observation
+from computer_use.native.query.directory import complete_surface_directory
 from computer_use.native.scopes import FixedWindowUnconfirmed
 from computer_use.pipeline.core import Control
 from computer_use.session.operations import current_operation_budget
@@ -24,9 +25,9 @@ from computer_use.session.operations import current_operation_budget
 from .application_view import application_content, read_unselected
 from .collection import observation_members
 from .menus import InterfaceMenuPipeline
-from .related import RelatedRead
+from .related import RelatedRead, original_lifecycle
 from .source import observation_source
-from .window_collection import collect_window_batch
+from .window_collection import collect_window_batch, raise_unrecoverable_observation_error
 from .window_delivery import deliver_windows, displayed_members, render_members
 from .window_parts import ViewRequest
 from .window_reader import WindowReader, window_images
@@ -57,6 +58,25 @@ class InterfaceReadPipeline:
         self.windows = WindowReader(controller)
         self.preparation = PrepareSnapshotPipeline()
 
+    async def _early_directory(self, ui, view, related):
+        """A speculative sample must not retire a binding or publish an empty app."""
+        controller, changes = self.controller, related.changes
+        if view != "image" and changes.can_compare_tree:
+            generation = controller.port.connection.session_identity
+            try:
+                sampled = await sample_directory(controller, ui, response_window=related.original.root_window)
+            except (ComputerUseError, TimeoutError) as error:
+                raise_unrecoverable_observation_error(controller, related.original.session, generation, error)
+            else:
+                if (
+                    complete_surface_directory(sampled) and changes.can_start_tree(sampled)
+                    and original_lifecycle(related.original, sampled, related.original_window) == "observed"
+                    and not related.new_surfaces(sampled)
+                ):
+                    return sampled
+        await changes.response.settle()
+        return None
+
     async def run(
         self,
         ui: UIHandle,
@@ -80,10 +100,20 @@ class InterfaceReadPipeline:
         """
         # pylint: disable-next=protected-access
         controller, instance = self.controller, ui._instance
+        changes = getattr(related, "changes", None)
+        response = getattr(changes, "response", None)
         try:
+            sampled = None
+            if response is not None and response.collecting_early():
+                sampled = await self._early_directory(ui, view, related)
             directory, first = await resolve(
                 controller, ui, view, lookup_installed=explicit_read and menu_path is None,
+                **({"sampled": sampled} if sampled is not None else {}),
             )
+            if response is not None and await response.check_presentation(controller, related, directory):
+                # A presentation wait can change the recipient or replace
+                # the newly discovered window. Collect current facts again.
+                directory, first = await resolve(controller, ui, view)
         except ComputerUseError as error:
             source = observation_source(controller.transport.platform)
             explicit_fixed_read = isinstance(error, FixedWindowUnconfirmed) and explicit_read

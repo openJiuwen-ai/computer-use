@@ -5,14 +5,31 @@ import AppKit
 /// Bounded preparation of the original target, within the selected delivery.
 /// Scrolls are preparation effects; they never reset or replay the click.
 @MainActor enum NativeClickExposurePipeline {
+    enum Result {
+        case notApplicable, visible(NativeElementViewport), scrolled
+
+        /// A placement sample can feed final hit testing only while the
+        /// initial receiver check was followed exclusively by queries.
+        @MainActor func unpreparedViewport(_ receipt: NativeExecutionReceipt, _ evidence: NativeClickEvidence)
+            -> NativeElementViewport?
+        {
+            guard case .visible(let viewport) = self, receipt.cleanup == "complete", receipt.preparation.isEmpty,
+                evidence.preparation.isEmpty
+            else { return nil }
+            return viewport
+        }
+    }
+
     static func run(
         _ plan: NativeClickPlan, boundary: NativeUnitBoundary, receipt: NativeExecutionReceipt,
         evidence: NativeClickEvidence
-    ) async throws -> Bool {
-        guard case .element(let unit) = plan.target else { return false }
+    ) async throws -> Result {
+        guard case .element(let unit) = plan.target else { return .notApplicable }
         let deadline = min(RequestDiagnostics.deadline ?? .infinity, ProcessInfo.processInfo.systemUptime + 3)
         var steps = 0
-        while let exposure = try unit.exposure() {
+        while true {
+            let viewport = try unit.viewport()
+            guard let exposure = viewport.exposure else { return steps > 0 ? .scrolled : .visible(viewport) }
             try boundary.checkConditions()
             guard steps < 8, ProcessInfo.processInfo.systemUptime < deadline else {
                 throw DriverError(
@@ -24,6 +41,5 @@ import AppKit
                 boundary: boundary, receipt: receipt, evidence: evidence)
             steps += 1
         }
-        return steps > 0
     }
 }

@@ -9,11 +9,13 @@ import Foundation
 enum AXPeerRead {
     enum Demand: Sendable {
         case surface
+        case response
         case control(
             writable: [String], actions: NativeActionDetail, profile: AXAttributeReader.Profile, extras: [String])
     }
     struct Packet {
         var surface: CFArray?
+        var response: CFArray?
         var catalogue: AXFactEncoding.AttributeCatalogue?
         var selection: AXAttributeReader.Selection?
         var attributes: AXAttributeReader.Packet?
@@ -79,13 +81,16 @@ enum AXPeerRead {
         func active() -> Bool { ProcessInfo.processInfo.systemUptime < until }
         var packet = Packet()
         switch demand {
-        case .surface:
-            let keys = [kAXRoleAttribute, kAXChildrenAttribute]
+        case .surface, .response:
+            let keys: [String]
+            if case .response = demand { keys = NativeResponseEvidence.fields }
+            else { keys = [kAXRoleAttribute, kAXChildrenAttribute] }
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success, let raw,
                 CFArrayGetCount(raw) == keys.count
             else { return nil }
-            packet.surface = raw
+            if case .response = demand { packet.response = raw }
+            else { packet.surface = raw }
         case .control(let writable, let actions, let profile, let extras):
             var raw: CFArray?
             guard AXUIElementCopyAttributeNames(element, &raw) == .success, let raw else { return nil }

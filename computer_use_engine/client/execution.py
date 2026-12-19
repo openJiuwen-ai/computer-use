@@ -33,13 +33,13 @@ class ExecutionCancellation:
             return
         self._executors.add(executor)
         if self.cancelled.is_set():
-            self._retire_held_drags(executor)
+            self._retire_inputs(executor)
 
-    def _retire_held_drags(self, executor):
+    def _retire_inputs(self, executor):
         # Retire only an owned input resource. This never admits input after
         # cancellation, reconnects a driver, or bypasses an execution guard.
         if executor.loop is not None and not executor.loop.is_closed():
-            self._cleanup.append(asyncio.run_coroutine_threadsafe(executor.retire_held_drags(), executor.loop))
+            self._cleanup.append(asyncio.run_coroutine_threadsafe(executor.retire_inputs(self), executor.loop))
 
     def track_task(self, task):
         self._tasks.add(task)
@@ -69,7 +69,7 @@ class ExecutionCancellation:
         for task in tuple(self._tasks):
             task.get_loop().call_soon_threadsafe(task.cancel)
         for executor in tuple(self._executors):
-            self._retire_held_drags(executor)
+            self._retire_inputs(executor)
 
 
 @contextmanager
@@ -105,6 +105,7 @@ class SessionExecutor:
         self._resources = {}
         self.preview_targets = None
         self._held_drags = {}
+        self._foreground_returns = {}
         self._resource_cleanup = asyncio.Lock()
         self._early_activity_reports = {}
         _executors.add(self)
@@ -116,9 +117,13 @@ class SessionExecutor:
         except RuntimeError:
             return False
 
+    @property
+    def stopping(self):
+        return self._closed or self._closing
+
     def _start(self):
         with self._start_lock:
-            if self._closed or self._closing:
+            if self.stopping:
                 raise RuntimeError("Computer session is closed")
             if self.loop is not None:
                 return
@@ -147,7 +152,7 @@ class SessionExecutor:
 
         async def invoke():
             nonlocal cancellation_error
-            if self._closed or self._closing:
+            if self.stopping:
                 raise RuntimeError("Computer session is closed")
             if cancellation is not None and cancellation.cancelled.is_set():
                 raise asyncio.CancelledError()
@@ -197,7 +202,7 @@ class SessionExecutor:
         return self._wait(invoke)
 
     def register(self, controller):
-        if self._closed or self._closing:
+        if self.stopping:
             raise RuntimeError("Computer session is closed")
         transport = getattr(controller, "transport", None)
         if self.preview_targets is not None and hasattr(transport, "configure_preview"):
@@ -215,8 +220,30 @@ class SessionExecutor:
         if held is not None and held[1] == gesture_id:
             self._held_drags.pop(id(controller))
 
-    async def retire_held_drags(self):
-        """Release cancelled holds via the original bounded driver shutdown."""
+    def register_foreground_return(self, queue):
+        self._foreground_returns[queue] = _cancellation.get()
+
+    def forget_foreground_return(self, queue):
+        self._foreground_returns.pop(queue, None)
+
+    async def _release_foreground_returns(self, *, cancellation=None, shutdown=False):
+        # A missing confirmation retires its own generation. Always join the
+        # other leases, mouse releases and transports before raising it.
+        failure = None
+        for queue, owner in tuple(self._foreground_returns.items()):
+            if shutdown or owner is cancellation:
+                try:
+                    await queue.release()
+                except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - join the other owned leases
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note(str(error))
+        return failure
+
+    async def retire_inputs(self, cancellation):
+        """Join retained click cleanup and release cancelled mouse holds."""
+        failure = await self._release_foreground_returns(cancellation=cancellation)
         async with self._resource_cleanup:
             for key, held in tuple(self._held_drags.items()):
                 controller, _, transport, identity, _ = held
@@ -224,9 +251,15 @@ class SessionExecutor:
                 if (controller.transport is not transport
                         or getattr(transport, "session_identity", None) != identity):
                     continue
-                transport.close()
-                if hasattr(transport, "wait_closed"):
-                    await transport.wait_closed()
+                try:
+                    transport.close()
+                    if hasattr(transport, "wait_closed"):
+                        await transport.wait_closed()
+                except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001 - close the other held drags
+                    if failure is None:
+                        failure = error
+        if failure is not None:
+            raise failure
 
     async def _release_held_drag(self, controller):
         held = self._held_drags.get(id(controller))
@@ -369,8 +402,8 @@ class SessionExecutor:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            failure = await self._release_foreground_returns(shutdown=True)
             async with self._resource_cleanup:
-                failure = None
                 for controller in tuple(self._resources.values()):
                     try:
                         await self._close_resource(controller)

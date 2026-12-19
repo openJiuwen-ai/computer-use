@@ -10,6 +10,7 @@ from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
 from computer_use.interaction.query.instances.scope import sample_directory
+from computer_use.interaction.read.views.changes import ClickResponse
 from computer_use.interaction.write.impact import actual_impact
 from computer_use.native.queries import write_result_observation
 from computer_use.session.events import action_completed
@@ -58,6 +59,8 @@ async def watch_foreground_return(controller, app, related):
             events = await changes.watch_click(controller, settling_started=settling_started)
             if events is None:
                 return None
+            if isinstance(events, ClickResponse):
+                return replace(related, changes=replace(changes, response_watched=True, response=events))
         if checked is not None or events:
             # Even AXValueChanged can be the first symptom of a new window.
             # The workspace switch may arrive *after* the AX notification.
@@ -103,7 +106,7 @@ def merge_return(impact, delta):
     return {**impact, "attempts": (*earlier, attempt)}
 
 
-async def complete_return(owner, outcome, primary):
+async def complete_return(owner, outcome, primary, *, published=False):
     """Always retire unconfirmed cleanup on the owning generation and preserve accepted input."""
     if owner.operation is None:
         return
@@ -139,7 +142,7 @@ async def complete_return(owner, outcome, primary):
             failure.action_receipt = freeze_result(receipt)
         # Only the pending operation deferred its ordinary action event. Its
         # host gets this one receipt even if observation was cancelled.
-        if owner.receipt is not None:
+        if owner.receipt is not None and not published:
             # A deferred read can retain this exact receipt. Publishing a copy would
             # identify the same write as an earlier action when printed.
             try:
@@ -159,3 +162,4 @@ async def complete_return(owner, outcome, primary):
                 setattr(failure, name, getattr(outcome, name))
         if failure is not primary:
             raise failure
+    return delta

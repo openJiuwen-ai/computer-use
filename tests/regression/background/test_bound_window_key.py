@@ -113,3 +113,24 @@ def test_first_image_key_uses_native_provider_preparation_only_when_supported():
     controller.reader.directory._query.assert_not_awaited()
     writes.assert_awaited_once()
     assert writes.await_args.args[0].target == Binding("session", "owner:a", "a", "surface:a")
+
+
+@pytest.mark.parametrize("method", ["shortcut", "insert", "paste"])
+@pytest.mark.parametrize("scenario", ["direct", "child", "not-requested", "legacy"])
+def test_keyboard_does_not_reselect_a_delivered_native_root(method, scenario):
+    controller, app, window = fixed_window(delivered="editor" if scenario == "child" else "a")
+    if scenario != "legacy":
+        controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
+    if scenario == "not-requested":
+        app._instance.directory["provider"]["status"] = "notRequested"
+    writes = AsyncMock(return_value="dispatched")
+    controller.interfaces.write = SimpleNamespace(arun=writes)
+    if method == "shortcut":
+        app.press_key("super+a", window=window)
+    elif method == "insert":
+        app.type_text("x", window=window)
+    else:
+        app.paste("x", window=window)
+    assert controller.reader.directory._query.await_count == (0 if scenario == "direct" else 1)
+    writes.assert_awaited_once()
+    assert writes.await_args.args[0].target.root_window == ("editor" if scenario == "child" else "a")

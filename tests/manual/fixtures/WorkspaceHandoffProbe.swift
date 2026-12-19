@@ -50,7 +50,8 @@ let root = URL(fileURLWithPath: args[1], isDirectory: true)
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
 let scenario = args.dropFirst(3).first
-let lateForm = scenario == "late-form"
+let earlyResponse = scenario == "focus-before-form"
+let lateForm = scenario == "late-form" || earlyResponse
 let titleMode = lateForm ? nil : scenario
 let anchor = args[2] == "anchor"
 let warmTitle = !anchor && titleMode?.hasPrefix("sibling-") == true
@@ -168,10 +169,15 @@ final class LateFormOpener: NSView {
     override func mouseUp(with event: NSEvent) {
         record("up", event)
         guard !anchor, inputs.count == 2 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(175)) {
+        if earlyResponse {
+            setAccessibilityLabel("Early action reply")
+            NSAccessibility.post(element: self, notification: .focusedUIElementChanged)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(earlyResponse ? 225 : 175)) {
             let form = NSWindow(contentRect: NSRect(x: 410, y: 390, width: 260, height: 130),
                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             self.resultWindow = form
+            if earlyResponse { self.setAccessibilityLabel("Late opener warning") }
             form.title = "Owned delayed result"
             form.makeKeyAndOrderFront(nil)
             self.openedAt = Date().timeIntervalSince1970

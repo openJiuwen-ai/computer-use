@@ -126,11 +126,12 @@ import ApplicationServices
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose = .observation, profile: NativeInspectQuery.SurfaceProfile = .accessibility,
         modalHints: [NativeApplicationReader.ModalHint] = [],
+        response: NativeResponseEvidence.Request? = nil,
         reportIssue: ((NativeApplicationReader.WindowIssue) -> Void)? = nil
     ) throws -> [Window] {
         return try reader.windows(
             app, nativeWindows: nativeWindows, contentRoot: contentRoot, purpose: purpose, profile: profile,
-            modalHints: modalHints, reportIssue: reportIssue)
+            modalHints: modalHints, response: response, reportIssue: reportIssue)
     }
 
     func inputBoundary(

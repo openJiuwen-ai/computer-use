@@ -135,7 +135,7 @@ enum NativeInspectQuery {
     case windowCatalogue(appName: String)
     case surfaceBatch(applications: [String], profile: SurfaceProfile)
     case launch
-    case surfaces(application: String, profile: SurfaceProfile)
+    case surfaces(application: String, profile: SurfaceProfile, responseWindow: String? = nil)
     case roots(application: String, applicationContent: Bool)
     case inputContext(
         within: [String], actuator: Actuator?, receiver: Receiver?, basis: [Dependency], currentReceiver: Bool)
@@ -205,12 +205,18 @@ enum NativeInspectQuery {
                 profile: hasProfile ? .visual : .accessibility)
         case "surfaces":
             let hasProfile = (raw as? [String: Any])?.keys.contains("profile") == true
-            let p = try object(raw, keys: hasProfile ? ["kind", "application", "profile"] : ["kind", "application"])
-            if hasProfile, try string(p["profile"], label: "profile") != "visual" {
+            let response = (raw as? [String: Any])?["profile"] as? String == "response"
+            var keys: Set<String> = ["kind", "application"]
+            if hasProfile { keys.insert("profile") }
+            if response { keys.insert("responseWindow") }
+            let p = try object(raw, keys: keys)
+            let profile = hasProfile ? try string(p["profile"], label: "profile") : nil
+            if let profile, profile != "visual" && profile != "response" {
                 throw DriverError("unsupported surface profile", code: .invalidRequest)
             }
             self = .surfaces(application: try string(p["application"], label: "application"),
-                             profile: hasProfile ? .visual : .accessibility)
+                profile: profile == "visual" ? .visual : .accessibility,
+                responseWindow: response ? try string(p["responseWindow"], label: "responseWindow") : nil)
         case "roots":
             let content = (raw as? [String: Any])?.keys.contains("applicationContent") == true
             let p = try object(raw, keys: content ? ["kind", "application", "applicationContent"] : ["kind", "application"])

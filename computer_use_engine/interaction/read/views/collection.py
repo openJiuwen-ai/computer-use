@@ -98,6 +98,7 @@ class CollectionPlan:
     capture_access_unavailable: bool = False
     capture_status: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
     deferred_images: dict[WindowIdentity, SharingControlContext] = field(default_factory=dict)
+    early_tree: WindowIdentity | None = None
 
     def automatic_only(self, directory, item):
         """A new independent window is outside the explicitly requested family."""
@@ -168,6 +169,15 @@ class CollectionPlan:
         self.order = tuple(
             WindowIdentity.of(permitted[key]) for key in dict.fromkeys((*priority, *keys)) if key in permitted
         )
+        # A new dialog can also change the opener's content. Prioritize
+        # the dialog, then finish only the original still-live window.
+        early = self.early_tree
+        if (
+            early is not None and early in self.requested and early.window in permitted
+            and WindowIdentity.of(permitted[early.window]) == early
+            and (newly_seen or early not in self.order)
+        ):
+            self.order = tuple(identity for identity in self.order if identity != early) + (early,)
         for identity in self.order:
             item = permitted[identity.window]
             root = item.get("node")
@@ -215,8 +225,10 @@ class CollectionPlan:
                 requested = requested | {"tree"} if identity.window in keys else frozenset({"tree"})
             self.requested[identity] = self.requested.get(identity, frozenset()) | requested
 
-    def next(self) -> tuple[WindowIdentity, str, bool] | None:
+    def next(self, *, trees_only: bool = False) -> tuple[WindowIdentity, str, bool] | None:
         for identity in self.order:
+            if trees_only and (identity.window != self.principal or self.attempted):
+                continue
             attempted = self.attempted.get(identity, frozenset())
             if identity not in self.attempted and len(self.attempted) >= self.limit:
                 continue
@@ -230,11 +242,17 @@ class CollectionPlan:
             missing = self.available_components(missing)
             if identity in self.deferred_images:
                 missing -= {"image"}
+            if trees_only:
+                # Pixels have no AX witness. Leave them outstanding until the
+                # protected click's last catalogue can select the right window.
+                missing &= {"tree"}
             if missing:
                 if identity == self.menu_origin and "tree" in missing:
                     missing = frozenset({"tree"})
                 self.attempted[identity] = attempted | missing
                 if "tree" in missing:
+                    if trees_only:
+                        self.early_tree = identity
                     self.attempted_tree_roots[identity] = self.tree_roots.get(identity)
                     self.pending_upgrades.discard(identity)
                 return identity, component_view(missing), bool(missing & changed)

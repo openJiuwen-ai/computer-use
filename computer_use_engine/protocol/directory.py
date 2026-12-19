@@ -85,6 +85,7 @@ _schemas = {
             kind=enum("surfaces"),
             application=identity,
             appChange=app_change.nullable().optional(),
+            responseRevision=unknown().optional(),
             surfaces=array(obj({**_surface_fields, "windowLayoutToken": unknown().optional()}), max=512),
             rootDiscoveryComplete=boolean(),
             endedWindows=array(

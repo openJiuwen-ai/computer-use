@@ -5,16 +5,17 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
-from contextvars import ContextVar
+from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import diagnostic
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.agent.requests import ActOnElement, ObserveUI, ResolveElement, UIKeyboard, UIPointer
 from computer_use.interaction.query.instances.membership import ancestor, retained_window_node
-from computer_use.interaction.query.instances.scope import sample_directory
+from computer_use.interaction.query.instances.scope import refresh, sample_directory
 from computer_use.native.contracts import Binding
 from computer_use.native.query.directory import select_surface
 from computer_use.native.scopes import window_binding
@@ -22,7 +23,13 @@ from computer_use.session.capture_options import visual_text_scope
 from computer_use.session.events import observation_after_receipt
 from computer_use.session.interfaces import WindowIdentity
 from computer_use.session.observation_data import observation_data
-from computer_use.session.operations import current_operation_budget, host_cancelled, operation, operation_budget
+from computer_use.session.operations import (
+    current_operation_budget,
+    host_cancelled,
+    operation,
+    operation_budget,
+    release_owned_resource,
+)
 from computer_use.session.results import PendingObservation
 
 if TYPE_CHECKING:
@@ -30,6 +37,7 @@ if TYPE_CHECKING:
 
     from computer_use.interaction.read.views.related import RelatedRead
     from computer_use.interaction.records import UIHandle
+    from computer_use.interaction.write.request.model import ObservedAction
     from computer_use.protocol.records import Record
 
 
@@ -94,6 +102,7 @@ class _Capture:
     related: RelatedRead
     observe: Callable
     result: PendingObservation
+    outcome: ObservedAction | None = None
 
     def covers(self, request):
         """Decide only whether a following request needs this UI before proceeding."""
@@ -145,8 +154,15 @@ class _Capture:
         return False
 
 
+@dataclass
+class _ProtectedClick:
+    capture: _Capture
+    finish: Callable
+    timer: asyncio.Task
+
+
 class ScriptObservations:
-    """Serialize the read decision with each input. Input and cleanup always run synchronously."""
+    """Serialize each input, its protected response and its one pending capture."""
 
     def __init__(self, controller, executor):
         self.controller = controller
@@ -156,6 +172,89 @@ class ScriptObservations:
         self._detached = False
         self._lock = asyncio.Lock()
         self._running = None
+        self._response: _ProtectedClick | None = None
+
+    def protect(self, result, complete):
+        """Keep the click's own native monitor only for its original settling interval."""
+        pending = self.pending
+        response = pending.related.changes.response
+
+        async def finish(primary=None):
+            response.presentation = False
+            try:
+                with release_owned_resource():
+                    return await complete(pending.outcome, primary)
+            finally:
+                result.seal_impact()
+                self.executor.forget_foreground_return(self)
+
+        async def on_idle():
+            # A script may be computing or sleeping. Do not keep the desktop
+            # leased until its next SDK call. An in-flight collection instead
+            # joins the same cleanup in its own finally block.
+            await asyncio.sleep(max(0, response.release_at - monotonic()))
+            async with self._lock:
+                await finish()
+
+        self.executor.register_foreground_return(self)
+        self._response = _ProtectedClick(pending, finish, asyncio.create_task(on_idle()))
+        result.on_impact(pending.receipt, self._inspect_impact)
+
+    async def release(self):
+        """Cancellation and shutdown may release the click, never start a read."""
+        async with self._lock:
+            await self._finish_response(cancelled=True)
+
+    async def _finish_response(self, primary=None, *, cancelled=False, directory=None):
+        guard = self._response
+        if guard is None:
+            return
+        timer = guard.timer
+        if timer.done():
+            self._response = None
+            timer.result()
+            return
+        # Only the holder of _lock may enter finish. The timer can be
+        # waiting for its deadline or the lock, never inside the RPC here.
+        timer.cancel()
+        try:
+            if not cancelled and not host_cancelled():
+                capture = guard.capture
+                response = capture.related.changes.response
+                if response.presentation and capture.outcome is None and primary is None:
+                    try:
+                        if directory is None:
+                            directory = await sample_directory(self.controller, capture.app)
+                        await response.check_presentation(self.controller, capture.related, directory)
+                    except (ComputerUseError, TimeoutError) as error:
+                        diagnostic({"kind": "foreground_observation_fallback", "reason": type(error).__name__})
+                await response.settle(without_capture=capture.outcome is None and primary is None)
+        finally:
+            # Keep the lease paired even if a second stop reaches our caller.
+            task = asyncio.create_task(guard.finish(primary))
+            try:
+                stop = None
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError as error:
+                        stop = error
+                delta = task.result()
+                if stop is not None:
+                    raise stop
+            finally:
+                self._response = None
+        return delta
+
+    def _inspect_impact(self, result):
+        async def resolve():
+            with operation_budget():
+                async with self._serialized():
+                    if self.pending is not None and result is self.pending.result:
+                        await self._finish_response()
+
+        if self._response is not None and not self.executor.is_owner:
+            self.executor.run(resolve)
 
     @asynccontextmanager
     async def _serialized(self):
@@ -173,26 +272,46 @@ class ScriptObservations:
     @asynccontextmanager
     async def step(self, request):
         async with self._serialized():
+            if self._response is not None and self._response.timer.done():
+                await self._finish_response()
             pending = self.pending
             if pending is not None and (
                 pending.session != self.controller.transport.session_identity or not pending.covers(request)
             ):
                 await self.publish()
+            # A fixed implicit key resolves its live receiver before the
+            # first input claim. All other writes must join the prior click now.
+            shared_key = (
+                pending is not None and self._response is not None and self._response.capture is pending
+                and isinstance(request, UIKeyboard) and request.window is not None
+                and request.target is None and not request.global_input and pending.related.changes.response.presentation
+            )
+            # A screenshot also needs protection. The read pipeline defers
+            # its pixels to the usual boundary under this same writer.
+            if not shared_key and not isinstance(request, ObserveUI):
+                await self._finish_response()
+            primary = None
             try:
                 yield
-            except Exception:
-                if self._detached:
+            except BaseException as error:
+                primary = error
+                if self._detached and isinstance(error, Exception):
                     await self.publish()
                 raise
             finally:
-                if self._detached:
-                    self.supersede()
+                try:
+                    if self._response is not None and (self._detached or self._response.capture is pending):
+                        await self._finish_response(primary)
+                finally:
+                    if self._detached:
+                        self.supersede()
 
     async def refresh_receiver(self, ui, directory):
         """Publish when necessary and return the live evidence for choosing a keyboard receiver."""
         pending = self.pending
         if pending is None and self._modal is None:
             return False, directory
+        optional = directory is None
         if directory is None:
             # Bound native keys do not require an AX catalogue. An optional
             # sample may reveal a new child but cannot revoke that route.
@@ -206,7 +325,16 @@ class ScriptObservations:
                 ):
                     raise
                 current_operation_budget().checkpoint()
+                await self._finish_response(cancelled=True)
                 return False, None
+        if self._response is not None:
+            delta = await self._finish_response(directory=directory)
+            if delta is None or not delta.unchanged:
+                # Restitution may have moved keyboard focus. Do not use the
+                # earlier sample as authority across an actual or unknown effect.
+                if optional:
+                    return await self.refresh_receiver(ui, None)
+                directory = await refresh(self.controller, ui)
         if pending is not None:
             original = pending.related.original.root_window
             if pending.related.new_surfaces(directory) or any(
@@ -270,6 +398,7 @@ class ScriptObservations:
     def _settle(self, pending, outcome):
         # The original public result retains the receipt. Only its UI fields
         # resolve here. This must never emit a second action event.
+        pending.outcome = outcome
         result = self.controller.adapters.action_result(pending.receipt, observation=outcome)
         pending.result.settle(result)
         self.pending = None
@@ -292,7 +421,10 @@ class ScriptObservations:
         pending = self.pending
         if pending is None or host_cancelled():
             return
+        primary = None
         try:
+            if self._response is not None and self._response.timer.done():
+                await self._finish_response()
             with (
                 self.controller.port.calls.public_call(),
                 observation_after_receipt(pending.receipt),
@@ -301,9 +433,13 @@ class ScriptObservations:
                 outcome = await pending.observe()
                 self._settle(pending, outcome)
                 return outcome
+        except BaseException as error:
+            primary = error
+            raise
         finally:
             if pending is self.pending:
                 self.supersede()
+            await self._finish_response(primary)
 
     async def read(self, owner, request, read):
         """Join the explicit read before acquisition, preserving its options and errors."""
@@ -344,7 +480,7 @@ class ScriptObservations:
         # A listener may inspect the same receipt on the session loop or in
         # a copied callback context. Never let it wait for its own capture.
         if (
-            self.pending is None or self.executor.is_owner or host_cancelled()
+            self.pending is None or self.executor.is_owner or self.executor.stopping or host_cancelled()
             or self._running is not None and self._running is current_operation_budget()
             or current_observations(self.controller) is not self
         ):
@@ -353,7 +489,13 @@ class ScriptObservations:
 
     def close(self):
         if not self._detached:
-            self.supersede()
+            try:
+                if self._response is not None and not self.executor.is_owner and not self.executor.stopping:
+                    # The public executor rejects work once stopped. This joins
+                    # only the original release, with no new input or reads.
+                    Context().run(self.executor.run, self.release)
+            finally:
+                self.supersede()
 
 
 class _Script:
@@ -361,15 +503,30 @@ class _Script:
         self.queues = {}
         self.closed = False
 
+    def __enter__(self):
+        self._token = _script.set(self)
+        return self
+
+    def __exit__(self, exc_type, primary, traceback):
+        try:
+            self.close()
+        except Exception as failure:
+            if primary is None:
+                raise
+            primary.add_note(f"Could not return the foreground after the last dispatched click: {failure}")
+        finally:
+            _script.reset(self._token)
+
     def finish(self, *, leaving=False):
         for queue in tuple(self.queues.values()):
             queue.finish(leaving=leaving)
 
     def close(self):
         self.closed = True
-        for queue in tuple(self.queues.values()):
-            queue.close()
-        self.queues.clear()
+        with ExitStack() as cleanup:
+            for queue in self.queues.values():
+                cleanup.callback(queue.close)
+            self.queues.clear()
 
 
 @contextmanager
@@ -378,20 +535,16 @@ def observation_scope():
     previous = _script.get()
     if previous is not None:
         previous.finish()
-    script = _Script()
-    token = _script.set(script)
-    try:
-        yield
-    except Exception as primary:
+    with _Script() as script:
         try:
+            yield
+        except Exception as primary:
+            try:
+                script.finish(leaving=True)
+            except Exception as failure:  # noqa: BLE001 - keep the original script failure
+                primary.add_note(f"Could not read after the last dispatched action: {failure}")
+            except BaseException as stop:
+                raise stop from primary
+            raise
+        else:
             script.finish(leaving=True)
-        except Exception as failure:  # noqa: BLE001 - keep the original script failure
-            primary.add_note(f"Could not read after the last dispatched action: {failure}")
-        except BaseException as stop:
-            raise stop from primary
-        raise
-    else:
-        script.finish(leaving=True)
-    finally:
-        script.close()
-        _script.reset(token)

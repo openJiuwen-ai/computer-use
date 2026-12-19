@@ -51,6 +51,7 @@ import ApplicationServices
         }
     }
     private let state: NativeDesktopState
+    let responseEvidence = NativeResponseEvidence()
     private let session: String
     /// Native window adapters share this directory's retained identities. The
     /// defaults are live OS queries; tests replace only these leaf adapters.
@@ -861,7 +862,8 @@ import ApplicationServices
     }
 
     func collectSurfaces(
-        _ application: String, profile: NativeInspectQuery.SurfaceProfile, deadline: TimeInterval
+        _ application: String, profile: NativeInspectQuery.SurfaceProfile, deadline: TimeInterval,
+        responseWindow: String? = nil
     ) async throws -> [String: Any] {
         guard ApplicationInstances<NSRunningApplication>.isInstanceSelector(application) else {
             throw DriverError(
@@ -898,7 +900,9 @@ import ApplicationServices
                 "writeStatus": activation.writeStatus?.rawValue as Any? ?? NSNull()
             ]
         }
+        var response: NativeResponseEvidence.Sample?
         func catalogue() throws -> ([NativeWindows.Window]?, [NativeApplicationAccess.Window]) {
+            response = nil
             // NativeWindows already classifies visible menus. Reuse those exact
             // facts; a second AX menu scan adds latency and can mix presentations.
             let native = windowServices.listIfAvailable(app)
@@ -920,6 +924,7 @@ import ApplicationServices
                 ax = try state.applications.windows(
                     app, nativeWindows: native ?? [], profile: profile,
                     modalHints: profile == .visual ? retainedModalHints(owner: app, native: native ?? []) : [],
+                    response: responseWindow.map { key in .init(window: key, publish: { response = $0 }) },
                     reportIssue: {
                         reasons.append($0.detail)
                         if $0.scope == .roots { rootDiscoveryComplete = false }
@@ -1166,6 +1171,9 @@ import ApplicationServices
         value["provider"] = provider
         value["focusedWindow"] = focusedWindow as Any? ?? NSNull()
         if let appChange { value["appChange"] = appChange.wire }
+        if let response, rootDiscoveryComplete, reasons.isEmpty {
+            value["responseRevision"] = responseEvidence.record(response)
+        }
         return value
     }
 }

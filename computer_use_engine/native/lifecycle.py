@@ -151,6 +151,15 @@ class CallLifecycle:
         finally:
             self._limit = previous
 
+    def retained_deadline(self) -> float:
+        """Carry the exact active claim limit through a click's deferred release."""
+        if self._limit is None or self._limit[0] is not asyncio.current_task():
+            raise RuntimeError("A retained click must belong to the active call")
+        budget = current_operation_budget()
+        if budget is not None and budget.deadline is not None:
+            return min(self._limit[1], budget.deadline)
+        return self._limit[1]
+
     def control(self, remaining: Callable[[], int]) -> Control:
         try:
             sink = getattr(self.port, "pipeline_diagnostic", None)

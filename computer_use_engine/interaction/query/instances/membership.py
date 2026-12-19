@@ -13,7 +13,13 @@ from computer_use.session.surface_content import content_within
 
 if TYPE_CHECKING:
     from computer_use.interaction.records import ElementSnapshot, UIHandle
+    from computer_use.native.port import NativePort
     from computer_use.protocol.records import NativeDirectory as DirectoryFacts
+
+
+def native_retained_input(port: NativePort) -> bool:
+    """The input operation checks the original binding and live window boundary together."""
+    return "nativeRetainedInputScopeV1" in getattr(port, "capabilities", ()) and port.platform == "macos"
 
 
 def ancestry(directory: DirectoryFacts, window: str, root: str) -> Knowledge:

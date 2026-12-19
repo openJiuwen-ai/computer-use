@@ -55,9 +55,10 @@ import ApplicationServices
         case .capturedText(let ref, let offset, let length):
             return try .fields(ReadCapturedNativeTextPass.run(
                 request, ref: ref, offset: offset, length: length, access: access))
-        case .surfaces(let application, let profile):
+        case .surfaces(let application, let profile, let responseWindow):
             return try await .fields(CollectNativeSurfacesPass.run(
-                request, application: application, profile: profile, access: access))
+                    request, application: application, profile: profile, responseWindow: responseWindow, access: access)
+            )
         case .roots(let application, let applicationContent):
             return try .fields(CollectNativeRootsPass.run(
                 request, application: application, applicationContent: applicationContent, access: access))

@@ -140,3 +140,60 @@ def test_image_key_never_retries_after_a_live_modal_rejects_the_retained_root():
     controller.reader.directory._query.assert_not_awaited()
     controller.interfaces.write.arun.assert_awaited_once()
     assert controller.interfaces.write.arun.await_args.args[0].target == target
+
+
+@pytest.mark.parametrize("gesture", ["click", "drag", "scroll"])
+@pytest.mark.parametrize("dialog", [False, True])
+def test_fixed_capture_gesture_has_no_window_to_reselect(gesture, dialog):
+    controller, app, window, target = positioned()
+    controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
+    if dialog:
+        # The dialog itself is the requested window, not a member selected
+        # from a composite of the document and its children.
+        app._instance.members["a"].update(kind="dialog", parentState="known", parent="b")
+    point = app.point((10, 12), window=window)
+    app._instance.delivered_image = image_for("b", "new-b")
+    if gesture == "click":
+        assert app.click(at=point, window=window) == "dispatched"
+    elif gesture == "drag":
+        assert app.drag(point, (20, 23), window=window) == "dispatched"
+    else:
+        assert app.scroll("down", at=point, window=window) == "dispatched"
+    controller.reader.directory._query.assert_not_awaited()
+    controller.interfaces.write.arun.assert_awaited_once()
+    action = controller.interfaces.write.arun.await_args.args[0]
+    assert action.target == target and action.intent.kind == gesture and not action.intent.global_input
+
+
+@pytest.mark.parametrize("code", ["blocked_by_modal", "snapshot_expired"])
+def test_fixed_capture_gesture_propagates_live_native_verdict_once(code):
+    controller, app, window, target = positioned()
+    controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
+    controller.interfaces.write.arun.side_effect = local_failure("changed window", code)
+    with pytest.raises(ComputerUseError) as failure:
+        app.click(at=(10, 12), window=window)
+    assert failure.value.code == code
+    controller.reader.directory._query.assert_not_awaited()
+    controller.interfaces.write.arun.assert_awaited_once()
+    assert controller.interfaces.write.arun.await_args.args[0].target == target
+
+
+@pytest.mark.parametrize("missing", ["membership", "native", "platform", "unbound"])
+def test_fixed_capture_gesture_keeps_membership_recovery(missing):
+    controller, app, window, target = positioned()
+    controller.transport.capabilities += ("nativeRetainedInputScopeV1",)
+    member = app._instance.members["a"]
+    identity = WindowIdentity.of(member)
+    if missing == "membership":
+        evidence = app._instance.evidence
+        evidence[identity] = replace(evidence[identity], membership=Knowledge.UNKNOWN)
+    elif missing == "native":
+        member["nativeWindow"] = False
+    elif missing == "platform":
+        controller.transport.platform = "windows"
+    else:
+        app._instance.delivered_image = app._instance.window_images[identity]
+        window = None
+    assert app.click(at=(10, 12), window=window) == "dispatched"
+    controller.reader.directory._query.assert_awaited_once()
+    assert controller.interfaces.write.arun.await_args.args[0].target == target

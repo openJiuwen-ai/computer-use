@@ -218,7 +218,7 @@ def adopt(controller, ui, directory, selection=None):
     return instance
 
 
-async def sample_directory(controller, ui, *, accessibility=True):
+async def sample_directory(controller, ui, *, accessibility=True, response_window=None):
     """Query without committing an optional probe as new input authority."""
     validate_session(controller, ui)
     state = controller.state(ui)
@@ -229,18 +229,19 @@ async def sample_directory(controller, ui, *, accessibility=True):
         running = RunningApplication(instance.selector, instance.name, instance.session)
     if running is None:
         raise local_failure("this UI has no observed application", "stale_target")
+    profile = SurfaceReadProfile.RESPONSE if response_window is not None else SurfaceReadProfile.ACCESSIBILITY
     return await controller.reader.directory.scoped_surfaces(
         running.application,
-        profile=SurfaceReadProfile.ACCESSIBILITY if accessibility else SurfaceReadProfile.VISUAL,
+        profile=profile if accessibility else SurfaceReadProfile.VISUAL,
         capabilities=controller.transport.capabilities,
         # pylint: disable-next=protected-access
-        root_window=ui._anchor if accessibility and getattr(ui, "_strict_window", False) else None,
+        root_window=ui._anchor if accessibility and getattr(ui, "_strict_window", False) else response_window,
     )
 
 
-async def refresh(controller, ui, *, accessibility=True):
+async def refresh(controller, ui, *, accessibility=True, response_window=None):
     """Refresh facts within the retained scope without changing the delivered input context."""
-    directory = await sample_directory(controller, ui, accessibility=accessibility)
+    directory = await sample_directory(controller, ui, accessibility=accessibility, response_window=response_window)
     adopt(controller, ui, directory)
     validate_session(controller, ui)
     return directory
@@ -347,7 +348,7 @@ async def refresh_element_scope(controller, ui, snapshots, primary, *, need_acce
     return directory
 
 
-async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup=True):
+async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup=True, sampled=None):
     """Discover windows, select an observation primary, and retain exact targets."""
     validate_session(controller, ui)
     state = controller.state(ui)
@@ -355,7 +356,12 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
         return await observe_application(controller, ui, state.running, view)
     # pylint: disable-next=protected-access
     if state.running is not None or ui._instance.session is not None:
-        directory = await refresh(controller, ui, accessibility=view != "image")
+        if sampled is None:
+            directory = await refresh(controller, ui, accessibility=view != "image")
+        else:
+            adopt(controller, ui, sampled)
+            validate_session(controller, ui)
+            directory = sampled
     else:
         # pylint: disable-next=protected-access
         selector = ui._instance.selector

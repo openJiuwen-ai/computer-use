@@ -584,6 +584,158 @@ import XCTest
         }
     }
 
+    func testClickResponseQueryNamesTheOnlyWindowWhoseContentCanBeCompared() throws {
+        let input = ["kind": "surfaces", "application": "app", "profile": "response"]
+        XCTAssertThrowsError(try NativeInspectQuery(input))
+        XCTAssertThrowsError(try NativeInspectQuery(input.merging(["rootWindow": "strict"]) { _, new in new }))
+        let targeted = input.merging(["responseWindow": "fixed"]) { _, new in new }
+        XCTAssertNoThrow(try NativeInspectQuery(targeted))
+        XCTAssertThrowsError(try NativeInspectQuery(targeted.merging(["profile": "visual"]) { _, new in new }))
+    }
+
+    func testClickResponseProbeDoesNotTouchOtherDocumentsContent() throws {
+        final class Owner: NSRunningApplication, @unchecked Sendable {
+            override var processIdentifier: pid_t { getpid() }
+        }
+        let owner = Owner(), fixture = Catalogue(count: 2)
+        var query = fixture.query()
+        query.pid = { _ in (.success, getpid()) }
+        query.configureMessaging = { _, _ in .success }
+        var inspected = Set<AXUIElement>()
+        query.batch = { node, keys in
+            guard keys.contains(kAXValueAttribute) else { return (.failure, nil) }
+            inspected.insert(node)
+            return (.success, Array(repeating: "value", count: keys.count) as CFArray)
+        }
+        let access = NativeApplicationAccess(windowQuery: query)
+        let original = try access.windows(owner)
+        XCTAssertTrue(inspected.isEmpty)
+        var confirmed = false
+        let ref = try XCTUnwrap(original.first(where: { $0.element == fixture.document })?.ref)
+        let windows = try access.windows(owner, response: .init(window: ref) { _ in confirmed = true })
+        XCTAssertEqual(windows.map(\.ref), original.map(\.ref))
+        XCTAssertTrue(confirmed)
+        XCTAssertEqual(inspected, [fixture.document, fixture.field])
+    }
+
+    func testClickResponseCanCoverAnOrdinaryFormWithoutScanningAnUnboundedList() throws {
+        let fixture = Catalogue()
+        var query = fixture.query()
+        query.configureMessaging = { _, _ in .success }
+        query.peerQuery = nil
+        var reads = 0
+        query.batch = { _, keys in
+            reads += 1
+            return (.success, Array(repeating: "ok", count: keys.count) as CFArray)
+        }
+        let items = (0..<480).map { AXUIElementCreateApplication(pid_t(10000 + $0)) }
+        func probe(_ count: Int, deadline: TimeInterval = .infinity) throws -> Int? {
+            let controls = Array(items.prefix(count))
+            var children = Dictionary(uniqueKeysWithValues: controls.map { ($0, [AXUIElement]()) })
+            children[fixture.document] = controls
+            return try NativeResponseEvidence.display(
+                fixture.document, children: children, otherWindows: [], until: deadline, query: query)?.count
+        }
+        XCTAssertEqual(try probe(160), 161)
+        XCTAssertEqual(reads, 161)
+        reads = 0
+        XCTAssertNil(try probe(480))
+        XCTAssertNil(try probe(160, deadline: 0))
+        XCTAssertEqual(reads, 0)
+    }
+
+    func testResponseCatalogueDistinguishesEmbeddedContentWithoutANewWindow() throws {
+        final class Owner: NSRunningApplication, @unchecked Sendable {
+            override var processIdentifier: pid_t { getpid() }
+        }
+        let owner = Owner(), fixture = Catalogue()
+        var query = fixture.query()
+        query.pid = { _ in (.success, getpid()) }
+        query.configureMessaging = { _, _ in .success }
+        var name = "Resolve next", x: CGFloat = 30, fieldError = AXError.attributeUnsupported
+        query.batch = { node, keys in
+            guard keys.contains(kAXValueAttribute), keys.contains(kAXPositionAttribute) else { return (.failure, nil) }
+            let values = keys.map { key -> CFTypeRef in
+                if key == kAXDescriptionAttribute && node == fixture.field { return name as CFString }
+                if key == kAXPositionAttribute {
+                    var point = CGPoint(x: x, y: 80)
+                    return AXValueCreate(.cgPoint, &point)!
+                }
+                var error = fieldError
+                return AXValueCreate(.axError, &error)!
+            }
+            return (.success, values as CFArray)
+        }
+        let embedded = AXUIElementCreateApplication(5600)
+        var inserted = false
+        let attribute = query.attribute
+        query.attribute = { node, key in
+            if node == embedded, key == kAXRoleAttribute { return kAXGroupRole as CFString }
+            return attribute(node, key)
+        }
+        query.relations.count = { node, _ in (.success, node == fixture.document ? (inserted ? 2 : 1) : 0) }
+        query.relations.range = { _, _, _ in
+            (.success, (inserted ? [fixture.field, embedded] : [fixture.field]) as CFArray)
+        }
+        let access = NativeApplicationAccess(windowQuery: query)
+        let monitor = NativeResponseEvidence()
+        let ref = try XCTUnwrap(access.windows(owner).first?.ref)
+        func sample() throws -> String {
+            var token: String?
+            let windows = try access.windows(owner, response: .init(window: ref) { token = monitor.record($0) })
+            XCTAssertEqual(windows.map(\.element), [fixture.document])
+            return try XCTUnwrap(token)
+        }
+        let first = try sample()
+        XCTAssertEqual(try sample(), first)
+        inserted = true
+        let second = try sample()
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try sample(), second)
+        fixture.focused = fixture.document
+        let moved = try sample()
+        XCTAssertNotEqual(moved, second)
+        // Real providers can reuse every single AX object for a late overlay.
+        name = "Confirm request"
+        let renamed = try sample()
+        XCTAssertNotEqual(renamed, moved)
+        XCTAssertEqual(try sample(), renamed)
+        x += 50
+        XCTAssertNotEqual(try sample(), renamed)
+        fieldError = .cannotComplete
+        var confirmed = false
+        let windows = try access.windows(owner, response: .init(window: ref) { _ in confirmed = true })
+        XCTAssertEqual(windows.map(\.element), [fixture.document])
+        XCTAssertFalse(confirmed)
+    }
+
+    func testIncompleteChildrenCannotConfirmAnEarlyClickObservation() throws {
+        final class Owner: NSRunningApplication, @unchecked Sendable {
+            override var processIdentifier: pid_t { getpid() }
+        }
+        let owner = Owner(), fixture = Catalogue()
+        var query = fixture.query()
+        query.pid = { _ in (.success, getpid()) }
+        var status = AXError.success
+        query.configureMessaging = { _, _ in .success }
+        query.batch = { _, keys in
+            guard keys.contains(kAXValueAttribute) else { return (.failure, nil) }
+            return (.success, Array(repeating: "value", count: keys.count) as CFArray)
+        }
+        query.relations.count = { node, _ in node == fixture.document ? (.success, 1) : (status, 0) }
+        query.relations.single = { _, _ in (status, nil) }
+        query.relations.range = { _, _, _ in (.success, [fixture.field] as CFArray) }
+        let access = NativeApplicationAccess(windowQuery: query)
+        let ref = try XCTUnwrap(access.windows(owner).first?.ref)
+        for failure in [AXError.attributeUnsupported, .noValue, .cannotComplete, .success] {
+            status = failure
+            var confirmed = false
+            let windows = try access.windows(owner, response: .init(window: ref) { _ in confirmed = true })
+            XCTAssertEqual(windows.map(\.element), [fixture.document])
+            XCTAssertEqual(confirmed, failure == .success, "\(failure)")
+        }
+    }
+
     func testWindowPeerPacketFallbackFindsNewDeepSheetAndPreservesNativeOrder() throws {
         final class Owner: NSRunningApplication, @unchecked Sendable {
             override var processIdentifier: pid_t { getpid() }
@@ -620,6 +772,24 @@ import XCTest
         let access = NativeApplicationAccess(windowQuery: query)
         _ = try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation)
         XCTAssertEqual(independent, controls)
+        independent.removeAll()
+        // The projected keyboard check also walks the document. A fresh
+        // role/children packet can answer a leaf query on that path.
+        _ = try access.inputBoundary(
+            owner, nativeWindows: [], contentRoot: fixture.document, required: [fixture.document], modalHints: [],
+            expandMissingRequired: false)
+        XCTAssertEqual(independent, [controls[3]])
+        independent.removeAll()
+        attached = true
+        let keyboard = try access.inputBoundary(
+            owner, nativeWindows: [], contentRoot: fixture.document, required: [fixture.document], modalHints: [],
+            expandMissingRequired: false)
+        XCTAssertTrue(keyboard.windows.contains { $0.element == fixture.sheet && $0.modal == true })
+        XCTAssertFalse(independent.isEmpty)
+        XCTAssertEqual(Set(independent), [controls[3]])
+        independent.removeAll()
+        attached = false
+        _ = try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation)
         independent.removeAll()
         attached = true
         let result = try access.windows(owner, contentRoot: fixture.document, purpose: .inputValidation)

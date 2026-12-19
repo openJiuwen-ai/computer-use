@@ -157,13 +157,14 @@ import ApplicationServices
     func windows(
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose = .observation, profile: NativeInspectQuery.SurfaceProfile = .accessibility,
-        modalHints: [ModalHint] = [], reportIssue: ((WindowIssue) -> Void)? = nil
+        modalHints: [ModalHint] = [], response: NativeResponseEvidence.Request? = nil,
+        reportIssue: ((WindowIssue) -> Void)? = nil
     ) throws -> [Window] {
         guard
             case .catalogue(let windows) = try collectWindows(
                 app, nativeWindows: nativeWindows, contentRoot: contentRoot, purpose: purpose,
                 projection: profile == .visual ? .visualCatalogue : .catalogue,
-                reportIssue: reportIssue, modalHints: modalHints)
+                reportIssue: reportIssue, modalHints: modalHints, response: response)
         else { preconditionFailure("catalogue adapter received a boundary projection") }
         return windows
     }
@@ -225,7 +226,8 @@ import ApplicationServices
         _ app: NSRunningApplication, nativeWindows: [NativeWindows.Window] = [], contentRoot: AXUIElement? = nil,
         purpose: NativeWindowQueryPurpose, projection: Projection, reportIssue: ((WindowIssue) -> Void)? = nil,
         parentQuery: String? = nil, required: [AXUIElement] = [], modalHints: [ModalHint] = [],
-        discoverRequired: Bool = false, expandMissingRequired: Bool = true
+        discoverRequired: Bool = false, expandMissingRequired: Bool = true,
+        response: NativeResponseEvidence.Request? = nil
     ) throws -> Collection {
         // A fixed input binding never selects by display text. Identity
         // fallback may still require a title and geometry later. Keep the
@@ -253,10 +255,14 @@ import ApplicationServices
         // boundary accepts only typed fields sampled inside this collection.
         let pointerBoundary = projection == .inputBoundary && expandMissingRequired
         let batch = projection == .catalogue || pointerBoundary ? query.batch : nil
+        let leafKeys = [kAXRoleAttribute, kAXChildrenAttribute]
         func windowValues(
-            _ node: AXUIElement, _ keys: [String], partialSheets: ([AXUIElement]) -> Void = { _ in }
+            _ node: AXUIElement, _ keys: [String], leafProbe: Bool = false,
+            partialSheets: ([AXUIElement]) -> Void = { _ in }
         ) throws -> [String: AXRead<CFTypeRef>] {
-            guard let batch else { return [:] }
+            // Keyboard projections keep their original focus/window getters.
+            // Their deep modal search can use the same live leaf packet.
+            guard let batch = leafProbe ? query.batch : batch else { return [:] }
             try RequestDiagnostics.checkCancellation()
             let phase = pointerBoundary ? "getter.boundary.batch" : "getter.catalogue.batch"
             let (status, raw) = timed(phase, property: keys.joined(separator: "+"), root: node) {
@@ -415,7 +421,7 @@ import ApplicationServices
         var contentRoles = [AXUIElement: String]()
         // Hints only select a request shape. A leaf must supply *both*
         // fields in this collection before it can save a child-count query.
-        let probeLeaves = projection == .catalogue && batch != nil && process != nil
+        let probeLeaves = (projection == .catalogue || keyboardBoundary) && query.batch != nil && process != nil
         let leafRequests = probeLeaves && leafHints.process == process ? leafHints.roles : [:]
         var next = NativeWindowLeafHints(process: process)
         var empty = Set<AXUIElement>()
@@ -518,7 +524,6 @@ import ApplicationServices
                     }
                     var supplied: String?
                     if recursive, !roles.hasRole(child), let expected = leafRequests[child] {
-                        let keys = [kAXRoleAttribute, kAXChildrenAttribute]
                         var packet: CFArray?
                         if let read = self.query.peerQuery {
                             packet = try peers.take(
@@ -529,9 +534,9 @@ import ApplicationServices
                         let sample: [String: AXRead<CFTypeRef>]
                         if let packet {
                             timing?.count("surfacePeerPacket")
-                            sample = NativeWindowQueryAPI.windowValues(keys, status: .success, raw: packet)
+                            sample = NativeWindowQueryAPI.windowValues(leafKeys, status: .success, raw: packet)
                         } else if probeEnabled {
-                            sample = try windowValues(child, keys)
+                            sample = try windowValues(child, leafKeys, leafProbe: true)
                             if sample.isEmpty { probeEnabled = false }
                         } else {
                             sample = [:]
@@ -1355,6 +1360,22 @@ import ApplicationServices
         }
         if let timing {
             for item in mapped { timing.root(item.element, ref: item.ref, nativeID: item.nativeID) }
+        }
+        // An absent children attribute need not invalidate a window list. It
+        // cannot attest to the absence of a later embedded dialog, though.
+        if let response, !boundInput, projection == .catalogue, let process, boundaryIssue == nil,
+            let window = mapped.first(where: { $0.ref == response.window }),
+            !contentRoles.values.contains(where: { $0.isEmpty || $0 == kAXUnknownRole }),
+            mapped.allSatisfy({ scanned.contains($0.element) }),
+            let display = try NativeResponseEvidence.display(
+                window.element, children: contentEdges,
+                otherWindows: Set(mapped.map(\.element)).subtracting([window.element]), until: surfaceDeadline,
+                query: query)
+        {
+            response.publish(
+                .init(
+                    process: process, roots: mapped.map(\.element), focus: focusPath, roles: contentRoles,
+                    children: contentEdges, display: display))
         }
         outcome = "returned"
         return .catalogue(mapped)

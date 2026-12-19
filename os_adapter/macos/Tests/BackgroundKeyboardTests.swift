@@ -949,6 +949,47 @@ import XCTest
         XCTAssertFalse(op.inputStarted)
     }
 
+    func testLocalInsertInspectsItsReceiverBeforeTheLiveScalarBoundary() throws {
+        let owner = NSRunningApplication.current
+        let root = AXUIElementCreateApplication(1101), child = AXUIElementCreateApplication(1102)
+        let mapping = WindowGeometry.WindowMapping(
+            id: 17, pid: owner.processIdentifier, frame: .zero, title: nil, width: 10, height: 10)
+        var query = NativeKeyboardRecipient.Queries()
+        query.focusReport = { _ in .absent }
+        let local = NativeKeyboardDelivery.process(try .resolve(mapping, using: query))
+        let state = NativeReceiverSnapshot(
+            windowRoute: "yes", focus: child, ancestors: [root], foreground: false, window: root)
+        let op = NativeOperation(
+            timeoutMs: 30000, writable: true,
+            intent: try NativeIntent(["kind": "insert", "parameters": ["text": "abc"]], mode: "write"), target: [:],
+            release: {}, cancelActive: {})
+        let request = try NativeKeyboardIntent(
+            unit: "key_sequence", kind: "insert", parameters: ["text": "abc"], foreground: false)
+        var directories = 0
+        func queryReceiver(
+            _ snapshot: NativeReceiverSnapshot?, _ element: AXUIElement?, _ delivery: NativeKeyboardDelivery
+        ) throws {
+            let unit = NativeKeyboardUnit(
+                application: owner, window: root, element: element, windowCommandScope: element == nil,
+                originalAddressedElement: element != nil)
+            try BuildNativeKeyboardRoutePass.checkReceiverQuery(
+                request, unit: unit, delivery: delivery, original: snapshot, operation: op,
+                check: {
+                    try op.check(write: true);
+                    directories += 1
+                })
+        }
+        try queryReceiver(state, nil, local)
+        try queryReceiver(state, child, local)
+        XCTAssertEqual(directories, 0)
+        try queryReceiver(nil, child, local)
+        try queryReceiver(state, child, .desktop)
+        XCTAssertEqual(directories, 2)
+        op.stop("cancelled")
+        XCTAssertThrowsError(try queryReceiver(state, child, local))
+        XCTAssertFalse(op.inputStarted)
+    }
+
     func testLocalKeyDownUsesTheReceiverJustValidatedForThisEvent() throws {
         let pid: pid_t = 901
         let mapping = WindowGeometry.WindowMapping(id: 17, pid: pid, frame: .zero, title: nil, width: 10, height: 10)

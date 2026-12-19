@@ -82,6 +82,7 @@ enum NativeCommandResult {
             }
         case "finishForegroundReturn":
             let fields = try object(raw, keys: ["operation"])
+            defer { query.directory.responseEvidence.clear() }
             return try await .fields(operation(fields["operation"]).finishForegroundReturn(onEffect: control.recordEffect))
         case "finish": return try await .fields(NativeResourceScope.finish(raw, operation: operation, onEffect: control.recordEffect))
         default: throw DriverError("unknown native operation command", code: .invalidRequest)

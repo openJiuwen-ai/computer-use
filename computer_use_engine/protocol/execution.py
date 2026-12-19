@@ -475,7 +475,8 @@ _inspect_queries = {
             kind=enum("surfaces"),
             application=identity,
             includeAccessibility=boolean().optional(),
-            profile=enum("visual").optional(),
+            profile=enum("visual", "response").optional(),
+            responseWindow=identity.optional(),
             rootWindow=identity.optional(),
         )
     ),

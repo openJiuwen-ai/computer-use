@@ -100,6 +100,10 @@ async def read_initial_window(controller, ui, plan, directory, member_view, firs
     except WindowSelectionRequired as error:
         observed, principal_error = None, error
     except ComputerUseError as error:
+        if plan.early_tree is not None:
+            # A transition during the optional read is reconciled by the
+            # caller. Only the ordinary acquisition can retire a selector.
+            raise
         fixed_failure = isinstance(error, (FixedWindowInvalidated, FixedWindowUnconfirmed))
         changed_directory = getattr(error, "directory", None)
         app_reselection = (

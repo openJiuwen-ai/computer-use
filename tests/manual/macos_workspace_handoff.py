@@ -5,7 +5,8 @@
 With COMPUTER_USE_MACOS_DRIVER=parent, pass --after-release, the built driver
 SHA-256, and a fresh evidence directory to test one click whose result takes
 the foreground after mouseUp. Use --shared-read for the same handoff inside
-a script whose next statement explicitly reads the result.
+a script whose next statement explicitly reads the result. Add --early-response
+to publish an AX focus notification before the delayed window exists.
 """
 
 import argparse
@@ -176,7 +177,7 @@ def click_before_late_form(directory, target, helper, anchor_front, report, *, s
 
     with Computer(allow_global_input=False) as client:
         app = client.app(target["bundleID"])
-        image = app.read(view="image").screenshot
+        image = app.read(view="both" if report["earlyResponse"] else "image").screenshot
         report["runtime"] = verified_driver(client, proof["driver"], None)
         report["sourceSHA256"] = proof["source"]["source_sha256"]
         with Image.open(io.BytesIO(image)) as capture:
@@ -193,9 +194,25 @@ def click_before_late_form(directory, target, helper, anchor_front, report, *, s
                 report["atPublicReturn"] = current(helper)
                 assert report["atPublicReturn"] == anchor_front
                 if shared_read:
-                    observation = app.read(view="both")
+                    suffix = report["suffix"]
+                    if suffix == "idle":
+                        time.sleep(0.60)
+                        report["beforeResume"] = current(helper) == anchor_front
+                    elif suffix == "impact":
+                        report["atImpact"] = result.impact["attempts"][0]["actual"]["foreground_restoration"]
+                    report["readStartedAt"] = time.time()
+                    observation = app.read(view="image" if suffix == "image" else "both")
+                    report["readReturnedAt"] = time.time()
+                    assert current(helper) == anchor_front
                     assert observation.screenshot
-                    assert "Owned delayed result" in observation.text
+                    if suffix != "image":
+                        assert "Owned delayed result" in observation.text
+                    if report["earlyResponse"]:
+                        report["openerUpdated"] = "Late opener warning" in observation.text
+                        report["staleReply"] = "Early action reply" in observation.text
+                        assert not report["staleReply"]
+                        if suffix == "immediate":
+                            assert report["openerUpdated"]
             report["observationStatus"] = result.observation_status
             assert result.observation is not None
             if shared_read:
@@ -225,13 +242,27 @@ def click_before_late_form(directory, target, helper, anchor_front, report, *, s
     cleanup = next(row["at"] for row in wire if row["method"] == "finishForegroundReturn"
                    and row["event"] == "command_start")
     assert end["businessEvents"][-1]["time"] < sent < observation <= end["openedAt"] <= activated
-    # The writer can restore during observation and publish the receipt at
-    # cleanup. Both must complete before the same public call returns.
-    assert activated < cleanup <= returned
-    assert activated < restored <= returned
+    # In a script the click can return before a delayed window even exists.
+    # Still require the original front at both returns, and finish the writer
+    # before the joined read returns. A direct call owns the entire suffix.
+    completed = report["readReturnedAt"] if shared_read else returned
+    if report["suffix"] == "idle":
+        assert report["beforeResume"] and cleanup <= report["readStartedAt"]
+    if report["suffix"] == "impact":
+        assert report["atImpact"] == "restored" and cleanup <= report["readStartedAt"]
+    assert activated < cleanup <= completed
+    assert activated < restored <= (returned if activated <= returned else completed)
+    if shared_read and report["earlyResponse"]:
+        assert any(
+            "AXFocusedUIElementChanged" in event.get("events", ()) and event["at"] < end["openedAt"]
+            for event in report.get("notifications", ())
+        )
 
 
-async def run(directory, expected_driver, during_title=None, after_release=False, *, shared_read=False):
+async def run(
+    directory, expected_driver, during_title=None, after_release=False, *, shared_read=False, early_response=False,
+    suffix="immediate",
+):
     after_release = after_release or shared_read
     directory.mkdir(parents=True, exist_ok=False)
     driver = Path(native_driver()["command"]).resolve()
@@ -266,7 +297,7 @@ async def run(directory, expected_driver, during_title=None, after_release=False
         assert original["pid"] > 0 and original["window"] > 0
         admission = json.loads(await asyncio.to_thread(subprocess.check_output, [probe, "picker-admission"], timeout=3))
         assert admission["event"] == "clear" and admission["pid"] == original["pid"], admission
-        scenario = "late-form" if after_release else during_title
+        scenario = "focus-before-form" if early_response else "late-form" if after_release else during_title
         flags = [scenario] if scenario else []
         for role, app in apps.items():
             path = directory / role
@@ -287,6 +318,8 @@ async def run(directory, expected_driver, during_title=None, after_release=False
         anchor_front = handoff(directory, helper, original, anchor, [], report)
         if after_release:
             report["sharedRead"] = shared_read
+            report["earlyResponse"] = early_response
+            report["suffix"] = suffix
             click_before_late_form(directory, target, helper, anchor_front, report, shared_read=shared_read)
             report["handoffVerified"] = True
             return
@@ -418,7 +451,15 @@ if __name__ == "__main__":
     scenario.add_argument("--after-release", action="store_true",
                           help="Open a background form after mouseUp and check foreground return during the write suffix")
     scenario.add_argument("--shared-read", action="store_true",
-                          help="Check foreground return before an explicit read in the same script")
+                          help="Check foreground return through an explicit read in the same script")
+    parser.add_argument("--early-response", action="store_true",
+                        help="Publish an action reply and an AX focus change before opening the delayed form")
+    parser.add_argument("--read-suffix", choices=("immediate", "idle", "impact", "image"), default="immediate",
+                        help="Pause, inspect the action's impact, or request only pixels after the click")
     args = parser.parse_args()
+    if args.early_response and not (args.after_release or args.shared_read):
+        parser.error("--early-response requires --after-release or --shared-read")
+    if args.read_suffix != "immediate" and not args.shared_read:
+        parser.error("--read-suffix requires --shared-read")
     asyncio.run(run(args.new_directory.resolve(), args.driver_sha256, args.during_title, args.after_release,
-                    shared_read=args.shared_read))
+                    shared_read=args.shared_read, early_response=args.early_response, suffix=args.read_suffix))

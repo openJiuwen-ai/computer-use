@@ -8,7 +8,7 @@ import hashlib
 from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
-from computer_use.interaction.query.instances.membership import retained_root
+from computer_use.interaction.query.instances.membership import native_retained_input, retained_root
 from computer_use.interaction.query.instances.scope import refresh_element_scope, refresh_input_scope, validate_session
 from computer_use.interaction.records import instance_state
 from computer_use.interaction.requests import ExecuteAction
@@ -167,10 +167,9 @@ class InterfacePointerPipeline:
             directory = (
                 await refresh_element_scope(self.controller, ui, elements, target) or instance_state(ui).directory
             )
-        elif intent == "key" and check_native_member and self._fixed_key_image(ui, image, piece):
-            # The image already identifies the selected root. The positioned
-            # key still resolves that live window, modality and recipient before
-            # moving and again before the key. Never replay a native rejection.
+        elif check_native_member and self._fixed_image(ui, image, piece, intent):
+            # Native input checks this exact capture, live window and modality.
+            # No other member can replace the explicitly addressed window.
             directory = instance_state(ui).directory
         else:
             directory = await refresh_input_scope(
@@ -244,21 +243,26 @@ class InterfacePointerPipeline:
             parameters = {"from": {"x": x, "y": y}, "to": locator}
         return piece, parameters
 
-    def _fixed_key_image(self, ui, image, piece):
+    def _fixed_image(self, ui, image, piece, intent):
         """No fresh directory selection is needed for one proved, explicitly bound image."""
         target = piece.image.target
-        if len(image.pieces) != 1 or not piece.scope_confirmed or (
-            window_binding(target) != getattr(ui, "_window_identity", None)
-        ):
+        if len(image.pieces) != 1 or window_binding(target) != getattr(ui, "_window_identity", None):
+            return False
+        if not piece.scope_confirmed:
             return False
         instance = instance_state(ui)
         current = instance.members.get(piece.window)
-        if current is None or current["kind"] != "window" or current["parentState"] != "none":
+        if current is None or not current["nativeWindow"]:
+            return False
+        if not native_retained_input(self.controller.transport) and not (
+            intent == "key" and current["kind"] == "window" and current["parentState"] == "none"
+            and current["modal"] is False
+        ):
             return False
         evidence = instance.evidence.get(WindowIdentity.of(current))
         return (
-            current["modal"] is False and current["nativeWindow"] and evidence is not None
-            and evidence.membership is Knowledge.YES and self._retained_native_root(ui, piece, instance.directory)
+            evidence is not None and evidence.membership is Knowledge.YES
+            and self._retained_native_root(ui, piece, instance.directory)
         )
 
     def _retained_native_root(self, ui, piece, directory):
