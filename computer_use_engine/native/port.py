@@ -56,6 +56,10 @@ class NativePort(Protocol):
     def capabilities(self) -> frozenset[str]:
         pass
 
+    @property
+    def supports_address_inspection(self) -> bool:
+        pass
+
     async def connect(self, timeout_ms: int) -> Binding:
         pass
 
@@ -82,6 +86,7 @@ class NativePort(Protocol):
         receiver: SelectedReceiver | None = None,
         basis: tuple[SelectionDependency, ...] = (),
         current_receiver: bool = False,
+        minimum: bool = False,
     ) -> Facts:
         pass
 

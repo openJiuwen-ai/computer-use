@@ -1,25 +1,137 @@
-# <img src="docs/assets/readme/logo.webp" width="46" height="46" alt=""> openJiuwen Computer&nbsp;Use
+<div align="center">
 
-让 Agent 用 Python 操作 **macOS、Windows 和 Linux** 上的桌面软件。它可以按名称找到控件，在画布上选点，再读回窗口核对结果。
+**Computer Use · openJiuwen**
 
-简体中文 · [English](README.md)　｜　[快速开始](#快速开始) · [介绍](#介绍) · [三种接入方式](#三种接入方式) · [评测结果](#评测结果)
+<h1>Your agent has a plan.<br> Give it a desktop.</h1>
 
-## 快速开始
+openJiuwen 的跨平台桌面好帮手。<br>
+看清界面，动手操作，再确认结果。
 
-在要操作的电脑上登录并解锁桌面，把这句话发给能安装软件、配置 MCP 的 Agent。
+[**开始使用 →**](#开始使用) &nbsp; · &nbsp; [MCP](docs/mcp.md) &nbsp; · &nbsp; [DeepAgent](docs/deepagent.md) &nbsp; · &nbsp; [Benchmark](#benchmark) &nbsp; · &nbsp; [English](README.md)
+
+| Baba Is You · 解谜操作 | Blender · 场景编辑 |
+| :---: | :---: |
+| ![Baba Is You 操作关键帧：移动、推动石头、绕过障碍，最后出现通关画面。](docs/assets/baba-is-you-preview.gif) | [![Blender 操作精选：调整底座、设置球体材质、旋转轨道圆环。](docs/assets/jiuwen-cua-blender-preview.gif)](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+| [走到旗帜](docs/assets/baba-is-you-preview.gif) | [查看或下载完整演示 ↗](docs/assets/jiuwen-cua-blender-demo.mp4?raw=1) |
+
+<sub>两者均为演示剪辑，播放时长不代表实际任务耗时。</sub>
+
+**macOS · Windows · Linux**
+
+</div>
+
+## Introduction
+
+模型决定下一步，**操控引擎把它落实为桌面操作。**
+
+**读取。** 获取应用的无障碍树和截图，通过控件名称、观察中的编号或图上的坐标定位。
+
+**操作。** 沿着 `Computer → App → Element` 点击、输入、滚动与拖动。macOS 和 Windows 的 App / Element 操作优先使用后台或定向路线，减少前台干扰。
+
+**确认。** 结合动作回执和写后观察核对结果。若证据不足，再按需读取界面。
+
+## 开始使用
+
+### 交给 Agent
+
+将对应文案发送给能修改项目代码、执行命令的编程 Agent：
+
+**通过 MCP 接入：**
 
 ```text
-请为当前 Agent 安装
-openjiuwen-computeruse[mcp]==0.1.0b1
-并通过 stdio 接入 computer-use-mcp，再用
-computer_use 列出本机正在运行的应用。
+请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/mcp.md，按文档从源码构建安装 Computer Use，通过 MCP 接入我正在使用的 Agent 并验证接入。
 ```
 
-看到自己已经打开的应用名称，就完成了第一次桌面观察。[手动配置 MCP](#mcp) · [平台与权限](#平台与权限)
+**接入 DeepAgent：**
 
-## 介绍
+```text
+请阅读 https://gitcode.com/openJiuwen/computer-use/blob/main/docs/deepagent.md，按文档从源码构建安装 Computer Use，将 Computer Use DeepAgent 接入当前项目并验证接入。
+```
 
-模型决定下一步做什么，Computer Use 把这一步落实到具体窗口。Agent 可以从同一次观察中取得控件和截图，用元素编号或图像坐标确定目标，操作后再检查界面发生了什么变化。
+### 自己接入
+
+| 你已有… | 接入方式 | 从这里开始 |
+| :--- | :--- | :--- |
+| 支持 MCP 的 Agent | **MCP** | [为它接上桌面工具](docs/mcp.md#3-接入自己的-agent) |
+| Python 代码 | **SDK** | 下方完整示例 · [完整接口](computer_use_engine/__init__.pyi) |
+| openJiuwen 应用 | **DeepAgent** | [集成到你的应用](docs/deepagent.md) |
+
+**从 MCP 开始。** 在要操作的电脑上运行，保持图形桌面已登录、未锁屏。先按[构建指南](docs/build-from-source.md)准备平台工具链和依赖，然后：
+
+```bash
+git clone https://gitcode.com/openJiuwen/computer-use.git
+cd computer-use
+uv sync --python 3.12 --no-dev --extra mcp
+uv run --python 3.12 --no-sync computer-use-build
+uv run --python 3.12 --no-sync computer-use-permissions
+```
+
+<details>
+<summary><strong>连接 MCP 客户端</strong></summary>
+
+在支持 `mcpServers` 的客户端中添加：
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/absolute/path/to/computer-use/.venv/bin/computer-use-mcp",
+      "args": [],
+      "env": { "PYTHONSAFEPATH": "1" }
+    }
+  }
+}
+```
+
+将 `command` 替换为本机仓库中可执行文件的绝对路径。Windows 使用 `C:/absolute/path/to/computer-use/.venv/Scripts/computer-use-mcp.exe`。启用连接器并重新连接 MCP，应能发现 `computer_use` 和 `computer_use_reset`；使用截图还需客户端和模型都支持图片输入。[完整配置说明 →](docs/mcp.md#3-接入自己的-agent)
+
+</details>
+
+接着，让 Agent 看一眼你的桌面：
+
+> 请使用 computer_use 列出正在运行的应用，并读取我指定的应用窗口。
+
+接入 DeepAgent 时，将 `--extra mcp` 换成 `--extra agent`，再[配置模型](docs/deepagent.md)。也可以通过它的 CLI 直接交代任务。
+
+<details>
+<summary><strong>平台支持与运行要求</strong></summary>
+
+| 平台 | 运行条件 |
+| --- | --- |
+| macOS | macOS 14.0+，Apple 芯片或 Intel；读取与控制应用需要辅助功能权限，截图需要屏幕录制权限。 |
+| Windows | Windows 10 1903 / Build 18362+ 或 Windows 11，x64；需要 .NET Framework 4.8 或 4.8.1。 |
+| Linux | glibc，x86_64 或 ARM64；需要 PyGObject、AT-SPI 2、图形会话的 D-Bus，以及 X11 / xkbcommon。截图与模拟键鼠需要 X11；Wayland 可读取应用的无障碍树并执行应用暴露的无障碍动作。 |
+
+ComputerUseEngine / MCP 使用标准版 CPython 3.11–3.15，DeepAgent 使用 3.11–3.13。Linux 驱动还需要能加载 PyGObject 的系统 Python 3.11+。Debian 13 的 AT-SPI 已验证；Debian 12 自带版本可能在应用枚举时超时。预编译 wheel 须匹配操作系统、架构与 glibc 要求。详见[平台构建指南](docs/build-from-source.md)。
+
+</details>
+
+<details>
+<summary><strong>运行完整 Python 示例</strong></summary>
+
+完成上方安装后，保存为 `try_desktop.py`，运行 `uv run --python 3.12 --no-sync python try_desktop.py`。从打印的观察中选择应用和控件。
+
+```python
+from computer_use import Computer
+
+with Computer() as computer:
+    for item in computer.list_apps():
+        print(item.id, item.display_name)
+
+    app = computer.app(int(input("App ID: ")))
+    print(app.read().text)
+
+    target = int(input("Element ref: "))
+    result = app.element(target).click()
+    print(result.status)
+    print(app.read().text)
+```
+
+需要截图时使用 `app.read(view="both")`；MCP 会把文字、图片和动作回执交给 Agent。游戏与自绘画布可结合[截图坐标与全局输入](docs/mcp.md#4-接口使用参考)。
+
+</details>
+
+## 交互示例
 
 [选一篇笔记，查看无障碍树](#如何读取电脑界面) · [比较一段 Python 的三次运行](#程序化调用)
 
@@ -189,125 +301,209 @@ print(last.status)
 
 **桌面操作实录** · 视频待补充。
 
-## 三种接入方式
+## 源码导览
 
-| 你手上已有的能力 | 选择 | 第一项可以验证的结果 |
-| --- | --- | --- |
-| Agent 支持 MCP 工具 | [Computer Use 引擎 · MCP](#mcp) | 让现有 Agent 列出本机应用 |
-| 希望直接下达自然语言任务 | [Computer Use DeepAgent](#computer-use-deepagent) | 让自带的 Agent 读出计算器的显示值 |
-| Agent 已经能执行 Python | [Python SDK](#python-sdk) | 在原有代码执行器里读取桌面 |
+MCP 和 DeepAgent 把 Agent 接到 ComputerUseEngine，Python 可以直接调用。原生驱动将操作送入 macOS、Windows 和 Linux。
 
-### MCP
-
-在目标电脑的 Python 虚拟环境中安装服务。[PyPI 测试版](https://pypi.org/project/openjiuwen-computeruse/0.1.0b1/)
-
-```sh
-python -m pip install "openjiuwen-computeruse[mcp]==0.1.0b1"
-```
-
-使用 `mcpServers` 格式的客户端可采用下面的配置。把 `command` 换成已安装程序的绝对路径。macOS 和 Linux 可用 `command -v computer-use-mcp` 查询，Windows PowerShell 可用 `(Get-Command computer-use-mcp).Source`。
-
-```json
-{
-  "mcpServers": {
-    "computer-use": {
-      "command": "/absolute/path/to/computer-use-mcp",
-      "args": [],
-      "env": { "PYTHONSAFEPATH": "1" }
-    }
-  }
-}
-```
-
-重新连接客户端后，让 Agent 用 `computer_use` 列出正在运行的应用。工具接受 Python 代码，变量可在同一会话的多次调用间保留。[MCP 客户端配置指南](docs/mcp.md#3-接入自己的-agent)
-
-### Computer Use DeepAgent
-
-```sh
-python -m pip install "openjiuwen-computeruse[agent]==0.1.0b1"
-computer-use-agent --init-config
-```
-
-在命令生成的配置文件中填入模型提供方、API 地址、密钥和模型名称，选择支持工具调用和图片输入的模型。打开计算器后，试一个能当场核对的任务。
-
-```sh
-computer-use-agent "读取已打开的计算器窗口，告诉我当前显示的数值。"
-```
-
-在 openJiuwen 应用中也可以通过 `invoke()`、`stream()` 或 `Runner` 提交任务。[DeepAgent 接入指南](docs/deepagent.md)
-
-### Python SDK
-
-将 SDK 装入 Agent 已有的 Python 环境，让代码执行器在目标电脑已登录的图形桌面会话中运行。
-
-```sh
-python -m pip install "openjiuwen-computeruse==0.1.0b1"
-```
-
-```python
-from computer_use import Computer
-
-with Computer() as computer:
-    for app in computer.list_apps():
-        if app.is_running:
-            print(app.display_name)
-```
-
-[SDK 接口与参数](computer_use_engine/__init__.pyi) · [窗口定向拖动与视觉反馈](docs/mcp.md#拖动与视觉反馈)
-
-### 平台与权限
-
-SDK 和 MCP 支持标准 CPython 3.11–3.15，DeepAgent 支持 3.11–3.13。在安装环境中运行 `computer-use-permissions` 可检查桌面访问条件。
+![架构：外部 Agent 与 DeepAgent 经 MCP 调用 ComputerUseEngine，Python 应用直接调用 ComputerUseEngine，原生平台驱动操作桌面应用。](docs/assets/computer-use-engine-architecture.png)
 
 <details>
-<summary>查看 macOS、Windows 和 Linux 的运行条件</summary>
+<summary><strong>从哪个目录开始</strong></summary>
 
-| 平台 | 运行条件 |
-| --- | --- |
-| macOS | macOS 14+，Apple 芯片或 Intel。在「隐私与安全性」为 **Jiuwen CUA** 启用辅助功能，截图还需要屏幕录制权限。`computer-use-permissions --request` 可打开授权引导。 |
-| Windows | Windows 10 1903+ 或 Windows 11，x64，安装 .NET Framework 4.8 或 4.8.1。 |
-| Linux | 基于 glibc 的 x86_64 或 ARM64 桌面，需系统 Python 3.11+、PyGObject、AT-SPI 2、会话 D-Bus、X11 与 xkbcommon 库。截图和模拟输入使用 X11。Wayland 下可读取无障碍树并执行应用提供的无障碍动作。 |
-
-按平台、架构和 glibc 版本选择 wheel。Debian 13 的 AT-SPI 已验证，Debian 12 自带版本在枚举应用时可能超时。[依赖与源码构建](docs/build-from-source.md)
+| 目录 | 内容 |
+| :--- | :--- |
+| [`computer_use_engine/`](computer_use_engine) | ComputerUseEngine：界面观察、目标解析与操作执行 |
+| [`os_adapter/`](os_adapter) | 各平台的原生驱动与资源 |
+| [`interface_adapter/mcp/`](interface_adapter/mcp) | MCP 工具、持久 Python 会话与结果交付 |
+| [`computer_use_agent/`](computer_use_agent) | DeepAgent 组装、模型配置与 CLI |
+| [`tests/`](tests) · [`scripts/`](scripts) | 验证、构建与平台准备 |
 
 </details>
 
-<details>
-<summary>项目结构、开发与贡献</summary>
+MCP 默认返回文字差异，减少重复上下文。在会话中调用 `computer.document("compile")`，可以了解如何发现、编写与验证可复用的应用方法。操作日志保存在 `~/.computer-use/logs`。
 
-| 组件 | 在一次操作中的职责 |
-| --- | --- |
-| [DeepAgent](computer_use_agent/agent.py) · [工具集](computer_use_agent/toolkit.py) · [CLI](computer_use_agent/cli/main.py) | 管理模型调用、会话和任务规划。 |
-| [MCP 服务](interface_adapter/mcp/server.py) | 在 stdio 工具中运行 Python 并保留会话变量，兼容的宿主还可以[显示窗口预览](docs/mcp.md#在-mcp-apps-宿主中显示窗口预览)。 |
-| [Python 引擎](computer_use_engine/) | 维护目标、观察、输入与回执。每次工具执行的 JSONL 日志位于 `~/.computer-use/logs`。 |
-| [平台驱动](os_adapter/) · [环境准备](scripts/native.py) | 把 SDK 调用落实到各平台的原生窗口和输入机制。 |
+[构建与安装](docs/build-from-source.md) · [MCP 指南](docs/mcp.md) · [DeepAgent 指南](docs/deepagent.md) · [开发打包](PACKAGING.md)
 
-欢迎提交 Issue 和 Pull Request。原生驱动变更请附本机构建说明。引擎层应独立于 Agent 框架，新增行为请附单元测试或可复现的探针脚本。[开发与打包](PACKAGING.md)
+## 特性树
 
-</details>
+特性树按任务分为 **6 大类、16 项能力**。主要包括应用与窗口管理、界面观察、输入操作、执行可视化、运行与接入、独立桌面。查看[能力总表](#能力总表)对比三端支持情况。
 
-## 评测结果
+[查看完整特性树](docs/backend-feature-tree.md)
+
+```text
+CUA
+├─ 找应用窗口
+│  ├─ APP-01 应用发现与启动 → list_apps() / app(selector) → App.read()
+│  ├─ APP-02 窗口目录选择 → App.read(window=...)
+│  └─ APP-03 窗口关闭与重新打开 → 应用菜单、按钮或快捷键
+├─ 看界面
+│  ├─ OBS-01 无障碍树查询与处理 → read(view="tree") / read_text()
+│  ├─ OBS-02 截图与坐标映射 → read(view="image") / point() / preview()
+│  └─ OBS-03 OCR 与视觉引用 → read(view="both", visual="always") / VisualRef
+├─ 输入操作
+│  ├─ INPUT-01 模拟鼠标 → click() / scroll() / drag() / begin_drag()
+│  ├─ INPUT-02 模拟键盘 → type_text() / paste() / press_key() / focus()
+│  └─ INPUT-03 元素原生动作 → Element.perform_action() / open_menu()
+├─ 执行可视化
+│  ├─ SHOW-01 画中画 → window_preview() / PreviewStream
+│  └─ SHOW-02 虚拟光标 → 自动显示，可用 COMPUTER_USE_POINTER=0 关闭
+├─ 运行与接入
+│  ├─ RUN-01 SDK → Computer / App / Element
+│  ├─ RUN-02 MCP → computer_use / computer_use_reset
+│  ├─ RUN-03 DeepAgent → computer-use-agent / ComputerUseToolkit
+│  └─ RUN-04 插件 → 尚未提供独立插件包
+└─ 独立桌面（仅 Windows）
+   └─ DESK-01 独立桌面会话 → computer-use-mcp --desktop isolated
+```
+
+### 能力总表
+
+✓ 支持　　— 暂不支持
+
+<table>
+  <thead>
+    <tr>
+      <th>大类</th>
+      <th>ID / 子能力</th>
+      <th>macOS</th>
+      <th>Windows</th>
+      <th>Linux</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">找应用窗口</td>
+      <td>APP-01 应用发现与启动</td>
+      <td>✓ 查找已安装或正在运行的应用，按需后台启动</td>
+      <td>✓ 列出有窗口的应用，按名称或标识查找并启动</td>
+      <td>✓ 通过 AT-SPI 和 Gio 查找并启动应用，部分 <code>.desktop</code> 启动方式受限</td>
+    </tr>
+    <tr>
+      <td>APP-02 窗口目录选择</td>
+      <td>✓ 按应用或窗口操作，可用 <code>list_windows()</code> 列出窗口</td>
+      <td>✓ 选择应用或窗口，可按完整标题匹配</td>
+      <td>✓ 从 <code>App.read()</code> 返回的结果中选择窗口</td>
+    </tr>
+    <tr>
+      <td>APP-03 窗口关闭与重新打开</td>
+      <td>✓ 正常关窗，还可用 <code>App.reopen()</code> 请求后台重开</td>
+      <td>✓ 关窗后可通过应用界面重新开窗</td>
+      <td>✓ 使用应用提供的窗口动作，或在 X11 下操作界面</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">看界面</td>
+      <td>OBS-01 无障碍树查询与处理</td>
+      <td>✓ 通过 AX 查控件、读菜单和分页文本</td>
+      <td>✓ 通过 UIA 读取应用公开的控件、菜单和文本</td>
+      <td>✓ 通过 AT-SPI 读取，Wayland 下也可用</td>
+    </tr>
+    <tr>
+      <td>OBS-02 截图与坐标映射</td>
+      <td>✓ 截取应用、窗口或桌面，按图选点</td>
+      <td>✓ 截取窗口或桌面，隐藏或最小化的窗口受限</td>
+      <td>✓ X11 支持窗口和桌面截图、坐标映射</td>
+    </tr>
+    <tr>
+      <td>OBS-03 OCR 与视觉引用</td>
+      <td>✓ Vision 识字，按文字区域定位</td>
+      <td>✓ 系统 OCR 识字，按文字区域定位</td>
+      <td>— 无内置 OCR，可把 X11 截图交给视觉模型</td>
+    </tr>
+    <tr>
+      <td rowspan="3" align="center" valign="middle">输入操作</td>
+      <td>INPUT-01 模拟鼠标</td>
+      <td>✓ 点击、滚动、拖动，按住后可分步调整</td>
+      <td>✓ 点击、滚动、拖动，按住后可分步调整</td>
+      <td>✓ X11 支持点击、滚动和拖动，可按住鼠标分步调整</td>
+    </tr>
+    <tr>
+      <td>INPUT-02 模拟键盘</td>
+      <td>✓ 输入、替换、粘贴、按键和设置焦点</td>
+      <td>✓ 输入、替换、粘贴、按键和设置焦点。粘贴后保留新的剪贴板内容</td>
+      <td>✓ X11 支持按键和定向粘贴。应用提供 EditableText 时可直接编辑</td>
+    </tr>
+    <tr>
+      <td>INPUT-03 元素原生动作</td>
+      <td>✓ 执行 AX 控件和菜单动作</td>
+      <td>✓ 执行 UIA 控件和菜单动作</td>
+      <td>✓ 执行应用公开的 AT-SPI 动作，Wayland 下也可用</td>
+    </tr>
+    <tr>
+      <td rowspan="2" align="center" valign="middle">执行可视化</td>
+      <td>SHOW-01 画中画</td>
+      <td>✓ 实时预览，可合成同一应用的多个窗口</td>
+      <td>✓ 实时预览单个窗口</td>
+      <td>— 无实时预览，可按需截取 X11 画面</td>
+    </tr>
+    <tr>
+      <td>SHOW-02 虚拟光标</td>
+      <td>✓ 显示指针、点击和拖动状态</td>
+      <td>✓ 显示指针和操作位置</td>
+      <td>— 暂不支持</td>
+    </tr>
+    <tr>
+      <td rowspan="4" align="center" valign="middle">运行与接入</td>
+      <td>RUN-01 SDK</td>
+      <td colspan="3">✓ 通过 Python 操作应用、控件或整个桌面。</td>
+    </tr>
+    <tr>
+      <td>RUN-02 MCP</td>
+      <td colspan="3">✓ 多次调用共用一个 Python 会话，可按需重置。Linux 上的桌面操作需要图形会话。</td>
+    </tr>
+    <tr>
+      <td>RUN-03 DeepAgent</td>
+      <td colspan="3">✓ 运行参考 Agent，或将桌面工具接入已有 Agent。</td>
+    </tr>
+    <tr>
+      <td>RUN-04 插件</td>
+      <td colspan="3">— 暂未提供独立的宿主插件包。</td>
+    </tr>
+    <tr>
+      <td rowspan="1" align="center" valign="middle">独立桌面</td>
+      <td>DESK-01 独立桌面会话</td>
+      <td>— 暂不支持</td>
+      <td>✓ 在 Windows 子会话中执行并预览</td>
+      <td>— 暂不支持</td>
+    </tr>
+  </tbody>
+</table>
+
+## Benchmark
+
+Jiuwen CUA 支持自选模型。评测结果反映了模型、Agent 和可用工具的整体表现。
 
 ### OS-Omni v1
 
-项目使用 **Jiuwen CUA + DeepSeek V4.1 Flash**，在三个桌面平台各测试 48 项任务，共完成 **98 / 144 项（68.1%）**。下图每格代表一项任务，深色表示已完成。
+OS-Omni v1 共 300 项任务，六个平台各 48 项，另有 12 项跨设备任务。下表选取了[官方榜单](https://os-copilot.github.io/OS-Omni-Home/#leaderboard)中 4 个模型的成绩和人类参考成绩，最后一行为本项目实测结果。
 
-<img src="docs/assets/readme/os-omni-tasks.webp" width="620" alt="macOS 完成 31/48 项，Windows 完成 25/48 项，Linux 完成 42/48 项。">
+| 评测对象 | 平均 | Windows | Linux | macOS | iOS | Android | Web | 跨设备 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Claude Opus 5.5 | 68.5% | 62.5% | 85.4% | 54.2% | 41.7% | 81.3% | 70.8% | 83.3% |
+| GPT-6-Astra | 66.1% | 66.7% | 89.6% | 50.0% | 33.3% | 77.1% | 87.5% | 58.3% |
+| Gemini 4 | 58.6% | 58.3% | 95.8% | 39.6% | 18.8% | 66.7% | 81.3% | 50.0% |
+| DeepSeek V4.1 Flash | 30.4% | 22.9% | 62.5% | 16.7% | 12.5% | 41.7% | 22.9% | 33.3% |
+| Human Performance | 77.3% | 78.4% | 74.6% | 79.8% | 75.2% | 72.6% | 76.9% | 83.3% |
+| **Jiuwen CUA w/ DeepSeek v4.1 Flash 1017** | — | **83.3%**<br>40/48 | **87.5%**<br>42/48 | **64.6%**<br>31/48 | **41.7%**<br>20/48 | Coming Soon | **81.3%**<br>39/48 | Coming Soon |
 
-| 平台 | 完成 / 总数 | 完成率 |
-| --- | ---: | ---: |
-| macOS | 31 / 48 | 64.6% |
-| Windows | 25 / 48 | 52.1% |
-| Linux | 42 / 48 | 87.5% |
-
-项目在 macOS 上允许使用无障碍树和终端，31 个通过项中有 1 项通过直接写入应用数据库完成。OS-Omni 官方模型成绩采用截图协议。[OS-Omni 任务与评测协议](https://os-copilot.github.io/OS-Omni-Home/)
+在单独的 macOS 评测中，Jiuwen CUA 搭配 Qwen4-35B-A3B，经 RSI 优化后完成了 **32/48 项任务（66.67%）**。
 
 ### OSWorld v1.0 · OSWorld-Verified
 
 论文报告 **93.5%**。被评测的是由 **openJiuwen agent-core 与 Claude Opus 5** 组成的完整 Agent 系统。它在 Ubuntu 上运行 361 项任务，每项最多 100 次 GUI 操作。评测器允许部分得分，合计 **337.71 / 361 分**。[论文实验设置与结果](https://arxiv.org/html/2611.36988#S5)
 
----
+## 参与贡献
 
-[GitHub](https://github.com/openJiuwen-ai/computer-use) · [GitCode](https://gitcode.com/openJiuwen/computer-use) · [PyPI](https://pypi.org/project/openjiuwen-computeruse/) · [Apache 2.0 许可证](LICENSE) · [开源软件声明](OPEN_SOURCE_SOFTWARE_NOTICE.md)
+欢迎通过 Issue 与 Pull Request 参与。提交前请确保：
 
-本产品仅提供流程编排能力，AI 模型由用户自行接入。用户在具体业务场景中使用 AI 模型时，需自行承担欧盟 AI 法案等相关合规义务。
+1. 原生驱动改动附带可在本机编译通过的说明；
+2. 引擎层改动不引入对任何智能体框架的依赖；
+3. 新增行为有对应的单元测试或可复现的探针脚本。
+4. 能力或平台支持范围有变化时，同步更新中英文 README 和[特性树详文](docs/backend-feature-tree.md)。
+
+项目约定见 [AGENTS.md](AGENTS.md)。
+
+## 开源许可证
+
+本项目基于 [Apache License 2.0](LICENSE) 开源。
+
+本产品仅作为流程编排工具，不包含 AI 模型能力；用户在连接 AI 模型用于特定业务场景时，需自行承担欧盟 AI 法案等相关合规义务。

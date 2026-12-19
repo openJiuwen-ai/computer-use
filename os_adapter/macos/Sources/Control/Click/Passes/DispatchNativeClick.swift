@@ -154,8 +154,8 @@ import ApplicationServices
             }
             // The completed press may precede publication of the renderer's new tree.
             if let reads, let original { reads.updates.record(original, scope: reads.scope) }
-        case .menu(let unit, let node, let name, let description):
-            let facts = try objects.nativeActionFacts(node)
+        case .menu(let unit, let name, let description):
+            let facts = try objects.nativeActionFacts(unit.node)
             guard NativeAction.matches(facts.actions, name: name, description: description),
                   !plan.operation.actionIntentOffers || facts.ordinaryClickAction == name else {
                 throw DriverError("the selected menu action declaration changed", code: .inputUnavailable)

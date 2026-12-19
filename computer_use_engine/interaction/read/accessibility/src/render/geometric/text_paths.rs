@@ -69,7 +69,10 @@ impl<'a> Writer<'a> {
         let slot = fields.next()?;
         let marker = matches!(slot.key.as_str(), "name" | "value")
             && slot.placement != Placement::Block && slot.value.as_str() == Some("\u{200b}");
-        if fields.next().is_some() || !marker && text.slots.len() != 1
+        // A deferred click is a capability of this leaf, not a second
+        // caption. Keep its original parent and print the leaf separately.
+        let with_click = text.slots.len() == 2 && text.slots.iter().any(|s| s.key == "clickState");
+        if fields.next().is_some() || !marker && text.slots.len() != 1 && !with_click
             || !self.full_item_text(text.id, slot) || self.path_atom(text.id).is_none()
         {
             return None;
@@ -96,8 +99,10 @@ impl<'a> Writer<'a> {
         }
         let detached = key == leaf;
         if groups.is_empty() || !detached && head.primary_ref != Some(groups[0].id) { return None; }
-        let disabled_parent = detached && groups.len() == 1 && groups[0].slots.is_empty() && text.slots.len() == 1
+        let disabled_parent = detached && groups.len() == 1 && groups[0].slots.is_empty()
+            && (text.slots.len() == 1 || with_click)
             && self.disabled_text_source(groups[0]) && !self.has_local_menu(text);
+        if with_click && !marker && !disabled_parent { return None; }
         // As in inline_marker, keep a zero-width marker visible beside
         // its owner even when the controls' own fields fill the line.
         let line = self.inline_path(&groups, text, marker, disabled_parent)

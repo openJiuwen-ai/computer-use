@@ -16,6 +16,7 @@ from computer_use.protocol.png import PNG, png_size
 from PIL import Image, ImageDraw, ImageFont
 
 from .model import VisualIndex
+from .rulers import frame_screenshot
 
 if TYPE_CHECKING:
     from computer_use.session.image_coordinates import ImageCoordinates
@@ -125,8 +126,8 @@ def _render_marked(png, index: VisualIndex, coordinates: ImageCoordinates | None
     # Release the decoded source before allocating RGBA resampling buffers.
     with closing(Image.open(BytesIO(png))) as opened:
         image = opened.convert("RGBA")
-    if coordinates is not None and coordinates.delivered_size != coordinates.source_size:
-        image = image.resize(coordinates.delivered_size, Image.Resampling.LANCZOS)
+    if coordinates is not None and coordinates.content_size != coordinates.source_size:
+        image = image.resize(coordinates.content_size, Image.Resampling.LANCZOS)
         # As for a resized unmarked display copy, bound the payload by its
         # RGBA pixels. Large source profiles remain on the original PNG.
         image.info.clear()
@@ -143,6 +144,8 @@ def _render_marked(png, index: VisualIndex, coordinates: ImageCoordinates | None
         obstacles.append(badge)
         draw.rectangle(badge, fill=MARK_COLOR)
         draw.text((badge[0] + 2, badge[1] + 2), f"v{element.ref}", fill="white", font=font, anchor="lt")
+    if coordinates is not None and coordinates.margins != (0, 0):
+        image = frame_screenshot(image, coordinates.margins)
     output = BytesIO()
     image.save(output, format="PNG")
     return PNG(output.getvalue())

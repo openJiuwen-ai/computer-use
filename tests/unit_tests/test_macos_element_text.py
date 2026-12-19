@@ -213,7 +213,12 @@ def test_text_first_page_requests_only_needed_facts_and_retains_the_same_binding
         text = AgentTextReadPipeline(controller, TextCursors())
         first = await text.run(None, snapshot, None, 2)
         fresh = state.refs[ordinary["source"]["ref"]]
-        assert fresh == {**ordinary, "source": fresh["source"]}
+        # A text-only page doesn't query commands. It must neither claim the
+        # previous catalogue nor mutate the aliases retained by that element.
+        assert ordinary["action_aliases"] == {"AXPress": "AXPress"}
+        expected_snapshot = {**ordinary, "source": fresh["source"]}
+        del expected_snapshot["action_aliases"]
+        assert fresh == expected_snapshot
         assert fresh["source"]["observed"]["id"] == "capture-2"
         assert fresh["container"] is False
         assert fresh["window_identity"] == "original"

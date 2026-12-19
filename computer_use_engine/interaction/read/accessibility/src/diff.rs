@@ -723,6 +723,7 @@ fn compare_visible<'a>(
     let mut renumbered = Vec::new();
     let mut paired = HashSet::new();
     let mut context = HashSet::new();
+    let mut note_changes = compare_model_notes(&before.model_notes, display);
     let folded = visible::declaration_only(&before.shared, &old);
     let members = visible::declaration_only(&after.shared, &new);
     let displayed = after.nodes.iter().map(|node| (node.reference.as_str(), Some(node)));
@@ -760,7 +761,12 @@ fn compare_visible<'a>(
                 changes.insert(id, Change::Modified);
                 coverage_changed.insert(id);
             }
-            if let Some(kind) = visible::action_change(&prior.signature, &node.signature)
+            let (old_tail, old_keys) = visible::action_parts(&prior.signature);
+            let (new_tail, new_keys) = visible::action_parts(&node.signature);
+            if old_keys != new_keys {
+                note_changes.current.push(format!("Action mapping changed for element {id} (see read_details)."));
+            }
+            if let Some(kind) = visible::action_change(old_tail, new_tail)
                 .filter(|_| previous_refs.get(id).is_some_and(|binding| Some(binding) == current_refs.get(id)))
             {
                 changes.insert(id, Change::Modified);
@@ -811,7 +817,7 @@ fn compare_visible<'a>(
         hunks: Some(hunks), shared_context, unchanged_control_groups, changed_icons, empty_values, renumbered,
         enablement_changes, invocation_changes,
         reading_changed: Default::default(),
-        note_changes: compare_model_notes(&before.model_notes, display),
+        note_changes,
         layout_changed: Vec::new(), viewport_columns_changed: Vec::new(),
     }
 }

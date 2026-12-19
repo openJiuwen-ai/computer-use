@@ -48,6 +48,7 @@ from regression.test_compat_d34_read_contracts import directory, setup, window
 
 pytestmark = pytest.mark.usefixtures("native_read")
 
+
 def deliver_through_runtime(observations, *, prefix_blocks=0):
     """Use the actual final-response publisher and delivery acknowledgements."""
     async def deliver():
@@ -805,6 +806,37 @@ def test_visual_first_window_uses_same_call_ax_upgrade_without_repeating_image(
             assert controller.state(state.owners["Form"]).query_target.node == form["node"]
         else:
             assert "AX root is not available" in result.text
+
+
+def test_windows_menu_timeout_refreshes_roots_before_reading_the_other_popups(monkeypatch):
+    host, menu = window("Host"), window("Menu", parent="Host")
+    initial = dict(directory(host, menu), platform="windows")
+    fresh = dict(directory({**host, "node": "new-host"}, {**menu, "node": "new-menu"}), platform="windows")
+    controller, app, state = setup(initial)
+    adopt(controller, app, initial)
+    related = RelatedRead(member_target(state, host), (WindowIdentity.of(host),))
+    request = ViewRequest("tree", False, None, related, None, False, False)
+    reader = InterfaceReadPipeline(controller).windows
+    roots = []
+
+    async def member(_app, item, _view, **_options):
+        roots.append(item["node"])
+        target = member_target(state, item)
+        if item["node"] == host["node"]:
+            return WindowPart(target, gaps=(ObservationGap("tree", "cancelled", "component timeout"),))
+        return WindowPart(target, tree=tree(item, item["window"]))
+
+    async def refresh(*_args, **_kwargs):
+        adopt(controller, app, fresh)
+        return fresh
+
+    reader.member = member
+    monkeypatch.setattr("computer_use.interaction.read.views.window_collection.refresh", refresh)
+    batch = asyncio.run(collect_window_batch(
+        reader, app, request, initial, None, observation_source("windows"), started=time.monotonic(),
+    ))
+    assert sorted(roots) == sorted([host["node"], "new-host", "new-menu"])
+    assert len(batch.parts) == 2 and all(part.tree and not part.gaps for part in batch.parts)
 
 
 def test_failed_refresh_preserves_the_tree_and_source_from_a_successful_root_upgrade(monkeypatch):

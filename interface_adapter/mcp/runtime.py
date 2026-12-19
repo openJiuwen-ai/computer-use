@@ -12,9 +12,11 @@ import io
 import json
 import logging
 import os
-import pprint
 import signal
 import sys
+import threading
+import time
+import types
 from collections import deque
 from contextvars import ContextVar
 from dataclasses import replace
@@ -50,8 +52,8 @@ from computer_use.identity import Record, WeakIdentityMap
 from computer_use.interaction.read.presentation.actions.presentation import ActionPresentation
 from computer_use.json import utf8
 from computer_use.native.preview import latest_preview_sink
-from computer_use.session.detail_pages import CapturedDetailPage
 from computer_use.session.events import input_dispatched, observation_delivered
+from computer_use.session.images import presented_capture
 from computer_use.session.observation import (
     CapturedObservationText,
     LazyObservation,
@@ -68,10 +70,11 @@ from computer_use.session.operations import (
     application_activity_scope,
     current_operation_budget,
 )
+from computer_use.session.results import display_read_results, is_text_page, read_value_text
 from computer_use.types import DragFeedback
 
 from .drag_presentation import drag_result_record
-from .image_delivery import prepare_image, project_document, visual_coordinates
+from .image_delivery import ImageBudget, fit_image, prepare_image, project_document, visual_coordinates
 from .image_presentation import PresentationImages, prepare_reprint
 from .output import ObservationOutput, ObservationPresenter, OutputBuffer, OutputReservation
 from .preview.targets import PreviewTargets
@@ -144,7 +147,6 @@ class Runtime:
         self._next_captured_image = 0
         self._captured_images = deque()
         self._captured_image_bytes = 0
-        self._text_page_labels = WeakIdentityMap()
         require_image_delivery()
         set_execution_guard(self.guard)
         handler = self.diagnostic
@@ -266,6 +268,8 @@ class Runtime:
             run["outputEntries"].append({"kind": "block", "block": dict(block), "merge": merge_text, "stdout": stdout})
         output = block if progress is None else progress
         message = {"output": output, "mergeText": merge_text, "executionId": run["id"]}
+        if stdout:
+            message["stdout"] = True
         if receipt is not None:
             message["receipt"] = receipt[1]
         if reprinted:
@@ -274,8 +278,6 @@ class Runtime:
             for identity in reprinted:
                 run["omittedReceipts"].pop(identity, None)
             message["receiptNotice"] = run["receiptNotice"] = _receipt_notice(run)
-        if stdout:
-            message["stdout"] = True
         self.send(message)
 
     def flush_observations(self, run, *, explicit=False):
@@ -332,6 +334,8 @@ class Runtime:
                     reserved.text -= cost.text
                     reserved.blocks -= cost.blocks
                     run["output"].append(dict(entry["block"]), entry["merge"], stdout=entry["stdout"])
+                elif entry["kind"] == "read":
+                    run["output"].append_read(entry["block"]["text"])
                 elif entry["kind"] == "image":
                     self.emit_image(entry["delivery"], reserved=reserved)
                 else:
@@ -499,9 +503,45 @@ class Runtime:
         if run is None or not run["active"]:
             return
         self.flush_observations(run)
-        ref = source.get("ref")
-        label = "Captured text." if ref is None else f"Captured text from element {ref}."
-        self._text_page_labels.set(page, label)
+
+    def read_result(self, value):
+        # Observation and drag events already carry their images and delivery context.
+        # Formatting the returned observation here would materialize its full accessibility tree.
+        if isinstance(value, (LazyObservation, DragFeedback)):
+            return
+        if not self.executor.is_owner:
+            self.executor.call(self.read_result, value)
+            return
+        run = _runs.get()
+        if run is None or not run["active"]:
+            return
+        if any(original is value for original, _ in run["dragResults"]):
+            return
+        self.flush_observations(run)
+        text = read_value_text(value)
+        preview = run["output"].append_read(text)
+        if preview is None:
+            return
+        index, shown = preview
+        entry = {"kind": "read", "block": {"type": "text", "text": shown}}
+        run["outputEntries"].append(entry)
+        self.send({"output": entry["block"], "readResult": True, "executionId": run["id"]})
+        if shown is text:
+            run["readResults"][id(value)] = (value, index, entry)
+
+    def pin_printed_read(self, run, value):
+        """Reserve an unchanged preview once. Omitted reads and edited lists print normally."""
+        displayed = run["readResults"].get(id(value))
+        if displayed is None:
+            return False
+        original, index, entry = displayed
+        if original is not value or read_value_text(value) != entry["block"]["text"]:
+            return False
+        if entry["kind"] == "read":
+            run["output"].pin_read(index)
+            entry.update(kind="block", merge=True, stdout=True)
+            self.send({"pinRead": index, "executionId": run["id"]})
+        return True
 
     def observation(self, event):
         if not self.executor.is_owner:
@@ -700,11 +740,58 @@ class Runtime:
         options = {"marked": marked, "visual": visual} if visual is not None else {}
         if run is None:
             return prepare_image(png, **options)
+        prepared = self._source_delivery(run, png, **options)
+        budget = ImageBudget(run["output"])
+        for entry in run["outputEntries"]:
+            if entry["kind"] == "image":
+                budget.reserve(entry["delivery"])
+            elif entry["kind"] == "observation" and not entry["superseded"]:
+                delivery = entry["observation"].get("imageDelivery")
+                if delivery is not None:
+                    budget.reserve(delivery)
+        ready = self._fit_delivery(run, prepared, budget, budget.remaining)
+        operation = current_operation_budget()
+        if operation is not None:
+            operation.checkpoint()
+        return ready[1]
+
+    def _fit_delivery(self, run, prepared, budget, available):
+        fingerprint, delivery, data, metadata, scope, members = prepared
+        key = budget.key(delivery)
+        if members:
+            fitted = tuple(
+                self._fit_delivery(run, member, budget, share)
+                for member, share in zip(members, budget.member_shares(delivery.members))
+            )
+            if any(a is not b for a, b in zip(fitted, members)):
+                result = replace(delivery, members=tuple(member[1] for member in fitted))
+                prepared = (fingerprint, result, data, metadata, scope, fitted)
+        elif not budget.contains(delivery):
+            previous = run["imageVariants"].get(key)
+            if previous is not None and budget.contains(previous[1]):
+                # Equal frames from the same coordinate domain share pixels,
+                # while each acknowledgement keeps its own native capture.
+                result = replace(previous[1], source=delivery.source)
+                prepared = (fingerprint, result, previous[2], metadata, scope, ())
+            elif delivery.base64_bytes > available:
+                operation = current_operation_budget()
+                if operation is not None:
+                    operation.checkpoint()
+                intact = not delivery.annotations and fingerprint == hashlib.sha256(delivery.source).digest()
+                result = fit_image(delivery, available, source_intact=intact)
+                data = base64.b64encode(result.png).decode("ascii")
+                prepared = (fingerprint, result, data, metadata, scope, ())
+            budget.reserve(prepared[1])
+        run["imageVariants"][key] = prepared
+        run["preparedDeliveries"][id(prepared[1])] = prepared
+        return prepared
+
+    def _source_delivery(self, run, png, *, marked=None, visual=None):
         presented = self.presentation_images.prepared(png)
         if presented is not None:
-            # Reprinting this exact public view retains its original source and
-            # inverse. It cannot adopt the last image's dimensions or binding.
-            return prepare_reprint(presented, run["preparedDeliveries"], base64.b64encode)[1]
+            return prepare_reprint(presented, run["preparedDeliveries"], base64.b64encode)
+        png = presented_capture(png)
+        options = {"marked": marked, "visual": visual} if visual is not None else {}
         fingerprint = hashlib.sha256(png).digest()
         key = id(png) if visual is None else (id(png), id(visual))
         cached = run["preparedImages"].get(key)
@@ -720,16 +807,18 @@ class Runtime:
             # Numbered regions on a composite use its single canvas. Splitting
             # it would remove the badges and replace the regions' pixel space.
             has_table = visual is not None and visual.elements
-            members = () if has_table else independent_window_images(png)
+            members = () if has_table else tuple(
+                self._source_delivery(run, member) for member in independent_window_images(png)
+            )
             if members:
-                delivery = replace(delivery, members=tuple(self.prepared_image(member) for member in members))
+                delivery = replace(delivery, members=tuple(member[1] for member in members))
             cached = (
                 fingerprint,
                 delivery,
                 base64.b64encode(delivery.png).decode("ascii"),
                 image_metadata(png),
                 image_output_scope(png),
-                tuple(run["preparedDeliveries"][id(member)] for member in delivery.members),
+                members,
             )
             run["preparedImages"][key] = cached
             # Slots retain their original encoding even if the caller mutates
@@ -737,7 +826,7 @@ class Runtime:
             run["preparedDeliveries"][id(delivery)] = cached
             if budget is not None:
                 budget.checkpoint()
-        return cached[1]
+        return cached
 
     def present_observation(self, observation):
         """Retain source facts separately from model-facing image geometry."""
@@ -751,13 +840,21 @@ class Runtime:
         png = view.screenshot if view is not None else observation_screenshot(original)
         marked = observation_marked(original) if view is None else None
         delivery = self.prepared_image(png, marked=marked, visual=original.get("visual")) if png is not None else None
-        if view is not None:
+        coordinates = delivery.coordinates if delivery is not None else None
+        if (
+            view is not None and view.coordinates is not None and coordinates is not None
+            and png is observation_marked(original) and coordinates.source_size == view.coordinates.delivered_size
+        ):
+            # An overlay drawn on an already delivered view begins in that
+            # view's grid, including its rulers. Project the source only once.
+            coordinates = view.coordinates.followed_by(coordinates)
+        if view is not None and (view.coordinates is None or view.coordinates == coordinates):
             presented = dict(observation, state=original, document=view.document, sourceState=original)
         elif document is not None and delivery is not None:
-            projected = project_document(document, delivery.coordinates, independent_windows=bool(delivery.members))
+            projected = project_document(document, coordinates, independent_windows=bool(delivery.members))
             screenshot = self.presentation_images.create(run["preparedDeliveries"][id(delivery)])
-            if isinstance(original, LazyObservation):
-                bind_observation_presentation(original, projected, screenshot)
+            if view is None and isinstance(original, LazyObservation):
+                bind_observation_presentation(original, projected, screenshot, coordinates=coordinates)
                 state = original
             else:
                 state = lazy_observation(projected, screenshot)
@@ -796,16 +893,15 @@ class Runtime:
         if file is not None and file not in (sys.stdout, sys.stderr):
             _original_print(*values, sep=sep, end=end, file=file, flush=flush)
             return
+        if len(values) == 1 and end in (None, "\n") and self.pin_printed_read(run, values[0]):
+            return
         ordinary = []
         reprinted = set()
 
         def emit_ordinary():
             if not ordinary:
                 return
-            text = (" " if sep is None else sep).join(
-                value if isinstance(value, str) else pprint.pformat(value, depth=6, sort_dicts=False)
-                for value in ordinary
-            )
+            text = (" " if sep is None else sep).join(read_value_text(value) for value in ordinary)
             if end not in (None, "\n"):
                 text += end
             # These receipts must also survive terminal stdout reclamation.
@@ -825,15 +921,9 @@ class Runtime:
                     self.drag_result(feedback, error=value)
                 ordinary.append(failure_text(value))
                 continue
-            label = self._text_page_labels.get(value)
-            if label is not None or isinstance(value, CapturedDetailPage):
+            if is_text_page(value):
                 self.flush_observations(run)
-                text = value.text or "Empty text."
-                if label is not None:
-                    text = f"{label}\n{text}"
-                if value.next is not None:
-                    text += f"\nNext cursor: {value.next!r}"
-                ordinary.append(text)
+                ordinary.append(value)
                 continue
             receipt = result_receipt(value)
             if receipt is not None:
@@ -880,8 +970,8 @@ class Runtime:
         """Keep the queued preview independent of edits to its public PNG, as with observations."""
         if not self.executor.is_owner:
             return self.executor.call(self.present_point_preview, png)
-        self.print_image(png)
-        return self.presentation_images.create(_runs.get()["preparedImages"][id(png)])
+        delivery = self._queue_image(png)
+        return self.presentation_images.create(_runs.get()["preparedDeliveries"][id(delivery)])
 
     def print_image(self, png):
         if not self.executor.is_owner:
@@ -889,15 +979,20 @@ class Runtime:
             return
         if not isinstance(png, (bytes, bytearray, memoryview)):
             raise TypeError("print_image() expects PNG bytes, such as state.screenshot.")
+        self._queue_image(png)
+
+    def _queue_image(self, png):
         run = _runs.get()
-        delivery = self.prepared_image(png)
         if run is not None and run["active"] and not run["publishing"]:
             # Put the observation/caption before its explicit image, including
             # related popup views captured before this parent-window read.
             self.flush_observations(run, explicit=True)
+            delivery = self.prepared_image(png)
             run["outputEntries"].append({"kind": "image", "delivery": delivery})
-            return
+            return delivery
+        delivery = self.prepared_image(png)
         self.emit_image(delivery)
+        return delivery
 
     def image_continuations(self):
         """Plan names without retaining unseen frames or changing the script namespace."""
@@ -980,7 +1075,7 @@ class Runtime:
         caption = image_caption(caption_source, context_shown, delivery.coordinates)
         # Equal pixels can have different foreground samples or capture gaps.
         output_key = (
-            scope if scope is not None else ("source", id(png)), hashlib.sha256(delivery.png).digest(),
+            scope if scope is not None else ("source", id(png)), delivery.digest,
             caption.window_state, caption.facts.get("stopReasons", ()),
         )
         label = caption if context_shown else image_caption(caption_source, True, delivery.coordinates)
@@ -1142,6 +1237,12 @@ class Runtime:
         run["phase"] = "draining"
         if run["cancellation"].cancelled.is_set():
             await self.executor.drain(run["cancellation"])
+            cancellation = run["cancellation"]
+            interrupted, cancellation.interrupted_input = cancellation.interrupted_input, None
+            if interrupted is not None and (
+                error is None or isinstance(error, (_ExecutionCancelled, asyncio.CancelledError))
+            ):
+                error = interrupted
         if run["pending"]:
             if error is None:
                 error: BaseException | None = RuntimeError(
@@ -1177,6 +1278,7 @@ class Runtime:
         run["active"] = False
         run["phase"] = "finished"
         output = run["output"]
+        content = None
         result = {
             "_meta": {"computer-use": {"receipts": [receipt_evidence(item) for item in run["actions"].receipts()]}},
         }
@@ -1247,7 +1349,8 @@ class Runtime:
                     combined += "\n" + note
                     notice_ids.append(number)
             meta = result["_meta"]["computer-use"]
-            if not output.append_terminal_diagnostic(combined):
+            content = output.fit_reads(combined)
+            if content is None and not output.append_terminal_diagnostic(combined):
                 if output.reclaim_stdout_for_diagnostic(combined) or combined == message:
                     meta["terminalDiagnostic"] = combined
                 else:
@@ -1267,12 +1370,13 @@ class Runtime:
                 if output.append_if_fits({"type": "text", "text": note}):
                     break
                 result["_meta"]["computer-use"].setdefault("captureNotices", []).append(number)
-            if not output.content:
-                output.append({"type": "text", "text": "Completed (no output)."})
+            content = output.final_content()
+            if not content:
+                content.append({"type": "text", "text": "Completed (no output)."})
         if len(self._captured_observations) >= _CAPTURED_OBSERVATIONS:
             # Older automatic names will be evicted before the next script.
             result["_meta"]["computer-use"]["captureFloor"] = self._captured_observations[-_CAPTURED_OBSERVATIONS][0]
-        result["content"] = output.content.copy()
+        result["content"] = output.final_content() if content is None else content
 
         def marks(observed):
             marked = []
@@ -1309,6 +1413,31 @@ class Runtime:
         self.send({**result, "executionId": run["id"]})
         return result
 
+    def script_builtins(self):
+        """Account only for explicit waits on the script thread.
+
+        Imports by SDK modules, the driver and other threads retain the
+        interpreter's time module and ordinary stall deadlines.
+        """
+        def sleep(seconds):
+            run = _runs.get()
+            on_script_thread = run is not None and run.get("script_thread") == threading.get_ident()
+            if not on_script_thread or type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return time.sleep(seconds)
+            self.diagnostic({"kind": "script_wait", "seconds": seconds})
+            if run["cancellation"].cancelled.wait(seconds):
+                raise _ExecutionCancelled("Tool execution cancelled during a wait.")
+            return None
+
+        script_time = types.ModuleType("time")
+        vars(script_time).update(vars(time), sleep=sleep)
+
+        def import_module(name, *args, **kwargs):
+            module = builtins.__import__(name, *args, **kwargs)
+            return script_time if module is time else module
+
+        return {**vars(builtins), "__import__": import_module}
+
     def namespace(self):
         if self.computer_factory is Computer and os.environ.get("COMPUTER_USE_EXPERIENCE_DISABLED") != "1":
             library = ExperienceLibrary(on_bind=self.offer_experience, on_call=self.record_experience)
@@ -1317,7 +1446,7 @@ class Runtime:
             computer = self.computer_factory()
         namespace = dict(
             __name__="__computer_use__",
-            __builtins__=builtins,
+            __builtins__=self.script_builtins(),
             computer=computer,
             print=self.print,
             print_image=self.print_image,
@@ -1367,10 +1496,12 @@ class Runtime:
         with (
             execution_scope(self.executor, cancellation),
             lookup_continuation_scope(visual_coordinates=visual_coordinates),
-            point_preview_output(self.present_point_preview),
+            point_preview_output(self.executor, self.present_point_preview),
+            display_read_results(self.read_result),
         ):
             sys.settrace(trace)
             try:
+                run["script_thread"] = threading.get_ident()
                 run["evaluationStarted"] = True
                 exec(compiled, self.task_namespace, self.task_namespace)  # noqa: S102
             except Exception as error:  # noqa: BLE001 - return script errors as data across the thread boundary
@@ -1449,9 +1580,11 @@ class Runtime:
             actions=ActionPresentation(),
             omittedReceipts={},
             dragResults=[],
+            readResults={},
             imageContexts=WeakIdentityMap(),
             preparedImages={},
             preparedDeliveries={},
+            imageVariants={},
             presentations={},
             deliveredObservations=[],
             cancellation=ExecutionCancellation() if cancellation is None else cancellation,
@@ -1541,6 +1674,12 @@ async def main(argv=None):
     reader, writer = await worker_connection()
 
     messages = WorkerMessageWriter(writer, protocol=protocol, canonical_pipeline=canonical_pipeline)
+    guard_client = None
+    if os.name == "nt":
+        from .windows_input import GUARD_ENV, GuardClient
+
+        if os.environ.pop(GUARD_ENV, None) == "1":
+            guard_client = GuardClient(messages.send)
     if not args.allow_global_input:
         disable_global_input_for_process()
     runtime = Runtime(
@@ -1570,6 +1709,13 @@ async def main(argv=None):
             message = await read_message(reader, protocol=protocol)
             if message is None:
                 break
+            if guard_client is not None and "inputGuard" in message:
+                guard_client.receive(message)
+                continue
+            if "cancelExecutionId" in message:
+                if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
+                    cancellation.cancel()
+                continue
             if "previewOutput" in message:
                 if runtime.executor.preview_targets is not None:
                     try:
@@ -1577,15 +1723,17 @@ async def main(argv=None):
                     except Exception:  # noqa: BLE001 - the preview producer cannot cancel the active script
                         _LOG.debug("Window preview producer configuration failed.", exc_info=True)
                 continue
-            if "cancelExecutionId" in message:
-                if current is not None and not current.done() and message["cancelExecutionId"] == execution_id:
-                    cancellation.cancel()
-                continue
             if current is not None and not current.done():
                 raise RuntimeError("Worker received concurrent executions")
             execution_id = message["executionId"]
             cancellation = ExecutionCancellation()
-            current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
+            if guard_client is None:
+                current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
+            else:
+                from computer_use.windows_guard import _supervised_drivers
+
+                with _supervised_drivers(guard_client.reserve):
+                    current = asyncio.create_task(runtime.execute(message, cancellation=cancellation))
         if current is not None and not current.done():
             current.cancel()
     finally:

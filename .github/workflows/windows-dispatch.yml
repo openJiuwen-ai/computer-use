@@ -1,0 +1,75 @@
+name: Windows dispatch
+
+on:
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the SDK and test dependencies
+        run: uv sync --no-default-groups --group test --python 3.11
+      - name: Review new gates and early exits
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $base = $env:BASE
+          if (-not $base -or $base -match '^0+$') { $base = 'HEAD^' }
+          uv run --no-sync python tests/windows_dispatch_review.py $base
+      - name: Compile the desktop driver and supervised helpers
+        run: uv run --no-sync computer-use-build
+      - name: Exercise native contracts and fault handling
+        run: dotnet run --project tests/native/windows/IntentTests.csproj
+      - name: Verify dispatch, target binding, cleanup and delivery
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/regression/test_windows_bound_dispatch.py
+          tests/regression/test_rust_candidate_contract.py
+          tests/regression/background/test_background_write_boundaries.py
+          tests/regression/test_windows_dispatch_guarantee.py
+          tests/regression/test_windows_dispatch_inventory.py
+          tests/regression/test_windows_virtual_input.py
+          tests/regression/test_windows_query_root.py
+          tests/regression/test_windows_path_children.py
+          tests/regression/test_compat_windows_title_scope.py
+          tests/regression/test_compat_window_catalogue.py
+          tests/regression/test_windows_visual_fallback.py
+          tests/regression/test_windows_application_directory.py
+          tests/regression/test_close_window.py
+          tests/regression/test_windows_reopen.py
+          tests/regression/test_windows_replacement_candidates.py
+          tests/regression/test_windows_worker_input.py
+          tests/regression/compatibility/test_public_sync_sdk.py
+          tests/regression/compatibility/test_native_connection_lifecycle.py
+          tests/regression/test_windows_input_guard.py
+          tests/regression/test_keyboard_text_receiver.py
+          tests/regression/test_write_receiver_preparation_budget.py
+          tests/regression/test_global_input_foundation.py
+          tests/regression/test_app_held_drag.py
+          tests/regression/test_drag_feedback.py
+          tests/regression/test_held_drag.py
+          tests/regression/test_held_drag_cancellation.py
+          tests/regression/test_mcp_drag_publication.py
+          tests/regression/test_text_input_routes.py
+          tests/regression/background/test_intent_route_selection.py
+          tests/regression/background/test_windows_intent_mechanisms.py
+          tests/regression/background/test_windows_popup_observation.py
+          tests/regression/background/test_windows_window_title_scope.py
+          tests/regression/mcp/test_failure_observation_delivery.py
+          tests/regression/mcp/test_instructions.py
+          tests/unit_tests/test_evidence_delivery_boundary.py
+          tests/unit_tests/test_interaction_composition.py
+          tests/unit_tests/test_windows_background_operations.py

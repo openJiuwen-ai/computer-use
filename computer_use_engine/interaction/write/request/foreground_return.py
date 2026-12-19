@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Settle macOS foreground restitution without changing the original delivery or its read suffix."""
+"""Settle foreground evidence and restitution without changing the original delivery or its read suffix."""
 
 import asyncio
 from dataclasses import replace
@@ -73,7 +73,7 @@ async def watch_foreground_return(controller, app, related):
     return replace(related, checked=checked, changes=replace(changes, response_watched=True))
 
 
-def merge_return(impact, delta):
+def merge_return(impact, delta, *, separate_cleanup):
     """Enrich the dispatched attempt; selection and earlier attempts are already final."""
     if not impact or not impact.get("attempts"):
         return impact
@@ -100,7 +100,23 @@ def merge_return(impact, delta):
         "clipboard_restoration": actual.get("clipboard_restoration", "unknown"),
         "omitted_effects": omitted,
     }
-    attempt = {**last, "actual": final, "cleanup": delta.cleanup.value if delta else "unknown"}
+    if observed.get("observations"):
+        final["observations"] = (
+            *actual.get("observations", ()),
+            *(item for item in observed["observations"] if item["stage"] == "finish"),
+        )
+    desktop = actual.get("desktop_changes") or {}
+    later = observed.get("desktop_changes") or {}
+    if desktop or later:
+        final["desktop_changes"] = {
+            key: next(state for state in ("yes", "unknown", "no")
+                      if state in (desktop.get(key, "unknown"), later.get(key, "unknown")))
+            for key in dict.fromkeys((*desktop, *later))
+        }
+    attempt = {**last, "actual": final}
+    # A later desktop handoff cannot supersede a separate input cleanup.
+    if not separate_cleanup:
+        attempt["cleanup"] = delta.cleanup.value if delta else "unknown"
     if delta and delta.preparation:
         attempt["preparation"] = (*(last.get("preparation") or ()), *delta.preparation)
     return {**impact, "attempts": (*earlier, attempt)}
@@ -127,7 +143,7 @@ async def complete_return(owner, outcome, primary, *, published=False):
         if accepted is not None:
             receipt = dict(accepted)
     original_impact = receipt.get("impact") if receipt is not None else getattr(primary, "impact", None)
-    impact = merge_return(original_impact, delta)
+    impact = merge_return(original_impact, delta, separate_cleanup=owner.separate_cleanup)
     failure = primary
     if fault is not None and failure is None:
         failure = fault if isinstance(fault, asyncio.CancelledError) else ComputerUseError({

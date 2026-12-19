@@ -45,7 +45,8 @@ def test_unknown_typing_does_not_narrow_a_selectable_item_to_replacement_only(na
         assert "replace-only" not in text and "typing unavailable" not in text
         assert "text-input" not in text
     for text in (limited[1].text, delta(item, limited)):
-        assert "supports text replacement" in text and "typing unavailable" in text
+        assert "text read-only" in text and "supports text replacement" in text
+        assert "typing unavailable" not in text and "text-input" not in text
     assert "supports text replacement" not in partial[1].text
     assert "supports text replacement" not in delta(item, partial)
     assert "SelectionItem.Select" in item[0].numbered.element_details("0", [])

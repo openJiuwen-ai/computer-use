@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::signature::{hex, sha256};
+use super::signature::{hex, sequence, sha256};
 use crate::render::{RenderedPart, RenderedSnapshot, SharedField};
 use sha2::{Digest, Sha256};
 
@@ -142,6 +142,27 @@ pub(crate) struct DescriptionEdit {
     pub old_ids: String,
     pub new_ids: String,
     pub joined: Option<String>,
+}
+
+// Visible text already covers the English keys. Retain only a fingerprint of
+// the translations, so a new command behind the same key is observable too.
+pub(super) fn action_parts(signature: &str) -> (&str, &str) {
+    signature.split_once("/keys:").unwrap_or((signature, ""))
+}
+
+fn action_signature(node: &ProjectionNode, report: &SourceReport, compact: bool, omitted: Option<&[u8; 32]>) -> String {
+    let mut signature = catalogue_signature(node, report, compact, omitted);
+    let Some(actions) = node.field("actions") else { return signature };
+
+    let keys = crate::action_keys::aliases(crate::action_keys::items(actions));
+    if keys.is_empty() { return signature; }
+    let mut bindings: Vec<_> = keys.into_iter().map(|(raw, label)| {
+        sequence(&[sha256(label.as_bytes()), sha256(raw.as_bytes())])
+    }).collect();
+    bindings.sort_unstable();
+    signature.push_str("/keys:");
+    signature.push_str(&hex(sequence(&bindings)));
+    signature
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -439,7 +460,7 @@ const DISABLED_CATALOGUE: &str = "disabled:";
 /// Compare facts still available through details. Repeating the same
 /// report or changing its order does not change the set of commands.
 /// Even the empty set needs a fingerprint to detect the first addition.
-fn action_signature(
+fn catalogue_signature(
     node: &ProjectionNode, report: &SourceReport, compact: bool, omitted: Option<&[u8; 32]>,
 ) -> String {
     use crate::render::lines::{disabled_catalogue, suppressed_self_command};

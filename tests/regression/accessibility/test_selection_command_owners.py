@@ -70,7 +70,8 @@ def test_uncertain_selection_member_is_not_promoted_to_shared_owner(native_read,
     assert SELECTION[2] in snap.numbered.element_details("3", [])
     line = next(line for line in display.text.splitlines() if "third" in line)
     if case == "disabled":
-        assert "disabled" in line and SELECTION[0] not in line
+        assert "reported disabled" in line and "Click: deferred" in line and SELECTION[0] in line
+        assert SELECTION[0] in snap.numbered.element_details("4", [])
     elif case == "unfinished":
         assert "Action list: incomplete" in line and SELECTION[0] in snap.numbered.element_details("4", [])
     else:

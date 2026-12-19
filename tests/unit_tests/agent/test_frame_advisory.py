@@ -1,12 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The receipt says dispatched; only the pixels say whether anything moved.
-
-driver_ops (12-09) spent 2403s on one window: 87 turns of click-then-screenshot,
-37 of them scrolling, none of them reading the tree, and the stored account,
-profile, document and payout fields all still wrong at the end. Every click
-reported ``dispatched``. The run had no way to hear that the window never moved.
-"""
+"""Unchanged screenshots describe visible pixels without refuting action evidence."""
 
 import asyncio
 from unittest.mock import AsyncMock
@@ -64,6 +58,17 @@ def test_only_a_bound_image_can_report_an_unchanged_frame_even_with_action_text_
     rail = _rail()
     assert rail._frame_advisory(data) is None
     assert rail._frame_advisory(data) == (_STILL_MARKER if bound else None)
+
+
+@pytest.mark.parametrize("action, expected", [(1, None), (9, _STILL_MARKER)])
+def test_truncated_receipts_keep_their_original_action_numbers(action, expected):
+    rail = _rail()
+    rail._frame_advisory(_frame("AAAA", after_action=None))
+    frame = _frame("AAAA", after_action=action)
+    frame["execution_progress"]["receipts"] = [
+        {"number": number, "status": "dispatched"} for number in range(2, 10)
+    ]
+    assert rail._frame_advisory(frame) == expected
 
 
 def test_a_frame_that_moved_says_nothing():
@@ -178,3 +183,16 @@ def test_unchanged_frame_after_esc_does_not_suggest_more_operations():
     data = _frame("AAAA")
     data["execution_progress"]["stopReason"] = "user_stopped"
     assert rail._frame_advisory(data) is None
+
+
+@pytest.mark.parametrize("status", ["verified", "dispatched"])
+def test_identical_pixels_do_not_refute_a_saved_or_nonvisual_effect(status):
+    rail = _rail()
+    rail._frame_advisory(_frame("AAAA", after_action=None))
+    data = _frame("AAAA")
+    data["execution_progress"]["receipts"] = [{"status": status, "intent": "key", "detail": "Save input"}]
+    note = rail._frame_advisory(data)
+    assert "pixels" in note and "receipt" in note
+    assert "moved nothing" not in note
+    assert "before the action" not in note
+    assert "does not establish" in note

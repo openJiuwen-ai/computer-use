@@ -190,7 +190,7 @@ def test_dissolving_a_group_reports_only_the_missing_current_facts(native_read, 
     assert "Enabled [elements 8–10]: <unknown>" in delta(after, before)
     update = delta(before, after)
     assert "Enabled [elements 8]: true" in update
-    assert "9 button (disabled) Key-8" in update and expected in update
+    assert "9 button (reported disabled) Key-8, Click: deferred" in update and expected in update
     assert ("Enabled [elements 10]: no longer shared" in update) == (last == "passive")
     assert update.count("no longer shared") == int(last == "passive")
 
@@ -257,7 +257,10 @@ def test_resolved_disabled_and_missing_values_keep_separate_meanings(native_read
     disabled = control(native_read, platform, False, extra=extra)
     repeated = control(native_read, platform, False, extra=[*extra, (prop, 0 if platform == "macos" else False)])
     assert state(disabled) is False and state(repeated) is False
-    assert disabled[1].text == repeated[1].text == "0 button (disabled) Apply"
+    expected = "0 button (disabled) Apply"
+    if platform == "windows":
+        expected = f"0 button (reported disabled) Apply, Click: deferred, Secondary Actions: {command}"
+    assert disabled[1].text == repeated[1].text == expected
     assert command in disabled[0].numbered.element_details("0", [])
     missing = control(native_read, platform, None)
     assert state(missing) is None and "disabled" not in missing[1].text and "conflict" not in missing[1].text

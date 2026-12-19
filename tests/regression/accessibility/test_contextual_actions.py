@@ -110,11 +110,17 @@ def action_frame(*, extra=(), complete=True, **params):
     return raw
 
 
-def test_unique_action_description_replaces_only_the_empty_target_template(native_read):
+def handle_commands(snap):
+    rows, _ = snap.numbered.retained_bindings(("session", None, None, "surface", None), False)
+    return next(row["action_aliases"] for row in rows if row["node"] == "handle")
+
+
+def test_unique_action_description_preserves_the_original_command_binding(native_read):
     snap, doc = document(native_read, action_frame())
     assert "Secondary Actions: Move, Remove" in doc.text
     assert "Target:0x0" not in doc.text and "Selector:" not in doc.text
-    assert "Selector:(null)" in snap.numbered.element_details("1", [])
+    assert handle_commands(snap) == {"Move": command("Move")["name"], "Remove": command("Remove")["name"]}
+    assert '"Move"' in snap.numbered.element_details("1", [])
     assert delta((snap, doc), (snap, doc)) == "Tree: unchanged"
 
 
@@ -137,8 +143,11 @@ def test_native_unicode_comparison_and_invisible_text_cannot_hide_a_command_key(
     frame = action_frame()
     frame["nodes"][1] = catalogued(macos_node("handle", "AXGroup", "Tool", children=[]), aliases)
     snap, doc = document(native_read, frame)
-    assert aliases[0]["name"].splitlines()[0] in doc.text and "Selector:(null)" in doc.text
-    assert "Selector:(null)" in snap.numbered.element_details("1", [])
+    commands = handle_commands(snap)
+    assert sorted(commands.values()) == sorted(a["name"] for a in aliases)
+    assert all(key.isascii() and key in doc.text for key in commands)
+    details = snap.numbered.element_details("1", [])
+    assert all(json.dumps(key) in details for key in commands)
 
 
 @pytest.mark.parametrize(
@@ -155,9 +164,17 @@ def test_native_unicode_comparison_and_invisible_text_cannot_hide_a_command_key(
 def test_ambiguous_or_uncertain_alias_retains_the_exact_command(native_read, params):
     before = document(native_read, action_frame())
     updated = document(native_read, action_frame(**params))
-    assert "Name:Move" in updated[1].text
-    assert "Name:Move" in delta(before, updated)
-    assert "Secondary Actions: Move, Remove" in delta(updated, before)
+    raw = command("Move", **{k: v for k, v in params.items() if k in ("target", "selector")})["name"]
+    key, = (alias for alias, name in handle_commands(updated[0]).items() if name == raw)
+    assert key in updated[1].text
+    if any(extra.get("name") == "Move" or extra.get("description") == "Move" for extra in params.get("extra", ())):
+        assert key.startswith("Move_")
+    for change in (delta(before, updated), delta(updated, before)):
+        assert "Tree: diff" in change
+        if updated[1].text == before[1].text:
+            assert "Action mapping changed for element 1" in change
+        else:
+            assert "Move" in change
 
 
 def layered_control(

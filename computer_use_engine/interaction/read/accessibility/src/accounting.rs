@@ -410,7 +410,7 @@ fn fields(
         let catalogue = native.get("actions").ok_or(TextError::Invalid("source actions"))?;
         // Captured catalogues keep an immutable item sequence, including when
         // empty. Their diagnostic spelling is the original complete record.
-        supplements.add(format!("Native actions: {}", literal(catalogue)?), reference.to_owned());
+        supplements.add(format!("Native actions: {}", literal(&crate::action_keys::details(catalogue))?), reference.to_owned());
         actions.push(map([("ref", text(reference)), ("kind", text("supplement"))]));
     }
     if !deferred.is_empty() { return Err(TextError::Invalid("native detail destination lacks exact supplement")); }

@@ -20,7 +20,7 @@ from computer_use_mcp.receipts import input_refusal
 _UNCONFIRMED = "unconfirmed"
 _NONE = "none"
 
-_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial|confirmed|complete)\b", re.MULTILINE)
+_EFFECT = re.compile(r"^Effect:\s*(none|possible|partial)\b", re.MULTILINE)
 _RECEIPT = re.compile(r"^Action \[(dispatched|unknown|uncertain)\b", re.MULTILINE)
 _DIAGNOSTIC = re.compile(
     r"^ComputerUseError: (?:[^\n]*?\[[^\n]*\]: )?([^\n]+)\nEffect: (?:none|possible)\b", re.MULTILINE
@@ -51,7 +51,7 @@ LAST_STEP_UNSENT_MARKER = (
 )
 
 INPUT_UNSENT_MARKER = (
-    "The requested input was not dispatched. Check the reported cause and any preparation effects. "
+    "NOT SENT. The requested input was not dispatched. Check the reported cause and any preparation effects. "
     "Earlier action receipts still apply.\n\n"
 )
 
@@ -106,7 +106,9 @@ def effect_of(text: str) -> str | None:
     if _RECEIPT.search(text):
         return _UNCONFIRMED
     effects = set(_EFFECT.findall(text))
-    if effects & {"possible", "partial"} and not _legacy_refusal(text):
+    # Preparation (e.g. scrolling or focusing) can change the interface
+    # independently of the requested input. The marker describes dispatch.
+    if effects & {"possible", "partial"}:
         return _UNCONFIRMED
     return _NONE if effects else None
 
@@ -231,8 +233,21 @@ def annotate_result(data: Mapping[str, Any], error: Any) -> tuple[dict, Any]:
         marker = _mcp_marker(raw, progress, prior_dispatch)
         if posted := _posted_annotation(progress):
             marker = posted if marker == MARKER else marker + posted
+    elif progress.get("completion") == "finished" and not progress.get("isError") and not progress.get("failure"):
+        # A successful read can contain a verbatim error from another application.
+        dispatched = progress.get("dispatchCount") or any(
+            item.get("status") == "dispatched" for item in _receipts(progress)
+        )
+        marker = MARKER if dispatched else ""
     else:
-        marker = _legacy_marker(error, prior_dispatch) or _legacy_marker(content, prior_dispatch)
+        failure = progress.get("failure") or {}
+        receipt = failure.get("receipt") or {}
+        if receipt.get("status") in ("dispatched", "verified") or failure.get("effect") == "partial":
+            marker = MARKER
+        elif failure.get("impact"):
+            marker = _mcp_marker({}, progress, prior_dispatch)
+        else:
+            marker = _legacy_marker(error, prior_dispatch) or _legacy_marker(content, prior_dispatch)
     if not marker:
         return dict(data), error
     marked = _prefix(content, marker)

@@ -6,6 +6,9 @@
 import asyncio
 import inspect
 import runpy
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -55,6 +58,18 @@ def test_call_below_floor_is_refused_without_retiring(monkeypatch):
 
 def test_floor_is_off_by_default(monkeypatch):
     assert _configured_lifecycle(monkeypatch)["MIN_CALL_MS"] == 0
+
+
+@pytest.mark.parametrize("floor", [None, 1500])
+def test_floor_at_import_preserves_live_deadline_handlers(floor):
+    # Reloading lifecycle in this process changes the identity of the
+    # exception already imported by directory-scope recovery.
+    environment = os.environ.copy()
+    environment.pop("COMPUTER_USE_MIN_CALL_MS", None)
+    if floor is not None:
+        environment["COMPUTER_USE_MIN_CALL_MS"] = str(floor)
+    code = f"from computer_use.native.lifecycle import MIN_CALL_MS; assert MIN_CALL_MS == {floor or 0}"
+    subprocess.run([sys.executable, "-c", code], env=environment, check=True)
 
 
 def test_desktop_read_accepts_visual_for_parity():

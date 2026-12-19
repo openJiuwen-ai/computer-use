@@ -27,7 +27,7 @@ class RelatedRead:
 
     Newly discovered windows are observation candidates, not evidence that the
     action created them. The original target remains independent of selection.
-    menu_origin reserves exact tree work after an uncertain native menu invocation.
+    menu_origin reserves the original tree for feedback after a native menu invocation.
     """
 
     original: Binding

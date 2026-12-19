@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, cast
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.identity import FrozenRecord, freeze
+from computer_use.identity import FrozenRecord, freeze, freeze_result
 from computer_use.interaction.agent.observations import current_observations
 from computer_use.interaction.query.instances.membership import (
     ancestor,
@@ -26,10 +26,13 @@ from computer_use.interaction.query.instances.membership import (
 from computer_use.interaction.query.instances.pipeline import ApplicationDiscoveryPipeline
 from computer_use.interaction.query.instances.scope import (
     allowed,
+    coalesce_menu_matches,
+    connected_platform,
     display_selection,
     member_target,
     reconcile_lookup_source,
     refresh,
+    resolve,
     retain_fixed_failure,
     validate_session,
 )
@@ -62,6 +65,7 @@ from computer_use.session.events import explicit_observation_completed, observat
 from computer_use.session.interfaces import (
     ApplicationEntry,
     ApplicationReferences,
+    LookupContext,
     WindowIdentity,
     WindowLifetime,
 )
@@ -482,53 +486,6 @@ class AgentInterfacePipeline:
         validate_session(self.controller, ui)
         # pylint: disable-next=protected-access
         instance = ui._instance
-        # Application aliases share the delivered lookup scope, or a semantic
-        # result already returned within this host execution. This continuation
-        # never advances model-delivery, image or default keyboard-input state.
-        # A window scope uses its own menu view and always bounds window
-        # lookup by its original root. Unreturned/background reads grant no
-        # new name/path context. A retired popup is not
-        # the App's lifetime: a fresh name query may use the App's already
-        # actually delivered current primary. Fixed handles and numbered references do
-        # not acquire this recovery, and no input/image delivery is advanced.
-        from computer_use.session.lookup_continuation import current_lookup_continuation
-
-        # pylint: disable-next=protected-access
-        continuation = current_lookup_continuation(instance) if ui._anchor is None else None
-        lookup_context = (
-            continuation.context if continuation is not None
-            # pylint: disable-next=protected-access
-            else instance.lookup_context if ui._anchor is None else ui._lookup_context
-        )
-        lookup_windows = instance.delivered_lookup_windows | (
-            continuation.windows if continuation is not None else frozenset()
-        )
-        # pylint: disable-next=protected-access
-        if ui._anchor is None and lookup_context is None:
-            raise local_failure(
-                "this App has no delivered lookup scope",
-                "stale_target",
-            )
-        # pylint: disable-next=protected-access
-        if ui._anchor is not None:
-            from .scope import lookup_window
-
-            # Acquire only the specified root's query facts inside this lookup.
-            # No publication or change to the App's delivered default context.
-            query_window = lookup_window(ui)
-            source_owner = instance.owners.get(query_window)
-            query = self.controller.state(source_owner).query_target if source_owner is not None else None
-            if query is None or query.node is None:
-                if instance.members.get(query_window, {}).get("node") is None:
-                    await refresh(self.controller, ui, accessibility=True)
-                for key, item in allowed(ui).items():
-                    if item.get("node") is not None:
-                        native = self.controller.state(instance.owners[key])
-                        native.query_target = member_target(instance, item)
-                        native.query_scope_kind = "window"
-                        native.selection, native.observation = None, None
-        menu_only = lookup_context.menu_only if lookup_context is not None else False
-        content_owner = lookup_context.application_content if lookup_context is not None else None
 
         def lookup_remaining():
             # This adapter also owns pure-Python polling. A loop with no native
@@ -548,6 +505,71 @@ class AgentInterfacePipeline:
                 raise OperationDeadlineExceeded("Element lookup exhausted its original operation budget")
             return available
 
+        lookup_remaining()
+        # Application aliases share the delivered lookup scope, or a semantic
+        # result already returned within this host execution. This continuation
+        # never advances model-delivery, image or default keyboard-input state.
+        # A window scope uses its own menu view and always bounds window
+        # lookup by its original root. Unreturned/background reads grant no
+        # new name/path context. A retired popup is not
+        # the App's lifetime: a fresh name query may use the App's already
+        # actually delivered primary. A fixed Windows scope may
+        # renew the UIA proxy of its original window only. Numbered references
+        # keep their original binding. Input and image delivery do not advance.
+        from computer_use.session.lookup_continuation import current_lookup_continuation
+
+        # pylint: disable-next=protected-access
+        anchor = ui._anchor
+        continuation = current_lookup_continuation(instance) if anchor is None else None
+        platform = getattr(self.controller.transport, "platform", None)
+        first_scope = None
+        initial = anchor is None and continuation is None and instance.lookup_context is None
+        if initial and platform is None and instance.session is None:
+            platform = await connected_platform(self.controller)
+        windows = platform == "windows"
+        if windows and initial:
+            # An exact name/path can be the first call on a running App.
+            # Discover its roots without launching, choosing a focus window,
+            # publishing an observation or changing the default input scope.
+            await resolve(self.controller, ui, "tree", allow_startup=False)
+            instance = instance_state(ui)
+            continuation = current_lookup_continuation(instance)
+            if continuation is None and instance.lookup_context is None:
+                first_scope = frozenset(WindowIdentity.of(item) for item in allowed(ui).values())
+        if continuation is not None:
+            lookup_context = continuation.context
+        elif first_scope is not None:
+            lookup_context = LookupContext(None)
+        else:
+            lookup_context = instance.lookup_context if anchor is None else ui.lookup_context
+        lookup_windows = instance.delivered_lookup_windows | (
+            continuation.windows if continuation is not None else frozenset()
+        ) | (first_scope or frozenset())
+        if anchor is None and lookup_context is None:
+            raise local_failure(
+                "this App has no delivered lookup scope",
+                "stale_target",
+            )
+        if anchor is not None:
+            from .scope import lookup_window
+
+            # Acquire only the specified root's query facts inside this lookup.
+            # No publication or change to the App's delivered default context.
+            query_window = lookup_window(ui)
+            source_owner = instance.owners.get(query_window)
+            query = self.controller.state(source_owner).query_target if source_owner is not None else None
+            if query is None or query.node is None:
+                if instance.members.get(query_window, {}).get("node") is None:
+                    await refresh(self.controller, ui, accessibility=True)
+                for key, item in allowed(ui).items():
+                    if item.get("node") is not None:
+                        native = self.controller.state(instance.owners[key])
+                        native.query_target = member_target(instance, item)
+                        native.query_scope_kind = "window"
+                        native.selection, native.observation = None, None
+        menu_only = lookup_context.menu_only if lookup_context is not None else False
+        content_owner = lookup_context.application_content if lookup_context is not None else None
+
         def observed_query(item):
             owner = instance.owners.get(item["window"])
             query = self.controller.state(owner).query_target if owner is not None else None
@@ -556,6 +578,14 @@ class AgentInterfacePipeline:
             ) == (instance.session, item["instance"], item["window"], item["surface"])
 
         def lookup_sources():
+            if first_scope is not None:
+                # Search all members in the original App directory. Two
+                # actual matches are ambiguous even if one has local focus.
+                owners = [
+                    instance.owners[key] for key, item in allowed(ui).items()
+                    if WindowIdentity.of(item) in first_scope and observed_query(item)
+                ]
+                return owners, [] if owners else ["application"], None
             context = (
                 # pylint: disable-next=protected-access
                 lookup_window(ui) if ui._anchor is not None
@@ -621,8 +651,30 @@ class AgentInterfacePipeline:
             return owners, incomplete, context
 
         lookup_remaining()
+        reconciled = False
+        window_lookup = not menu_only and content_owner is None
+        if windows and anchor is None and window_lookup:
+            # An App read may have delivered just the Win32 window and pixels
+            # while UIA was busy. Acquire the missing query root on demand,
+            # without advancing input context or following the current focus.
+            roots = first_scope if first_scope is not None else (lookup_context.window,)
+            members = [item for item in allowed(ui).values() if WindowIdentity.of(item) in roots]
+            if members and not any(item.get("node") is not None or observed_query(item) for item in members):
+                await refresh(self.controller, ui, accessibility=True)
+                reconciled = True
+                if first_scope is None:
+                    from computer_use.interaction.query.instances.scope import require_identity
+
+                    require_identity(ui, lookup_context.window)
+                members = [item for item in allowed(ui).values() if WindowIdentity.of(item) in roots]
+            for item in members:
+                if item.get("node") is not None and (first_scope is not None or not observed_query(item)):
+                    native = self.controller.state(instance.owners[item["window"]])
+                    native.query_target = member_target(instance, item)
+                    native.query_scope_kind = "window"
         owners, incomplete, context = lookup_sources()
-        if not fresh and owners and not incomplete:
+        reuse_observation = not fresh and first_scope is None
+        if reuse_observation and owners and not incomplete:
             from computer_use.session.observed_lookup import resolve_observed
 
             cached = await resolve_observed(
@@ -639,7 +691,6 @@ class AgentInterfacePipeline:
         # Waiting belongs to the complete lookup, not its first member. A
         # toolbar with no match must not consume the deadline before the
         # already-observed document has even been searched.
-        reconciled = False
         while True:
             lookup_remaining()
             invalidate_lookup_result(self.controller, instance, owners, path, current_lookup_continuation(instance))
@@ -680,6 +731,9 @@ class AgentInterfacePipeline:
             if remaining is not None:
                 delay = min(delay, remaining / 1000)
             await asyncio.sleep(delay)
+        if len(matched) > 1:
+            targets = (self.controller.state(owner).query_target for owner in owners)
+            coalesce_menu_matches(instance, matched, targets)
         if len(matched) > 1:
             raise local_failure(
                 "the name/path matches controls in several member windows",
@@ -922,10 +976,8 @@ class AgentInterfacePipeline:
         Returns:
             Execution outcome reported by the session's write branch.
         """
-        if snapshot.get("container") and intent == "replace":
-            raise local_failure(
-                "full replacement requires a concrete input control, not a container",
-            )
+        # The container hint selects forwarding only. Full replacement
+        # always asks the original node for its own editing contracts.
         forward = (
             snapshot.get("container")
             and intent in ("insert", "paste", "key", "focus")
@@ -948,9 +1000,11 @@ class AgentInterfacePipeline:
             or "nativeWindowPointKeyV1" not in self.controller.transport.capabilities
         ):
             raise local_failure("the backend cannot position a window key at an image point", "unsupported_operation")
-        if intent == "click" and "pointerOnly" in options and self.controller.transport.platform != "macos":
-            # Other adapters already use pointer delivery for coordinates. Keep
-            # their existing strict wire schemas unchanged by this macOS option.
+        if (
+            intent == "click" and "pointerOnly" in options
+            and self.controller.transport.platform not in ("macos", "windows")
+        ):
+            # Older coordinate-only adapters do not accept this wire option.
             options = {key: value for key, value in options.items() if key != "pointerOnly"}
         return await InterfacePointerPipeline(self.controller, self.write).run(
             ui, intent, points, options, control, global_input=global_input, image=image
@@ -969,7 +1023,7 @@ class AgentInterfacePipeline:
             if self._snapshot_needs_refresh(ui, original):
                 await refresh(self.controller, ui)
             return await AgentElementReadPipeline(self.controller).run(
-                ui, original, cursor, until_text=until_text, available=available
+                ui, original, cursor, until_text=until_text, available=available, retained=snapshot
             )
 
     async def read_text(self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None, length: int) -> TextPage:
@@ -993,6 +1047,29 @@ class AgentInterfacePipeline:
         return evidence is not None and evidence.membership is Knowledge.UNKNOWN or not in_scope(ui, surface)
 
 
+def _scope_evidence(controller, request, error):
+    """Keep early address failures visible without inventing a native command."""
+    intent = getattr(request, "intent", None) or getattr(request, "method", None)
+    if isinstance(request, ResolveElement):
+        intent = "resolveElement"
+    elif isinstance(request, CloseWindow):
+        intent = "closeWindow"
+    elif isinstance(request, ReopenApplication):
+        intent = "reopen"
+    address = (
+        "desktop" if getattr(request, "global_input", False) else
+        "element" if isinstance(request, (ResolveElement, ActOnElement)) else
+        "window" if getattr(request, "window", None) is not None else "application"
+    )
+    decision = {
+        "stage": "binding" if error.effect == "none" else "interruption",
+        "address": address, "intent": intent, "reason": error.code, "remaining": (),
+    }
+    if not isinstance(request, ResolveElement):
+        decision["dispatch"] = "notDispatched" if error.effect == "none" else "unknown"
+    return {"global_input_allowed": controller.port.policy.allow_global_input, "attempts": (), "decisions": (decision,)}
+
+
 class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
     """Dispatch public requests to the session's UI adapter.
 
@@ -1011,20 +1088,30 @@ class AgentDispatch(Node["InterfaceRequest", "AgentResult"]):
     async def _arun(self, request: InterfaceRequest, control: Control) -> AgentResult:
         api = self.interfaces
         owner = getattr(request, "owner", None)
-        if (
-            isinstance(request, (ObserveUI, ResolveElement, CloseWindow, UIKeyboard, UIPointer))
-            or getattr(owner, "_window_title", None) is not None
-        ):
-            from .scope import request_scope
-
-            owner = await request_scope(
-                api.controller, owner, getattr(request, "window", None), discover_title=isinstance(request, ObserveUI),
-            )
         try:
+            if (
+                isinstance(request, (ObserveUI, ResolveElement, CloseWindow, UIKeyboard, UIPointer))
+                or getattr(owner, "_window_title", None) is not None
+            ):
+                from .scope import request_scope
+
+                owner = await request_scope(api.controller, owner, getattr(request, "window", None))
             return await self._dispatch(request, control, owner)
-        except (FixedWindowInvalidated, FixedWindowUnconfirmed) as error:
-            if getattr(owner, "_strict_window", False) and error.directory is not None:
+        except ComputerUseError as error:
+            if (
+                isinstance(error, (FixedWindowInvalidated, FixedWindowUnconfirmed))
+                and getattr(owner, "_strict_window", False) and error.directory is not None
+            ):
                 error.directory = strict_public_directory(error.directory, owner.identity)
+            missing_evidence = error.impact is None and error.action_receipt is None
+            if (
+                missing_evidence
+                and isinstance(
+                    request, (ResolveElement, ActOnElement, UIKeyboard, UIPointer, CloseWindow, ReopenApplication)
+                )
+                and getattr(api.controller.transport, "platform", None) == "windows"
+            ):
+                error.impact = freeze_result(_scope_evidence(api.controller, request, error))
             raise
 
     async def _dispatch(self, request: InterfaceRequest, control: Control, owner: UIHandle | None) -> AgentResult:

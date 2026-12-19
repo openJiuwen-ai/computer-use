@@ -57,7 +57,6 @@ namespace ComputerUse.Windows
             }
         }
         sealed partial class Sequence : INativeKeyboardSequence,
-                                        INativePasteClipboardSequence,
                                         INativeTypedTextDispatchSequence
         {
 
@@ -69,39 +68,9 @@ namespace ComputerUse.Windows
             readonly UiaElement element;
             readonly string runtime;
             readonly ControlType role;
-            readonly string nativeClass;
             readonly bool multiline;
             readonly bool appInsertPinned;
             UIA.IUIAutomationCacheRequest focusedIdentityCache;
-            uint? paragraphStyle, paragraphMode;
-            uint ReadMode(uint message, Request r)
-            {
-                r.Check();
-                UIntPtr result;
-                uint timeout = (uint)Math.Max(1, Math.Min(100, r.Deadline - Wire.Now));
-                if (Native.SendMessageTimeoutRaw(focus, message, IntPtr.Zero, IntPtr.Zero, 2 | 32, timeout,
-                                                 out result) == IntPtr.Zero)
-                    throw new Failure("input_unavailable",
-                                      "the native rich editor paragraph mode could not be confirmed; no paste sent");
-                r.Check();
-                return (uint)result.ToUInt64();
-            }
-
-            public bool FinalParagraph(Request r)
-            {
-                if (!multiline || !NativeCharacterWin32.ClassEvidence(focus, r).RichEdit20)
-                    return false;
-                Validate(r);
-                // EM_GETEDITSTYLE / EM_GETTEXTMODE are read-only. Plain-text or
-                // system-edit emulation already retains the final line break.
-                paragraphStyle = ReadMode(0x4cd, r) & 1;
-                paragraphMode = ReadMode(0x45a, r) & 3;
-                Validate(r);
-                if (paragraphMode != 1 && paragraphMode != 2)
-                    throw new Failure("input_unavailable",
-                                      "the native rich editor text mode is unknown; no paste sent");
-                return paragraphStyle == 0 && paragraphMode == 2;
-            }
             internal Sequence(NativeUiaKeyboard owner, Target target, Request r, bool appInsertPinned = false)
             {
 
@@ -141,7 +110,6 @@ namespace ComputerUse.Windows
                 focus = Native.Focus(target.Window.Native.Handle);
                 pid = Native.PID(focus);
                 generation = Native.Generation(focus);
-                nativeClass = Native.Class(focus);
                 multiline = (Native.GetWindowLongPtr(focus, -16).ToInt64() & 4) != 0;
                 Validate(r);
             }
@@ -151,8 +119,6 @@ namespace ComputerUse.Windows
                 r.Check();
                 target.Window.Native.Validate();
                 if (!Native.IsWindow(focus) || Native.PID(focus) != pid || Native.Generation(focus) != generation ||
-                    (paragraphStyle.HasValue || paragraphMode.HasValue) && (Native.Class(focus) != nativeClass ||
-                                      (Native.GetWindowLongPtr(focus, -16).ToInt64() & 4) == 0) ||
                     !Native.Inside(target.Window.Native.Handle, focus) ||
                     Native.GetForegroundWindow() != target.Window.Native.Handle ||
                     Native.Focus(target.Window.Native.Handle) != focus)
@@ -160,18 +126,6 @@ namespace ComputerUse.Windows
                                       "the native keyboard recipient changed during continuous input");
             }
 
-            void NativeRoute(Request r)
-            {
-                NativeRecipient(r);
-                if (paragraphStyle.HasValue || paragraphMode.HasValue)
-                {
-                    if (paragraphStyle.HasValue && (ReadMode(0x4cd, r) & 1) != paragraphStyle.Value ||
-                        paragraphMode.HasValue && (ReadMode(0x45a, r) & 3) != paragraphMode.Value)
-                        throw new Failure("input_unavailable",
-                                          "the native rich editor paragraph mode changed before paste; no paste sent");
-                    NativeRecipient(r); // Message handlers may change focus or destroy their window.
-                }
-            }
             // Composite owners retain their complete existing discovery path.
             // No other live editor may replace the receiver frozen here.
             public bool SupportsDispatchSampling
@@ -182,7 +136,7 @@ namespace ComputerUse.Windows
             }
             public void CheckNativeRecipient(Request r)
             {
-                NativeRoute(r);
+                NativeRecipient(r);
             }
             public NativeKeyboardState ReadDispatchState(NativeInputContract contract, Request r)
             {
@@ -254,22 +208,18 @@ namespace ComputerUse.Windows
                     NativeInputAccess.RequireWindow(focus);
                     NativeCharacterWin32.RequireWritable(focus, target.Window.Native.Handle, characterFamily);
                 }
-                NativeRoute(r); // Every provider callback precedes this final native queue check.
+                NativeRecipient(r); // Every provider callback precedes this final native queue check.
                 state.Foreground = state.WindowRoute = state.Focused = true;
                 state.FocusedNode = target.Node == null ? null : target.Node.Id;
             }
 
             public void Validate(Request r)
             {
-                NativeRoute(r);
+                NativeRecipient(r);
                 owner.ValidateTarget(target, r);
                 if (target.Editor != null)
                     owner.ValidateEditor(target, r);
                 ValidateOriginalReceiver(r);
-                // Paragraph mode reads call into the recipient's window procedure. Finish
-                // those and all provider callbacks before sampling the focused UIA leaf.
-                if (paragraphStyle.HasValue || paragraphMode.HasValue)
-                    NativeRoute(r);
                 owner.RequireExplicitWithin(target, r);
                 RequireFocusedReceiver(r);
                 NativeRecipient(r);

@@ -1360,8 +1360,9 @@ import ApplicationServices
         // describe a native path that the menu unit checks before dispatch.
         let anchors = try within.map { try applications.retainedElement($0, scope: target.scope) }
         return NativeMenuUnit(
-            application: scope.application, window: scope.window, element: target.element,
-            root: root, path: anchors + [target.element],
+            application: scope.application, window: scope.window, root: root,
+            command: NativeMenuCommand(references: within + [node], path: anchors + [target.element],
+                                       register: applications.registerMenuBranch, retire: applications.retireMenuItem),
             attachedDialogs: scope.window.flatMap {
                 NativeMenuAttachedDialogs.candidate(root: $0, evidence: scope.windowEvidence,
                                                     pid: scope.application.processIdentifier)

@@ -242,6 +242,9 @@ def test_disabled_text_pairs_do_not_inherit_actions_or_state_across_sources(nati
                     assert text.index("3 container (disabled)") < text.index("4 static text")
                 if change in ("missing", "partial"):
                     assert "Title 1, Action list: incomplete" in text
+                if change == "invoke":
+                    assert "4 static text (reported disabled) Title 1, Click: deferred" in text
+                    assert "Secondary Actions: Invoke.Invoke" in text
                 if change == "long":
                     assert "甲乙📍" * 21 in text
             presenter.delivered(current)

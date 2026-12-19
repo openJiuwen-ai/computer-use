@@ -44,12 +44,17 @@ class OutputBuffer:
     BLOCK_LIMIT = 128
     TEXT_LIMIT = 256 * 1024
     LIMIT_ERROR = "Output limit reached (8 MiB / 128 blocks); this block was omitted."
+    READ_OMITTED = "Further read results omitted (MCP output limit)."
 
     def __init__(self):
         self.content = []
         self._bytes = self._text_bytes = 0
         self._merge_text = False
         self._stdout = []
+        self._slots = None
+        self._read_positions = []
+        self._read_bytes = self._read_count = 0
+        self._read_omitted = False
 
     @property
     def remaining_bytes(self):
@@ -112,25 +117,28 @@ class OutputBuffer:
         self._text_bytes += text_delta
         return True
 
-    def append_terminal_diagnostic(self, message):
+    def append_terminal_diagnostic(self, message, *, reserved=None):
+        if message is None:
+            return self.admits(reserved=reserved)
         block = {"type": "text", "text": message}
-        if self.admits(block):
+        if self.admits(block, reserved=reserved):
             self.append(block)
             return True
         if not self.content or self.content[-1]["type"] != "text":
             return False
         # A full block list can still have space in its trailing text.
         tail = self.content[-1]
-        return self.replace((tail, {**tail, "text": f"{tail['text']}\n\n{message}"}))
+        return self.replace((tail, {**tail, "text": f"{tail['text']}\n\n{message}"}), reserved=reserved)
 
-    def reclaim_stdout_for_diagnostic(self, message):
+    def reclaim_stdout_for_diagnostic(self, message, reserved=None):
         """Make room on failure by shortening printed text, without changing receipts or images."""
         tail = next((block for block in reversed(self.content) if block["type"] == "text"), None)
-        if not self._stdout or tail is None:
+        if not self._stdout or tail is None or message is None:
             return
+        reserved = reserved or OutputReservation()
         suffix = f"\n\n[Printed text shortened to show the error.]\n{message}"
-        text_short = len(utf8(suffix)) - self.remaining_text_bytes
-        bytes_short = self._bytes + self.encoded_size(suffix) - 2 - self.BYTE_LIMIT
+        text_short = len(utf8(suffix)) + reserved.text - self.remaining_text_bytes
+        bytes_short = self._bytes + self.encoded_size(suffix) - 2 + reserved.bytes - self.BYTE_LIMIT
         cuts = {}
         for block, start, end in reversed(self._stdout):
             needed = max(text_short, bytes_short)
@@ -153,7 +161,7 @@ class OutputBuffer:
                 end = left
             shortened = text[:end] + "".join(reversed(portions))
             pairs.append((block, dict(block, text=shortened + (suffix if block is tail else ""))))
-        return self.replace(*pairs)
+        return self.replace(*pairs, reserved=reserved)
 
     def append(self, block, merge_text=False, *, stdout=False):
         reason = self.append_if_fits(block, merge_text, stdout=stdout)
@@ -184,7 +192,97 @@ class OutputBuffer:
                 start = self._stdout.pop()[1]
             self._stdout.append((destination, start, end))
         self._merge_text = merge_text
+        if self._slots is not None:
+            self._slots.append((dict(block) if merge_text else block, merge_text))
+
         return None
+
+    def append_read(self, text):
+        """Retain a bounded prefix of automatic reads separately from required output."""
+        if self._read_omitted:
+            return None
+        if self._slots is None:
+            self._slots = [(block, False) for block in self.content]
+            if self._merge_text:
+                self._slots[-1] = (dict(self.content[-1]), True)
+        size = len(utf8(text)) + int(bool(self._read_positions))
+        if self._read_bytes + size > self.TEXT_LIMIT:
+            self._read_omitted = True
+            text = self.READ_OMITTED
+        self._read_positions.append(len(self._slots))
+        self._slots.append(text)
+        self._read_count += 1
+        self._read_bytes += size
+        return len(self._read_positions) - 1, text
+
+    def pin_read(self, index):
+        """Charge an explicitly printed read as stdout, keeping its original position."""
+        position = self._read_positions[index]
+        block = {"type": "text", "text": self._slots[position]}
+        self.append(block, True, stdout=True)
+        self._slots[position] = self._slots.pop()
+        self._read_count -= 1
+
+    def _render_reads(self, count, diagnostic, reserved):
+        output = OutputBuffer()
+        reads = 0
+        # A published observation belongs to one exact text block. Keep
+        # that identity across insertion of optional reads, including two
+        # independent observations with identical text.
+        retained = {}
+        for slot in self._slots:
+            if isinstance(slot, tuple):
+                # Merging text and fitting the final error can both edit the last block.
+                # Each trial must leave the original receipts and image captions intact.
+                block, merge_text = slot
+                copy = dict(block)
+                output.append(copy, merge_text)
+                if not merge_text:
+                    retained[id(copy)] = block
+                continue
+            if reads < count:
+                text = slot
+                if reads + 1 == count < self._read_count:
+                    text += "\n" + self.READ_OMITTED
+                output.append({"type": "text", "text": text}, True)
+            elif reads == 0:
+                output.append({"type": "text", "text": self.READ_OMITTED}, True)
+            reads += 1
+        if not output.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            raise RuntimeError(self.LIMIT_ERROR)
+        return [retained.get(id(block), block) if block == retained.get(id(block)) else block for block in output.content]
+
+    def final_content(self, diagnostic=None, *, metadata=None):
+        """Fit automatic reads after reserving receipts, images, stdout and the final diagnostic."""
+        reserved = OutputReservation()
+        if self._slots is not None:
+            content = self.fit_reads(diagnostic)
+            if content is not None:
+                return content
+        if not self.append_terminal_diagnostic(diagnostic, reserved=reserved):
+            self.reclaim_stdout_for_diagnostic(diagnostic, reserved)
+            if metadata is not None and diagnostic is not None:
+                metadata["terminalDiagnostic"] = diagnostic
+        return self.content.copy()
+
+    def fit_reads(self, diagnostic):
+        if self._slots is None:
+            return None
+        reserved = OutputReservation()
+        # Try all reads first. On overflow find a prefix that also fits the
+        # omission notice using the same byte, separator and block accounting.
+        best = None
+        low, high = 0, self._read_count
+        count = high
+        while low <= high:
+            try:
+                best = self._render_reads(count, diagnostic, reserved)
+            except RuntimeError:
+                high = count - 1
+            else:
+                low = count + 1
+            count = (low + high) // 2
+        return best
 
 
 def is_output(value):

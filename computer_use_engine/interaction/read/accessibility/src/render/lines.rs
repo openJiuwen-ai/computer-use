@@ -341,7 +341,13 @@ pub(super) fn click_deferred(node: &ProjectionNode) -> bool {
             action.text("kind") == Some("invoke") && !action.false_flag("available") && action.seq("target").is_empty()
         })
     });
-    (node.false_flag("enabled") || reported_click)
+    // An unknown capability does not imply a click on every passive
+    // text wrapper. Preserve its reported state in the compact view.
+    // This presentation choice leaves native input eligibility unchanged.
+    let passive = || matches!(role(node), "group" | "staticText")
+        && !node.flag("focusable") && !node.flag("editable") && !node.flag("selectable")
+        && node.seq("actions").iter().all(|a| a.text("kind") == Some("scroll_into_view"));
+    (node.false_flag("enabled") && !passive() || reported_click)
         && capabilities(node).is_some_and(|caps| caps.text("click").unwrap_or("unknown") == "unknown")
         && node.seq("blockedBy").is_empty()
 }
@@ -872,6 +878,7 @@ pub(crate) fn actions(
     let mut pairs = Vec::new();
     let actions = node.seq("actions");
     let commands = crate::facts::provider::CommandContext::new(actions);
+    let keys = crate::action_keys::aliases(actions);
     let mut seen = HashSet::new();
     for action in secondary_actions(node, &commands) {
         native.push(action.clone());
@@ -889,7 +896,10 @@ pub(crate) fn actions(
             .filter(|label| !label.is_empty())
             .unwrap_or(name);
         let ambiguous = commands.ambiguous(name, label) || label != name && commands.conflicting_descriptions(action);
-        let label = if ambiguous {
+        let label = if let Some(key) = keys.get(name) {
+            crate::action_keys::explanation(action, key).map_or_else(
+                || field(key), |description| format!("{} [name: {}]", field(description), quoted(key)))
+        } else if ambiguous {
             format!("{} [name: {}]", field(label), quoted(name))
         } else {
             field(label)

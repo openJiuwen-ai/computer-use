@@ -3,18 +3,26 @@
 
 """Fit encoded model images to the delivery budget and retain their inverse."""
 
-import math
+import hashlib
 from contextlib import closing
 from dataclasses import dataclass, replace
+from functools import cached_property
 from io import BytesIO
+from math import prod
 
-from computer_use.interaction.read.presentation.content import DisplayText
-from computer_use.interaction.read.presentation.document import DisplayDocument
-from computer_use.identity import freeze
+from PIL import Image
+
+from computer_use.client.images import image_output_scope
+from computer_use.interaction.read.delivery.screenshot import prepare_pixels, project_document, screenshot_coordinates
 from computer_use.protocol.png import png_size, validate_png
 from computer_use.session.image_coordinates import ImageCoordinates
+from computer_use.session.images import presented_capture
 from computer_use.visual.render import render_marks
-from PIL import Image
+from computer_use.visual.rulers import render_screenshot
+
+from .output import OutputBuffer
+
+__all__ = ["ImageDelivery", "prepare_image", "project_document"]
 
 
 @dataclass(frozen=True)
@@ -29,128 +37,137 @@ class ImageDelivery:
     # that all lines were covered, empty or unavailable on this frame.
     annotations: tuple[str, ...] | None = None
 
+    @cached_property
+    def digest(self):
+        return hashlib.sha256(self.png).digest()
 
-def project_document(document, coordinates: ImageCoordinates, *, independent_windows=False):
-    """Project only image-space presentation facts; preserve source identity.
+    @property
+    def base64_bytes(self):
+        return 4 * ((len(self.png) + 2) // 3)
 
-    Desktop facts are structured all the way to this delivery boundary. Never
-    infer coordinates from rendered strings or rewrite the native catalogue.
-    Window source captures, AX screen geometry and preview grids are distinct
-    spaces and are deliberately not transformed here.
-    """
-    if not isinstance(document, DisplayDocument):
-        return document
-
-    def project(value):
-        if isinstance(value, DisplayText):
-            if independent_windows and value.kind == "image_header":
-                return DisplayText("literal", (
-                    "Screenshots: separate window images. Use each image's own pixels and caption window reference.",
-                ))
-            if value.kind == "desktop":
-                desktop, *references = value.values
-                canvas = desktop["canvas"]
-                if (canvas["width"], canvas["height"]) != coordinates.source_size:
-                    raise ValueError("Desktop presentation does not belong to the delivered source image.")
-                projected = dict(
-                    desktop,
-                    canvas=dict(width=coordinates.delivered_size[0], height=coordinates.delivered_size[1]),
-                    displays=[
-                        dict(item, rect=coordinates.delivered_rect(item["rect"])) for item in desktop["displays"]
-                    ],
-                    windows=[dict(item, rect=coordinates.delivered_rect(item["rect"])) for item in desktop["windows"]],
-                )
-                return replace(value, values=(freeze(projected), *references))
-            return replace(value, values=tuple(project(item) for item in value.values))
-        if isinstance(value, tuple):
-            return tuple(project(item) for item in value)
-        return value
-
-    return replace(document, parts=tuple(project(part) for part in document.parts))
+    def output_key(self, scope):
+        return (scope if scope is not None else ("source", id(self.source)), self.digest)
 
 
-# Reserve ordinary text, image context and an action receipt in the response.
-# Limits apply to base64, whereas actual fitting and validation use PNG bytes.
-_MAX_PNG_BYTES = ((8 * 1024 * 1024 - 256 * 1024) // 4) * 3
+class ImageBudget:
+    """Reserve each selected image once, including the leaves of a split window result."""
+
+    def __init__(self, output):
+        # Keep room for response text and its captions repeated in image metadata.
+        self.remaining = output.remaining_bytes - output.remaining_text_bytes - output.TEXT_LIMIT
+        self._reserved = set()
+        self._scopes = {}
+
+    def key(self, delivery):
+        source = id(delivery.source)
+        if source not in self._scopes:
+            self._scopes[source] = image_output_scope(delivery.source)
+        return delivery.output_key(self._scopes[source])
+
+    def contains(self, delivery):
+        return self.key(delivery) in self._reserved
+
+    def reserve(self, delivery):
+        for image in delivery.members or (delivery,):
+            key = self.key(image)
+            if key not in self._reserved:
+                self._reserved.add(key)
+                self.remaining -= image.base64_bytes
+
+    def member_shares(self, images):
+        """Keep full-size members when they fit; apportion a shortfall by encoded size."""
+        costs = [0 if self.contains(image) else image.base64_bytes for image in images]
+        pending = sum(costs)
+        for cost in costs:
+            available = self.remaining
+            yield available if pending <= available or not cost else available * cost // pending
+            pending -= cost
+
+
+def _repack(png):
+    """Try lossless compression before giving up any of the displayed grid."""
+    buffer = BytesIO()
+    with closing(Image.open(BytesIO(png))) as source:
+        if source.mode == "RGBA" and source.getextrema()[3] == (255, 255):
+            with closing(source.convert("RGB")) as opaque:
+                opaque.save(buffer, format="PNG")
+        else:
+            source.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def fit_image(delivery, available, *, source_intact=True, visual=None):
+    """Fit from the source, preserving frozen historical pixels if their source was edited."""
+    if delivery.base64_bytes <= available:
+        return delivery
+    max_bytes = available // 4 * 3
+    if max_bytes > 0:
+        repacked = _repack(delivery.png)
+        if len(repacked) <= max_bytes:
+            return replace(delivery, png=repacked)
+        source = delivery.source if source_intact else delivery.png
+        max_edge = max(delivery.coordinates.delivered_size)
+        area = prod(delivery.coordinates.delivered_size)
+        # Measure a proportional reduction, then leave headroom for noisy RGBA
+        # scanlines. Each attempt renders from the same pixels, never the last resize.
+        proportional = area * max_bytes // len(delivery.png)
+        if visual is not None:
+            # Render badges once at the final grid, allowing for RGBA row filters.
+            proportional = min(proportional, max_bytes * 99 // 400)
+        for pixel_limit in (proportional, max_bytes // 6, 1):
+            budget = (max_edge, max(1, min(area, pixel_limit)))
+            if visual is None:
+                encoded, coordinates = prepare_pixels(source, budget=budget)
+            else:
+                coordinates = screenshot_coordinates(source, budget=budget)
+                marked = render_marks(source, visual, coordinates=coordinates)
+                if marked is None:
+                    continue
+                encoded = memoryview(marked).tobytes()
+            if len(encoded) <= max_bytes:
+                if not source_intact:
+                    coordinates = delivery.coordinates.followed_by(coordinates)
+                return replace(delivery, png=encoded, coordinates=coordinates)
+    raise RuntimeError("Output limit reached (8 MiB / 128 blocks); this image could not fit.")
+
+
 _MAX_DIMENSION = 2048
 _MAX_PIXELS = 1536 * 1536
-
-
-def _grid(width, height, max_dimension, max_pixels):
-    scale = min(1, max_dimension / max(width, height), math.sqrt(max_pixels / (width * height)))
-    fitted = max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
-    return scale, ImageCoordinates((width, height), fitted)
+_MAX_PNG_BYTES = (OutputBuffer.BYTE_LIMIT - 2 * OutputBuffer.TEXT_LIMIT) // 4 * 3
 
 
 def visual_coordinates(png):
-    """Choose the first output grid before the SDK draws any numbered badges."""
-    size = png_size(png)
-    _, coordinates = _grid(size["width"], size["height"], _MAX_DIMENSION, _MAX_PIXELS)
-    return coordinates if coordinates.source_size != coordinates.delivered_size else None
-
-
-def _encoded(png, coordinates, marked, visual, registered_source):
-    size = coordinates.delivered_size
-    same_grid = coordinates.source_size == size
-    if marked is not None:
-        dimensions = png_size(marked)
-        same_grid = (dimensions["width"], dimensions["height"]) == size
-    if same_grid:
-        candidate = marked if marked is not None else png
-        if len(candidate) <= _MAX_PNG_BYTES:
-            return candidate if isinstance(candidate, bytes) else memoryview(candidate).tobytes()
-    elif marked is not None:
-        # Redraw legible badges in the final pixel space. The payload still
-        # belongs to the unannotated native image and its inverse mapping.
-        projected = render_marks(png, visual, coordinates=coordinates, source=registered_source)
-        if projected is not None:
-            return memoryview(projected).tobytes()
-    with Image.open(BytesIO(png if marked is None else marked)) as source:
-        buffer = BytesIO()
-        if source.size == size:
-            # Preserve the source grid where an opaque overlay's extra
-            # alpha channel is the only reason it no longer fits.
-            if source.mode == "RGBA" and source.getextrema()[3] == (255, 255):
-                with source.convert("RGB") as opaque:
-                    opaque.save(buffer, format="PNG")
-            else:
-                source.save(buffer, format="PNG")
-        else:
-            with closing(source.convert("RGBA")) as rgba:
-                # File context exit alone leaves the full source raster live.
-                source.close()
-                image = rgba.resize(size, Image.Resampling.LANCZOS)
-            # A large embedded profile cannot crowd out the displayed pixels.
-            image.info.clear()
-            image.save(buffer, format="PNG")
-        return buffer.getvalue()
+    """Use the same content grid and rulers for early OCR and final delivery."""
+    coordinates = screenshot_coordinates(png, budget=(_MAX_DIMENSION, _MAX_PIXELS))
+    return coordinates if coordinates.source_size != coordinates.delivered_size or any(coordinates.margins) else None
 
 
 def prepare_image(
     png: bytes | bytearray | memoryview, *, max_dimension: int = _MAX_DIMENSION, max_pixels: int = _MAX_PIXELS,
     marked=None, visual=None,
 ) -> ImageDelivery:
-    """Fit a display copy before publication and record the actual encoded dimensions."""
-    valid_dimension = type(max_dimension) is int and max_dimension > 0
-    if not valid_dimension or type(max_pixels) is not int or max_pixels <= 0:
+    """Fit the actual PNG and its Base64 transport before publishing any image geometry."""
+    # Budget limits accept ordinary integers, as in the SDK coordinate contract.
+    # pylint: disable-next=unidiomatic-typecheck
+    if any(type(limit) is not int or limit <= 0 for limit in (max_dimension, max_pixels)):
         raise ValueError("Image delivery limits must be positive integers.")
-    # One immutable snapshot for validation and encoding. Do not register a
-    # public bytes() alias or perform another wire-base64 round trip.
+    png = presented_capture(png)
+    # Validate the same immutable bytes used below, without a Base64 round trip.
     pixels = png if isinstance(png, bytes) else memoryview(png).tobytes()
-    width, height = validate_png(pixels)
-    scale, coordinates = _grid(width, height, max_dimension, max_pixels)
-    encoded = _encoded(pixels, coordinates, marked, visual, png)
-    if len(encoded) > _MAX_PNG_BYTES:
-        # Even incompressible RGBA must fit. Leave room for PNG row filters,
-        # framing and zlib overhead; always resample the original, never a fit.
-        scale = min(scale * 0.99, math.sqrt(_MAX_PNG_BYTES * 0.99 / (4 * width * height)))
-        fitted = max(1, math.floor(width * scale)), max(1, math.floor(height * scale))
-        encoded = _encoded(pixels, ImageCoordinates((width, height), fitted), marked, visual, png)
-    actual = png_size(encoded)
+    validate_png(pixels)
+    coordinates = screenshot_coordinates(png, budget=(max_dimension, max_pixels))
     annotations = None
     if visual is not None and (marked is not None or not visual.elements):
         annotations = tuple(item.label for item in visual.elements)
-    return ImageDelivery(
-        png, encoded, ImageCoordinates((width, height), (actual["width"], actual["height"])),
-        annotations=annotations,
+    if marked is not None:
+        size = png_size(marked)
+        if (size["width"], size["height"]) != coordinates.delivered_size:
+            # Redraw badges in the delivered frame. A badge painted before
+            # resampling could become illegible or move onto its neighbour.
+            marked = render_marks(pixels, visual, coordinates=coordinates, source=png)
+    encoded = memoryview(marked).tobytes() if marked is not None else render_screenshot(pixels, coordinates)
+    delivery = ImageDelivery(png, encoded, coordinates, annotations=annotations)
+    return fit_image(
+        delivery, 4 * (_MAX_PNG_BYTES // 3), source_intact=marked is None or visual is not None,
+        visual=visual if marked is not None else None,
     )

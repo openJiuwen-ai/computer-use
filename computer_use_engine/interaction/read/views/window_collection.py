@@ -193,6 +193,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     ui._lookup_scopes, ui._menu_only = (), False
     initial = True
     recheck_pending = False
+    checked_roots = False
     reconciled_captures = None
     change_waited = False
     visibility_attempted = False
@@ -223,11 +224,18 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
     while True:
         plan.refresh_closed_menu_hosts(directory, parts, permitted)
         plan.reuse_attached_content(directory, parts, permitted)
+        # A timed-out worker can invalidate the pending siblings' AX
+        # references together. Bring one directory recheck forward before
+        # spending the rest of this call on the old references.
+        check_roots = recheck_pending and source.replaceable_tree_roots and not checked_roots and any(
+            part.tree is None and part.target.node is not None
+            and any(gap.component == "tree" for gap in part.gaps) for part in parts
+        )
         start_tree = not check_response or (
             plan.principal == related.original.root_window and related.changes.can_start_tree(change_directory)
             and not related.new_surfaces(change_directory)
         )
-        work = plan.next(trees_only=check_response) if start_tree else None
+        work = plan.next(trees_only=check_response) if start_tree and not check_roots else None
         if work is None:
             # The first content capture can already show the response while
             # the app is still presenting its dialog. Reconcile at the end of
@@ -324,6 +332,7 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
             # not once for every child toolbar/tree/image. Any new member
             # or newly available AX root becomes concrete missing work.
             recheck_pending = False
+            checked_roots = checked_roots or check_roots
             if capture_recheck:
                 reconciled_captures = capture_changes
             try:
@@ -354,6 +363,8 @@ async def collect_window_batch(reader, ui, request, directory, first, source, *,
                     raise_unrecoverable_observation_error(controller, directory["session"], read_generation, error)
                     if plan.early_tree in plan.order:
                         plan.changed(plan.early_tree, components(view))
+                    continue
+                if check_roots:
                     continue
                 break
             continue

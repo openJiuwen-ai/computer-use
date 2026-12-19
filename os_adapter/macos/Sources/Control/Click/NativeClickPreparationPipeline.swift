@@ -71,13 +71,13 @@ import ApplicationServices
             try await PrepareNativeActionContextPass.run(
                 context, plan: plan, boundary: boundary, receipt: receipt, evidence: evidence, objects: objects)
         }
-        if case .menu(let unit, _, _, _) = plan.target {
+        if case .menu(let unit, _, _) = plan.target {
             // The existing menu preparation owns a composed native focus/menu
             // sequence. Keep that composition visible at the parent pipeline.
             try await unit.prepare(
                 check: boundary.checkConditions, onPreparation: receipt.recordPreparation,
                 onCleanupUnknown: receipt.recordCleanupUnknown, onNativePreparation: evidence.record,
-                onFocusOutcome: evidence.observe, observeOutcome: true)
+                onFocusOutcome: evidence.observe, observeOutcome: true, recoverCommand: true)
         }
         switch plan.target {
         case .captured, .element: break

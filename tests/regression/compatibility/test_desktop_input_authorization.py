@@ -18,9 +18,9 @@ from computer_use.native.contracts import Channel, HostPolicy, Intent, Knowledge
 from computer_use.protocol.desktop import decode_desktop
 from computer_use.protocol.session import decode_hello
 from computer_use.session.observation import lazy_observation
-from computer_use_agent.config import AgentConfig
 from computer_use_mcp.server import cli as mcp_cli
 
+from computer_use_agent.config import AgentConfig
 from regression.compatibility.click_route_fixtures import CLICK, click_route, facts
 
 
@@ -99,17 +99,18 @@ def test_denied_global_permission_preserves_addressed_route_and_activation(prepa
 def test_required_global_pointer_reports_permission_without_selecting_a_wrong_semantic_route():
     native = click_route("object_action")
     physical = click_route("desktop_pointer", profile="physicalRequired")
-    for platform in ("windows", "linux"):
-        current = facts(native, physical, platform=platform)
-        with pytest.raises(ComputerUseError) as caught:
-            choose(current, replace(CLICK, global_input=True), HostPolicy(False), Attempts())
-        assert caught.value.code == "permission_required" and caught.value.effect == "none"
-        assert not hasattr(caught.value, "next")
-        assert choose(current, replace(CLICK, global_input=True), HostPolicy(True), Attempts()).primitive == physical
-    for allowed in (False, True):
-        with pytest.raises(ComputerUseError) as caught:
-            choose(facts(native, physical), replace(CLICK, global_input=True), HostPolicy(allowed), Attempts())
-        assert caught.value.code == "input_unavailable"
+    current = facts(native, physical, platform="linux")
+    with pytest.raises(ComputerUseError) as caught:
+        choose(current, replace(CLICK, global_input=True), HostPolicy(False), Attempts())
+    assert (caught.value.code, caught.value.effect) == ("permission_required", "none")
+    assert not hasattr(caught.value, "next")
+    assert choose(current, replace(CLICK, global_input=True), HostPolicy(True), Attempts()).primitive == physical
+    for platform in ("macos", "windows"):
+        for allowed in (False, True):
+            with pytest.raises(ComputerUseError) as caught:
+                choose(facts(native, physical, platform=platform), replace(CLICK, global_input=True),
+                       HostPolicy(allowed), Attempts())
+            assert (caught.value.code, caught.value.effect) == ("input_unavailable", "none")
 
 
 def test_known_global_keyboard_does_not_hide_independent_object_edit():
@@ -187,17 +188,30 @@ def test_agent_defaults_and_explicit_opt_out_reach_mcp():
 
 
 @pytest.mark.parametrize(
-    "arguments, expected", [([], True), (["--allow-global-input"], True), (["--no-allow-global-input"], False)]
+    "arguments, expected",
+    [
+        ([], True),
+        (["--allow-global-input"], True),
+        (["--no-allow-global-input"], False),
+        (["--agent-display-name", "My Agent", "--no-allow-global-input"], False),
+    ],
 )
 def test_mcp_cli_forwards_default_and_explicit_restriction(monkeypatch, arguments, expected):
     received = []
 
-    async def start(*, allow_global_input, agent_display_name):
+    async def start(*, allow_global_input):
         received.append(allow_global_input)
 
     monkeypatch.setattr("computer_use_mcp.server.main", start)
     mcp_cli(arguments)
     assert received == [expected]
+
+
+def test_mcp_isolated_desktop_drops_legacy_display_settings(monkeypatch):
+    start = Mock()
+    monkeypatch.setattr("computer_use_mcp.isolated.run_isolated", start)
+    mcp_cli(["--desktop", "isolated", "--agent-display-name", "My Agent", "--no-allow-global-input"])
+    assert start.call_args.kwargs["worker_args"] == ("--no-allow-global-input",)
 
 
 def test_removed_mode_is_not_an_mcp_option(monkeypatch):

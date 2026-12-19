@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.interaction.write.model import (
     PlannedUnit,
@@ -60,6 +61,7 @@ def test_windows_container_text_uses_the_pinned_receivers_own_contract(kind, sta
                      platform="windows", input=InputContext(current_receiver=proof))
     primitive = Primitive("text", unit, Channel.KEYBOARD, Knowledge.YES if state == "ready" else Knowledge.NO,
                           readiness=Knowledge.YES if state == "ready" else Knowledge.NO,
+                          global_input=Knowledge.NO,
                           text_route="focusedWritableRange" if state == "ready" else None)
     recipient = replace(original, binding=editor, primitives=(primitive,), native_role="ControlType.Text",
                         input=InputContext(focused_node="other" if state == "focus-moved" else editor.node,
@@ -111,20 +113,27 @@ def test_windows_container_text_uses_the_pinned_receivers_own_contract(kind, sta
 @pytest.mark.parametrize(("refreshed", "expected"), [
     ("editor", True), ("sibling", False), (None, False),
 ])
-def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_missing(refreshed, expected):
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_missing(refreshed, expected, platform):
     container = Binding("session", "instance", "root", "surface", "container")
     editor = replace(container, node="editor")
     intent = Intent("key", {"key": "Down"})
-    unit = Primitive("key", "key_sequence", Channel.KEYBOARD, Knowledge.YES, readiness=Knowledge.YES)
+    unit = Primitive("key", "key_sequence", Channel.KEYBOARD, Knowledge.YES, readiness=Knowledge.YES,
+                     global_input=Knowledge.NO, preparation_options=(),
+                     mechanism_family="windowMessages" if platform == "windows" else None)
     confirmed = CurrentReceiverEvidence("confirmed", editor.node, (container.node,))
     original = Facts(container, "observation", "container", Knowledge.YES, Knowledge.YES, Knowledge.YES, (), (),
-                     platform="macos", input=InputContext(current_receiver=confirmed))
+                     platform=platform, input=InputContext(current_receiver=confirmed))
     recipient = replace(original, binding=editor, primitives=(unit,), input=InputContext(keyboard_surface=editor.surface))
     confirmations = []
 
     async def inspect(_operation, target, _budget, **scope):
         if not scope.get("current_receiver"):
             assert target == editor
+            if platform == "windows":
+                assert scope["within"] == (container.node,)
+                if not scope.get("minimum"):
+                    raise local_failure("optional receiver probe failed", "observation_incomplete")
             return recipient
         assert target == container
         confirmations.append(target)
@@ -135,11 +144,13 @@ def test_forwarded_key_rechecks_the_original_container_when_the_focus_hint_is_mi
         return replace(original, input=InputContext(current_receiver=current))
 
     native = SimpleNamespace(
-        platform="macos", policy=HostPolicy(), capabilities={"nativeCurrentReceiver", "nativeActuators"},
+        platform=platform, policy=HostPolicy(), capabilities={"nativeCurrentReceiver", "nativeActuators"},
         begin=AsyncMock(return_value=OpenedOperation("operation", replace(container, node=None))),
         inspect=inspect, finish=AsyncMock(return_value=Cleanup.COMPLETE),
         execute=AsyncMock(return_value=StepResult(editor, Dispatch.DISPATCHED, "sent once")),
     )
+    if platform == "windows":
+        native.supports_address_inspection = True
     native.calls = CallLifecycle(native)
 
     async def write():
@@ -204,11 +215,11 @@ def test_admission_uses_only_the_explicit_native_preparation_modes(background, o
 
 @pytest.mark.parametrize("offers_foreground", [False, True])
 @pytest.mark.parametrize("background_failed", [False, True])
-@pytest.mark.parametrize("platform", ["macos", "windows"])
-def test_background_preparation_cannot_authorize_macos_foreground(platform, offers_foreground, background_failed):
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+def test_background_edit_preparation_cannot_acquire_foreground_on_macos_or_windows(platform, offers_foreground, background_failed):
     unit = scenario(prepare=True)
     options = ("background", "foreground") if offers_foreground else ("background",)
-    primitive = replace(unit.command.primitive, preparation_options=options)
+    primitive = replace(unit.command.primitive, preparation_options=options, global_input=Knowledge.NO)
     facts = replace(unit.plan.resolved.target.facts, platform=platform, primitives=(primitive,))
     prepared = replace(unit.command, primitive=primitive)
     key = route_key(prepared)
@@ -216,7 +227,7 @@ def test_background_preparation_cannot_authorize_macos_foreground(platform, offe
     request = SelectionRequest(facts, unit.command.intent, HostPolicy(), attempts)
     eligible = eligible_unit_routes(CandidateSet(request, (primitive,)))
     selected = select_unit_route(eligible).selected
-    expected_foreground = platform == "windows" and background_failed and offers_foreground
+    expected_foreground = platform == "linux" and background_failed and offers_foreground
     assert selected == (replace(prepared, prepare=True, foreground=True) if expected_foreground else None)
 
 

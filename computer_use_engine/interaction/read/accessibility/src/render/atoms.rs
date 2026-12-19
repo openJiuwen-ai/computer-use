@@ -650,6 +650,7 @@ pub(crate) fn actions(
         let disabled = options.compact && options.captured_details && super::lines::disabled_catalogue(source);
         let catalogue = source.seq("actions");
         let commands = crate::facts::provider::CommandContext::new(catalogue);
+        let keys = crate::action_keys::aliases(catalogue);
         let mut selected = secondary_actions(source, &commands).into_iter().peekable();
         for (index, action) in catalogue.iter().enumerate() {
             // A filtered subsequence in source order. Consume each occurrence
@@ -674,16 +675,19 @@ pub(crate) fn actions(
                 continue;
             }
             let conflict = commands.conflicting_descriptions(action);
-            let label = if !conflict && (named_command || options.compact && super::lines::sort_command(source, action)) {
+            let key = keys.get(name).map(String::as_str).unwrap_or(name);
+            let label = if key != name {
+                crate::action_keys::explanation(action, key).unwrap_or(key)
+            } else if !conflict && (named_command || options.compact && super::lines::sort_command(source, action)) {
                 name
             } else {
                 action.text("description").filter(|label| !label.is_empty()).unwrap_or(name)
             };
-            let ambiguous = conflict && label != name || commands.ambiguous(name, label);
+            let ambiguous = conflict && label != key || commands.ambiguous(name, label);
             result.push(Action {
                 source: owner,
                 reference: source.reference.clone(),
-                name: name.to_owned(),
+                name: key.to_owned(),
                 label: label.to_owned(),
                 ambiguous,
                 toolbar_invoke: named_command,

@@ -190,7 +190,7 @@ def test_uniform_column_qualifiers_keep_bare_cell_text_distinct_from_the_referen
     for sent in (body(after), delta(before, after)):
         header = next(line for line in sent.splitlines() if "Rows [" in line)
         assert "read-only" not in header.split("Amount [element", 1)[1]
-        assert "11 (disabled) 23" in sent
+        assert "11 (reported disabled) 23, Click: deferred" in sent
         assert "7 (read-only, focusable) 17" in sent
 
 

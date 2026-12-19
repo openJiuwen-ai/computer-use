@@ -65,7 +65,12 @@ import ApplicationServices
         if let receiver = contract.receiver {
             try op.retainInputReference(receiver.reference) { access.objects.retainNode(receiver.reference) }
         }
-        return ResolvedNativeTarget(contract: contract, binding: binding)
-
+        let menuClick: NativeMenuUnit?
+        switch (contract.unit, contract.click?.routeFamily) {
+        case (.menuAction, .some), (.pointer(.click), NativeMenuCommandPolicy.pointerFamily?):
+            menuClick = try access.units.menuUnit(bound, within: contract.within)
+        default: menuClick = nil
+        }
+        return ResolvedNativeTarget(contract: contract, binding: binding, menuClick: menuClick)
     }
 }

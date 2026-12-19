@@ -55,7 +55,8 @@ def keys(
 def test_contrast_in_a_short_strip_applies_to_the_middle_control_too(native_read, platform, vertical):
     snap, doc, evidence = trace_root(native_read, keys(platform, vertical=vertical))
     for i in range(6):
-        state = "enabled" if 2 <= i <= 4 else "disabled"
+        unavailable = "reported disabled" if platform == "windows" else "disabled"
+        state = "enabled" if 2 <= i <= 4 else unavailable
         assert f"{i + 1} button ({state}) Tool {i}" in doc.text
     assert snap.refs["4"] == "k3"
     assert any(

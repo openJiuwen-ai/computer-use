@@ -15,6 +15,8 @@ extension NativePrimitiveContract {
 struct ResolvedNativeTarget {
     let contract: NativePrimitiveContract
     let binding: NativeInputBinding
+    // The boundary, preparation and dispatch borrow the same menu path for this step only.
+    var menuClick: NativeMenuUnit?
 }
 
 @MainActor struct NativeWriteRequest {

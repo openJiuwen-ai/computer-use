@@ -19,7 +19,7 @@ class InvalidDescendantChildren(ComputerUseError):
     """A descendant AX proxy expired while proving a semantic match unique."""
 
 
-async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, strict_window=False):
+async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, strict_window=False, menu_nodes=None):
     """Wait only for absence, within the same lease and total call deadline.
 
     A zero timeout disables waiting for an element to appear. An expired AX
@@ -35,7 +35,10 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
     while True:
         query = TargetQuery(port, operation, root, remaining, strict_window=strict_window)
         try:
-            return await query.resolve(path), query.within
+            selected = await query.resolve(path)
+            if menu_nodes is not None:
+                menu_nodes.update(query.menus)
+            return selected, query.within
         except InvalidDescendantChildren:
             if reacquired:
                 raise
@@ -54,6 +57,11 @@ async def resolve_path(port, operation, root, remaining, path, *, timeout_ms=0, 
             if error.code != "element_not_found" or error.effect != "none" or delay <= 0:
                 raise
             await asyncio.sleep(min(delay, remaining() / 1000))
+
+
+def _rendered_role(description, expected):
+    """Match Windows UIA's published role label as well as its canonical control type."""
+    return isinstance(description, str) and "".join(description.split()).casefold() == expected.casefold()
 
 
 class TargetQuery(NativeGraph):
@@ -80,6 +88,7 @@ class TargetQuery(NativeGraph):
         if strict_window:
             self.query_options["strict_window"] = True
         self.within = ()
+        self.menus = set()
 
     def known_named_nodes(self, condition):
         """Direct names only; linked labels and missing fields need an independent lookup."""
@@ -94,7 +103,10 @@ class TargetQuery(NativeGraph):
                 continue
             if "role" in condition:
                 role = field_value(self.platform, node, "role")
-                if role is UNKNOWN or role_name(self.platform, role) != condition["role"]:
+                if (role is UNKNOWN or role_name(self.platform, role) != condition["role"]) and not (
+                    self.platform == "windows"
+                    and _rendered_role(field_value(self.platform, node, "roleDescription"), condition["role"])
+                ):
                     continue
             if "identifier" in condition and field_value(self.platform, node, "identifier") != condition["identifier"]:
                 continue
@@ -139,11 +151,15 @@ class TargetQuery(NativeGraph):
             if key not in condition:
                 continue
             value = await self._name(token, matching=True) if key == "name" else await self._field(token, key)
+            if key == "role":
+                if value is not UNKNOWN:
+                    value = role_name(self.platform, value)
+                needs_label = self.platform == "windows" and (value is UNKNOWN or value != condition[key])
+                if needs_label and _rendered_role(await self._field(token, "roleDescription"), condition[key]):
+                    continue
             if value is UNKNOWN:
                 unknown = True
                 continue
-            if key == "role":
-                value = role_name(self.platform, value)
             if value != condition[key]:
                 return False
         return None if unknown else True
@@ -174,7 +190,57 @@ class TargetQuery(NativeGraph):
             return False
         return None if UNKNOWN in values or actions["state"] != "complete" else True
 
+    async def _menu_alias(self, token, condition):
+        """UIA views may split a USER menu's label and accelerator at the tab."""
+        name = await self._name(token)
+        if not isinstance(name, str):
+            return False
+        label, _, actual = name.partition("\t")
+        expected, _, shortcut = condition["name"].partition("\t")
+        if not label or label != expected or not (actual or shortcut):
+            return False
+        if shortcut:
+            actual = actual or await self._field(token, "acceleratorKey")
+            if isinstance(actual, str) and actual and actual.strip().casefold() != shortcut.strip().casefold():
+                return False
+        return await self._matches(token, {**condition, "name": name})
+
+    @staticmethod
+    def _unread_members(edge):
+        return (
+            edge is not None
+            and edge["state"] == "timeout"
+            and edge["certainty"] == "unknown"
+            and not edge["targets"]
+            and edge.get("total") is None
+        )
+
+    def _unread_descendant(self, batch, node):
+        if node["node"] in batch["roots"] or node["values"] or not node["requestedFields"]:
+            return False
+        if not all(node["fieldStatus"].get(k, {}).get("state") == "timeout" for k in node["requestedFields"]):
+            return False
+        if node["actions"]["items"] or node["actions"]["state"] != "unavailable":
+            return False
+        return all(self._unread_members(r) for r in batch["relations"] if r["source"] == node["node"])
+
+    def _remember_nodes(self, batch):
+        # The UIA batch can expire just after dequeuing the last descendant.
+        # Keep its reference in the parent. If traversal reaches it, _node
+        # will read that same object under the remaining budget. Never defer
+        # the requested root or discard a partially observed body.
+        nodes = batch["nodes"]
+        if self.platform == "windows" and len(nodes) > 1 and self._unread_descendant(batch, nodes[-1]):
+            batch = {**batch, "nodes": nodes[:-1]}
+        super()._remember_nodes(batch)
+
     async def _contents(self, token):
+        if self.platform == "windows" and self.operation is not None:
+            # When the properties did fit in the batch, complete only the
+            # unavailable child list. The usual scope and page checks apply.
+            key = self.relations["children"]
+            if self._unread_members(self.edges.get((token, key))):
+                await self._read_relation(token, key)
         if self.platform == "macos" and token != self.root.node:
             # resolve() already read this candidate. Descendants can be replaced while
             # native traversal is in flight, independently of the bound window lifetime.
@@ -283,14 +349,25 @@ class TargetQuery(NativeGraph):
                 if "identifier" in path[0]:
                     fields.append("identifier")
                 self.fields = tuple(fields)
+        if (
+            self.platform == "windows"
+            and "roleDescription" not in self.fields
+            and any("role" in step for step in path)
+        ):
+            self.fields = (*self.fields, "roleDescription")
+        uia_v2 = self.platform == "windows" and "nativeUiaReadV2" in getattr(self.port, "capabilities", ())
+        if uia_v2 and "acceleratorKey" not in self.fields and any("\t" in step.get("name", "") for step in path):
+            self.fields = (*self.fields, "acceleratorKey")
         selected = self.root.node
         anchors = [selected]
         for step, condition in enumerate(path):
             candidates = [self.root.node] if step == 0 else await self._contents(selected)
             found, visited, incomplete = [], set(), False
+            aliases = {}
             # Native depth limits each collection. The logical search shares
             # the graph's node and time budgets across all of its collections.
             active = set()
+            menus = set()
             stack = [(node, True) for node in reversed(candidates)]
             while stack:
                 token, entering = stack.pop()
@@ -322,9 +399,20 @@ class TargetQuery(NativeGraph):
                         # another branch, or a complete negative lookup.
                         incomplete |= inline is None
                         continue  # Select independent surfaces via App methods' window= parameter.
+                if role == "menu" and self.platform == "windows":
+                    menus.add(token)
                 matched = await self._matches(token, condition)
+                try_alias = matched is False and self.platform == "windows" and role == "menuItem"
+                if try_alias and "name" in condition and await self._menu_alias(token, condition):
+                    aliases[token] = menus.intersection(active)
                 incomplete |= matched is None
                 if matched is True:
+                    # Remember only the exact menu ancestors on this
+                    # successful path, never menus in sibling branches.
+                    if menus:
+                        self.menus.update(menus.intersection(active))
+                        if token in menus:
+                            self.menus.add(token)
                     found.append(token)
                     if len(found) > 1:
                         self.fail("ambiguous_target",
@@ -351,6 +439,12 @@ class TargetQuery(NativeGraph):
                     "observation_incomplete",
                     f"Path step {step + 1} cannot establish a unique match from the available facts.",
                 )
+            if not found and aliases:
+                if len(aliases) > 1:
+                    self.fail("ambiguous_target", f"Path step {step + 1} matches several menu items.")
+                alias, ancestors = next(iter(aliases.items()))
+                found.append(alias)
+                self.menus.update(ancestors)
             if not found:
                 self.fail("element_not_found", f"No native element matches path step {step + 1}.")
             selected = found[0]

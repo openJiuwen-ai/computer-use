@@ -1,0 +1,63 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Public keyboard aliases must produce the existing key encodings."""
+
+from unittest.mock import AsyncMock
+
+import pytest
+from computer_use import Computer, Element
+from computer_use.protocol.validation import normalize_key
+
+
+@pytest.mark.parametrize(
+    ("alias", "canonical"),
+    [
+        ("Enter", "Return"),
+        ("Esc", "Escape"),
+        ("Del", "Delete"),
+        ("Spacebar", "space"),
+        ("ArrowLeft", "Left"),
+        ("ArrowRight", "Right"),
+        ("ArrowUp", "Up"),
+        ("ArrowDown", "Down"),
+        ("PgUp", "Page_Up"),
+        ("PgDn", "Page_Down"),
+        ("PgDown", "Page_Down"),
+        ("PageUp", "Page_Up"),
+        ("PageDown", "Page_Down"),
+        ("Minus", "-"),
+        ("Equal", "="),
+        ("Equals", "="),
+    ],
+)
+@pytest.mark.parametrize("macos", [False, True])
+def test_key_aliases_preserve_modifiers(alias, canonical, macos):
+    assert normalize_key(alias, macos=macos) == canonical
+    assert normalize_key(f"super+{alias.lower()}", macos=macos) == f"super+{canonical}"
+    assert normalize_key(f"ctrl+shift+{alias.upper()}", macos=macos) == f"ctrl+shift+{canonical}"
+
+
+def test_plus_alias_uses_macos_literal_encoding():
+    assert normalize_key("Plus", macos=True) == "literal-plus"
+    assert normalize_key("cmd+pLuS", macos=True) == normalize_key("cmd++", macos=True) == "super+literal-plus"
+
+
+@pytest.mark.parametrize("key", ["Plus", "super+plus", "cmd+Enter", "ctrl+ctrl+Esc", "NumpadEnter", "A", "Unknown"])
+def test_aliases_keep_existing_key_restrictions(key):
+    with pytest.raises(ValueError, match="unsupported key or modifiers"):
+        normalize_key(key, macos=False)
+
+
+def test_press_key_normalizes_enter_for_all_receivers(monkeypatch):
+    with Computer() as computer:
+        controller = computer._controller
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr(controller, "run", run)
+        app = computer.app("Editor")
+        element = Element(controller, app, {"reference": 1}, _internal=True)
+
+        for receiver in (computer, app, element):
+            receiver.press_key("shift+Enter")
+
+        global_key, app_key, element_key = (call.args[0] for call in run.await_args_list)
+        assert global_key.intent.parameters == app_key.parameters == element_key.parameters == {"key": "shift+Return"}

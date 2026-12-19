@@ -51,7 +51,7 @@ class UI(SimpleNamespace):
         return self._instance.window_contexts[WindowIdentity(fixed.root_window, fixed.surface, fixed.instance)].input
 
     @property
-    def _lookup_context(self):
+    def lookup_context(self):
         fixed = self._window_identity
         return self._instance.window_contexts[WindowIdentity(fixed.root_window, fixed.surface, fixed.instance)].lookup
 
@@ -555,8 +555,8 @@ def test_related_window_lookup_resets_menu_mode_and_excludes_unrelated_menus():
         controller.state(owner).menu_window_identity = WindowIdentity.of(state.members[key])
     app._menu_only, app._lookup_scopes = False, (menu_a, menu_b)
     publish(controller, app, "A after menu dismissed", directory=current, context_owner=weakref.ref(fixed))
-    assert not fixed._lookup_context.menu_only
-    assert fixed._lookup_context.menus == (menu_a,)
+    assert not fixed.lookup_context.menu_only
+    assert fixed.lookup_context.menus == (menu_a,)
     assert state.lookup_context.menus == (menu_a, menu_b)
 
 

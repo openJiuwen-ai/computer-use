@@ -1,4 +1,3 @@
-# coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Recovery rules drawn from runs that passed, but barely.
@@ -52,6 +51,13 @@ def test_a_private_endpoint_is_not_a_route():
         assert value in INSTRUCTIONS
 
 
+def test_named_window_and_write_verification_use_the_evidence_already_available():
+    assert "computer.list_windows(app_name=display_name)" in INSTRUCTIONS
+    assert "result.observation" in INSTRUCTIONS
+    assert "same target" in INSTRUCTIONS
+    assert "explicit refresh" in INSTRUCTIONS
+
+
 def test_a_write_is_final_and_a_duplicate_is_fixed_on_screen():
     """Repeated submits cost a duplicate payment; a stale record cost a task."""
     for value in ("read the list, detail or control it writes to",
@@ -67,6 +73,21 @@ def test_no_effect_is_a_result():
     for value in ("effect was none", "requested input was sent",
                   "keep those receipts", "the same user", "surface the task names"):
         assert value in INSTRUCTIONS
+
+
+def test_uncertain_or_unchanged_observation_does_not_authorize_replay():
+    """A delayed or nonvisual write can keep the same frame after dispatch."""
+    assert "Unconfirmed input does not prove a stale frame" in INSTRUCTIONS
+    assert "Identical observations do not prove that an action had no effect" in INSTRUCTIONS
+    assert "unconfirmed means the frame is stale" not in INSTRUCTIONS
+    assert "the form refusing it" not in INSTRUCTIONS
+
+
+def test_composer_retained_text_is_not_proof_of_failed_delivery():
+    """Some composers retain a draft after creating the destination record."""
+    assert "Text remaining in the editor is not proof of failed delivery" in INSTRUCTIONS
+    assert "Retry only after evidence that the intended write did not occur" in INSTRUCTIONS
+    assert "if the text is still there,\nselect all, delete it, and enter it again" not in INSTRUCTIONS
 
 
 @pytest.mark.parametrize("rule", [

@@ -1103,8 +1103,9 @@ def test_other_app_handle_never_owns_another_receipt(editor):
 def test_global_target_on_the_same_app_cannot_replace_another_receipt(editor):
     from computer_use.client.computer import computer_for_controller
 
-    # The Windows bound-click route delegates to the same controller, retaining global intent.
-    editor.controller.transport.platform = "windows"
+    # The legacy bound-click route still delegates to this controller. Current
+    # Windows drivers use the negotiated global primitive instead.
+    editor.controller.transport.platform = "linux"
     editor.controller.transport.connect = AsyncMock(return_value={"session": "session"})
     computer = computer_for_controller(editor.controller)
     with execution_scope(editor.app._executor):
@@ -1113,6 +1114,34 @@ def test_global_target_on_the_same_app_cannot_replace_another_receipt(editor):
     assert editor.events == ["input", "read", "input", "read"]
     assert result_receipt(first) is editor.receipts[0]
     assert first.observation.text == "Observed after 1 inputs"
+
+
+def test_windows_global_window_click_follows_the_previous_writes_observation(editor, monkeypatch):
+    from computer_use.client.computer import computer_for_controller
+    from computer_use.native.contracts import Dispatch, StepResult
+    from computer_use.native.transport import encode_target
+
+    controller = editor.controller
+    controller.transport.platform = "windows"
+    controller.transport.capabilities = ("nativeGlobalInputIntentsV1", "nativeGlobalInput:click", "nativeGlobalWindowClickV1")
+    controller.transport.connect = AsyncMock(return_value={"session": "session"})
+    monkeypatch.setattr(controller.port.calls, "operation", lambda *a, **k: nullcontext(SimpleNamespace(token="op")))
+
+    async def send(_token, scope, intent, _timeout):
+        assert intent.global_input and intent.kind == "click"
+        assert intent.parameters["windowPoint"]["target"] == encode_target(editor.second._snapshot["binding"])
+        editor.events.append("global")
+        return StepResult(scope, Dispatch.DISPATCHED, "Sent once.")
+
+    monkeypatch.setattr(controller.port, "execute_global", send)
+    computer = computer_for_controller(controller)
+    with execution_scope(editor.app._executor):
+        first = editor.first.click()
+        second = computer.click(target=editor.second.target)
+    assert editor.events == ["input", "read", "global"]
+    assert result_receipt(first) is editor.receipts[0]
+    assert first.observation.text == "Observed after 1 inputs"
+    assert second.status == "dispatched" and second.observation_status == "not_requested"
 
 
 def test_element_key_accepted_before_cancellation_keeps_its_receipt(editor):

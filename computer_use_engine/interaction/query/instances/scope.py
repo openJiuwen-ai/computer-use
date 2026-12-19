@@ -48,6 +48,48 @@ def member_target(instance: InstanceState, item: SurfaceInfo) -> Binding:
     return Binding(instance.directory["session"], item["instance"], item["window"], item["surface"], item["node"])
 
 
+def coalesce_menu_matches(instance: InstanceState, matched, targets) -> None:
+    """Keep the working-window binding for an exact, separately queried UIA popup."""
+    if not any(snapshot.get("lookup_menu_nodes") for snapshot in matched.values()):
+        return
+    if not instance.directory or instance.directory.get("platform") != "windows":
+        return
+    live = set()
+    for target in targets:
+        if target is None or target.node is None:
+            continue
+        member = instance.members.get(target.root_window)
+        if member is not None and target == member_target(instance, member):
+            live.add(target.root_window)
+    by_window = {s["binding"].root_window: s for s in matched.values()}
+    for key, snapshot in tuple(matched.items()):
+        window = snapshot["binding"].root_window
+        if window not in live:
+            continue
+        item = instance.members[window]
+        content = item.get("content") or {}
+        host = content.get("host")
+        if host not in live or host not in by_window or host == window:
+            continue
+        # Require two successful paths through the two identities of
+        # this menu. Equal labels, bounds and owner HWNDs are insufficient.
+        if content.get("kind") != "menu" or content.get("evidence") != "UIA.ControlType.Menu":
+            continue
+        if (
+            item["node"] in snapshot.get("lookup_menu_nodes", ())
+            and content.get("hostNode") in by_window[host].get("lookup_menu_nodes", ())
+        ):
+            del matched[key]
+
+
+async def connected_platform(controller: SessionController) -> str:
+    """Negotiate the platform if the first App operation needs it before discovery."""
+    if controller.transport.platform is None:
+        with controller.port.calls.claim(30000) as remaining:
+            await controller.port.connect(remaining())
+    return controller.transport.platform
+
+
 def validate_session(controller: SessionController, ui: UIHandle) -> None:
     """Validate application session and this Window, never another display primary."""
     if controller.port.calls.retired:
@@ -260,15 +302,17 @@ async def reconcile_lookup_source(controller, ui, owner, context, error, lookup_
     # A failed AX proxy alone has no authority to retire a window. An App
     # lookup may recover a delivered primary; the fixed root stays fixed.
     # pylint: disable-next=protected-access
-    if proxy and ui._anchor is None:
+    anchor = ui._anchor
+    if proxy and (anchor is None or error.native_domain == "UIA" and failed.root_window == anchor):
         controller.state(owner).query_target = None
         await refresh(controller, ui, accessibility=True)
         current = instance.members.get(failed.root_window)
         if current is not None and current.get("node") is not None and current["node"] != failed.node:
             same_surface = (current["instance"], current["surface"]) == (failed.instance, failed.surface)
-            if same_surface and WindowIdentity.of(current) in lookup_windows:
+            if same_surface and (anchor is not None or WindowIdentity.of(current) in lookup_windows):
                 controller.state(owner).query_target = member_target(instance, current)
-        return True
+                return True
+        return anchor is None
 
     # A transient child can close between the last observation and the first
     # query. Only an ended lifetime can remove that source from a unique-match
@@ -299,11 +343,15 @@ async def reconcile_lookup_source(controller, ui, owner, context, error, lookup_
     return True
 
 
-def _inconclusive_scope_refresh(error, root):
+def _inconclusive_scope_refresh(error, root, platform):
     if not isinstance(error, ComputerUseError):
         return True  # The directory claim expired before it supplied a result.
     if error.effect != "none" or error.scope_cleanup is not None:
         return False
+    if platform == "windows" and error.code in (
+        "observation_unavailable", "unsupported_operation", "input_unavailable",
+    ):
+        return True
     if error.code != "observation_incomplete" and not isinstance(error, NativeRequestDeadline):
         return False
     return not isinstance(error, FixedWindowUnconfirmed) or error.binding == root
@@ -314,7 +362,10 @@ async def refresh_input_scope(controller, ui, *, root, accessibility, accepts_di
     try:
         return await refresh(controller, ui, accessibility=accessibility)
     except (ComputerUseError, NativeClaimDeadline) as error:
-        if root is None or controller.port.calls.retired or not _inconclusive_scope_refresh(error, root):
+        if (
+            root is None or controller.port.calls.retired
+            or not _inconclusive_scope_refresh(error, root, getattr(controller.port, "platform", None))
+        ):
             raise
         # The optional catalogue has its own claim. Recovery may consume only the
         # original operation's remaining time and must stay in the original session.
@@ -366,13 +417,15 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
         # pylint: disable-next=protected-access
         selector = ui._instance.selector
         if controller.reader.pending_launch(selector) is not None:
-            return await observe_application(controller, ui, selector, view)
+            return await observe_application(controller, ui, selector, view, allow_launch=allow_startup)
         applications = await controller.reader.directory.applications(selector=selector)
         application, lookup = select_or_query_application(
             applications, selector, controller.transport.capabilities, lookup_installed=lookup_installed,
         )
         if lookup is not None:
-            return await observe_application(controller, ui, selector, view, source_applications=applications)
+            return await observe_application(
+                controller, ui, selector, view, source_applications=applications, allow_launch=allow_startup,
+            )
         if not application["isRunning"]:
             if not allow_startup:
                 raise local_failure("The selected application is not running.", "input_unavailable")
@@ -386,7 +439,7 @@ async def resolve(controller, ui, view, *, lookup_installed=False, allow_startup
     return directory, None
 
 
-async def observe_application(controller, ui, selector, view, *, source_applications=None):
+async def observe_application(controller, ui, selector, view, *, source_applications=None, allow_launch=True):
     """Collect and adopt the current application scope, retaining any startup receipt."""
     state = controller.state(ui)
 
@@ -401,6 +454,7 @@ async def observe_application(controller, ui, selector, view, *, source_applicat
         read = controller.reader.read
         observed = await read(
             selector, view=view, overview=False, on_scope=remember, source_applications=source_applications,
+            allow_launch=allow_launch,
         )
     except WindowSelectionRequired as choices:
         state.running = RunningApplication(choices.application, choices.display_name, choices.directory["session"])

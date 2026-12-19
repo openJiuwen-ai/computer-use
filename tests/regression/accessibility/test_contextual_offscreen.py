@@ -74,7 +74,7 @@ def bars(*, single=False, **changes):
 def test_identical_disabled_singleton_ranges_are_one_report_with_both_receivers(native_read):
     snap, doc, info = trace_root(native_read, bars())
     assert (
-        "Elements 2, 3: scroll bar (disabled, read-only) Minimum: 0, Maximum: 0, Offscreen: true, Value: 0" in doc.text
+        "Elements 2, 3: scroll bar (reported disabled, read-only) Click: deferred, Minimum: 0, Maximum: 0, Offscreen: true, Value: 0" in doc.text
     )
     assert "Small step:" not in doc.text and "Large step:" not in doc.text
     for ref in ("2", "3"):
@@ -109,7 +109,7 @@ def test_only_complete_passive_reports_can_share_an_offscreen_line(native_read, 
 
 def test_a_disabled_part_still_has_its_original_catalogue(native_read):
     snap, doc = document(native_read, bars(action="Invoke.Invoke"))
-    assert "Elements 2, 3:" not in doc.text and "2 scroll bar (disabled, read-only)" in doc.text
+    assert "Elements 2, 3:" not in doc.text and "2 scroll bar (reported disabled, read-only) Click: deferred" in doc.text
     assert "Small step: 0.1" in doc.text and "Invoke.Invoke" in snap.numbered.element_details("2", [])
 
 

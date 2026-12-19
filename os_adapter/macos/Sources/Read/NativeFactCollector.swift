@@ -233,6 +233,15 @@ import ApplicationServices
         try register(element, app: app, scope: scope).0
     }
 
+    func registerMenuBranch(_ branch: ArraySlice<AXUIElement>, below anchor: String) throws -> [String] {
+        var parent = try readTarget(anchor)
+        return try branch.map { element in
+            let (ref, target) = try register(element, app: parent.application, scope: parent.scope, parent: parent)
+            parent = target
+            return ref
+        }
+    }
+
     private func related(
         _ element: AXUIElement, app: NSRunningApplication, scope: String, parent: Target? = nil,
         diagnosticBudget: (() throws -> Bool)? = nil, observationDeadline: TimeInterval? = nil,

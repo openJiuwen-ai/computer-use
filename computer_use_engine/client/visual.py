@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.identity import FrozenRecord
 from computer_use.session.operations import operation
+from computer_use.session.results import VisualTextPage, displayed_read
 
 from ..visual.model import VisualElement as VisualElementRecord
 from .execution import synchronous
@@ -129,14 +129,16 @@ class VisualElement:
         parameters.scroll(direction, pages)
         return await self._point_action("scroll", {"direction": direction, "pages": pages})
 
+    @displayed_read
     @synchronous
     async def read_text(self, *, length=4096):
+        """Print and return the recognized text from this captured region."""
         # Visual text is captured evidence, not a live accessibility subtree.
         # pylint: disable-next=unidiomatic-typecheck
         if type(length) is not int or not 1 <= length <= 16384:
             raise local_failure("length must be an integer in 1-16384 code points")
         label = self._element.label
-        return FrozenRecord({"text": label[:length], "total": len(label), "next": None})
+        return VisualTextPage({"text": label[:length], "total": len(label), "next": None})
 
     @staticmethod
     def type_text(text, *, replace=False):

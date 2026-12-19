@@ -110,19 +110,29 @@ def described_tool(engine, label="Remove", name="Operation:Remove\nTarget:none",
     return document(engine, raw)
 
 
-def test_multiline_command_keeps_its_readable_description_and_full_callable_name(native_read):
+def test_multiline_command_provides_an_unambiguous_callable_key_and_retains_exact_name(native_read):
+    raw = "Operation:Remove\nTarget:none"
+
+    def key_for(view, name=raw):
+        rows, _ = view[0].numbered.retained_bindings(("session", None, None, "surface", None), False)
+        aliases = next(row["action_aliases"] for row in rows if row["node"] == "item")
+        key, = (alias for alias, original in aliases.items() if original == name)
+        assert key in view[1].text
+        assert f'"{key}"' in CapturedElementDetails.from_document(view[1])(2).text
+        return key
+
     before = described_tool(native_read)
-    literal = r'"Operation:Remove\nTarget:none"'
-    assert f"Secondary Actions: Remove [name: {literal}]" in before[1].text
-    assert literal in CapturedElementDetails.from_document(before[1])(2).text
+    assert key_for(before) == "Remove"
     for label in ("Detach", "", "move"):
         after = described_tool(native_read, label)
         assert before[0].refs == after[0].refs
-        assert literal in delta(before, after)
-        assert f"Remove [name: {literal}]" in delta(after, before)
-    assert f"Remove [name: {literal}]" in described_tool(native_read, other="Remove")[1].text
-    assert "Remove [name:" in described_tool(native_read, name="Operation:Remove now\nTarget:none")[1].text
-    assert "Remove [name:" in described_tool(native_read, name="Operation:Add\nTarget:Remove")[1].text
+        assert key_for(after) in delta(before, after)
+        assert "Remove" in delta(after, before)
+    assert key_for(described_tool(native_read, other="Remove")).startswith("Remove_")
+    for name in ("Operation:Remove now\nTarget:none", "Operation:Add\nTarget:Remove"):
+        after = described_tool(native_read, name=name)
+        assert key_for(after, name) == "Remove"
+        assert "Action mapping changed for element 2" in delta(before, after)
 
 
 def tools(engine, parent, *, known=None, action=False, count=5):

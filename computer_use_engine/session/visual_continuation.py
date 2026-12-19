@@ -85,10 +85,14 @@ def retain_visual_frame(instance, observation, image, epoch, windows):
     scope = _scope.get()
     if scope is None or not scope.active or observation.source_screenshot is not image.png:
         return
-    size, shown = png_size(image.png), png_size(observation.screenshot)
-    coordinates = None if size == shown else ImageCoordinates(
-        (size["width"], size["height"]), (shown["width"], shown["height"])
-    )
+    from .observation import observation_presentation
+
+    presentation = observation_presentation(observation)
+    coordinates = presentation.coordinates if presentation is not None else None
+    if coordinates is None:
+        size, shown = png_size(image.png), png_size(observation.screenshot)
+        if size != shown:
+            coordinates = ImageCoordinates((size["width"], size["height"]), (shown["width"], shown["height"]))
     _retain(scope.frames, observation.visual, weakref.ref(instance), image, epoch, windows, coordinates)
 
 

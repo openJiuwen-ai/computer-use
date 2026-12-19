@@ -83,7 +83,10 @@ def test_unavailable_point_key_never_drops_the_point_or_sends_a_regular_key(cond
         binding = replace(target, node="node", capture=None)
         point = Element(controller, app, {"binding": binding}, _internal=True).target
     elif condition == "desktop":
-        desktop = {"desktopRef": "display", "binding": {"session": target.session}, "screenshot": capture("a").image}
+        desktop = {
+            "desktopRef": "display", "binding": {"session": target.session},
+            "observation": {"displays": []}, "screenshot": capture("a").image,
+        }
         controller.desktop = SimpleNamespace(point=lambda *p: (desktop, p, ImageCoordinates((100, 80), (50, 40))))
         point = image_target(controller, None, (10, 12))
     with pytest.raises(ComputerUseError) as raised:

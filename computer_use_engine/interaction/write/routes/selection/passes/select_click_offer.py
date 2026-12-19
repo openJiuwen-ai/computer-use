@@ -10,6 +10,7 @@ from computer_use.interaction.write.diagnostics import record_click_selection
 from computer_use.interaction.write.routes.policy import preparation_pair_available, refuse, route_key
 from computer_use.interaction.write.routes.selection.admission import stage_admission
 from computer_use.interaction.write.routes.selection.impact import (
+    background_routes_only,
     global_input_denied,
     global_input_failure,
     least_disruptive_group,
@@ -41,12 +42,6 @@ def preferred_clicks(facts, groups):
             ]
             if presses:
                 groups = (presses, *groups)
-    if facts.platform == "windows":
-        # UIA Invoke can raise Click without delivering either mouse button event.
-        for group in groups:
-            mouse = [command for command in group if command.primitive.click.delivery == "desktop_pointer"]
-            if mouse:
-                return mouse
     primary = [
         [command for command in group if command.primitive.click.equivalence != "fallbackOnly"] for group in groups
     ]
@@ -60,6 +55,7 @@ def click_options(value: CandidateSet) -> ClickOptions:
     exclusions, ready, background, foreground = [], [], [], []
     refinable_pointer = False
     selected_ids = {p.id for p in value.primitives}
+    background_only = background_routes_only(request)
     click_refresh = history.click_refresh
     refresh = click_refresh.route if click_refresh is not None and click_refresh.same_candidate else None
     for primitive in facts.primitives:
@@ -88,18 +84,14 @@ def click_options(value: CandidateSet) -> ClickOptions:
                 and primitive.unit == "pointer_sequence"
                 and ("enabled" not in primitive.pending)
             )
-            if incomplete_pointer and (key not in history.unavailable or key == refresh):
-                if not global_input_denied(command, request.policy, facts.platform):
-                    refinable_pointer = True
+            can_refresh = key not in history.unavailable or key == refresh
+            if incomplete_pointer and can_refresh and not global_input_denied(command, request):
+                refinable_pointer = True
             reason = offer.admission + (": " + offer.reason if offer.reason else "")
-        if reason is None and not admission.ready and not preparation_pair_available(command, history):
+        if reason is None and not admission.ready and not preparation_pair_available(command, history, facts):
             reason = "receiverPreparationAllowance"
-        if reason is None and global_input_denied(command, request.policy, request.facts.platform):
-            reason = (
-                "explicitGlobalInputRequired"
-                if facts.platform == "macos"
-                else "globalInputPermissionRequired"
-            )
+        if reason is None and global_input_denied(command, request):
+            reason = "explicitGlobalInputRequired" if background_only else "globalInputPermissionRequired"
         if reason is not None:
             exclusions.append(ClickSelectionExclusion(offer.route_family, reason, facts.observed))
             continue
@@ -114,7 +106,7 @@ def click_options(value: CandidateSet) -> ClickOptions:
                 background.append(command)
         foreground_command = replace(command, foreground=True)
         fgkey = route_key(foreground_command)
-        can_prepare_foreground = facts.platform != "macos" and "foreground" in admission.preparation
+        can_prepare_foreground = not background_only and "foreground" in admission.preparation
         available_foreground = fgkey == refresh or (refresh is None and fgkey not in history.unavailable)
         if can_prepare_foreground and available_foreground:
             foreground.append(foreground_command)
@@ -147,7 +139,7 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
         blockers = {item.reason for item in exclusions if item.reason != "semanticOrPreferenceExclusion"}
         permission = {"globalInputPermissionRequired", "explicitGlobalInputRequired"}
         if blockers and blockers <= permission:
-            code, detail = global_input_failure(request.policy, facts.platform)
+            code, detail = global_input_failure(request)
             refuse(code, facts, detail)
         detail = (
             facts.unavailable_reason or "No click delivery can satisfy the original target and requested semantics."
@@ -158,7 +150,7 @@ def execute(value: CandidateSet, control: Control) -> UnitCommand:
             if p.click.admission in ("unavailable", "insufficientEvidence") and p.click.reason
         )
         if blockers & permission:
-            _, detail_permission = global_input_failure(request.policy, facts.platform)
+            _, detail_permission = global_input_failure(request)
             reasons[detail_permission] = None
         if "continuationScope" in blockers:
             reasons["The previous attempt only permitted refreshing its original click route."] = None

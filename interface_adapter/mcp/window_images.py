@@ -46,9 +46,8 @@ def independent_window_images(png):
             image = piece.image
             stamp = capture_metadata(image.image)
             local = replace(piece, box=(0, 0, stamp["width"], stamp["height"]))
-            # Inherit the capture's generation. These pixels use a fresh
-            # local frame. Only a restricted view displaying the original
-            # composite needs its source canvas for overlap checks.
+            # These pixels fill their own window-local frame. Keep the acquisition
+            # generation, but hit-test against this piece alone.
             child = replace(canvas, png=image.image, pieces=(local,), origin=(0, 0), scale=1,
                             delivered=None, digest=b"", delivered_coordinates=None,
                             source_canvas=None, independent_images=())

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
 from computer_use.interaction.requests import ExecuteAction
@@ -38,6 +38,17 @@ class ActionPlan:
     target: OperationTarget | None = None
     mechanism: Intent | None = None
     close_recovery_root: Binding | None = None
+
+    def native_intent(self) -> Intent:
+        """Translate only the addressed element's observed key at dispatch."""
+        intent = self.mechanism or self.request.intent
+        snapshot = self.request.snapshot
+        if intent.kind == "action" and snapshot and self.mechanism is None:
+            key = intent.parameters["action"]
+            name = snapshot.get("action_aliases", {}).get(key)
+            if name is not None:
+                return replace(intent, parameters={"action": name}, action_key=key)
+        return intent
 
 
 @dataclass(frozen=True)

@@ -331,6 +331,7 @@ fn comparison_fields(
             let actions = actions.iter().map(|action| Value::Seq(vec![
                 Value::text(action.reference.clone()), Value::text(action.name.clone()),
                 Value::text(action.label.clone()), Value::Bool(action.ambiguous), Value::Bool(action.item_invoke),
+                action.record.get("description").cloned().unwrap_or(Value::Null),
             ])).collect();
             put(&mut fields, "_secondaryActions", Value::Seq(actions));
         }

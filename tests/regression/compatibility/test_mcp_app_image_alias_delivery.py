@@ -2,8 +2,10 @@
 
 """App aliases consume the same actually delivered image; fixed Windows keep theirs."""
 
+import asyncio
 import base64
 import gc
+import random
 import unittest
 import weakref
 from contextlib import nullcontext
@@ -15,6 +17,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from computer_use import VisualRef
 from computer_use.client.computer import App, computer_for_controller
 from computer_use.client.execution import ExecutionCancellation, execution_scope
 from computer_use.client.factory import session_controller
@@ -28,7 +31,7 @@ from computer_use.client.host import (
 )
 from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
-from computer_use.interaction.agent.requests import ResolveElement, UIPointer
+from computer_use.interaction.agent.requests import ObserveUI, ResolveElement, UIPointer
 from computer_use.interaction.agent.scope import window_scope
 from computer_use.interaction.query.instances.scope import adopt, display_selection
 from computer_use.interaction.read.acquisition.components.support import ObservationGap
@@ -41,6 +44,7 @@ from computer_use.interaction.requests import ComputerInput
 from computer_use.interaction.write.request.model import ActionPlan
 from computer_use.interaction.write.request.pipeline import ExecuteNativeWrite
 from computer_use.interaction.write.ui.pipeline import InterfacePointerPipeline
+from computer_use.json import dumps, utf8
 from computer_use.native.contracts import Binding, HostPolicy
 from computer_use.native.scopes import RunningApplication
 from computer_use.native.transport import ConnectionPort
@@ -58,7 +62,7 @@ from computer_use.session.windows import WindowReferences
 from computer_use_mcp.image_delivery import prepare_image
 from computer_use_mcp.output import OutputBuffer
 from computer_use_mcp.runtime import Runtime
-from PIL import Image
+from PIL import Image, ImageChops
 
 from regression.compatibility.global_input_fixtures import PrimitiveConnection
 
@@ -162,11 +166,15 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             setter(None)
         images_state._delivery_required = self.previous_delivery
 
-    def capture(self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, visual=None, **facts):
+    def capture(
+        self, ui, key, size=(100, 80), color=None, origin=(0, 0), mark=None, visual=None, *, noise_seed=None, **facts,
+    ):
         item = ui._instance.members[key]
         identity = "capture-" + str(len(self.captures))
         buffer = BytesIO()
         with Image.new("RGB", size, color or ("white" if key == "a" else "black")) as pixels:
+            if noise_seed is not None:
+                pixels.frombytes(random.Random(noise_seed).randbytes(3 * size[0] * size[1]))
             if mark is not None:
                 x, y, fill = mark
                 pixels.paste(fill, (x - 5, y - 5, x + 6, y + 6))
@@ -363,8 +371,8 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(images, [bytes(observed.screenshot)])
         self.assertNotEqual(images[0], bytes(observed.source_screenshot))
         with Image.open(BytesIO(images[0])) as image:
-            self.assertEqual(image.size, (2048, 819))
-            self.assertEqual(image.getpixel((614, 400))[:3], (255, 47, 179))
+            self.assertEqual(image.size, (2048, 831))
+            self.assertEqual(image.getpixel((595, 400))[:3], (255, 47, 179))
         await self.execute("click(app, (1024, 409))")
         self.assertEqual(self.last_target().capture, observed.visual.frame_id)
 
@@ -391,7 +399,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(render, "_unmarked_regions", side_effect=ValueError("cannot place badge")):
             observed, text, images = await self.visual_publication()
         self.assertIs(observed.source_screenshot, self.captures[-1].png)
-        self.assertEqual(images, [bytes(observed.source_screenshot)])
+        self.assertEqual(images, [prepare_image(observed.source_screenshot).png])
         self.assertIn('v1 "Freight"', text)
 
     async def test_digest_failure_preserves_the_freshly_drawn_badges(self):
@@ -473,7 +481,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(full.source_screenshot, small.source_screenshot)
         self.assertNotEqual(full.screenshot, small.screenshot)
         with Image.open(BytesIO(full.screenshot)) as image:
-            self.assertEqual(image.size, (2048, 819))
+            self.assertEqual(image.size, (2048, 831))
 
     async def test_capped_visual_uses_the_final_grid_for_inline_input(self):
         from computer_use.visual import render
@@ -524,7 +532,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         observed, text, images = await self.visual_publication("print_image(o.source_screenshot)")
         self.assertEqual(len(images), 2)
         self.assertIn(bytes(observed.screenshot), images)
-        self.assertIn(bytes(observed.source_screenshot), images)
+        self.assertIn(prepare_image(observed.source_screenshot).png, images)
         self.assertEqual(text.count('v1 "Freight"'), 1)
 
     async def test_identical_pixels_retain_each_observation_legend_and_current_frame(self):
@@ -605,7 +613,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Freight", text)
         self.assertNotIn('v1 "Freight"', text)
         self.assertEqual(observed.visual.elements, ())
-        self.assertEqual(observed.screenshot, observed.source_screenshot)
+        self.assertEqual(observed.screenshot, prepare_image(observed.source_screenshot).png)
         self.assertIsNone(self.app._instance.delivered_image)
 
     async def test_expired_presentation_supplies_raw_ocr_when_the_legend_was_not_published(self):
@@ -661,7 +669,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         images = [base64.b64decode(b["data"]) for b in result["content"] if b["type"] == "image"]
         self.assertEqual(previous.visual.source, "macOSVision")
         self.assertEqual(previous.source_screenshot, current.source_screenshot)
-        self.assertEqual(images, [bytes(current.source_screenshot)])
+        self.assertEqual(images, [prepare_image(current.source_screenshot).png])
         self.assertIs(self.app._visual, current.visual)
         self.assertEqual(current.visual.elements, ())
         self.assertEqual(current.visual.source, "unavailable")
@@ -798,7 +806,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.write.arun.await_count, 1)
         self.assertEqual(self.last_target().capture, observed.visual.frame_id)
         saved = self.runtime.task_namespace["saved"]
-        self.assertEqual(saved._point, (1024, 409.5))
+        self.assertEqual(saved._point, (992, 396.5))
         self.assertEqual(saved._image.point_mappings(saved._point)[0], (1250, 500))
         self.assertIn('v1 "Freight"', text)
         self.assertEqual(images, [bytes(observed.screenshot)])
@@ -1087,13 +1095,13 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         (received,) = (base64.b64decode(part["data"]) for part in result["content"] if part["type"] == "image")
         self.assertEqual(received, bytes(second.screenshot))
         with Image.open(BytesIO(second.source_screenshot)) as source, Image.open(BytesIO(received)) as shown:
-            self.assertEqual((source.size, shown.size), ((2400, 96), (2048, 81)))
+            self.assertEqual((source.size, shown.size), ((2400, 96), (2048, 117)))
         sent = [call.args[0].target.capture for call in self.write.arun.await_args_list]
         self.assertEqual(sent, ["child0", "child1"])
         self.assertEqual(first._binding.capture, "child0")
         self.assertEqual(self.runtime.task_namespace["saved"]._binding.capture, "child1")
         # A caller's raw point at x=54.75 in the source remains on the parent.
-        await self.execute("click(app, (46.72, 20.25))")
+        await self.execute("click(app, (45.26, 19.75))")
         self.assertEqual(self.last_target().capture, "base1")
 
     async def test_visual_frame_tracks_the_member_drawing_through_a_transparent_child(self):
@@ -1168,7 +1176,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             "saved = item.target"
         )
         saved = self.runtime.task_namespace["saved"]
-        self.assertEqual(saved._point, (1024, 409.5))
+        self.assertEqual(saved._point, (992, 396.5))
         self.assertEqual(saved._binding, self.captures[-1].pieces[0].image.target)
         with patch.object(self.controller, "run", new=AsyncMock(return_value="sent")) as run:
             await self.execute("item.click()")
@@ -1234,7 +1242,7 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name=name):
                 text, image = blocks
                 for caption in (text["text"], image["_meta"]["computer-use"]["caption"]):
-                    self.assertIn("Point preview (20, 30) on the 100x80 screenshot", caption)
+                    self.assertIn("Point preview (20, 30) on the 164x118 screenshot", caption)
                     self.assertIn("rulers", caption)
                     self.assertNotIn("click the retained point", caption)
         resumed = await self.execute("p.preview()")
@@ -1264,6 +1272,141 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             action = call.args[0]
             self.assertEqual((action.intent.parameters["x"], action.intent.parameters["y"]), (20, 30))
             self.assertEqual(action.target.capture, self.captures[0].pieces[0].image.target.capture)
+
+
+    def enable_mock_writes(self):
+        self.controller.port.calls.public_call = nullcontext
+        self.controller.interfaces.write = self.write
+        self.enterContext(patch(
+            "computer_use.interaction.write.ui.pipeline.refresh_input_scope",
+            AsyncMock(return_value=self.app._instance.directory),
+        ))
+
+    def visual_read(self, size=(1200, 800)):
+        self.enable_mock_writes()
+        self.controller.port.connection.capabilities = ("nativeVisualText",)
+        self.runtime.task_namespace["VisualRef"] = VisualRef
+        original = self.controller.run
+
+        async def run(request):
+            if not isinstance(request, ObserveUI):
+                return await original(request)
+            visual = {
+                "source": "macOSVision", "status": "complete", "language": "en-US", "truncated": False,
+                "lines": [{"text": "Export", "rect": {"x": 980, "y": 490, "width": 40, "height": 20}}],
+            }
+            if request.owner is self.app:
+                frame = self.capture(self.window, "a", size, "green", visual=visual)
+            else:
+                frame = self.capture(self.window, "a", size, "red")
+            return publish(self.controller, self.window, "Observed a", frame.png)
+
+        self.controller.run = run
+        a = ref(self.app, "a")
+        return f"s = app.read(view='image', visual='always', window={a})\nv = app.element(VisualRef(1), window={a})"
+
+    async def test_visual_actions_map_the_delivered_canvas_back_to_the_ocr_center(self):
+        response = await self.execute(self.visual_read((2048, 1536)))
+        block, = (b for b in response["content"] if b["type"] == "image")
+        with Image.open(BytesIO(base64.b64decode(block["data"]))) as delivered:
+            self.assertLess(delivered.width, 2048)
+        for code in ("v.click()", "v.scroll('down')", "app.click(at=v.target)"):
+            with self.subTest(code=code):
+                await self.execute(code)
+                request = self.write.arun.call_args.args[0]
+                self.assertEqual(request.target.capture, "capture-0")
+                self.assertAlmostEqual(request.intent.parameters["x"], 1000)
+                self.assertAlmostEqual(request.intent.parameters["y"], 500)
+
+    async def test_visual_actions_keep_their_own_observed_frame_across_alias_reads(self):
+        read = self.visual_read()
+        alias_read = f"other = alias.read(view='image', window={ref(self.app, 'a')})"
+        await self.execute(alias_read)
+        await self.execute(read + "\nv.click()")
+        self.write.arun.assert_awaited_once()
+        self.assertEqual(self.last_target().capture, "capture-1")
+        await self.execute("p = v.target")
+        await self.execute(alias_read)
+        self.assertNotEqual(self.captures[-1].pieces[0].image.target.capture, "capture-1")
+        for code in ("v.click()", "v.scroll('down')", "app.click(at=v.target)", "app.click(at=p)"):
+            self.write.arun.reset_mock()
+            await self.execute(code)
+            self.write.arun.assert_awaited_once()
+            self.assertEqual(self.last_target().capture, "capture-1")
+            self.assertEqual(self.write.arun.call_args.args[0].intent.parameters["x"], 1000)
+
+    async def test_thread_pool_preview_is_delivered_alongside_one_click(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        code = (
+            "from concurrent.futures import ThreadPoolExecutor\n"
+            f"p = app.point((20, 30), window={ref(self.app, 'a')})\n"
+            "with ThreadPoolExecutor(1) as pool:\n    png = pool.submit(p.preview).result()\n"
+            "app.click(at=p)"
+        )
+        result = await self.runtime.execute({"executionId": 2, "code": code})
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(sum(b["type"] == "image" for b in result["content"]), 1)
+        self.write.arun.assert_awaited_once()
+
+    async def test_omitted_preview_keeps_the_diagnostic_and_original_point(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 1024):
+            result = await self.runtime.execute({"executionId": 3, "code": "p.preview()\nprint('x' * 990)"})
+        self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+        # The continuation also exceeds the text budget. Retain stdout up to the terminal diagnostic.
+        diagnostic = result["_meta"]["computer-use"]["terminalDiagnostic"]
+        self.assertIn("image continuation did not fit", diagnostic)
+        text = result["content"][0]["text"]
+        self.assertEqual(len(text.encode()), 1024)
+        self.assertTrue(text.startswith("x" * 800))
+        self.assertTrue(text.endswith(diagnostic))
+        await self.execute("app.click(at=p)")
+        self.write.arun.assert_awaited_once()
+
+    async def test_preview_does_not_split_accepted_text_past_the_block_limit(self):
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        self.runtime.task_namespace["emit_block"] = lambda: self.runtime.emit({"type": "text", "text": "prefix"})
+        result = await self.runtime.execute({
+            "executionId": 3,
+            "code": "for i in range(126): emit_block()\nprint('before')\np.preview()\nprint('after')",
+        })
+        self.assertFalse(any(b["type"] == "image" for b in result["content"]))
+        self.assertIn("before\nafter", [block["text"] for block in result["content"]])
+        self.assertIn("Output limit reached", result["content"][-1]["text"])
+
+    async def test_deferred_preview_can_be_retrieved_after_explicit_click(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        # One slot between the two prints fits a continuation, but not a caption and an image.
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 3):
+            result = await self.execute("print('before')\noriginal = p.preview()\nprint('after')")
+        before, note, after = result["content"]
+        self.assertEqual((before["text"], after["text"]), ("before", "after"))
+        self.assertIn("print_image(captured_image_1)", note["text"])
+        await self.execute("app.click(at=p)")
+        self.write.arun.assert_awaited_once()
+        fetched = await self.execute("print_image(captured_image_1)")
+        image, = (b for b in fetched["content"] if b["type"] == "image")
+        self.assertEqual(base64.b64decode(image["data"]), self.runtime.task_namespace["original"])
+        self.write.arun.assert_awaited_once()
+
+    async def test_corrected_point_keeps_its_capture_after_an_omitted_preview(self):
+        self.enable_mock_writes()
+        await self.execute("observe(window, 'a')")
+        await self.execute(f"p = app.point((20, 30), window={ref(self.app, 'a')})")
+        with patch.object(OutputBuffer, "TEXT_LIMIT", 1):
+            omitted = await self.runtime.execute({"executionId": 2, "code": "p.preview()"})
+        self.assertFalse(any(block["type"] == "image" for block in omitted["content"]))
+        await self.execute("app.click(at=p.at((40, 30)))")
+        self.write.arun.assert_awaited_once()
+        action = self.write.arun.call_args.args[0]
+        self.assertEqual((action.intent.parameters["x"], action.intent.parameters["y"]), (40, 30))
+        self.assertEqual(action.target.capture, self.captures[0].pieces[0].image.target.capture)
 
     async def test_attached_menu_model_coordinates_keep_host_and_exact_popup_receiver(self):
         item = self.app._instance.members["b"]
@@ -1437,8 +1580,8 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.write.arun.assert_awaited_once()
         self.assertEqual(self.last_target(), self.captures[0].pieces[0].image.target)
         sent = self.write.arun.call_args.args[0].intent.parameters
-        self.assertAlmostEqual(sent["x"], 100 * 2301 / 2048)
-        self.assertAlmostEqual(sent["y"], 50 * 933 / 830)
+        self.assertAlmostEqual(sent["x"], 100 * 2301 / 1984)
+        self.assertAlmostEqual(sent["y"], 50 * 933 / 804)
 
     async def test_unpublished_capture_caption_remains_reusable_when_reference_published_later(self):
         result = await self.execute("picture = capture(window, 'a')\nprint_image(picture.png)\npublish_text(app)")
@@ -1467,19 +1610,24 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         # Subsequent unrelated observations cannot relabel the retained point.
         await self.execute("observe(alias, 'b')")
         # A differently sized read of the same window does not change p's preview or its click.
-        await self.execute("observe(window, 'a')")
+        await self.execute("print_image(capture(window, 'a', (150, 100), 'black').png)")
         preview = await self.execute("p.preview()")
         (block,) = [b for b in preview["content"] if b["type"] == "image"]
-        self.assertIn("2048x830", block["_meta"]["computer-use"]["caption"])
+        self.assertIn("2048x842", block["_meta"]["computer-use"]["caption"])
         with Image.open(BytesIO(base64.b64decode(block["data"]))) as png:
-            self.assertEqual(png.size, (634, 337))
+            self.assertEqual(png.size, (640, 351))
+        corrected = await self.execute("p = p.at((105, 55))\np.preview()")
+        (detail,) = [b for b in corrected["content"] if b["type"] == "image"]
+        self.assertIn("2048x842", detail["_meta"]["computer-use"]["caption"])
+        with Image.open(BytesIO(base64.b64decode(detail["data"]))) as pixels:
+            self.assertEqual(pixels.getpixel((96 * 3, 25 + 48 * 3)), (255, 255, 255))
         result = await self.execute("computer.click(target=p)")
         self.assertFalse(result.get("isError"), result)
         self.assertEqual([method for method, _ in connection.requests], ["begin", "execute", "finish"])
         locator = connection.requests[0][1]["intent"]["parameters"]["windowPoint"]
         self.assertEqual(locator["target"]["capture"], "capture-0")
-        self.assertAlmostEqual(locator["point"]["x"], 100 * 2301 / 2048)
-        self.assertAlmostEqual(locator["point"]["y"], 50 * 933 / 830)
+        self.assertAlmostEqual(locator["point"]["x"], 105 * 2301 / 1984)
+        self.assertAlmostEqual(locator["point"]["y"], 55 * 933 / 804)
 
     async def test_window_read_preview_correction_and_click_share_one_pixel_space(self):
         for platform in ("macos", "windows", "linux"):
@@ -1514,16 +1662,20 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         ref_a = ref(self.app, "a")
         original = delivered_pixels(await self.execute(screenshot((-470, 73))))
-        self.assertEqual(original.size, (2048, 830))
+        self.assertEqual(original.size, (2048, 842))
         # Choose the control using only the PNG bytes the model actually got.
-        left, top, right, bottom = original.getchannel("G").point(lambda g: 255 if g > 190 else 0).getbbox()
+        left, top, right, bottom = ImageChops.subtract(original.getchannel("G"), original.getchannel("R")).point(lambda g: 255 if g > 100 else 0).getbbox()
         x, y = (left + right) // 2, (top + bottom) // 2
-        for point_x in (x - 26, x):
-            result = await self.execute(f"p = app.point(({point_x}, {y}), window={ref_a})\np.preview()")
+        candidates = (
+            (x - 26, f"app.point(({x - 26}, {y}), window={ref_a})"),
+            (x, f"p.at(({x}, {y}))"),
+        )
+        for point_x, constructor in candidates:
+            result = await self.execute(f"p = {constructor}\np.preview()")
             marked = delivered_pixels(result)
-            self.assertEqual(marked.size, (634, 337))
+            self.assertEqual(marked.size, (640, 351))
             # Both candidates lie inside the image, at the centre of their respective 192 x 96 crops.
-            cx, cy = 46 + 96 * 3, 25 + 48 * 3
+            cx, cy = 96 * 3, 25 + 48 * 3
             self.assertEqual(marked.getpixel((cx, cy)), original.getpixel((point_x, y)))
             self.assertEqual(marked.getpixel((cx + 7, cy)), (196, 33, 70))
             self.assertEqual(marked.getpixel((cx + (x - point_x) * 3, cy)), original.getpixel((x, y)))
@@ -1546,8 +1698,8 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         for call, capture in zip(self.write.arun.await_args_list, self.captures[start:], strict=True):
             action = call.args[0]
             self.assertEqual(action.target.capture, capture.pieces[0].image.target.capture)
-            self.assertAlmostEqual(action.intent.parameters["x"], x * 2301 / original.width)
-            self.assertAlmostEqual(action.intent.parameters["y"], y * 933 / original.height)
+            self.assertAlmostEqual(action.intent.parameters["x"], x * 2301 / (original.width - 64))
+            self.assertAlmostEqual(action.intent.parameters["y"], y * 933 / (original.height - 38))
         after_click = delivered_pixels(await self.execute(screenshot((320, -115))))
         self.assertEqual(after_click.size, original.size)
         self.assertEqual(after_click.getpixel((x, y)), (52, 91, 219))
@@ -1650,14 +1802,58 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.click(window_scope(self.controller, self.app, b), (20, 30))
         self.assertEqual(self.last_target(), self.captures[-1].pieces[0].image.target)
 
+    async def test_two_high_detail_window_prints_share_the_response_budget(self):
+        await self._check_noisy_window_delivery(members=False)
+
+    async def test_independent_window_members_share_the_response_budget(self):
+        await self._check_noisy_window_delivery(members=True)
+
+    async def _check_noisy_window_delivery(self, *, members):
+        size = (1000, 1000)
+        capture = self.capture
+        references = [ref(self.app, key) for key in ("a", "b")]
+
+        def noisy(ui, key):
+            return capture(ui, key, size, noise_seed=("a", "b").index(key))
+
+        if members:
+            self.controller.port.platform = self.controller.port.connection.platform = "windows"
+            adopt(self.controller, self.app, {**self.app._instance.directory, "platform": "windows"})
+            code = "state = compose(app, ('a', 'b'))\nprint_image(state.screenshot)"
+        else:
+            self.runtime.task_namespace["noisy"] = lambda ui, key: self.runtime.executor.call(noisy, ui, key)
+            code = (f"a = noisy(scope({references[0]}), 'a')\nb = noisy(scope({references[1]}), 'b')\n"
+                    f"print_image(a.png)\ncopy = noisy(scope({references[0]}), 'a')\n"
+                    "print_image(copy.png)\nprint_image(b.png)\nprint_image(b.png)")
+        with patch.object(self, "capture", noisy):
+            result = await self.runtime.execute({"executionId": 1, "code": "print('x' * 120_000)\n" + code})
+        text = [block["text"][-500:] for block in result["content"] if block["type"] == "text"]
+        images = [block for block in result["content"] if block["type"] == "image"]
+        self.assertEqual(len(images), 2, text)
+        self.assertFalse(result.get("isError"), text)
+        self.assertLessEqual(sum(len(utf8(dumps(block))) for block in result["content"]), OutputBuffer.BYTE_LIMIT)
+        for index, (block, window_ref) in enumerate(zip(images, references, strict=True)):
+            with Image.open(BytesIO(base64.b64decode(block["data"]))) as shown:
+                width, height = shown.size
+            caption = block["_meta"]["computer-use"]["caption"]
+            self.assertIn(f"{width}x{height}", caption)
+            self.assertIn(f"window={window_ref}", caption)
+            point = ((width - 64) // 3, (height - 38) // 2)
+            await self.click(window_scope(self.controller, self.app, window_ref), point)
+            sent = self.write.arun.call_args.args[0]
+            expected_capture = 2 if not members and index == 0 else index
+            self.assertEqual(sent.target.capture, f"capture-{expected_capture}")
+            self.assertAlmostEqual(sent.intent.parameters["x"], point[0] * size[0] / (width - 64))
+            self.assertAlmostEqual(sent.intent.parameters["y"], point[1] * size[1] / (height - 38))
+
     async def test_image_only_alias_delivery_keeps_its_exact_mcp_scale_and_native_target(self):
-        result = await self.execute("large = capture(alias, 'b', (4096, 1278))\nprint_image(large.png)")
+        result = await self.execute("large = capture(alias, 'b', (3968, 1238))\nprint_image(large.png)")
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         self.assertIn(f"Window reference: {ref(self.app, 'b')}", text)
         self.assertNotIn("Window reference: unknown", text)
         image = self.alias._image
         self.assertIs(self.app._instance.delivered_image, image)
-        self.assertEqual(image.delivered_coordinates.delivered_size, (2048, 639))
+        self.assertEqual(image.delivered_coordinates.delivered_size, (2048, 657))
         await self.click(self.app)
         request = self.write.arun.call_args.args[0]
         self.assertEqual(request.target, image.pieces[0].image.target)
@@ -1762,12 +1958,12 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             block["_meta"]["computer-use"]["caption"] for block in result["content"] if block["type"] == "image"
         ]
         a, b = ref(self.app, "a"), ref(self.app, "b")
-        self.assertIn("Image: window 110x40 px", caption)
-        self.assertIn(f"Window {a} bounds (0, 0) to (49, 39).", caption)
-        self.assertIn(f"Window {b} bounds (60, 0) to (109, 39).", caption)
-        await self.click(window_scope(self.controller, self.app, b), (60, 39))
+        self.assertIn("Image: window 110x54 px", caption)
+        self.assertIn(f"Window {a} bounds (0, 0) to (20, 15).", caption)
+        self.assertIn(f"Window {b} bounds (26, 0) to (45, 15).", caption)
+        await self.click(window_scope(self.controller, self.app, b), (26, 15))
         self.assertEqual(self.last_target().root_window, "b")
-        self.assertEqual(self.write.arun.call_args.args[0].intent.parameters["x"], 0)
+        self.assertAlmostEqual(self.write.arun.call_args.args[0].intent.parameters["x"], 26 * 220 / 46 - 120)
 
     async def test_standalone_chooser_and_parent_canvas_only_advertise_the_actual_window_point(self):
         adopt(self.controller, self.app, directory(surface("a"), surface("b", parent="a"), focus="b"))
@@ -1791,14 +1987,14 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         images = [block["_meta"]["computer-use"] for block in result["content"] if block["type"] == "image"]
         standalone, combined = [item["caption"] for item in images]
         target = ref(self.app, "b")
-        self.assertIn("750x610", standalone)
+        self.assertIn("814x648", standalone)
         self.assertIn(f"Window reference: {target}", standalone)
         self.assertNotEqual(images[0]["imageId"], images[1]["imageId"])
         self.assertNotIn(f"Image point for window={target}:", standalone)
         self.assertNotIn("Coordinate target=", standalone)
         superseded = f"Window {target} coordinates superseded. Use Image {images[1]['imageId']} pixels."
         self.assertIn(superseded, standalone)
-        self.assertIn("1220x748", combined)
+        self.assertIn("1284x786", combined)
         self.assertIn(f"Image point for window={target}:", combined)
         self.assertNotIn("superseded", combined)
         text = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
@@ -1892,9 +2088,9 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
             block["_meta"]["computer-use"]["caption"] for block in result["content"] if block["type"] == "image"
         ]
         later, earlier = captions
-        self.assertIn("120x90", later)
+        self.assertIn("184x128", later)
         self.assertIn("Image point for window=", later)
-        self.assertIn("100x80", earlier)
+        self.assertIn("164x118", earlier)
         self.assertNotIn("Image point", earlier)
         await self.click(self.window)
         self.assertEqual(self.last_target().capture, "capture-1")
@@ -2272,10 +2468,9 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.task_namespace["historical"] = canvas
         result = await self.execute("print_image(historical.png)")
         images = [block for block in result["content"] if block["type"] == "image"]
-        self.assertEqual(
-            [base64.b64decode(block["data"]) for block in images],
-            [memoryview(part.image.image).tobytes()],
-        )
+        self.assertEqual(len(images), 1)
+        with Image.open(BytesIO(base64.b64decode(images[0]["data"]))) as shown, Image.open(BytesIO(part.image.image)) as raw:
+            self.assertEqual(shown.crop((0, 0, *raw.size)).convert("RGBA").tobytes(), raw.convert("RGBA").tobytes())
         caption = images[0]["_meta"]["computer-use"]["caption"]
         self.assertIn(f"Window {number} image: historical capture (1–2 native ms)", caption)
         self.assertIn("current scope unconfirmed", caption)
@@ -2392,8 +2587,52 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await self.click(b, (20, 30))
         self.assertEqual(self.last_target(), current.pieces[0].image.target)
         self.assertNotEqual(self.last_target(), old_target)
-        with self.assertRaisesRegex(ComputerUseError, "gap outside"):
+        with self.assertRaisesRegex(ComputerUseError, "ruler margin"):
             await self.click(b, (140, 30))
+
+    async def test_delivery_required_host_acknowledges_the_public_window_png(self):
+        set_observation_handler(None)
+        callbacks = []
+        with patch("computer_use.session.operations._guard", None):
+            first = self.observe(self.window, "a")
+            public = first.screenshot
+            self.assertEqual(capture_metadata(public), capture_metadata(first.source_screenshot))
+            self.assertEqual(capture_metadata(public)["id"], "capture-0")
+            register_image_delivery(first.source_screenshot, lambda: callbacks.append("source"))
+            register_image_delivery(public, lambda: callbacks.append("presentation"))
+            images_state.image_delivered(memoryview(public).tobytes())
+            with self.assertRaises(ComputerUseError):
+                await asyncio.to_thread(self.app.point, (99, 79), window=ref(self.app, "a"))
+            self.assertEqual(callbacks, [])
+            images_state.image_delivered(public)
+            point = await asyncio.to_thread(self.app.point, (99, 79), window=ref(self.app, "a"))
+            self.assertEqual(point._binding.capture, "capture-0")
+            self.assertEqual(point._image.delivered_coordinates.content_size, (100, 80))
+            with self.assertRaisesRegex(ComputerUseError, "ruler margin"):
+                await asyncio.to_thread(self.app.point, (100, 79), window=ref(self.app, "a"))
+            second = self.observe(self.window, "a")
+            self.assertEqual(public, second.screenshot)
+            images_state.image_delivered(bytes(second.screenshot))
+            images_state.image_delivered(public)
+            self.assertCountEqual(callbacks, ("source", "presentation"))
+            await self.click(self.window, (99, 79))
+            self.assertEqual(self.last_target().capture, "capture-1")
+            third = self.observe(self.window, "a")
+            third.screenshot[-1] ^= 1
+            images_state.image_delivered(third.screenshot)
+            await self.click(self.window, (99, 79))
+            self.assertEqual(self.last_target().capture, "capture-1")
+
+    async def test_delivering_native_pixels_does_not_acknowledge_an_unseen_public_frame(self):
+        set_observation_handler(None)
+        state = self.observe(self.window, "a")
+        callbacks = []
+        register_image_delivery(state.screenshot, lambda: callbacks.append("frame"))
+        register_image_delivery(state.source_screenshot, lambda: callbacks.append("native"))
+        images_state.image_delivered(state.source_screenshot)
+        self.assertEqual(callbacks, ["native"])
+        images_state.image_delivered(state.screenshot)
+        self.assertEqual(callbacks, ["native", "frame"])
 
     async def test_direct_sdk_return_commits_png_without_mcp_authorization(self):
         set_observation_handler(None)
@@ -2401,7 +2640,17 @@ class AppImageAliasDeliveryTests(unittest.IsolatedAsyncioTestCase):
         try:
             state = self.observe(self.alias, "b")
             image = self.alias._image
-            self.assertIs(state.screenshot, image.png)
+            self.assertIs(state.source_screenshot, image.png)
+            with Image.open(BytesIO(state.screenshot)) as shown, Image.open(BytesIO(image.png)) as raw:
+                self.assertEqual(shown.size, (raw.width + 64, raw.height + 38))
+                self.assertEqual(shown.crop((0, 0, *raw.size)).tobytes(), raw.convert("RGBA").tobytes())
+                # This branch exercises the standalone SDK while the fixture also owns an idle MCP host.
+                with patch("computer_use.session.operations._guard", None):
+                    preview = await asyncio.to_thread(lambda: self.app.point((99, 79)).preview())
+                with Image.open(BytesIO(preview)) as detail:
+                    self.assertEqual(detail.getpixel((110 * 3, 25 + (84 - 22) * 3)), shown.getpixel((110, 84))[:3])
+            with patch("computer_use.session.operations._guard", None), self.assertRaises(ComputerUseError):
+                await asyncio.to_thread(self.app.point, (101, 10))
             self.assertIs(self.app._instance.delivered_image, image)
             await self.click(self.app)
             self.assertEqual(self.last_target(), image.pieces[0].image.target)

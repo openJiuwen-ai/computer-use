@@ -41,6 +41,7 @@ class RetainedElement(TypedDict):
     text: RetainedText | None
     children: RetainedCursor | None
     native_window_outside: NotRequired[bool]
+    action_aliases: NotRequired[dict[str, str]]
 
 
 class RetainedPage(RetainedCursor):

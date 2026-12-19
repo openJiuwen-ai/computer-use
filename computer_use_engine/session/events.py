@@ -157,7 +157,10 @@ def observation_completed(observation):
                 observation = dict(observation, afterReceipt=receipt, sharedRead=shared)
         _observation_handler(dict(kind="observed", observation=observation))
     else:
+        from computer_use.interaction.read.delivery.screenshot import present_sdk_screenshot
+
         observation_delivered(observation["state"])
+        present_sdk_screenshot(observation["state"])
 
 
 def explicit_observation_completed(observation):

@@ -39,6 +39,7 @@ TOOL_TEXT_HEAD = 800
 # none.
 MAX_IMAGES = 8
 _APP_HEADER = re.compile(r'^(?:App: "|Window \d+[:,])')
+_ELEMENT_HEADER = re.compile(r"^Element \d+:\nTree: ")
 _TREE = re.compile(r"^Tree: (.*)$", re.MULTILINE)
 
 
@@ -148,7 +149,8 @@ def remember_observations(message, result, *, stopped=False):
             body = block["text"]
             end = offset + len(body)
             identified = _APP_HEADER.match(body)
-            recorded = index in positions if "observationBlocks" in metadata else identified
+            marked = "observationBlocks" in metadata
+            recorded = index in positions if marked else identified or _ELEMENT_HEADER.match(body)
             if index in contexts:
                 # A real full tree can start with a bare row. Its text digest
                 # alone cannot substitute another handle's delivery lineage.
@@ -159,10 +161,13 @@ def remember_observations(message, result, *, stopped=False):
                 # Trim older subtrees for budget, never cross-deduplicate them.
                 # A provider note can itself contain a verbatim "Tree: full".
                 # Multiple possible headings cannot establish a complete view.
-                complete = identified and heading[1] == "full" and not _TREE.search(body, heading.end())
+                terminal = not marked and result.get("isError") and block is blocks[-1] and "\n\n" in body
+                if terminal:
+                    end = offset + len(body.partition("\n\n")[0])
+                complete = not terminal and identified and heading[1] == "full" and not _TREE.search(body, heading.end())
                 digest = _digest(body) if complete else None
                 observations.append((offset, end, digest))
-            offset = end + 2
+            offset += len(body) + 2
     # A matched MCP reply with no trees still has known evidence boundaries.
     # Its receipts/errors must not fall back to whole-message truncation.
     message.metadata[_HISTORY] = history

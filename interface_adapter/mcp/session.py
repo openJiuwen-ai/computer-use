@@ -78,9 +78,7 @@ def _exec_timeout_ms() -> int:
 
 
 class ExecutionSession:
-    def __init__(
-        self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True, banner=None
-    ):
+    def __init__(self, timeout_ms=None, on_preview=None, demo_foreground=False, *, allow_global_input=True):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         if timeout_ms is None:
@@ -90,7 +88,6 @@ class ExecutionSession:
             raise ValueError("timeout_ms must be a positive integer")
         self.allow_global_input = allow_global_input
         self.demo_foreground = demo_foreground
-        self._banner = banner
         self.timeout_ms, self.on_preview = timeout_ms, on_preview
         self.preview_stream = None
         self._child = self._pending = self._retiring = self._resetting = self._exited = None
@@ -215,8 +212,6 @@ class ExecutionSession:
             return completed(reject("Another call is running. This call's code execution: not started."))
         if signal is not None and signal.is_set():
             return completed(reject("Call cancelled before execution."))
-        if self._banner is not None:
-            self._banner.start()
         self._starting = True
         generation = self._generation
         starting = self._track(self._start())
@@ -342,19 +337,51 @@ class ExecutionSession:
             cancel=None,
             sent=False,
             userStopped=False,
+            waitAllowance=60.0,
             deadline=loop.time() + self.timeout_ms / 1000,
         )
+
+        # A script can wait while a worker thread is inside a native call.
+        # Keep the script's allowance separate from every in-flight trace.
+        script_deadline = pending["deadline"]
+        wait_deadline = 0.0
+        command_deadlines = {}
 
         def stalled():
             self.reset(f"Execution exceeded {self.timeout_ms} ms without native command progress.")
 
-        def progress():
+        def schedule():
             if pending["userStopped"] or self._resetting is not None:
                 return
+            deadline = min(script_deadline, min(command_deadlines.values(), default=script_deadline))
             if pending["timer"] is not None:
                 pending["timer"].cancel()
-            pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
-            pending["deadline"] = loop.time() + self.timeout_ms / 1000
+            pending["deadline"] = deadline
+            pending["timer"] = loop.call_at(deadline, stalled)
+
+        def account_wait(seconds):
+            nonlocal script_deadline, wait_deadline
+            # One bounded allowance per invocation. A sleep cannot impersonate command progress.
+            if type(seconds) not in (int, float) or not 0 < seconds <= 60:
+                return
+            extra = min(seconds, pending["waitAllowance"])
+            if extra:
+                pending["waitAllowance"] -= extra
+                script_deadline += extra
+                wait_deadline = script_deadline
+                schedule()
+
+        def progress(event=None):
+            nonlocal script_deadline
+            deadline = loop.time() + self.timeout_ms / 1000
+            script_deadline = max(deadline, wait_deadline)
+            trace = event.get("traceId") if event is not None else None
+            if isinstance(trace, str):
+                if event["kind"] == "command_start":
+                    command_deadlines[trace] = deadline
+                else:
+                    command_deadlines.pop(trace, None)
+            schedule()
             try:
                 if on_progress is not None:
                     result = on_progress()
@@ -364,15 +391,13 @@ class ExecutionSession:
                 _LOG.debug("Worker cleanup or notification did not complete.", exc_info=True)
 
         def cleanup():
-            if self._banner is not None:
-                self._banner.finish(id_)
             if pending["timer"] is not None:
                 pending["timer"].cancel()
             if pending["cancel"] is not None:
                 pending["cancel"].cancel()
 
-        pending.update(progress=progress, cleanup=cleanup)
-        pending["timer"] = loop.call_later(self.timeout_ms / 1000, stalled)
+        pending.update(progress=progress, cleanup=cleanup, account_wait=account_wait)
+        schedule()
         self._pending = pending
         if signal is not None:
 
@@ -418,8 +443,6 @@ class ExecutionSession:
         if pending["id"] != execution_id or pending["userStopped"]:
             return
         pending["userStopped"] = True
-        if self._banner is not None:
-            self._banner.reset()
         pending["timer"].cancel()
         loop = asyncio.get_running_loop()
         pending["deadline"] = loop.time() + CLEANUP_TIMEOUT_SECONDS
@@ -462,7 +485,11 @@ class ExecutionSession:
             **{READY_ENV: "1", PIPELINE_TAG_ENV: "1"},
         )
         if os.name == "nt":
+            from .windows_input import GUARD_ENV, WorkerGuards
             from .windows_worker import WorkerInterpreterOutsideJob, start_windows_worker
+
+            guards = WorkerGuards()
+            env[GUARD_ENV] = "1"
 
             def spawned(child, job, listener):
                 self._child = child
@@ -474,7 +501,10 @@ class ExecutionSession:
                         await job.wait_empty()
                     finally:
                         job.close()
-                        await listener.wait_closed()
+                        try:
+                            await guards.close()
+                        finally:
+                            await listener.wait_closed()
 
                 self._exited = self._track(exited())
 
@@ -499,7 +529,7 @@ class ExecutionSession:
                 )
                 raise WorkerStartupFailure(worker.failure(detail)) from None
 
-            self._track(self._receive(child, self._reader, worker))
+            self._track(self._receive(child, self._reader, worker, guards))
             await self._wait_ready(worker)
             return
         parent_value, child_socket = socket.socketpair()
@@ -559,7 +589,7 @@ class ExecutionSession:
         if not ready and worker.generation == self._generation:
             raise WorkerStartupFailure(worker.failure())
 
-    async def _receive(self, child, reader, worker):
+    async def _receive(self, child, reader, worker, guards=None):
         pipeline_lines = {}
         error = None
         try:
@@ -575,12 +605,15 @@ class ExecutionSession:
                 if isinstance(message, EncodedObservationDiagnostic):
                     self._journal.record_observation(message.header_json, message.result_json)
                     if self._pending is not None and message.event["executionId"] == self._pending["id"]:
-                        self._pending["progress"]()
+                        self._pending["progress"](message.event)
                     continue
                 if not isinstance(message, dict):
                     raise ValueError("Execution process returned invalid output.")
                 if message.get("ready") is True:
                     worker.mark_ready()
+                elif guards is not None and ("reserveInputGuard" in message or "releaseInputGuard" in message):
+                    writer = self._writer
+                    guards.handle(message, lambda response, stream=writer: write_message(stream, response))
                 elif "previewTarget" in message:
                     target = message["previewTarget"]
                     if target is None or isinstance(target, str):
@@ -602,14 +635,15 @@ class ExecutionSession:
                             if pending["evidence"] is not None:
                                 pending["evidence"].record_event(event)
                             if kind in ("command_start", "command_end"):
-                                pending["progress"]()
+                                pending["progress"](event)
+                            elif kind == "script_wait":
+                                pending["account_wait"](event.get("seconds"))
                             elif kind == "experience_call":
                                 pending["experienceCalls"][event["index"]] = event["call"]
-                            elif (
-                                kind == "sdk_operation_start" and self._banner is not None
-                                and not pending["userStopped"] and self._resetting is None
-                            ):
-                                self._banner.show(pending["id"], self._stop_by_user)
+                elif "pinRead" in message:
+                    pending = self._pending
+                    if pending is not None and message.get("executionId") == pending["id"]:
+                        pending["output"].pin_read(message["pinRead"])
                 elif "output" in message or "receipt" in message:
                     pending = self._pending
                     if pending is None or message.get("executionId") != pending["id"]:
@@ -635,13 +669,16 @@ class ExecutionSession:
                             else block,
                         )
                     )
-                    # This stream is only an interruption fallback. It may merge receipts
-                    # with extra newlines where the final reply interleaves observations.
-                    # Keep a bounded prefix and continue receiving receipts and the reply.
-                    if not pending.get("streamLimit"):
-                        pending["streamLimit"] = pending["output"].append_if_fits(
-                            block, message.get("mergeText") is True, stdout=message.get("stdout") is True
-                        )
+                    if message.get("readResult") is True:
+                        pending["output"].append_read(block["text"])
+                    else:
+                        # This stream is only an interruption fallback. It may merge receipts
+                        # with extra newlines where the final reply interleaves observations.
+                        # Keep a bounded prefix and continue receiving receipts and the reply.
+                        if not pending.get("streamLimit"):
+                            pending["streamLimit"] = pending["output"].append_if_fits(
+                                block, message.get("mergeText") is True, stdout=message.get("stdout") is True
+                            )
                 else:
                     execution_id = message.pop("executionId", None)
                     if self._pending is None or execution_id != self._pending["id"]:
@@ -856,8 +893,6 @@ class ExecutionSession:
             return completed({"content": []})
         if self._resetting is not None:
             return asyncio.shield(self._resetting)
-        if self._banner is not None:
-            self._banner.reset()
         # Once code was sent, resetting Python state cannot prove how far that
         # code ran. Keep that execution fact alongside any streamed receipts.
         pending = self._pending
@@ -948,12 +983,11 @@ class ExecutionSession:
             result = execution_error(message)
             if pending is not None:
                 output = pending["output"]
-                if not output.append_terminal_diagnostic(message):
-                    output.reclaim_stdout_for_diagnostic(message)
-                    result["_meta"] = {"computer-use": {"terminalDiagnostic": message}}
-                else:
-                    result["_meta"] = {"computer-use": {"terminalSuffixChars": len(message)}}
-                result["content"] = output.content.copy()
+                metadata = {}
+                result["content"] = output.final_content(message, metadata=metadata)
+                if "terminalDiagnostic" not in metadata:
+                    metadata["terminalSuffixChars"] = len(message)
+                result["_meta"] = {"computer-use": metadata}
             self._journal.record(dict(kind="execution_reset", reason=reason, complete=failure is None))
             self._finish(result, interrupted=True)
             if failure is not None:

@@ -214,11 +214,13 @@ def test_wait_keeps_the_original_target_when_handle_storage_changes(status):
         status.control._snapshot["binding"] = Binding(
             binding.session, binding.instance, binding.root_window, binding.surface, "unrelated"
         )
+        status.control._snapshot["action_aliases"] = {"Delete": "other-command"}
         return await wait(binding, tree, remaining, **options)
 
     status.reader.wait_for_change = switched
     assert "Saved" in status.control.read(until_text="Saved").text
     assert len(status.reads) == 2 and len(status.publications) == 1
+    assert status.control._snapshot["action_aliases"] == {"Delete": "other-command"}
 
 
 def test_change_wait_uses_active_native_claim_and_same_deadline(status):

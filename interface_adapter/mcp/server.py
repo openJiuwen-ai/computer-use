@@ -27,7 +27,6 @@ from .preview import PreviewStream
 from .preview.resources import UI_MIME, UI_URI
 from .preview.resources import register as register_preview
 from .session import ExecutionSession, unsent_script
-from .windows_banner import DEFAULT_AGENT_DISPLAY_NAME, WindowsExecutionBanner
 
 _input = obj(dict(title=string(min=1, max=200).optional(), code=string(min=1, max=65536)))
 _empty = obj({})
@@ -55,11 +54,10 @@ def _supports(client_capabilities, key, version):
 
 
 class ComputerUseServer:
-    def __init__(self, *, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
+    def __init__(self, *, allow_global_input=True):
         if allow_global_input is not True and allow_global_input is not False:
             raise TypeError("allow_global_input must be a boolean")
         self.allow_global_input = allow_global_input
-        self._banner = WindowsExecutionBanner(agent_display_name) if sys.platform == "win32" else None
         self.server = Server("computer-use", version=SDK_VERSION)
         self.session = None
         self._closing = None
@@ -211,7 +209,6 @@ class ComputerUseServer:
                 _supports(experimental, "computer-use-demo-foreground", 1)
                 and experimental["computer-use-demo-foreground"].get("enabled") is True,
                 allow_global_input=self.allow_global_input,
-                banner=self._banner,
             )
             self.session.preview_stream = self.preview
         return self.session
@@ -226,11 +223,7 @@ class ComputerUseServer:
             if self.session is not None:
                 await self.session.close()
         finally:
-            try:
-                await self.preview.close()
-            finally:
-                if self._banner is not None:
-                    await self._banner.close()
+            await self.preview.close()
 
     async def run(self):
         try:
@@ -246,8 +239,8 @@ class ComputerUseServer:
             await self.close()
 
 
-async def main(*, allow_global_input=True, agent_display_name=DEFAULT_AGENT_DISPLAY_NAME):
-    host = ComputerUseServer(allow_global_input=allow_global_input, agent_display_name=agent_display_name)
+async def main(*, allow_global_input=True):
+    host = ComputerUseServer(allow_global_input=allow_global_input)
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -269,11 +262,8 @@ def cli(argv=None):
         default=True,
         help="Allow global mouse and keyboard input (default: enabled); qualified low-impact routes remain preferred",
     )
-    display = parser.add_argument_group("optional display settings")
-    display.add_argument(
-        "--agent-display-name", default=DEFAULT_AGENT_DISPLAY_NAME,
-        help="Name shown in the Windows activity banner (default: %(default)s)",
-    )
+    # Existing MCP launch configurations may still pass the retired display name.
+    parser.add_argument("--agent-display-name", help=argparse.SUPPRESS)
     isolated = parser.add_argument_group("isolated desktop")
     isolated.add_argument(
         "--desktop", choices=("main", "isolated"), default="main",
@@ -285,8 +275,7 @@ def cli(argv=None):
     )
     isolated.add_argument(
         "--isolated-size",
-        default="1872x1248",
-        help="Isolated desktop size (default: %(default)s).",
+        help="Isolated desktop size, such as 1872x1248. Omit to fit the primary screen.",
     )
     isolated.add_argument(
         "--isolated-topmost",
@@ -303,31 +292,29 @@ def cli(argv=None):
     if args.desktop == "isolated":
         from .isolated import run_isolated
 
-        try:
-            width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
-        except ValueError:
-            parser.error("--isolated-size must look like 1872x1248")
-        if width < 320 or height < 240:
-            parser.error("--isolated-size must be at least 320x240")
+        size = None
+        if args.isolated_size:
+            try:
+                width, height = (int(value) for value in args.isolated_size.lower().split("x", 1))
+            except ValueError:
+                parser.error("--isolated-size must look like 1872x1248")
+            if width < 320 or height < 240:
+                parser.error("--isolated-size must be at least 320x240")
+            size = (width, height)
         if args.isolated_timeout < 10:
             parser.error("--isolated-timeout must be at least 10 seconds")
-        worker_args = [
-            "--allow-global-input" if args.allow_global_input else "--no-allow-global-input",
-            "--agent-display-name",
-            args.agent_display_name,
-        ]
         try:
             run_isolated(
                 preview=args.isolated_preview == "visible",
-                size=(width, height),
+                size=size,
                 topmost=args.isolated_topmost,
-                worker_args=tuple(worker_args),
+                worker_args=("--allow-global-input" if args.allow_global_input else "--no-allow-global-input",),
                 timeout=args.isolated_timeout,
             )
         except RuntimeError as error:
             raise SystemExit(str(error)) from error
         return
-    asyncio.run(main(allow_global_input=args.allow_global_input, agent_display_name=args.agent_display_name))
+    asyncio.run(main(allow_global_input=args.allow_global_input))
 
 
 if __name__ == "__main__":

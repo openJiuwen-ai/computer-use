@@ -99,6 +99,7 @@ namespace ComputerUse.Windows
                                       "show the same window, or read it with allow_foreground=True if minimized");
                 var layout = captures == null ? null : new NativePointerLayout();
                 Rectangle physical = Native.Bounds(window.Handle);
+                int dpi = Native.WindowDpi(window.Handle);
                 var windowPixels = NativeWindowPixels.Read(window, maxDimension, visualText, r, worker);
                 var geometry = windowPixels.Geometry;
                 string png = windowPixels.Png;
@@ -115,7 +116,9 @@ namespace ComputerUse.Windows
                 {
                     if (new NativePointerLayout().Signature != layout.Signature)
                         throw new Failure("stale_target", "display layout changed during window capture");
-                    captures.Add((string)windowImage["id"], target, geometry, layout.Canvas, layout.Signature, layout.Displays, new NativeCaptureGeometry(physical.X, physical.Y, physical.Width, physical.Height, maxDimension));
+                    captures.Add((string)windowImage["id"], target, geometry, layout.Canvas, layout.Signature, layout.Displays,
+                        new NativeCaptureGeometry(physical.X, physical.Y, physical.Width, physical.Height, maxDimension),
+                        dpi == Native.WindowDpi(window.Handle) ? dpi : 0);
                 }
 
                 return Wire.Obj("kind", "capture", "binding", new Dictionary<string, object>(target), "observed", Stamp(start), "image", windowImage, "coordinates", geometry.Coordinates());

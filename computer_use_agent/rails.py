@@ -23,8 +23,9 @@ _ADVISE_AFTER = 3
 # A still image alone cannot establish whether a dispatched action took effect.
 _STILL_ON = (1, 4, 8)
 _STILL_MARKER = (
-    "Still frame: this window matches the previous capture. The action may have taken effect. "
-    "Check the control's state and related windows before deciding what to do next.\n"
+    "Still frame: this window's pixels match the previous capture. "
+    "This does not establish that the action had no effect. "
+    "Check the receipt, the control's state and related windows before deciding what to do next.\n"
 )
 # Image payloads are billed per tile, not per base64 character, so they must be
 # counted apart from text or the estimate is off by two orders of magnitude.
@@ -131,12 +132,9 @@ class ComputerUseRail(AgentRail):
             remember_observations(inputs.tool_msg, raw)
 
     def _frame_advisory(self, data):
-        """Say it when a captured window is unchanged after an action.
+        """Report unchanged pixels without contradicting the action receipt.
 
-        A receipt can only report that the input was dispatched. Whether the
-        window it aimed at moved is in the pixels, and a run that never hears
-        that difference keeps clicking dead points (driver_ops spent 87 turns
-        on one window, 37 of them scrolling, none of them reading its tree).
+        A save or a change elsewhere can leave this window visually unchanged.
         Only frames captured after a specific action are judged, and only against
         that action's own receipt — an unrelated window's still pixels must not
         contradict a verified change elsewhere in the same call.

@@ -359,7 +359,9 @@ impl ActionAccounting {
             let node = projection.node(*id).ok_or(TextError::Invalid("supporting action projection"))?;
             let secondary = secondaries(&node.native_fields);
             let state = facts.get("actions").and_then(|actions| field(actions, "state")).unwrap_or("not_read");
-            for (index, action) in seq(native.get("actions")).iter().enumerate() {
+            let catalogue = seq(native.get("actions"));
+            let keys = crate::action_keys::aliases(catalogue);
+            for (index, action) in catalogue.iter().enumerate() {
                 let key = field(action, "key").or_else(|| field(action, "reported_key"));
                 let kind = field(action, "kind").unwrap_or_default();
                 let supports = (matches!(kind, "show_menu" | "scroll_into_view") || deferred.contains(&(*id, index)))
@@ -369,7 +371,11 @@ impl ActionAccounting {
                 let data = action_record(action);
                 let related = related_issues(issues, token, index);
                 if supports {
-                    self.supporting.add(&data, state, &related, None, reference, index)?;
+                    let mut display = data.clone();
+                    if let Some(alias) = key.and_then(|key| keys.get(key)) {
+                        crate::action_keys::set_key(&mut display, alias);
+                    }
+                    self.supporting.add(&display, state, &related, None, reference, index)?;
                     supporting.push(record(&data, state, &related, reference, token, index, None));
                 } else {
                     self.capabilities.add(&data, state, &related, Some(scope), reference, index)?;

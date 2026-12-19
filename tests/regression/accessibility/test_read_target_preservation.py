@@ -2,6 +2,7 @@
 
 """Independent targets and reported state survive compact presentation and delivery."""
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -136,8 +137,8 @@ def test_literal_title_cannot_impersonate_a_field(native_read, literal, actions,
     structured = single_button(native_read, "", actions=actions, fields=fields)
     named = single_button(native_read, literal)
     assert f"button {literal}" in structured[1].text
-    assert f'button "{literal}"' in named[1].text
-    assert f'button "{literal}"' in delta(structured, named)
+    assert f"button {json.dumps(literal)}" in named[1].text
+    assert f"button {json.dumps(literal)}" in delta(structured, named)
 
 
 def test_ordinary_caption_punctuation_stays_readable(native_read):

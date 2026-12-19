@@ -282,6 +282,7 @@ class SessionController:
                 source={"ref": row["reference"], "observed": row["observed"]},
                 text=CapturedField(session, **text) if text is not None else None,
                 children=ChildContinuation(**children) if children is not None else None,
+                **({"action_aliases": row["action_aliases"]} if row.get("action_aliases") else {}),
                 **({"native_window_outside": True} if row.get("native_window_outside") else {}),
             )
         return snapshots

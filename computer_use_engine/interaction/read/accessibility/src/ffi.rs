@@ -790,6 +790,7 @@ impl NumberedReadCapture {
             result.set_item("reference", item.reference)?;
             result.set_item("node", item.target.node)?;
             result.set_item("container", item.container)?;
+            if !item.action_aliases.is_empty() { result.set_item("action_aliases", item.action_aliases)?; }
             if item.outside_window { result.set_item("native_window_outside", true)?; }
             result.set_item("scope_kind", item.scope_kind)?;
             result.set_item("observed", observed.as_ref().expect("element capture metadata"))?;

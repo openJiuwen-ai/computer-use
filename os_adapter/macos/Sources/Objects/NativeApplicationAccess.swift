@@ -111,6 +111,17 @@ import ApplicationServices
         try facts.registerRoot(element, app: app, scope: scope)
     }
 
+    func registerMenuBranch(_ branch: ArraySlice<AXUIElement>, below anchor: String) throws -> [String] {
+        try facts.registerMenuBranch(branch, below: anchor)
+    }
+
+    func retireMenuItem(_ element: AXUIElement, in root: String) {
+        guard let bar = registry.target(root),
+            let id = observedNativeNode(element, app: bar.application, scope: bar.scope)
+        else { return }
+        registry.retire(id)
+    }
+
     /// Reuse exact content already acquired in its host scope. This lookup
     /// neither samples AX again nor changes an existing element's binding.
     func observedNativeNode(_ element: AXUIElement, app: NSRunningApplication, scope: String) -> String? {

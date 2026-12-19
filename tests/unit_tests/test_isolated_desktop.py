@@ -4,6 +4,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -239,6 +241,7 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
         preview=False,
         topmost=True,
         preview_slot=2,
+        size=isolated.DEFAULT_SIZE,
     )
     session.start()
 
@@ -250,8 +253,56 @@ def test_child_session_start_launches_native_host(tmp_path, monkeypatch):
     assert environment["CUA_CHILD_PREVIEW"] == "hidden"
     assert environment["CUA_CHILD_TOPMOST"] == "1"
     assert environment["CUA_CHILD_PREVIEW_SLOT"] == "2"
+    assert "CUA_CHILD_PREVIEW_WIDTH" not in environment
+    assert environment["CUA_CHILD_WIDTH"] == "1872"
+    assert environment["CUA_CHILD_HEIGHT"] == "1248"
+    assert "CUA_CHILD_AUTO_SIZE" not in environment
+    assert "CUA_CHILD_PREVIEW_MATCH" not in environment
+    assert "CUA_CHILD_PREVIEW_SCALE" not in environment
     assert environment["CUA_CHILD_LOG"] == str(session.log)
     assert session._process is not None  # pylint: disable=protected-access
+
+
+def test_omitted_isolated_size_follows_the_screen(tmp_path, monkeypatch):
+    host = tmp_path / "computer-use-child-session.exe"
+    host.write_bytes(b"host")
+    launched = {}
+
+    class _FakeProcess(_Process):
+        def __init__(self, *args, **kwargs):
+            launched["kwargs"] = kwargs
+            super().__init__()
+
+    monkeypatch.setattr(isolated, "os", _WindowsOs())
+    monkeypatch.setattr(isolated, "_child_session_host", lambda: host)
+    monkeypatch.setattr(isolated.subprocess, "Popen", _FakeProcess)
+    monkeypatch.setattr(isolated.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    session = isolated.ChildSession(
+        isolated.Credential("admin", "DESKTOP", "secret"),
+        port=1,
+        root=tmp_path / "session-auto",
+        start_program="explorer.exe",
+    )
+    session.start()
+    environment = launched["kwargs"]["env"]
+    assert environment["CUA_CHILD_AUTO_SIZE"] == "1"
+    assert "CUA_CHILD_PREVIEW_WIDTH" not in environment
+    assert "CUA_CHILD_PREVIEW_MATCH" not in environment
+    assert "CUA_CHILD_WIDTH" not in environment
+    assert "CUA_CHILD_HEIGHT" not in environment
+    assert session._process is not None  # pylint: disable=protected-access
+
+
+def test_isolated_preview_has_no_scale_mode():
+    root = Path(__file__).resolve().parents[2]
+    server = (root / "interface_adapter/mcp/server.py").read_text(encoding="utf-8")
+    host = (root / "interface_adapter/mcp/isolated.py").read_text(encoding="utf-8")
+    assert "--isolated-preview-scale" not in server
+    assert "--isolated-preview-width" not in server
+    assert "preview_scale" not in host
+    assert "preview_width" not in host
+    assert "CUA_CHILD_PREVIEW_SCALE" not in host
 
 
 def test_wait_ready_returns_when_token_exists(tmp_path):
@@ -373,3 +424,46 @@ def test_clean_removes_launch_task_and_legacy_daemon(monkeypatch, tmp_path):
     monkeypatch.setattr(isolated, "state_directory", lambda *_args, **_kwargs: tmp_path)
     isolated._clean(["--state-dir", str(tmp_path)])  # pylint: disable=protected-access
     assert actions == ["stop", "remove", "credential"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Child session preview chrome is Windows-only")
+def test_preview_stays_fixed_and_shows_the_whole_desktop(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    source = root / "os_adapter/windows/Workers/ChildSession/Program.cs"
+    probe = tmp_path / "preview-layout.exe"
+    subprocess.run(
+        [
+            compiler,
+            "/nologo",
+            "/define:PREVIEW_LAYOUT_TEST",
+            f"/out:{probe}",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Drawing.dll",
+            source,
+        ],
+        check=True,
+        timeout=30,
+    )
+    completed = subprocess.run([probe], check=True, timeout=15, capture_output=True, text=True)
+    assert "preview layout ok" in completed.stdout
+    source_text = source.read_text(encoding="utf-8")
+    assert "ScalePixel" not in source_text
+    assert "CUA_CHILD_PREVIEW_SCALE" not in source_text
+    assert "F2 for pixel" not in source_text
+    assert "F2 for fit" not in source_text
+    assert "double-click title for pixel" not in source_text
+    assert "preview live pixel" not in source_text
+    assert "DwmRegisterThumbnail" in source_text
+    assert "preview live fit" in source_text
+    assert "FitClientSize" in source_text
+    assert "FormBorderStyle.Sizable" in source_text
+    assert "MaximizeBox = true" in source_text
+    assert "FormBorderStyle.FixedSingle" not in source_text
+    assert "SetProcessDpiAwarenessContext" in source_text
+    assert "NativeDesktopHost" in source_text
+    assert "HideFromUser" in source_text
+    assert "Opacity = 0" in source_text
+    assert "FitInside" in source_text
+    assert "PrintWindow" not in source_text
+    assert "Location = new Point(-32000, -32000)" not in source_text.split("class NativeDesktopHost")[1].split("class DwmPreview")[0]

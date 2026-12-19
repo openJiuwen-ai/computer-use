@@ -169,6 +169,13 @@ def test_disabled_commands_are_still_observed_without_advertising_a_current_rout
             # An AT-SPI button can lose its last direct route here. Its
             # click report becomes deferred and its menu becomes explicit.
             # The visible transition already accounts for the change.
+            if platform == "windows":
+                # UIA can report a disabled peer with a live command. The
+                # selected mechanism determines availability at dispatch.
+                assert "(reported disabled) Filters, Click: deferred" in change
+                assert current[1].text in change
+                assert "Action list changed for disabled" not in change
+                continue
             if platform == "linux" and new[1].text != old[1].text:
                 assert "Click: deferred" in new[1].text
                 assert current[1].text in change

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openjiuwen-computeruse-ios"
+version = "0.0.1"
+description = "Foreground iOS adapter for the Computer Use SDK and Appium XCUITest"
+requires-python = ">=3.11"
+dependencies = ["openjiuwen-computeruse", "httpx>=0.27,<1"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+computer_use_ios = ["native/*.h", "native/*.patch"]

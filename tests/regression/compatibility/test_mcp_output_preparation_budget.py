@@ -141,6 +141,19 @@ class OutputPreparationBudgetTests(unittest.IsolatedAsyncioTestCase):
         chars = result["_meta"]["computer-use"]["terminalSuffixChars"]
         self.assertEqual(result["content"][-1]["text"][-chars:], "ValueError: failure")
 
+
+
+    async def test_read_between_receipt_and_failure_keeps_the_diagnostic_in_the_last_block(self):
+        self.runtime.task_namespace["state"] = self.state
+        with patch.object(OutputBuffer, "BLOCK_LIMIT", 1):
+            result = await self.execute("action()\nstate.read_details()\nraise ValueError('failure')")
+
+        self.assertTrue(result["isError"])
+        (block,) = result["content"]
+        self.assertIn("Action [dispatched]: #1 button. Sent once.", block["text"])
+        self.assertIn("Initial", block["text"])
+        self.assertTrue(block["text"].endswith("ValueError: failure"), block["text"])
+
     async def test_terminal_diagnostic_reclaims_only_stdout_when_receipts_share_the_block(self):
         receipt = "Action [dispatched]: #1 button. Sent once."
         space = 256 * 1024 - len(receipt) - 1

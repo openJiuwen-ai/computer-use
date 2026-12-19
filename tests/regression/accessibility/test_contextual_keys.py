@@ -70,7 +70,7 @@ def keys(engine, **params):
     ("options", "expected"),
     [
         ({"replacement": "⑤"}, '10 button Digit 5 [text 11: "⑤"]'),
-        ({"state": False}, '10 button (disabled) Digit 5 [text 11: "5"]'),
+        ({"state": False}, '10 button (reported disabled) Digit 5 [text 11: "5"], Click: deferred'),
         ({"rename": "Fifth"}, '10 button Fifth [text 11: "5"]'),
     ],
 )

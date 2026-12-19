@@ -11,6 +11,7 @@ from computer_use.diagnostics import local_failure
 from computer_use.errors import ComputerUseError
 from computer_use.identity import freeze_result
 from computer_use.interaction.requests import ComputerInput
+from computer_use.interaction.write.impact import transport_evidence
 from computer_use.interaction.write.progress import failure
 from computer_use.interaction.write.request.model import ObservedAction
 from computer_use.native.contracts import Cleanup, Confirmation, Dispatch, GlobalTarget, Intent
@@ -48,18 +49,19 @@ def uses_global_primitive(port, request):
             "The current desktop driver does not support held drags. Update the driver or use a supported desktop.",
             "unsupported_operation", "Computer",
         )
-    if port.platform == "windows" and kind == "click":
-        point, = request.points
-        # The Windows window-bound SendInput route can expose and recheck the original receiver.
-        # pylint: disable-next=protected-access
-        if not isinstance(point, tuple) and not point._binding.is_desktop:
-            return False
     if "nativeGlobalInputIntentsV1" in port.capabilities:
         if f"nativeGlobalInput:{kind}" not in port.capabilities:
             raise local_failure(
                 f"The current desktop does not support global {kind}.", "unsupported_operation", "Computer"
             )
         return True
+    if port.platform == "windows" and kind == "click" and not isinstance(request.points[0], tuple):
+        binding, _ = point_locator(request.points[0])
+        if binding.surface is not None:
+            raise local_failure(
+                "Update the Windows driver to click a window target in the foreground.",
+                "unsupported_operation", "Computer",
+            )
     # These are the raw operations supported by drivers predating per-intent negotiation.
     return port.platform == "macos" or (port.platform == "windows" and kind in ("key", "insert", "paste"))
 
@@ -71,10 +73,10 @@ async def global_parameters(port, request, remaining):
             points.append(target)
             continue
         binding, point = point_locator(target)
-        if port.platform == "macos" and request.intent.kind == "click" and binding.surface is not None:
+        if port.platform in ("macos", "windows") and request.intent.kind == "click" and binding.surface is not None:
             if "nativeGlobalWindowClickV1" not in port.capabilities:
                 raise local_failure(
-                    "Update the macOS driver to click a window target in the foreground.",
+                    "Update the desktop driver to click a window target in the foreground.",
                     "unsupported_operation",
                     "Computer",
                 )
@@ -113,8 +115,10 @@ def primitive_failure(kind, target, step):
     )
 
 
-def global_impact(port, step=None, error=None, *, entered=False, window_click=False):
-    """Keep actual native effects and uncertainty without inventing a selected route."""
+def primitive_impact(port, intent, step=None, error=None, *, entered=False, window_click=False):
+    """One primitive receipt for both explicit global input and a bound held drag step."""
+    route = "global_input" if intent.global_input else "app_drag"
+    address = "window" if window_click or not intent.global_input else "desktop"
     actual = asdict(step.impact) if step is not None and step.impact is not None else None
     if actual is not None:
         actual["foreground_changed"] = step.impact.foreground_changed.value
@@ -128,12 +132,14 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
         if getattr(error, "effect", None) == "partial"
         else "unknown"
     )
-    return {
+    progress = step.input_progress if step is not None else None
+    result = {
         "global_input_allowed": port.policy.allow_global_input,
+        "decisions": (),
         "attempts": (
             {
-                "route": "global_input",
-                "declared_global_input": "yes",
+                "route": route,
+                "declared_global_input": "yes" if intent.global_input else "no",
                 "preparation_potential": None,
                 "foreground_requested": window_click,
                 "preparation_only": False,
@@ -141,11 +147,31 @@ def global_impact(port, step=None, error=None, *, entered=False, window_click=Fa
                 "dispatch": dispatch,
                 "cleanup": step.cleanup.value if step is not None else "unknown",
                 "actual": actual,
+                "mechanism_family": None,
+                "transport": transport_evidence(step),
+                "input_progress": asdict(progress) if progress is not None else None,
             },
         )
         if entered
         else (),
     }
+    if port.platform == "windows":
+        code = getattr(error, "code", None) or getattr(step, "error_code", None)
+        if isinstance(error, asyncio.CancelledError):
+            code = "cancelled"
+        cleanup = step.cleanup.value if step is not None else "unknown"
+        reason = code or ("alreadySatisfied" if dispatch == "notDispatched" else "complete")
+        stage = "execution" if entered else "binding"
+        if step is not None:
+            failed_after_step = error is not None and not step.error_code
+            if cleanup != "complete" or failed_after_step:
+                stage = "cleanup"
+        result["decisions"] = ({
+            "stage": stage, "intent": intent.kind, "address": address, "reason": reason, "route": route,
+            "error": code, "attempt": 1 if entered else None, "dispatch": dispatch, "cleanup": cleanup,
+            "stop": progress.stop_reason if progress is not None else None, "remaining": (),
+        },)
+    return result
 
 
 class GlobalInput(Node):
@@ -162,21 +188,30 @@ class GlobalInput(Node):
         observations_before_write(controller)
         with port.calls.claim(30000) as remaining:
             session = await port.connect(remaining())
-            if uses_global_primitive(port, request):
+            try:
+                primitive = uses_global_primitive(port, request)
+            except ComputerUseError as error:
+                if port.platform == "windows":
+                    error.impact = primitive_impact(port, request.intent, error=error)
+                raise
+            if primitive:
                 return await self._primitive(request, GlobalTarget(session.session), remaining)
         return await self._captured_input(request)
 
     async def _primitive(self, request, scope, remaining):
         port = self.controller.port
-        parameters = await global_parameters(port, request, remaining)
-        window_click = "windowPoint" in parameters
-        intent = Intent(request.intent.kind, parameters, global_input=True)
+        intent = request.intent
+        window_click = False
         step, entered = None, False
         receipt = None
         try:
+            parameters = await global_parameters(port, request, remaining)
+            window_click = "windowPoint" in parameters
+            intent = Intent(request.intent.kind, parameters, global_input=True)
             async with port.calls.operation(scope, remaining, intent=intent) as operation:
+                timeout = remaining()
                 entered = True
-                step = await port.execute_global(operation.token, scope, intent, remaining())
+                step = await port.execute_global(operation.token, scope, intent, timeout)
                 confirmed_noop = (
                     intent.kind in ("insert", "paste")
                     and intent.parameters["text"] == ""
@@ -195,10 +230,10 @@ class GlobalInput(Node):
                     "detail": step.detail,
                     "target": "Computer",
                     "intent": intent.kind,
-                    "impact": global_impact(port, step, entered=True, window_click=window_click),
+                    "impact": primitive_impact(port, intent, step, entered=True, window_click=window_click),
                 }
         except asyncio.CancelledError as caught:
-            caught.impact = global_impact(port, step, caught, entered=entered, window_click=window_click)
+            caught.impact = primitive_impact(port, intent, step, caught, entered=entered, window_click=window_click)
             if receipt is not None:
                 publish_cancelled_action(caught, freeze_result(receipt))
             raise
@@ -219,7 +254,7 @@ class GlobalInput(Node):
                     step.dispatch if step is not None else Dispatch.UNKNOWN if entered else Dispatch.NOT_DISPATCHED,
                     step.preparation if step is not None else (),
                 )
-            error.impact = global_impact(port, step, error, entered=entered, window_click=window_click)
+            error.impact = primitive_impact(port, intent, step, error, entered=entered, window_click=window_click)
             if receipt is not None and port.calls.retired:
                 # Finish can fail independently of the completed native unit.
                 error.action_receipt = freeze_result(receipt)

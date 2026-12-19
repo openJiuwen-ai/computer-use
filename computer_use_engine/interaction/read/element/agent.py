@@ -149,6 +149,7 @@ class AgentElementReadPipeline:
     async def run(
         self, ui: UIHandle, snapshot: ElementSnapshot, cursor: str | None, *,
         until_text: str | None = None, available: Callable[[], int] | None = None,
+        retained: ElementSnapshot | None = None,
     ) -> Observation:
         budget = available() if available is not None else None
         if budget == 0:
@@ -215,7 +216,7 @@ class AgentElementReadPipeline:
             else:
                 content_owner = source_owner
         lookup_context = LookupContext(identity, menu_only, menus, content_owner)
-        return publish(
+        result = publish(
             self.controller,
             ui,
             document,
@@ -226,6 +227,15 @@ class AgentElementReadPipeline:
             lookup_context=lookup_context,
             on_observation=explicit_observation_completed if cursor is None else None,
         )
+        # Poll the original binding even if the handle changes mid-wait. Only
+        # the handle that still owns this published root may adopt its keys.
+        handle = snapshot if retained is None else retained
+        if fresh["binding"] == snapshot["binding"] == handle["binding"]:
+            if "action_aliases" in fresh:
+                handle["action_aliases"] = fresh["action_aliases"]
+            else:
+                handle.pop("action_aliases", None)
+        return result
 
 
 if TYPE_CHECKING:
